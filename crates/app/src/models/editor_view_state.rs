@@ -22,6 +22,7 @@ pub struct EditorViewState {
     pub dirty_since: HashMap<DocumentId, Instant>,
     pub save_in_flight: HashMap<DocumentId, u64>,
     pub pending_close: HashSet<DocumentId>,
+    pub pending_scroll_line: Option<usize>,
     projection: Option<ProjectionCache>,
 }
 

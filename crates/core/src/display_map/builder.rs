@@ -1,58 +1,79 @@
-use super::{DisplayMap, TextStyleId, VisualBlock, VisualRun};
+use super::{CodeBlockPart, DisplayMap, TextStyleId, VisualBlock, VisualRun};
 use crate::{
     Revision, SourceOffset,
     markdown::{LineStyle, classify_line},
 };
 
+#[derive(Clone, Copy, Debug)]
+struct FenceMarker {
+    byte: u8,
+    width: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SourceLine<'a> {
+    raw: &'a str,
+    start: usize,
+    end: usize,
+    code_block: Option<(usize, CodeBlockPart)>,
+}
+
 #[must_use]
 pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -> DisplayMap {
-    let mut blocks = Vec::new();
-    let mut byte = 0usize;
-    let mut in_fenced_code = false;
-    for (line_index, raw_with_newline) in source.split_inclusive('\n').enumerate() {
-        let raw = raw_with_newline
-            .strip_suffix('\n')
-            .unwrap_or(raw_with_newline);
-        let line_start = byte;
-        let line_end = line_start + raw.len();
+    let mut lines = source_lines(source);
+    classify_fenced_code(&mut lines);
+    let active_code_group = lines
+        .get(reveal_line)
+        .and_then(|line| line.code_block.map(|(group, _)| group));
+
+    let mut blocks = Vec::with_capacity(lines.len().max(1));
+    for (line_index, line) in lines.iter().enumerate() {
         let raw_reveal = line_index == reveal_line;
-        let trimmed = raw.trim_start();
-        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-        let runs = if raw_reveal {
-            vec![VisualRun::Text {
-                source: SourceOffset(line_start)..SourceOffset(line_end),
-                text: raw.to_owned(),
-                style: if in_fenced_code && !is_fence {
-                    TextStyleId::Code
-                } else {
-                    TextStyleId::Body
-                },
-            }]
-        } else if is_fence {
-            vec![VisualRun::Hidden {
-                source: SourceOffset(line_start)..SourceOffset(line_end),
-            }]
-        } else if in_fenced_code {
-            project_inline(raw, line_start, TextStyleId::Code)
+        let code_block = line.code_block.map(|(_, part)| part);
+        let block_style = if code_block.is_some() {
+            TextStyleId::Code
         } else {
-            project_line(raw, line_start)
+            line_text_style(line.raw)
+        };
+        let runs = match line.code_block {
+            Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
+                if active_code_group == Some(group) {
+                    vec![VisualRun::Text {
+                        source: SourceOffset(line.start)..SourceOffset(line.end),
+                        text: line.raw.to_owned(),
+                        style: TextStyleId::Code,
+                    }]
+                } else {
+                    vec![VisualRun::Hidden {
+                        source: SourceOffset(line.start)..SourceOffset(line.end),
+                    }]
+                }
+            }
+            Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
+                source: SourceOffset(line.start)..SourceOffset(line.end),
+                text: line.raw.to_owned(),
+                style: TextStyleId::Code,
+            }],
+            None if raw_reveal => project_line_revealed(line.raw, line.start),
+            None => project_line(line.raw, line.start),
         };
         blocks.push(VisualBlock {
-            source: SourceOffset(line_start)..SourceOffset(line_end),
+            source: SourceOffset(line.start)..SourceOffset(line.end),
             line_index,
             raw_reveal,
+            code_block,
+            block_style,
             runs,
         });
-        if is_fence {
-            in_fenced_code = !in_fenced_code;
-        }
-        byte += raw_with_newline.len();
     }
+
     if source.is_empty() {
         blocks.push(VisualBlock {
             source: SourceOffset(0)..SourceOffset(0),
             line_index: 0,
             raw_reveal: true,
+            code_block: None,
+            block_style: TextStyleId::Body,
             runs: Vec::new(),
         });
     }
@@ -63,8 +84,88 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
     }
 }
 
+fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
+    let mut lines = Vec::new();
+    let mut byte = 0usize;
+    for raw_with_newline in source.split_inclusive('\n') {
+        let raw = raw_with_newline
+            .strip_suffix('\n')
+            .unwrap_or(raw_with_newline);
+        let start = byte;
+        let end = start + raw.len();
+        lines.push(SourceLine {
+            raw,
+            start,
+            end,
+            code_block: None,
+        });
+        byte += raw_with_newline.len();
+    }
+    if !source.is_empty() && source.ends_with('\n') {
+        lines.push(SourceLine {
+            raw: "",
+            start: source.len(),
+            end: source.len(),
+            code_block: None,
+        });
+    }
+    lines
+}
+
+fn classify_fenced_code(lines: &mut [SourceLine<'_>]) {
+    let mut open: Option<(usize, FenceMarker)> = None;
+    let mut next_group = 0usize;
+    for line in lines {
+        let marker = fence_marker(line.raw);
+        match open {
+            None => {
+                if let Some(marker) = marker {
+                    let group = next_group;
+                    next_group += 1;
+                    line.code_block = Some((group, CodeBlockPart::OpeningFence));
+                    open = Some((group, marker));
+                }
+            }
+            Some((group, opening)) => {
+                if marker.is_some_and(|candidate| is_closing_fence(line.raw, opening, candidate)) {
+                    line.code_block = Some((group, CodeBlockPart::ClosingFence));
+                    open = None;
+                } else {
+                    line.code_block = Some((group, CodeBlockPart::Body));
+                }
+            }
+        }
+    }
+}
+
+fn fence_marker(line: &str) -> Option<FenceMarker> {
+    let trimmed = line.trim_start();
+    let byte = *trimmed.as_bytes().first()?;
+    if !matches!(byte, b'`' | b'~') {
+        return None;
+    }
+    let width = trimmed.bytes().take_while(|candidate| *candidate == byte).count();
+    (width >= 3).then_some(FenceMarker { byte, width })
+}
+
+fn is_closing_fence(line: &str, opening: FenceMarker, candidate: FenceMarker) -> bool {
+    if candidate.byte != opening.byte || candidate.width < opening.width {
+        return false;
+    }
+    let trimmed = line.trim_start();
+    trimmed[candidate.width..].trim().is_empty()
+}
+
 fn project_line(line: &str, base: usize) -> Vec<VisualRun> {
-    let style = match classify_line(line) {
+    project_line_with_reveal(line, base, false)
+}
+
+fn project_line_revealed(line: &str, base: usize) -> Vec<VisualRun> {
+    project_line_with_reveal(line, base, true)
+}
+
+fn line_text_style(line: &str) -> TextStyleId {
+    match classify_line(line) {
         LineStyle::Heading1 => TextStyleId::Heading1,
         LineStyle::Heading2 => TextStyleId::Heading2,
         LineStyle::Heading3 => TextStyleId::Heading3,
@@ -72,7 +173,11 @@ fn project_line(line: &str, base: usize) -> Vec<VisualRun> {
         LineStyle::Quote => TextStyleId::Quote,
         LineStyle::CodeFence => TextStyleId::Code,
         _ => TextStyleId::Body,
-    };
+    }
+}
+
+fn project_line_with_reveal(line: &str, base: usize, reveal_markers: bool) -> Vec<VisualRun> {
+    let style = line_text_style(line);
     let mut prefix_hidden = 0usize;
     let trimmed = line.trim_start();
     let leading = line.len() - trimmed.len();
@@ -85,41 +190,87 @@ fn project_line(line: &str, base: usize) -> Vec<VisualRun> {
         prefix_hidden = leading + 2;
     }
     if prefix_hidden > 0 {
-        let mut runs = vec![VisualRun::Hidden {
-            source: SourceOffset(base)..SourceOffset(base + prefix_hidden),
-        }];
+        let mut runs = Vec::new();
+        push_marker_or_hidden(
+            &mut runs,
+            line,
+            0,
+            prefix_hidden,
+            base,
+            reveal_markers,
+        );
         runs.extend(project_inline(
             &line[prefix_hidden..],
             base + prefix_hidden,
             style,
+            reveal_markers,
         ));
         return runs;
     }
-    project_inline(line, base, style)
+    project_inline(line, base, style, reveal_markers)
 }
 
-fn project_inline(text: &str, base: usize, default_style: TextStyleId) -> Vec<VisualRun> {
+fn project_inline(
+    text: &str,
+    base: usize,
+    default_style: TextStyleId,
+    reveal_markers: bool,
+) -> Vec<VisualRun> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < text.len() {
-        if let Some(consumed) = project_wikilink(text, base, cursor, &mut out) {
-            cursor = consumed;
-            continue;
-        }
-        if let Some(consumed) = project_markdown_link_or_image(text, base, cursor, &mut out) {
+        if let Some(consumed) = project_wikilink(text, base, cursor, reveal_markers, &mut out) {
             cursor = consumed;
             continue;
         }
         if let Some(consumed) =
-            project_delimited(text, base, cursor, "**", TextStyleId::Strong, &mut out)
-                .or_else(|| {
-                    project_delimited(text, base, cursor, "~~", TextStyleId::Strike, &mut out)
-                })
-                .or_else(|| project_delimited(text, base, cursor, "`", TextStyleId::Code, &mut out))
-                .or_else(|| {
-                    project_delimited(text, base, cursor, "*", TextStyleId::Emphasis, &mut out)
-                })
+            project_markdown_link_or_image(text, base, cursor, reveal_markers, &mut out)
         {
+            cursor = consumed;
+            continue;
+        }
+        if let Some(consumed) = project_delimited(
+            text,
+            base,
+            cursor,
+            "**",
+            TextStyleId::Strong,
+            reveal_markers,
+            &mut out,
+        )
+        .or_else(|| {
+            project_delimited(
+                text,
+                base,
+                cursor,
+                "~~",
+                TextStyleId::Strike,
+                reveal_markers,
+                &mut out,
+            )
+        })
+        .or_else(|| {
+            project_delimited(
+                text,
+                base,
+                cursor,
+                "`",
+                TextStyleId::Code,
+                reveal_markers,
+                &mut out,
+            )
+        })
+        .or_else(|| {
+            project_delimited(
+                text,
+                base,
+                cursor,
+                "*",
+                TextStyleId::Emphasis,
+                reveal_markers,
+                &mut out,
+            )
+        }) {
             cursor = consumed;
             continue;
         }
@@ -147,6 +298,7 @@ fn project_wikilink(
     text: &str,
     base: usize,
     cursor: usize,
+    reveal_markers: bool,
     out: &mut Vec<VisualRun>,
 ) -> Option<usize> {
     let (embed, open_len) = if text[cursor..].starts_with("![[") {
@@ -157,14 +309,14 @@ fn project_wikilink(
         return None;
     };
     let content_start = cursor + open_len;
-    let close_rel = text[content_start..].find("]]")?;
+    let close_rel = text[content_start..].find("]]" )?;
     let close = content_start + close_rel;
     let end = close + 2;
     let content = &text[content_start..close];
     let (target, alias) = content
         .split_once('|')
         .map_or((content, None), |(target, alias)| (target, Some(alias)));
-    if embed {
+    if embed && !reveal_markers {
         out.push(VisualRun::Replacement {
             source: SourceOffset(base + cursor)..SourceOffset(base + end),
             label: format!("IMAGE · {}", alias.unwrap_or(target).trim()),
@@ -172,21 +324,23 @@ fn project_wikilink(
         return Some(end);
     }
 
-    out.push(VisualRun::Hidden {
-        source: SourceOffset(base + cursor)..SourceOffset(base + content_start),
-    });
-    if alias.is_some() {
+    push_marker_or_hidden(out, text, cursor, content_start, base, reveal_markers);
+    if let Some(alias) = alias {
         let separator = content_start + target.len();
-        out.push(VisualRun::Hidden {
-            source: SourceOffset(base + content_start)..SourceOffset(base + separator + 1),
-        });
-        push_text(out, text, separator + 1, close, base, TextStyleId::Link);
+        if reveal_markers {
+            push_text(out, text, content_start, separator + 1, base, TextStyleId::Dim);
+        } else {
+            out.push(VisualRun::Hidden {
+                source: SourceOffset(base + content_start)..SourceOffset(base + separator + 1),
+            });
+        }
+        let alias_start = separator + 1;
+        let alias_end = alias_start + alias.len();
+        push_text(out, text, alias_start, alias_end, base, TextStyleId::Link);
     } else {
         push_text(out, text, content_start, close, base, TextStyleId::Link);
     }
-    out.push(VisualRun::Hidden {
-        source: SourceOffset(base + close)..SourceOffset(base + end),
-    });
+    push_marker_or_hidden(out, text, close, end, base, reveal_markers);
     Some(end)
 }
 
@@ -194,6 +348,7 @@ fn project_markdown_link_or_image(
     text: &str,
     base: usize,
     cursor: usize,
+    reveal_markers: bool,
     out: &mut Vec<VisualRun>,
 ) -> Option<usize> {
     let (image, open) = if text[cursor..].starts_with("![") {
@@ -207,7 +362,7 @@ fn project_markdown_link_or_image(
     let target_start = label_close + 2;
     let target_close = target_start + text[target_start..].find(')')?;
     let end = target_close + 1;
-    if image {
+    if image && !reveal_markers {
         let label = text[open..label_close].trim();
         let target = text[target_start..target_close].trim();
         out.push(VisualRun::Replacement {
@@ -216,13 +371,32 @@ fn project_markdown_link_or_image(
         });
         return Some(end);
     }
-    out.push(VisualRun::Hidden {
-        source: SourceOffset(base + cursor)..SourceOffset(base + open),
-    });
+
+    push_marker_or_hidden(out, text, cursor, open, base, reveal_markers);
     push_text(out, text, open, label_close, base, TextStyleId::Link);
-    out.push(VisualRun::Hidden {
-        source: SourceOffset(base + label_close)..SourceOffset(base + end),
-    });
+    if reveal_markers {
+        push_text(
+            out,
+            text,
+            label_close,
+            target_start,
+            base,
+            TextStyleId::Dim,
+        );
+        push_text(
+            out,
+            text,
+            target_start,
+            target_close,
+            base,
+            TextStyleId::Dim,
+        );
+        push_text(out, text, target_close, end, base, TextStyleId::Dim);
+    } else {
+        out.push(VisualRun::Hidden {
+            source: SourceOffset(base + label_close)..SourceOffset(base + end),
+        });
+    }
     Some(end)
 }
 
@@ -232,6 +406,7 @@ fn project_delimited(
     cursor: usize,
     marker: &str,
     style: TextStyleId,
+    reveal_markers: bool,
     out: &mut Vec<VisualRun>,
 ) -> Option<usize> {
     if !text[cursor..].starts_with(marker) {
@@ -243,13 +418,9 @@ fn project_delimited(
         return None;
     }
     let end = close + marker.len();
-    out.push(VisualRun::Hidden {
-        source: SourceOffset(base + cursor)..SourceOffset(base + content_start),
-    });
+    push_marker_or_hidden(out, text, cursor, content_start, base, reveal_markers);
     push_text(out, text, content_start, close, base, style);
-    out.push(VisualRun::Hidden {
-        source: SourceOffset(base + close)..SourceOffset(base + end),
-    });
+    push_marker_or_hidden(out, text, close, end, base, reveal_markers);
     Some(end)
 }
 
@@ -262,6 +433,26 @@ fn next_special(text: &str, cursor: usize) -> Option<usize> {
                 .map(|relative| cursor + relative)
         })
         .min()
+}
+
+fn push_marker_or_hidden(
+    out: &mut Vec<VisualRun>,
+    text: &str,
+    start: usize,
+    end: usize,
+    base: usize,
+    reveal_markers: bool,
+) {
+    if start >= end {
+        return;
+    }
+    if reveal_markers {
+        push_text(out, text, start, end, base, TextStyleId::Dim);
+    } else {
+        out.push(VisualRun::Hidden {
+            source: SourceOffset(base + start)..SourceOffset(base + end),
+        });
+    }
 }
 
 fn push_text(

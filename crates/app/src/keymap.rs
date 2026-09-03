@@ -15,6 +15,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveNote, None),
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("f2", RenameSelected, None),
         KeyBinding::new("cmd-\\", ToggleSidebar, None),
         KeyBinding::new("ctrl-\\", ToggleSidebar, None),
         KeyBinding::new("cmd-z", Undo, None),

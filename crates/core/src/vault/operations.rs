@@ -15,18 +15,18 @@ pub fn create_folder(root: &VaultRoot, parent: Option<&VaultRelativePath>) -> Co
 }
 
 pub fn rename(root: &VaultRoot, source: &VaultRelativePath, new_stem: &str) -> CoreResult<PathBuf> {
-    validate_component(new_stem)?;
+    validate_rename_stem(new_stem)?;
     let source_path = root.resolve(source);
     let parent = source_path.parent().ok_or(CoreError::UnsupportedEntry)?;
-    let is_md = source_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
-    let target = parent.join(if is_md {
-        format!("{new_stem}.md")
+    let target_name = if source_path.is_file() {
+        source_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map_or_else(|| new_stem.to_owned(), |extension| format!("{new_stem}.{extension}"))
     } else {
         new_stem.to_owned()
-    });
+    };
+    let target = parent.join(target_name);
     if target.exists() {
         return Err(CoreError::Metadata("target already exists".into()));
     }
@@ -84,7 +84,7 @@ fn create_unique(dir: &Path, base: &str, suffix: &str, folder: bool) -> CoreResu
     ))
 }
 
-fn validate_component(value: &str) -> CoreResult<()> {
+pub fn validate_rename_stem(value: &str) -> CoreResult<()> {
     if value.trim().is_empty() || matches!(value, "." | "..") || value.contains(['/', '\\']) {
         return Err(CoreError::Metadata("invalid filename".into()));
     }

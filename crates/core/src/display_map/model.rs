@@ -17,6 +17,13 @@ pub enum TextStyleId {
     Dim,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CodeBlockPart {
+    OpeningFence,
+    Body,
+    ClosingFence,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VisualRun {
     Text {
@@ -38,6 +45,8 @@ pub struct VisualBlock {
     pub source: Range<SourceOffset>,
     pub line_index: usize,
     pub raw_reveal: bool,
+    pub code_block: Option<CodeBlockPart>,
+    pub block_style: TextStyleId,
     pub runs: Vec<VisualRun>,
 }
 

@@ -15,3 +15,30 @@ fn user_input_is_quoted_not_interpreted_as_fts_syntax() {
 fn refuses_queries_over_512_bytes() {
     assert!(literal_fts_query(&"я".repeat(257)).is_err());
 }
+
+#[test]
+fn locate_current_match_returns_first_current_source_occurrence() {
+    use inkvault_search_index::query::locate_current_match;
+
+    let source = "alpha before\nneedle here\nneedle later\n";
+    let terms = vec!["needle".to_owned()];
+    assert_eq!(locate_current_match(source, &terms), Some(13..19));
+}
+
+#[test]
+fn locate_current_match_falls_back_to_case_insensitive_source_search() {
+    use inkvault_search_index::query::locate_current_match;
+
+    let source = "Heading Needle\n";
+    let terms = vec!["needle".to_owned()];
+    assert_eq!(locate_current_match(source, &terms), Some(8..14));
+}
+
+#[test]
+fn locate_current_match_prefers_earliest_current_occurrence_across_terms() {
+    use inkvault_search_index::query::locate_current_match;
+
+    let source = "beta appears first, then alpha";
+    let terms = vec!["alpha".to_owned(), "beta".to_owned()];
+    assert_eq!(locate_current_match(source, &terms), Some(0..4));
+}

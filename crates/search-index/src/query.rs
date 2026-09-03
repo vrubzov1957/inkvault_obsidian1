@@ -32,21 +32,26 @@ pub fn locate_current_match(
     source: &str,
     search_terms: &[String],
 ) -> Option<std::ops::Range<usize>> {
-    for term in search_terms {
-        if let Some(start) = source.find(term) {
-            return Some(start..start + term.len());
-        }
+    if let Some(range) = search_terms
+        .iter()
+        .filter_map(|term| {
+            source
+                .find(term)
+                .map(|start| start..start + term.len())
+        })
+        .min_by_key(|range| range.start)
+    {
+        return Some(range);
     }
-    for term in search_terms {
-        let Ok(regex) = RegexBuilder::new(&regex::escape(term))
-            .case_insensitive(true)
-            .build()
-        else {
-            continue;
-        };
-        if let Some(found) = regex.find(source) {
-            return Some(found.start()..found.end());
-        }
-    }
-    None
+
+    search_terms
+        .iter()
+        .filter_map(|term| {
+            let regex = RegexBuilder::new(&regex::escape(term))
+                .case_insensitive(true)
+                .build()
+                .ok()?;
+            regex.find(source).map(|found| found.start()..found.end())
+        })
+        .min_by_key(|range| range.start)
 }

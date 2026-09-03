@@ -9,6 +9,7 @@ actions!(
         NewFolder,
         SaveNote,
         CloseTab,
+        RenameSelected,
         QuickOpen,
         SearchAll,
         Undo,

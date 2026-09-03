@@ -1,6 +1,6 @@
 use inkvault_core::{
     Revision,
-    display_map::{TextStyleId, VisualRun, build_display_map},
+    display_map::{CodeBlockPart, TextStyleId, VisualRun, build_display_map},
 };
 
 #[test]
@@ -18,9 +18,19 @@ fn hides_heading_and_strong_delimiters_off_active_line() {
 }
 
 #[test]
-fn active_line_is_raw_source() {
-    let map = build_display_map("**bold**\n", Revision(1), 0);
-    assert_eq!(map.blocks[0].visible_text(), "**bold**");
+fn active_line_is_raw_source_without_losing_semantic_style() {
+    let map = build_display_map("# **Title**\n", Revision(1), 0);
+    let block = &map.blocks[0];
+    assert_eq!(block.visible_text(), "# **Title**");
+    assert_eq!(block.block_style, TextStyleId::Heading1);
+    assert!(block.runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Dim,
+            text,
+            ..
+        } if text.contains('#')
+    )));
 }
 
 #[test]
@@ -36,10 +46,34 @@ fn inactive_links_hide_markers_and_embeds_become_replacements() {
 }
 
 #[test]
+fn active_inline_markdown_reveals_markers_and_keeps_styles() {
+    let source = "See **bold**, [guide](docs/guide.md), and [[Note|alias]].";
+    let map = build_display_map(source, Revision(5), 0);
+    assert_eq!(map.blocks[0].visible_text(), source);
+    assert!(map.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Strong,
+            text,
+            ..
+        } if text == "bold"
+    )));
+    assert!(map.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Link,
+            text,
+            ..
+        } if text == "guide" || text == "alias"
+    )));
+}
+
+#[test]
 fn fenced_code_body_is_projected_as_code_style() {
     let source = "```yaml\nservices:\n  vault: latest\n```\n";
     let map = build_display_map(source, Revision(1), 99);
     let services = &map.blocks[1];
+    assert_eq!(services.code_block, Some(CodeBlockPart::Body));
     assert!(services.runs.iter().any(|run| matches!(run, VisualRun::Text { style: TextStyleId::Code, text, .. } if text == "services:")));
     let body = &map.blocks[2];
     assert!(body.runs.iter().any(|run| matches!(
@@ -61,8 +95,44 @@ fn inactive_code_fence_markers_are_hidden() {
 }
 
 #[test]
-fn active_code_fence_marker_remains_raw_source() {
-    let source = "```yaml\nservices:\n```\n";
-    let map = build_display_map(source, Revision(10), 0);
+fn focusing_code_body_reveals_both_fences_without_unstyling_body() {
+    let source = "```yaml\nservices:\n  image: **literal**\n```\n";
+    let map = build_display_map(source, Revision(10), 1);
     assert_eq!(map.blocks[0].visible_text(), "```yaml");
+    assert_eq!(map.blocks[3].visible_text(), "```");
+    assert_eq!(map.blocks[0].code_block, Some(CodeBlockPart::OpeningFence));
+    assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[3].code_block, Some(CodeBlockPart::ClosingFence));
+    assert!(map.blocks[1].runs.iter().all(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Code,
+            ..
+        }
+    )));
+    assert_eq!(map.blocks[2].visible_text(), "  image: **literal**");
+    assert!(map.blocks[2].runs.iter().all(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Code,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn closing_fence_must_match_opening_marker() {
+    let source = "```\n~~~ is code\n```\n";
+    let map = build_display_map(source, Revision(11), 1);
+    assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[2].code_block, Some(CodeBlockPart::ClosingFence));
+}
+
+#[test]
+fn trailing_newline_exposes_an_editable_empty_last_line() {
+    let source = "line\n";
+    let map = build_display_map(source, Revision(12), 1);
+    assert_eq!(map.blocks.len(), 2);
+    assert_eq!(map.blocks[1].source.start.0, source.len());
+    assert!(map.blocks[1].raw_reveal);
 }

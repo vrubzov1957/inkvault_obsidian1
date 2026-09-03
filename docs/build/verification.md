@@ -1,16 +1,31 @@
-# Local verification
+# Iteration 2 verification
 
-The handbook authority is `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`.
-The latest real Apple Silicon macOS compiler/runtime evidence supplied by the user is `docs/build/evidence/boot-fix3-macos-2026-09-03.md`: the v1.2 app compiled and launched, with two local warnings plus two upstream future-incompatibility notices. v1.4 fixes those local warnings and the reported runtime/UI issues, but v1.4 itself has not been compiled in this artifact-building sandbox because no Rust toolchain is installed here.
+Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`.
+Supporting research: `docs/architecture/inkvault-foundation-research-v2.md`.
+Iteration baseline: the repository supplied as `archive_v1.zip`.
+Visual inputs retained in-repo: `docs/ui/current-iteration-2-before.png` and `docs/ui/ink-ref.png`.
 
-## Required v1.4 compiler rerun
+This sandbox does **not** contain `cargo`, `rustc`, `rustfmt`, `rustup`, or `just`. Therefore no Iteration 2 Rust compiler, test, clippy, or runtime claim is made here. `Cargo.lock` is present and was left intact.
 
-Run from repository root on the same Apple Silicon macOS environment:
+## Source-level checks run here
 
 ```bash
-# If you already have the resolver-generated Cargo.lock from the working checkout, keep it.
-# Otherwise generate once, inspect, and commit it.
-test -f Cargo.lock || cargo generate-lockfile
+bash -n scripts/source-audit.sh
+./scripts/source-audit.sh
+```
+
+Current results:
+
+- `bash -n scripts/source-audit.sh` — **passed**;
+- `./scripts/source-audit.sh` — **passed, 62/62 checks**.
+
+The audit covers package hygiene and the source-level presence of the iteration's contracts (semantic reveal styling, fenced-code behavior, visible caret decoration, tab close contract, search jump, rename identity handling, reference assets, layout/font tokens). It is not a substitute for Rust compilation or GUI execution.
+
+## Required native compiler/test rerun
+
+Run from repository root on a machine with the pinned Rust toolchain available:
+
+```bash
 cargo metadata --format-version 1 --locked
 cargo tree -d --locked
 cargo fmt --all --check
@@ -21,35 +36,32 @@ cargo build -p inkvault-app --locked
 cargo run -p inkvault-app --locked -- /absolute/path/to/disposable-vault
 ```
 
-Do not hand-edit or fabricate `Cargo.lock`.
+If dependency/toolchain diagnostics report an upstream incompatibility, preserve the log and follow the handbook upstream/ADR process rather than upgrading foundation packages opportunistically.
 
-The compiler log also reports future incompatibilities in transitive `block 0.1.6` and `proc-macro-error2 2.0.1`. Run `cargo report future-incompatibilities --id 1` in the native checkout and retain the output. Do **not** opportunistically upgrade foundation packages in the same bug-fix pass; dependency changes follow the handbook upstream/ADR process.
+## Interactive Iteration 2 smoke
 
-## Interactive v1.4 smoke
+Use a disposable vault containing headings, inline emphasis/links, multiple fenced code blocks, and repeated search terms.
 
-Use a disposable vault and check these in order:
+1. Compare the window against `docs/ui/ink-ref.png`: activity rail/tree proportions, top-tab strip surface, control alignment, and monospaced font should be materially closer to the reference.
+2. Open several notes. Each tab has a visible close `×`; closing a dirty tab must wait for the existing durable save outcome rather than discard edits.
+3. Click/type in the editor. A blinking caret must be visible. Move into a heading or formatted inline text: Markdown source markers appear, but heading size/color and inline semantic styling remain intact.
+4. Focus a fenced code block. Code-body text and block background remain stable; the opening/closing fences become visible for the active code block; rounded top/bottom edges remain continuous; the opening fence exposes a `COPY` control that copies only the code body.
+5. Verify long normal and fenced-code lines soft-wrap, as required by handbook §19.6.
+6. Press `Cmd/Ctrl+Shift+F`, search for a term that appears more than once, and activate a result by keyboard and mouse. The file should open, the first current-source occurrence should be selected/highlighted, and the editor should scroll it into view. If the indexed match disappeared on disk, the note should open at the start with a non-modal changed-match status.
+7. Select a tree file/folder and press `F2`. The inline rename field shows a blinking caret; Markdown note rename edits the stem only. Confirm a successful app-initiated note/folder rename preserves the open tab/document identity and rewrites expanded-folder state.
+8. Verify autosave/conflict behavior still works: edit, wait >500 ms, then make an external conflicting modification and confirm no silent overwrite occurs.
+9. Exercise Quick Open, global search, New Note/New Folder, tab close, and rename after several watcher/index updates to catch stale-model issues.
+10. Capture a new screenshot at roughly the supplied reference size for the next visual pass.
 
-1. The window has one integrated dark 48 px title/tab strip with native traffic lights over it; no second standard titlebar is visible.
-2. New Note and New Folder buttons react immediately with a short notice, create real filesystem entries, refresh the tree, select the new item, and create inside the selected folder when a folder is selected.
-3. Markdown note labels in tree/tabs hide `.md`; disk filenames retain `.md`.
-4. Normal paragraphs soft-wrap inside the centered 800 px readable column. Resize the window narrower/wider and confirm the column remains bounded.
-5. Scroll a long wrapped note continuously. The viewport should move at pixel granularity without the old periodic 32 ms repaint jerk.
-6. Inactive Markdown hides syntax markers; headings/emphasis/link/code colors follow the supplied reference. Move the caret to a line and confirm its raw source appears.
-7. Wait >500 ms after editing and verify exact on-disk bytes. Dirty external modification must produce a conflict rather than overwrite.
-8. Cmd+P Quick Open and Cmd+Shift+F full-text search work while indexing is active. Verify the status eventually reports the actual note count instead of `Indexed 0 notes` for a nonempty vault.
-9. Placeholder chrome controls show a transient `not implemented` notice instead of silently doing nothing.
+## Handbook gate audit after Iteration 2
 
-Capture a new screenshot at the same approximate window size as `docs/ui/ink-ref.png` and compare against `docs/ui/reference-v1.4.md`.
-
-## Handbook gate status after v1.4 source work
-
-- **Gate 0 — PARTIAL / native rerun required.** A prior native `cargo run` passes; delivered artifact still cannot contain the user's resolver-generated `Cargo.lock`, and v1.4 `fmt/clippy/test/deny/release-build` are not run here.
-- **Gate 1 — OPEN.** Real GPUI `EntityInputHandler`, marked-text/IME composition, candidate bounds and shaped x/y hit-testing are still missing.
-- **Gate 2 — OPEN.** `MarkdownParser`/`MarkdownTree` worker exists, but the live `DisplayMap` cache is still rebuilt from source/classification rather than consuming the current `SyntaxSnapshot` as authority.
-- **Gate 3 — PARTIAL.** The editor now uses GPUI `ListState`/`list`, variable-height wrapped rows and conditional repainting, which removes the known scroll architecture defect. The projection itself is still rebuilt O(document) after an edit, so the 5 MiB/100k-line performance gate is not yet passed.
-- **Gate 4 — PARTIAL.** Atomic expected-base save/conflict machinery and close-tab flush exist; whole-window/whole-app durable quit interception and complete external rename/delete state transitions still need completion and native real-filesystem tests.
-- **Gate 5 — PARTIAL.** Watcher + 2 s polling fallback, Nucleo Quick Open, SQLite writer/search worker, interrupt/generation suppression and incremental reindex wiring exist. The handbook 20k-vault/storm/latency run remains unverified.
-- **Gate 6 — PARTIAL.** The product shell is now materially closer to the supplied reference and create controls are wired. Rename/move/trash UI, real inline image paint, full rendered-link navigation, settings, and final IME/editor interactions remain incomplete.
+- **Gate 0 — PARTIAL / native rerun required.** Workspace/toolchain policy and committed `Cargo.lock` are present, and the source audit passes, but no Rust toolchain is available in this sandbox for `fmt/clippy/test/build/deny`.
+- **Gate 1 — OPEN.** A visible renderer caret now exists in editor/search/rename modes, but the editor still consumes `KeyDownEvent::key_char` directly. Real GPUI `EntityInputHandler`, marked-text/IME composition, candidate geometry, and shaped x/y hit-testing are still missing.
+- **Gate 2 — OPEN.** Live Preview behavior is improved, including semantic active-line styling and multi-line fenced-code reveal, but `DisplayMap` is still rebuilt from source classification rather than consuming the current immutable `MarkdownTree` syntax snapshot as authority.
+- **Gate 3 — PARTIAL.** GPUI `ListState`/`list` variable-height rendering is present and changed rows are invalidated. Projection remains O(document), scroll-anchor restoration is incomplete, and the 5 MiB/100k-line performance contract has not been run.
+- **Gate 4 — PARTIAL.** Atomic expected-base saves, conflict states, close-tab flush, external delete handling, and app-known rename identity preservation exist. Whole-app durable quit, watcher/self-operation suppression for all file mutations, and the full external rename state matrix still need completion and native filesystem tests.
+- **Gate 5 — PARTIAL.** Watcher/reconcile, polling fallback, Quick Open, background FTS, generation suppression, incremental reindex, and current-source search jump are wired. The 20k-vault/storm/latency benchmarks remain unverified.
+- **Gate 6 — PARTIAL.** Visual shell, tab close, caret, semantic reveal, fenced-code treatment, search jump, and `F2` inline rename are improved. Move/Trash/context menus, full tree interaction semantics (single-vs-double click), real inline image painting, rendered-link navigation, settings, and complete IME/editor interactions remain incomplete.
 - **Gate 7 — OPEN.** Signed/notarized package and release evidence are not produced in this iteration.
 
-The repository is therefore suitable for the **next native bootstrap iteration**, but must not yet be called handbook-complete MVP.
+The source is ready for the next **native verification** pass, but it must not be called a handbook-complete MVP yet.

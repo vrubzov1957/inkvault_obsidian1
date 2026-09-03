@@ -15,7 +15,7 @@ pub const BG_ROOT: Rgba = rgba(0x1c2127ff); // editor surface
 pub const BG_SIDEBAR: Rgba = rgba(0x181c20ff); // rail + tree surface
 pub const BG_RAIL: Rgba = rgba(0x181c20ff);
 pub const BG_TAB: Rgba = rgba(0x282c34ff); // title/tab strip
-pub const BG_TAB_INACTIVE: Rgba = rgba(0x232830ff);
+pub const BG_TAB_INACTIVE: Rgba = BG_TAB;
 pub const BG_SELECTED: Rgba = rgba(0x272b2fff); // selected tree row
 pub const BG_HOVER: Rgba = rgba(0x252a31ff);
 pub const BG_CODE: Rgba = rgba(0x282c34ff); // fenced code surface
@@ -26,3 +26,6 @@ pub const TEXT_MUTED: Rgba = rgba(0x9aa1aaff);
 pub const ACCENT: Rgba = rgba(0xff82b2ff);
 pub const LINK: Rgba = rgba(0x2f80f2ff);
 pub const CODE: Rgba = rgba(0xe5c07bff);
+
+// One family across chrome, editor, search, and overlays keeps metrics deterministic for now.
+pub const UI_FONT_FAMILY: &str = "Menlo";
