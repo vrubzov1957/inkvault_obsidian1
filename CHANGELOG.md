@@ -1,5 +1,15 @@
 # Changelog
 
+## Bootstrap GPUI compile correction pass v1.2 — 2026-09-03
+
+- Re-exported `create_note`, `create_folder`, file operations and `full_reconcile` from the public `core::vault` boundary used by the app.
+- Replaced invalid `const gpui::rgba(...)` theme initialization with a local `const fn` that constructs `gpui::Rgba` directly.
+- Corrected GPUI 0.2.2 return types for `.id(...)` interactive elements (`Stateful<Div>`), including tree/rail/action buttons.
+- Made the Quick Open result container stateful before calling `overflow_y_scroll()`.
+- Removed the unused `AppContext` import that failed the handbook `-D warnings` clippy gate.
+- Bundled the second real macOS compiler log under `docs/build/evidence/boot-fix2-macos-2026-09-03.md`.
+- Added `scripts/source-audit.sh` for non-compiler repository/source hygiene checks. It is intentionally not a substitute for `cargo check`, tests, clippy, or the handbook runtime gates.
+
 ## Bootstrap compiler correction pass — 2026-09-03
 
 - Fixed public re-exports required by `document::file_io` and vault/link consumers.

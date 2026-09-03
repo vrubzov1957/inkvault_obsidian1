@@ -19,7 +19,7 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    App, AppContext, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, KeyDownEvent, Render, SharedString,
+    App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, KeyDownEvent, Render, SharedString,
     Timer, Window, div, prelude::*, px,
 };
 use inkvault_core::{
@@ -653,7 +653,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let rows = visible_rows(&self.vault.tree, &self.vault.expanded);
         let mut list = div().id("file-tree-scroll").flex_1().overflow_y_scroll().py_2();
         for row in rows {
@@ -683,7 +683,7 @@ impl WorkspaceWindow {
         div().h_full().flex().child(rail).child(content)
     }
 
-    fn rail_button<A: gpui::Action + Clone>(&self, label: &'static str, action: A, _cx: &mut Context<Self>) -> gpui::Div {
+    fn rail_button<A: gpui::Action + Clone>(&self, label: &'static str, action: A, _cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div().id(SharedString::from(format!("rail-{label}"))).size(px(32.0)).rounded_md().flex().items_center().justify_center().text_color(TEXT_MUTED).cursor_pointer().hover(|s| s.bg(BG_HOVER).text_color(TEXT)).on_click(move |_, _, cx| cx.dispatch_action(&action)).child(label)
     }
 
@@ -744,9 +744,11 @@ impl WorkspaceWindow {
             blocks = blocks.child(line);
         }
         let body = div().id("editor-scroll").flex_1().h_full().overflow_y_scroll().bg(BG_ROOT).px(px(EDITOR_HORIZONTAL_PADDING)).child(blocks);
+        let mut root = div().flex_1().h_full().flex().flex_col();
         if matches!(document.disk.save_state, SaveState::Conflict { .. }) {
-            div().flex_1().h_full().flex().flex_col().child(self.render_conflict_banner(cx)).child(body)
-        } else { body }
+            root = root.child(self.render_conflict_banner(cx));
+        }
+        root.child(body)
     }
 
     fn render_conflict_banner(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -761,7 +763,7 @@ impl WorkspaceWindow {
 
     fn render_quick_open(&self) -> gpui::Div {
         if self.search.mode != SearchMode::QuickOpen { return div(); }
-        let mut results = div().max_h(px(480.0)).overflow_y_scroll();
+        let mut results = div().id("quick-open-results").max_h(px(480.0)).overflow_y_scroll();
         for (index, item) in self.search.quick_results.iter().take(MAX_VISIBLE_RESULTS).enumerate() {
             let selected = index == self.search.selected;
             let mut row = div().h(px(38.0)).px_3().flex().items_center().justify_between().text_size(px(13.0)).text_color(TEXT).child(item.file_name.clone()).child(div().text_color(TEXT_MUTED).text_size(px(11.0)).child(item.relative_path.0.to_string()));
@@ -812,7 +814,7 @@ impl Render for WorkspaceWindow {
     }
 }
 
-fn action_button<A: gpui::Action + Clone>(label: &'static str, action: A, _cx: &mut Context<WorkspaceWindow>) -> gpui::Div {
+fn action_button<A: gpui::Action + Clone>(label: &'static str, action: A, _cx: &mut Context<WorkspaceWindow>) -> gpui::Stateful<gpui::Div> {
     div().id(SharedString::from(format!("action-{label}"))).px_3().py_1().rounded_md().bg(BG_SELECTED).border_1().border_color(BORDER).cursor_pointer().hover(|s| s.bg(BG_HOVER)).child(label).on_click(move |_, _, cx| cx.dispatch_action(&action))
 }
 

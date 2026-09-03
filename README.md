@@ -2,7 +2,7 @@
 
 InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A vault is still an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative identity metadata only. Search indexes and other derived caches stay outside the vault.
 
-**Bootstrap status:** the repository contains the vertical product skeleton, but it is not yet "MVP complete" under the handbook gates. The latest real macOS compile failures are preserved under `docs/build/evidence/boot-fix-macos-2026-09-03.md`; their source-level fixes are applied in this revision. A fresh macOS `just check`/`just build-release` is still required before Gate 0 can be marked green. Native GPUI IME input, `MarkdownTree`-driven projection, large-note `List` virtualization, and the remaining data-safety/product-shell gates are intentionally reported as open rather than silently treated as done.
+**Bootstrap status:** the repository contains the vertical product skeleton, but it is not yet "MVP complete" under the handbook gates. Two real Apple Silicon macOS compiler passes are preserved under `docs/build/evidence/`; source-level corrections for both `boot-fix` and `boot-fix2` are applied in this revision. A fresh macOS `just check`/`just build-release` is still required before Gate 0 can be marked green. Native GPUI IME input, `MarkdownTree`-driven projection, large-note `List` virtualization, and the remaining data-safety/product-shell gates are intentionally reported as open rather than silently treated as done.
 
 ## Bootstrap vertical slice
 
@@ -34,7 +34,10 @@ just clippy
 just test
 just deny
 just build-release
+./scripts/source-audit.sh
 ```
+
+`source-audit.sh` checks source/package hygiene only. It does not prove that Rust compiles or that the GUI/runtime gates pass.
 
 See `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` for architecture and `docs/adr/0001-vault-metadata-folder.md` for the single product-driven deviation added during bootstrap.
 

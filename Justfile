@@ -20,6 +20,9 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
+audit-source:
+    ./scripts/source-audit.sh
+
 clippy:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -39,6 +42,7 @@ licenses:
     cargo about generate about.hbs > THIRD_PARTY_NOTICES.html
 
 check:
+    just audit-source
     just fmt-check
     just clippy
     just test
