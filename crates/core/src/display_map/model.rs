@@ -1,0 +1,42 @@
+use crate::{Revision, SourceOffset};
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextStyleId { Body, Heading1, Heading2, Heading3, Heading, Strong, Emphasis, Strike, Code, Link, Quote, Dim }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VisualRun {
+    Text { source: Range<SourceOffset>, text: String, style: TextStyleId },
+    Hidden { source: Range<SourceOffset> },
+    Replacement { source: Range<SourceOffset>, label: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisualBlock {
+    pub source: Range<SourceOffset>,
+    pub line_index: usize,
+    pub raw_reveal: bool,
+    pub runs: Vec<VisualRun>,
+}
+
+impl VisualBlock {
+    #[must_use]
+    pub fn visible_text(&self) -> String {
+        let mut out = String::new();
+        for run in &self.runs {
+            match run {
+                VisualRun::Text { text, .. } => out.push_str(text),
+                VisualRun::Hidden { .. } => {}
+                VisualRun::Replacement { label, .. } => out.push_str(label),
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DisplayMap {
+    pub revision: Revision,
+    pub reveal_line: usize,
+    pub blocks: Vec<VisualBlock>,
+}

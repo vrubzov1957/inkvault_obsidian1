@@ -1,0 +1,3 @@
+pub const RAIL_WIDTH: f32 = 48.0;
+pub const DEFAULT_TREE_WIDTH: f32 = 360.0;
+pub const TREE_ROW_HEIGHT: f32 = 30.0;

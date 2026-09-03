@@ -1,0 +1,9 @@
+/target/
+/fixtures/benchmark-vault/*
+!/fixtures/benchmark-vault/.gitkeep
+.DS_Store
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+THIRD_PARTY_NOTICES.html

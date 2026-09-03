@@ -1,0 +1,3 @@
+pub const EDITOR_HORIZONTAL_PADDING: f32 = 72.0;
+pub const EDITOR_TOP_PADDING: f32 = 52.0;
+pub const EDITOR_LINE_HEIGHT: f32 = 29.0;

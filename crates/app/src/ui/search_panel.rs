@@ -1,0 +1,2 @@
+pub const SEARCH_INPUT_HEIGHT: f32 = 40.0;
+pub const SEARCH_RESULT_HEIGHT: f32 = 62.0;

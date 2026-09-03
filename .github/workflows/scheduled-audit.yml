@@ -1,0 +1,54 @@
+name: Scheduled audit
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang pkg-config \
+            libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev libvulkan-dev libasound2-dev
+      - name: Install Rust 1.98.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --component clippy
+          rustup default 1.98.0
+      - name: Install policy tool
+        shell: bash
+        run: cargo install cargo-deny --version 0.20.2 --locked
+      - name: Correctness and policy
+        shell: bash
+        run: |
+          cargo test --workspace --locked
+          cargo deny check
+          cargo tree -d > cargo-tree-duplicates.txt
+      - name: Generate 20k fixture and search smoke
+        shell: bash
+        run: |
+          cargo run -p inkvault-core --release --locked --example generate_benchmark -- fixtures/benchmark-vault 20000
+          cargo run -p inkvault-search-index --release --locked --example bench_search -- fixtures/benchmark-vault > benchmark-search.txt
+          cargo run -p inkvault-core --release --locked --example bench_editor -- fixtures/benchmark-vault > benchmark-editor.txt
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: audit-${{ runner.os }}
+          path: |
+            cargo-tree-duplicates.txt
+            benchmark-search.txt
+            benchmark-editor.txt

@@ -1,0 +1,12 @@
+{
+  "productName": "InkVault",
+  "version": "0.1.0",
+  "identifier": "io.inkvault.app",
+  "formats": ["app", "dmg"],
+  "outDir": "target/packages",
+  "binariesDir": "target/release",
+  "beforePackagingCommand": "cargo build -p inkvault-app --release --locked",
+  "icons": ["crates/app/assets/icons/InkVault.icns"],
+  "binaries": [{"path": "inkvault", "main": true}],
+  "macos": {"minimumSystemVersion": "15.0"}
+}

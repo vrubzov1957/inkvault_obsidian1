@@ -1,0 +1,34 @@
+mod app_events;
+mod bootstrap;
+mod commands;
+mod diagnostics;
+mod keymap;
+mod models;
+mod platform;
+mod ui;
+
+use bootstrap::LaunchOptions;
+use gpui::{App, Application};
+use std::path::PathBuf;
+
+fn main() {
+    let mut diagnostics_enabled = false;
+    let mut clear_derived_cache = false;
+    let mut vault_path: Option<PathBuf> = None;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--diagnostics" => diagnostics_enabled = true,
+            "--clear-derived-cache" => clear_derived_cache = true,
+            value if value.starts_with('-') => {
+                eprintln!("Unknown option: {value}");
+                std::process::exit(2);
+            }
+            value => vault_path = Some(PathBuf::from(value)),
+        }
+    }
+    let _diagnostics_guard = diagnostics::init(diagnostics_enabled);
+    Application::new().run(move |cx: &mut App| {
+        keymap::bind(cx);
+        bootstrap::launch(cx, LaunchOptions { vault_path: vault_path.clone(), diagnostics: diagnostics_enabled, clear_derived_cache });
+    });
+}

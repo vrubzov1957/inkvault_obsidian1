@@ -1,0 +1,23 @@
+[package]
+name = "inkvault-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "inkvault"
+path = "src/main.rs"
+
+[dependencies]
+inkvault-core = { path = "../core" }
+inkvault-search-index = { path = "../search-index" }
+gpui.workspace = true
+async-channel.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+directories.workspace = true
+
+[lints]
+workspace = true

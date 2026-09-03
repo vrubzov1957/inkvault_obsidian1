@@ -1,0 +1,20 @@
+[package]
+name = "inkvault-search-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+inkvault-core = { path = "../core" }
+rusqlite.workspace = true
+async-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

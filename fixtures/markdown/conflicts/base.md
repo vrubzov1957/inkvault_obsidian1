@@ -1,0 +1,3 @@
+# Conflict fixture
+
+base version

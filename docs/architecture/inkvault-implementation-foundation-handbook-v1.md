@@ -1,0 +1,3940 @@
+# InkVault — Implementation Foundation Handbook v1
+
+**Дата:** 2026-09-03  
+**Статус:** proposed implementation constitution; после утверждения становится обязательной архитектурной базой bootstrap и последующей MVP-разработки  
+**Проект:** InkVault  
+**Целевая команда:** 1–2 разработчика  
+**Основная платформа MVP:** macOS Apple Silicon  
+**Build-health платформы с первого дня:** macOS / Windows / Linux  
+**Исходный authority:** `inkvault-foundation-research-v2.md`
+
+> Этот документ не является новым research pass. Он превращает принятые решения Foundation Research v2 в конкретный implementation contract. Следующая LLM или разработчик не должны заново выбирать UI framework, editor core, search engine, save model, concurrency model или repository boundaries. Если реальность противоречит этому handbook, изменение делается через ADR с измеримым основанием, а не через локальную импровизацию.
+
+---
+
+# 0. Как читать этот документ
+
+Нормативные слова:
+
+- **MUST / ОБЯЗАН** — нарушение считается архитектурным дефектом или требует ADR.
+- **MUST NOT / НЕЛЬЗЯ** — запрещённый путь без ADR.
+- **SHOULD / СЛЕДУЕТ** — default implementation; отклонение допустимо только с конкретной локальной причиной в code review.
+- **MAY / МОЖЕТ** — локальная свобода реализации, не меняющая контракт.
+
+Этот handbook фиксирует четыре уровня:
+
+1. **Product contract** — что пользователь должен получить.
+2. **Architecture contract** — какие подсистемы существуют и кто от кого зависит.
+3. **Runtime contract** — кто владеет mutable state, где выполняется blocking work, как проходят revisions/events/errors.
+4. **Bootstrap/release contract** — в каком порядке строить систему и какие проверки обязательны до перехода дальше.
+
+При конфликте источников порядок authority такой:
+
+1. этот утверждённый handbook;
+2. `inkvault-foundation-research-v2.md` как rationale/evidence;
+3. committed `Cargo.lock`, `cargo metadata`, реальные platform tests — для фактического dependency/runtime behavior;
+4. upstream documentation pinned versions;
+5. любые старые research/review документы.
+
+`Cargo.lock` может доказать, что конкретная версия/feature невозможна, но не имеет права молча менять архитектуру. В этом случае bootstrap останавливается, создаётся ADR и обновляется handbook.
+
+---
+
+# 1. Короткая архитектурная конституция
+
+InkVault — desktop-приложение на Rust вокруг обычной папки-vault. Пользовательские Markdown-файлы и изображения остаются обычными файлами. Основной UX: дерево vault слева, tabs + Markdown editor справа, Live Preview скрывает Markdown delimiters вне текущего edit context и раскрывает syntax возле caret. Производительность на больших vault и длинных notes — часть продукта, а не post-MVP optimization.
+
+## 1.1. Зафиксированный stack
+
+| Область | Решение |
+|---|---|
+| Язык/toolchain | Rust `1.98.0`, edition `2024`, committed `rust-toolchain.toml` |
+| UI | `gpui = =0.2.2` из crates.io |
+| Editor semantics | `floem-editor-core = =0.2.0` за InkVault adapter |
+| Rope | только re-export `floem_editor_core::xi_rope`, фактически `lapce-xi-rope 0.3.2`; direct rope dependency запрещена |
+| Markdown | `tree-sitter = =0.26.13`, `tree-sitter-md = =0.5.3`, feature `parser` |
+| Markdown parser API | `MarkdownParser` + `MarkdownTree`; собственный dual-parser lifecycle не пишем |
+| Live Preview | собственный `DisplayMap` / `VisualBlock` слой |
+| UTF-16 bridge | `Utf16CodeUnitsMetric` rope + rope line APIs; отдельное дублирующее UTF-16 дерево не строим |
+| Vault watcher | `notify-debouncer-full = =0.7.0`; event = hint, reconcile = truth |
+| Save | `atomic-write-file = =0.3.1` + BLAKE3 expected-base check перед commit |
+| Full-text | `rusqlite = =0.40.2`, `bundled`, SQLite FTS5 `unicode61`, BM25 |
+| Quick Open | `nucleo = =0.5.0`; MPL-2.0 dependency **разрешена** для проекта |
+| Channels | bounded `async-channel`; глобального event bus нет |
+| Async runtime | только GPUI executor + dedicated blocking threads; Tokio не используется |
+| Cache | OS cache/application-support, никогда не обязательная metadata внутри vault |
+| Packaging | `cargo-packager = 0.11.8`; `cargo-dist` в v1 handbook не используется |
+| Dependency policy | `cargo-deny 0.20.2`, `cargo-about 0.9.2`, committed lockfile |
+| Updater | отсутствует в MVP; нет background update network traffic |
+
+Rust `1.98.0` — pinned bootstrap toolchain. Toolchain bump — отдельный PR с полной CI matrix, tests и benchmark smoke.
+
+## 1.2. Остаточные research-развилки закрыты так
+
+Foundation Research v2 оставлял несколько вопросов открытыми. Для implementation они закрыты следующим образом:
+
+- **GPUI — не кандидат, а выбранный framework.** Phase 0 проверяет его пригодность. Если критический gate провален, разработка UI останавливается и нужен ADR о смене framework. Параллельной GPUI/Floem реализации нет.
+- **Reveal semantics:** raw показывается текущая logical line; если конструкция многострочная и line-only reveal ломает смысл/геометрию, raw показывается containing semantic block. Exact Obsidian element parity deferred.
+- **Nucleo:** MPL-2.0 разрешена. Quick Open строится на Nucleo, а не на временном самописном matcher.
+- **Performance envelope:** 20k notes / 500 MB text / 5 MB или 100k-line single note становится foundation benchmark baseline. Изменить baseline можно после representative corpus через ADR/benchmark note.
+- **iCloud:** best-effort ordinary folder. `NSFileCoordinator/NSFilePresenter` не входят в MVP.
+- **Non-UTF8 note paths:** не редактируются и не индексируются. Lossy path никогда не используется для write/rename identity.
+- **Symlinked Markdown notes:** не редактируются. Symlink recursion выключена.
+- **Hard-link preservation:** не гарантируется и не является MVP feature. Там, где hard-link condition надёжно обнаружена, write запрещается с diagnostic вместо silent topology change.
+- **Accessibility:** keyboard-only chrome, focus semantics и platform text input обязательны. Полноценная screen-reader semantics custom editor — hardening item, не причина строить второй UI stack до prototype evidence.
+- **Search:** raw FTS5 syntax отсутствует; query builder всегда literal-safe. Body trigram и edit-distance typo search отсутствуют.
+- **Release:** macOS arm64 — единственный обязательный публичный MVP artifact. Windows/Linux остаются compile/test targets до отдельных release passes.
+- **Delete:** пользовательская команда delete всегда отправляет entry в OS Trash/Recycle Bin. Permanent-delete fallback автоматически не выполняется.
+- **Autosave debounce:** 500 ms после последнего content edit. Explicit Save, window deactivation и close/quit делают немедленный flush.
+- **Global search debounce:** 75 ms. Quick Open обновляется на каждый input без отдельного debounce.
+
+---
+
+# 2. Product scope
+
+## 2.1. MVP — обязателен
+
+### Vault
+
+- открыть произвольную локальную папку;
+- запомнить recent/last vault;
+- показать tree folders + `.md` + локальные изображения;
+- create note/folder;
+- rename/move через команды и picker;
+- delete через OS Trash;
+- external create/change/rename/delete через watcher + reconcile;
+- `.git` и `.obsidian` не индексировать; `.obsidian` скрывать и никогда не модифицировать;
+- invalid/non-UTF8 note paths показывать как unsupported entry без write path;
+- symlink recursion не выполнять.
+
+### Editor
+
+- несколько tabs; один editor pane;
+- UTF-8 Markdown editing;
+- undo/redo;
+- grapheme-safe movement;
+- mouse + keyboard selection;
+- clipboard;
+- macOS IME, Russian input, Japanese IME, emoji/ZWJ;
+- headings;
+- bold/italic/strikethrough;
+- inline code;
+- fenced code как monospaced block без language highlighting;
+- unordered/ordered lists;
+- task lists;
+- blockquotes;
+- Markdown links;
+- basic `[[wikilink]]`;
+- local PNG/JPEG/WebP, GIF first frame;
+- source-hidden Live Preview с line/block reveal rule;
+- click/hit-test/selection/copy всегда адресуют source Markdown.
+
+### Navigation/search
+
+- Quick Open filename/path;
+- internal Markdown links;
+- `[[wikilink]]` resolution;
+- global body search;
+- BM25;
+- filename/title выше body;
+- snippets;
+- jump-to-current-source match;
+- stale search cancellation/suppression;
+- background initial/incremental indexing.
+
+### Data safety
+
+- debounced autosave;
+- atomic replace;
+- expected-base content fingerprint;
+- explicit conflict state;
+- no silent overwrite;
+- close/quit waits for durable save outcome;
+- derived index fully rebuildable.
+
+### Session/settings
+
+- theme system/light/dark;
+- font size;
+- window geometry;
+- recent vault;
+- tabs + active tab;
+- expanded folders;
+- bounded recent cursor/scroll state.
+
+## 2.2. Deferred
+
+Не строить до завершения MVP foundation и отдельного feature decision:
+
+- plugins или Obsidian plugin compatibility;
+- custom CSS/theme ecosystem;
+- graph view;
+- backlinks panel;
+- tags browser;
+- Properties/YAML editor;
+- Dataview/Templater;
+- Canvas/Excalidraw;
+- Mermaid;
+- LaTeX/MathJax;
+- PDF annotation;
+- WYSIWYG tables;
+- nested embeds/block refs polish;
+- mobile;
+- sync;
+- collaboration/CRDT;
+- encryption layer;
+- semantic/vector search;
+- body trigram by default;
+- edit-distance fuzzy body search;
+- remote image fetching;
+- raw HTML execution;
+- auto updater;
+- Mac App Store;
+- multiple vault windows;
+- multi-pane editor;
+- drag-and-drop tree polish;
+- dozens of code highlighters;
+- exact element-level Obsidian reveal parity;
+- full non-UTF8 editable paths;
+- symlink/hard-link preserving edits;
+- first-class iCloud coordination;
+- crash-recovery journal of unsaved note bodies.
+
+## 2.3. Explicit non-goals
+
+Это не «когда-нибудь возможно», а то, под что нельзя усложнять MVP foundation:
+
+- web runtime / DOM / Electron / Tauri fallback;
+- встроенный browser engine;
+- network required for normal usage;
+- telemetry by default;
+- custom Markdown storage format;
+- database as source of truth for notes;
+- server/backend;
+- second generic async runtime;
+- second full-text search engine;
+- copy/fork Zed editor application code;
+- fork `tree-sitter-markdown` grammar ради wikilinks;
+- собственная implementation cursor/undo/selection при наличии editor core;
+- whole-document layout на интерактивном path.
+
+---
+
+# 3. Performance contract
+
+## 3.1. Reference corpus
+
+Reference Mac:
+
+- Apple Silicon M2-class;
+- 16 GB RAM;
+- local SSD;
+- current supported macOS;
+- `--release` build.
+
+Vault fixture:
+
+- 20,000 Markdown files;
+- 5,000 local images;
+- ~500 MB Markdown text;
+- nested directories;
+- ASCII/Cyrillic/CJK/emoji names/content.
+
+Large note:
+
+- 5 MB source **или** 100,000 logical lines;
+- lists, headings, links, images, fenced code.
+
+## 3.2. Interactive budgets
+
+- UI thread MUST NOT perform blocking filesystem, SQLite, initial full parse, image decode or full-vault scan.
+- p95 InkVault CPU work directly in normal key-event handling: **≤ 4 ms**.
+- interactive path MUST NOT create recurring foreground tasks > **8 ms** on large-note fixture.
+- Quick Open first results: **p95 < 20 ms** after corpus loaded.
+- Global FTS first 50 results: **p95 < 60 ms** on warm index, excluding 75 ms input debounce.
+- switch to an already-open tab: next available frame.
+- small warm note to editable state: **p95 < 50 ms** after bytes are available from disk worker.
+- scroll MUST NOT trigger layout/shaping of the full document.
+- initial scan/index MUST keep editor usable.
+
+Shared GitHub runners do not enforce hard p95 latency. They run correctness + coarse throughput smoke. Strict latency is measured on the reference/local benchmark host.
+
+## 3.3. Pathological block guard
+
+A single Markdown semantic block must not become an accidental whole-document work unit.
+
+Layout projection splits large blocks into **layout units** at line boundaries. A layout unit ends at the first reached limit:
+
+- 256 source lines; or
+- 32 KiB source bytes.
+
+Semantic block identity is retained separately, so fences/lists/reveal semantics remain known. Rendering/layout works on units. This rule applies especially to huge code fences and huge paragraphs.
+
+Changing these limits is performance tuning and does not require ADR unless it changes semantics.
+
+---
+
+# 4. Dependency and toolchain policy
+
+## 4.1. Foundation-critical dependencies
+
+Root workspace MUST pin exactly:
+
+```toml
+[workspace]
+members = [
+    "crates/app",
+    "crates/core",
+    "crates/search-index",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98.0"
+
+[workspace.dependencies]
+gpui = "=0.2.2"
+floem-editor-core = "=0.2.0"
+tree-sitter = "=0.26.13"
+tree-sitter-md = { version = "=0.5.3", features = ["parser"] }
+rusqlite = { version = "=0.40.2", features = ["bundled"] }
+notify-debouncer-full = "=0.7.0"
+atomic-write-file = "=0.3.1"
+nucleo = "=0.5.0"
+```
+
+There MUST NOT be a direct `lapce-xi-rope` dependency. Rope types are referenced only through `floem_editor_core::xi_rope` inside the editor adapter.
+
+## 4.2. Utility dependencies explicitly allowed
+
+Use these instead of reimplementing generic plumbing:
+
+```toml
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tracing-appender = "0.2"
+async-channel = "2"
+camino = "1"
+blake3 = "1"
+directories = "6"
+fs2 = "0.4"
+trash = "5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+regex = "1"
+```
+
+Dev/test:
+
+```toml
+tempfile = "3"
+proptest = "1"
+```
+
+Utility crates use a normal compatible major range plus committed `Cargo.lock`; they are not architectural pins. Adding a new utility dependency still requires a concrete reason and `cargo deny check`, but not an ADR unless it changes architecture/runtime/license policy.
+
+## 4.3. License policy
+
+Allowed dependency licenses by default:
+
+- MIT;
+- Apache-2.0;
+- BSD-2-Clause/BSD-3-Clause;
+- ISC;
+- Zlib;
+- Unicode licenses;
+- MPL-2.0.
+
+GPL/AGPL/SSPL/copyleft licenses outside the approved MPL-2.0 exception fail CI until an explicit ADR + legal/product decision.
+
+Nucleo MPL-2.0 is an approved dependency.
+
+The final license of InkVault itself is a business/legal decision and is outside this handbook. It must not be inferred from dependency licenses.
+
+## 4.4. Tool versions
+
+Bootstrap developer tools:
+
+- Rust `1.98.0`;
+- `cargo-deny 0.20.2`;
+- `cargo-packager 0.11.8`;
+- `cargo-about 0.9.2`;
+- `just 1.57.0` installed by developer environment.
+
+`Cargo.lock` is committed for the application workspace.
+
+---
+
+# 5. Repository tree and subsystem boundaries
+
+The starting physical layout is deliberately small. Do not split the core into 8–12 crates because the logical modules are numerous.
+
+```text
+inkvault/
+├─ Cargo.toml
+├─ Cargo.lock
+├─ rust-toolchain.toml
+├─ deny.toml
+├─ about.toml
+├─ about.hbs
+├─ Justfile
+├─ README.md
+├─ CHANGELOG.md
+├─ packager.json
+├─ .gitignore
+│
+├─ crates/
+│  ├─ app/
+│  │  ├─ Cargo.toml
+│  │  ├─ assets/
+│  │  │  ├─ icons/
+│  │  │  └─ fonts/               # only if we ship fonts later; empty initially
+│  │  └─ src/
+│  │     ├─ main.rs
+│  │     ├─ bootstrap.rs
+│  │     ├─ commands.rs
+│  │     ├─ keymap.rs
+│  │     ├─ app_events.rs
+│  │     ├─ models/
+│  │     │  ├─ mod.rs
+│  │     │  ├─ app_model.rs
+│  │     │  ├─ vault_model.rs
+│  │     │  ├─ editor_view_state.rs
+│  │     │  └─ search_state.rs
+│  │     ├─ ui/
+│  │     │  ├─ mod.rs
+│  │     │  ├─ window.rs
+│  │     │  ├─ shell.rs
+│  │     │  ├─ sidebar.rs
+│  │     │  ├─ file_tree.rs
+│  │     │  ├─ tab_bar.rs
+│  │     │  ├─ editor.rs
+│  │     │  ├─ editor_block.rs
+│  │     │  ├─ quick_open.rs
+│  │     │  ├─ search_panel.rs
+│  │     │  ├─ conflict_banner.rs
+│  │     │  └─ status_bar.rs
+│  │     ├─ platform/
+│  │     │  ├─ mod.rs
+│  │     │  ├─ paths.rs
+│  │     │  ├─ macos.rs
+│  │     │  ├─ windows.rs
+│  │     │  └─ linux.rs
+│  │     └─ diagnostics.rs
+│  │
+│  ├─ core/
+│  │  ├─ Cargo.toml
+│  │  ├─ src/
+│  │  │  ├─ lib.rs
+│  │  │  ├─ ids.rs
+│  │  │  ├─ errors.rs
+│  │  │  ├─ paths.rs
+│  │  │  ├─ document/
+│  │  │  │  ├─ mod.rs
+│  │  │  │  ├─ model.rs
+│  │  │  │  ├─ encoding.rs
+│  │  │  │  ├─ editor_adapter.rs
+│  │  │  │  ├─ coordinates.rs
+│  │  │  │  └─ snapshot.rs
+│  │  │  ├─ markdown/
+│  │  │  │  ├─ mod.rs
+│  │  │  │  ├─ worker.rs
+│  │  │  │  ├─ syntax.rs
+│  │  │  │  ├─ projection.rs
+│  │  │  │  └─ wikilink.rs
+│  │  │  ├─ display_map/
+│  │  │  │  ├─ mod.rs
+│  │  │  │  ├─ model.rs
+│  │  │  │  ├─ builder.rs
+│  │  │  │  ├─ hit_test.rs
+│  │  │  │  └─ cache.rs
+│  │  │  ├─ vault/
+│  │  │  │  ├─ mod.rs
+│  │  │  │  ├─ model.rs
+│  │  │  │  ├─ scan.rs
+│  │  │  │  ├─ reconcile.rs
+│  │  │  │  ├─ watcher.rs
+│  │  │  │  ├─ operations.rs
+│  │  │  │  └─ lock.rs
+│  │  │  ├─ save/
+│  │  │  │  ├─ mod.rs
+│  │  │  │  ├─ state.rs
+│  │  │  │  ├─ fingerprint.rs
+│  │  │  │  └─ worker.rs
+│  │  │  ├─ quick_open.rs
+│  │  │  ├─ links.rs
+│  │  │  └─ session.rs
+│  │  ├─ tests/
+│  │  │  ├─ editor_properties.rs
+│  │  │  ├─ display_map_golden.rs
+│  │  │  ├─ vault_integration.rs
+│  │  │  ├─ save_races.rs
+│  │  │  └─ encoding.rs
+│  │  └─ examples/
+│  │     ├─ generate_benchmark.rs
+│  │     └─ bench_editor.rs
+│  │
+│  └─ search-index/
+│     ├─ Cargo.toml
+│     ├─ src/
+│     │  ├─ lib.rs
+│     │  ├─ model.rs
+│     │  ├─ schema.rs
+│     │  ├─ query.rs
+│     │  ├─ writer.rs
+│     │  ├─ reader.rs
+│     │  ├─ rebuild.rs
+│     │  └─ error.rs
+│     ├─ tests/
+│     │  ├─ index_lifecycle.rs
+│     │  ├─ query_builder.rs
+│     │  ├─ cancellation.rs
+│     │  └─ ranking.rs
+│     └─ examples/
+│        └─ bench_search.rs
+│
+├─ fixtures/
+│  ├─ markdown/
+│  │  ├─ basic/
+│  │  ├─ unicode/
+│  │  ├─ reveal/
+│  │  ├─ conflicts/
+│  │  └─ malformed/
+│  └─ benchmark-vault/          # generated or gitignored large fixture
+│
+├─ benches/
+│  ├─ README.md
+│  └─ baselines/
+│     └─ macos-m2-foundation.json
+│
+├─ docs/
+│  ├─ architecture/
+│  │  ├─ inkvault-foundation-research-v2.md
+│  │  └─ inkvault-implementation-foundation-handbook-v1.md
+│  ├─ adr/
+│  │  ├─ README.md
+│  │  └─ 0000-template.md
+│  └─ release/
+│     └─ macos-release-checklist.md
+│
+└─ .github/
+   └─ workflows/
+      ├─ ci.yml
+      ├─ scheduled-audit.yml
+      └─ release-macos.yml
+```
+
+## 5.1. Dependency direction
+
+```text
+                app
+          GPUI / platform UI
+             /        \
+            v          v
+          core  <--- search-index
+       no GPUI      no GPUI
+```
+
+Rules:
+
+- `app` depends on `core` and `search-index`.
+- `search-index` depends only on small public IDs/DTOs from `core`, never on app.
+- `core` MUST NOT depend on `search-index` or GPUI.
+- Only `app` imports `gpui`.
+- Only `core::document::editor_adapter` imports the direct `floem-editor-core` API.
+- Only `core::markdown` imports tree-sitter/tree-sitter-md APIs.
+- Only `search-index` imports rusqlite.
+- `app` MUST NOT execute SQL.
+- UI modules MUST NOT call `std::fs` for note/vault operations.
+
+## 5.2. Why no more crates
+
+Logical boundaries remain modules until one of these is true:
+
+- a module has an independently stable public interface used by multiple crates;
+- its dependency/license graph needs isolation;
+- compile-time or test isolation is measurably useful;
+- circular pressure appears because a real boundary exists.
+
+Splitting a module into a crate solely to make a diagram look cleaner is prohibited without a concrete maintenance benefit.
+
+---
+
+# 6. Bootstrap sequence
+
+Bootstrap is deliberately risk-first. Do not begin with visual polish or file-tree context menus.
+
+## Stage 0 — workspace, lockfile, dependency truth
+
+Create:
+
+- workspace tree above;
+- `rust-toolchain.toml` pinned to `1.98.0` with `rustfmt` and `clippy`;
+- root dependencies;
+- `Cargo.lock`;
+- `deny.toml`;
+- minimal `Justfile`;
+- CI compile matrix.
+
+Run and store successful results in the bootstrap PR description:
+
+```text
+cargo metadata --format-version 1
+cargo tree -d
+cargo deny check
+cargo build --workspace --release
+```
+
+Stage fails if:
+
+- GPUI/editor-core pins do not resolve;
+- a second incompatible rope enters editor contracts;
+- GPL/AGPL/unknown git source appears;
+- macOS release build does not compile;
+- Windows/Linux compile job cannot be made green without architecture changes.
+
+Do not continue by silently changing critical versions.
+
+## Stage 1 — GPUI shell and command/focus skeleton
+
+Implement only:
+
+- one window;
+- sidebar region;
+- tab strip region;
+- editor region placeholder;
+- status region;
+- global actions/commands;
+- focus routing;
+- platform keymap;
+- theme tokens.
+
+No vault scanning yet.
+
+Pass:
+
+- app launches repeatedly;
+- focus can move sidebar ↔ editor placeholder;
+- shortcuts dispatch without global mutable locks;
+- macOS window/frame behavior is stable.
+
+## Stage 2 — editor semantics + coordinate bridge
+
+Implement:
+
+- `EditorDocument` adapter around `floem-editor-core`;
+- `SourceOffset`, `Revision`, selection/cursor wrappers;
+- UTF-8 byte ↔ UTF-16 mapping using xi-rope metric;
+- byte ↔ tree-sitter point mapping using rope line methods;
+- GPUI `InputHandler` adapter;
+- composition transaction grouping;
+- Unicode fixtures.
+
+Pass:
+
+- ASCII, Cyrillic, emoji/ZWJ and Japanese IME edit correctly;
+- undo/redo after IME returns exact prior source;
+- no linear-from-document-start UTF-16 conversion exists;
+- no direct rope type leaks into app UI API.
+
+If GPUI cannot provide correct IME/candidate geometry without building an OS-specific input subsystem, stop and write a framework ADR. Do not maintain a secret custom Cocoa/Win32 text stack beside GPUI.
+
+## Stage 3 — Markdown parser + DisplayMap
+
+Implement:
+
+- `MarkdownWorker`;
+- incremental revision protocol;
+- `MarkdownTree` snapshot;
+- wikilink overlay scanner;
+- `VisualRun`, `VisualBlock`, `DisplayMap`;
+- source→visual and visual→source mapping;
+- reveal rule;
+- golden fixtures.
+
+Pass:
+
+- current line/block reveals raw source deterministically;
+- hidden markers never change source;
+- mouse hit-testing maps to valid UTF-8 source boundaries;
+- selection across hidden markers copies source text;
+- stale parse result never becomes current syntax.
+
+## Stage 4 — virtualized large-note editor
+
+Implement:
+
+- layout-unit splitting;
+- GPUI variable-height `List`;
+- visible + overscan projection/layout;
+- scroll anchoring;
+- block height invalidation via list state update;
+- raw fallback for syntax-lag edited regions.
+
+Pass on 5 MB/100k fixture:
+
+- opening does not shape/layout the full document;
+- scroll remains bounded;
+- caret movement does not invalidate all blocks;
+- reveal height changes do not produce pathological scroll jumps;
+- interactive p95 budget is near/inside contract.
+
+A custom prefix-height tree is not written in this stage. If GPUI List demonstrably cannot meet editor hit-testing/scroll requirements, that replacement requires a focused ADR with benchmark traces.
+
+## Stage 5 — save race + durable document state
+
+Before full vault UI, implement:
+
+- UTF-8/BOM/line-ending load;
+- BLAKE3 raw-byte base fingerprint;
+- `SaveWorker`;
+- atomic replacement;
+- base precondition;
+- self-write fingerprint;
+- Dirty/Saving/Conflict/Error/Missing state;
+- close flush;
+- delayed-watcher/external-writer race test.
+
+Pass:
+
+- no tested external change can be silently overwritten by normal autosave;
+- save failure never clears dirty state;
+- edit during save produces Dirty on success of older revision;
+- symlink target is rejected before save.
+
+## Stage 6 — vault model, scan, watcher, file operations
+
+Implement:
+
+- vault lock;
+- background scan;
+- tree snapshot;
+- create/rename/move/trash;
+- watcher/debounce;
+- reconcile;
+- open clean/dirty external rename/delete transitions.
+
+Pass:
+
+- 20k tree can appear progressively;
+- UI remains responsive during scan;
+- missed/noisy events converge to actual filesystem state;
+- app-initiated file operations do not create false conflict loops.
+
+## Stage 7 — search and Quick Open
+
+Implement:
+
+- Nucleo Quick Open;
+- SQLite schema v1;
+- cache owner lock;
+- writer thread;
+- search thread + externally held InterruptHandle;
+- literal FTS query builder;
+- initial/incremental index;
+- snippets;
+- current-source jump resolution.
+
+Pass:
+
+- Quick Open p95 <20 ms on reference corpus;
+- warm FTS first 50 p95 <60 ms excluding debounce;
+- typing a new query interrupts old long query when possible;
+- stale generations cannot publish;
+- corrupt/schema-mismatch DB rebuilds without user-data loss.
+
+## Stage 8 — product shell
+
+Only now build polished product loop:
+
+- real sidebar;
+- tabs;
+- tree commands;
+- Quick Open overlay;
+- Search sidebar;
+- conflict/error banners;
+- local images;
+- link navigation;
+- settings/session.
+
+## Stage 9 — diagnostics, benchmarks, hardening
+
+Add:
+
+- structured logs;
+- slow-operation spans;
+- manual diagnostics summary;
+- benchmark baselines;
+- event storm tests;
+- accessibility/focus smoke;
+- corruption/rebuild tests.
+
+## Stage 10 — macOS release pipeline
+
+Add:
+
+- icon/bundle metadata;
+- `cargo-packager` config;
+- Developer ID signing;
+- notarization;
+- DMG;
+- third-party notices;
+- release GitHub Action;
+- SHA-256 checksum.
+
+No auto-updater code is added.
+
+---
+# 7. Core domain types and contracts
+
+The examples below are normative shape, not a demand to preserve every field name forever. The important part is ownership, identity, state transitions and type separation.
+
+## 7.1. Strong IDs and coordinates
+
+Do not pass raw `usize`/`u64` for unrelated concepts through public module boundaries.
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VaultId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileId(pub u64);       // stable for one tracked vault session
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DocumentId(pub u64);   // stable while document object is tracked
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Revision(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceOffset(pub usize); // UTF-8 bytes
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Utf16Offset(pub usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextPoint {
+    pub row: usize,         // zero-based
+    pub byte_column: usize, // byte offset from line start
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QueryGeneration(pub u64);
+```
+
+Rules:
+
+- `SourceOffset` is the canonical editor coordinate.
+- `Utf16Offset` is only an adapter for platform input.
+- `TextPoint` exists for tree-sitter edit coordinates.
+- `FileId` is not a path.
+- `DocumentId` is not SQLite `rowid`.
+- SQLite row IDs stay inside search-index DTOs.
+
+## 7.2. Paths
+
+Filesystem boundary accepts native `PathBuf`. Once a Markdown file is accepted as writable/indexable, its relative path is UTF-8 and represented explicitly:
+
+```rust
+use camino::Utf8PathBuf;
+use std::path::PathBuf;
+
+pub struct VaultRoot {
+    pub native: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VaultRelativePath(pub Utf8PathBuf);
+
+pub struct TrackedFile {
+    pub id: FileId,
+    pub relative_path: VaultRelativePath,
+    pub kind: VaultEntryKind,
+}
+```
+
+Conversion policy:
+
+1. scanner receives native `PathBuf`;
+2. derive relative native path against vault root;
+3. if a note/image relative path cannot round-trip UTF-8, create an `UnsupportedEntry` for UI diagnostics;
+4. never call `to_string_lossy()` and then use that result in write/rename/index identity;
+5. UI display for unsupported entries may be lossy, but operations are disabled.
+
+Vault root itself remains native `PathBuf` so opening a vault does not require pretending every platform root path is Unicode.
+
+## 7.3. Document model
+
+```rust
+pub struct Document {
+    pub id: DocumentId,
+    pub file_id: FileId,
+    pub path: VaultRelativePath,
+    pub editor: EditorDocument,
+    pub encoding: EncodingMeta,
+    pub disk: DiskState,
+    pub syntax: SyntaxState,
+}
+
+pub struct EncodingMeta {
+    pub had_utf8_bom: bool,
+    pub preferred_line_ending: LineEnding,
+}
+
+pub enum LineEnding {
+    Lf,
+    CrLf,
+}
+```
+
+`Document` mutable state belongs to the foreground/app model. It is not placed behind a global `Arc<RwLock<Document>>`.
+
+Background work receives immutable snapshots:
+
+```rust
+#[derive(Clone)]
+pub struct DocumentSnapshot {
+    pub document_id: DocumentId,
+    pub file_id: FileId,
+    pub path: VaultRelativePath,
+    pub revision: Revision,
+    pub text: floem_editor_core::xi_rope::Rope,
+    pub encoding: EncodingMeta,
+    pub expected_base: Option<ContentFingerprint>,
+}
+```
+
+The rope clone is used as a persistent immutable snapshot. No background task receives a mutable editor object.
+
+## 7.4. Editor adapter
+
+Only `core::document::editor_adapter` knows Floem editor-core concrete types.
+
+Public surface should be narrow:
+
+```rust
+pub struct EditorDocument { /* upstream types private */ }
+
+pub enum EditOrigin {
+    Keyboard,
+    Paste,
+    Cut,
+    Command,
+    TaskCheckbox,
+    ImeComposition,
+    ImeCommit,
+    ExternalReload,
+}
+
+pub struct EditOutcome {
+    pub before: Revision,
+    pub after: Revision,
+    pub delta: TextEditDelta,
+}
+
+pub struct TextEditDelta {
+    pub old_range: std::ops::Range<SourceOffset>,
+    pub new_range: std::ops::Range<SourceOffset>,
+    pub start_point: TextPoint,
+    pub old_end_point: TextPoint,
+    pub new_end_point: TextPoint,
+}
+
+impl EditorDocument {
+    pub fn revision(&self) -> Revision;
+    pub fn snapshot(&self) -> floem_editor_core::xi_rope::Rope;
+    pub fn apply_edit(&mut self, cmd: EditorCommand, origin: EditOrigin) -> EditOutcome;
+    pub fn undo(&mut self) -> Option<EditOutcome>;
+    pub fn redo(&mut self) -> Option<EditOutcome>;
+    pub fn selection(&self) -> SourceSelection;
+    pub fn set_selection(&mut self, selection: SourceSelection);
+}
+```
+
+No app module may import `floem_editor_core::{Buffer, Cursor, Selection, ...}` directly.
+
+## 7.5. CoordinateMapper
+
+Do **not** build a second interval/Fenwick tree for UTF-16 unless the rope metric is proven unusable in the pinned editor-core version.
+
+The default implementation uses the rope's own metrics:
+
+- UTF-8 byte → UTF-16 code-unit offset: `Utf16CodeUnitsMetric` conversion;
+- UTF-16 code-unit offset → byte offset: `Utf16CodeUnitsMetric` conversion with boundary validation;
+- byte offset → row: rope line metric / line lookup;
+- row → byte offset: rope line-start lookup;
+- tree-sitter byte column = `byte_offset - line_start_byte`.
+
+```rust
+pub struct CoordinateMapper;
+
+pub enum Affinity {
+    Before,
+    After,
+}
+
+impl CoordinateMapper {
+    pub fn byte_to_utf16(rope: &Rope, offset: SourceOffset) -> Utf16Offset;
+
+    pub fn utf16_to_byte(
+        rope: &Rope,
+        offset: Utf16Offset,
+        affinity: Affinity,
+    ) -> SourceOffset;
+
+    pub fn byte_to_point(rope: &Rope, offset: SourceOffset) -> TextPoint;
+}
+```
+
+Every returned byte offset MUST be a valid UTF-8 boundary. Invalid platform offsets are clamped deterministically according to affinity; they are not allowed to panic the editor.
+
+This implementation choice removes a duplicate coordinate index and therefore a whole synchronization problem from the codebase.
+
+## 7.6. Encoding behavior
+
+Opening a note:
+
+1. read raw bytes on VaultWorker;
+2. compute BLAKE3 over **exact raw bytes**;
+3. detect UTF-8 BOM `EF BB BF`;
+4. strip BOM only for the in-memory editor buffer;
+5. validate remaining bytes as UTF-8;
+6. invalid UTF-8 → `UnsupportedEncoding`, no editable buffer;
+7. detect preferred newline:
+   - first encountered newline is `CRLF` → `CrLf`;
+   - first encountered newline is `LF` → `Lf`;
+   - no newline → `Lf`;
+8. existing mixed line endings remain in source;
+9. newly inserted newline uses `preferred_line_ending`;
+10. final newline is never added/removed implicitly.
+
+Saving serializes current rope exactly, prepending UTF-8 BOM only when `had_utf8_bom == true`.
+
+New notes:
+
+- UTF-8 without BOM;
+- LF line endings on every platform;
+- empty file initially.
+
+The deliberate cross-platform LF default avoids silently changing repository line endings based on the machine that created a note.
+
+---
+
+# 8. Markdown syntax and Live Preview contracts
+
+## 8.1. SyntaxState
+
+```rust
+use std::sync::Arc;
+use tree_sitter_md::MarkdownTree;
+
+pub struct SyntaxState {
+    pub current: Option<SyntaxSnapshot>,
+    pub pending_edits: Vec<RevisionedInputEdit>,
+    pub parse_in_flight: Option<Revision>,
+}
+
+#[derive(Clone)]
+pub struct SyntaxSnapshot {
+    pub revision: Revision,
+    pub tree: Arc<MarkdownTree>,
+}
+
+pub struct RevisionedInputEdit {
+    pub from: Revision,
+    pub to: Revision,
+    pub edit: tree_sitter::InputEdit,
+}
+```
+
+`MarkdownTree` is cloneable and Send/Sync in the pinned `tree-sitter-md 0.5.3`, so returning an immutable tree snapshot across a worker boundary is the chosen implementation.
+
+`MarkdownParser` itself lives in `MarkdownWorker`; app/UI never owns it.
+
+## 8.2. Incremental parse protocol
+
+Every content edit:
+
+1. mutate `EditorDocument` on foreground;
+2. construct `TextEditDelta`;
+3. convert it to tree-sitter `InputEdit`;
+4. append revisioned edit to `SyntaxState.pending_edits`;
+5. invalidate affected visual units immediately;
+6. if no parse is in flight, send `ParseRequest`.
+
+```rust
+pub struct ParseRequest {
+    pub document_id: DocumentId,
+    pub target_revision: Revision,
+    pub text: Rope,
+    pub base: Option<SyntaxSnapshot>,
+    pub edits: Vec<RevisionedInputEdit>,
+}
+
+pub struct ParseResult {
+    pub document_id: DocumentId,
+    pub revision: Revision,
+    pub tree: Arc<MarkdownTree>,
+}
+```
+
+Worker algorithm:
+
+1. clone base tree when present;
+2. apply edits in exact revision order using `MarkdownTree::edit`;
+3. parse new rope using `MarkdownParser` and edited old tree;
+4. return result.
+
+Foreground apply:
+
+- result revision < current syntax revision → drop;
+- result revision ≥ current syntax revision → install as latest syntax base;
+- remove pending edits up to result revision;
+- if document revision > result revision, immediately schedule next parse from installed base using remaining edits;
+- if pending edit list exceeds **64 edits** or total inserted/deleted span exceeds **64 KiB** before a parser catches up, discard incremental edit list and schedule a fresh full parse for current snapshot.
+
+Physical parse cancellation is not required. Revision suppression is correctness.
+
+## 8.3. Syntax lag behavior
+
+Typing must not wait for parser completion.
+
+While `document.revision > syntax.current.revision`:
+
+- any layout unit intersecting pending edited ranges renders raw source text;
+- unaffected visible units may keep using previous syntax snapshot;
+- caret/selection always use current source buffer;
+- when syntax catches up, only affected units rebuild projection.
+
+This avoids visual corruption from applying stale syntax to newly edited bytes.
+
+## 8.4. DisplayMap
+
+Normative types:
+
+```rust
+pub type VisualObjectId = u64;
+
+pub enum VisualRun {
+    Text {
+        source: std::ops::Range<SourceOffset>,
+        style: TextStyleId,
+    },
+    Hidden {
+        source: std::ops::Range<SourceOffset>,
+    },
+    Replacement {
+        source: std::ops::Range<SourceOffset>,
+        object: VisualObject,
+    },
+    Break,
+}
+
+pub enum VisualObject {
+    LocalImage(ImageRef),
+    TaskCheckbox { checked: bool },
+}
+
+pub struct VisualBlock {
+    pub source: std::ops::Range<SourceOffset>,
+    pub semantic_block: SemanticBlockId,
+    pub chunk_index: u32,
+    pub runs: Vec<VisualRun>,
+    pub estimated_height: f32,
+}
+```
+
+DisplayMap MUST answer:
+
+```rust
+source_to_visual(source_offset, affinity) -> VisualCaret
+visual_to_source(x, y, affinity) -> SourceOffset
+selection_rects(source_range) -> SmallVec<Rect>
+```
+
+The exact rect/container type remains app-local. Core returns geometry-neutral mapping information; GPUI coordinates are not introduced into `core`.
+
+## 8.5. Hidden delimiter rules
+
+When a syntactic element is formatted and not revealed, hide only known delimiters, never arbitrary bytes based on regex alone.
+
+MVP hidden syntax:
+
+- heading prefix `# `;
+- emphasis/strong delimiters;
+- strike delimiters;
+- inline-code backticks;
+- Markdown link brackets/URL part as defined by projection;
+- task source marker replaced by checkbox object;
+- local image Markdown syntax replaced by image object;
+- list marker may be visually styled/replaced but remains source-addressable;
+- fenced code opening/closing fences may be styled but code content remains raw monospaced text.
+
+Raw HTML stays source text. It is never interpreted as UI.
+
+## 8.6. Reveal rule
+
+The primary caret determines `RevealRegion`:
+
+```rust
+pub enum RevealRegion {
+    Line { source: Range<SourceOffset> },
+    SemanticBlock { source: Range<SourceOffset> },
+}
+```
+
+Default:
+
+- inline formatting, heading, ordinary paragraph/list line → current logical line raw;
+- multi-line construct whose delimiters/state span lines and line-only raw would produce ambiguous mapping → semantic block raw;
+- multi-line selection → all intersecting editing units expose source enough for deterministic selection; do not reveal unrelated document regions.
+
+Caret movement normally invalidates old and new reveal units only.
+
+## 8.7. Wikilink overlay
+
+Do not fork grammar.
+
+`core::markdown::wikilink` scans text ranges that tree-sitter classifies as ordinary inline text and recognizes:
+
+```text
+[[target]]
+[[target|alias]]
+[[target#heading]]
+![[image.png]]
+```
+
+MVP navigation resolves file targets. Heading suffix may be parsed/stored but heading-level jump beyond direct file open can remain deferred unless trivial.
+
+Overlay scanner requirements:
+
+- linear in scanned range;
+- no catastrophic regex;
+- no parsing inside fenced/inline code regions;
+- source ranges always byte-exact;
+- property/fuzz tests for malformed brackets.
+
+## 8.8. Tree-sitter authority boundary
+
+Tree-sitter is a presentation/editing hint source only.
+
+It MUST NOT be used to:
+
+- normalize Markdown;
+- rewrite a document on load/save;
+- migrate syntax;
+- serialize AST back to source;
+- decide that user bytes are invalid and delete them.
+
+The rope/source bytes remain authority.
+
+---
+
+# 9. Viewport and rendering foundation
+
+## 9.1. GPUI List is the mandatory first implementation
+
+Editor document presentation uses GPUI variable-height `List`.
+
+List item = `LayoutUnit`, not necessarily semantic Markdown block or physical source line.
+
+```rust
+pub struct LayoutUnit {
+    pub semantic_block: SemanticBlockId,
+    pub chunk_index: u32,
+    pub source: Range<SourceOffset>,
+    pub estimated_height: f32,
+}
+```
+
+Large semantic blocks are chunked by the limits in §3.3.
+
+## 9.2. Visible work only
+
+At any frame the editor may build/shape:
+
+- visible layout units;
+- approximately 1.5 viewport heights of overscan above and below;
+- old/new reveal units even if just outside viewport when needed to maintain scroll anchor.
+
+It MUST NOT materialize all GPUI text runs for the whole note.
+
+## 9.3. Height invalidation
+
+A layout-unit height can change because of:
+
+- reveal on/off;
+- width change;
+- font/theme metrics;
+- image decode;
+- source edit;
+- syntax update.
+
+When a known item changes height, update GPUI list state through its item-change contract (`splice`/`reset` as appropriate). Do not mutate an invisible cache and hope scrolling fixes itself.
+
+## 9.4. Scroll anchoring
+
+Before an operation that can reflow heights near viewport, capture:
+
+```text
+anchor = (top_visible_source_offset, y_offset_inside_unit)
+```
+
+After list update, resolve source offset to new unit and restore visual position. This is the canonical anti-jump strategy.
+
+Pixel scroll position alone is not stable across Live Preview reflow.
+
+## 9.5. Width/theme invalidation
+
+- editor width change increments `LayoutMetricsVersion`;
+- font family/size change increments same version;
+- projection syntax does not need rebuild solely for color/theme;
+- shaped text/layout cache does need rebuild for font/width changes;
+- offscreen units stay estimated until they approach viewport.
+
+## 9.6. Images
+
+Supported MVP formats:
+
+- PNG;
+- JPEG;
+- WebP;
+- GIF first frame.
+
+SVG is deferred.
+
+Image source resolution:
+
+1. resolve link relative to note directory;
+2. lexical normalize;
+3. canonicalize existing target where possible;
+4. verify canonical target remains inside canonical vault root;
+5. reject remote URL and outside-vault target;
+6. decode off foreground path;
+7. enforce maximum decoded dimension **8192×8192** and maximum decoded allocation **64 MiB per image**;
+8. oversized/failed decode → placeholder, editor continues.
+
+App-local decoded cache:
+
+- key: canonical native path + `(size, modified time)`;
+- soft cap: **128 MiB** decoded memory;
+- eviction: least-recently-used by monotonic access tick; simple map scan is acceptable because cache cardinality is small;
+- image completion invalidates only the corresponding layout unit.
+
+Remote image syntax displays a blocked/remote placeholder; no HTTP request is made.
+
+---
+
+# 10. Vault model
+
+## 10.1. Entry types
+
+```rust
+pub enum VaultEntryKind {
+    Folder,
+    Markdown,
+    Image(ImageKind),
+    Unsupported,
+}
+
+pub struct VaultNode {
+    pub id: FileId,
+    pub parent: Option<FileId>,
+    pub name: String,
+    pub relative_path: Option<VaultRelativePath>,
+    pub kind: VaultEntryKind,
+    pub flags: VaultNodeFlags,
+}
+
+pub struct VaultTreeSnapshot {
+    pub version: u64,
+    pub nodes: Arc<[VaultNode]>,
+    pub root_children: Arc<[FileId]>,
+}
+```
+
+Unsupported native entries can have no writable `VaultRelativePath` and carry a diagnostic display name separately.
+
+## 10.2. Included files
+
+MVP recognizes case-insensitively:
+
+Markdown:
+
+- `.md` only.
+
+Images:
+
+- `.png`;
+- `.jpg`;
+- `.jpeg`;
+- `.webp`;
+- `.gif`.
+
+Everything else is omitted from normal tree unless needed as an unsupported diagnostic. No generic binary-file browser.
+
+## 10.3. Ignored entries
+
+Always ignore/index-exclude:
+
+- `.git/`;
+- `.obsidian/`;
+- `.DS_Store`;
+- `Thumbs.db`;
+- `desktop.ini`.
+
+`.obsidian` is never deleted or mutated.
+
+Other dotfiles are not special, but because the tree only shows supported note/image/folder entries most unrelated files naturally remain absent.
+
+## 10.4. Sorting
+
+Within a folder:
+
+1. folders first;
+2. files second;
+3. compare Unicode lowercase display names;
+4. original name as deterministic tie-breaker.
+
+Do not add locale/natural-sort dependency before a real UX complaint.
+
+## 10.5. Scan
+
+`VaultWorker` uses iterative `std::fs::read_dir`, not parallel traversal initially.
+
+Requirements:
+
+- symlink recursion off;
+- filter ignored names before descending;
+- process directories in bounded batches;
+- publish tree batches/versioned snapshot updates so first UI appears before full scan finishes;
+- between scan batches, service high-priority open/reconcile requests;
+- scan errors are per-entry when possible; one unreadable directory does not destroy the whole vault model.
+
+Parallel walker requires benchmark evidence.
+
+## 10.6. Vault instance lock
+
+One InkVault process may own a vault for writable use in MVP.
+
+On open:
+
+1. canonicalize vault root where possible;
+2. derive `vault_key` from platform-native canonical path encoding using BLAKE3;
+3. create OS cache directory;
+4. open `<cache>/vault.lock`;
+5. acquire exclusive file lock using `fs2`;
+6. if lock fails, refuse to open that vault and show: “This vault is already open in another InkVault process.”
+
+No read-only second-process mode in MVP.
+
+The lock is held for the vault lifetime.
+
+---
+
+# 11. Watcher and reconciliation
+
+## 11.1. Event rule
+
+Watcher events are never authoritative user-data state.
+
+```text
+OS event → debounce/coalesce → reconcile filesystem → domain transition
+```
+
+No state transition such as “file definitely deleted” is committed solely because notify sent a delete event without checking disk state.
+
+## 11.2. Configuration
+
+- use `notify-debouncer-full`;
+- default debounce window: **100 ms**;
+- watcher callback does no filesystem read and no UI mutation;
+- callback pushes compact event hint to a bounded channel;
+- watcher hint queue capacity: **4096**;
+- if queue is full or backend requests rescan, set an atomic `full_reconcile_required` flag and drop additional hints rather than allocate unbounded memory.
+
+## 11.3. Native watcher fallback
+
+Startup tries native recommended watcher.
+
+If watcher creation fails for the filesystem:
+
+- start PollWatcher fallback at **2 s** interval;
+- expose a non-modal status warning “Using polling for file changes”; 
+- all correctness still comes from reconcile.
+
+This is the only watcher fallback; do not build custom per-OS event code before notify is proven insufficient.
+
+## 11.4. Focus health reconcile
+
+If the app regains focus after being unfocused for more than **5 seconds**, schedule a low-priority background reconcile. This protects against missed/suspended watcher delivery.
+
+Do not block focus or first keystroke on this scan.
+
+## 11.5. Reconcile output
+
+Reconcile emits domain deltas, for example:
+
+```rust
+pub enum VaultDelta {
+    Created(FileObservation),
+    Changed(FileObservation),
+    Renamed {
+        file_id: Option<FileId>,
+        from: VaultRelativePath,
+        to: VaultRelativePath,
+    },
+    Deleted {
+        file_id: Option<FileId>,
+        path: VaultRelativePath,
+    },
+    UnsupportedChanged,
+}
+```
+
+The app applies deltas only against the current tree version. Stale scan batches do not roll tree state backward.
+
+## 11.6. RecentWrite suppression
+
+App save generates filesystem events. Use content evidence, not “ignore next event”.
+
+```rust
+pub struct RecentWrite {
+    pub document_id: DocumentId,
+    pub path: VaultRelativePath,
+    pub save_generation: u64,
+    pub committed: ContentFingerprint,
+    pub expires_at: Instant,
+}
+```
+
+Default lifetime: **5 seconds**.
+
+If reconcile observes the exact committed fingerprint at expected path during that window, treat it as self-write and update observation state without external-conflict UX.
+
+A different fingerprint is external, even if timing is close.
+
+---
+
+# 12. Content fingerprints and save state
+
+## 12.1. Fingerprint
+
+Safety-sensitive disk base identity is content-based:
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentFingerprint {
+    pub blake3: [u8; 32],
+    pub len: u64,
+}
+
+pub struct ObservedDiskVersion {
+    pub fingerprint: ContentFingerprint,
+    pub modified: Option<SystemTime>,
+}
+```
+
+BLAKE3 is computed on exact raw file bytes, including BOM and original line endings.
+
+`mtime + size` is allowed for cheap initial-index skip hints, but is **not sufficient** for the pre-save conflict guard.
+
+## 12.2. SaveState
+
+```rust
+pub enum SaveState {
+    Clean {
+        revision: Revision,
+        base: ContentFingerprint,
+    },
+    Dirty {
+        revision: Revision,
+        base: ContentFingerprint,
+        last_edit_at: Instant,
+    },
+    Saving {
+        snapshot_revision: Revision,
+        expected_base: ContentFingerprint,
+        current_revision: Revision,
+    },
+    Conflict {
+        local_revision: Revision,
+        base: ContentFingerprint,
+        observed_disk: ConflictObservation,
+    },
+    Error {
+        local_revision: Revision,
+        base: Option<ContentFingerprint>,
+        error: SaveFailure,
+    },
+    Missing {
+        local_revision: Revision,
+        previous_base: Option<ContentFingerprint>,
+        dirty: bool,
+    },
+}
+```
+
+A newly created empty file obtains a real base fingerprint after creation; the in-memory note is not considered durably clean until file creation succeeds.
+
+## 12.3. SaveRequest
+
+```rust
+pub enum SaveIntent {
+    Autosave,
+    Explicit,
+    WindowDeactivate,
+    CloseFlush,
+    ConflictKeepMine {
+        confirmed_against: ConflictToken,
+    },
+}
+
+pub struct SaveRequest {
+    pub document_id: DocumentId,
+    pub file_id: FileId,
+    pub target_path: PathBuf,
+    pub snapshot_revision: Revision,
+    pub raw_bytes: Arc<[u8]>,
+    pub expected_base: SaveBase,
+    pub intent: SaveIntent,
+}
+
+pub enum SaveBase {
+    Existing(ContentFingerprint),
+    Missing,
+    ConflictConfirmed {
+        observed: ContentFingerprint,
+    },
+}
+```
+
+## 12.4. Normal save algorithm
+
+SaveWorker is the only normal path that writes note bodies.
+
+For `SaveBase::Existing(F0)`:
+
+1. `symlink_metadata(target)`; if target is symlink → fail `UnsupportedSymlink`;
+2. if target missing → conflict/missing;
+3. read exact current bytes and compute `Fc` immediately before replacement preparation;
+4. if `Fc != F0` → return `ExternalConflict`, **do not write**;
+5. create atomic replacement in target directory;
+6. write snapshot bytes;
+7. commit atomic replacement;
+8. fingerprint written snapshot `F1` from already-available bytes;
+9. read post-commit metadata for diagnostics/self-write observation;
+10. return `Committed { revision, fingerprint: F1 }`.
+
+For new file `SaveBase::Missing`:
+
+- ensure target is still missing immediately before creation;
+- create without overwriting existing file;
+- if another actor created target, return conflict.
+
+Residual TOCTOU between final read and replace is acknowledged cross-platform. No claim of transactional compare-and-swap is made.
+
+## 12.5. Conflict “Keep Mine” is not blind overwrite
+
+When conflict is shown, store a `ConflictToken` containing the observed disk fingerprint.
+
+User chooses **Keep Mine**:
+
+1. create `SaveIntent::ConflictKeepMine` scoped to that token;
+2. SaveWorker re-reads disk immediately before commit;
+3. if current disk fingerprint still equals token observation → user-approved replace may commit;
+4. if disk changed again → return a new conflict; user must see the newer state and confirm again.
+
+This prevents one click made against an old conflict banner from overwriting a subsequent external edit.
+
+## 12.6. Autosave scheduler
+
+- content edit → Dirty + restart **500 ms** timer;
+- caret/selection/scroll change does not restart autosave;
+- if save already in flight, do not enqueue another save immediately;
+- remember that current revision is newer;
+- on save completion:
+  - same revision → Clean;
+  - newer current revision → Dirty with new successful disk base, and schedule from last edit time;
+- explicit `Cmd/Ctrl+S` bypasses debounce;
+- window deactivation queues immediate save for dirty, non-conflict documents;
+- close/quit queues immediate save and waits for result.
+
+No unbounded per-keystroke save queue.
+
+## 12.7. Save failure
+
+Permission denied, disk full, read-only filesystem, atomic-commit failure:
+
+- document remains recoverable in memory;
+- dirty data is never marked saved;
+- persistent editor banner appears;
+- autosave may retry only for transient error with bounded backoff; default is no silent rapid retry loop;
+- explicit Retry and Save Copy are offered.
+
+## 12.8. Close/quit
+
+Closing a tab/window:
+
+- Clean → close immediately;
+- Dirty → immediate save flush; close only on success;
+- Saving → wait for result, then reassess current revision;
+- Conflict/Error/Missing dirty → block close with choices `Resolve / Save Copy / Close Without Saving / Cancel`;
+- `Close Without Saving` is destructive and requires explicit confirmation;
+- application quit iterates all open documents, starts allowed flushes, and exits only when all are clean or user explicitly discarded unresolved local edits.
+
+No “best effort then exit anyway”.
+
+---
+# 13. Domain operations and exact conflict behavior
+
+All user-data mutations go through core services. UI should express intent, not manually sequence filesystem calls.
+
+## 13.1. Open vault
+
+`OpenVault(path)`:
+
+1. GPUI path prompt returns native path;
+2. validate it exists and is a directory;
+3. canonicalize where platform permits;
+4. derive cache/app-support paths;
+5. acquire exclusive vault lock;
+6. create `VaultId` and `VaultModel`;
+7. open/recover search cache;
+8. start VaultWorker scan;
+9. start watcher;
+10. publish partial tree batches;
+11. start initial index comparison/update;
+12. persist recent vault only after successful lock + model startup.
+
+Failure rules:
+
+- nonexistent/inaccessible dir → visible open error, no partial current vault switch;
+- lock held → refuse open;
+- watcher failed → PollWatcher fallback, vault still opens;
+- index corrupt → vault opens, index rebuilds;
+- session corrupt → vault opens with empty session;
+- one bad file/dir → per-entry diagnostic, not whole-vault failure.
+
+Switching vault in same window is implemented as close-current-vault then open-new-vault. Multiple simultaneous vaults are non-goal.
+
+## 13.2. Open note
+
+`OpenNote(FileId)`:
+
+1. resolve current tracked path;
+2. reject unsupported/non-UTF8 path for editing;
+3. reject symlinked note;
+4. background-read exact bytes;
+5. fingerprint bytes;
+6. decode per §7.6;
+7. create `EditorDocument` on foreground;
+8. assign stable `DocumentId`;
+9. create tab immediately when editable state exists;
+10. schedule full Markdown parse;
+11. render raw text until syntax snapshot arrives;
+12. restore bounded cursor/scroll session if valid.
+
+Opening the same tracked `FileId` reactivates existing tab rather than creating duplicate document buffers.
+
+## 13.3. Create note
+
+Default destination:
+
+- selected folder if sidebar folder is selected;
+- otherwise folder of active note if active;
+- otherwise vault root.
+
+Default name:
+
+```text
+Untitled.md
+Untitled 2.md
+Untitled 3.md
+...
+```
+
+Create uses `create_new`; it never truncates an existing path.
+
+New file content is zero bytes. After create succeeds:
+
+- insert into vault model;
+- assign FileId;
+- index empty note;
+- open editor tab;
+- enter inline tree rename mode selecting stem only.
+
+## 13.4. Create folder
+
+Same collision policy:
+
+```text
+New Folder
+New Folder 2
+...
+```
+
+Folder create is a single filesystem operation followed by reconcile/model update.
+
+## 13.5. Rename note
+
+For Markdown note, inline rename edits **stem only**; `.md` remains fixed in MVP.
+
+App-initiated rename:
+
+1. validate nonempty valid filename component;
+2. reject separators / `.` / `..`;
+3. reject collision under target filesystem comparison semantics;
+4. if note open and dirty, perform immediate save flush first;
+5. if save fails/conflicts, abort rename;
+6. execute filesystem rename on VaultWorker;
+7. preserve FileId and DocumentId;
+8. update CurrentPath;
+9. update search index path/title fallback;
+10. record expected self-operation to reconcile watcher echo.
+
+Case-only rename on case-insensitive filesystems uses a temporary unique sibling rename if direct rename cannot express it safely.
+
+## 13.6. Move note/folder
+
+MVP move is command/picker based, not drag-and-drop.
+
+Rules:
+
+- source remains same FileId when move is known app operation;
+- dirty open note is flushed first;
+- collision aborts; no implicit replace;
+- moving a folder updates descendant relative paths as one domain operation after filesystem success;
+- index updates are batched;
+- open tabs preserve DocumentId.
+
+## 13.7. Delete / Trash
+
+User “Delete” means **Move to Trash/Recycle Bin** via `trash` crate.
+
+Rules:
+
+- no permanent-delete fallback;
+- dirty open note is saved first;
+- save conflict/error aborts trash operation;
+- after successful trash, close clean tab and remove tree/index entry;
+- trash failure shows error and leaves model unchanged until reconcile;
+- folder trash follows same rules; if it contains an open dirty note, flush all affected dirty documents first.
+
+Permanent unlink/rmdir is not exposed in MVP UI.
+
+## 13.8. External content change — clean document
+
+Reconcile detects fingerprint != base while local document clean:
+
+1. background-read latest file;
+2. decode; if now invalid UTF-8 → transition to unsupported/error banner, keep last buffer read-only until user closes;
+3. replace source via `ExternalReload` transaction that does not pollute normal undo history;
+4. set new base fingerprint;
+5. clamp cursor/selection to valid offsets;
+6. preserve scroll using source anchor when possible;
+7. schedule parse;
+8. update index.
+
+No confirmation is needed because local state was clean.
+
+## 13.9. External content change — dirty document
+
+Any confirmed content fingerprint change against dirty base:
+
+- transition to `Conflict`;
+- pause autosave;
+- preserve local buffer untouched;
+- show persistent banner with `Keep Mine`, `Reload Disk`, `Save Copy`;
+- explicit Save command focuses conflict actions, it does not silently force replace.
+
+`Reload Disk` requires destructive confirmation because local dirty changes are discarded.
+
+## 13.10. External rename — clean open document
+
+When rename pair is confidently reconciled:
+
+- keep FileId/DocumentId;
+- update CurrentPath automatically;
+- update tab title/tree/index;
+- no conflict banner unless content also changed incompatibly.
+
+## 13.11. External rename — dirty open document
+
+Do not silently retarget an autosave.
+
+Transition to `Conflict::MovedExternally { from, to, observed_fingerprint }` and pause autosave.
+
+Actions:
+
+- **Follow Move** — adopt new path as target only if its current fingerprint is still the observed one; local buffer remains dirty and base becomes that observed content if it is equivalent to the old base;
+- **Save Copy** — choose another path;
+- **Reload Moved File** — discard local edits after confirmation;
+- **Close Without Saving** — explicit destructive confirmation.
+
+If move event is ambiguous and cannot be correlated, treat old path as missing and new path as an independent created file. Do not guess identity from basename alone.
+
+## 13.12. External delete — clean document
+
+Document transitions to `Missing { dirty: false }`; keep tab open with last known content and banner:
+
+- `Restore` — recreate same path only if still missing;
+- `Close`.
+
+No automatic recreation, because deletion may be intentional from another tool.
+
+## 13.13. External delete — dirty document
+
+Document transitions to `Missing { dirty: true }`; autosave paused.
+
+Actions:
+
+- `Restore Mine` — recreate only if path still missing at commit time;
+- `Save Copy`;
+- `Close Without Saving`;
+- `Cancel`.
+
+If another file appears at same path before Restore, it becomes a conflict instead of overwrite.
+
+## 13.14. App-initiated file operation while save is in flight
+
+Rename/move/trash waits for the in-flight save result for that document. Do not race path mutation against SaveWorker.
+
+If the buffer changed during save, flush the latest dirty revision before user-initiated rename/move/trash.
+
+---
+
+# 14. Quick Open
+
+Quick Open is navigation, not full-text search.
+
+## 14.1. Model
+
+```rust
+pub struct PathItem {
+    pub file_id: FileId,
+    pub relative_path: String,
+    pub file_name: String,
+    pub title: Option<String>,
+}
+
+pub struct QuickOpenMatch {
+    pub file_id: FileId,
+    pub score: u32,
+    pub matched_indices: Vec<u32>,
+}
+```
+
+Only Markdown notes participate by default. Images are not Quick Open targets unless a later feature explicitly requests asset open.
+
+## 14.2. Nucleo behavior
+
+- one in-memory item set derived from current vault snapshot;
+- update item set incrementally after create/rename/move/delete;
+- query on every text change;
+- limit displayed results to 100;
+- initial visible target 20 results;
+- empty query shows recent/open notes, not all 20k rows in UI.
+
+Ranking presentation may blend Nucleo score with small deterministic bonuses:
+
+- basename exact/prefix match;
+- recently opened note;
+- active folder proximity.
+
+Do not introduce machine-learning ranking.
+
+## 14.3. UI
+
+Shortcut:
+
+- macOS: `Cmd+P`;
+- Windows/Linux: `Ctrl+P`.
+
+Overlay:
+
+- centered command-like palette;
+- input focused on open;
+- Up/Down selection;
+- Enter opens;
+- Esc closes and returns prior focus;
+- result shows filename strongly and path dimmed;
+- duplicate filename always shows path.
+
+---
+
+# 15. Full-text search
+
+## 15.1. Search cache location
+
+Use `directories::ProjectDirs` with bootstrap application identity:
+
+```text
+qualifier: io
+organization: inkvault
+application: InkVault
+bundle identifier: io.inkvault.app
+```
+
+Changing application/bundle identifier is allowed once before first public release. After first public release it requires a migration ADR because config/cache/signing identity paths change.
+
+Vault index directory:
+
+```text
+<cache_dir>/vaults/<vault-key>/
+    index.sqlite
+    index.sqlite-wal
+    index.sqlite-shm
+    vault.lock
+```
+
+The vault itself receives no `.inkvault` folder.
+
+## 15.2. Schema v1
+
+`PRAGMA user_version = 1`.
+
+```sql
+CREATE TABLE files (
+    id            INTEGER PRIMARY KEY,
+    rel_path      TEXT NOT NULL UNIQUE,
+    file_name     TEXT NOT NULL,
+    title         TEXT,
+    mtime_ns      INTEGER NOT NULL,
+    size_bytes    INTEGER NOT NULL,
+    content_hash  BLOB
+);
+
+CREATE VIRTUAL TABLE notes_fts USING fts5(
+    file_name,
+    title,
+    body,
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+```
+
+Invariant:
+
+```text
+notes_fts.rowid == files.id
+```
+
+No external-content/contentless optimization in schema v1.
+
+Connection initialization:
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+```
+
+`foreign_keys` is harmless even if schema v1 does not use FKs and prevents future surprise.
+
+## 15.3. Title extraction
+
+Deterministic MVP title extraction:
+
+1. scan at most first **64 KiB** of source;
+2. track fenced-code open/close for backtick and tilde fences;
+3. outside fenced code, find first ATX H1 matching 0–3 leading spaces, one `#`, whitespace, then nonempty text;
+4. trim optional closing `#` run and surrounding whitespace;
+5. if none, filename stem.
+
+Setext H1 is not used for title extraction in MVP.
+
+Use the same function for initial indexing and Quick Open metadata to avoid title disagreement.
+
+## 15.4. Writer ownership
+
+`IndexWriter` is one dedicated thread with one writable connection.
+
+Input:
+
+```rust
+pub enum IndexCommand {
+    Upsert(IndexDocument),
+    Delete(IndexFileKey),
+    Rename { key: IndexFileKey, new_path: String, new_name: String, title: String },
+    Flush,
+    Shutdown,
+}
+```
+
+Worker coalesces latest mutation by path/file key before transaction.
+
+Transaction batch limits:
+
+- up to **128 files**; or
+- up to **8 MiB** body text;
+- whichever comes first.
+
+Save success enqueues one latest content snapshot; no per-keystroke indexing.
+
+## 15.5. FTS upsert
+
+For existing row, in one transaction:
+
+```sql
+UPDATE files ... WHERE id = ?;
+DELETE FROM notes_fts WHERE rowid = ?;
+INSERT INTO notes_fts(rowid, file_name, title, body) VALUES (?, ?, ?, ?);
+```
+
+For new file:
+
+1. insert `files` row;
+2. obtain rowid;
+3. insert FTS row with same rowid.
+
+Delete removes both rows in one transaction.
+
+## 15.6. Literal-safe query builder
+
+User text is not FTS syntax.
+
+Contract:
+
+- trim whitespace;
+- maximum input length **512 UTF-8 bytes**; extra input is rejected with inline message rather than truncated silently;
+- split on Unicode whitespace into nonempty segments;
+- each segment becomes a quoted FTS5 string literal;
+- embedded `"` is escaped by doubling to `""` according to FTS string-literal rules;
+- join segments with `AND`;
+- empty query returns no DB query.
+
+Example conceptual transformation:
+
+```text
+user:   rust "fast" editor
+fts:    "rust" AND """fast""" AND "editor"
+```
+
+The exact displayed punctuation remains user text; only internal query expression is escaped.
+
+No advanced raw-mode toggle in MVP.
+
+## 15.7. Ranking
+
+Schema order is `(file_name, title, body)`.
+
+Use:
+
+```sql
+ORDER BY bm25(notes_fts, 8.0, 4.0, 1.0)
+LIMIT 50
+```
+
+Lower BM25 result is better.
+
+Weights are foundation defaults, not sacred user-visible semantics. Tuning these numeric weights based on fixtures does not require ADR.
+
+## 15.8. Search result DTO
+
+```rust
+pub struct SearchResult {
+    pub generation: QueryGeneration,
+    pub index_file_id: i64,
+    pub relative_path: String,
+    pub title: Option<String>,
+    pub snippet: String,
+    pub terms: Arc<[String]>,
+    pub score: f64,
+}
+```
+
+Do not expose `rusqlite::Row` or connection lifetime outside search-index.
+
+## 15.9. SearchReader and cancellation
+
+One dedicated SearchWorker owns one read connection.
+
+Coordinator holds:
+
+```rust
+pub struct SearchCoordinatorState {
+    pub generation: QueryGeneration,
+    pub interrupt: rusqlite::InterruptHandle,
+}
+```
+
+New UI query after 75 ms debounce:
+
+1. increment generation;
+2. call `interrupt()` on previous active query from coordinator/UI-side context;
+3. enqueue new request;
+4. SearchWorker interprets SQLite interrupt as cancellation;
+5. before executing, worker drains queued stale requests and keeps latest generation;
+6. result includes generation;
+7. foreground publishes only if generation equals current.
+
+Physical interrupt is optimization; generation check is mandatory correctness.
+
+## 15.10. Jump-to-match
+
+FTS snippet is not source offset authority.
+
+When user activates result:
+
+1. resolve current file path/file object;
+2. open/load current document snapshot;
+3. take normalized literal terms stored in result;
+4. run local source search on current UTF-8 text;
+5. first try exact byte substring for each original term;
+6. then Unicode-aware case-insensitive `regex` search using escaped literal term;
+7. choose occurrence whose nearby text best overlaps snippet terms; if only one occurrence, use it directly;
+8. move caret/select term and scroll into view;
+9. if no current occurrence exists, open the file at start and keep search result selected with non-modal “Match changed on disk” status.
+
+Never jump using an offset captured from an older file revision.
+
+## 15.11. Initial index and partial availability
+
+First-ever index:
+
+- create live schema;
+- index in batches;
+- search may return already-indexed subset;
+- Search panel shows “Indexing…” and progress counts.
+
+Corrupt/incompatible rebuild:
+
+- if old DB still readable, build `index.sqlite.rebuild` and keep old search available;
+- if corrupt, search is unavailable but editor/vault still work;
+- on successful rebuild close DBs and atomically replace cache DB files;
+- delete/recreate derived DB freely; never touch note data.
+
+## 15.12. Trigram/typo policy
+
+There is no body trigram table in schema v1.
+
+There is no Levenshtein/edit-distance body search.
+
+If future UX proves substring search necessary, it is a new feature with index-size/latency benchmark and schema version change.
+
+---
+
+# 16. Link resolution
+
+`[[Foo]]` and local `.md` links resolve against current vault snapshot, never against arbitrary filesystem outside vault.
+
+For wikilink target:
+
+1. if explicit relative path is present, exact normalized path match;
+2. else exact filename stem match;
+3. one result → open;
+4. multiple results → deterministic picker sorted by path proximity then lexical path;
+5. zero results → show non-modal missing-link action with “Create note”; do not auto-create on a normal click.
+
+User activates links with modifier-click so ordinary click remains editor caret placement:
+
+- macOS: `Cmd+Click`;
+- Windows/Linux: `Ctrl+Click`.
+
+External `http/https` link:
+
+- only opens after explicit modifier-click/command;
+- uses GPUI/system `open_with_system` path;
+- note content itself never triggers network.
+
+---
+
+# 17. Concurrency and ownership model
+
+The design uses a few boring threads rather than a general service framework.
+
+## 17.1. Owners
+
+| Owner | Mutable state it owns | Allowed blocking work |
+|---|---|---|
+| GPUI foreground | AppModel, VaultModel snapshots, open Documents, cursor/selection, view state | none |
+| MarkdownWorker | `MarkdownParser`; transient parse job state | tree-sitter parse |
+| VaultWorker | scan/reconcile task execution | `std::fs` read/metadata/read_dir/rename/trash prep |
+| SaveWorker | serialized note writes | disk read/hash + atomic write/commit |
+| IndexWriter | SQLite write connection | SQLite writes/checkpoint |
+| SearchWorker | SQLite read connection | SQLite search |
+| notify backend thread | OS watcher callback | no app FS; only bounded enqueue |
+| image background task/worker | decode request | image decode/read via background path |
+
+No worker directly mutates GPUI model state.
+
+## 17.2. Channels
+
+Use bounded `async-channel` endpoints.
+
+Rationale:
+
+- worker threads can `send_blocking` / `recv_blocking`;
+- app GPUI tasks can `recv().await` without blocking an executor thread;
+- bounded queues give explicit backpressure.
+
+No generic global `EventBus<T>`.
+
+Each service has typed request/result channels.
+
+Default capacities:
+
+```text
+Markdown requests:   8
+Markdown results:    8
+Vault high priority: 64
+Vault low priority:  256
+Vault results:       256
+Save requests:       32
+Save results:        32
+Index commands:      1024
+Search requests:     16
+Search results:      16
+Watcher hints:       4096
+```
+
+Capacity is not a license to enqueue duplicate work. Services still coalesce by document/path/generation.
+
+## 17.3. Foreground message pump
+
+At app bootstrap, create one small GPUI async receiver task per service result stream. It awaits channel messages and calls `cx.update(...)`/entity update to apply results.
+
+Do not poll channels each frame.
+
+Do not call `recv_blocking` on GPUI foreground or BackgroundExecutor.
+
+## 17.4. No global shared mutable app state
+
+Forbidden:
+
+```rust
+Arc<RwLock<AppState>>
+Arc<Mutex<HashMap<DocumentId, Document>>>
+```
+
+as the primary application architecture.
+
+Allowed shared state is narrow and purpose-specific, for example:
+
+- immutable `Arc<MarkdownTree>`;
+- immutable rope snapshots;
+- an atomic watcher-overflow flag;
+- SQLite `InterruptHandle` designed for cross-thread interruption;
+- lock-free/locked tiny diagnostic counters if needed.
+
+## 17.5. Generation/revision rule
+
+Every asynchronous result that can become stale carries identity + revision/generation.
+
+Examples:
+
+```text
+ParseResult(document_id, revision)
+SaveResult(document_id, snapshot_revision)
+SearchBatch(generation)
+VaultScanBatch(vault_id, scan_generation)
+ImageDecoded(path_key, file_stamp)
+```
+
+Foreground MUST compare before apply.
+
+A stale result may be dropped silently/logged at trace level. It must never roll current state backward.
+
+## 17.6. Backpressure rules
+
+- Markdown: if parser falls far behind, full-parse latest snapshot instead of preserving every old edit job.
+- Save: at most one in-flight save per DocumentId; newer edits collapse into current dirty revision.
+- Index: latest mutation per file wins before transaction.
+- Search: interrupt current; drain queued stale requests; run newest.
+- Watcher: overflow flag → reconcile; never grow queue unbounded.
+- Images: duplicate path/stamp requests share one in-flight decode; offscreen result may enter cache but does not force whole-editor repaint.
+
+## 17.7. Tokio rule
+
+Do not add Tokio for:
+
+- timers;
+- channels;
+- file scanning;
+- SQLite;
+- watcher;
+- image decode;
+- local application orchestration.
+
+A future dependency that absolutely requires Tokio is an ADR-level runtime change because it creates a second scheduler/lifecycle.
+
+---
+# 18. Platform-specific layer
+
+## 18.1. Boundary
+
+Platform-specific code lives only under `crates/app/src/platform/` and the packaging/release scripts. `core` and `search-index` may use portable Rust filesystem/process primitives, but they MUST NOT import Cocoa/AppKit, Win32, X11/Wayland bindings, or GPUI platform internals.
+
+The app exposes one concrete facade, not a hierarchy of traits:
+
+```rust
+pub struct PlatformServices {
+    pub paths: PlatformPaths,
+}
+
+pub struct PlatformPaths {
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub log_dir: PathBuf,
+}
+
+impl PlatformServices {
+    pub fn discover() -> Result<Self, PlatformError>;
+    pub fn choose_vault(&self, cx: &mut App) -> impl Future<Output = Option<PathBuf>>;
+    pub fn choose_save_copy(&self, suggested: &Path, cx: &mut App)
+        -> impl Future<Output = Option<PathBuf>>;
+    pub fn reveal_path(&self, path: &Path, cx: &mut App);
+    pub fn open_external_url(&self, url: &str, cx: &mut App) -> Result<(), PlatformError>;
+}
+```
+
+Implementation starts with GPUI built-ins for path prompts, reveal/open-system operations and input services. Native Objective-C/Win32/XDG code is only introduced after a reproduced missing behavior and an ADR.
+
+`directories::ProjectDirs::from("io", "inkvault", "InkVault")` is used to locate app-support/cache/config directories. The bundle/application identifier is `io.inkvault.app`. It may be changed once before the first public signed release; after that, changing it requires an ADR plus a migration plan because it affects settings/cache/signing identity.
+
+## 18.2. macOS
+
+macOS is the release-driving platform.
+
+Requirements:
+
+- minimum supported architecture for the first public MVP artifact: Apple Silicon `aarch64-apple-darwin`;
+- Metal/GPUI rendering path as supplied by pinned GPUI;
+- vault chooser and Save Copy use GPUI path prompts;
+- `Cmd` is the primary command modifier;
+- Finder reveal uses GPUI `reveal_path`;
+- external URLs use GPUI/system open after explicit user action;
+- iCloud Drive paths are treated as ordinary folders with the same watcher/reconcile/conflict protocol;
+- no `NSFileCoordinator`/`NSFilePresenter` layer in MVP;
+- outside-Mac-App-Store distribution only;
+- Developer ID signing, hardened runtime, notarization and stapling are release requirements.
+
+The first release does not require an Intel macOS binary or universal bundle. Add `x86_64-apple-darwin` only after measured user need; doing so is release scope, not a core architecture change.
+
+## 18.3. Windows
+
+Windows remains build-green from bootstrap but is not a public MVP release blocker except where a cross-platform core bug is exposed.
+
+Rules:
+
+- target: `x86_64-pc-windows-msvc`;
+- `Ctrl` substitutes for macOS `Cmd` in the default keymap;
+- path comparison for vault reconciliation must tolerate case-insensitive behavior without lowercasing the persisted display path;
+- case-only rename uses the two-step temporary rename already defined in the domain operation;
+- long paths are passed as Rust `PathBuf`; app code must not impose a legacy `MAX_PATH` truncation;
+- watcher behavior comes through `notify`/ReadDirectoryChangesW;
+- installer packaging, signing and public Windows distribution are Phase 3, not MVP bootstrap.
+
+## 18.4. Linux
+
+Linux remains build-green from bootstrap and gets public beta after macOS product validation.
+
+Rules:
+
+- target: `x86_64-unknown-linux-gnu`;
+- both Wayland and X11 support remain enabled as provided by the pinned GPUI release unless its feature contract changes through an upstream upgrade ADR;
+- CI installs the system libraries needed to compile/link GPUI: `build-essential`, `clang`, `pkg-config`, `libfontconfig-dev`, `libwayland-dev`, `libx11-xcb-dev`, `libxkbcommon-x11-dev`, `libvulkan-dev`, `libasound2-dev`;
+- non-UTF8 filesystem entries may be scanned for diagnostics but are not editable/indexed Markdown notes;
+- packaging as AppImage/deb is deferred until Linux beta.
+
+## 18.5. No platform abstraction theater
+
+Do not introduce `Platform` traits across `core` merely because there are three operating systems. Keep OS conditionals at the app/platform edge. Extract a trait only when a core test actually needs to substitute a behavior or when two implementations have a stable semantic contract.
+
+---
+
+# 19. UI foundation and interaction model
+
+## 19.1. Window structure
+
+MVP is a single application window with one vault and one editor pane.
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ Tab bar                                                      │
+├────────────────┬─────────────────────────────────────────────┤
+│ Sidebar        │ Editor viewport                             │
+│ file tree      │ one active document                        │
+│                │                                             │
+│                │                                             │
+├────────────────┴─────────────────────────────────────────────┤
+│ Status bar                                                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+Defaults:
+
+- sidebar width: 280 px;
+- sidebar min/max: 180/480 px;
+- status bar: 24 px;
+- editor takes remaining width;
+- sidebar width persists per app session/settings;
+- no split panes in MVP;
+- no detachable tabs;
+- no command palette beyond the concrete Quick Open/Search commands required below.
+
+The UI is deliberately boring structurally. Product differentiation belongs in editor responsiveness and live preview, not chrome complexity.
+
+## 19.2. GPUI model ownership
+
+The app owns four primary GPUI entities:
+
+```text
+AppModel
+VaultModel
+EditorModel
+SearchModel
+```
+
+`AppModel` owns settings/window-level state and references the other entities. `VaultModel` owns current tree snapshot and open-document registry. `EditorModel` owns active-document view state, viewport/reveal state and input bridge. `SearchModel` owns Quick Open/global-search interaction state.
+
+The domain `Document` itself is a `core` type wrapped/owned by foreground app state; it is not independently mutated from background threads.
+
+A UI view may read model state and emit a command. It MUST NOT execute filesystem/search/save work directly.
+
+## 19.3. Command routing
+
+All user actions that mutate domain state route through named commands in `app/commands.rs`. Views do not call arbitrary model internals.
+
+Canonical command IDs:
+
+```text
+app.open_vault
+app.toggle_sidebar
+app.quit
+
+note.new
+folder.new
+note.rename
+note.move
+note.trash
+note.save
+note.close_tab
+
+nav.quick_open
+nav.search_all
+nav.open_link
+nav.reveal_in_file_manager
+
+edit.undo
+edit.redo
+edit.cut
+edit.copy
+edit.paste
+edit.select_all
+
+conflict.keep_mine
+conflict.reload_disk
+conflict.save_copy
+```
+
+Default keymap:
+
+| Command | macOS | Windows/Linux |
+|---|---|---|
+| Quick Open | `Cmd+P` | `Ctrl+P` |
+| Global Search | `Cmd+Shift+F` | `Ctrl+Shift+F` |
+| New Note | `Cmd+N` | `Ctrl+N` |
+| New Folder | `Cmd+Shift+N` | `Ctrl+Shift+N` |
+| Save now | `Cmd+S` | `Ctrl+S` |
+| Close tab | `Cmd+W` | `Ctrl+W` |
+| Toggle sidebar | `Cmd+\\` | `Ctrl+\\` |
+| Undo/Redo | platform convention | platform convention |
+
+Keybindings are declared centrally in `keymap.rs`; individual widgets do not hard-code accelerator checks.
+
+## 19.4. File tree interaction
+
+The tree renders a flattened list of currently visible nodes derived from `VaultTreeSnapshot`; collapsed descendants are not instantiated as GPUI rows.
+
+Interaction:
+
+- single click folder: select;
+- double click or disclosure arrow: expand/collapse;
+- single click Markdown file: open/activate tab;
+- single click image: select only; double click opens with system application;
+- `Enter` on selected file opens it;
+- `F2`/context command invokes rename;
+- context menu exposes New Note, New Folder, Rename, Move, Move to Trash, Reveal in Finder/Explorer/File Manager;
+- tree mutations optimistically show a short pending state only after the domain operation has accepted the request; filesystem result remains authoritative.
+
+Expanded folders persist by relative path in the session file. Rename/move rewrites persisted expansion keys during the same foreground transaction.
+
+## 19.5. Tabs
+
+A tab is keyed by `DocumentId`, never by display path.
+
+Tab label:
+
+```text
+<filename> [dirty/error marker]
+```
+
+Rules:
+
+- re-opening the same `DocumentId` activates its existing tab;
+- rename updates label in place;
+- dirty state is indicated without changing file contents;
+- conflict/error has a stronger marker and persistent banner in editor area;
+- closing follows the save/close contract from section 12;
+- tab order is session state only.
+
+## 19.6. Editor interaction
+
+Default editor behavior:
+
+- soft-wrap enabled at editor viewport width for normal text and fenced code in MVP;
+- inserted indentation uses four spaces; existing tab bytes are preserved;
+- `Tab` indents selected lines or inserts four spaces at caret; `Shift+Tab` unindents one indentation level;
+- selection/copy/cut always operates on source Markdown, never rendered text reconstruction;
+- click in rendered text maps through `DisplayMap` to source;
+- moving caret into hidden syntax reveals its current line/block according to the reveal rule;
+- `Cmd/Ctrl` + click on an internal Markdown/wikilink navigates;
+- normal click inside link text places caret rather than navigating;
+- explicit `Open Link` command works with keyboard at caret;
+- task-checkbox click toggles `[ ]` to `[x]` or `[x]/[X]` to `[ ]` as one editor transaction;
+- local image replacement is non-editable visual content backed by its source range; placing caret into that source range reveals raw syntax;
+- raw HTML is shown/styled as source text and never mounted into a browser/web view.
+
+There is no separate preview pane.
+
+## 19.7. Search UI
+
+### Quick Open
+
+`Cmd/Ctrl+P` opens a centered modal overlay with input + ranked file results. It receives keyboard focus immediately. Results update on every input mutation using Nucleo. `Enter` opens selected file, `Esc` closes, arrows move selection.
+
+### Global Search
+
+`Cmd/Ctrl+Shift+F` focuses a persistent sidebar search mode. Input uses 75 ms debounce. Results show path/title + snippet. Selecting a result opens the note and resolves the match against the current source snapshot. `Esc` returns focus to the editor without destroying the current query.
+
+Quick Open and global FTS remain visibly separate affordances; the product does not create one overloaded search box with hidden modes.
+
+## 19.8. Conflict UI
+
+Conflict is never a transient toast. The editor displays a persistent banner above the document containing:
+
+- plain explanation that the file changed on disk;
+- current target path;
+- `Keep Mine`;
+- `Reload Disk`;
+- `Save Copy`.
+
+For external rename/delete variants, the buttons are the exact actions defined in section 13. While conflict is unresolved, autosave remains paused for that document; editing the in-memory local buffer remains allowed.
+
+## 19.9. Status bar
+
+The status bar may show only state that helps the current task:
+
+- `Saved` / `Saving…` / `Unsaved` / `Conflict` / `Save failed`;
+- indexing progress while initial/rebuild indexing runs;
+- watcher fallback warning;
+- unsupported-file warning;
+- current performance diagnostics only in diagnostics mode.
+
+Do not turn it into a plugin/status ecosystem in MVP.
+
+## 19.10. Accessibility baseline
+
+MVP MUST have:
+
+- complete keyboard access to tree, tabs, editor, Quick Open, search and conflict actions;
+- visible focus state outside the text caret;
+- sensible accessibility labels/roles for standard GPUI controls where GPUI exposes them;
+- IME candidate geometry that follows caret;
+- no interaction that requires drag-and-drop.
+
+Deep screen-reader parity for the custom rich editor is a hardening item, but a Phase 0 accessibility smoke must prove the framework does not make basic focus/text services impossible. A framework switch for accessibility requires an ADR and measured prototype evidence, not assumption.
+
+---
+
+# 20. Error model and user-visible behavior
+
+## 20.1. Error taxonomy
+
+Each subsystem has typed `thiserror` enums. The app maps them to one of four behavior classes:
+
+```rust
+pub enum ErrorClass {
+    UserDataBlocked,
+    RecoverableDerivedState,
+    UnsupportedInput,
+    InternalBug,
+}
+```
+
+Examples:
+
+- `UserDataBlocked`: disk full, permission denied, external conflict, target missing during save;
+- `RecoverableDerivedState`: corrupt index, stale schema, image decode failure, watcher fallback;
+- `UnsupportedInput`: invalid UTF-8 note, symlink note, non-UTF8 writable note path, oversized image;
+- `InternalBug`: violated revision invariant, impossible mapping range, channel owner unexpectedly gone.
+
+## 20.2. Presentation policy
+
+Use the least disruptive surface that still prevents data loss:
+
+- save/conflict/write failures: persistent editor banner + status marker;
+- index rebuild: status bar/progress, no modal;
+- unsupported image: inline placeholder;
+- unsupported note encoding/path: editor error view; never lossy-open as writable;
+- non-critical watcher fallback: status warning;
+- fatal bootstrap error that prevents opening any window: one startup error dialog/log path;
+- internal bug: log at error level; keep application usable when isolation is possible.
+
+Do not emit repeated modal dialogs from event storms or autosave retries.
+
+## 20.3. Retry policy
+
+Automatic retry is allowed only when it cannot hide a semantic conflict:
+
+- index rebuild: automatic once;
+- watcher restart/fallback: automatic;
+- image decode: no loop; retry only when file stamp changes or user reopens;
+- save permission/disk errors: no tight retry loop; retry on next explicit save or new edit/debounce after the user-visible error remains shown;
+- external conflict: never automatic;
+- SQLite interrupted query: silently treated as cancellation.
+
+## 20.4. Panic policy
+
+Install a panic hook during bootstrap before opening the first vault. It writes a structured panic record to the local log and preserves the default panic information. No network crash upload occurs.
+
+Do not wrap broad application logic in `catch_unwind` to pretend recovery. Panic is a bug; protect durable data through the save protocol rather than by swallowing panics.
+
+---
+
+# 21. Settings and session persistence
+
+## 21.1. Files
+
+Under the app config/support directory:
+
+```text
+settings.json
+session.json
+```
+
+Both are versioned and atomically replaced.
+
+`settings.json`:
+
+```json
+{
+  "schema": 1,
+  "theme": "system",
+  "font_size": 15.0,
+  "sidebar_width": 280.0
+}
+```
+
+`session.json` stores:
+
+```text
+schema
+last_vault
+window_geometry
+open_tab_paths
+active_tab_path
+expanded_folder_paths
+recent_files
+per_file_cursor_and_scroll_lru
+```
+
+Session uses paths because runtime `DocumentId` is intentionally not durable identity. Missing/moved session files are skipped safely on restore.
+
+## 21.2. Persistence cadence
+
+- settings: save immediately after user changes a setting, with 250 ms coalescing;
+- session: coalesce writes for 1 second;
+- clean application shutdown performs one final session flush;
+- session write failure is logged and shown only as a non-blocking status warning because it cannot destroy vault content.
+
+## 21.3. Limits
+
+- recent files: 100 entries;
+- per-file cursor/scroll state: LRU 200 entries;
+- unknown fields are ignored for forward compatibility;
+- a newer unsupported schema is not overwritten by an older binary; application starts with defaults and logs the incompatibility.
+
+---
+
+# 22. Diagnostics, logging and performance instrumentation
+
+## 22.1. Logging stack
+
+Use `tracing`, `tracing-subscriber` and `tracing-appender`.
+
+Release default:
+
+```text
+info
+```
+
+Development default:
+
+```text
+inkvault=debug,warn
+```
+
+`RUST_LOG` may override development logging. Release builds accept it as an explicit user/developer diagnostic override.
+
+Logs are written to stderr in development and to a daily rolling file in `PlatformPaths.log_dir` in all builds. On startup, prune log files older than 7 days and then enforce a total log-directory budget of 50 MiB by deleting oldest InkVault log files first.
+
+## 22.2. Privacy in logs
+
+Never log:
+
+- note body/source excerpts;
+- clipboard contents;
+- search query text;
+- image pixels/content;
+- absolute vault path in routine telemetry-like events.
+
+Routine structured events use `VaultId`, `FileId`, `DocumentId`, revision/generation, file size and a short BLAKE3-derived path key. A user-facing error can display the real path in the UI because the user initiated the action, but the durable log should prefer the path key.
+
+## 22.3. Required spans/events
+
+At minimum instrument:
+
+```text
+app.bootstrap
+vault.open
+vault.scan
+vault.reconcile
+watcher.batch
+note.open
+editor.edit
+markdown.parse
+projection.build
+layout.visible
+save.precondition
+save.commit
+index.batch
+search.query
+image.decode
+session.flush
+```
+
+Each span includes relevant identity and duration. Do not put a `tracing` span around every glyph/run; instrumentation must not become the performance problem.
+
+## 22.4. In-process performance recorder
+
+`app/diagnostics/perf.rs` maintains bounded in-memory samples for:
+
+```text
+keypress_cpu_ms
+parse_ms
+projection_ms
+visible_layout_ms
+search_ms
+quick_open_ms
+reconcile_ms
+image_decode_ms
+queue_depth_* 
+```
+
+Keep the most recent 2048 samples per timing metric and current/high-water queue depths. Diagnostics mode computes p50/p95/p99 on demand, not on every sample insertion.
+
+No performance sample leaves the device automatically.
+
+## 22.5. Diagnostics UI/CLI
+
+Development builds support:
+
+```text
+INKVAULT_DIAGNOSTICS=1
+```
+
+This enables a compact developer overlay with frame timing, active document revision, syntax revision, visible layout-unit range, queue depths and cache sizes.
+
+Release builds expose `Help → Copy Diagnostics`. The copied report contains app version, OS/arch, Rust/build commit, queue high-water marks, index schema version and recent error categories. It excludes vault paths, filenames, query text and note content.
+
+---
+
+# 23. Build and developer workflow
+
+## 23.1. Toolchain
+
+`rust-toolchain.toml`:
+
+```toml
+[toolchain]
+channel = "1.98.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+```
+
+Edition: Rust 2024. `Cargo.lock` is committed and is part of the reproducible dependency contract.
+
+## 23.2. `just` is the human entry point
+
+Developers should not need to remember CI incantations. The root `Justfile` is normative:
+
+```make
+set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
+
+default:
+    @just --list
+
+bootstrap:
+    rustup show
+    cargo fetch --locked
+    cargo install --locked cargo-deny --version 0.20.2
+    cargo install --locked cargo-about --version 0.9.2
+    cargo install --locked cargo-packager --version 0.11.8
+
+dev *args:
+    cargo run -p inkvault-app -- {{args}}
+
+fmt:
+    cargo fmt --all
+
+fmt-check:
+    cargo fmt --all --check
+
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+test:
+    cargo test --workspace
+
+test-core:
+    cargo test -p inkvault-core
+
+test-search:
+    cargo test -p inkvault-search-index
+
+deny:
+    cargo deny check
+
+licenses:
+    cargo about generate about.hbs > THIRD_PARTY_NOTICES.html
+
+check:
+    just fmt-check
+    just clippy
+    just test
+    just deny
+
+build-release:
+    cargo build --workspace --release --locked
+
+bench-core:
+    cargo run -p inkvault-core --release --example bench_core -- fixtures/benchmark-vault
+
+bench-search:
+    cargo run -p inkvault-search-index --release --example bench_search -- fixtures/benchmark-vault
+
+package-macos:
+    MACOSX_DEPLOYMENT_TARGET=15.0 cargo packager --release
+
+release-check:
+    just check
+    just build-release
+    just licenses
+```
+
+On Windows, CI invokes Cargo commands directly; `Justfile` is the primary local workflow on macOS/Linux. If Windows developers need `just`, use the same recipes under a shell environment rather than maintaining a second bespoke PowerShell build system.
+
+## 23.3. Development launch flags
+
+The app binary supports only a small set of foundation flags:
+
+```text
+inkvault [VAULT_PATH]
+inkvault --diagnostics [VAULT_PATH]
+inkvault --clear-derived-cache [VAULT_PATH]
+```
+
+No hidden universe of tuning flags. Performance thresholds/config knobs live in code constants until there is a real user need.
+
+`--clear-derived-cache` removes only InkVault-owned derived cache for the selected/last vault after closing DB workers. It never deletes vault content.
+
+## 23.4. Generated benchmark fixture
+
+Do not commit 500 MiB of generated text/images. Use the committed Rust generator `crates/core/examples/generate_benchmark.rs` plus small semantic/golden fixtures. The benchmark generator takes a fixed seed and produces the canonical 20k/500MB/5MB corpus locally or in a dedicated benchmark job.
+
+The generated directory is gitignored. Its manifest records generator version, seed and target sizes so two benchmark runs can prove they used the same corpus.
+
+---
+
+# 24. Test strategy
+
+Tests are part of the architecture. A subsystem without a deterministic test seam is not considered finished merely because the UI appears to work.
+
+## 24.1. Test layers
+
+### Layer 1 — pure/unit tests
+
+Run on every PR and every supported CI OS where the crate compiles.
+
+Cover:
+
+- IDs/path normalization;
+- encoding/BOM/line-ending behavior;
+- editor adapter transactions;
+- coordinate conversion;
+- query building;
+- link parsing/resolution;
+- state-machine transitions;
+- title extraction;
+- cache key generation.
+
+### Layer 2 — property tests
+
+Use `proptest` in `inkvault-core` for behaviors with a large state space:
+
+- random valid UTF-8 edit sequences against a reference `String` model;
+- byte ↔ UTF-16 round-trips at every valid source boundary;
+- source ↔ visual mapping never returns an invalid source boundary;
+- undo/redo round-trip;
+- path operation invariants within a temp vault;
+- random Markdown delimiter combinations must not panic the projection builder.
+
+Default PR property cases: 256 per property. Nightly/scheduled CI: 4096 per property.
+
+### Layer 3 — golden projection fixtures
+
+Each semantic fixture is a directory:
+
+```text
+fixtures/markdown/<case>/
+├─ source.md
+├─ state.json
+└─ projection.json
+```
+
+`state.json` contains caret/selection/reveal width assumptions. `projection.json` contains logical blocks, run kinds, source ranges and replacement descriptors — not pixel positions. Golden tests intentionally avoid font-rendering screenshots.
+
+Required fixture families:
+
+- headings;
+- nested bold/italic/strikethrough;
+- inline code;
+- fenced code;
+- lists/task lists;
+- blockquotes;
+- Markdown links;
+- wikilinks/aliases;
+- image embeds;
+- malformed/incomplete Markdown while typing;
+- mixed Unicode and emoji;
+- selection crossing reveal regions.
+
+A golden update must be reviewed as a semantic behavior change, not blindly accepted by a command.
+
+### Layer 4 — temp-directory integration tests
+
+`inkvault-core` tests real filesystem behavior in `tempfile::TempDir`:
+
+- create/rename/move/trash-preflight behavior;
+- external edit on clean document;
+- external edit on dirty document;
+- external rename/delete;
+- case-only rename where the platform supports it;
+- save revision race;
+- expected-base mismatch;
+- self-write fingerprint handling;
+- invalid UTF-8;
+- BOM/LF/CRLF/mixed newline preservation;
+- symlink refusal;
+- hard-link refusal where link count can be detected;
+- permission error when reproducible on the host.
+
+Do not write integration tests whose correctness depends on a watcher event arriving within an arbitrary sleep. Reconciliation logic is tested by direct event/hint injection. Keep only a small backend smoke that proves a real watcher sees create/change/rename on each platform.
+
+### Layer 5 — search-index integration tests
+
+Every test uses a fresh temp DB/cache directory.
+
+Required:
+
+- schema creation/version;
+- WAL configuration;
+- initial upsert/delete/rename;
+- FTS rowid invariant;
+- ranking weights;
+- literal quotes/operators/punctuation;
+- Cyrillic/CJK/basic Unicode query cases;
+- empty/oversized query;
+- physical SQLite interrupt;
+- stale generation suppression;
+- corrupt DB rebuild;
+- incompatible schema rebuild;
+- temp rebuild DB replaces old DB only after successful build;
+- single-writer cache lock behavior;
+- jump-to-match recomputation against modified source.
+
+### Layer 6 — app/model tests
+
+Without opening a real OS window, test foreground command/state coordination:
+
+- opening the same file activates existing tab;
+- rename preserves `DocumentId` and tab;
+- close waits for save outcome;
+- conflict banner command routes to correct save action;
+- stale parse/search/index messages are ignored;
+- sidebar selection/open command behavior;
+- session restore skips missing files.
+
+The app must keep these policies outside rendering callbacks so they can be tested without a GPU window.
+
+### Layer 7 — real GUI/platform smoke
+
+This is a release checklist on a real macOS machine, not a fragile PR screenshot suite.
+
+Mandatory smoke:
+
+1. launch signed build;
+2. choose vault through native prompt;
+3. open a Markdown file from tree;
+4. type ASCII/Cyrillic;
+5. compose Japanese text with IME and verify candidate window position;
+6. undo/redo;
+7. click/drag selection across formatted Markdown;
+8. move caret into bold/link/image syntax and verify raw reveal;
+9. scroll the 5 MiB fixture;
+10. save and observe external edit conflict;
+11. Quick Open;
+12. global search and jump;
+13. rename/move/trash note;
+14. quit with dirty and saving states;
+15. launch packaged app from DMG installation path.
+
+Windows/Linux get equivalent smoke before their first public release, not before macOS MVP.
+
+## 24.2. Data-safety tests are release blockers
+
+Any failure in these categories blocks release regardless of UI polish:
+
+- silent overwrite of externally changed note;
+- incorrect Clean state after failed/stale save;
+- lossy invalid-UTF8 write;
+- symlink replacement;
+- wrong file targeted after rename/move;
+- closing while acknowledged save has not reached a terminal outcome.
+
+## 24.3. Parser/projection failure policy in tests
+
+Malformed Markdown is normal editor input. Tests must include partially typed constructs and ensure:
+
+- no panic;
+- source remains editable;
+- projection may fall back to raw text;
+- stale/failed parse cannot corrupt the buffer;
+- next valid parse can recover without reopening the note.
+
+## 24.4. Test naming
+
+Use behavior names, for example:
+
+```text
+save_refuses_commit_when_disk_base_changed
+rename_preserves_open_document_identity
+utf16_roundtrip_handles_zwj_emoji
+stale_search_generation_is_not_published
+current_line_reveal_keeps_source_ranges_stable
+```
+
+Do not name tests after private implementation details unless that detail is itself the contract.
+
+---
+
+# 25. Benchmark and performance regression protocol
+
+## 25.1. Corpus generation
+
+The canonical benchmark corpus is generated by a Rust example, not an external scripting runtime:
+
+```text
+crates/core/examples/generate_benchmark.rs
+```
+
+Run:
+
+```bash
+cargo run -p inkvault-core --release --example generate_benchmark -- \
+  fixtures/benchmark-vault
+```
+
+It uses a committed fixed seed and writes a manifest describing generator version, file count, text bytes, image count and large-note checksum. `fixtures/benchmark-vault/` is gitignored.
+
+## 25.2. Core benchmark executable
+
+`crates/core/examples/bench_core.rs` measures:
+
+- 1-character insert at 50 KiB / 1 MiB / 5 MiB;
+- byte ↔ UTF-16 conversions;
+- incremental Markdown parse;
+- projection rebuild of dirty units;
+- source ↔ visual hit tests;
+- vault scan/reconcile;
+- link resolution.
+
+Each case performs warm-up, then at least 200 measured iterations where meaningful, and emits JSON + human-readable p50/p95/p99.
+
+## 25.3. Search benchmark executable
+
+`crates/search-index/examples/bench_search.rs` measures:
+
+- initial index throughput;
+- incremental 128-file batch update;
+- Quick Open equivalent corpus-preparation cost where applicable;
+- common/rare/Cyrillic queries;
+- 2/3/10-character queries;
+- first 50 FTS results;
+- cancellation latency.
+
+## 25.4. UI latency benchmark
+
+The authoritative interactive benchmark is captured on the reference M2-class Mac with `INKVAULT_DIAGNOSTICS=1` and the canonical large note/vault. Use the in-process recorder; do not infer UI latency from wall-clock CI job duration.
+
+Baseline gates:
+
+- key event own CPU p95 ≤ 4 ms;
+- no recurring foreground task > 8 ms while typing;
+- Quick Open first results p95 < 20 ms;
+- warm FTS first 50 p95 < 60 ms after the query is dispatched;
+- opening a small warm-metadata note p95 < 50 ms after bytes are available;
+- no O(document) layout on caret movement or normal typing.
+
+Shared GitHub runners report benchmark data only; they do not hard-fail on these latency numbers.
+
+## 25.5. Performance regression handling
+
+A change that worsens an authoritative p95 by more than 20% must include either:
+
+- a fix before merge; or
+- an ADR/performance note showing the user-visible benefit that justifies the regression and the new baseline.
+
+Do not hide regressions by simply widening thresholds in the same feature PR.
+
+---
+
+# 26. CI/CD
+
+## 26.1. General policy
+
+CI has three purposes:
+
+1. prove reproducible dependency/build/test health;
+2. keep Windows/Linux from silently rotting while macOS leads product work;
+3. produce signed/notarized artifacts only from explicit release tags.
+
+PR workflows never receive signing/notarization secrets.
+
+Use explicit runner labels, not `*-latest`, so an OS migration does not silently change the build environment.
+
+Current baseline runner labels:
+
+```text
+macOS:   macos-26          # Apple Silicon
+Windows: windows-2025      # x64
+Linux:   ubuntu-24.04      # x64
+```
+
+## 26.2. `.github/workflows/ci.yml`
+
+Triggers:
+
+```text
+pull_request
+push to main
+```
+
+Permissions:
+
+```yaml
+permissions:
+  contents: read
+```
+
+Jobs:
+
+### `policy`
+
+Runs on `ubuntu-24.04`:
+
+```text
+checkout
+install Rust 1.98.0 + rustfmt + clippy
+cargo fmt --all --check
+cargo install cargo-deny 0.20.2 --locked
+cargo deny check
+```
+
+### `test`
+
+Matrix:
+
+```text
+macos-26
+windows-2025
+ubuntu-24.04
+```
+
+Linux first installs:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  build-essential clang pkg-config \
+  libfontconfig-dev libwayland-dev libx11-xcb-dev \
+  libxkbcommon-x11-dev libvulkan-dev libasound2-dev
+```
+
+Then every OS runs:
+
+```text
+install Rust 1.98.0 + clippy
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build -p inkvault-app --release --locked
+```
+
+No CI test assumes a graphical desktop is interactive.
+
+### `docs-artifacts`
+
+Not required on every PR. Third-party notices are generated in release workflow; `cargo deny` is the policy gate in PRs.
+
+## 26.3. GitHub Action versions
+
+For the initial workflow use official GitHub actions only:
+
+```text
+actions/checkout@v7.0.1
+actions/upload-artifact@v7.0.1   # release artifacts only
+```
+
+Rust is installed with shell `rustup`; no third-party Rust setup/cache action is required in foundation CI. This makes the workflow slower than a heavily cached setup but keeps the bootstrap supply chain and maintenance surface smaller. Add caching only after CI duration is measured as a real development problem.
+
+Dependabot may propose GitHub Action release updates, but action upgrades are reviewed like dependency changes and never auto-merge.
+
+## 26.4. Scheduled CI
+
+Nightly or once-daily scheduled workflow runs on `ubuntu-24.04` plus `macos-26` for:
+
+- 4096-case property tests;
+- generated 20k vault scan/index smoke;
+- `cargo tree -d` artifact;
+- advisory/license check;
+- benchmark JSON publication as a CI artifact.
+
+It does not page/notify on harmless timing variance; correctness failures are actionable.
+
+## 26.5. Branch protection
+
+`main` requires:
+
+- policy job green;
+- all three test matrix jobs green;
+- no direct force-push in normal development;
+- at least one human/maintainer review once the repository has more than one active contributor.
+
+For a single-developer period, self-review plus green CI is acceptable; do not invent a fake approval process.
+
+---
+
+# 27. Packaging, release and update policy
+
+## 27.1. Versioning
+
+Use SemVer for application releases:
+
+```text
+0.y.z during MVP/pre-1.0
+1.0.0 when durable format/behavior commitments are ready
+```
+
+Git tag is `v<version>` and must match the workspace package version used for `inkvault-app`.
+
+There is no separate database migration compatibility promise for derived cache: incompatible cache schema rebuilds.
+
+## 27.2. `packager.json`
+
+The root configuration owns packaging metadata. The initial app version is `0.1.0`; a release version bump changes both the app Cargo version and this field in the same commit. Required configuration:
+
+```json
+{
+  "productName": "InkVault",
+  "version": "0.1.0",
+  "identifier": "io.inkvault.app",
+  "formats": ["app", "dmg"],
+  "outDir": "target/packages",
+  "binariesDir": "target/release",
+  "beforePackagingCommand": "cargo build -p inkvault-app --release --locked",
+  "icons": ["crates/app/assets/icons/InkVault.icns"],
+  "binaries": [
+    { "path": "inkvault", "main": true }
+  ],
+  "macos": {
+    "minimumSystemVersion": "15.0"
+  }
+}
+```
+
+`crates/app/Cargo.toml` declares the binary explicitly:
+
+```toml
+[[bin]]
+name = "inkvault"
+path = "src/main.rs"
+```
+
+The first public macOS artifact is Apple Silicon only. `MACOSX_DEPLOYMENT_TARGET=15.0` is set for release builds so compile and package metadata agree.
+
+The app does not claim `.md` as the system-wide default editor in MVP; no file association is registered initially. Vaults are chosen inside the application.
+
+## 27.3. macOS release workflow
+
+`.github/workflows/release.yml` triggers only on tags matching `v*` and has a protected `release` environment.
+
+Steps:
+
+1. checkout tagged commit;
+2. verify tag version equals Cargo package version;
+3. install Rust 1.98.0;
+4. run `just release-check` equivalent commands;
+5. install `cargo-packager = 0.11.8` and `cargo-about = 0.9.2` with `--locked`;
+6. generate `THIRD_PARTY_NOTICES.html`;
+7. import Developer ID Application `.p12` from repository secret into a temporary keychain;
+8. configure cargo-packager signing/notarization credentials;
+9. `MACOSX_DEPLOYMENT_TARGET=15.0 cargo packager --release`;
+10. verify signature with `codesign --verify --deep --strict --verbose=2`;
+11. verify Gatekeeper assessment with `spctl --assess --type execute --verbose` against the packaged app;
+12. verify notarization/stapling with `xcrun stapler validate` for the distributed artifact where applicable;
+13. generate SHA-256 checksum;
+14. upload DMG, checksum and third-party notices to the GitHub Release created for the tag.
+
+Release secrets:
+
+```text
+APPLE_CERTIFICATE               # base64 Developer ID Application .p12
+APPLE_CERTIFICATE_PASSWORD
+APPLE_SIGNING_IDENTITY
+APPLE_ID
+APPLE_PASSWORD                  # app-specific password
+APPLE_TEAM_ID
+```
+
+If signing or notarization credentials are absent/fail, the release workflow fails. It MUST NOT silently publish an unsigned fallback under an official release tag.
+
+## 27.4. Release channel
+
+Foundation supports one channel: stable/manual download. No nightly auto-update channel, beta update protocol or in-app patching.
+
+A GitHub pre-release may be used for tester builds, but the application itself does not query GitHub.
+
+## 27.5. Updater
+
+There is deliberately **no updater code in MVP** even though cargo-packager has updater-related ecosystem support.
+
+No:
+
+- background update check;
+- self-replacement;
+- update manifest parser;
+- update signing key;
+- network client added solely for updates.
+
+When update UX becomes necessary, it is a new threat-model/ADR feature. Until then, updates are downloaded manually from the release page.
+
+## 27.6. Windows/Linux packaging
+
+Do not maintain dormant release scripts that nobody validates. Add signed NSIS/MSI and AppImage/deb packaging when each platform enters public beta. The cross-platform domain code and app build remain CI-green beforehand.
+
+---
+
+# 28. Upstream and dependency strategy
+
+## 28.1. Registry release policy
+
+Foundation-critical crates are exact-pinned as described in section 4. Do not casually replace them with `git = ...` because an upstream example used a newer API.
+
+Especially:
+
+- GPUI stays on crates.io `0.2.2` until an intentional upgrade;
+- Floem editor core stays on `0.2.0` and its re-exported rope family;
+- do not copy Zed editor/application GPL code into InkVault;
+- `tree-sitter-md` wrapper remains the first parser integration path;
+- Nucleo MPL-2.0 is approved as a dependency under the project license policy, but modifications to MPL-covered files must preserve applicable MPL obligations.
+
+## 28.2. Upstream upgrade procedure
+
+A GPUI/Floem/tree-sitter major/minor pre-1.0 upgrade is never mixed into unrelated product work.
+
+Upgrade PR must contain:
+
+1. dependency version change only plus necessary compatibility changes;
+2. refreshed `Cargo.lock`;
+3. `cargo metadata` and `cargo tree -d` review;
+4. `cargo deny check`;
+5. all unit/integration tests;
+6. Phase 0 editor/IME/display-map smoke relevant to the dependency;
+7. benchmark before/after on the reference Mac for GPUI/editor/parser changes;
+8. short note listing public API or behavior differences.
+
+If the upgrade requires changing an architecture invariant, write an ADR first.
+
+## 28.3. Fork policy
+
+Forking a foundation dependency is a last resort.
+
+A fork is allowed only when all are true:
+
+- a release-blocking defect is reproducible;
+- no acceptable released upstream version fixes it;
+- the patch is small enough for 1–2 maintainers to own;
+- upstream issue/PR is opened when appropriate;
+- fork commit is pinned exactly;
+- license/source policy passes;
+- there is an explicit exit condition to return to upstream.
+
+Do not fork `tree-sitter-markdown` merely to add wikilinks; the overlay scanner is the chosen implementation.
+
+## 28.4. Dependabot/update automation
+
+Dependabot may open grouped patch-level Cargo/GitHub Actions update PRs, but it must exclude automatic GPUI/Floem/tree-sitter-md upgrades from auto-merge. There is no unattended dependency auto-merge in foundation.
+
+## 28.5. Source-of-truth order when docs disagree
+
+For implementation facts, use this priority:
+
+1. committed workspace source + tests;
+2. `Cargo.lock`/`cargo metadata` actual resolved graph;
+3. exact-version crate source/docs;
+4. upstream tagged release notes;
+5. current upstream main only as research, never as the API contract for an older registry release.
+
+This rule exists specifically to avoid repeating the rope/GPUI-main confusion caught during foundation review.
+
+---
+
+# 29. Security and privacy baseline
+
+InkVault is a local application. Foundation should make the safe path the cheap path.
+
+Rules:
+
+- normal vault use performs no network requests;
+- telemetry is absent, not merely disabled by default;
+- raw HTML/scripts are not executed;
+- no embedded browser/webview is introduced for note content;
+- remote image URLs are not fetched;
+- external URL opening requires explicit user action;
+- local image paths must resolve inside the vault containment policy;
+- note body, search query and clipboard content are not logged;
+- search index is documented as a local derived copy of searchable note text and can be cleared/rebuilt;
+- cache/config/log directories use normal per-user OS locations and are not put inside the vault;
+- release secrets exist only in protected release CI, never PR jobs;
+- no plugin execution surface in MVP;
+- no updater/network supply-chain surface in MVP.
+
+A future network feature requires an ADR containing privacy and threat-model sections.
+
+---
+
+# 30. ADR governance
+
+## 30.1. ADR format
+
+Architecture Decision Records live under:
+
+```text
+docs/adr/NNNN-short-kebab-title.md
+```
+
+Template:
+
+```markdown
+# ADR NNNN — Title
+
+Date: YYYY-MM-DD
+Status: Proposed | Accepted | Superseded
+
+## Context
+## Decision
+## Consequences
+## Evidence / benchmarks
+## Migration / rollback
+```
+
+An ADR should be short. It exists to record a decision that changes a durable boundary, not to narrate every refactor.
+
+## 30.2. Changes that REQUIRE an ADR
+
+A maintainer MUST write and accept an ADR before:
+
+- replacing GPUI or allowing GPUI below `app`;
+- replacing Floem editor core or exposing its types outside the editor adapter boundary;
+- changing canonical source coordinates away from UTF-8 bytes;
+- introducing a second persistent user-data store or making SQLite authoritative;
+- storing required app metadata inside the vault;
+- adding Tokio or another general async runtime;
+- adding Tantivy/another body-search engine;
+- enabling raw FTS syntax as default user input;
+- changing the save strategy away from atomic replace + expected-base check;
+- automatically resolving dirty external conflicts destructively;
+- adding a plugin/runtime/script execution surface;
+- adding a webview for core editor rendering;
+- introducing network calls into normal vault operation;
+- adding an auto-updater;
+- changing the one-writable-process-per-vault rule;
+- adding full iCloud coordination semantics;
+- supporting writable symlink/non-UTF8/hard-link semantics;
+- splitting `core` into more crates for architectural rather than mechanical reasons;
+- changing the benchmark baseline/SLO downward as a policy rather than from new representative hardware/user evidence;
+- changing application/bundle identity after first public release;
+- introducing a foundation dependency with a license outside the approved allowlist.
+
+## 30.3. Changes that do NOT require an ADR
+
+No ADR is needed for:
+
+- internal refactor preserving contracts;
+- adding a new Markdown style within the existing projection model;
+- adding a command/view that uses existing domain operations;
+- patch dependency upgrades that preserve graph/license/API contracts;
+- new tests/fixtures/diagnostics;
+- performance optimization that preserves observable semantics;
+- splitting a large source file into modules within the same crate without changing dependency direction.
+
+---
+
+# 31. Architectural constitution — rules not to violate without ADR
+
+These are the shortest version of the handbook. Code review should be able to reject a change by pointing to one of these rules.
+
+1. **Vault files are the only durable source of truth for user notes and attachments.**
+2. **Derived SQLite/cache state must be deletable without losing user content.**
+3. **No required `.inkvault` metadata directory is created inside the vault.**
+4. **Only `inkvault-app` depends on GPUI.**
+5. **Only `core::document::editor_adapter` depends directly on Floem editor-core APIs.**
+6. **Only `core::markdown` depends directly on tree-sitter Markdown APIs.**
+7. **Only `inkvault-search-index` executes SQL/depends directly on rusqlite.**
+8. **Canonical source coordinates are UTF-8 byte offsets.**
+9. **UTF-16 is an adapter metric derived from the rope; it is not a second canonical text model.**
+10. **Visual projection never rewrites or normalizes Markdown source.**
+11. **Tree-sitter output is syntax guidance, not authority for destructive transforms.**
+12. **User input must never trigger O(document) layout/shaping/reprojection in the normal edit path.**
+13. **UI callbacks do not block on filesystem, SQLite, full scan, image decode or long parse.**
+14. **Every stale-capable background result carries revision/generation and is checked before publication.**
+15. **All cross-thread queues are bounded or explicitly coalescing.**
+16. **Watcher events are hints; filesystem reconciliation is authoritative.**
+17. **Path is mutable location; it is not open-document identity.**
+18. **Writable Markdown paths must round-trip as UTF-8 in MVP; never lossy-write a path.**
+19. **Symlinked notes are not editable in MVP.**
+20. **A normal save uses atomic replacement plus expected-base content fingerprint check.**
+21. **Dirty external conflicts never auto-overwrite either copy.**
+22. **Failed/stale saves never clear dirty state.**
+23. **Close/quit cannot claim success while required durable-save outcome is unresolved.**
+24. **File delete means OS Trash; failure does not fall back to permanent deletion.**
+25. **Quick Open and body FTS are separate systems.**
+26. **Default body-search input is literal-safe; raw FTS syntax is not the UI contract.**
+27. **No body trigram/typo engine/Tantivy without measured product need.**
+28. **One process owns writable cache/index state for a vault at a time.**
+29. **No Tokio or second generic async runtime in foundation.**
+30. **No network request is required for normal vault operation.**
+31. **No plugin/script/raw-HTML execution surface in MVP.**
+32. **No auto-updater in MVP.**
+33. **No application code copied from differently licensed Zed editor/application crates just because GPUI itself is permissive.**
+34. **Foundation dependency upgrades are isolated, measured and license-audited.**
+35. **Performance targets are product constraints; regressions are evidence-bearing decisions, not threshold edits.**
+36. **Small-team maintainability wins over speculative abstraction. A new crate/service/runtime/cache requires a concrete problem.**
+
+---
+
+# 32. Bootstrap completion gates
+
+The repository is not ready for ordinary feature iteration until the following gates pass in order.
+
+## Gate 0 — dependency truth
+
+Evidence committed or linked from CI:
+
+- Rust 1.98.0 builds the minimal workspace;
+- exact foundation dependencies resolve;
+- `Cargo.lock` committed;
+- `cargo tree -d` inspected;
+- `cargo deny check` green;
+- app release-builds on macOS/Windows/Linux CI.
+
+Failure means fix the dependency foundation before product code.
+
+## Gate 1 — native editor/input feasibility
+
+On real macOS:
+
+- GPUI window + editor adapter;
+- typing/selection/clipboard/undo/redo;
+- byte↔UTF-16 conversion;
+- Japanese IME composition + candidate bounds;
+- Cyrillic/emoji/ZWJ fixtures.
+
+Pass only if no private custom AppKit text-input subsystem is required.
+
+If this gate fundamentally fails because GPUI cannot satisfy input/accessibility contracts, stop feature implementation and write an ADR evaluating the full-Floem fallback from research. Do not build both frameworks in parallel.
+
+## Gate 2 — live-preview feasibility
+
+Implement headings, bold, inline code, link, local-image placeholder and raw edit-context reveal using `MarkdownTree` + `DisplayMap`.
+
+Pass when:
+
+- source↔visual mapping property tests hold;
+- caret/mouse/selection remain stable;
+- malformed/incomplete Markdown does not break editing;
+- changed projection is bounded.
+
+## Gate 3 — large-note viewport
+
+Use GPUI `List` with semantic/chunk layout units on 5 MiB/100k-line fixture.
+
+Pass when:
+
+- initial editable state does not require layout of the whole document;
+- normal typing/caret movement stays bounded;
+- reveal/image-height changes do not produce pathological scroll jumps;
+- p95 foreground budget is near/inside the foundation target on reference Mac.
+
+If GPUI List fails, an ADR may introduce a custom block-height index; do not preemptively keep both.
+
+## Gate 4 — data safety
+
+Pass deterministic and real-filesystem tests for:
+
+- atomic save;
+- expected-base mismatch;
+- external edit just before commit;
+- edit while prior snapshot saves;
+- save failure;
+- dirty close/quit;
+- rename/delete while open;
+- symlink refusal.
+
+No silent overwrite in the test matrix.
+
+## Gate 5 — vault/search loop
+
+On generated 20k vault:
+
+- background scan publishes usable tree before full index is done;
+- watcher/reconcile handles normal operations and storm overflow;
+- Quick Open responds within target on reference host;
+- FTS builds incrementally and returns partial-index results;
+- current FTS can be interrupted and stale results never publish;
+- DB deletion/corruption causes rebuild rather than data loss.
+
+## Gate 6 — product shell
+
+Only after Gates 0–5:
+
+- file tree commands;
+- tabs/session;
+- complete MVP Markdown styles;
+- real local images;
+- wikilink navigation;
+- Quick Open/search UI;
+- conflict/error UI;
+- settings.
+
+## Gate 7 — release foundation
+
+Before first public MVP:
+
+- all CI green;
+- authoritative macOS benchmark recorded;
+- real GUI/IME smoke complete;
+- release checklist complete;
+- Developer ID signed/notarized DMG passes Gatekeeper;
+- third-party notices generated;
+- cache clearing/rebuild tested;
+- no updater/network behavior unexpectedly present.
+
+---
+
+# 33. Definition of MVP complete
+
+MVP is complete when a user can install InkVault on supported Apple Silicon macOS, point it at an existing ordinary Markdown folder and use the following loop without data loss or noticeable systemic lag:
+
+1. open vault;
+2. browse file tree;
+3. create/open/rename/move/trash Markdown notes and folders;
+4. edit long Markdown with Unicode/IME;
+5. see live-preview formatting while raw source appears at the edit context;
+6. view local images;
+7. switch tabs;
+8. jump through basic Markdown links/wikilinks;
+9. Quick Open files;
+10. search note bodies;
+11. autosave safely;
+12. survive external file changes with explicit conflicts;
+13. reopen the app with useful session state.
+
+It is not necessary for MVP to imitate the rest of Obsidian. In particular, no plugin ecosystem, graph, backlinks panel, properties UI, sync, mobile app, semantic search, rich table editor, Mermaid/MathJax, language-aware code highlighting, exact element-level Live Preview parity or updater is required.
+
+---
+
+# 34. Maintainer implementation workflow
+
+For every feature/change after bootstrap:
+
+1. identify the owning subsystem from the repo map;
+2. verify the change does not violate a constitutional rule;
+3. add/adjust the lowest-level deterministic test first where feasible;
+4. implement through existing domain command/event boundaries;
+5. run targeted tests;
+6. run `just check` before merge;
+7. run relevant benchmark when editor/layout/search/vault hot paths changed;
+8. update an ADR only if a durable boundary changed;
+9. do not opportunistically upgrade foundation dependencies in the same PR.
+
+Code-review questions:
+
+- Is any blocking work reachable from a GPUI callback?
+- Can this background result become stale, and where is its revision/generation check?
+- Is a queue unbounded?
+- Can this path write a different file than the `DocumentId` currently represents?
+- Can a failed save mark content clean?
+- Does a visual feature mutate source to make rendering easier?
+- Did a path get converted with `to_string_lossy()` before a write/rename?
+- Is SQLite leaking into app/core?
+- Is a new abstraction solving a demonstrated second implementation, or merely anticipating one?
+- Did performance-sensitive work add O(document) behavior?
+- Did the change add a network/license/platform surface that needs ADR review?
+
+If the answer exposes a violated invariant, fix the design rather than documenting the violation away.
+
+---
+
+# 35. Handoff contract for the next LLM/developer
+
+This document is deliberately prescriptive.
+
+The next implementation agent MUST NOT restart framework/search/editor architecture selection. It should begin at the earliest incomplete bootstrap gate and implement the structures/contracts here.
+
+When code reality contradicts this handbook:
+
+- for a local implementation detail, adjust the detail while preserving the constitutional contract;
+- for a foundation dependency/API mismatch, prove it with the exact pinned source/compiler output and amend the handbook in the same change;
+- for a constitutional change, stop and write an ADR with measured evidence before proceeding.
+
+There are **no intentionally unresolved critical A/B decisions** in handbook v1. Deferred features are deferred; they are not invitations to redesign the MVP during bootstrap.
+
+---
+
+# 36. Source basis and implementation choices
+
+## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`
+
+This handbook treats these v2 conclusions as its research authority:
+
+- GPUI registry release as primary UI framework and only at app layer;
+- Floem editor core rather than bespoke cursor/selection/undo;
+- transitive/re-exported xi-rope 0.3.2 family rather than direct 0.4 split;
+- tree-sitter Markdown wrapper for incremental syntax hints;
+- custom `DisplayMap` as the unique product-specific editor core;
+- UTF-8 byte canonical source offsets;
+- viewport/block virtualization and bounded invalidation;
+- filesystem as durable truth and watcher events as hints;
+- atomic replacement + base check + explicit dirty conflict;
+- stable document identity separate from mutable path;
+- SQLite FTS5 + separate Quick Open;
+- no Tokio by default;
+- derived cache outside vault;
+- macOS-first staged release;
+- MVP/deferred product boundary.
+
+## 36.2. Concrete implementation policies chosen by this handbook
+
+The research intentionally left some implementation-level latitude. Handbook v1 resolves it as follows:
+
+- Rust toolchain fixed to 1.98.0 / edition 2024 at bootstrap;
+- MPL-2.0 accepted for Nucleo;
+- UTF-16 conversion uses rope metrics rather than a duplicate synchronized UTF-16 tree;
+- parser lag collapses to latest full parse after 64 queued edits or 64 KiB accumulated changed bytes;
+- layout units chunk at 256 lines or 32 KiB max for pathological blocks;
+- watcher debounce 100 ms; poll fallback 2 s;
+- autosave debounce 500 ms;
+- global FTS UI debounce 75 ms;
+- save base identity uses full BLAKE3 content hash plus byte length;
+- single writable process per vault cache enforced with filesystem lock;
+- note deletion uses OS Trash and has no permanent-delete fallback;
+- local image decoded-dimension cap 8192×8192, 64 MiB per decoded image, 128 MiB memory cache;
+- title = first ATX H1 found in first 64 KiB outside fences, else filename stem;
+- search query = Unicode-whitespace tokens quoted and AND-combined, max 512 UTF-8 bytes;
+- FTS BM25 weights = filename 8, title 4, body 1;
+- one search worker + one index writer;
+- session/settings JSON with bounded LRUs;
+- logging retention 7 days / 50 MiB;
+- no CI caching initially;
+- no automated screenshot GUI framework;
+- first public artifact = Apple Silicon macOS 15+ DMG;
+- no cargo-dist and no updater in v1 foundation.
+
+These are chosen for simplicity and determinism. They may be tuned after measurements without re-architecting unless the change crosses an ADR boundary.
+
+## 36.3. Primary sources rechecked while turning research into implementation instructions
+
+The implementation pass rechecked time-sensitive library/tool facts against upstream documentation current on 2026-09-03. Relevant references:
+
+### Core stack
+
+- GPUI 0.2.2 package/docs: https://docs.rs/crate/gpui/0.2.2
+- Floem editor core 0.2.0 manifest/API: https://docs.rs/crate/floem-editor-core/0.2.0/source/Cargo.toml
+- Tree-sitter 0.26.13: https://docs.rs/crate/tree-sitter/0.26.13
+- tree-sitter-md 0.5.3: https://docs.rs/tree-sitter-md/0.5.3/tree_sitter_md/
+- rusqlite 0.40.2: https://docs.rs/crate/rusqlite/0.40.2
+- SQLite FTS5: https://www.sqlite.org/fts5.html
+- notify-debouncer-full 0.7.0: https://docs.rs/crate/notify-debouncer-full/0.7.0
+- atomic-write-file 0.3.1: https://docs.rs/atomic-write-file/0.3.1/atomic_write_file/
+- Nucleo 0.5.0: https://docs.rs/crate/nucleo/0.5.0
+
+### Toolchain / CI / packaging
+
+- Rust 1.98.0 release: https://blog.rust-lang.org/releases/
+- GitHub Actions runner images: https://github.com/actions/runner-images
+- actions/checkout releases: https://github.com/actions/checkout/releases
+- actions/upload-artifact releases: https://github.com/actions/upload-artifact/releases
+- cargo-deny: https://github.com/EmbarkStudios/cargo-deny
+- cargo-about: https://github.com/EmbarkStudios/cargo-about
+- cargo-packager 0.11.8 docs/config: https://docs.rs/cargo-packager/0.11.8/cargo_packager/
+- Apple notarization: https://developer.apple.com/documentation/notaryapi
+
+### Upstream strategy
+
+- Current Zed/GPUI repository is research-only when using older registry GPUI: https://github.com/zed-industries/zed
+- tree-sitter-markdown upstream warning/grammar model: https://github.com/tree-sitter-grammars/tree-sitter-markdown
+
+---
+
+# 37. Final implementation directive
+
+Build InkVault from the inside out:
+
+```text
+reproducible workspace
+→ native text input/editor semantics
+→ coordinates
+→ Markdown syntax snapshot
+→ DisplayMap
+→ virtualized viewport
+→ safe save/conflict
+→ vault scan/reconcile
+→ Quick Open + FTS
+→ product shell
+→ diagnostics/hardening
+→ signed macOS release
+```
+
+Do not start by polishing the sidebar, implementing Obsidian extensions, adding a plugin system or replacing measured bottlenecks in advance.
+
+The first product milestone is not “looks like Obsidian”. It is:
+
+> **An ordinary large Markdown file can be opened, edited with correct IME/caret/selection semantics, rendered through bounded live-preview projection, saved without silent overwrite, and searched/navigated in a large ordinary folder without blocking the UI.**
+
+Once that loop is solid, the remaining MVP UI is comparatively cheap. Protect that asymmetry throughout development.

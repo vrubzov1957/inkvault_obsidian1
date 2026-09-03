@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "host_class": "Apple Silicon M2-class / 16 GB",
+  "targets_ms": {
+    "quick_open_p95": 20,
+    "fts_first_50_warm_p95": 60,
+    "foreground_key_cpu_p95": 4
+  },
+  "measured": null
+}
