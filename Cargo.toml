@@ -16,7 +16,7 @@ authors = ["InkVault contributors"]
 [workspace.dependencies]
 gpui = "=0.2.2"
 floem-editor-core = "=0.2.0"
-tree-sitter = "=0.26.13"
+tree-sitter = "=0.27.0"
 tree-sitter-md = { version = "=0.5.3", features = ["parser"] }
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 notify-debouncer-full = "=0.7.0"
