@@ -1,5 +1,7 @@
 # InkVault — Bootstrap Report v1
 
+> **Historical pre-compiler report.** This file describes the first generated bootstrap before the real macOS compiler run in `docs/build/evidence/boot-fix-macos-2026-09-03.md`. For the corrected source and current handbook-gate audit, use `docs/build/bootstrap-fix-report-v1.md`. Do not use this report as current build status.
+
 **Дата:** 2026-09-03  
 **Артефакт:** `inkvault-bootstrap-v1.zip`  
 **Архитектурный authority:** `inkvault-implementation-foundation-handbook-v1.md`  

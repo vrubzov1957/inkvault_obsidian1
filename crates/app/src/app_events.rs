@@ -11,6 +11,7 @@ pub enum AppEvent {
     IndexProgress { indexed: usize, total: usize },
     IndexFinished { indexed: usize },
     WatcherFailed { message: String },
+    WatcherUsingPolling,
     OperationFailed { message: String },
     OperationSucceeded { message: String },
 }

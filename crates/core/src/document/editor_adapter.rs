@@ -1,8 +1,8 @@
 use crate::{CoreError, CoreResult, Revision, SourceOffset};
 use floem_editor_core::{
-    cursor::{Cursor, CursorAffinity},
+    cursor::Cursor,
     selection::Selection,
-    xi_rope::{Rope, RopeDelta},
+    xi_rope::{Rope, RopeDelta, rope::Utf16CodeUnitsMetric},
 };
 use std::ops::Range;
 
@@ -68,14 +68,14 @@ impl EditorAdapter {
 
     pub fn set_cursor(&mut self, offset: SourceOffset, modify: bool) -> CoreResult<()> {
         self.validate_offset(offset.0)?;
-        self.cursor.set_offset(offset.0, CursorAffinity::Forward, modify, false);
+        self.cursor.set_offset(offset.0, modify, false);
         Ok(())
     }
 
     pub fn select(&mut self, start: SourceOffset, end: SourceOffset) -> CoreResult<()> {
         self.validate_offset(start.0)?;
         self.validate_offset(end.0)?;
-        self.cursor.set_insert(Selection::region(start.0, end.0, CursorAffinity::Forward));
+        self.cursor.set_insert(Selection::region(start.0, end.0));
         Ok(())
     }
 
@@ -114,7 +114,7 @@ impl EditorAdapter {
         } else {
             self.rope.prev_grapheme_offset(current).unwrap_or(0)
         };
-        self.cursor.set_offset(next, CursorAffinity::Forward, modify, false);
+        self.cursor.set_offset(next, modify, false);
         Ok(())
     }
 
@@ -132,7 +132,7 @@ impl EditorAdapter {
         self.rope = delta.apply(&self.rope);
         let new_cursor = range.start + text.len();
         self.cursor.apply_delta(&delta);
-        self.cursor.set_offset(new_cursor, CursorAffinity::Forward, false, false);
+        self.cursor.set_offset(new_cursor, false, false);
         self.revision.0 = self.revision.0.wrapping_add(1);
         Ok(EditOutcome {
             revision: self.revision,
@@ -160,7 +160,29 @@ impl EditorAdapter {
         true
     }
 
-    pub(crate) fn rope(&self) -> &Rope { &self.rope }
+    pub(crate) fn utf16_units_to(&self, offset: usize) -> CoreResult<usize> {
+        self.validate_offset(offset)?;
+        Ok(self.rope.count::<Utf16CodeUnitsMetric>(offset))
+    }
+
+    pub(crate) fn byte_offset_for_utf16(&self, offset: usize) -> CoreResult<usize> {
+        let total = self.rope.count::<Utf16CodeUnitsMetric>(self.rope.len());
+        if offset > total {
+            return Err(CoreError::InvalidOffset { offset, len: total });
+        }
+        let byte_offset = self.rope.count_base_units::<Utf16CodeUnitsMetric>(offset);
+        if self.rope.count::<Utf16CodeUnitsMetric>(byte_offset) != offset {
+            return Err(CoreError::InvalidOffset { offset, len: total });
+        }
+        Ok(byte_offset)
+    }
+
+    pub(crate) fn point_for_offset(&self, offset: usize) -> CoreResult<(usize, usize)> {
+        self.validate_offset(offset)?;
+        let row = self.rope.line_of_offset(offset);
+        let line_start = self.rope.offset_of_line(row);
+        Ok((row, offset - line_start))
+    }
 
     fn validate_offset(&self, offset: usize) -> CoreResult<()> {
         if offset > self.rope.len() || !self.rope.is_codepoint_boundary(offset) {

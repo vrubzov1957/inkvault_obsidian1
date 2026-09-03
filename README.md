@@ -2,7 +2,9 @@
 
 InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A vault is still an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative identity metadata only. Search indexes and other derived caches stay outside the vault.
 
-## MVP vertical slice
+**Bootstrap status:** the repository contains the vertical product skeleton, but it is not yet "MVP complete" under the handbook gates. The latest real macOS compile failures are preserved under `docs/build/evidence/boot-fix-macos-2026-09-03.md`; their source-level fixes are applied in this revision. A fresh macOS `just check`/`just build-release` is still required before Gate 0 can be marked green. Native GPUI IME input, `MarkdownTree`-driven projection, large-note `List` virtualization, and the remaining data-safety/product-shell gates are intentionally reported as open rather than silently treated as done.
+
+## Bootstrap vertical slice
 
 - launcher when no valid last vault exists;
 - Open Vault flow using the platform folder picker;

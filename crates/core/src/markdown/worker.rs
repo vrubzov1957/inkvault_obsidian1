@@ -48,8 +48,8 @@ pub struct ParseWorker {
 impl ParseWorker {
     #[must_use]
     pub fn spawn(capacity: usize) -> Self {
-        let (tx, rx) = async_channel::bounded(capacity.max(1));
-        let (result_tx, result_rx) = async_channel::bounded(capacity.max(1));
+        let (tx, rx) = async_channel::bounded::<ParseCommand>(capacity.max(1));
+        let (result_tx, result_rx) = async_channel::bounded::<ParseWorkerResult>(capacity.max(1));
         thread::Builder::new().name("inkvault-markdown".into()).spawn(move || {
             let mut parser = MarkdownParser::default();
             let mut tree: Option<MarkdownTree> = None;

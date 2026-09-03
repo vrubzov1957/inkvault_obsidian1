@@ -15,8 +15,8 @@ impl SearchWorker {
             std::fs::create_dir_all(parent).map_err(|source| SearchError::Io { path: parent.to_path_buf(), source })?;
         }
         // Open once here solely to initialize schema and obtain a handle tied to the worker connection.
-        let (request_tx, request_rx) = async_channel::bounded(capacity.max(1));
-        let (result_tx, result_rx) = async_channel::bounded(capacity.max(1));
+        let (request_tx, request_rx) = async_channel::bounded::<SearchRequest>(capacity.max(1));
+        let (result_tx, result_rx) = async_channel::bounded::<SearchWorkerResult>(capacity.max(1));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         thread::Builder::new().name("inkvault-search-reader".into()).spawn(move || {
             let database = match SearchDatabase::open(&path) {

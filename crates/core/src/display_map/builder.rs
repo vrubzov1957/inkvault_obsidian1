@@ -134,7 +134,7 @@ fn project_wikilink(text: &str, base: usize, cursor: usize, out: &mut Vec<Visual
     out.push(VisualRun::Hidden {
         source: SourceOffset(base + cursor)..SourceOffset(base + content_start),
     });
-    if let Some(alias) = alias {
+    if alias.is_some() {
         let separator = content_start + target.len();
         out.push(VisualRun::Hidden {
             source: SourceOffset(base + content_start)..SourceOffset(base + separator + 1),

@@ -19,8 +19,8 @@ pub struct SaveWorker {
 impl SaveWorker {
     #[must_use]
     pub fn spawn(capacity: usize) -> Self {
-        let (tx, rx) = async_channel::bounded(capacity.max(1));
-        let (result_tx, result_rx) = async_channel::bounded(capacity.max(1));
+        let (tx, rx) = async_channel::bounded::<SaveRequest>(capacity.max(1));
+        let (result_tx, result_rx) = async_channel::bounded::<SaveResult>(capacity.max(1));
         thread::Builder::new().name("inkvault-save".into()).spawn(move || {
             while let Ok(request) = rx.recv_blocking() {
                 let revision = request.snapshot_revision;

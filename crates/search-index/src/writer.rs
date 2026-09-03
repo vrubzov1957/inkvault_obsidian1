@@ -8,7 +8,7 @@ pub struct IndexWriter {
 
 impl IndexWriter {
     pub fn spawn(path: PathBuf, capacity: usize) -> IndexResult<Self> {
-        let (tx, rx) = async_channel::bounded(capacity.max(1));
+        let (tx, rx) = async_channel::bounded::<IndexCommand>(capacity.max(1));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         thread::Builder::new().name("inkvault-index-writer".into()).spawn(move || writer_loop(path, rx, ready_tx)).map_err(|e| crate::SearchError::WorkerInit(e.to_string()))?;
         ready_rx.recv().map_err(|e| crate::SearchError::WorkerInit(e.to_string()))??;

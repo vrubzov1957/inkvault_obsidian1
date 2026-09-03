@@ -118,7 +118,7 @@ impl WorkspaceWindow {
     pub fn new(init: WorkspaceInit, mut app: AppModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         app.settings.last_vault = Some(init.root.native.clone());
         if let Err(error) = save_settings(&app.settings) { tracing::warn!(%error, "failed to persist last vault"); }
-        let (events_tx, events_rx) = async_channel::bounded(4096);
+        let (events_tx, events_rx) = async_channel::bounded::<AppEvent>(4096);
         start_watcher_service(init.root.clone(), init.tree.clone(), events_tx.clone());
         start_initial_index(init.root.clone(), init.tree.clone(), init.index_writer.commands.clone(), events_tx.clone());
 
@@ -204,7 +204,8 @@ impl WorkspaceWindow {
             }
             AppEvent::IndexProgress { indexed, total } => self.search.indexing = Some((indexed, total)),
             AppEvent::IndexFinished { indexed } => { self.search.indexing = None; self.app.status_message = Some(format!("Indexed {indexed} notes")); }
-            AppEvent::WatcherFailed { message } => self.app.status_message = Some(format!("Watcher fallback required: {message}")),
+            AppEvent::WatcherFailed { message } => self.app.status_message = Some(format!("File watching unavailable: {message}")),
+            AppEvent::WatcherUsingPolling => self.app.status_message = Some("Using polling for file changes".into()),
             AppEvent::OperationSucceeded { message } => self.app.status_message = Some(message),
         }
     }
@@ -821,6 +822,9 @@ fn start_watcher_service(root: inkvault_core::VaultRoot, mut tree: inkvault_core
             Ok(watcher) => watcher,
             Err(error) => { let _ = tx.send_blocking(AppEvent::WatcherFailed { message: error.to_string() }); return; }
         };
+        if watcher.using_polling {
+            let _ = tx.try_send(AppEvent::WatcherUsingPolling);
+        }
         while watcher.hints.recv_blocking().is_ok() {
             match full_reconcile(&root, &tree) {
                 Ok((next, deltas)) => { tree = next.clone(); let _ = tx.send_blocking(AppEvent::VaultReconciled { tree: next, deltas }); }

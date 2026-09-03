@@ -8,6 +8,6 @@ pub mod watcher;
 
 pub use lock::{VaultInstanceLock, cache_dir_for_vault, vault_key};
 pub use metadata::{VaultMetadata, ensure_metadata};
-pub use model::{ImageKind, UnsupportedEntry, VaultDelta, VaultNode, VaultNodeFlags, VaultTreeSnapshot};
+pub use model::{ImageKind, UnsupportedEntry, VaultDelta, VaultNode, VaultNodeFlags, VaultNodeKind, VaultTreeSnapshot};
 pub use scan::scan_vault;
 pub use watcher::{VaultWatcher, WatcherHint};

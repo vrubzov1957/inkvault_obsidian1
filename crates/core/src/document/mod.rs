@@ -7,7 +7,7 @@ pub mod snapshot;
 
 pub use coordinates::CoordinateMapper;
 pub use editor_adapter::{EditOutcome, EditorAdapter};
-pub use encoding::{DecodedText, LineEnding};
+pub use encoding::{DecodedText, LineEnding, decode_utf8, encode_utf8};
 pub use file_io::{LoadedTextFile, load_note_file};
 pub use model::{DiskState, Document};
 pub use snapshot::DocumentSnapshot;
