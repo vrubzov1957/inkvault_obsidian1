@@ -22,7 +22,10 @@ pub fn rename(root: &VaultRoot, source: &VaultRelativePath, new_stem: &str) -> C
         source_path
             .extension()
             .and_then(|extension| extension.to_str())
-            .map_or_else(|| new_stem.to_owned(), |extension| format!("{new_stem}.{extension}"))
+            .map_or_else(
+                || new_stem.to_owned(),
+                |extension| format!("{new_stem}.{extension}"),
+            )
     } else {
         new_stem.to_owned()
     };

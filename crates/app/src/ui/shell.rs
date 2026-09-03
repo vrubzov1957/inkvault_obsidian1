@@ -25,7 +25,11 @@ pub const TEXT_CHROME: Rgba = rgba(0xbfc6cfff);
 pub const TEXT_MUTED: Rgba = rgba(0x9aa1aaff);
 pub const ACCENT: Rgba = rgba(0xff82b2ff);
 pub const LINK: Rgba = rgba(0x2f80f2ff);
-pub const CODE: Rgba = rgba(0xe5c07bff);
+pub const CODE: Rgba = rgba(0xd7dae0ff);
+pub const SYNTAX_COMMENT: Rgba = rgba(0x7f8790ff);
+pub const SYNTAX_KEYWORD: Rgba = rgba(0xc678ddff);
+pub const SYNTAX_STRING: Rgba = rgba(0x98c379ff);
+pub const SYNTAX_NUMBER: Rgba = rgba(0xd19a66ff);
 
 // One family across chrome, editor, search, and overlays keeps metrics deterministic for now.
 pub const UI_FONT_FAMILY: &str = "Menlo";

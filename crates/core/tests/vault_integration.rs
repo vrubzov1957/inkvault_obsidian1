@@ -136,7 +136,11 @@ fn app_initiated_note_rename_preserves_file_identity_and_emits_rename_delta() {
             to,
         } if *id == original_id && from == &before && to == &after
     )));
-    assert!(!deltas.iter().any(|delta| matches!(delta, VaultDelta::Deleted { path, .. } if path == &before)));
+    assert!(
+        !deltas
+            .iter()
+            .any(|delta| matches!(delta, VaultDelta::Deleted { path, .. } if path == &before))
+    );
 }
 
 #[test]
@@ -164,5 +168,8 @@ fn app_initiated_folder_rename_preserves_descendant_identities() {
 
     assert_eq!(tree.by_path(&after).expect("renamed folder").id, folder_id);
     assert_eq!(tree.by_path(&new_note).expect("renamed note").id, note_id);
-    assert_eq!(tree.by_path(&new_note).expect("renamed note").parent, Some(folder_id));
+    assert_eq!(
+        tree.by_path(&new_note).expect("renamed note").parent,
+        Some(folder_id)
+    );
 }

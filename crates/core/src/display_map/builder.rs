@@ -16,6 +16,7 @@ struct SourceLine<'a> {
     start: usize,
     end: usize,
     code_block: Option<(usize, CodeBlockPart)>,
+    code_language: Option<String>,
 }
 
 #[must_use]
@@ -30,6 +31,7 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
     for (line_index, line) in lines.iter().enumerate() {
         let raw_reveal = line_index == reveal_line;
         let code_block = line.code_block.map(|(_, part)| part);
+        let code_language = line.code_language.clone();
         let block_style = if code_block.is_some() {
             TextStyleId::Code
         } else {
@@ -62,6 +64,7 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
             line_index,
             raw_reveal,
             code_block,
+            code_language,
             block_style,
             runs,
         });
@@ -73,6 +76,7 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
             line_index: 0,
             raw_reveal: true,
             code_block: None,
+            code_language: None,
             block_style: TextStyleId::Body,
             runs: Vec::new(),
         });
@@ -98,6 +102,7 @@ fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
             start,
             end,
             code_block: None,
+            code_language: None,
         });
         byte += raw_with_newline.len();
     }
@@ -107,52 +112,89 @@ fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
             start: source.len(),
             end: source.len(),
             code_block: None,
+            code_language: None,
         });
     }
     lines
 }
 
 fn classify_fenced_code(lines: &mut [SourceLine<'_>]) {
-    let mut open: Option<(usize, FenceMarker)> = None;
+    let mut open: Option<(usize, FenceMarker, Option<String>)> = None;
     let mut next_group = 0usize;
     for line in lines {
         let marker = fence_marker(line.raw);
-        match open {
+        match open.clone() {
             None => {
-                if let Some(marker) = marker {
+                if let Some(marker) = marker.filter(|marker| is_opening_fence(line.raw, *marker)) {
                     let group = next_group;
                     next_group += 1;
+                    let language = fence_language(line.raw, marker);
                     line.code_block = Some((group, CodeBlockPart::OpeningFence));
-                    open = Some((group, marker));
+                    line.code_language = language.clone();
+                    open = Some((group, marker, language));
                 }
             }
-            Some((group, opening)) => {
+            Some((group, opening, language)) => {
                 if marker.is_some_and(|candidate| is_closing_fence(line.raw, opening, candidate)) {
                     line.code_block = Some((group, CodeBlockPart::ClosingFence));
+                    line.code_language = language;
                     open = None;
                 } else {
                     line.code_block = Some((group, CodeBlockPart::Body));
+                    line.code_language = language;
                 }
             }
         }
     }
 }
 
+fn fence_language(line: &str, marker: FenceMarker) -> Option<String> {
+    let trimmed = trim_fence_indent(line)?;
+    let info = trimmed.get(marker.width..)?.trim();
+    let language = info.split_whitespace().next()?.trim();
+    (!language.is_empty()).then(|| language.to_ascii_lowercase())
+}
+
+fn trim_fence_indent(line: &str) -> Option<&str> {
+    // Obsidian is permissive about fenced code indentation in nested visual contexts.
+    // Treat any leading horizontal whitespace as presentation indentation and classify
+    // the fence from the first non-whitespace byte. The opening marker kind/width still
+    // governs which closing fence can terminate the block.
+    let leading = line
+        .char_indices()
+        .find_map(|(index, ch)| (!matches!(ch, ' ' | '\t')).then_some(index))
+        .unwrap_or(line.len());
+    line.get(leading..)
+}
+
 fn fence_marker(line: &str) -> Option<FenceMarker> {
-    let trimmed = line.trim_start();
+    let trimmed = trim_fence_indent(line)?;
     let byte = *trimmed.as_bytes().first()?;
     if !matches!(byte, b'`' | b'~') {
         return None;
     }
-    let width = trimmed.bytes().take_while(|candidate| *candidate == byte).count();
+    let width = trimmed
+        .bytes()
+        .take_while(|candidate| *candidate == byte)
+        .count();
     (width >= 3).then_some(FenceMarker { byte, width })
+}
+
+fn is_opening_fence(line: &str, marker: FenceMarker) -> bool {
+    let Some(trimmed) = trim_fence_indent(line) else {
+        return false;
+    };
+    let info = &trimmed[marker.width..];
+    marker.byte != b'`' || !info.contains('`')
 }
 
 fn is_closing_fence(line: &str, opening: FenceMarker, candidate: FenceMarker) -> bool {
     if candidate.byte != opening.byte || candidate.width < opening.width {
         return false;
     }
-    let trimmed = line.trim_start();
+    let Some(trimmed) = trim_fence_indent(line) else {
+        return false;
+    };
     trimmed[candidate.width..].trim().is_empty()
 }
 
@@ -191,14 +233,7 @@ fn project_line_with_reveal(line: &str, base: usize, reveal_markers: bool) -> Ve
     }
     if prefix_hidden > 0 {
         let mut runs = Vec::new();
-        push_marker_or_hidden(
-            &mut runs,
-            line,
-            0,
-            prefix_hidden,
-            base,
-            reveal_markers,
-        );
+        push_marker_or_hidden(&mut runs, line, 0, prefix_hidden, base, reveal_markers);
         runs.extend(project_inline(
             &line[prefix_hidden..],
             base + prefix_hidden,
@@ -309,7 +344,7 @@ fn project_wikilink(
         return None;
     };
     let content_start = cursor + open_len;
-    let close_rel = text[content_start..].find("]]" )?;
+    let close_rel = text[content_start..].find("]]")?;
     let close = content_start + close_rel;
     let end = close + 2;
     let content = &text[content_start..close];
@@ -328,7 +363,14 @@ fn project_wikilink(
     if let Some(alias) = alias {
         let separator = content_start + target.len();
         if reveal_markers {
-            push_text(out, text, content_start, separator + 1, base, TextStyleId::Dim);
+            push_text(
+                out,
+                text,
+                content_start,
+                separator + 1,
+                base,
+                TextStyleId::Dim,
+            );
         } else {
             out.push(VisualRun::Hidden {
                 source: SourceOffset(base + content_start)..SourceOffset(base + separator + 1),
@@ -375,14 +417,7 @@ fn project_markdown_link_or_image(
     push_marker_or_hidden(out, text, cursor, open, base, reveal_markers);
     push_text(out, text, open, label_close, base, TextStyleId::Link);
     if reveal_markers {
-        push_text(
-            out,
-            text,
-            label_close,
-            target_start,
-            base,
-            TextStyleId::Dim,
-        );
+        push_text(out, text, label_close, target_start, base, TextStyleId::Dim);
         push_text(
             out,
             text,

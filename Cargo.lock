@@ -2917,6 +2917,7 @@ dependencies = [
  "gpui",
  "inkvault-core",
  "inkvault-search-index",
+ "regex",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

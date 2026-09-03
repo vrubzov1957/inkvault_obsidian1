@@ -25,7 +25,8 @@ pub fn full_reconcile_after_rename(
     from: &VaultRelativePath,
     to: &VaultRelativePath,
 ) -> CoreResult<(VaultTreeSnapshot, Vec<VaultDelta>)> {
-    let scanned = scan_vault_preserving_ids(root, previous.version.wrapping_add(1), Some(previous))?;
+    let scanned =
+        scan_vault_preserving_ids(root, previous.version.wrapping_add(1), Some(previous))?;
     let (next, renames) = preserve_known_rename(previous, scanned, from, to);
     let deltas = diff_snapshots(previous, &next, &renames);
     Ok((next, deltas))
@@ -36,7 +37,10 @@ fn preserve_known_rename(
     scanned: VaultTreeSnapshot,
     from: &VaultRelativePath,
     to: &VaultRelativePath,
-) -> (VaultTreeSnapshot, Vec<(FileId, VaultRelativePath, VaultRelativePath)>) {
+) -> (
+    VaultTreeSnapshot,
+    Vec<(FileId, VaultRelativePath, VaultRelativePath)>,
+) {
     let previous_by_path = previous
         .nodes
         .iter()

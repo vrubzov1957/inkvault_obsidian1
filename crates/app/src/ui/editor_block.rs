@@ -1,12 +1,13 @@
-use crate::ui::shell::{ACCENT, BG_CODE, BG_SELECTED, CODE, LINK, TEXT, TEXT_MUTED};
+use crate::ui::{
+    shell::{ACCENT, BG_CODE, BG_SELECTED, CODE, LINK, TEXT, TEXT_MUTED},
+    syntax,
+};
 use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, Rgba};
 use inkvault_core::{
     SourceOffset,
-    display_map::{TextStyleId, VisualBlock, VisualRun},
+    display_map::{CodeBlockPart, TextStyleId, VisualBlock, VisualRun},
 };
 use std::ops::Range;
-
-const CARET_GLYPH: &str = "\u{200a}";
 
 #[derive(Clone, Debug, Default)]
 pub struct BlockDecorations {
@@ -18,6 +19,7 @@ pub struct BlockDecorations {
 pub struct PreparedBlock {
     pub text: String,
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    pub caret_byte: Option<usize>,
     pub primary_style: TextStyleId,
     pub is_rule: bool,
     pub is_blank: bool,
@@ -42,7 +44,7 @@ pub fn font_px(style: TextStyleId) -> f32 {
         TextStyleId::Heading1 => 28.0,
         TextStyleId::Heading2 => 22.0,
         TextStyleId::Heading3 | TextStyleId::Heading => 19.0,
-        TextStyleId::Code => 16.0,
+        TextStyleId::Code => 15.5,
         _ => 17.0,
     }
 }
@@ -84,14 +86,16 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
     let mut highlights = Vec::new();
     let mut caret_byte = None;
     for run in &block.runs {
-        let (value, style, source_range) = match run {
+        let (value, style, source_range, replacement) = match run {
             VisualRun::Text {
                 source,
                 text,
                 style,
-            } => (text.as_str(), *style, Some(source.clone())),
+            } => (text.as_str(), *style, Some(source.clone()), false),
             VisualRun::Hidden { .. } => continue,
-            VisualRun::Replacement { label, .. } => (label.as_str(), TextStyleId::Dim, None),
+            VisualRun::Replacement { source, label } => {
+                (label.as_str(), TextStyleId::Dim, Some(source.clone()), true)
+            }
         };
         let start = text.len();
         text.push_str(value);
@@ -100,48 +104,49 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
             continue;
         }
 
-        let mut highlight = HighlightStyle {
-            color: Some(Hsla::from(color(style))),
-            ..Default::default()
+        let syntax_spans = if block.code_block == Some(CodeBlockPart::Body)
+            && style == TextStyleId::Code
+            && !replacement
+        {
+            syntax::highlights(block.code_language.as_deref(), value)
+        } else {
+            Vec::new()
         };
-        if matches!(style, TextStyleId::Strong) {
-            highlight.font_weight = Some(FontWeight::BOLD);
-        }
-        if matches!(style, TextStyleId::Emphasis) {
-            highlight.font_style = Some(FontStyle::Italic);
-        }
-        if style == TextStyleId::Code && !all_visible_text_is_code {
-            highlight.background_color = Some(Hsla::from(BG_CODE));
-        }
-        if matches!(
-            style,
-            TextStyleId::Heading1
-                | TextStyleId::Heading2
-                | TextStyleId::Heading3
-                | TextStyleId::Heading
-        ) {
-            highlight.font_weight = Some(FontWeight::BOLD);
-        }
-        highlights.push((start..end, highlight));
 
-        if let Some(source_range) = source_range {
-            if let Some(selection) = &decorations.selection {
+        let visible_selection = source_range.as_ref().and_then(|source_range| {
+            decorations.selection.as_ref().and_then(|selection| {
                 let selection_start = selection.start.0.max(source_range.start.0);
                 let selection_end = selection.end.0.min(source_range.end.0);
-                if selection_start < selection_end
+                if selection_start >= selection_end {
+                    return None;
+                }
+                if !replacement
                     && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
                 {
-                    highlights.push((
-                        start + selection_start - source_range.start.0
-                            ..start + selection_end - source_range.start.0,
-                        HighlightStyle {
-                            background_color: Some(Hsla::from(BG_SELECTED)),
-                            ..Default::default()
-                        },
-                    ));
+                    Some(
+                        selection_start - source_range.start.0
+                            ..selection_end - source_range.start.0,
+                    )
+                } else {
+                    // Replacements deliberately collapse a source range to one visible token.
+                    // Selecting any part of the source token highlights the whole replacement.
+                    Some(0..value.len())
                 }
-            }
+            })
+        });
+
+        push_composed_highlights(
+            &mut highlights,
+            start,
+            value.len(),
+            base_highlight(style, all_visible_text_is_code),
+            &syntax_spans,
+            visible_selection.as_ref(),
+        );
+
+        if let Some(source_range) = source_range {
             if caret_byte.is_none()
+                && !replacement
                 && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
                 && decorations.caret.is_some_and(|caret| {
                     caret.0 >= source_range.start.0 && caret.0 <= source_range.end.0
@@ -163,14 +168,6 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
     if text.is_empty() && decorations.caret == Some(block.source.start) {
         caret_byte = Some(0);
     }
-    if let Some(caret_byte) = caret_byte {
-        insert_caret(
-            &mut text,
-            &mut highlights,
-            caret_byte,
-            decorations.caret_visible,
-        );
-    }
 
     let trimmed = text.trim();
     PreparedBlock {
@@ -180,36 +177,77 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
         is_code: block.code_block.is_some(),
         text,
         highlights,
+        caret_byte: decorations.caret_visible.then_some(caret_byte).flatten(),
         primary_style,
     }
 }
 
-fn insert_caret(
-    text: &mut String,
-    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
-    caret_byte: usize,
-    visible: bool,
-) {
-    let caret_byte = caret_byte.min(text.len());
-    text.insert_str(caret_byte, CARET_GLYPH);
-    let width = CARET_GLYPH.len();
-    for (range, _) in highlights.iter_mut() {
-        if range.start >= caret_byte {
-            range.start += width;
-            range.end += width;
-        } else if range.end > caret_byte {
-            range.end += width;
-        }
+fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> HighlightStyle {
+    let mut highlight = HighlightStyle {
+        color: Some(Hsla::from(color(style))),
+        ..Default::default()
+    };
+    if matches!(style, TextStyleId::Strong) {
+        highlight.font_weight = Some(FontWeight::BOLD);
     }
-    if visible {
-        highlights.push((
-            caret_byte..caret_byte + width,
-            HighlightStyle {
-                background_color: Some(Hsla::from(TEXT)),
-                color: Some(Hsla::from(TEXT)),
-                ..Default::default()
-            },
-        ));
+    if matches!(style, TextStyleId::Emphasis) {
+        highlight.font_style = Some(FontStyle::Italic);
+    }
+    if style == TextStyleId::Code && !all_visible_text_is_code {
+        highlight.background_color = Some(Hsla::from(BG_CODE));
+    }
+    if matches!(
+        style,
+        TextStyleId::Heading1
+            | TextStyleId::Heading2
+            | TextStyleId::Heading3
+            | TextStyleId::Heading
+    ) {
+        highlight.font_weight = Some(FontWeight::BOLD);
+    }
+    highlight
+}
+
+fn push_composed_highlights(
+    output: &mut Vec<(Range<usize>, HighlightStyle)>,
+    global_start: usize,
+    len: usize,
+    base: HighlightStyle,
+    syntax_spans: &[syntax::SyntaxHighlight],
+    selection: Option<&Range<usize>>,
+) {
+    let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
+    let mut boundaries = Vec::with_capacity(2 + syntax_spans.len() * 2 + selection_boundary_count);
+    boundaries.push(0);
+    boundaries.push(len);
+    for syntax in syntax_spans {
+        boundaries.push(syntax.range.start.min(len));
+        boundaries.push(syntax.range.end.min(len));
+    }
+    if let Some(selection) = selection {
+        boundaries.push(selection.start.min(len));
+        boundaries.push(selection.end.min(len));
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    for pair in boundaries.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        if start >= end {
+            continue;
+        }
+        let mut highlight = base.clone();
+        if let Some(syntax) = syntax_spans
+            .iter()
+            .find(|syntax| syntax.range.start <= start && end <= syntax.range.end)
+        {
+            highlight.color = Some(Hsla::from(syntax.color));
+        }
+        if selection.is_some_and(|selection| selection.start <= start && end <= selection.end) {
+            highlight.background_color = Some(Hsla::from(BG_SELECTED));
+        }
+        output.push((global_start + start..global_start + end, highlight));
     }
 }
 
@@ -225,6 +263,7 @@ mod tests {
             line_index: 0,
             raw_reveal: false,
             code_block: None,
+            code_language: None,
             block_style: TextStyleId::Body,
             runs: vec![
                 VisualRun::Text {
@@ -257,6 +296,7 @@ mod tests {
             line_index: 1,
             raw_reveal: true,
             code_block: Some(CodeBlockPart::Body),
+            code_language: Some("yaml".into()),
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(9),
@@ -277,6 +317,7 @@ mod tests {
             line_index: 0,
             raw_reveal: true,
             code_block: None,
+            code_language: None,
             block_style: TextStyleId::Heading1,
             runs: vec![
                 VisualRun::Text {
@@ -297,12 +338,13 @@ mod tests {
     }
 
     #[test]
-    fn selection_and_caret_are_projected_into_visible_source_runs() {
+    fn selection_and_caret_are_projected_without_mutating_visible_text() {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(5),
             line_index: 0,
             raw_reveal: true,
             code_block: None,
+            code_language: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(5),
@@ -316,7 +358,64 @@ mod tests {
             caret_visible: true,
         };
         let prepared = prepare(&block, &decorations);
-        assert!(prepared.text.contains(CARET_GLYPH));
-        assert!(prepared.highlights.iter().any(|(_, style)| style.background_color.is_some()));
+        assert_eq!(prepared.text, "hello");
+        assert_eq!(prepared.caret_byte, Some(4));
+        assert!(
+            prepared
+                .highlights
+                .iter()
+                .any(|(_, style)| style.background_color.is_some())
+        );
+    }
+
+    #[test]
+    fn code_language_adds_syntax_color_spans() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(11),
+            line_index: 1,
+            raw_reveal: false,
+            code_block: Some(CodeBlockPart::Body),
+            code_language: Some("rust".into()),
+            block_style: TextStyleId::Code,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(11),
+                text: "let n = 42;".into(),
+                style: TextStyleId::Code,
+            }],
+        };
+        let prepared = prepare(&block, &BlockDecorations::default());
+        assert!(prepared.highlights.len() > 1);
+    }
+
+    #[test]
+    fn syntax_and_selection_highlights_form_a_non_overlapping_partition() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(19),
+            line_index: 1,
+            raw_reveal: false,
+            code_block: Some(CodeBlockPart::Body),
+            code_language: Some("rust".into()),
+            block_style: TextStyleId::Code,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(19),
+                text: "let n = 42; // note".into(),
+                style: TextStyleId::Code,
+            }],
+        };
+        let prepared = prepare(
+            &block,
+            &BlockDecorations {
+                selection: Some(SourceOffset(4)..SourceOffset(10)),
+                caret: None,
+                caret_visible: false,
+            },
+        );
+        let mut cursor = 0;
+        for (range, _) in &prepared.highlights {
+            assert_eq!(range.start, cursor);
+            assert!(range.start < range.end);
+            cursor = range.end;
+        }
+        assert_eq!(cursor, prepared.text.len());
     }
 }

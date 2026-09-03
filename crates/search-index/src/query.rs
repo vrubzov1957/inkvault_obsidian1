@@ -34,11 +34,7 @@ pub fn locate_current_match(
 ) -> Option<std::ops::Range<usize>> {
     if let Some(range) = search_terms
         .iter()
-        .filter_map(|term| {
-            source
-                .find(term)
-                .map(|start| start..start + term.len())
-        })
+        .filter_map(|term| source.find(term).map(|start| start..start + term.len()))
         .min_by_key(|range| range.start)
     {
         return Some(range);

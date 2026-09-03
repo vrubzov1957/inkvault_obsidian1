@@ -136,3 +136,47 @@ fn trailing_newline_exposes_an_editable_empty_last_line() {
     assert_eq!(map.blocks[1].source.start.0, source.len());
     assert!(map.blocks[1].raw_reveal);
 }
+
+#[test]
+fn fenced_code_keeps_blank_lines_in_one_block_and_propagates_language() {
+    let source = "```rust\nfn main() {\n\n    println!(\"ok\");\n}\n```\n";
+    let map = build_display_map(source, Revision(13), 99);
+    assert_eq!(map.blocks[0].code_language.as_deref(), Some("rust"));
+    assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[2].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[2].visible_text(), "");
+    assert_eq!(map.blocks[2].code_language.as_deref(), Some("rust"));
+    assert_eq!(map.blocks[5].code_block, Some(CodeBlockPart::ClosingFence));
+    assert_eq!(map.blocks[5].code_language.as_deref(), Some("rust"));
+}
+
+#[test]
+fn fenced_code_only_closes_with_matching_marker_and_sufficient_width() {
+    let source = "````python\n```\n~~~\nprint('still code')\n````\n";
+    let map = build_display_map(source, Revision(14), 99);
+    assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[2].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[3].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[4].code_block, Some(CodeBlockPart::ClosingFence));
+    assert_eq!(map.blocks[3].code_language.as_deref(), Some("python"));
+}
+
+#[test]
+fn fenced_code_accepts_indented_fences_but_rejects_backticks_in_info_string() {
+    let source =
+        "    ```rust\nindented\n    ```\n\t~~~yaml\nbody\n\t~~~\n```bad`info\nnot fenced\n";
+    let map = build_display_map(source, Revision(15), 99);
+
+    assert_eq!(map.blocks[0].code_block, Some(CodeBlockPart::OpeningFence));
+    assert_eq!(map.blocks[0].code_language.as_deref(), Some("rust"));
+    assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[2].code_block, Some(CodeBlockPart::ClosingFence));
+
+    assert_eq!(map.blocks[3].code_block, Some(CodeBlockPart::OpeningFence));
+    assert_eq!(map.blocks[3].code_language.as_deref(), Some("yaml"));
+    assert_eq!(map.blocks[4].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[5].code_block, Some(CodeBlockPart::ClosingFence));
+
+    assert_eq!(map.blocks[6].code_block, None);
+    assert_eq!(map.blocks[7].code_block, None);
+}

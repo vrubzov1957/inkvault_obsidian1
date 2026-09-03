@@ -1,5 +1,20 @@
 # Changelog
 
+## Iteration 3 — editor interaction and visual fidelity pass — 2026-09-03
+
+- Follow-up correction: removed the unused `set_editor_cursor` helper that produced the native `dead_code` warning.
+- Follow-up correction: rename now keeps the edited value mirrored in tree/title but paints the caret only on the surface that initiated rename; the old blue outline/extra rename padding was removed, and blur/Enter commit while Escape cancels.
+- Follow-up correction: global search now exposes an explicit back-to-tree control.
+- Follow-up correction: fenced-code classification now accepts arbitrary leading horizontal indentation (spaces/tabs) while retaining matching marker/width close rules and the backtick-info validation.
+- Replaced placeholder/glyph chrome with embedded monochrome SVG assets for the activity rail, sidebar toolbar, tabs and editor toolbar; tree rows now follow the Obsidian-style disclosure-only layout and keep text/icons vertically centered.
+- Fixed tab label clipping/ellipsis and synchronized active-tab selection with the file tree so switching tabs no longer leaves a second stale highlighted row.
+- Replaced the synthetic text caret with a paint-only 1 px caret positioned from GPUI `TextLayout`; pointer clicks and drag selection now map shaped visible text back through `DisplayMap` to source offsets.
+- Added source-backed mouse selection, Cmd/Ctrl copy/cut/paste/select-all actions and editor/tree right-click context menus.
+- Made inline rename enter from the editor title, `F2`, tree context menu and Markdown tree double-click; single/double-click dispatch is separated so the second click no longer immediately clears rename state.
+- Tightened fenced-code marker/close rules, kept blank lines on the same code surface, increased code padding/rounding and added a transient `Code copied` notice; the follow-up parser accepts Obsidian-style indented fences.
+- Propagated fenced-code info-string language through `DisplayMap` and added lightweight syntax coloring for common languages using the already-pinned workspace `regex` dependency; no new dependency version was introduced.
+- Extended source-level regression/audit coverage for code-fence parsing, hit testing, caret rendering, selection, rename dispatch, tab clipping, context menus, SVG assets and syntax-highlight span composition.
+
 ## Bootstrap runtime/UI correction pass v1.4 — 2026-09-03
 
 - Replaced focus-dependent mouse action dispatch for visible create controls with direct GPUI entity click listeners; New Note/New Folder now start the domain create flow from the clicked control itself.

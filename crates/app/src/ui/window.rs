@@ -12,11 +12,12 @@ use crate::{
         },
         editor_block,
         file_tree::visible_rows,
+        icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
         search_panel::{SEARCH_INPUT_HEIGHT, SEARCH_RESULT_HEIGHT},
         shell::{
             BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_INACTIVE,
-            BORDER, CODE, LINK, TEXT, TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY,
+            BORDER, CODE, TEXT, TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY,
         },
         sidebar::{DEFAULT_TREE_WIDTH, RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -26,12 +27,13 @@ use crate::{
 use async_channel::{Receiver, Sender};
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, KeyDownEvent, ListAlignment,
-    ListState, Render, SharedString, StyledText, Timer, Window, WindowControlArea, div, list,
-    prelude::*, px,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, SharedString,
+    StyledText, TextLayout, Timer, Window, WindowControlArea, canvas, div, fill, list, prelude::*,
+    px, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset,
-    display_map::{CodeBlockPart, DisplayMap, VisualBlock},
+    display_map::{CodeBlockPart, DisplayMap, VisualBlock, visible_byte_to_source},
     document::{Document, encode_utf8, load_note_file},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
@@ -147,6 +149,12 @@ impl Render for LandingWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameSurface {
+    Tree,
+    Header,
+}
+
 #[derive(Clone, Debug)]
 struct RenameEdit {
     file_id: FileId,
@@ -154,6 +162,19 @@ struct RenameEdit {
     original_value: String,
     value: String,
     cursor: usize,
+    surface: RenameSurface,
+}
+
+#[derive(Clone, Debug)]
+enum ContextMenuTarget {
+    Editor,
+    Tree(FileId),
+}
+
+#[derive(Clone, Debug)]
+struct ContextMenuState {
+    position: Point<Pixels>,
+    target: ContextMenuTarget,
 }
 
 pub struct WorkspaceWindow {
@@ -174,6 +195,8 @@ pub struct WorkspaceWindow {
     caret_visible: bool,
     next_caret_toggle: Instant,
     rename_edit: Option<RenameEdit>,
+    mouse_selection_anchor: Option<SourceOffset>,
+    context_menu: Option<ContextMenuState>,
 }
 
 impl WorkspaceWindow {
@@ -234,6 +257,8 @@ impl WorkspaceWindow {
             caret_visible: true,
             next_caret_toggle: Instant::now() + CARET_BLINK,
             rename_edit: None,
+            mouse_selection_anchor: None,
+            context_menu: None,
         };
         for path in restore_tabs {
             if let Some(node) = workspace.vault.tree.by_path(&path) {
@@ -260,8 +285,8 @@ impl WorkspaceWindow {
         changed |= self.maybe_autosave();
         changed |= self.maybe_dispatch_search();
         if (self.vault.active_document.is_some()
-                || self.search.mode != SearchMode::None
-                || self.rename_edit.is_some())
+            || self.search.mode != SearchMode::None
+            || self.rename_edit.is_some())
             && Instant::now() >= self.next_caret_toggle
         {
             self.caret_visible = !self.caret_visible;
@@ -594,27 +619,57 @@ impl WorkspaceWindow {
     }
 
     fn on_tree_click(&mut self, file_id: FileId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename_edit.as_ref().is_some_and(|edit| edit.file_id == file_id) {
+        if self
+            .rename_edit
+            .as_ref()
+            .is_some_and(|edit| edit.file_id == file_id)
+        {
             window.focus(&self.focus_handle);
             return;
         }
-        self.rename_edit = None;
+        if self.rename_edit.is_some() && !self.commit_rename() {
+            window.focus(&self.focus_handle);
+            cx.notify();
+            return;
+        }
+        self.context_menu = None;
         self.vault.selected_node = Some(file_id);
         let Some(node) = self.vault.tree.node(file_id).cloned() else {
             return;
         };
         match node.kind {
-            VaultNodeKind::Folder => {
-                let key = node.relative_path.0.to_string();
-                if !self.vault.expanded.remove(&key) {
-                    self.vault.expanded.insert(key);
-                }
-                self.persist_session();
-            }
+            // Handbook interaction: a folder single-click selects it. Expansion belongs to the
+            // disclosure control or a double-click, so selecting a create target is stable.
+            VaultNodeKind::Folder | VaultNodeKind::Image(_) => {}
             VaultNodeKind::Markdown => {
                 self.spawn_open_note(file_id);
                 window.focus(&self.focus_handle);
             }
+        }
+        cx.notify();
+    }
+
+    fn toggle_tree_folder(&mut self, file_id: FileId) {
+        let Some(node) = self.vault.tree.node(file_id) else {
+            return;
+        };
+        if !matches!(node.kind, VaultNodeKind::Folder) {
+            return;
+        }
+        let key = node.relative_path.0.to_string();
+        if !self.vault.expanded.remove(&key) {
+            self.vault.expanded.insert(key);
+        }
+        self.persist_session();
+    }
+
+    fn on_tree_double_click(&mut self, file_id: FileId, cx: &mut Context<Self>) {
+        let Some(node) = self.vault.tree.node(file_id).cloned() else {
+            return;
+        };
+        match node.kind {
+            VaultNodeKind::Folder => self.toggle_tree_folder(file_id),
+            VaultNodeKind::Markdown => self.begin_rename_on(file_id, RenameSurface::Tree),
             VaultNodeKind::Image(_) => {
                 cx.open_with_system(&self.vault.root.resolve(&node.relative_path))
             }
@@ -622,23 +677,67 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn set_editor_cursor(&mut self, line: usize, offset: usize) {
+    fn open_context_menu(&mut self, target: ContextMenuTarget, position: Point<Pixels>) {
+        self.context_menu = Some(ContextMenuState { position, target });
+    }
+
+    fn begin_editor_selection(&mut self, line: usize, offset: SourceOffset, extend: bool) {
         self.reset_caret_blink();
+        self.context_menu = None;
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let mut anchor = offset;
+        if let Some(document) = self.vault.documents.get_mut(&document_id) {
+            let safe = SourceOffset(offset.0.min(document.editor.len()));
+            if extend {
+                let cursor = document.editor.cursor_offset();
+                anchor = document
+                    .editor
+                    .selection()
+                    .map(|(a, b)| if cursor == a { b } else { a })
+                    .unwrap_or(cursor);
+                let _ = document.editor.select(anchor, safe);
+            } else {
+                anchor = safe;
+                let _ = document.editor.set_cursor(safe, false);
+            }
+        }
+        self.mouse_selection_anchor = Some(anchor);
+        if self.editor.reveal_line != line {
+            self.editor.reveal_line = line;
+            self.editor.invalidate_projection();
+        }
+    }
+
+    fn extend_editor_selection(&mut self, line: usize, offset: SourceOffset) {
+        let Some(anchor) = self.mouse_selection_anchor else {
+            return;
+        };
         let Some(document_id) = self.vault.active_document else {
             return;
         };
         if let Some(document) = self.vault.documents.get_mut(&document_id) {
-            let safe = offset.min(document.editor.len());
-            let _ = document.editor.set_cursor(SourceOffset(safe), false);
-            if self.editor.reveal_line != line {
-                self.editor.reveal_line = line;
-                self.editor.invalidate_projection();
-            }
+            let safe = SourceOffset(offset.0.min(document.editor.len()));
+            let _ = document.editor.select(anchor, safe);
         }
+        if self.editor.reveal_line != line {
+            self.editor.reveal_line = line;
+            self.editor.invalidate_projection();
+        }
+        self.reset_caret_blink();
+    }
+
+    fn end_editor_selection(&mut self) {
+        self.mouse_selection_anchor = None;
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        if event.keystroke.key == "escape" && self.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.rename_edit.is_some() {
             self.handle_rename_key(event);
             cx.notify();
@@ -727,7 +826,6 @@ impl WorkspaceWindow {
     }
 
     fn begin_rename_selected(&mut self) {
-        self.search.mode = SearchMode::None;
         let file_id = self.vault.selected_node.or_else(|| {
             self.vault
                 .active_document
@@ -738,6 +836,13 @@ impl WorkspaceWindow {
             self.show_notice("Select a file or folder to rename");
             return;
         };
+        self.begin_rename_on(file_id, RenameSurface::Tree);
+    }
+
+    fn begin_rename_on(&mut self, file_id: FileId, surface: RenameSurface) {
+        self.search.mode = SearchMode::None;
+        self.context_menu = None;
+        self.vault.selected_node = Some(file_id);
         let Some(node) = self.vault.tree.node(file_id).cloned() else {
             return;
         };
@@ -750,8 +855,7 @@ impl WorkspaceWindow {
             affected && !matches!(document.disk.save_state, SaveState::Clean)
         });
         if has_unsafe_open_document {
-            self.app.status_message =
-                Some("Save affected notes before renaming this item".into());
+            self.app.status_message = Some("Save affected notes before renaming this item".into());
             self.show_notice("Rename paused until affected notes are durably saved");
             return;
         }
@@ -771,6 +875,7 @@ impl WorkspaceWindow {
             original_value: value.clone(),
             cursor: value.len(),
             value,
+            surface,
         });
         self.reset_caret_blink();
     }
@@ -845,19 +950,19 @@ impl WorkspaceWindow {
         }
     }
 
-    fn commit_rename(&mut self) {
+    fn commit_rename(&mut self) -> bool {
         let Some(edit) = self.rename_edit.as_ref() else {
-            return;
+            return true;
         };
         if edit.value == edit.original_value {
             self.rename_edit = None;
-            return;
+            return true;
         }
         if let Err(error) = validate_rename_stem(&edit.value) {
             let message = format!("Rename rejected: {error}");
             self.app.status_message = Some(message.clone());
             self.show_notice(message);
-            return;
+            return false;
         }
         let edit = self.rename_edit.take().expect("rename edit checked above");
         let root = self.vault.root.clone();
@@ -890,6 +995,7 @@ impl WorkspaceWindow {
                 }
             }
         });
+        true
     }
 
     fn on_rename_selected(
@@ -1185,8 +1291,7 @@ impl WorkspaceWindow {
                             revision: document.editor.revision(),
                         };
                         self.editor.dirty_since.insert(document_id, Instant::now());
-                        flush_latest_for_close =
-                            self.editor.pending_close.contains(&document_id);
+                        flush_latest_for_close = self.editor.pending_close.contains(&document_id);
                     }
                 }
                 if close_after_save {
@@ -1260,7 +1365,11 @@ impl WorkspaceWindow {
     }
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
-        self.rename_edit = None;
+        if self.rename_edit.is_some() && !self.commit_rename() {
+            window.focus(&self.focus_handle);
+            cx.notify();
+            return;
+        }
         self.search.mode = SearchMode::QuickOpen;
         self.search.query.clear();
         self.search.selected = 0;
@@ -1270,7 +1379,11 @@ impl WorkspaceWindow {
     }
     fn activate_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
-        self.rename_edit = None;
+        if self.rename_edit.is_some() && !self.commit_rename() {
+            window.focus(&self.focus_handle);
+            cx.notify();
+            return;
+        }
         self.search.mode = SearchMode::Global;
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
@@ -1295,72 +1408,96 @@ impl WorkspaceWindow {
         self.edit_history(false);
         cx.notify();
     }
-    fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    fn copy_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.vault.active_document else {
-            return;
+            return false;
         };
         let Some(document) = self.vault.documents.get(&id) else {
-            return;
+            return false;
         };
         let Some((a, b)) = document.editor.selection().filter(|(a, b)| a != b) else {
-            return;
+            return false;
         };
         let source = document.editor.source();
         let range = a.0.min(b.0)..a.0.max(b.0);
         cx.write_to_clipboard(ClipboardItem::new_string(source[range].to_owned()));
+        true
     }
-    fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+
+    fn cut_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.vault.active_document else {
-            return;
+            return false;
         };
         let Some(document) = self.vault.documents.get_mut(&id) else {
-            return;
+            return false;
         };
         let Some((a, b)) = document.editor.selection().filter(|(a, b)| a != b) else {
-            return;
+            return false;
         };
         let source = document.editor.source();
         let range = a.0.min(b.0)..a.0.max(b.0);
         cx.write_to_clipboard(ClipboardItem::new_string(source[range.clone()].to_owned()));
-        if document.editor.replace(range, "").is_ok() {
-            document.mark_edited();
-            self.editor.dirty_since.insert(id, Instant::now());
-            self.editor.invalidate_projection();
-            self.sync_reveal_to_active_cursor();
+        if document.editor.replace(range, "").is_err() {
+            return false;
+        }
+        document.mark_edited();
+        self.editor.dirty_since.insert(id, Instant::now());
+        self.editor.invalidate_projection();
+        self.sync_reveal_to_active_cursor();
+        true
+    }
+
+    fn paste_editor_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return false;
+        };
+        let Some(id) = self.vault.active_document else {
+            return false;
+        };
+        let Some(document) = self.vault.documents.get_mut(&id) else {
+            return false;
+        };
+        if document.editor.insert(&text).is_err() {
+            return false;
+        }
+        document.mark_edited();
+        self.editor.dirty_since.insert(id, Instant::now());
+        self.editor.invalidate_projection();
+        self.sync_reveal_to_active_cursor();
+        true
+    }
+
+    fn select_all_editor(&mut self) -> bool {
+        let Some(id) = self.vault.active_document else {
+            return false;
+        };
+        let Some(document) = self.vault.documents.get_mut(&id) else {
+            return false;
+        };
+        let len = document.editor.len();
+        document
+            .editor
+            .select(SourceOffset(0), SourceOffset(len))
+            .is_ok()
+    }
+
+    fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.copy_editor_selection(cx) {
+            cx.notify();
+        }
+    }
+    fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if self.cut_editor_selection(cx) {
             cx.notify();
         }
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            return;
-        };
-        let Some(id) = self.vault.active_document else {
-            return;
-        };
-        let Some(document) = self.vault.documents.get_mut(&id) else {
-            return;
-        };
-        if document.editor.insert(&text).is_ok() {
-            document.mark_edited();
-            self.editor.dirty_since.insert(id, Instant::now());
-            self.editor.invalidate_projection();
-            self.sync_reveal_to_active_cursor();
+        if self.paste_editor_clipboard(cx) {
             cx.notify();
         }
     }
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else {
-            return;
-        };
-        let Some(document) = self.vault.documents.get_mut(&id) else {
-            return;
-        };
-        let len = document.editor.len();
-        if document
-            .editor
-            .select(SourceOffset(0), SourceOffset(len))
-            .is_ok()
-        {
+        if self.select_all_editor() {
             cx.notify();
         }
     }
@@ -1593,6 +1730,11 @@ impl WorkspaceWindow {
                     .get(index.min(self.vault.tabs.len().saturating_sub(1)))
                     .copied()
             });
+            self.vault.selected_node = self
+                .vault
+                .active_document
+                .and_then(|active| self.vault.documents.get(&active))
+                .map(|document| document.file_id);
             self.editor.reveal_line = 0;
             self.editor.invalidate_projection();
         }
@@ -1640,6 +1782,7 @@ impl WorkspaceWindow {
 
     fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let rows = visible_rows(&self.vault.tree, &self.vault.expanded);
+        let weak = cx.weak_entity();
         let mut tree = div()
             .id("file-tree-scroll")
             .flex_1()
@@ -1647,27 +1790,13 @@ impl WorkspaceWindow {
             .py_2();
         for row in rows {
             let id = row.node.id;
-            let selected = self.vault.selected_node == Some(id)
-                || self
+            let selected = self.vault.selected_node == Some(id);
+            let is_folder = matches!(row.node.kind, VaultNodeKind::Folder);
+            let expanded = is_folder
+                && self
                     .vault
-                    .active_document
-                    .and_then(|doc| self.vault.documents.get(&doc))
-                    .is_some_and(|doc| doc.file_id == id);
-            let icon = match &row.node.kind {
-                VaultNodeKind::Folder => {
-                    if self
-                        .vault
-                        .expanded
-                        .contains(row.node.relative_path.0.as_str())
-                    {
-                        "⌄"
-                    } else {
-                        "›"
-                    }
-                }
-                VaultNodeKind::Markdown => "·",
-                VaultNodeKind::Image(_) => "◇",
-            };
+                    .expanded
+                    .contains(row.node.relative_path.0.as_str());
             let display_name = match &row.node.kind {
                 VaultNodeKind::Markdown => row
                     .node
@@ -1678,57 +1807,121 @@ impl WorkspaceWindow {
                     .to_owned(),
                 _ => row.node.name.clone(),
             };
-            let label = if let Some(edit) = self.rename_edit.as_ref().filter(|edit| edit.file_id == id) {
-                let cursor = clamp_char_boundary(&edit.value, edit.cursor);
-                let (before, after) = edit.value.split_at(cursor);
-                let mut caret = div().w(px(1.0)).h(px(16.0)).flex_none();
-                if self.caret_visible {
-                    caret = caret.bg(TEXT);
-                }
+
+            let disclosure = if is_folder {
+                let weak = weak.clone();
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h(px(24.0))
-                    .px_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(LINK)
-                    .bg(BG_ROOT)
+                    .id(SharedString::from(format!("tree-disclosure-{}", id.0)))
+                    .size(px(18.0))
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .overflow_hidden()
-                    .text_color(TEXT)
-                    .child(before.to_owned())
-                    .child(caret)
-                    .child(after.to_owned())
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .child(icons::icon(
+                        if expanded {
+                            icons::CHEVRON_DOWN
+                        } else {
+                            icons::CHEVRON_RIGHT
+                        },
+                        14.0,
+                        TEXT_MUTED,
+                    ))
+                    .on_click(move |_, _, app| {
+                        app.stop_propagation();
+                        let _ = weak.update(app, |this, cx| {
+                            this.vault.selected_node = Some(id);
+                            this.toggle_tree_folder(id);
+                            cx.notify();
+                        });
+                    })
             } else {
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_ellipsis()
-                    .child(display_name)
+                    .size(px(18.0))
+                    .flex_none()
+                    .id(SharedString::from(format!(
+                        "tree-disclosure-placeholder-{}",
+                        id.0
+                    )))
             };
-            let left = 10.0 + row.depth as f32 * 18.0;
+
+            let mut label = div()
+                .id(SharedString::from(format!("tree-label-{}", id.0)))
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_ellipsis();
+            if let Some(edit) = self.rename_edit.as_ref().filter(|edit| edit.file_id == id) {
+                if edit.surface == RenameSurface::Tree {
+                    let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+                    let (before, after) = edit.value.split_at(cursor);
+                    let mut caret = div().w(px(1.0)).h(px(15.0)).flex_none();
+                    if self.caret_visible {
+                        caret = caret.bg(TEXT);
+                    }
+                    label = label
+                        .flex()
+                        .items_center()
+                        .text_color(TEXT)
+                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            let _ = this.commit_rename();
+                            cx.notify();
+                        }))
+                        .child(before.to_owned())
+                        .child(caret)
+                        .child(after.to_owned());
+                } else {
+                    label = label.child(edit.value.clone());
+                }
+            } else {
+                label = label.child(display_name);
+            }
+            let left = 4.0 + row.depth as f32 * 18.0;
             let mut line = div()
                 .id(SharedString::from(format!("tree-{}", id.0)))
                 .h(px(TREE_ROW_HEIGHT))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .pl(px(left))
                 .pr_2()
-                .text_size(px(14.0))
+                .text_size(px(13.5))
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                .child(div().w(px(16.0)).text_color(TEXT_MUTED).child(icon))
+                .child(disclosure)
                 .child(label);
             if selected {
                 line = line.bg(BG_SELECTED);
             }
-            line = line.on_click(
-                cx.listener(move |this, _, window, cx| this.on_tree_click(id, window, cx)),
-            );
+            line = line
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        if event.click_count >= 2 {
+                            this.on_tree_double_click(id, cx);
+                        } else {
+                            this.on_tree_click(id, window, cx);
+                        }
+                    }),
+                )
+                .on_mouse_down(MouseButton::Right, {
+                    let weak = weak.clone();
+                    move |event: &MouseDownEvent, _window, app| {
+                        let _ = weak.update(app, |this, cx| {
+                            if this.rename_edit.is_some() && !this.commit_rename() {
+                                cx.notify();
+                                return;
+                            }
+                            this.vault.selected_node = Some(id);
+                            this.open_context_menu(ContextMenuTarget::Tree(id), event.position);
+                            cx.notify();
+                        });
+                    }
+                });
             tree = tree.child(line);
         }
         tree
@@ -1743,9 +1936,9 @@ impl WorkspaceWindow {
             .child(self.rail_search_button(cx))
             .child(self.rail_new_note_button(cx))
             .child(self.rail_open_vault_button(cx))
-            .child(self.placeholder_button(
+            .child(self.placeholder_icon_button(
                 "rail-bookmark",
-                "♧",
+                icons::BOOKMARK,
                 "Bookmarks are not implemented in this bootstrap",
                 cx,
             ));
@@ -1806,17 +1999,17 @@ impl WorkspaceWindow {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(self.new_note_button("sidebar-new-note", "✎", cx))
-                        .child(self.new_folder_button("sidebar-new-folder", "⊞", cx))
-                        .child(self.placeholder_button(
+                        .child(self.new_note_button("sidebar-new-note", cx))
+                        .child(self.new_folder_button("sidebar-new-folder", cx))
+                        .child(self.placeholder_icon_button(
                             "sidebar-sort",
-                            "⇅",
+                            icons::SORT,
                             "Tree sorting options are not implemented yet",
                             cx,
                         ))
-                        .child(self.placeholder_button(
+                        .child(self.placeholder_icon_button(
                             "sidebar-collapse",
-                            "▣",
+                            icons::COLLAPSE,
                             "Collapse-all is not implemented yet",
                             cx,
                         )),
@@ -1884,7 +2077,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, window, cx| this.activate_global_search(window, cx)))
-            .child("⌕")
+            .child(icons::icon(icons::SEARCH, 17.0, TEXT_MUTED))
     }
 
     fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -1900,7 +2093,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, _, cx| this.begin_open_vault(cx)))
-            .child("▱")
+            .child(icons::icon(icons::FOLDER, 17.0, TEXT_MUTED))
     }
 
     fn rail_new_note_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -1920,13 +2113,12 @@ impl WorkspaceWindow {
                 this.show_notice("Creating note…");
                 cx.notify();
             }))
-            .child("✎")
+            .child(icons::icon(icons::EDIT, 17.0, TEXT_MUTED))
     }
 
     fn new_note_button(
         &self,
         id: &'static str,
-        label: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         div()
@@ -1945,13 +2137,12 @@ impl WorkspaceWindow {
                 this.show_notice("Creating note…");
                 cx.notify();
             }))
-            .child(label)
+            .child(icons::icon(icons::EDIT, 16.0, TEXT_MUTED))
     }
 
     fn new_folder_button(
         &self,
         id: &'static str,
-        label: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         div()
@@ -1970,7 +2161,7 @@ impl WorkspaceWindow {
                 this.show_notice("Creating folder…");
                 cx.notify();
             }))
-            .child(label)
+            .child(icons::icon(icons::FOLDER_PLUS, 16.0, TEXT_MUTED))
     }
 
     fn top_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -1986,7 +2177,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, _, cx| this.begin_open_vault(cx)))
-            .child("▱")
+            .child(icons::icon(icons::FOLDER, 17.0, TEXT_MUTED))
     }
 
     fn top_toggle_sidebar_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -2002,7 +2193,31 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-            .child("▤")
+            .child(icons::icon(icons::PANEL_LEFT, 16.0, TEXT_MUTED))
+    }
+
+    fn placeholder_icon_button(
+        &self,
+        id: &'static str,
+        icon_path: &'static str,
+        message: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .size(px(30.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.show_notice(message);
+                cx.notify();
+            }))
+            .child(icons::icon(icon_path, 16.0, TEXT_MUTED))
     }
 
     fn placeholder_button(
@@ -2108,18 +2323,46 @@ impl WorkspaceWindow {
             .child(
                 div()
                     .h(px(SEARCH_INPUT_HEIGHT))
-                    .px_3()
+                    .px_2()
                     .flex()
                     .items_center()
+                    .gap_1()
                     .border_b_1()
                     .border_color(BORDER)
                     .text_size(px(13.0))
                     .text_color(TEXT)
-                    .child(format!(
-                        "Search: {}{}",
-                        self.search.query,
-                        if self.caret_visible { "▏" } else { " " }
-                    )),
+                    .child(
+                        div()
+                            .id("search-back-to-tree")
+                            .size(px(28.0))
+                            .flex_none()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.search.mode = SearchMode::None;
+                                this.search.pending_jump = None;
+                                this.reset_caret_blink();
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }))
+                            .child(icons::icon(icons::ARROW_LEFT, 15.0, TEXT_MUTED)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(format!(
+                                "Search: {}{}",
+                                self.search.query,
+                                if self.caret_visible { "▏" } else { " " }
+                            )),
+                    ),
             )
             .child(results)
     }
@@ -2132,17 +2375,15 @@ impl WorkspaceWindow {
             .border_r_1()
             .border_color(BORDER)
             .bg(BG_TAB)
-            // Leave the native traffic lights unobstructed, then mirror the reference chrome:
-            // vault button + bookmark on the left, sidebar toggle aligned to the divider.
             .pl(px(76.0))
             .pr_2()
             .flex()
             .items_center()
             .gap_1()
             .child(self.top_open_vault_button(cx))
-            .child(self.placeholder_button(
+            .child(self.placeholder_icon_button(
                 "top-bookmark",
-                "♧",
+                icons::BOOKMARK,
                 "Bookmarks are not implemented yet",
                 cx,
             ))
@@ -2153,6 +2394,7 @@ impl WorkspaceWindow {
             .h_full()
             .flex_1()
             .min_w(px(0.0))
+            .overflow_hidden()
             .bg(BG_TAB)
             .flex()
             .items_end();
@@ -2160,11 +2402,12 @@ impl WorkspaceWindow {
             tabs = tabs.child(
                 div()
                     .h_full()
-                    .min_w(px(180.0))
+                    .min_w(px(0.0))
+                    .max_w(px(220.0))
                     .px_3()
                     .flex()
                     .items_center()
-                    .text_size(px(13.5))
+                    .text_size(px(13.0))
                     .text_color(TEXT_MUTED)
                     .child("New tab"),
             );
@@ -2179,45 +2422,65 @@ impl WorkspaceWindow {
                         .min_w(px(0.0))
                         .h_full()
                         .pl_3()
+                        .pr_1()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
-                        .text_ellipsis()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.rename_edit.is_some() && !this.commit_rename() {
+                                cx.notify();
+                                return;
+                            }
                             this.vault.active_document = Some(id);
+                            this.vault.selected_node = this
+                                .vault
+                                .documents
+                                .get(&id)
+                                .map(|document| document.file_id);
+                            this.context_menu = None;
                             this.editor.invalidate_projection();
+                            this.sync_reveal_to_active_cursor();
                             this.reset_caret_blink();
                             this.persist_session();
                             cx.notify();
                         }))
-                        .child(label);
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(label),
+                        );
                     let close = div()
                         .id(SharedString::from(format!("tab-close-{}", id.0)))
-                        .size(px(24.0))
+                        .size(px(28.0))
                         .mr_1()
                         .rounded_sm()
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(15.0))
                         .text_color(TEXT_MUTED)
                         .cursor_pointer()
                         .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.request_close_document(id, cx);
                         }))
-                        .child("×");
+                        .child(icons::icon(icons::CLOSE, 13.5, TEXT_MUTED));
                     let tab = div()
                         .id(SharedString::from(format!("tab-{}", id.0)))
                         .h_full()
-                        .min_w(px(170.0))
-                        .max_w(px(280.0))
+                        .flex_1()
+                        .min_w(px(92.0))
+                        .max_w(px(250.0))
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .border_r_1()
                         .border_color(BORDER)
-                        .text_size(px(13.5))
+                        .text_size(px(13.0))
                         .text_color(if active { TEXT } else { TEXT_MUTED })
                         .bg(if active { BG_ROOT } else { BG_TAB_INACTIVE })
                         .child(select)
@@ -2226,7 +2489,26 @@ impl WorkspaceWindow {
                 }
             }
         }
-        tabs = tabs.child(self.new_note_button("top-new-tab", "＋", cx));
+        let new_tab = div()
+            .id("top-new-tab")
+            .size(px(30.0))
+            .mx_1()
+            .mb(px(9.0))
+            .rounded_sm()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.spawn_create(false);
+                this.show_notice("Creating note…");
+                cx.notify();
+            }))
+            .child(icons::icon(icons::PLUS, 15.0, TEXT_MUTED));
+        tabs = tabs.child(new_tab);
+
         let right = div()
             .h_full()
             .flex_none()
@@ -2234,13 +2516,18 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .gap_1()
-            .child(self.placeholder_button(
+            .child(self.placeholder_icon_button(
                 "top-chevron",
-                "⌄",
+                icons::CHEVRON_DOWN,
                 "Window menu is not implemented yet",
                 cx,
             ))
-            .child(self.placeholder_button("top-panel", "◧", "Right sidebar is deferred", cx));
+            .child(self.placeholder_icon_button(
+                "top-panel",
+                icons::PANEL_LEFT,
+                "Right sidebar is deferred",
+                cx,
+            ));
 
         div()
             .h(px(48.0))
@@ -2258,12 +2545,87 @@ impl WorkspaceWindow {
     }
 
     fn render_editor_toolbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let breadcrumb = self
-            .vault
-            .active_document
-            .and_then(|id| self.vault.documents.get(&id))
-            .map(|document| document.relative_path.0.as_str().to_owned())
+        let active = self.vault.active_document.and_then(|id| {
+            self.vault.documents.get(&id).map(|document| {
+                (
+                    document.file_id,
+                    document.relative_path.0.as_str().to_owned(),
+                )
+            })
+        });
+        let breadcrumb = active
+            .as_ref()
+            .map(|(_, path)| path.clone())
             .unwrap_or_else(|| "No note selected".to_owned());
+
+        let mut title = div()
+            .id("editor-title")
+            .flex_1()
+            .min_w(px(0.0))
+            .max_w(px(720.0))
+            .h(px(30.0))
+            .px_3()
+            .rounded_sm()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.5))
+            .text_color(TEXT_CHROME);
+
+        if let Some((file_id, _)) = active {
+            if let Some(edit) = self
+                .rename_edit
+                .as_ref()
+                .filter(|edit| edit.file_id == file_id)
+            {
+                title = title.text_color(TEXT);
+                if edit.surface == RenameSurface::Header {
+                    let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+                    let (before, after) = edit.value.split_at(cursor);
+                    let mut caret = div().w(px(1.0)).h(px(16.0)).flex_none();
+                    if self.caret_visible {
+                        caret = caret.bg(TEXT);
+                    }
+                    title = title
+                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            let _ = this.commit_rename();
+                            cx.notify();
+                        }))
+                        .child(before.to_owned())
+                        .child(caret)
+                        .child(after.to_owned());
+                } else {
+                    title = title.child(
+                        div()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(edit.value.clone()),
+                    );
+                }
+            } else {
+                title = title
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.begin_rename_on(file_id, RenameSurface::Header);
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(breadcrumb),
+                    );
+            }
+        } else {
+            title = title.child(breadcrumb);
+        }
+
         div()
             .h(px(40.0))
             .w_full()
@@ -2279,45 +2641,35 @@ impl WorkspaceWindow {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(self.placeholder_button(
+                    .gap_1()
+                    .child(self.placeholder_icon_button(
                         "editor-back",
-                        "‹",
+                        icons::ARROW_LEFT,
                         "Back navigation is not implemented yet",
                         cx,
                     ))
-                    .child(self.placeholder_button(
+                    .child(self.placeholder_icon_button(
                         "editor-forward",
-                        "›",
+                        icons::ARROW_RIGHT,
                         "Forward navigation is not implemented yet",
                         cx,
                     )),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .px_3()
-                    .text_center()
-                    .text_ellipsis()
-                    .text_size(px(12.5))
-                    .text_color(TEXT_CHROME)
-                    .child(breadcrumb),
-            )
+            .child(title)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(self.placeholder_button(
+                    .child(self.placeholder_icon_button(
                         "editor-reading",
-                        "◫",
+                        icons::BOOK_OPEN,
                         "Reading mode is not implemented yet",
                         cx,
                     ))
-                    .child(self.placeholder_button(
+                    .child(self.placeholder_icon_button(
                         "editor-more",
-                        "•••",
+                        icons::MORE,
                         "More editor actions are not implemented yet",
                         cx,
                     )),
@@ -2396,9 +2748,6 @@ impl WorkspaceWindow {
         let editor_list = list(self.editor_list.clone(), move |index, _window, _app| {
             let block = map_for_list.blocks[index].clone();
             let line_index = block.line_index;
-            let source_offset = block.source.end.0;
-            let weak = weak.clone();
-            let focus_handle = focus_handle.clone();
             let decorations = editor_block::BlockDecorations {
                 selection: selection.clone(),
                 caret: Some(caret),
@@ -2406,7 +2755,7 @@ impl WorkspaceWindow {
             };
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_text = code_block_copy_text(&map_for_list, &source_for_list, index);
-            render_editor_block(
+            let (element, text_layout) = render_editor_block(
                 &block,
                 index,
                 block_count,
@@ -2414,15 +2763,76 @@ impl WorkspaceWindow {
                 round_top,
                 round_bottom,
                 copy_text,
-            )
-            .on_click(move |_, window, app| {
-                window.focus(&focus_handle);
-                let _ = weak.update(app, |this, cx| {
-                    this.set_editor_cursor(line_index, source_offset);
-                    cx.notify();
-                });
-            })
-            .into_any_element()
+                weak.clone(),
+            );
+
+            let down_block = block.clone();
+            let down_layout = text_layout.clone();
+            let down_weak = weak.clone();
+            let down_focus = focus_handle.clone();
+            let move_block = block.clone();
+            let move_layout = text_layout.clone();
+            let move_weak = weak.clone();
+            let up_weak = weak.clone();
+            let out_weak = weak.clone();
+            let context_weak = weak.clone();
+            let context_focus = focus_handle.clone();
+
+            element
+                .on_mouse_down(
+                    MouseButton::Left,
+                    move |event: &MouseDownEvent, window, app| {
+                        window.focus(&down_focus);
+                        let offset = source_offset_for_pointer(
+                            &down_block,
+                            down_layout.as_ref(),
+                            event.position,
+                        );
+                        let _ = down_weak.update(app, |this, cx| {
+                            if this.rename_edit.is_some() && !this.commit_rename() {
+                                cx.notify();
+                                return;
+                            }
+                            this.begin_editor_selection(line_index, offset, event.modifiers.shift);
+                            cx.notify();
+                        });
+                    },
+                )
+                .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    let offset = source_offset_for_pointer(
+                        &move_block,
+                        move_layout.as_ref(),
+                        event.position,
+                    );
+                    let _ = move_weak.update(app, |this, cx| {
+                        this.extend_editor_selection(line_index, offset);
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                    let _ = up_weak.update(app, |this, _| this.end_editor_selection());
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                    let _ = out_weak.update(app, |this, _| this.end_editor_selection());
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    move |event: &MouseDownEvent, window, app| {
+                        window.focus(&context_focus);
+                        let _ = context_weak.update(app, |this, cx| {
+                            if this.rename_edit.is_some() && !this.commit_rename() {
+                                cx.notify();
+                                return;
+                            }
+                            this.open_context_menu(ContextMenuTarget::Editor, event.position);
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element()
         });
 
         let body = div()
@@ -2430,6 +2840,7 @@ impl WorkspaceWindow {
             .min_h(px(0.0))
             .w_full()
             .bg(BG_ROOT)
+            .cursor(CursorStyle::IBeam)
             .child(editor_list.w_full().h_full());
         let mut root = div().flex_1().h_full().min_w(px(0.0)).flex().flex_col();
         if conflict {
@@ -2625,6 +3036,126 @@ impl WorkspaceWindow {
             )
     }
 
+    fn render_context_menu(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let Some(menu) = self.context_menu.clone() else {
+            return div().id("context-menu-empty");
+        };
+        let item_base = || {
+            div()
+                .h(px(30.0))
+                .w_full()
+                .px_3()
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .text_color(TEXT_CHROME)
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+        };
+
+        let mut panel = div()
+            .id("context-menu")
+            .absolute()
+            .left(menu.position.x)
+            .top(menu.position.y)
+            .w(px(190.0))
+            .p_1()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.context_menu.take().is_some() {
+                    cx.notify();
+                }
+            }));
+
+        match menu.target {
+            ContextMenuTarget::Editor => {
+                panel =
+                    panel
+                        .child(
+                            item_base()
+                                .id("context-cut")
+                                .child("Cut")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.cut_editor_selection(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            item_base()
+                                .id("context-copy")
+                                .child("Copy")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.copy_editor_selection(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(item_base().id("context-paste").child("Paste").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.paste_editor_clipboard(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().h(px(1.0)).my_1().bg(BORDER))
+                        .child(
+                            item_base()
+                                .id("context-select-all")
+                                .child("Select All")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.select_all_editor();
+                                    cx.notify();
+                                })),
+                        );
+            }
+            ContextMenuTarget::Tree(file_id) => {
+                panel =
+                    panel
+                        .child(
+                            item_base()
+                                .id("context-new-note")
+                                .child("New Note")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.vault.selected_node = Some(file_id);
+                                    this.spawn_create(false);
+                                    this.show_notice("Creating note…");
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            item_base()
+                                .id("context-new-folder")
+                                .child("New Folder")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.vault.selected_node = Some(file_id);
+                                    this.spawn_create(true);
+                                    this.show_notice("Creating folder…");
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(px(1.0)).my_1().bg(BORDER))
+                        .child(item_base().id("context-rename").child("Rename").on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.context_menu = None;
+                                this.begin_rename_on(file_id, RenameSurface::Tree);
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }),
+                        ));
+            }
+        }
+        panel
+    }
+
     fn render_notice(&self) -> gpui::Div {
         let Some(notice) = &self.app.notice else {
             return div();
@@ -2666,6 +3197,7 @@ impl Render for WorkspaceWindow {
         let status = self.render_status();
         let quick_open = self.render_quick_open();
         let notice = self.render_notice();
+        let context_menu = self.render_context_menu(cx);
 
         div()
             .size_full()
@@ -2717,6 +3249,7 @@ impl Render for WorkspaceWindow {
             )
             .child(quick_open)
             .child(notice)
+            .child(context_menu)
     }
 }
 
@@ -2728,16 +3261,132 @@ fn render_editor_block(
     round_top: bool,
     round_bottom: bool,
     copy_text: Option<String>,
-) -> gpui::Stateful<gpui::Div> {
+    weak: gpui::WeakEntity<WorkspaceWindow>,
+) -> (gpui::Stateful<gpui::Div>, Option<TextLayout>) {
     let prepared = editor_block::prepare(block, decorations);
     let style = prepared.primary_style;
     let is_code = prepared.is_code;
     let is_rule = prepared.is_rule;
     let is_blank = prepared.is_blank;
     let is_hidden_only = prepared.is_hidden_only;
+    let caret_byte = prepared.caret_byte;
+    let mut text_layout = None;
 
     let inner = if is_hidden_only {
         div().w_full().h(px(EDITOR_HIDDEN_LINE_HEIGHT))
+    } else if is_code {
+        let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
+        let layout = text.layout().clone();
+        text_layout = Some(layout.clone());
+        let mut row = div()
+            .relative()
+            .w_full()
+            .min_w(px(0.0))
+            .min_h(px(31.0))
+            .bg(BG_CODE)
+            .px(px(18.0))
+            .pt(px(if round_top { 10.0 } else { 3.0 }))
+            .pb(px(if round_bottom { 10.0 } else { 3.0 }))
+            .text_size(px(editor_block::font_px(style)))
+            .line_height(px(editor_block::line_height_px(style)))
+            .text_color(CODE)
+            .whitespace_normal()
+            .cursor(CursorStyle::IBeam)
+            .child(text);
+        if round_top {
+            row = row.rounded_t_md();
+        }
+        if round_bottom {
+            row = row.rounded_b_md();
+        }
+        if let Some(caret_byte) = caret_byte {
+            if prepared.text.is_empty() {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .left(px(18.0))
+                        .top(px(if round_top { 11.0 } else { 4.0 }))
+                        .w(px(1.0))
+                        .h(px(20.0))
+                        .bg(TEXT),
+                );
+            } else {
+                let caret_layout = layout.clone();
+                row = row.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            if let Some(position) = caret_layout.position_for_index(caret_byte) {
+                                window.paint_quad(fill(
+                                    gpui::Bounds::new(
+                                        position,
+                                        size(px(1.0), caret_layout.line_height()),
+                                    ),
+                                    TEXT,
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .left(px(0.0)),
+                );
+            }
+        }
+        if let Some(copy_text) = copy_text {
+            let language = crate::ui::syntax::normalize_language(block.code_language.as_deref())
+                .map(str::to_ascii_uppercase);
+            row = row.child(
+                div()
+                    .absolute()
+                    .top(px(7.0))
+                    .right(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when_some(language, |controls, language| {
+                        controls.child(
+                            div()
+                                .h(px(22.0))
+                                .px_2()
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .text_size(px(9.5))
+                                .text_color(TEXT_MUTED)
+                                .child(language),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("code-copy-{index}")))
+                            .h(px(22.0))
+                            .px_2()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .text_color(TEXT_MUTED)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                            .on_click(move |_, _, app| {
+                                app.stop_propagation();
+                                app.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.clone(),
+                                ));
+                                let _ = weak.update(app, |this, cx| {
+                                    this.show_notice("Code copied");
+                                    cx.notify();
+                                });
+                            })
+                            .child("COPY"),
+                    ),
+            );
+        }
+        row
     } else if is_rule {
         div()
             .w_full()
@@ -2746,49 +3395,59 @@ fn render_editor_block(
             .items_center()
             .child(div().w_full().border_t_1().border_color(BORDER))
     } else if is_blank {
-        div().w_full().h(px(EDITOR_BLANK_LINE_HEIGHT))
+        let mut blank = div()
+            .relative()
+            .w_full()
+            .h(px(EDITOR_BLANK_LINE_HEIGHT))
+            .cursor(CursorStyle::IBeam);
+        if caret_byte == Some(0) {
+            blank = blank.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(4.0))
+                    .w(px(1.0))
+                    .h(px(20.0))
+                    .bg(TEXT),
+            );
+        }
+        blank
     } else {
-        let text = StyledText::new(prepared.text).with_highlights(prepared.highlights);
+        let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
+        let layout = text.layout().clone();
+        text_layout = Some(layout.clone());
         let mut row = div()
+            .relative()
             .w_full()
             .min_w(px(0.0))
             .text_size(px(editor_block::font_px(style)))
             .line_height(px(editor_block::line_height_px(style)))
             .text_color(editor_block::color(style))
-            .cursor(CursorStyle::IBeam);
-        row = row.whitespace_normal();
-        if is_code {
-            row = row.relative().bg(BG_CODE).px_4().py_1().text_color(CODE);
-            if round_top {
-                row = row.rounded_t_md();
-            }
-            if round_bottom {
-                row = row.rounded_b_md();
-            }
-        }
-        row = row.child(text);
-        if let Some(copy_text) = copy_text {
+            .cursor(CursorStyle::IBeam)
+            .whitespace_normal()
+            .child(text);
+        if let Some(caret_byte) = caret_byte {
+            let caret_layout = layout;
             row = row.child(
-                div()
-                    .id(SharedString::from(format!("code-copy-{index}")))
-                    .absolute()
-                    .top(px(4.0))
-                    .right(px(8.0))
-                    .px_2()
-                    .h(px(20.0))
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(10.0))
-                    .text_color(TEXT_MUTED)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                    .on_click(move |_, _, app| {
-                        app.stop_propagation();
-                        app.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                    })
-                    .child("COPY"),
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        if let Some(position) = caret_layout.position_for_index(caret_byte) {
+                            window.paint_quad(fill(
+                                gpui::Bounds::new(
+                                    position,
+                                    size(px(1.0), caret_layout.line_height()),
+                                ),
+                                TEXT,
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .left(px(0.0)),
             );
         }
         if style == inkvault_core::display_map::TextStyleId::Quote {
@@ -2823,6 +3482,8 @@ fn render_editor_block(
         .child(inner);
     let top_padding = if index == 0 {
         EDITOR_TOP_PADDING
+    } else if is_code {
+        0.0
     } else {
         heading_top
     };
@@ -2831,6 +3492,8 @@ fn render_editor_block(
     }
     let bottom_padding = if index + 1 == block_count {
         EDITOR_BOTTOM_PADDING
+    } else if is_code {
+        0.0
     } else {
         heading_bottom
     };
@@ -2838,14 +3501,32 @@ fn render_editor_block(
         content = content.pb(px(bottom_padding));
     }
 
-    div()
-        .id(SharedString::from(format!(
-            "editor-block-{}",
-            block.line_index
-        )))
-        .w_full()
-        .px(px(EDITOR_HORIZONTAL_PADDING))
-        .child(content)
+    (
+        div()
+            .id(SharedString::from(format!(
+                "editor-block-{}",
+                block.line_index
+            )))
+            .w_full()
+            .px(px(EDITOR_HORIZONTAL_PADDING))
+            .child(content),
+        text_layout,
+    )
+}
+
+fn source_offset_for_pointer(
+    block: &VisualBlock,
+    layout: Option<&TextLayout>,
+    position: Point<Pixels>,
+) -> SourceOffset {
+    let Some(layout) = layout else {
+        return block.source.start;
+    };
+    let visible = layout
+        .index_for_position(position)
+        .unwrap_or_else(|nearest| nearest)
+        .min(layout.len());
+    visible_byte_to_source(block, visible)
 }
 
 fn clamp_char_boundary(text: &str, cursor: usize) -> usize {
@@ -2889,8 +3570,7 @@ fn code_block_rounding(map: &DisplayMap, index: usize) -> (bool, bool) {
     let round_top = match part {
         CodeBlockPart::OpeningFence => visible,
         CodeBlockPart::Body => previous.is_none_or(|previous| {
-            previous.code_block != Some(CodeBlockPart::Body)
-                && !block_has_visible_content(previous)
+            previous.code_block != Some(CodeBlockPart::Body) && !block_has_visible_content(previous)
         }),
         CodeBlockPart::ClosingFence => false,
     };
