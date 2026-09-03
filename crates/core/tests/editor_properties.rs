@@ -17,7 +17,9 @@ fn insert_backspace_undo_redo_roundtrip() {
 #[test]
 fn grapheme_movement_does_not_split_emoji() {
     let mut editor = EditorAdapter::new("a👩‍💻b");
-    editor.set_cursor(SourceOffset("a👩‍💻".len()), false).expect("cursor");
+    editor
+        .set_cursor(SourceOffset("a👩‍💻".len()), false)
+        .expect("cursor");
     editor.move_grapheme(false, false).expect("move");
     assert_eq!(editor.cursor_offset(), SourceOffset(1));
 }
@@ -28,7 +30,9 @@ fn selection_and_revision_contracts_match_pinned_editor_core() {
     use std::collections::HashSet;
 
     let mut editor = EditorAdapter::new("alpha beta");
-    editor.select(SourceOffset(0), SourceOffset(5)).expect("selection");
+    editor
+        .select(SourceOffset(0), SourceOffset(5))
+        .expect("selection");
     assert_eq!(editor.selection(), Some((SourceOffset(0), SourceOffset(5))));
     editor.insert("A").expect("replace selection");
     assert_eq!(editor.source(), "A beta");

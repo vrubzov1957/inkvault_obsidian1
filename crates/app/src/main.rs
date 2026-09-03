@@ -29,6 +29,13 @@ fn main() {
     let _diagnostics_guard = diagnostics::init(diagnostics_enabled);
     Application::new().run(move |cx: &mut App| {
         keymap::bind(cx);
-        bootstrap::launch(cx, LaunchOptions { vault_path: vault_path.clone(), diagnostics: diagnostics_enabled, clear_derived_cache });
+        bootstrap::launch(
+            cx,
+            LaunchOptions {
+                vault_path: vault_path.clone(),
+                diagnostics: diagnostics_enabled,
+                clear_derived_cache,
+            },
+        );
     });
 }

@@ -8,7 +8,11 @@ pub enum SearchError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("search database I/O error at {path}: {source}")]
-    Io { path: PathBuf, #[source] source: io::Error },
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("search query exceeds 512 UTF-8 bytes")]
     QueryTooLong,
     #[error("search worker channel closed")]

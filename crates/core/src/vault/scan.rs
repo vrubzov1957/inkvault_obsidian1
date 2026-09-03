@@ -31,7 +31,15 @@ pub(crate) fn scan_vault_preserving_ids(
         })
         .unwrap_or_default();
     let mut next_id = previous
-        .map(|snapshot| snapshot.nodes.iter().map(|node| node.id.0).max().unwrap_or(0) + 1)
+        .map(|snapshot| {
+            snapshot
+                .nodes
+                .iter()
+                .map(|node| node.id.0)
+                .max()
+                .unwrap_or(0)
+                + 1
+        })
         .unwrap_or(1);
 
     let mut nodes = Vec::new();
@@ -98,7 +106,8 @@ pub(crate) fn scan_vault_preserving_ids(
                 if IGNORED_DIRS.iter().any(|ignored| name == *ignored) {
                     continue;
                 }
-                let Some(relative_path) = relative_or_unsupported(root, &path, &mut unsupported) else {
+                let Some(relative_path) = relative_or_unsupported(root, &path, &mut unsupported)
+                else {
                     continue;
                 };
                 let id = stable_id(&relative_path, &previous_ids, &mut next_id);

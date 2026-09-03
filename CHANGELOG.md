@@ -1,5 +1,19 @@
 # Changelog
 
+## Bootstrap runtime/UI correction pass v1.4 — 2026-09-03
+
+- Replaced focus-dependent mouse action dispatch for visible create controls with direct GPUI entity click listeners; New Note/New Folder now start the domain create flow from the clicked control itself.
+- Creation now targets the selected folder (or selected note/active note parent), immediately reconciles the vault, selects the created item, expands its parent and opens a new note.
+- Added a nested-folder creation regression fixture.
+- Replaced the old full-document scroll div with GPUI `ListState`/`list`, preserving variable row heights and letting GPUI handle pixel scrolling; the 32 ms background poll only redraws when state actually changes.
+- Added soft wrapping for normal Markdown and capped the readable text column at 800 px; fenced code remains non-wrapping.
+- Added GPUI 0.2.2 transparent titlebar/traffic-light positioning and a custom draggable tab strip so macOS chrome is integrated instead of stacked under the native titlebar.
+- Rebuilt the top tab strip, editor toolbar, activity rail, tree toolbar/footer and transient placeholder notices around the supplied `ink-ref.png` composition.
+- Sampled the reference surfaces/accent colors directly (`#1c2127`, `#181c20`, `#282c34`, `#272b2f`, pink `#ff82b2`, blue `#2f80f2`) and centralized them in `ui/shell.rs`.
+- Markdown note extensions are hidden in tree/tab chrome while `.md` remains unchanged on disk.
+- Fixed the two local warnings shown by `boot-fix3`: `NoteLoadFailed.path` is now surfaced in the error text and the unused `VaultModel::path_item` helper is removed.
+- Preserved the `boot-fix3` native run and before-screenshot as build/UI evidence.
+
 ## Bootstrap GPUI compile correction pass v1.2 — 2026-09-03
 
 - Re-exported `create_note`, `create_folder`, file operations and `full_reconcile` from the public `core::vault` boundary used by the app.

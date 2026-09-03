@@ -1,5 +1,8 @@
 use super::{DecodedText, DocumentSnapshot, EditorAdapter, LineEnding};
-use crate::{DocumentId, FileId, Revision, VaultRelativePath, save::{ContentFingerprint, SaveState}};
+use crate::{
+    DocumentId, FileId, Revision, VaultRelativePath,
+    save::{ContentFingerprint, SaveState},
+};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -47,12 +50,18 @@ impl Document {
 
     #[must_use]
     pub fn snapshot(&self) -> DocumentSnapshot {
-        DocumentSnapshot { document_id: self.id, revision: self.editor.revision(), source: self.editor.source() }
+        DocumentSnapshot {
+            document_id: self.id,
+            revision: self.editor.revision(),
+            source: self.editor.source(),
+        }
     }
 
     pub fn mark_edited(&mut self) {
         if !matches!(self.disk.save_state, SaveState::Conflict { .. }) {
-            self.disk.save_state = SaveState::Dirty { revision: self.editor.revision() };
+            self.disk.save_state = SaveState::Dirty {
+                revision: self.editor.revision(),
+            };
         }
     }
 

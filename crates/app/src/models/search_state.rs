@@ -3,7 +3,11 @@ use inkvault_search_index::SearchHit;
 use std::{sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SearchMode { None, QuickOpen, Global }
+pub enum SearchMode {
+    None,
+    QuickOpen,
+    Global,
+}
 
 #[derive(Clone, Debug)]
 pub struct PendingSearchJump {

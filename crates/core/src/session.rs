@@ -2,7 +2,11 @@ use crate::VaultRelativePath;
 use atomic_write_file::AtomicWriteFile;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write, path::{Path, PathBuf}};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -15,7 +19,13 @@ pub struct AppSettings {
 
 impl Default for AppSettings {
     fn default() -> Self {
-        Self { schema: 1, theme: "dark".into(), font_size: 16.0, sidebar_width: 360.0, last_vault: None }
+        Self {
+            schema: 1,
+            theme: "dark".into(),
+            font_size: 16.0,
+            sidebar_width: 360.0,
+            last_vault: None,
+        }
     }
 }
 
@@ -40,7 +50,9 @@ pub fn load_settings() -> AppSettings {
 }
 
 pub fn save_settings(settings: &AppSettings) -> std::io::Result<()> {
-    let Some(dir) = config_dir() else { return Ok(()); };
+    let Some(dir) = config_dir() else {
+        return Ok(());
+    };
     fs::create_dir_all(&dir)?;
     write_json_atomic(&dir.join("settings.json"), settings)
 }
@@ -50,7 +62,10 @@ pub fn load_vault_session(cache_dir: &Path) -> VaultSession {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .filter(|session: &VaultSession| session.schema == 1)
-        .unwrap_or(VaultSession { schema: 1, ..VaultSession::default() })
+        .unwrap_or(VaultSession {
+            schema: 1,
+            ..VaultSession::default()
+        })
 }
 
 pub fn save_vault_session(cache_dir: &Path, session: &VaultSession) -> std::io::Result<()> {

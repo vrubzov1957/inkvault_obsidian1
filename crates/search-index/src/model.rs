@@ -27,7 +27,12 @@ pub struct SearchHit {
 pub enum IndexCommand {
     Upsert(IndexDocument),
     DeleteByPath(String),
-    Rename { old_path: String, new_path: String, new_name: String, title: Option<String> },
+    Rename {
+        old_path: String,
+        new_path: String,
+        new_name: String,
+        title: Option<String>,
+    },
     Flush,
     Shutdown,
 }
@@ -40,8 +45,19 @@ pub struct SearchRequest {
 
 #[derive(Clone, Debug)]
 pub enum SearchWorkerResult {
-    Results { generation: QueryGeneration, hits: Vec<SearchHit> },
-    InvalidQuery { generation: QueryGeneration, message: String },
-    Failed { generation: QueryGeneration, message: String },
-    Cancelled { generation: QueryGeneration },
+    Results {
+        generation: QueryGeneration,
+        hits: Vec<SearchHit>,
+    },
+    InvalidQuery {
+        generation: QueryGeneration,
+        message: String,
+    },
+    Failed {
+        generation: QueryGeneration,
+        message: String,
+    },
+    Cancelled {
+        generation: QueryGeneration,
+    },
 }

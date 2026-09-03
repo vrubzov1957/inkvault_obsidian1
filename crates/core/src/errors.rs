@@ -6,7 +6,11 @@ pub type CoreResult<T> = Result<T, CoreError>;
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("filesystem error at {path}: {source}")]
-    Io { path: PathBuf, #[source] source: io::Error },
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("vault path is not a directory: {0}")]
     NotDirectory(PathBuf),
     #[error("path is outside the current vault: {0}")]
@@ -34,5 +38,8 @@ pub enum CoreError {
 }
 
 pub fn io_error(path: impl Into<PathBuf>, source: io::Error) -> CoreError {
-    CoreError::Io { path: path.into(), source }
+    CoreError::Io {
+        path: path.into(),
+        source,
+    }
 }

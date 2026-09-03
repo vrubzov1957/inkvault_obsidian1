@@ -1,4 +1,4 @@
-use inkvault_core::document::{decode_utf8, encode_utf8, LineEnding};
+use inkvault_core::document::{LineEnding, decode_utf8, encode_utf8};
 use std::path::Path;
 
 #[test]
@@ -8,7 +8,10 @@ fn preserves_bom_and_crlf_policy() {
     assert!(decoded.had_utf8_bom);
     assert_eq!(decoded.line_ending, LineEnding::Crlf);
     assert_eq!(decoded.text, "hello\nworld\n");
-    assert_eq!(encode_utf8(&decoded.text, decoded.line_ending, decoded.had_utf8_bom), bytes);
+    assert_eq!(
+        encode_utf8(&decoded.text, decoded.line_ending, decoded.had_utf8_bom),
+        bytes
+    );
 }
 
 #[test]

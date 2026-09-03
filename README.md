@@ -2,14 +2,16 @@
 
 InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A vault is still an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative identity metadata only. Search indexes and other derived caches stay outside the vault.
 
-**Bootstrap status:** the repository contains the vertical product skeleton, but it is not yet "MVP complete" under the handbook gates. Two real Apple Silicon macOS compiler passes are preserved under `docs/build/evidence/`; source-level corrections for both `boot-fix` and `boot-fix2` are applied in this revision. A fresh macOS `just check`/`just build-release` is still required before Gate 0 can be marked green. Native GPUI IME input, `MarkdownTree`-driven projection, large-note `List` virtualization, and the remaining data-safety/product-shell gates are intentionally reported as open rather than silently treated as done.
+**Bootstrap status:** the last supplied Apple Silicon macOS run (`boot-fix3`) proves that the v1.2 tree compiled and launched. This v1.4 iteration fixes the reported runtime/UI defects on top of that evidence: create buttons use direct GPUI click handlers, creation follows the selected folder and reconciles immediately, the editor uses a variable-height GPUI `List` with soft wrapping and an 800 px readable column, redraw polling is conditional, and the macOS window uses GPUI's transparent titlebar with custom integrated chrome. The supplied reference palette/geometry is centralized in the UI tokens.
+
+This still must not be called handbook-complete: v1.4 itself needs a fresh native `cargo`/`clippy`/test pass, Gate 1 IME/`EntityInputHandler` remains open, live projection is not yet driven by the `MarkdownTree` snapshot, whole-window durable quit is not complete, and real inline-image painting/rename-move-trash chrome remain product-shell work.
 
 ## Bootstrap vertical slice
 
 - launcher when no valid last vault exists;
 - Open Vault flow using the platform folder picker;
-- left Markdown/image tree and tabs;
-- source editor with source-preserving Markdown styling/live-preview projection;
+- Obsidian-like activity rail, Markdown/image tree, extensionless note labels and tabs;
+- source editor with source-preserving Markdown styling/live-preview projection, soft wrapping and a fixed readable column;
 - 500 ms autosave with expected-base fingerprint check and explicit conflict states;
 - filesystem watcher/reconcile model;
 - Nucleo filename Quick Open;

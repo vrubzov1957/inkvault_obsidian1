@@ -52,19 +52,31 @@ impl EditorAdapter {
     }
 
     #[must_use]
-    pub fn revision(&self) -> Revision { self.revision }
-    #[must_use]
-    pub fn len(&self) -> usize { self.rope.len() }
-    #[must_use]
-    pub fn is_empty(&self) -> bool { self.rope.len() == 0 }
-    #[must_use]
-    pub fn cursor_offset(&self) -> SourceOffset { SourceOffset(self.cursor.offset()) }
-    #[must_use]
-    pub fn selection(&self) -> Option<(SourceOffset, SourceOffset)> {
-        self.cursor.get_selection().map(|(a, b)| (SourceOffset(a), SourceOffset(b)))
+    pub fn revision(&self) -> Revision {
+        self.revision
     }
     #[must_use]
-    pub fn source(&self) -> String { String::from(&self.rope) }
+    pub fn len(&self) -> usize {
+        self.rope.len()
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rope.len() == 0
+    }
+    #[must_use]
+    pub fn cursor_offset(&self) -> SourceOffset {
+        SourceOffset(self.cursor.offset())
+    }
+    #[must_use]
+    pub fn selection(&self) -> Option<(SourceOffset, SourceOffset)> {
+        self.cursor
+            .get_selection()
+            .map(|(a, b)| (SourceOffset(a), SourceOffset(b)))
+    }
+    #[must_use]
+    pub fn source(&self) -> String {
+        String::from(&self.rope)
+    }
 
     pub fn set_cursor(&mut self, offset: SourceOffset, modify: bool) -> CoreResult<()> {
         self.validate_offset(offset.0)?;
@@ -92,7 +104,9 @@ impl EditorAdapter {
             return self.replace(a.0.min(b.0)..a.0.max(b.0), "").map(Some);
         }
         let cursor = self.cursor.offset();
-        if cursor == 0 { return Ok(None); }
+        if cursor == 0 {
+            return Ok(None);
+        }
         let previous = self.rope.prev_grapheme_offset(cursor).unwrap_or(0);
         self.replace(previous..cursor, "").map(Some)
     }
@@ -102,15 +116,22 @@ impl EditorAdapter {
             return self.replace(a.0.min(b.0)..a.0.max(b.0), "").map(Some);
         }
         let cursor = self.cursor.offset();
-        if cursor >= self.rope.len() { return Ok(None); }
-        let next = self.rope.next_grapheme_offset(cursor).unwrap_or(self.rope.len());
+        if cursor >= self.rope.len() {
+            return Ok(None);
+        }
+        let next = self
+            .rope
+            .next_grapheme_offset(cursor)
+            .unwrap_or(self.rope.len());
         self.replace(cursor..next, "").map(Some)
     }
 
     pub fn move_grapheme(&mut self, right: bool, modify: bool) -> CoreResult<()> {
         let current = self.cursor.offset();
         let next = if right {
-            self.rope.next_grapheme_offset(current).unwrap_or(self.rope.len())
+            self.rope
+                .next_grapheme_offset(current)
+                .unwrap_or(self.rope.len())
         } else {
             self.rope.prev_grapheme_offset(current).unwrap_or(0)
         };
@@ -122,12 +143,17 @@ impl EditorAdapter {
         self.validate_offset(range.start)?;
         self.validate_offset(range.end)?;
         if range.start > range.end {
-            return Err(CoreError::InvalidOffset { offset: range.start, len: self.rope.len() });
+            return Err(CoreError::InvalidOffset {
+                offset: range.start,
+                len: self.rope.len(),
+            });
         }
         let base_len = self.rope.len();
         let delta = RopeDelta::simple_edit(range.clone(), Rope::from(text), base_len);
         self.undo.push((self.rope.clone(), self.cursor.clone()));
-        if self.undo.len() > 256 { self.undo.remove(0); }
+        if self.undo.len() > 256 {
+            self.undo.remove(0);
+        }
         self.redo.clear();
         self.rope = delta.apply(&self.rope);
         let new_cursor = range.start + text.len();
@@ -143,7 +169,9 @@ impl EditorAdapter {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(previous) = self.undo.pop() else { return false; };
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
         self.redo.push((self.rope.clone(), self.cursor.clone()));
         self.rope = previous.0;
         self.cursor = previous.1;
@@ -152,7 +180,9 @@ impl EditorAdapter {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else { return false; };
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
         self.undo.push((self.rope.clone(), self.cursor.clone()));
         self.rope = next.0;
         self.cursor = next.1;
@@ -186,7 +216,10 @@ impl EditorAdapter {
 
     fn validate_offset(&self, offset: usize) -> CoreResult<()> {
         if offset > self.rope.len() || !self.rope.is_codepoint_boundary(offset) {
-            return Err(CoreError::InvalidOffset { offset, len: self.rope.len() });
+            return Err(CoreError::InvalidOffset {
+                offset,
+                len: self.rope.len(),
+            });
         }
         Ok(())
     }

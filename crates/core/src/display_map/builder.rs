@@ -1,21 +1,39 @@
 use super::{DisplayMap, TextStyleId, VisualBlock, VisualRun};
-use crate::{Revision, SourceOffset, markdown::{LineStyle, classify_line}};
+use crate::{
+    Revision, SourceOffset,
+    markdown::{LineStyle, classify_line},
+};
 
 #[must_use]
 pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -> DisplayMap {
     let mut blocks = Vec::new();
     let mut byte = 0usize;
+    let mut in_fenced_code = false;
     for (line_index, raw_with_newline) in source.split_inclusive('\n').enumerate() {
-        let raw = raw_with_newline.strip_suffix('\n').unwrap_or(raw_with_newline);
+        let raw = raw_with_newline
+            .strip_suffix('\n')
+            .unwrap_or(raw_with_newline);
         let line_start = byte;
         let line_end = line_start + raw.len();
         let raw_reveal = line_index == reveal_line;
+        let trimmed = raw.trim_start();
+        let is_fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
         let runs = if raw_reveal {
             vec![VisualRun::Text {
                 source: SourceOffset(line_start)..SourceOffset(line_end),
                 text: raw.to_owned(),
-                style: TextStyleId::Body,
+                style: if in_fenced_code && !is_fence {
+                    TextStyleId::Code
+                } else {
+                    TextStyleId::Body
+                },
             }]
+        } else if is_fence {
+            vec![VisualRun::Hidden {
+                source: SourceOffset(line_start)..SourceOffset(line_end),
+            }]
+        } else if in_fenced_code {
+            project_inline(raw, line_start, TextStyleId::Code)
         } else {
             project_line(raw, line_start)
         };
@@ -25,6 +43,9 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
             raw_reveal,
             runs,
         });
+        if is_fence {
+            in_fenced_code = !in_fenced_code;
+        }
         byte += raw_with_newline.len();
     }
     if source.is_empty() {
@@ -35,7 +56,11 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
             runs: Vec::new(),
         });
     }
-    DisplayMap { revision, reveal_line, blocks }
+    DisplayMap {
+        revision,
+        reveal_line,
+        blocks,
+    }
 }
 
 fn project_line(line: &str, base: usize) -> Vec<VisualRun> {
@@ -63,7 +88,11 @@ fn project_line(line: &str, base: usize) -> Vec<VisualRun> {
         let mut runs = vec![VisualRun::Hidden {
             source: SourceOffset(base)..SourceOffset(base + prefix_hidden),
         }];
-        runs.extend(project_inline(&line[prefix_hidden..], base + prefix_hidden, style));
+        runs.extend(project_inline(
+            &line[prefix_hidden..],
+            base + prefix_hidden,
+            style,
+        ));
         return runs;
     }
     project_inline(line, base, style)
@@ -81,10 +110,15 @@ fn project_inline(text: &str, base: usize, default_style: TextStyleId) -> Vec<Vi
             cursor = consumed;
             continue;
         }
-        if let Some(consumed) = project_delimited(text, base, cursor, "**", TextStyleId::Strong, &mut out)
-            .or_else(|| project_delimited(text, base, cursor, "~~", TextStyleId::Strike, &mut out))
-            .or_else(|| project_delimited(text, base, cursor, "`", TextStyleId::Code, &mut out))
-            .or_else(|| project_delimited(text, base, cursor, "*", TextStyleId::Emphasis, &mut out))
+        if let Some(consumed) =
+            project_delimited(text, base, cursor, "**", TextStyleId::Strong, &mut out)
+                .or_else(|| {
+                    project_delimited(text, base, cursor, "~~", TextStyleId::Strike, &mut out)
+                })
+                .or_else(|| project_delimited(text, base, cursor, "`", TextStyleId::Code, &mut out))
+                .or_else(|| {
+                    project_delimited(text, base, cursor, "*", TextStyleId::Emphasis, &mut out)
+                })
         {
             cursor = consumed;
             continue;
@@ -109,7 +143,12 @@ fn project_inline(text: &str, base: usize, default_style: TextStyleId) -> Vec<Vi
     out
 }
 
-fn project_wikilink(text: &str, base: usize, cursor: usize, out: &mut Vec<VisualRun>) -> Option<usize> {
+fn project_wikilink(
+    text: &str,
+    base: usize,
+    cursor: usize,
+    out: &mut Vec<VisualRun>,
+) -> Option<usize> {
     let (embed, open_len) = if text[cursor..].starts_with("![[") {
         (true, 3)
     } else if text[cursor..].starts_with("[[") {
@@ -118,11 +157,13 @@ fn project_wikilink(text: &str, base: usize, cursor: usize, out: &mut Vec<Visual
         return None;
     };
     let content_start = cursor + open_len;
-    let close_rel = text[content_start..].find("]]" )?;
+    let close_rel = text[content_start..].find("]]")?;
     let close = content_start + close_rel;
     let end = close + 2;
     let content = &text[content_start..close];
-    let (target, alias) = content.split_once('|').map_or((content, None), |(target, alias)| (target, Some(alias)));
+    let (target, alias) = content
+        .split_once('|')
+        .map_or((content, None), |(target, alias)| (target, Some(alias)));
     if embed {
         out.push(VisualRun::Replacement {
             source: SourceOffset(base + cursor)..SourceOffset(base + end),
@@ -215,7 +256,11 @@ fn project_delimited(
 fn next_special(text: &str, cursor: usize) -> Option<usize> {
     ["![[", "[[", "![", "[", "**", "~~", "`", "*"]
         .into_iter()
-        .filter_map(|needle| text[cursor..].find(needle).map(|relative| cursor + relative))
+        .filter_map(|needle| {
+            text[cursor..]
+                .find(needle)
+                .map(|relative| cursor + relative)
+        })
         .min()
 }
 

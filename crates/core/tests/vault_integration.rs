@@ -1,4 +1,7 @@
-use inkvault_core::{VaultRoot, vault::{VaultNodeKind, ensure_metadata, scan_vault}};
+use inkvault_core::{
+    VaultRoot,
+    vault::{VaultNodeKind, ensure_metadata, scan_vault},
+};
 use std::fs;
 
 #[test]
@@ -11,9 +14,22 @@ fn first_open_creates_metadata_and_scanner_ignores_it() {
     ensure_metadata(&root.native, "0.1.0").expect("metadata");
     let tree = scan_vault(&root, 1).expect("scan");
 
-    assert!(tree.nodes.iter().any(|n| matches!(n.kind, VaultNodeKind::Markdown)));
-    assert!(tree.nodes.iter().any(|n| matches!(n.kind, VaultNodeKind::Image(_))));
-    assert!(!tree.nodes.iter().any(|n| n.relative_path.0.as_str().starts_with(".inkvault")));
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| matches!(n.kind, VaultNodeKind::Markdown))
+    );
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|n| matches!(n.kind, VaultNodeKind::Image(_)))
+    );
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|n| n.relative_path.0.as_str().starts_with(".inkvault"))
+    );
     assert!(temp.path().join(".inkvault/vault.json").is_file());
 }
 
@@ -26,7 +42,68 @@ fn metadata_is_not_required_to_read_notes() {
     fs::remove_dir_all(temp.path().join(".inkvault")).expect("remove metadata");
 
     let tree = scan_vault(&root, 2).expect("scan without metadata");
-    let note = tree.nodes.iter().find(|node| matches!(node.kind, VaultNodeKind::Markdown)).expect("note remains discoverable");
+    let note = tree
+        .nodes
+        .iter()
+        .find(|node| matches!(node.kind, VaultNodeKind::Markdown))
+        .expect("note remains discoverable");
     assert_eq!(note.name, "note.md");
-    assert_eq!(fs::read_to_string(temp.path().join("note.md")).unwrap(), "portable source");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("note.md")).unwrap(),
+        "portable source"
+    );
+}
+
+#[test]
+fn create_note_and_folder_are_immediately_visible_after_reconcile_scan() {
+    use inkvault_core::vault::{create_folder, create_note, full_reconcile};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = VaultRoot::open(temp.path()).expect("vault");
+    let baseline = scan_vault(&root, 1).expect("baseline scan");
+
+    let first_note = create_note(&root, None).expect("create note");
+    let second_note = create_note(&root, None).expect("create second note");
+    let folder = create_folder(&root, None).expect("create folder");
+    assert_ne!(first_note, second_note, "new notes must get unique names");
+
+    let (tree, deltas) = full_reconcile(&root, &baseline).expect("reconcile");
+    assert!(tree.nodes.iter().any(|node| node.name == "Untitled.md"));
+    assert!(tree.nodes.iter().any(|node| node.name == "Untitled 2.md"));
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|node| node.name == "New Folder" && matches!(node.kind, VaultNodeKind::Folder))
+    );
+    assert!(
+        deltas
+            .iter()
+            .any(|delta| matches!(delta, inkvault_core::vault::VaultDelta::Created(_)))
+    );
+    assert!(folder.is_dir());
+}
+
+#[test]
+fn create_note_uses_the_selected_folder_as_parent() {
+    use inkvault_core::{
+        VaultRelativePath,
+        vault::{create_folder, create_note, full_reconcile},
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = VaultRoot::open(temp.path()).expect("vault");
+    let baseline = scan_vault(&root, 1).expect("baseline scan");
+
+    create_folder(&root, None).expect("create folder");
+    let (tree, _) = full_reconcile(&root, &baseline).expect("folder reconcile");
+    let folder = tree
+        .nodes
+        .iter()
+        .find(|node| node.name == "New Folder")
+        .expect("folder in tree");
+    let parent = VaultRelativePath(folder.relative_path.0.clone());
+
+    let note = create_note(&root, Some(&parent)).expect("create nested note");
+    assert_eq!(note, temp.path().join("New Folder").join("Untitled.md"));
+    assert!(note.is_file());
 }

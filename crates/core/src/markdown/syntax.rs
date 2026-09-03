@@ -49,9 +49,13 @@ impl SyntaxSnapshot {
                     node_kind: node.kind().to_owned(),
                 });
             }
-            if cursor.goto_first_child() { continue; }
+            if cursor.goto_first_child() {
+                continue;
+            }
             loop {
-                if cursor.goto_next_sibling() { break; }
+                if cursor.goto_next_sibling() {
+                    break;
+                }
                 if !cursor.goto_parent() {
                     return Self { revision, spans };
                 }
@@ -62,19 +66,35 @@ impl SyntaxSnapshot {
 
 fn map_kind(kind: &str) -> SyntaxKind {
     let k = kind.to_ascii_lowercase();
-    if k.contains("heading") { SyntaxKind::Heading }
-    else if k.contains("fenced_code") || k.contains("code_block") { SyntaxKind::CodeBlock }
-    else if k.contains("code_span") { SyntaxKind::InlineCode }
-    else if k.contains("strong") { SyntaxKind::Strong }
-    else if k.contains("strikethrough") { SyntaxKind::Strikethrough }
-    else if k.contains("emphasis") { SyntaxKind::Emphasis }
-    else if k.contains("image") { SyntaxKind::Image }
-    else if k.contains("link") { SyntaxKind::Link }
-    else if k.contains("task") { SyntaxKind::TaskMarker }
-    else if k.contains("list_item") { SyntaxKind::ListItem }
-    else if k.contains("list") { SyntaxKind::List }
-    else if k.contains("quote") { SyntaxKind::BlockQuote }
-    else if k.contains("paragraph") { SyntaxKind::Paragraph }
-    else if k == "document" { SyntaxKind::Document }
-    else { SyntaxKind::Other }
+    if k.contains("heading") {
+        SyntaxKind::Heading
+    } else if k.contains("fenced_code") || k.contains("code_block") {
+        SyntaxKind::CodeBlock
+    } else if k.contains("code_span") {
+        SyntaxKind::InlineCode
+    } else if k.contains("strong") {
+        SyntaxKind::Strong
+    } else if k.contains("strikethrough") {
+        SyntaxKind::Strikethrough
+    } else if k.contains("emphasis") {
+        SyntaxKind::Emphasis
+    } else if k.contains("image") {
+        SyntaxKind::Image
+    } else if k.contains("link") {
+        SyntaxKind::Link
+    } else if k.contains("task") {
+        SyntaxKind::TaskMarker
+    } else if k.contains("list_item") {
+        SyntaxKind::ListItem
+    } else if k.contains("list") {
+        SyntaxKind::List
+    } else if k.contains("quote") {
+        SyntaxKind::BlockQuote
+    } else if k.contains("paragraph") {
+        SyntaxKind::Paragraph
+    } else if k == "document" {
+        SyntaxKind::Document
+    } else {
+        SyntaxKind::Other
+    }
 }

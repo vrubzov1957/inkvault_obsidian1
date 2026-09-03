@@ -2,9 +2,13 @@ use inkvault_core::{SourceOffset, display_map::build_display_map, document::Edit
 use std::{env, fs, path::PathBuf, time::Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = env::args().nth(1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("fixtures/markdown/basic/live-preview.md"));
+    let path = env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("fixtures/markdown/basic/live-preview.md"));
     let source = if path.is_dir() {
-        let candidate = find_markdown(&path).ok_or("benchmark directory contains no Markdown file")?;
+        let candidate =
+            find_markdown(&path).ok_or("benchmark directory contains no Markdown file")?;
         fs::read_to_string(candidate)?
     } else {
         fs::read_to_string(path)?
@@ -30,7 +34,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         editor.undo();
     }
     let elapsed = start.elapsed();
-    println!("iterations=1000 elapsed_ms={} projection_total_us={projection_micros}", elapsed.as_millis());
+    println!(
+        "iterations=1000 elapsed_ms={} projection_total_us={projection_micros}",
+        elapsed.as_millis()
+    );
     Ok(())
 }
 
@@ -41,7 +48,11 @@ fn find_markdown(root: &std::path::Path) -> Option<PathBuf> {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+            } else if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            {
                 return Some(path);
             }
         }

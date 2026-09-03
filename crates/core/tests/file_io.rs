@@ -12,7 +12,10 @@ fn load_note_file_preserves_encoding_metadata_and_fingerprint() {
     assert_eq!(loaded.decoded.text, "hello\nworld\n");
     assert!(loaded.decoded.had_utf8_bom);
     assert_eq!(loaded.raw_len, raw.len() as u64);
-    assert_eq!(loaded.fingerprint, inkvault_core::save::ContentFingerprint::from_bytes(raw));
+    assert_eq!(
+        loaded.fingerprint,
+        inkvault_core::save::ContentFingerprint::from_bytes(raw)
+    );
 }
 
 #[cfg(unix)]

@@ -17,11 +17,16 @@ pub struct DisplayMapCache {
 
 impl DisplayMapCache {
     pub fn get(&self, key: &DisplayMapKey) -> Option<&DisplayMap> {
-        (self.key.as_ref() == Some(key)).then_some(self.value.as_ref()).flatten()
+        (self.key.as_ref() == Some(key))
+            .then_some(self.value.as_ref())
+            .flatten()
     }
     pub fn put(&mut self, key: DisplayMapKey, value: DisplayMap) {
         self.key = Some(key);
         self.value = Some(value);
     }
-    pub fn invalidate(&mut self) { self.key = None; self.value = None; }
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.value = None;
+    }
 }

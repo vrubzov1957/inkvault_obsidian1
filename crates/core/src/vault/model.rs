@@ -3,13 +3,26 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc, time::SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ImageKind { Png, Jpeg, Webp, Gif }
+pub enum ImageKind {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VaultNodeFlags { None, ReadOnly, Unsupported }
+pub enum VaultNodeFlags {
+    None,
+    ReadOnly,
+    Unsupported,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VaultNodeKind { Folder, Markdown, Image(ImageKind) }
+pub enum VaultNodeKind {
+    Folder,
+    Markdown,
+    Image(ImageKind),
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VaultNode {
@@ -41,12 +54,21 @@ pub struct VaultTreeSnapshot {
 impl VaultTreeSnapshot {
     #[must_use]
     pub fn empty() -> Self {
-        Self { version: 0, nodes: Arc::from([]), root_children: Arc::from([]), unsupported: Arc::from([]) }
+        Self {
+            version: 0,
+            nodes: Arc::from([]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        }
     }
     #[must_use]
-    pub fn node(&self, id: FileId) -> Option<&VaultNode> { self.nodes.iter().find(|n| n.id == id) }
+    pub fn node(&self, id: FileId) -> Option<&VaultNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
     #[must_use]
-    pub fn by_path(&self, path: &VaultRelativePath) -> Option<&VaultNode> { self.nodes.iter().find(|n| &n.relative_path == path) }
+    pub fn by_path(&self, path: &VaultRelativePath) -> Option<&VaultNode> {
+        self.nodes.iter().find(|n| &n.relative_path == path)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -60,7 +82,14 @@ pub struct FileObservation {
 pub enum VaultDelta {
     Created(FileObservation),
     Changed(FileObservation),
-    Renamed { file_id: Option<FileId>, from: VaultRelativePath, to: VaultRelativePath },
-    Deleted { file_id: Option<FileId>, path: VaultRelativePath },
+    Renamed {
+        file_id: Option<FileId>,
+        from: VaultRelativePath,
+        to: VaultRelativePath,
+    },
+    Deleted {
+        file_id: Option<FileId>,
+        path: VaultRelativePath,
+    },
     UnsupportedChanged,
 }

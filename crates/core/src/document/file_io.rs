@@ -13,7 +13,8 @@ pub struct LoadedTextFile {
 /// Read an editable Markdown note without crossing the app/core filesystem boundary.
 /// Symlinked notes are refused because atomic replacement would replace the link entry.
 pub fn load_note_file(path: &Path) -> CoreResult<LoadedTextFile> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| crate::errors::io_error(path, error))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| crate::errors::io_error(path, error))?;
     if metadata.file_type().is_symlink() {
         return Err(CoreError::SymlinkNote(path.to_path_buf()));
     }

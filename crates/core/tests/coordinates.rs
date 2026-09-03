@@ -1,17 +1,48 @@
-use inkvault_core::{SourceOffset, Utf16Offset, document::{CoordinateMapper, EditorAdapter}};
+use inkvault_core::{
+    SourceOffset, Utf16Offset,
+    document::{CoordinateMapper, EditorAdapter},
+};
 
 #[test]
 fn maps_utf8_bytes_to_document_utf16_units_without_loss() {
     let editor = EditorAdapter::new("a😀ж\n東京");
     let mapper = CoordinateMapper::new(&editor);
 
-    assert_eq!(mapper.source_to_utf16(SourceOffset(0)).expect("start"), Utf16Offset(0));
-    assert_eq!(mapper.source_to_utf16(SourceOffset(1)).expect("after ascii"), Utf16Offset(1));
-    assert_eq!(mapper.source_to_utf16(SourceOffset(5)).expect("after emoji"), Utf16Offset(3));
-    assert_eq!(mapper.source_to_utf16(SourceOffset(7)).expect("after cyrillic"), Utf16Offset(4));
+    assert_eq!(
+        mapper.source_to_utf16(SourceOffset(0)).expect("start"),
+        Utf16Offset(0)
+    );
+    assert_eq!(
+        mapper
+            .source_to_utf16(SourceOffset(1))
+            .expect("after ascii"),
+        Utf16Offset(1)
+    );
+    assert_eq!(
+        mapper
+            .source_to_utf16(SourceOffset(5))
+            .expect("after emoji"),
+        Utf16Offset(3)
+    );
+    assert_eq!(
+        mapper
+            .source_to_utf16(SourceOffset(7))
+            .expect("after cyrillic"),
+        Utf16Offset(4)
+    );
 
-    assert_eq!(mapper.utf16_to_source(Utf16Offset(3)).expect("emoji boundary"), SourceOffset(5));
-    assert_eq!(mapper.utf16_to_source(Utf16Offset(4)).expect("cyrillic boundary"), SourceOffset(7));
+    assert_eq!(
+        mapper
+            .utf16_to_source(Utf16Offset(3))
+            .expect("emoji boundary"),
+        SourceOffset(5)
+    );
+    assert_eq!(
+        mapper
+            .utf16_to_source(Utf16Offset(4))
+            .expect("cyrillic boundary"),
+        SourceOffset(7)
+    );
 }
 
 #[test]

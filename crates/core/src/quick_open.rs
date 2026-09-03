@@ -1,5 +1,8 @@
 use crate::{FileId, VaultRelativePath};
-use nucleo::{Config, Nucleo, pattern::{CaseMatching, Normalization}};
+use nucleo::{
+    Config, Nucleo,
+    pattern::{CaseMatching, Normalization},
+};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,13 +44,9 @@ impl QuickOpenMatcher {
     }
 
     pub fn query(&mut self, query: &str, limit: usize) -> Vec<PathItem> {
-        self.matcher.pattern.reparse(
-            0,
-            query,
-            CaseMatching::Smart,
-            Normalization::Smart,
-            false,
-        );
+        self.matcher
+            .pattern
+            .reparse(0, query, CaseMatching::Smart, Normalization::Smart, false);
         let _ = self.matcher.tick(10);
         let snapshot = self.matcher.snapshot();
         let count = snapshot.matched_item_count().min(limit.min(100) as u32);

@@ -21,12 +21,21 @@ pub fn decode_utf8(path: &Path, bytes: &[u8]) -> CoreResult<DecodedText> {
     } else {
         (false, bytes)
     };
-    let raw = std::str::from_utf8(payload).map_err(|_| CoreError::InvalidUtf8(path.to_path_buf()))?;
+    let raw =
+        std::str::from_utf8(payload).map_err(|_| CoreError::InvalidUtf8(path.to_path_buf()))?;
     let crlf = raw.as_bytes().windows(2).filter(|w| *w == b"\r\n").count();
     let lf = raw.as_bytes().iter().filter(|b| **b == b'\n').count();
-    let line_ending = if crlf > 0 && crlf.saturating_mul(2) >= lf { LineEnding::Crlf } else { LineEnding::Lf };
+    let line_ending = if crlf > 0 && crlf.saturating_mul(2) >= lf {
+        LineEnding::Crlf
+    } else {
+        LineEnding::Lf
+    };
     let text = raw.replace("\r\n", "\n");
-    Ok(DecodedText { text, line_ending, had_utf8_bom })
+    Ok(DecodedText {
+        text,
+        line_ending,
+        had_utf8_bom,
+    })
 }
 
 #[must_use]

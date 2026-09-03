@@ -6,31 +6,44 @@ use crate::{
     platform::paths::vault_prompt_options,
     ui::{
         conflict_banner::CONFLICT_COPY,
-        editor::{EDITOR_HORIZONTAL_PADDING, EDITOR_LINE_HEIGHT, EDITOR_TOP_PADDING},
+        editor::{
+            EDITOR_BLANK_LINE_HEIGHT, EDITOR_BOTTOM_PADDING, EDITOR_CONTENT_MAX_WIDTH,
+            EDITOR_HIDDEN_LINE_HEIGHT, EDITOR_HORIZONTAL_PADDING, EDITOR_TOP_PADDING,
+        },
         editor_block,
         file_tree::visible_rows,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
         search_panel::{SEARCH_INPUT_HEIGHT, SEARCH_RESULT_HEIGHT},
-        shell::{BG_HOVER, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB, BORDER, TEXT, TEXT_MUTED},
-        sidebar::{DEFAULT_TREE_WIDTH, RAIL_WIDTH, TREE_ROW_HEIGHT},
+        shell::{
+            BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_INACTIVE,
+            BORDER, CODE, TEXT, TEXT_CHROME, TEXT_MUTED,
+        },
+        sidebar::{DEFAULT_TREE_WIDTH, RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
         tab_bar::tab_label,
     },
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, KeyDownEvent, Render, SharedString,
-    Timer, Window, div, prelude::*, px,
+    App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, KeyDownEvent, ListAlignment,
+    ListState, Render, SharedString, StyledText, Timer, Window, WindowControlArea, div, list,
+    prelude::*, px,
 };
 use inkvault_core::{
-    DocumentId, FileId, SourceOffset,
-    display_map::{TextStyleId, VisualRun, build_display_map},
+    DocumentId, FileId, Revision, SourceOffset,
+    display_map::VisualBlock,
     document::{Document, encode_utf8, load_note_file},
-    save::{ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent, SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic},
+    save::{
+        ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
+        SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
+    },
     session::{AppSettings, save_settings, save_vault_session},
     vault::{VaultDelta, VaultNodeKind, VaultWatcher, create_folder, create_note, full_reconcile},
 };
-use inkvault_search_index::{IndexCommand, IndexDocument, IndexWriter, SearchRequest, SearchWorker, SearchWorkerResult, query::locate_current_match, title_from_source};
+use inkvault_search_index::{
+    IndexCommand, IndexDocument, IndexWriter, SearchRequest, SearchWorker, SearchWorkerResult,
+    query::locate_current_match, title_from_source,
+};
 use std::{
     sync::Arc,
     thread,
@@ -49,9 +62,21 @@ pub struct LandingWindow {
 
 impl LandingWindow {
     #[must_use]
-    pub fn new(settings: AppSettings, diagnostics: bool) -> Self { Self { settings, diagnostics, error: None } }
+    pub fn new(settings: AppSettings, diagnostics: bool) -> Self {
+        Self {
+            settings,
+            diagnostics,
+            error: None,
+        }
+    }
     #[must_use]
-    pub fn with_error(settings: AppSettings, diagnostics: bool, error: String) -> Self { Self { settings, diagnostics, error: Some(error) } }
+    pub fn with_error(settings: AppSettings, diagnostics: bool, error: String) -> Self {
+        Self {
+            settings,
+            diagnostics,
+            error: Some(error),
+        }
+    }
 
     fn open_vault(&mut self, _: &gpui::ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(vault_prompt_options());
@@ -61,9 +86,12 @@ impl LandingWindow {
             if let Ok(Ok(Some(paths))) = receiver.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = cx.update(|cx| bootstrap::prepare_and_open(path, settings, diagnostics, false, cx));
+                let _ = cx.update(|cx| {
+                    bootstrap::prepare_and_open(path, settings, diagnostics, false, cx)
+                });
             }
-        }).detach();
+        })
+        .detach();
     }
 }
 
@@ -86,6 +114,7 @@ impl Render for LandingWindow {
         div()
             .size_full()
             .bg(BG_ROOT)
+            .font_family(".SystemUIFont")
             .text_color(TEXT)
             .flex()
             .flex_col()
@@ -93,10 +122,23 @@ impl Render for LandingWindow {
             .items_center()
             .gap_4()
             .child(div().text_size(px(34.0)).child("InkVault"))
-            .child(div().text_color(TEXT_MUTED).text_size(px(15.0)).child("Local Markdown. Native editor. No web runtime."))
+            .child(
+                div()
+                    .text_color(TEXT_MUTED)
+                    .text_size(px(15.0))
+                    .child("Local Markdown. Native editor. No web runtime."),
+            )
             .child(button)
             .when_some(self.error.clone(), |this, error| {
-                this.child(div().max_w(px(500.0)).p_3().rounded_md().bg(gpui::rgba(0x5a2630aa)).text_color(gpui::rgb(0xffb3c4)).child(error))
+                this.child(
+                    div()
+                        .max_w(px(500.0))
+                        .p_3()
+                        .rounded_md()
+                        .bg(gpui::rgba(0x5a2630aa))
+                        .text_color(gpui::rgb(0xffb3c4))
+                        .child(error),
+                )
             })
     }
 }
@@ -112,25 +154,50 @@ pub struct WorkspaceWindow {
     search_worker: SearchWorker,
     save_worker: SaveWorker,
     focus_handle: FocusHandle,
+    editor_list: ListState,
+    editor_list_document: Option<DocumentId>,
+    editor_list_revision: Option<Revision>,
+    editor_list_reveal_line: usize,
 }
 
 impl WorkspaceWindow {
-    pub fn new(init: WorkspaceInit, mut app: AppModel, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        init: WorkspaceInit,
+        mut app: AppModel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         app.settings.last_vault = Some(init.root.native.clone());
-        if let Err(error) = save_settings(&app.settings) { tracing::warn!(%error, "failed to persist last vault"); }
+        if let Err(error) = save_settings(&app.settings) {
+            tracing::warn!(%error, "failed to persist last vault");
+        }
         let (events_tx, events_rx) = async_channel::bounded::<AppEvent>(4096);
         start_watcher_service(init.root.clone(), init.tree.clone(), events_tx.clone());
-        start_initial_index(init.root.clone(), init.tree.clone(), init.index_writer.commands.clone(), events_tx.clone());
+        start_initial_index(
+            init.root.clone(),
+            init.tree.clone(),
+            init.index_writer.commands.clone(),
+            events_tx.clone(),
+        );
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
-        cx.spawn(async move |this, cx| loop {
-            Timer::after(EVENT_PUMP).await;
-            if this.update(cx, |workspace, cx| {
-                workspace.tick();
-                cx.notify();
-            }).is_err() { break; }
-        }).detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(EVENT_PUMP).await;
+                if this
+                    .update(cx, |workspace, cx| {
+                        if workspace.tick() {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         let restore_tabs = init.session.open_tabs.clone();
         let mut workspace = Self {
@@ -144,6 +211,10 @@ impl WorkspaceWindow {
             search_worker: init.search_worker,
             save_worker: SaveWorker::spawn(64),
             focus_handle,
+            editor_list: ListState::new(0, ListAlignment::Top, px(720.0)),
+            editor_list_document: None,
+            editor_list_revision: None,
+            editor_list_reveal_line: 0,
         };
         for path in restore_tabs {
             if let Some(node) = workspace.vault.tree.by_path(&path) {
@@ -153,88 +224,300 @@ impl WorkspaceWindow {
         workspace
     }
 
-    fn tick(&mut self) {
-        while let Ok(event) = self.events_rx.try_recv() { self.apply_event(event); }
-        while let Ok(result) = self.save_worker.results.try_recv() { self.apply_save_result(result); }
-        while let Ok(result) = self.search_worker.results.try_recv() { self.apply_search_result(result); }
-        self.maybe_autosave();
-        self.maybe_dispatch_search();
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.events_rx.try_recv() {
+            self.apply_event(event);
+            changed = true;
+        }
+        while let Ok(result) = self.save_worker.results.try_recv() {
+            self.apply_save_result(result);
+            changed = true;
+        }
+        while let Ok(result) = self.search_worker.results.try_recv() {
+            self.apply_search_result(result);
+            changed = true;
+        }
+        changed |= self.maybe_autosave();
+        changed |= self.maybe_dispatch_search();
+        if self
+            .app
+            .notice
+            .as_ref()
+            .is_some_and(|notice| notice.expires_at <= Instant::now())
+        {
+            self.app.notice = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn show_notice(&mut self, message: impl Into<String>) {
+        self.app.notice = Some(crate::models::app_model::TransientNotice {
+            message: message.into(),
+            expires_at: Instant::now() + Duration::from_millis(2200),
+        });
     }
 
     fn apply_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::VaultReconciled { tree, deltas } => {
                 self.handle_external_deltas(&deltas);
+                self.reindex_vault_deltas(&deltas);
                 self.vault.replace_tree(tree);
             }
-            AppEvent::NoteLoaded { file_id, relative_path, native_path, decoded, fingerprint } => {
+            AppEvent::NoteLoaded {
+                file_id,
+                relative_path,
+                native_path,
+                decoded,
+                fingerprint,
+            } => {
                 if self.vault.activate_file(file_id) {
-                    if let Some(document_id) = self.vault.active_document { self.apply_pending_search_jump(document_id); }
+                    if let Some(document_id) = self.vault.active_document {
+                        self.apply_pending_search_jump(document_id);
+                    }
                     return;
                 }
-                let document = Document::from_decoded(file_id, relative_path, native_path, decoded, fingerprint);
+                let document = Document::from_decoded(
+                    file_id,
+                    relative_path,
+                    native_path,
+                    decoded,
+                    fingerprint,
+                );
                 let document_id = document.id;
                 self.vault.add_document(document);
                 self.editor.reveal_line = 0;
+                self.editor.invalidate_projection();
                 self.apply_pending_search_jump(document_id);
                 self.persist_session();
             }
-            AppEvent::NoteLoadFailed { path: _, message } | AppEvent::OperationFailed { message } => self.app.status_message = Some(message),
-            AppEvent::ExternalObserved { document_id, decoded, fingerprint } => {
+            AppEvent::NoteLoadFailed { path, message } => {
+                self.app.status_message =
+                    Some(format!("Failed to open {}: {message}", path.display()))
+            }
+            AppEvent::OperationFailed { message } => {
+                self.app.status_message = Some(message.clone());
+                self.show_notice(message);
+            }
+            AppEvent::ItemCreated {
+                relative_path,
+                open_note,
+                display_name,
+            } => {
+                self.show_notice(format!("Created {display_name}"));
+                let created_id = self.vault.tree.by_path(&relative_path).map(|node| node.id);
+                if let Some(file_id) = created_id
+                    && let Some(parent_id) =
+                        self.vault.tree.node(file_id).and_then(|node| node.parent)
+                    && let Some(parent) = self.vault.tree.node(parent_id)
+                {
+                    self.vault
+                        .expanded
+                        .insert(parent.relative_path.0.to_string());
+                }
+                self.vault.selected_node = created_id;
+                if open_note && let Some(file_id) = created_id {
+                    self.spawn_open_note(file_id);
+                }
+            }
+            AppEvent::ExternalObserved {
+                document_id,
+                decoded,
+                fingerprint,
+            } => {
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
-                    if document.disk.base_fingerprint == Some(fingerprint) { return; }
-                    let dirty = matches!(document.disk.save_state, SaveState::Dirty { .. } | SaveState::Saving { .. } | SaveState::Conflict { .. });
+                    if document.disk.base_fingerprint == Some(fingerprint) {
+                        return;
+                    }
+                    let dirty = matches!(
+                        document.disk.save_state,
+                        SaveState::Dirty { .. }
+                            | SaveState::Saving { .. }
+                            | SaveState::Conflict { .. }
+                    );
                     if dirty {
                         document.disk.save_state = SaveState::Conflict {
                             local_revision: document.editor.revision(),
-                            observed_disk: ConflictObservation { fingerprint: Some(fingerprint), path: document.native_path.clone(), message: "File changed outside InkVault".into() },
+                            observed_disk: ConflictObservation {
+                                fingerprint: Some(fingerprint),
+                                path: document.native_path.clone(),
+                                message: "File changed outside InkVault".into(),
+                            },
                         };
                     } else {
                         document.reload_from_decoded(decoded, fingerprint);
+                        self.editor.invalidate_projection();
                     }
                 }
             }
-            AppEvent::DiskReloaded { document_id, decoded, fingerprint } => {
+            AppEvent::DiskReloaded {
+                document_id,
+                decoded,
+                fingerprint,
+            } => {
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     document.reload_from_decoded(decoded, fingerprint);
                     self.editor.dirty_since.remove(&document_id);
                     self.editor.save_in_flight.remove(&document_id);
+                    self.editor.invalidate_projection();
                     self.app.status_message = Some("Reloaded disk version".into());
                 }
             }
-            AppEvent::IndexProgress { indexed, total } => self.search.indexing = Some((indexed, total)),
-            AppEvent::IndexFinished { indexed } => { self.search.indexing = None; self.app.status_message = Some(format!("Indexed {indexed} notes")); }
-            AppEvent::WatcherFailed { message } => self.app.status_message = Some(format!("File watching unavailable: {message}")),
-            AppEvent::WatcherUsingPolling => self.app.status_message = Some("Using polling for file changes".into()),
-            AppEvent::OperationSucceeded { message } => self.app.status_message = Some(message),
+            AppEvent::IndexProgress { indexed, total } => {
+                self.search.indexing = Some((indexed, total))
+            }
+            AppEvent::IndexFinished {
+                indexed,
+                total,
+                failed,
+            } => {
+                self.search.indexing = None;
+                self.app.status_message = Some(if failed == 0 {
+                    format!("Indexed {indexed}/{total} notes")
+                } else {
+                    format!("Indexed {indexed}/{total} notes · {failed} unreadable")
+                });
+            }
+            AppEvent::WatcherFailed { message } => {
+                self.app.status_message = Some(format!("File watching unavailable: {message}"))
+            }
+            AppEvent::WatcherUsingPolling => {
+                self.app.status_message = Some("Using polling for file changes".into())
+            }
+            AppEvent::OperationSucceeded { message } => {
+                self.app.status_message = Some(message.clone());
+                self.show_notice(message);
+            }
         }
     }
 
     fn handle_external_deltas(&mut self, deltas: &[VaultDelta]) {
         for delta in deltas {
-            if let VaultDelta::Changed(observation) = delta {
-                let document_id = self.vault.documents.iter().find_map(|(id, doc)| (&doc.relative_path == &observation.path).then_some(*id));
-                if let Some(document_id) = document_id {
-                    let path = self.vault.root.resolve(&observation.path);
-                    let tx = self.events_tx.clone();
-                    thread::spawn(move || {
-                        if let Ok(loaded) = load_note_file(&path) {
-                            let _ = tx.send_blocking(AppEvent::ExternalObserved {
-                                document_id,
-                                decoded: loaded.decoded,
-                                fingerprint: loaded.fingerprint,
-                            });
-                        }
+            match delta {
+                VaultDelta::Changed(observation) => {
+                    let document_id = self.vault.documents.iter().find_map(|(id, doc)| {
+                        (&doc.relative_path == &observation.path).then_some(*id)
                     });
+                    if let Some(document_id) = document_id {
+                        let path = self.vault.root.resolve(&observation.path);
+                        let tx = self.events_tx.clone();
+                        thread::spawn(move || {
+                            if let Ok(loaded) = load_note_file(&path) {
+                                let _ = tx.send_blocking(AppEvent::ExternalObserved {
+                                    document_id,
+                                    decoded: loaded.decoded,
+                                    fingerprint: loaded.fingerprint,
+                                });
+                            }
+                        });
+                    }
                 }
+                VaultDelta::Deleted { path, .. } => {
+                    let document_id = self
+                        .vault
+                        .documents
+                        .iter()
+                        .find_map(|(id, doc)| (&doc.relative_path == path).then_some(*id));
+                    if let Some(document_id) = document_id
+                        && let Some(document) = self.vault.documents.get_mut(&document_id)
+                    {
+                        let dirty = !matches!(document.disk.save_state, SaveState::Clean);
+                        document.disk.save_state = SaveState::Missing {
+                            local_revision: document.editor.revision(),
+                            dirty,
+                        };
+                        self.editor.dirty_since.remove(&document_id);
+                        self.editor.save_in_flight.remove(&document_id);
+                        self.show_notice(if dirty {
+                            "File was deleted outside InkVault; autosave paused"
+                        } else {
+                            "File was deleted outside InkVault"
+                        });
+                    }
+                }
+                VaultDelta::Renamed { .. }
+                | VaultDelta::Created(_)
+                | VaultDelta::UnsupportedChanged => {}
             }
         }
     }
 
+    fn reindex_vault_deltas(&self, deltas: &[VaultDelta]) {
+        let mut deletes = Vec::new();
+        let mut upserts = Vec::new();
+        for delta in deltas {
+            match delta {
+                VaultDelta::Created(observation) | VaultDelta::Changed(observation) => {
+                    if is_markdown_path(&observation.path) {
+                        upserts.push(observation.path.clone());
+                    }
+                }
+                VaultDelta::Renamed { from, to, .. } => {
+                    if is_markdown_path(from) {
+                        deletes.push(from.clone());
+                    }
+                    if is_markdown_path(to) {
+                        upserts.push(to.clone());
+                    }
+                }
+                VaultDelta::Deleted { path, .. } => {
+                    if is_markdown_path(path) {
+                        deletes.push(path.clone());
+                    }
+                }
+                VaultDelta::UnsupportedChanged => {}
+            }
+        }
+        if deletes.is_empty() && upserts.is_empty() {
+            return;
+        }
+
+        let root = self.vault.root.clone();
+        let commands = self.index_writer.commands.clone();
+        thread::spawn(move || {
+            for path in deletes {
+                let _ = commands.send_blocking(IndexCommand::DeleteByPath(path.0.to_string()));
+            }
+            for relative_path in upserts {
+                let native_path = root.resolve(&relative_path);
+                let Ok(loaded) = load_note_file(&native_path) else {
+                    continue;
+                };
+                let file_name = relative_path.file_name().to_owned();
+                let title = title_from_source(&loaded.decoded.text, &file_name);
+                let mtime_ns = loaded
+                    .modified
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |duration| {
+                        duration.as_nanos().min(i64::MAX as u128) as i64
+                    });
+                let index_document = IndexDocument {
+                    relative_path: relative_path.0.to_string(),
+                    file_name,
+                    title: Some(title),
+                    body: loaded.decoded.text,
+                    mtime_ns,
+                    size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
+                    content_hash: Some(loaded.fingerprint.blake3.to_vec()),
+                };
+                let _ = commands.send_blocking(IndexCommand::Upsert(index_document));
+            }
+        });
+    }
+
     fn spawn_open_note(&mut self, file_id: FileId) {
-        if self.vault.activate_file(file_id) { return; }
-        let Some(node) = self.vault.tree.node(file_id).cloned() else { return; };
-        if !matches!(node.kind, VaultNodeKind::Markdown) { return; }
+        self.vault.selected_node = Some(file_id);
+        if self.vault.activate_file(file_id) {
+            return;
+        }
+        let Some(node) = self.vault.tree.node(file_id).cloned() else {
+            return;
+        };
+        if !matches!(node.kind, VaultNodeKind::Markdown) {
+            return;
+        }
         let path = self.vault.root.resolve(&node.relative_path);
         let relative_path = node.relative_path;
         let tx = self.events_tx.clone();
@@ -255,30 +538,40 @@ impl WorkspaceWindow {
     }
 
     fn on_tree_click(&mut self, file_id: FileId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(node) = self.vault.tree.node(file_id).cloned() else { return; };
+        self.vault.selected_node = Some(file_id);
+        let Some(node) = self.vault.tree.node(file_id).cloned() else {
+            return;
+        };
         match node.kind {
             VaultNodeKind::Folder => {
                 let key = node.relative_path.0.to_string();
-                if !self.vault.expanded.remove(&key) { self.vault.expanded.insert(key); }
+                if !self.vault.expanded.remove(&key) {
+                    self.vault.expanded.insert(key);
+                }
                 self.persist_session();
             }
             VaultNodeKind::Markdown => {
                 self.spawn_open_note(file_id);
                 window.focus(&self.focus_handle);
             }
-            VaultNodeKind::Image(_) => cx.open_with_system(&self.vault.root.resolve(&node.relative_path)),
+            VaultNodeKind::Image(_) => {
+                cx.open_with_system(&self.vault.root.resolve(&node.relative_path))
+            }
         }
         cx.notify();
     }
 
-    fn on_editor_line(&mut self, line: usize, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(document_id) = self.vault.active_document else { return; };
+    fn set_editor_cursor(&mut self, line: usize, offset: usize) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
         if let Some(document) = self.vault.documents.get_mut(&document_id) {
             let safe = offset.min(document.editor.len());
             let _ = document.editor.set_cursor(SourceOffset(safe), false);
-            self.editor.reveal_line = line;
-            window.focus(&self.focus_handle);
-            cx.notify();
+            if self.editor.reveal_line != line {
+                self.editor.reveal_line = line;
+                self.editor.invalidate_projection();
+            }
         }
     }
 
@@ -288,42 +581,119 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let Some(document_id) = self.vault.active_document else { return; };
-        let Some(document) = self.vault.documents.get_mut(&document_id) else { return; };
-        let key = event.keystroke.key.as_str();
-        let edited = match key {
-            "backspace" => document.editor.backspace().ok().flatten().is_some(),
-            "delete" => document.editor.delete_forward().ok().flatten().is_some(),
-            "enter" => document.editor.insert("\n").is_ok(),
-            "tab" => document.editor.insert("    ").is_ok(),
-            "left" => { let _ = document.editor.move_grapheme(false, event.keystroke.modifiers.shift); false }
-            "right" => { let _ = document.editor.move_grapheme(true, event.keystroke.modifiers.shift); false }
-            _ => {
-                if !event.keystroke.modifiers.platform && !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
-                    event.keystroke.key_char.as_deref().is_some_and(|text| !text.is_empty() && document.editor.insert(text).is_ok())
-                } else { false }
-            }
+        let Some(document_id) = self.vault.active_document else {
+            return;
         };
+        let key = event.keystroke.key.as_str();
+        let (edited, moved) = {
+            let Some(document) = self.vault.documents.get_mut(&document_id) else {
+                return;
+            };
+            let mut moved = false;
+            let edited = match key {
+                "backspace" => document.editor.backspace().ok().flatten().is_some(),
+                "delete" => document.editor.delete_forward().ok().flatten().is_some(),
+                "enter" => document.editor.insert("\n").is_ok(),
+                "tab" => document.editor.insert("    ").is_ok(),
+                "left" => {
+                    moved = document
+                        .editor
+                        .move_grapheme(false, event.keystroke.modifiers.shift)
+                        .is_ok();
+                    false
+                }
+                "right" => {
+                    moved = document
+                        .editor
+                        .move_grapheme(true, event.keystroke.modifiers.shift)
+                        .is_ok();
+                    false
+                }
+                _ => {
+                    if !event.keystroke.modifiers.platform
+                        && !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.alt
+                    {
+                        event.keystroke.key_char.as_deref().is_some_and(|text| {
+                            !text.is_empty() && document.editor.insert(text).is_ok()
+                        })
+                    } else {
+                        false
+                    }
+                }
+            };
+            if edited {
+                document.mark_edited();
+            }
+            (edited, moved)
+        };
+
         if edited {
-            document.mark_edited();
             self.editor.dirty_since.insert(document_id, Instant::now());
-            self.editor.reveal_line = document.editor.source()[..document.editor.cursor_offset().0].bytes().filter(|b| *b == b'\n').count();
             self.app.status_message = None;
+            self.editor.invalidate_projection();
+        }
+        if edited || moved {
+            self.sync_reveal_to_active_cursor();
             cx.notify();
+        }
+    }
+
+    fn sync_reveal_to_active_cursor(&mut self) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        let cursor = document.editor.cursor_offset().0.min(source.len());
+        let line = source[..cursor]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        if self.editor.reveal_line != line {
+            self.editor.reveal_line = line;
+            self.editor.invalidate_projection();
         }
     }
 
     fn handle_search_key(&mut self, event: &KeyDownEvent) {
         match event.keystroke.key.as_str() {
-            "escape" => { self.search.mode = SearchMode::None; return; }
-            "up" => { self.search.selected = self.search.selected.saturating_sub(1); return; }
-            "down" => { self.search.selected = self.search.selected.saturating_add(1).min(self.current_search_len().saturating_sub(1)); return; }
-            "enter" => { self.activate_search_selection(); return; }
-            "backspace" => { self.search.query.pop(); }
+            "escape" => {
+                self.search.mode = SearchMode::None;
+                return;
+            }
+            "up" => {
+                self.search.selected = self.search.selected.saturating_sub(1);
+                return;
+            }
+            "down" => {
+                self.search.selected = self
+                    .search
+                    .selected
+                    .saturating_add(1)
+                    .min(self.current_search_len().saturating_sub(1));
+                return;
+            }
+            "enter" => {
+                self.activate_search_selection();
+                return;
+            }
+            "backspace" => {
+                self.search.query.pop();
+            }
             _ => {
-                if !event.keystroke.modifiers.platform && !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
-                    if let Some(text) = event.keystroke.key_char.as_deref() { self.search.query.push_str(text); }
-                } else { return; }
+                if !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                {
+                    if let Some(text) = event.keystroke.key_char.as_deref() {
+                        self.search.query.push_str(text);
+                    }
+                } else {
+                    return;
+                }
             }
         }
         self.search.selected = 0;
@@ -334,27 +704,46 @@ impl WorkspaceWindow {
     }
 
     fn current_search_len(&self) -> usize {
-        match self.search.mode { SearchMode::QuickOpen => self.search.quick_results.len(), SearchMode::Global => self.search.global_results.len(), SearchMode::None => 0 }
+        match self.search.mode {
+            SearchMode::QuickOpen => self.search.quick_results.len(),
+            SearchMode::Global => self.search.global_results.len(),
+            SearchMode::None => 0,
+        }
     }
 
     fn activate_search_selection(&mut self) {
         let file_id = match self.search.mode {
-            SearchMode::QuickOpen => self.search.quick_results.get(self.search.selected).map(|item| item.file_id),
+            SearchMode::QuickOpen => self
+                .search
+                .quick_results
+                .get(self.search.selected)
+                .map(|item| item.file_id),
             SearchMode::Global => {
-                let hit = self.search.global_results.get(self.search.selected).cloned();
+                let hit = self
+                    .search
+                    .global_results
+                    .get(self.search.selected)
+                    .cloned();
                 hit.and_then(|hit| {
                     self.search.pending_jump = Some(PendingSearchJump {
                         relative_path: hit.relative_path.clone(),
                         terms: hit.terms.clone(),
                     });
-                    self.vault.tree.nodes.iter().find(|node| node.relative_path.0.as_str() == hit.relative_path).map(|node| node.id)
+                    self.vault
+                        .tree
+                        .nodes
+                        .iter()
+                        .find(|node| node.relative_path.0.as_str() == hit.relative_path)
+                        .map(|node| node.id)
                 })
             }
             SearchMode::None => None,
         };
         if let Some(file_id) = file_id {
             if self.vault.activate_file(file_id) {
-                if let Some(document_id) = self.vault.active_document { self.apply_pending_search_jump(document_id); }
+                if let Some(document_id) = self.vault.active_document {
+                    self.apply_pending_search_jump(document_id);
+                }
             } else {
                 self.spawn_open_note(file_id);
             }
@@ -363,53 +752,128 @@ impl WorkspaceWindow {
     }
 
     fn apply_pending_search_jump(&mut self, document_id: DocumentId) {
-        let Some(pending) = self.search.pending_jump.clone() else { return; };
-        let Some(document) = self.vault.documents.get_mut(&document_id) else { return; };
-        if document.relative_path.0.as_str() != pending.relative_path { return; }
-        let source = document.editor.source();
-        if let Some(range) = locate_current_match(&source, &pending.terms) {
-            let _ = document.editor.select(SourceOffset(range.start), SourceOffset(range.end));
-            self.editor.reveal_line = source[..range.start].bytes().filter(|byte| *byte == b'\n').count();
-            self.app.status_message = Some(format!("Search match: {}", pending.relative_path));
+        let Some(pending) = self.search.pending_jump.clone() else {
+            return;
+        };
+        let line = {
+            let Some(document) = self.vault.documents.get_mut(&document_id) else {
+                return;
+            };
+            if document.relative_path.0.as_str() != pending.relative_path {
+                return;
+            }
+            let source = document.editor.source();
+            let Some(range) = locate_current_match(&source, &pending.terms) else {
+                self.search.pending_jump = None;
+                return;
+            };
+            let _ = document
+                .editor
+                .select(SourceOffset(range.start), SourceOffset(range.end));
+            source[..range.start]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count()
+        };
+        self.editor.reveal_line = line;
+        self.editor.invalidate_projection();
+        if line < self.editor_list.item_count() {
+            self.editor_list.scroll_to_reveal_item(line);
         }
+        self.app.status_message = Some(format!("Search match: {}", pending.relative_path));
         self.search.pending_jump = None;
     }
 
-    fn maybe_dispatch_search(&mut self) {
-        if self.search.mode != SearchMode::Global { return; }
-        let Some(changed_at) = self.search.changed_at else { return; };
-        if changed_at.elapsed() < SEARCH_DELAY || self.search.query == self.search.last_dispatched_query { return; }
+    fn maybe_dispatch_search(&mut self) -> bool {
+        if self.search.mode != SearchMode::Global {
+            return false;
+        }
+        let Some(changed_at) = self.search.changed_at else {
+            return false;
+        };
+        if changed_at.elapsed() < SEARCH_DELAY
+            || self.search.query == self.search.last_dispatched_query
+        {
+            return false;
+        }
         self.search_worker.interrupt.interrupt();
         self.search.generation.0 = self.search.generation.0.wrapping_add(1);
-        let request = SearchRequest { generation: self.search.generation, user_query: self.search.query.clone() };
+        let request = SearchRequest {
+            generation: self.search.generation,
+            user_query: self.search.query.clone(),
+        };
         if self.search_worker.requests.try_send(request).is_ok() {
             self.search.last_dispatched_query = self.search.query.clone();
+            return true;
         }
+        false
     }
 
     fn apply_search_result(&mut self, result: SearchWorkerResult) {
         match result {
-            SearchWorkerResult::Results { generation, hits } if generation == self.search.generation => self.search.global_results = hits,
-            SearchWorkerResult::InvalidQuery { generation, message } | SearchWorkerResult::Failed { generation, message } if generation == self.search.generation => self.app.status_message = Some(message),
-            SearchWorkerResult::Cancelled { .. } | SearchWorkerResult::Results { .. } | SearchWorkerResult::InvalidQuery { .. } | SearchWorkerResult::Failed { .. } => {}
+            SearchWorkerResult::Results { generation, hits }
+                if generation == self.search.generation =>
+            {
+                self.search.global_results = hits
+            }
+            SearchWorkerResult::InvalidQuery {
+                generation,
+                message,
+            }
+            | SearchWorkerResult::Failed {
+                generation,
+                message,
+            } if generation == self.search.generation => self.app.status_message = Some(message),
+            SearchWorkerResult::Cancelled { .. }
+            | SearchWorkerResult::Results { .. }
+            | SearchWorkerResult::InvalidQuery { .. }
+            | SearchWorkerResult::Failed { .. } => {}
         }
     }
 
-    fn maybe_autosave(&mut self) {
+    fn maybe_autosave(&mut self) -> bool {
         let now = Instant::now();
-        let due = self.editor.dirty_since.iter().filter_map(|(id, since)| (now.duration_since(*since) >= AUTOSAVE_DELAY).then_some(*id)).collect::<Vec<_>>();
+        let due = self
+            .editor
+            .dirty_since
+            .iter()
+            .filter_map(|(id, since)| (now.duration_since(*since) >= AUTOSAVE_DELAY).then_some(*id))
+            .collect::<Vec<_>>();
+        let mut queued = false;
         for document_id in due {
-            if self.editor.save_in_flight.contains_key(&document_id) { continue; }
+            if self.editor.save_in_flight.contains_key(&document_id) {
+                continue;
+            }
             self.queue_save(document_id, SaveIntent::Autosave, None);
+            queued = true;
         }
+        queued
     }
 
-    fn queue_save(&mut self, document_id: DocumentId, intent: SaveIntent, forced_base: Option<SaveBase>) {
-        let Some(document) = self.vault.documents.get_mut(&document_id) else { return; };
-        if matches!(document.disk.save_state, SaveState::Conflict { .. }) && forced_base.is_none() { return; }
+    fn queue_save(
+        &mut self,
+        document_id: DocumentId,
+        intent: SaveIntent,
+        forced_base: Option<SaveBase>,
+    ) {
+        let Some(document) = self.vault.documents.get_mut(&document_id) else {
+            return;
+        };
+        if matches!(document.disk.save_state, SaveState::Conflict { .. }) && forced_base.is_none() {
+            return;
+        }
         let revision = document.editor.revision();
-        let raw = encode_utf8(&document.editor.source(), document.disk.line_ending, document.disk.had_utf8_bom);
-        let expected_base = forced_base.unwrap_or_else(|| document.disk.base_fingerprint.map_or(SaveBase::Missing, SaveBase::Existing));
+        let raw = encode_utf8(
+            &document.editor.source(),
+            document.disk.line_ending,
+            document.disk.had_utf8_bom,
+        );
+        let expected_base = forced_base.unwrap_or_else(|| {
+            document
+                .disk
+                .base_fingerprint
+                .map_or(SaveBase::Missing, SaveBase::Existing)
+        });
         let request = SaveRequest {
             document_id,
             file_id: document.file_id,
@@ -420,18 +884,28 @@ impl WorkspaceWindow {
             intent,
             queued_at: Instant::now(),
         };
-        document.disk.save_state = SaveState::Saving { snapshot_revision: revision, current_revision: revision };
+        document.disk.save_state = SaveState::Saving {
+            snapshot_revision: revision,
+            current_revision: revision,
+        };
         if self.save_worker.requests.try_send(request).is_ok() {
             self.editor.save_in_flight.insert(document_id, revision.0);
             self.editor.dirty_since.remove(&document_id);
         } else {
-            document.disk.save_state = SaveState::Error { local_revision: revision, error: SaveFailure::Io("save queue is full".into()) };
+            document.disk.save_state = SaveState::Error {
+                local_revision: revision,
+                error: SaveFailure::Io("save queue is full".into()),
+            };
         }
     }
 
     fn apply_save_result(&mut self, result: SaveResult) {
         match result {
-            SaveResult::Committed { document_id, revision, fingerprint } => {
+            SaveResult::Committed {
+                document_id,
+                revision,
+                fingerprint,
+            } => {
                 self.editor.save_in_flight.remove(&document_id);
                 let mut close_after_save = false;
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
@@ -440,10 +914,15 @@ impl WorkspaceWindow {
                     if document.editor.revision() == revision {
                         document.disk.save_state = SaveState::Clean;
                         let doc = index_document(document, fingerprint);
-                        let _ = self.index_writer.commands.try_send(IndexCommand::Upsert(doc));
+                        let _ = self
+                            .index_writer
+                            .commands
+                            .try_send(IndexCommand::Upsert(doc));
                         close_after_save = self.editor.pending_close.remove(&document_id);
                     } else {
-                        document.disk.save_state = SaveState::Dirty { revision: document.editor.revision() };
+                        document.disk.save_state = SaveState::Dirty {
+                            revision: document.editor.revision(),
+                        };
                         self.editor.dirty_since.insert(document_id, Instant::now());
                     }
                 }
@@ -451,25 +930,40 @@ impl WorkspaceWindow {
                     self.close_document(document_id);
                 }
             }
-            SaveResult::Conflict { document_id, revision: _, observed } => {
+            SaveResult::Conflict {
+                document_id,
+                revision: _,
+                observed,
+            } => {
                 self.editor.save_in_flight.remove(&document_id);
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     document.disk.save_state = SaveState::Conflict {
                         local_revision: document.editor.revision(),
-                        observed_disk: ConflictObservation { fingerprint: observed, path: document.native_path.clone(), message: "File changed on disk during save".into() },
+                        observed_disk: ConflictObservation {
+                            fingerprint: observed,
+                            path: document.native_path.clone(),
+                            message: "File changed on disk during save".into(),
+                        },
                     };
                 }
             }
-            SaveResult::Failed { document_id, revision: _, message } => {
+            SaveResult::Failed {
+                document_id,
+                revision: _,
+                message,
+            } => {
                 self.editor.save_in_flight.remove(&document_id);
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
-                    document.disk.save_state = SaveState::Error { local_revision: document.editor.revision(), error: SaveFailure::Io(message) };
+                    document.disk.save_state = SaveState::Error {
+                        local_revision: document.editor.revision(),
+                        error: SaveFailure::Io(message),
+                    };
                 }
             }
         }
     }
 
-    fn on_open_vault(&mut self, _: &OpenVault, _window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_open_vault(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(vault_prompt_options());
         let settings = self.app.settings.clone();
         let diagnostics = self.app.diagnostics;
@@ -477,70 +971,159 @@ impl WorkspaceWindow {
             if let Ok(Ok(Some(paths))) = receiver.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = cx.update(|cx| bootstrap::prepare_and_open(path, settings, diagnostics, false, cx));
+                let _ = cx.update(|cx| {
+                    bootstrap::prepare_and_open(path, settings, diagnostics, false, cx)
+                });
             }
-        }).detach();
+        })
+        .detach();
     }
 
-    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) { self.app.sidebar_visible = !self.app.sidebar_visible; cx.notify(); }
+    fn on_open_vault(&mut self, _: &OpenVault, _window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_open_vault(cx);
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.app.sidebar_visible = !self.app.sidebar_visible;
+        cx.notify();
+    }
+
+    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_sidebar(cx);
+    }
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.mode = SearchMode::QuickOpen; self.search.query.clear(); self.search.selected = 0; self.search.quick_results = self.vault.quick_open.query("", 100); window.focus(&self.focus_handle); cx.notify();
+        self.search.mode = SearchMode::QuickOpen;
+        self.search.query.clear();
+        self.search.selected = 0;
+        self.search.quick_results = self.vault.quick_open.query("", 100);
+        window.focus(&self.focus_handle);
+        cx.notify();
     }
+    fn activate_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.mode = SearchMode::Global;
+        self.search.selected = 0;
+        self.search.changed_at = Some(Instant::now());
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
     fn on_search_all(&mut self, _: &SearchAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.mode = SearchMode::Global; self.search.selected = 0; self.search.changed_at = Some(Instant::now()); window.focus(&self.focus_handle); cx.notify();
+        self.activate_global_search(window, cx);
     }
-    fn on_save_note(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) { if let Some(id) = self.vault.active_document { self.queue_save(id, SaveIntent::Explicit, None); cx.notify(); } }
-    fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) { self.edit_history(true); cx.notify(); }
-    fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) { self.edit_history(false); cx.notify(); }
+    fn on_save_note(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.vault.active_document {
+            self.queue_save(id, SaveIntent::Explicit, None);
+            cx.notify();
+        }
+    }
+    fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit_history(true);
+        cx.notify();
+    }
+    fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        self.edit_history(false);
+        cx.notify();
+    }
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else { return; };
-        let Some(document) = self.vault.documents.get(&id) else { return; };
-        let Some((a, b)) = document.editor.selection().filter(|(a, b)| a != b) else { return; };
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&id) else {
+            return;
+        };
+        let Some((a, b)) = document.editor.selection().filter(|(a, b)| a != b) else {
+            return;
+        };
         let source = document.editor.source();
         let range = a.0.min(b.0)..a.0.max(b.0);
         cx.write_to_clipboard(ClipboardItem::new_string(source[range].to_owned()));
     }
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else { return; };
-        let Some(document) = self.vault.documents.get_mut(&id) else { return; };
-        let Some((a, b)) = document.editor.selection().filter(|(a, b)| a != b) else { return; };
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get_mut(&id) else {
+            return;
+        };
+        let Some((a, b)) = document.editor.selection().filter(|(a, b)| a != b) else {
+            return;
+        };
         let source = document.editor.source();
         let range = a.0.min(b.0)..a.0.max(b.0);
         cx.write_to_clipboard(ClipboardItem::new_string(source[range.clone()].to_owned()));
         if document.editor.replace(range, "").is_ok() {
             document.mark_edited();
             self.editor.dirty_since.insert(id, Instant::now());
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
             cx.notify();
         }
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return; };
-        let Some(id) = self.vault.active_document else { return; };
-        let Some(document) = self.vault.documents.get_mut(&id) else { return; };
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get_mut(&id) else {
+            return;
+        };
         if document.editor.insert(&text).is_ok() {
             document.mark_edited();
             self.editor.dirty_since.insert(id, Instant::now());
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
             cx.notify();
         }
     }
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else { return; };
-        let Some(document) = self.vault.documents.get_mut(&id) else { return; };
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get_mut(&id) else {
+            return;
+        };
         let len = document.editor.len();
-        if document.editor.select(SourceOffset(0), SourceOffset(len)).is_ok() { cx.notify(); }
+        if document
+            .editor
+            .select(SourceOffset(0), SourceOffset(len))
+            .is_ok()
+        {
+            cx.notify();
+        }
     }
     fn edit_history(&mut self, undo: bool) {
-        let Some(id) = self.vault.active_document else { return; };
-        if let Some(document) = self.vault.documents.get_mut(&id) {
-            let changed = if undo { document.editor.undo() } else { document.editor.redo() };
-            if changed { document.mark_edited(); self.editor.dirty_since.insert(id, Instant::now()); }
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let changed = if let Some(document) = self.vault.documents.get_mut(&id) {
+            let changed = if undo {
+                document.editor.undo()
+            } else {
+                document.editor.redo()
+            };
+            if changed {
+                document.mark_edited();
+                self.editor.dirty_since.insert(id, Instant::now());
+                self.editor.invalidate_projection();
+            }
+            changed
+        } else {
+            false
+        };
+        if changed {
+            self.sync_reveal_to_active_cursor();
         }
     }
     fn on_close_tab(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else { return; };
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
         if let Some(document) = self.vault.documents.get(&id) {
             if matches!(document.disk.save_state, SaveState::Conflict { .. }) {
-                self.app.status_message = Some("Resolve the disk conflict before closing this tab".into());
+                self.app.status_message =
+                    Some("Resolve the disk conflict before closing this tab".into());
                 cx.notify();
                 return;
             }
@@ -556,37 +1139,102 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn on_new_note(&mut self, _: &NewNote, _: &mut Window, _: &mut Context<Self>) { self.spawn_create(false); }
-    fn on_new_folder(&mut self, _: &NewFolder, _: &mut Window, _: &mut Context<Self>) { self.spawn_create(true); }
+    fn on_new_note(&mut self, _: &NewNote, _: &mut Window, cx: &mut Context<Self>) {
+        self.spawn_create(false);
+        self.show_notice("Creating note…");
+        cx.notify();
+    }
+    fn on_new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
+        self.spawn_create(true);
+        self.show_notice("Creating folder…");
+        cx.notify();
+    }
     fn spawn_create(&self, folder: bool) {
         let root = self.vault.root.clone();
+        let baseline = self.vault.tree.clone();
+        let parent = self.vault.create_parent();
         let tx = self.events_tx.clone();
         thread::spawn(move || {
-            let result = if folder { create_folder(&root, None) } else { create_note(&root, None) };
-            let event = match result {
-                Ok(path) => AppEvent::OperationSucceeded { message: format!("Created {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("item")) },
-                Err(error) => AppEvent::OperationFailed { message: error.to_string() },
+            let result = if folder {
+                create_folder(&root, parent.as_ref())
+            } else {
+                create_note(&root, parent.as_ref())
             };
-            let _ = tx.send_blocking(event);
+            match result {
+                Ok(path) => {
+                    let display_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("item")
+                        .to_owned();
+                    match (root.relative_utf8(&path), full_reconcile(&root, &baseline)) {
+                        (Ok(relative_path), Ok((tree, deltas))) => {
+                            let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                            let _ = tx.send_blocking(AppEvent::ItemCreated {
+                                relative_path,
+                                open_note: !folder,
+                                display_name,
+                            });
+                        }
+                        (Err(error), _) | (_, Err(error)) => {
+                            let _ = tx.send_blocking(AppEvent::OperationFailed {
+                                message: format!(
+                                    "Created {display_name}, but refresh failed: {error}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send_blocking(AppEvent::OperationFailed {
+                        message: error.to_string(),
+                    });
+                }
+            }
         });
     }
 
-    fn on_keep_mine(&mut self, _: &KeepMine, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else { return; };
-        let base = self.vault.documents.get(&id).and_then(|document| match &document.disk.save_state {
-            SaveState::Conflict { observed_disk, .. } => Some(observed_disk.fingerprint.map_or(SaveBase::Missing, |observed| SaveBase::ConflictConfirmed { observed })),
-            _ => None,
-        });
+    fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let base =
+            self.vault
+                .documents
+                .get(&id)
+                .and_then(|document| match &document.disk.save_state {
+                    SaveState::Conflict { observed_disk, .. } => Some(
+                        observed_disk
+                            .fingerprint
+                            .map_or(SaveBase::Missing, |observed| SaveBase::ConflictConfirmed {
+                                observed,
+                            }),
+                    ),
+                    _ => None,
+                });
         if let Some(base) = base {
-            let intent = match base { SaveBase::ConflictConfirmed { observed } => SaveIntent::ConflictKeepMine { confirmed_against: ConflictToken { observed } }, _ => SaveIntent::Explicit };
+            let intent = match base {
+                SaveBase::ConflictConfirmed { observed } => SaveIntent::ConflictKeepMine {
+                    confirmed_against: ConflictToken { observed },
+                },
+                _ => SaveIntent::Explicit,
+            };
             self.queue_save(id, intent, Some(base));
             cx.notify();
         }
     }
 
-    fn on_reload_disk(&mut self, _: &ReloadDisk, _: &mut Window, _: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else { return; };
-        let Some(document) = self.vault.documents.get(&id) else { return; };
+    fn on_keep_mine(&mut self, _: &KeepMine, _: &mut Window, cx: &mut Context<Self>) {
+        self.keep_mine(cx);
+    }
+
+    fn reload_disk(&mut self) {
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&id) else {
+            return;
+        };
         let path = document.native_path.clone();
         let tx = self.events_tx.clone();
         thread::spawn(move || match load_note_file(&path) {
@@ -597,28 +1245,54 @@ impl WorkspaceWindow {
                     fingerprint: loaded.fingerprint,
                 });
             }
-            Err(error) => { let _ = tx.send_blocking(AppEvent::OperationFailed { message: error.to_string() }); }
+            Err(error) => {
+                let _ = tx.send_blocking(AppEvent::OperationFailed {
+                    message: error.to_string(),
+                });
+            }
         });
     }
 
-    fn on_save_copy(&mut self, _: &SaveCopy, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else { return; };
-        let Some(document) = self.vault.documents.get(&id) else { return; };
-        let suggested = format!("{}-local-copy.md", document.relative_path.0.file_stem().unwrap_or("note"));
+    fn on_reload_disk(&mut self, _: &ReloadDisk, _: &mut Window, _: &mut Context<Self>) {
+        self.reload_disk();
+    }
+
+    fn save_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&id) else {
+            return;
+        };
+        let suggested = format!(
+            "{}-local-copy.md",
+            document.relative_path.0.file_stem().unwrap_or("note")
+        );
         let receiver = cx.prompt_for_new_path(&self.vault.root.native, Some(&suggested));
-        let raw = encode_utf8(&document.editor.source(), document.disk.line_ending, document.disk.had_utf8_bom);
+        let raw = encode_utf8(
+            &document.editor.source(),
+            document.disk.line_ending,
+            document.disk.had_utf8_bom,
+        );
         let tx = self.events_tx.clone();
         cx.spawn(async move |_, _cx| {
             if let Ok(Ok(Some(path))) = receiver.await {
                 thread::spawn(move || {
                     let event = match write_copy_atomic(&path, &raw) {
-                        Ok(()) => AppEvent::OperationSucceeded { message: format!("Saved copy to {}", path.display()) },
+                        Ok(()) => AppEvent::OperationSucceeded {
+                            message: format!("Saved copy to {}", path.display()),
+                        },
                         Err(message) => AppEvent::OperationFailed { message },
                     };
                     let _ = tx.send_blocking(event);
                 });
             }
-        }).detach();
+        })
+        .detach();
+    }
+
+    fn on_save_copy(&mut self, _: &SaveCopy, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_copy(cx);
     }
 
     fn close_document(&mut self, id: DocumentId) {
@@ -636,154 +1310,979 @@ impl WorkspaceWindow {
             .vault
             .tabs
             .iter()
-            .filter_map(|id| self.vault.documents.get(id).map(|document| document.relative_path.clone()))
+            .filter_map(|id| {
+                self.vault
+                    .documents
+                    .get(id)
+                    .map(|document| document.relative_path.clone())
+            })
             .collect();
-        self.vault.session.active_tab = self
-            .vault
-            .active_document
-            .and_then(|id| self.vault.documents.get(&id).map(|document| document.relative_path.clone()));
+        self.vault.session.active_tab = self.vault.active_document.and_then(|id| {
+            self.vault
+                .documents
+                .get(&id)
+                .map(|document| document.relative_path.clone())
+        });
         self.vault.session.expanded_folders = self
             .vault
             .expanded
             .iter()
-            .filter_map(|path| self.vault.tree.nodes.iter().find(|node| node.relative_path.0.as_str() == path).map(|node| node.relative_path.clone()))
+            .filter_map(|path| {
+                self.vault
+                    .tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.relative_path.0.as_str() == path)
+                    .map(|node| node.relative_path.clone())
+            })
             .collect();
-        if let Err(error) = save_vault_session(&self.vault._instance_lock.cache_dir, &self.vault.session) {
+        if let Err(error) =
+            save_vault_session(&self.vault._instance_lock.cache_dir, &self.vault.session)
+        {
             tracing::warn!(%error, "failed to persist vault session");
         }
     }
 
     fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let rows = visible_rows(&self.vault.tree, &self.vault.expanded);
-        let mut list = div().id("file-tree-scroll").flex_1().overflow_y_scroll().py_2();
+        let mut tree = div()
+            .id("file-tree-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .py_2();
         for row in rows {
             let id = row.node.id;
-            let selected = self.vault.active_document.and_then(|doc| self.vault.documents.get(&doc)).is_some_and(|doc| doc.file_id == id);
-            let icon = match row.node.kind { VaultNodeKind::Folder => if self.vault.expanded.contains(row.node.relative_path.0.as_str()) { "⌄" } else { "›" }, VaultNodeKind::Markdown => "•", VaultNodeKind::Image(_) => "◇" };
+            let selected = self.vault.selected_node == Some(id)
+                || self
+                    .vault
+                    .active_document
+                    .and_then(|doc| self.vault.documents.get(&doc))
+                    .is_some_and(|doc| doc.file_id == id);
+            let icon = match &row.node.kind {
+                VaultNodeKind::Folder => {
+                    if self
+                        .vault
+                        .expanded
+                        .contains(row.node.relative_path.0.as_str())
+                    {
+                        "⌄"
+                    } else {
+                        "›"
+                    }
+                }
+                VaultNodeKind::Markdown => "·",
+                VaultNodeKind::Image(_) => "◇",
+            };
             let left = 10.0 + row.depth as f32 * 18.0;
-            let mut line = div().id(SharedString::from(format!("tree-{}", id.0))).h(px(TREE_ROW_HEIGHT)).flex().items_center().gap_2().pl(px(left)).pr_2().text_size(px(14.0)).text_color(TEXT).cursor_pointer().hover(|s| s.bg(BG_HOVER)).child(div().w(px(16.0)).text_color(TEXT_MUTED).child(icon)).child(div().flex_1().text_ellipsis().child(row.node.name));
-            if selected { line = line.bg(BG_SELECTED); }
-            line = line.on_click(cx.listener(move |this, _, window, cx| this.on_tree_click(id, window, cx)));
-            list = list.child(line);
+            let mut line = div()
+                .id(SharedString::from(format!("tree-{}", id.0)))
+                .h(px(TREE_ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl(px(left))
+                .pr_2()
+                .text_size(px(14.0))
+                .text_color(TEXT_CHROME)
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                .child(div().w(px(16.0)).text_color(TEXT_MUTED).child(icon))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_ellipsis()
+                        .child(match &row.node.kind {
+                            VaultNodeKind::Markdown => row
+                                .node
+                                .relative_path
+                                .0
+                                .file_stem()
+                                .unwrap_or(row.node.name.as_str())
+                                .to_owned(),
+                            _ => row.node.name.clone(),
+                        }),
+                );
+            if selected {
+                line = line.bg(BG_SELECTED);
+            }
+            line = line.on_click(
+                cx.listener(move |this, _, window, cx| this.on_tree_click(id, window, cx)),
+            );
+            tree = tree.child(line);
         }
-        list
+        tree
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let rail = div().w(px(RAIL_WIDTH)).h_full().border_r_1().border_color(BORDER).bg(BG_SIDEBAR).flex().flex_col().items_center().py_3().gap_3()
-            .child(self.rail_button("⌕", SearchAll, cx))
-            .child(self.rail_button("+", NewNote, cx))
-            .child(self.rail_button("▣", OpenVault, cx));
+        let rail_top = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(self.rail_search_button(cx))
+            .child(self.rail_new_note_button(cx))
+            .child(self.rail_open_vault_button(cx))
+            .child(self.placeholder_button(
+                "rail-bookmark",
+                "♧",
+                "Bookmarks are not implemented in this bootstrap",
+                cx,
+            ));
+        let rail_bottom = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .child(self.placeholder_button(
+                "rail-help",
+                "?",
+                "Help panel is not implemented yet",
+                cx,
+            ))
+            .child(self.placeholder_button(
+                "rail-settings",
+                "⚙",
+                "Settings panel is not implemented yet",
+                cx,
+            ));
+        let rail = div()
+            .w(px(RAIL_WIDTH))
+            .h_full()
+            .border_r_1()
+            .border_color(BORDER)
+            .bg(BG_RAIL)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .pt_2()
+            .pb_3()
+            .child(rail_top)
+            .child(rail_bottom);
 
-        let content = if self.search.mode == SearchMode::Global { self.render_global_search(cx) } else {
-            div().w(px(DEFAULT_TREE_WIDTH)).h_full().bg(BG_SIDEBAR).flex().flex_col()
-                .child(div().h(px(48.0)).flex().items_center().justify_between().px_3().border_b_1().border_color(BORDER).child(div().text_size(px(14.0)).text_color(TEXT_MUTED).child(self.vault.root.native.file_name().and_then(|s| s.to_str()).unwrap_or("Vault").to_owned())).child(div().flex().gap_2().child("+").child("⌕")))
+        let content = if self.search.mode == SearchMode::Global {
+            self.render_global_search(cx)
+        } else {
+            let vault_name = self
+                .vault
+                .root
+                .native
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Vault")
+                .to_owned();
+            let toolbar = div()
+                .h(px(SIDEBAR_TOOLBAR_HEIGHT))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_end()
+                .px_3()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(self.new_note_button("sidebar-new-note", "✎", cx))
+                        .child(self.new_folder_button("sidebar-new-folder", "⊞", cx))
+                        .child(self.placeholder_button(
+                            "sidebar-sort",
+                            "⇅",
+                            "Tree sorting options are not implemented yet",
+                            cx,
+                        ))
+                        .child(self.placeholder_button(
+                            "sidebar-collapse",
+                            "▣",
+                            "Collapse-all is not implemented yet",
+                            cx,
+                        )),
+                );
+            let footer = div()
+                .h(px(34.0))
+                .flex_none()
+                .border_t_1()
+                .border_color(BORDER)
+                .pl_3()
+                .pr_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(11.5))
+                .text_color(TEXT_MUTED)
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .text_ellipsis()
+                        .child(vault_name),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(self.placeholder_button(
+                            "sidebar-footer-help",
+                            "?",
+                            "Help panel is not implemented yet",
+                            cx,
+                        ))
+                        .child(self.placeholder_button(
+                            "sidebar-footer-settings",
+                            "⚙",
+                            "Settings panel is not implemented yet",
+                            cx,
+                        )),
+                );
+            div()
+                .w(px(DEFAULT_TREE_WIDTH))
+                .h_full()
+                .bg(BG_SIDEBAR)
+                .flex()
+                .flex_col()
+                .child(toolbar)
                 .child(self.render_tree(cx))
+                .child(footer)
         };
         div().h_full().flex().child(rail).child(content)
     }
 
-    fn rail_button<A: gpui::Action + Clone>(&self, label: &'static str, action: A, _cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        div().id(SharedString::from(format!("rail-{label}"))).size(px(32.0)).rounded_md().flex().items_center().justify_center().text_color(TEXT_MUTED).cursor_pointer().hover(|s| s.bg(BG_HOVER).text_color(TEXT)).on_click(move |_, _, cx| cx.dispatch_action(&action)).child(label)
+    fn rail_search_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("rail-search")
+            .size(px(32.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(15.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(|this, _, window, cx| this.activate_global_search(window, cx)))
+            .child("⌕")
+    }
+
+    fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("rail-open-vault")
+            .size(px(32.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(15.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(|this, _, _, cx| this.begin_open_vault(cx)))
+            .child("▱")
+    }
+
+    fn rail_new_note_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("rail-new-note")
+            .size(px(32.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(15.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.spawn_create(false);
+                this.show_notice("Creating note…");
+                cx.notify();
+            }))
+            .child("✎")
+    }
+
+    fn new_note_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .size(px(26.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.spawn_create(false);
+                this.show_notice("Creating note…");
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn new_folder_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .size(px(26.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.spawn_create(true);
+                this.show_notice("Creating folder…");
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn top_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("top-open-vault")
+            .size(px(26.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(|this, _, _, cx| this.begin_open_vault(cx)))
+            .child("▱")
+    }
+
+    fn top_toggle_sidebar_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("top-toggle-sidebar")
+            .size(px(26.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+            .child("▤")
+    }
+
+    fn placeholder_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        message: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .size(px(28.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(13.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.show_notice(message);
+                cx.notify();
+            }))
+            .child(label)
     }
 
     fn render_global_search(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut results = div().id("global-search-scroll").flex_1().overflow_y_scroll();
+        let mut results = div()
+            .id("global-search-scroll")
+            .flex_1()
+            .overflow_y_scroll();
         for (index, hit) in self.search.global_results.iter().enumerate() {
             let selected = index == self.search.selected;
-            let mut row = div().id(SharedString::from(format!("search-{index}"))).min_h(px(SEARCH_RESULT_HEIGHT)).px_3().py_2().border_b_1().border_color(BORDER).flex().flex_col().gap_1().cursor_pointer().hover(|s| s.bg(BG_HOVER)).child(div().text_size(px(14.0)).text_color(TEXT).child(hit.title.clone().unwrap_or_else(|| hit.relative_path.clone()))).child(div().text_size(px(12.0)).text_color(TEXT_MUTED).child(hit.relative_path.clone())).child(div().text_size(px(13.0)).text_color(TEXT_MUTED).child(hit.snippet.clone()));
-            if selected { row = row.bg(BG_SELECTED); }
-            let file_id = self.vault.tree.nodes.iter().find(|node| node.relative_path.0.as_str() == hit.relative_path).map(|node| node.id);
-            row = row.on_click(cx.listener(move |this, _, _, cx| { if let Some(file_id) = file_id { this.spawn_open_note(file_id); this.search.mode = SearchMode::None; cx.notify(); } }));
+            let mut row = div()
+                .id(SharedString::from(format!("search-{index}")))
+                .min_h(px(SEARCH_RESULT_HEIGHT))
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .cursor_pointer()
+                .hover(|s| s.bg(BG_HOVER))
+                .child(
+                    div().text_size(px(13.5)).text_color(TEXT).child(
+                        hit.title
+                            .clone()
+                            .unwrap_or_else(|| hit.relative_path.clone()),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(TEXT_MUTED)
+                        .child(hit.relative_path.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(TEXT_MUTED)
+                        .whitespace_normal()
+                        .child(hit.snippet.clone()),
+                );
+            if selected {
+                row = row.bg(BG_SELECTED);
+            }
+            let file_id = self
+                .vault
+                .tree
+                .nodes
+                .iter()
+                .find(|node| node.relative_path.0.as_str() == hit.relative_path)
+                .map(|node| node.id);
+            row = row.on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(file_id) = file_id {
+                    this.spawn_open_note(file_id);
+                    this.search.mode = SearchMode::None;
+                    cx.notify();
+                }
+            }));
             results = results.child(row);
         }
-        div().w(px(DEFAULT_TREE_WIDTH)).h_full().bg(BG_SIDEBAR).flex().flex_col().child(div().h(px(SEARCH_INPUT_HEIGHT)).px_3().flex().items_center().border_b_1().border_color(BORDER).text_color(TEXT).child(format!("Search: {}", self.search.query))).child(results)
+        div()
+            .w(px(DEFAULT_TREE_WIDTH))
+            .h_full()
+            .bg(BG_SIDEBAR)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(SEARCH_INPUT_HEIGHT))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .text_size(px(13.0))
+                    .text_color(TEXT)
+                    .child(format!("Search: {}", self.search.query)),
+            )
+            .child(results)
     }
 
-    fn render_tabs(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut bar = div().h(px(44.0)).w_full().bg(BG_TAB).border_b_1().border_color(BORDER).flex().items_end().pl(px(RAIL_WIDTH));
+    fn render_topbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let left_chrome = div()
+            .w(px(RAIL_WIDTH + DEFAULT_TREE_WIDTH))
+            .h_full()
+            .flex_none()
+            .border_r_1()
+            .border_color(BORDER)
+            .bg(BG_TAB)
+            // Leave the native traffic lights unobstructed, then mirror the reference chrome:
+            // vault button + bookmark on the left, sidebar toggle aligned to the divider.
+            .pl(px(76.0))
+            .pr_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.top_open_vault_button(cx))
+            .child(self.placeholder_button(
+                "top-bookmark",
+                "♧",
+                "Bookmarks are not implemented yet",
+                cx,
+            ))
+            .child(div().flex_1())
+            .child(self.top_toggle_sidebar_button(cx));
+
+        let mut tabs = div()
+            .h_full()
+            .flex_1()
+            .min_w(px(0.0))
+            .bg(BG_TAB)
+            .flex()
+            .items_end();
         if self.vault.tabs.is_empty() {
-            return bar.child(div().h_full().flex().items_center().px_4().text_color(TEXT_MUTED).child("No note open"));
-        }
-        for id in self.vault.tabs.clone() {
-            if let Some(document) = self.vault.documents.get(&id) {
-                let active = self.vault.active_document == Some(id);
-                let mut tab = div().id(SharedString::from(format!("tab-{}", id.0))).h(px(38.0)).min_w(px(170.0)).max_w(px(280.0)).px_3().flex().items_center().border_r_1().border_color(BORDER).text_size(px(13.0)).text_color(if active { TEXT } else { TEXT_MUTED }).cursor_pointer().child(tab_label(document));
-                if active { tab = tab.bg(BG_ROOT); }
-                tab = tab.on_click(cx.listener(move |this, _, _, cx| { this.vault.active_document = Some(id); this.persist_session(); cx.notify(); }));
-                bar = bar.child(tab);
+            tabs = tabs.child(
+                div()
+                    .h_full()
+                    .min_w(px(180.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.5))
+                    .text_color(TEXT_MUTED)
+                    .child("New tab"),
+            );
+        } else {
+            for id in self.vault.tabs.clone() {
+                if let Some(document) = self.vault.documents.get(&id) {
+                    let active = self.vault.active_document == Some(id);
+                    let mut tab = div()
+                        .id(SharedString::from(format!("tab-{}", id.0)))
+                        .h_full()
+                        .min_w(px(170.0))
+                        .max_w(px(280.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .border_r_1()
+                        .border_color(BORDER)
+                        .text_size(px(13.5))
+                        .text_color(if active { TEXT } else { TEXT_MUTED })
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_ellipsis()
+                                .child(tab_label(document)),
+                        );
+                    tab = tab.bg(if active { BG_ROOT } else { BG_TAB_INACTIVE });
+                    tab = tab.on_click(cx.listener(move |this, _, _, cx| {
+                        this.vault.active_document = Some(id);
+                        this.editor.invalidate_projection();
+                        this.persist_session();
+                        cx.notify();
+                    }));
+                    tabs = tabs.child(tab);
+                }
             }
         }
-        bar
+        tabs = tabs.child(self.new_note_button("top-new-tab", "＋", cx));
+        let right = div()
+            .h_full()
+            .flex_none()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.placeholder_button(
+                "top-chevron",
+                "⌄",
+                "Window menu is not implemented yet",
+                cx,
+            ))
+            .child(self.placeholder_button("top-panel", "◧", "Right sidebar is deferred", cx));
+
+        div()
+            .h(px(48.0))
+            .w_full()
+            .flex_none()
+            .window_control_area(WindowControlArea::Drag)
+            .bg(BG_TAB)
+            .border_b_1()
+            .border_color(BORDER)
+            .flex()
+            .items_center()
+            .child(left_chrome)
+            .child(tabs)
+            .child(right)
+    }
+
+    fn render_editor_toolbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let breadcrumb = self
+            .vault
+            .active_document
+            .and_then(|id| self.vault.documents.get(&id))
+            .map(|document| document.relative_path.0.as_str().to_owned())
+            .unwrap_or_else(|| "No note selected".to_owned());
+        div()
+            .h(px(40.0))
+            .w_full()
+            .flex_none()
+            .bg(BG_ROOT)
+            .border_b_1()
+            .border_color(BORDER)
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.placeholder_button(
+                        "editor-back",
+                        "‹",
+                        "Back navigation is not implemented yet",
+                        cx,
+                    ))
+                    .child(self.placeholder_button(
+                        "editor-forward",
+                        "›",
+                        "Forward navigation is not implemented yet",
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px_3()
+                    .text_center()
+                    .text_ellipsis()
+                    .text_size(px(12.5))
+                    .text_color(TEXT_CHROME)
+                    .child(breadcrumb),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(self.placeholder_button(
+                        "editor-reading",
+                        "◫",
+                        "Reading mode is not implemented yet",
+                        cx,
+                    ))
+                    .child(self.placeholder_button(
+                        "editor-more",
+                        "•••",
+                        "More editor actions are not implemented yet",
+                        cx,
+                    )),
+            )
+    }
+
+    fn sync_editor_list(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        block_count: usize,
+    ) {
+        let old_count = self.editor_list.item_count();
+        let document_changed = self.editor_list_document != Some(document_id);
+        if document_changed {
+            self.editor_list.reset(block_count);
+        } else if old_count != block_count {
+            self.editor_list.splice(0..old_count, block_count);
+        } else if block_count > 0 {
+            if self.editor_list_revision != Some(revision) {
+                let index = self.editor.reveal_line.min(block_count - 1);
+                self.editor_list.splice(index..index + 1, 1);
+            }
+            if self.editor_list_reveal_line != self.editor.reveal_line {
+                let old = self.editor_list_reveal_line.min(block_count - 1);
+                let new = self.editor.reveal_line.min(block_count - 1);
+                if old != new {
+                    self.editor_list.splice(old..old + 1, 1);
+                    self.editor_list.splice(new..new + 1, 1);
+                }
+            }
+        }
+        self.editor_list_document = Some(document_id);
+        self.editor_list_revision = Some(revision);
+        self.editor_list_reveal_line = self.editor.reveal_line;
     }
 
     fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let Some(document_id) = self.vault.active_document else {
-            return div().flex_1().h_full().bg(BG_ROOT).flex().items_center().justify_center().text_color(TEXT_MUTED).child("Open a Markdown note from the file tree or press Cmd/Ctrl+P");
+            return div()
+                .flex_1()
+                .h_full()
+                .bg(BG_ROOT)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(14.0))
+                .text_color(TEXT_MUTED)
+                .child("Open a Markdown note from the file tree or press Cmd/Ctrl+P");
         };
-        let Some(document) = self.vault.documents.get(&document_id) else { return div().flex_1(); };
-        let map = build_display_map(&document.editor.source(), document.editor.revision(), self.editor.reveal_line);
-        let mut blocks = div().w_full().max_w(px(920.0)).mx_auto().pt(px(EDITOR_TOP_PADDING)).pb(px(120.0));
-        for block in map.blocks {
+
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return div().flex_1();
+        };
+        let source = document.editor.source();
+        let revision = document.editor.revision();
+        let conflict = matches!(document.disk.save_state, SaveState::Conflict { .. });
+        let map = self.editor.projection(document_id, revision, &source);
+        self.sync_editor_list(document_id, revision, map.blocks.len());
+
+        let weak = cx.weak_entity();
+        let focus_handle = self.focus_handle.clone();
+        let map_for_list = map.clone();
+        let block_count = map.blocks.len();
+        let editor_list = list(self.editor_list.clone(), move |index, _window, _app| {
+            let block = map_for_list.blocks[index].clone();
             let line_index = block.line_index;
-            let offset = block.source.end.0;
-            let raw = block.raw_reveal;
-            let mut line = div().id(SharedString::from(format!("line-{line_index}"))).min_h(px(EDITOR_LINE_HEIGHT)).w_full().flex().flex_wrap().items_baseline().text_color(TEXT).cursor(CursorStyle::IBeam).px(px(2.0)).on_click(cx.listener(move |this, _, window, cx| this.on_editor_line(line_index, offset, window, cx)));
-            for run in block.runs {
-                match run {
-                    VisualRun::Text { text, style, .. } => {
-                        let mut span = div().text_size(px(editor_block::font_px(style))).text_color(editor_block::color(style)).child(text);
-                        if matches!(style, TextStyleId::Strong) { span = span.font_weight(gpui::FontWeight::BOLD); }
-                        if raw { span = span.text_color(editor_block::accent_for_active(true)); }
-                        line = line.child(span);
-                    }
-                    VisualRun::Hidden { .. } => {}
-                    VisualRun::Replacement { label, .. } => line = line.child(div().px_2().rounded_sm().bg(BG_SELECTED).text_color(TEXT_MUTED).child(label)),
-                }
-            }
-            blocks = blocks.child(line);
-        }
-        let body = div().id("editor-scroll").flex_1().h_full().overflow_y_scroll().bg(BG_ROOT).px(px(EDITOR_HORIZONTAL_PADDING)).child(blocks);
-        let mut root = div().flex_1().h_full().flex().flex_col();
-        if matches!(document.disk.save_state, SaveState::Conflict { .. }) {
+            let source_offset = block.source.end.0;
+            let weak = weak.clone();
+            let focus_handle = focus_handle.clone();
+            render_editor_block(&block, index, block_count)
+                .on_click(move |_, window, app| {
+                    window.focus(&focus_handle);
+                    let _ = weak.update(app, |this, cx| {
+                        this.set_editor_cursor(line_index, source_offset);
+                        cx.notify();
+                    });
+                })
+                .into_any_element()
+        });
+
+        let body = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .bg(BG_ROOT)
+            .child(editor_list.w_full().h_full());
+        let mut root = div().flex_1().h_full().min_w(px(0.0)).flex().flex_col();
+        if conflict {
             root = root.child(self.render_conflict_banner(cx));
         }
         root.child(body)
     }
 
     fn render_conflict_banner(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        div().w_full().min_h(px(62.0)).px_4().py_2().bg(gpui::rgba(0x5a2630dd)).border_b_1().border_color(gpui::rgb(0x8f3a50)).flex().items_center().gap_3().text_size(px(13.0)).text_color(gpui::rgb(0xffd5df)).child(div().flex_1().child(CONFLICT_COPY)).child(action_button("Keep Mine", KeepMine, cx)).child(action_button("Reload Disk", ReloadDisk, cx)).child(action_button("Save Copy", SaveCopy, cx))
+        div()
+            .w_full()
+            .min_h(px(62.0))
+            .px_4()
+            .py_2()
+            .bg(gpui::rgba(0x5a2630dd))
+            .border_b_1()
+            .border_color(gpui::rgb(0x8f3a50))
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_size(px(13.0))
+            .text_color(gpui::rgb(0xffd5df))
+            .child(div().flex_1().child(CONFLICT_COPY))
+            .child(
+                div()
+                    .id("conflict-keep-mine")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(BG_SELECTED)
+                    .border_1()
+                    .border_color(BORDER)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(BG_HOVER))
+                    .child("Keep Mine")
+                    .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
+            )
+            .child(
+                div()
+                    .id("conflict-reload-disk")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(BG_SELECTED)
+                    .border_1()
+                    .border_color(BORDER)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(BG_HOVER))
+                    .child("Reload Disk")
+                    .on_click(cx.listener(|this, _, _, _| this.reload_disk())),
+            )
+            .child(
+                div()
+                    .id("conflict-save-copy")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(BG_SELECTED)
+                    .border_1()
+                    .border_color(BORDER)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(BG_HOVER))
+                    .child("Save Copy")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_copy(cx))),
+            )
     }
 
     fn render_status(&self) -> gpui::Div {
-        let save = self.vault.active_document.and_then(|id| self.vault.documents.get(&id)).map_or("Ready", |doc| save_label(&doc.disk.save_state));
-        let index = self.search.indexing.map(|(done, total)| format!("Indexing {done}/{total}")).unwrap_or_default();
-        div().h(px(24.0)).w_full().bg(BG_TAB).border_t_1().border_color(BORDER).px_3().flex().items_center().justify_between().text_size(px(11.0)).text_color(TEXT_MUTED).child(self.app.status_message.clone().unwrap_or_else(|| save.to_owned())).child(index)
+        let save = self
+            .vault
+            .active_document
+            .and_then(|id| self.vault.documents.get(&id))
+            .map_or("Ready", |doc| save_label(&doc.disk.save_state));
+        let index = self
+            .search
+            .indexing
+            .map(|(done, total)| format!("Indexing {done}/{total}"))
+            .unwrap_or_default();
+        let document_stats = self
+            .vault
+            .active_document
+            .and_then(|id| self.vault.documents.get(&id))
+            .map(|doc| {
+                let source = doc.editor.source();
+                format!(
+                    "Words: {}   Characters: {}",
+                    source.split_whitespace().count(),
+                    source.chars().count()
+                )
+            })
+            .unwrap_or_default();
+        div()
+            .h(px(24.0))
+            .w_full()
+            .flex_none()
+            .bg(BG_TAB)
+            .border_t_1()
+            .border_color(BORDER)
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(10.5))
+            .text_color(TEXT_MUTED)
+            .child(
+                self.app
+                    .status_message
+                    .clone()
+                    .unwrap_or_else(|| save.to_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(index)
+                    .child(document_stats),
+            )
     }
 
     fn render_quick_open(&self) -> gpui::Div {
-        if self.search.mode != SearchMode::QuickOpen { return div(); }
-        let mut results = div().id("quick-open-results").max_h(px(480.0)).overflow_y_scroll();
-        for (index, item) in self.search.quick_results.iter().take(MAX_VISIBLE_RESULTS).enumerate() {
+        if self.search.mode != SearchMode::QuickOpen {
+            return div();
+        }
+        let mut results = div()
+            .id("quick-open-results")
+            .max_h(px(480.0))
+            .overflow_y_scroll();
+        for (index, item) in self
+            .search
+            .quick_results
+            .iter()
+            .take(MAX_VISIBLE_RESULTS)
+            .enumerate()
+        {
             let selected = index == self.search.selected;
-            let mut row = div().h(px(38.0)).px_3().flex().items_center().justify_between().text_size(px(13.0)).text_color(TEXT).child(item.file_name.clone()).child(div().text_color(TEXT_MUTED).text_size(px(11.0)).child(item.relative_path.0.to_string()));
-            if selected { row = row.bg(BG_SELECTED); }
+            let mut row = div()
+                .h(px(38.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(12.5))
+                .text_color(TEXT)
+                .child(item.file_name.clone())
+                .child(
+                    div()
+                        .text_color(TEXT_MUTED)
+                        .text_size(px(10.5))
+                        .child(item.relative_path.0.to_string()),
+                );
+            if selected {
+                row = row.bg(BG_SELECTED);
+            }
             results = results.child(row);
         }
-        div().absolute().top(px(72.0)).left(px(420.0)).w(px(MODAL_WIDTH)).rounded_lg().bg(BG_TAB).border_1().border_color(BORDER).shadow_lg().overflow_hidden().child(div().h(px(48.0)).px_4().flex().items_center().border_b_1().border_color(BORDER).text_size(px(15.0)).text_color(TEXT).child(format!("› {}", self.search.query))).child(results)
+        div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(24.0))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(72.0))
+            .child(
+                div()
+                    .w(px(MODAL_WIDTH))
+                    .rounded_lg()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(48.0))
+                            .px_4()
+                            .flex()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .text_size(px(14.0))
+                            .text_color(TEXT)
+                            .child(format!("› {}", self.search.query)),
+                    )
+                    .child(results),
+            )
+    }
+
+    fn render_notice(&self) -> gpui::Div {
+        let Some(notice) = &self.app.notice else {
+            return div();
+        };
+        div()
+            .absolute()
+            .right(px(18.0))
+            .bottom(px(42.0))
+            .max_w(px(420.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(BG_SELECTED)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .text_size(px(12.0))
+            .text_color(TEXT)
+            .child(notice.message.clone())
     }
 }
 
 impl Focusable for WorkspaceWindow {
-    fn focus_handle(&self, _: &App) -> FocusHandle { self.focus_handle.clone() }
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar = if self.app.sidebar_visible { self.render_sidebar(cx) } else { div().w(px(0.0)) };
+        let topbar = self.render_topbar(cx);
+        let sidebar = if self.app.sidebar_visible {
+            self.render_sidebar(cx)
+        } else {
+            div().w(px(0.0))
+        };
+        let editor_toolbar = self.render_editor_toolbar(cx);
+        let editor = self.render_editor(cx);
+        let status = self.render_status();
+        let quick_open = self.render_quick_open();
+        let notice = self.render_notice();
+
         div()
             .size_full()
             .bg(BG_ROOT)
+            .font_family(".SystemUIFont")
             .text_color(TEXT)
             .track_focus(&self.focus_handle)
             .key_context("Workspace")
@@ -807,43 +2306,191 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_save_copy))
             .flex()
             .flex_col()
-            .child(self.render_tabs(cx))
-            .child(div().flex_1().min_h(px(0.0)).w_full().flex().child(sidebar).child(self.render_editor(cx)))
-            .child(self.render_status())
-            .child(self.render_quick_open())
+            .child(topbar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(editor_toolbar)
+                            .child(editor)
+                            .child(status),
+                    ),
+            )
+            .child(quick_open)
+            .child(notice)
     }
 }
 
-fn action_button<A: gpui::Action + Clone>(label: &'static str, action: A, _cx: &mut Context<WorkspaceWindow>) -> gpui::Stateful<gpui::Div> {
-    div().id(SharedString::from(format!("action-{label}"))).px_3().py_1().rounded_md().bg(BG_SELECTED).border_1().border_color(BORDER).cursor_pointer().hover(|s| s.bg(BG_HOVER)).child(label).on_click(move |_, _, cx| cx.dispatch_action(&action))
-}
+fn render_editor_block(
+    block: &VisualBlock,
+    index: usize,
+    block_count: usize,
+) -> gpui::Stateful<gpui::Div> {
+    let prepared = editor_block::prepare(block);
+    let style = prepared.primary_style;
+    let is_code = prepared.is_code;
+    let is_rule = prepared.is_rule;
+    let is_blank = prepared.is_blank;
+    let is_hidden_only = prepared.is_hidden_only;
 
-fn start_watcher_service(root: inkvault_core::VaultRoot, mut tree: inkvault_core::vault::VaultTreeSnapshot, tx: Sender<AppEvent>) {
-    thread::Builder::new().name("inkvault-reconcile".into()).spawn(move || {
-        let watcher = match VaultWatcher::start(&root.native) {
-            Ok(watcher) => watcher,
-            Err(error) => { let _ = tx.send_blocking(AppEvent::WatcherFailed { message: error.to_string() }); return; }
+    let inner = if is_hidden_only {
+        div().w_full().h(px(EDITOR_HIDDEN_LINE_HEIGHT))
+    } else if is_rule {
+        div()
+            .w_full()
+            .h(px(38.0))
+            .flex()
+            .items_center()
+            .child(div().w_full().border_t_1().border_color(BORDER))
+    } else if is_blank {
+        div().w_full().h(px(EDITOR_BLANK_LINE_HEIGHT))
+    } else {
+        let text = StyledText::new(prepared.text).with_highlights(prepared.highlights);
+        let mut row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .text_size(px(editor_block::font_px(style)))
+            .line_height(px(editor_block::line_height_px(style)))
+            .text_color(editor_block::color(style))
+            .cursor(CursorStyle::IBeam);
+        row = if is_code {
+            row.whitespace_nowrap().overflow_hidden()
+        } else {
+            row.whitespace_normal()
         };
-        if watcher.using_polling {
-            let _ = tx.try_send(AppEvent::WatcherUsingPolling);
+        row = row.child(text);
+        if is_code {
+            row = row.bg(BG_CODE).px_4().py_1().text_color(CODE);
         }
-        while watcher.hints.recv_blocking().is_ok() {
-            match full_reconcile(&root, &tree) {
-                Ok((next, deltas)) => { tree = next.clone(); let _ = tx.send_blocking(AppEvent::VaultReconciled { tree: next, deltas }); }
-                Err(error) => { let _ = tx.try_send(AppEvent::OperationFailed { message: format!("Vault reconcile failed: {error}") }); }
-            }
+        if style == inkvault_core::display_map::TextStyleId::Quote {
+            row = row
+                .border_l_2()
+                .border_color(BORDER)
+                .pl_3()
+                .text_color(TEXT_MUTED);
         }
-    }).expect("failed to start reconcile thread");
+        row
+    };
+
+    let heading_top = match style {
+        inkvault_core::display_map::TextStyleId::Heading1 => 18.0,
+        inkvault_core::display_map::TextStyleId::Heading2 => 14.0,
+        inkvault_core::display_map::TextStyleId::Heading3
+        | inkvault_core::display_map::TextStyleId::Heading => 10.0,
+        _ => 0.0,
+    };
+    let heading_bottom = match style {
+        inkvault_core::display_map::TextStyleId::Heading1 => 8.0,
+        inkvault_core::display_map::TextStyleId::Heading2 => 6.0,
+        inkvault_core::display_map::TextStyleId::Heading3
+        | inkvault_core::display_map::TextStyleId::Heading => 4.0,
+        _ => 0.0,
+    };
+
+    let mut content = div()
+        .w_full()
+        .max_w(px(EDITOR_CONTENT_MAX_WIDTH))
+        .mx_auto()
+        .child(inner);
+    let top_padding = if index == 0 {
+        EDITOR_TOP_PADDING
+    } else {
+        heading_top
+    };
+    if top_padding > 0.0 {
+        content = content.pt(px(top_padding));
+    }
+    let bottom_padding = if index + 1 == block_count {
+        EDITOR_BOTTOM_PADDING
+    } else {
+        heading_bottom
+    };
+    if bottom_padding > 0.0 {
+        content = content.pb(px(bottom_padding));
+    }
+
+    div()
+        .id(SharedString::from(format!(
+            "editor-block-{}",
+            block.line_index
+        )))
+        .w_full()
+        .px(px(EDITOR_HORIZONTAL_PADDING))
+        .child(content)
 }
 
-fn start_initial_index(root: inkvault_core::VaultRoot, tree: inkvault_core::vault::VaultTreeSnapshot, commands: Sender<IndexCommand>, tx: Sender<AppEvent>) {
+fn start_watcher_service(
+    root: inkvault_core::VaultRoot,
+    mut tree: inkvault_core::vault::VaultTreeSnapshot,
+    tx: Sender<AppEvent>,
+) {
+    thread::Builder::new()
+        .name("inkvault-reconcile".into())
+        .spawn(move || {
+            let watcher = match VaultWatcher::start(&root.native) {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    let _ = tx.send_blocking(AppEvent::WatcherFailed {
+                        message: error.to_string(),
+                    });
+                    return;
+                }
+            };
+            if watcher.using_polling {
+                let _ = tx.try_send(AppEvent::WatcherUsingPolling);
+            }
+            while watcher.hints.recv_blocking().is_ok() {
+                match full_reconcile(&root, &tree) {
+                    Ok((next, deltas)) => {
+                        tree = next.clone();
+                        let _ = tx.send_blocking(AppEvent::VaultReconciled { tree: next, deltas });
+                    }
+                    Err(error) => {
+                        let _ = tx.try_send(AppEvent::OperationFailed {
+                            message: format!("Vault reconcile failed: {error}"),
+                        });
+                    }
+                }
+            }
+        })
+        .expect("failed to start reconcile thread");
+}
+
+fn start_initial_index(
+    root: inkvault_core::VaultRoot,
+    tree: inkvault_core::vault::VaultTreeSnapshot,
+    commands: Sender<IndexCommand>,
+    tx: Sender<AppEvent>,
+) {
     thread::Builder::new().name("inkvault-initial-index".into()).spawn(move || {
-        let notes = tree.nodes.iter().filter(|node| matches!(node.kind, VaultNodeKind::Markdown)).cloned().collect::<Vec<_>>();
+        let notes = tree.nodes.iter().filter(|node| matches!(&node.kind, VaultNodeKind::Markdown)).cloned().collect::<Vec<_>>();
         let total = notes.len();
         let mut indexed = 0usize;
-        for node in notes {
+        let mut failed = 0usize;
+        for (position, node) in notes.into_iter().enumerate() {
             let path = root.resolve(&node.relative_path);
-            let Ok(loaded) = load_note_file(&path) else { continue; };
+            let loaded = match load_note_file(&path) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(path = %path.display(), %error, "initial search indexing skipped unreadable note");
+                    let processed = position + 1;
+                    if processed % 32 == 0 || processed == total {
+                        let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
+                    }
+                    continue;
+                }
+            };
             let title = title_from_source(&loaded.decoded.text, &node.name);
             let mtime_ns = loaded.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
             let document = IndexDocument {
@@ -855,10 +2502,17 @@ fn start_initial_index(root: inkvault_core::VaultRoot, tree: inkvault_core::vaul
                 size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
                 content_hash: Some(loaded.fingerprint.blake3.to_vec()),
             };
-            if commands.send_blocking(IndexCommand::Upsert(document)).is_ok() { indexed += 1; }
-            if indexed % 32 == 0 || indexed == total { let _ = tx.try_send(AppEvent::IndexProgress { indexed, total }); }
+            if commands.send_blocking(IndexCommand::Upsert(document)).is_ok() {
+                indexed += 1;
+            } else {
+                failed += 1;
+            }
+            let processed = position + 1;
+            if processed % 32 == 0 || processed == total {
+                let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
+            }
         }
-        let _ = tx.send_blocking(AppEvent::IndexFinished { indexed });
+        let _ = tx.send_blocking(AppEvent::IndexFinished { indexed, total, failed });
     }).expect("failed to start initial index thread");
 }
 
@@ -870,8 +2524,18 @@ fn index_document(document: &Document, fingerprint: ContentFingerprint) -> Index
         file_name: document.relative_path.file_name().to_owned(),
         title: Some(title),
         body,
-        mtime_ns: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos().min(i64::MAX as u128) as i64,
+        mtime_ns: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .min(i64::MAX as u128) as i64,
         size_bytes: fingerprint.len.min(i64::MAX as u64) as i64,
         content_hash: Some(fingerprint.blake3.to_vec()),
     }
+}
+
+fn is_markdown_path(path: &inkvault_core::VaultRelativePath) -> bool {
+    path.0
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
 }

@@ -2,13 +2,35 @@ use crate::{Revision, SourceOffset};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TextStyleId { Body, Heading1, Heading2, Heading3, Heading, Strong, Emphasis, Strike, Code, Link, Quote, Dim }
+pub enum TextStyleId {
+    Body,
+    Heading1,
+    Heading2,
+    Heading3,
+    Heading,
+    Strong,
+    Emphasis,
+    Strike,
+    Code,
+    Link,
+    Quote,
+    Dim,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VisualRun {
-    Text { source: Range<SourceOffset>, text: String, style: TextStyleId },
-    Hidden { source: Range<SourceOffset> },
-    Replacement { source: Range<SourceOffset>, label: String },
+    Text {
+        source: Range<SourceOffset>,
+        text: String,
+        style: TextStyleId,
+    },
+    Hidden {
+        source: Range<SourceOffset>,
+    },
+    Replacement {
+        source: Range<SourceOffset>,
+        label: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

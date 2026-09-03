@@ -1,4 +1,8 @@
-use inkvault_core::{DocumentId, FileId, Revision, document::{decode_utf8, encode_utf8}, save::{ContentFingerprint, SaveBase, SaveIntent, SaveRequest, worker::save_once}};
+use inkvault_core::{
+    DocumentId, FileId, Revision,
+    document::{decode_utf8, encode_utf8},
+    save::{ContentFingerprint, SaveBase, SaveIntent, SaveRequest, worker::save_once},
+};
 use std::{fs, path::Path, sync::Arc, time::Instant};
 
 #[test]
@@ -25,5 +29,8 @@ fn save_rejects_external_change_before_replace() {
 #[test]
 fn encoding_used_for_save_roundtrips_crlf() {
     let decoded = decode_utf8(Path::new("n.md"), b"a\r\nb\r\n").expect("decode");
-    assert_eq!(encode_utf8(&decoded.text, decoded.line_ending, decoded.had_utf8_bom), b"a\r\nb\r\n");
+    assert_eq!(
+        encode_utf8(&decoded.text, decoded.line_ending, decoded.had_utf8_bom),
+        b"a\r\nb\r\n"
+    );
 }

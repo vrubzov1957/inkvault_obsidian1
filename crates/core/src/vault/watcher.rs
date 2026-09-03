@@ -19,8 +19,12 @@ pub struct WatcherHint {
 }
 
 enum WatchBackend {
-    Native { _watcher: Debouncer<RecommendedWatcher, RecommendedCache> },
-    Poll { _watcher: PollWatcher },
+    Native {
+        _watcher: Debouncer<RecommendedWatcher, RecommendedCache>,
+    },
+    Poll {
+        _watcher: PollWatcher,
+    },
 }
 
 pub struct VaultWatcher {
@@ -76,11 +80,25 @@ fn start_native(
                     .iter()
                     .flat_map(|event| event.paths.iter().cloned())
                     .collect::<Vec<_>>();
-                push_hint(&tx, &overflow, WatcherHint { paths, rescan: false });
+                push_hint(
+                    &tx,
+                    &overflow,
+                    WatcherHint {
+                        paths,
+                        rescan: false,
+                    },
+                );
             }
             Err(_) => {
                 overflow.store(true, Ordering::Release);
-                push_hint(&tx, &overflow, WatcherHint { paths: Vec::new(), rescan: true });
+                push_hint(
+                    &tx,
+                    &overflow,
+                    WatcherHint {
+                        paths: Vec::new(),
+                        rescan: true,
+                    },
+                );
             }
         },
     )?;
@@ -103,11 +121,21 @@ fn start_polling(
             Ok(event) => push_hint(
                 &tx,
                 &overflow,
-                WatcherHint { paths: event.paths, rescan: false },
+                WatcherHint {
+                    paths: event.paths,
+                    rescan: false,
+                },
             ),
             Err(_) => {
                 overflow.store(true, Ordering::Release);
-                push_hint(&tx, &overflow, WatcherHint { paths: Vec::new(), rescan: true });
+                push_hint(
+                    &tx,
+                    &overflow,
+                    WatcherHint {
+                        paths: Vec::new(),
+                        rescan: true,
+                    },
+                );
             }
         },
         config,

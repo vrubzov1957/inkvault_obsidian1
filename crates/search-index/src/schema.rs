@@ -20,13 +20,15 @@ pub fn initialize(connection: &Connection) -> SearchResult<()> {
          CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(\n\
            file_name, title, body, tokenize='unicode61 remove_diacritics 2'\n\
          );\n\
-         PRAGMA user_version=1;"
+         PRAGMA user_version=1;",
     )?;
     Ok(())
 }
 
 pub fn version(connection: &Connection) -> SearchResult<i32> {
-    connection.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(Into::into)
+    connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(Into::into)
 }
 
 pub fn contains_index_objects(connection: &Connection) -> SearchResult<bool> {

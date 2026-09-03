@@ -16,7 +16,9 @@ pub fn visible_byte_to_source(block: &VisualBlock, visible_byte: usize) -> Sourc
                 visual += text.len();
                 last = source.end;
             }
-            VisualRun::Hidden { source } | VisualRun::Replacement { source, .. } => last = source.end,
+            VisualRun::Hidden { source } | VisualRun::Replacement { source, .. } => {
+                last = source.end
+            }
         }
     }
     last

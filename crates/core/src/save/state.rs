@@ -26,11 +26,25 @@ pub enum SaveFailure {
 #[derive(Clone, Debug)]
 pub enum SaveState {
     Clean,
-    Dirty { revision: Revision },
-    Saving { snapshot_revision: Revision, current_revision: Revision },
-    Conflict { local_revision: Revision, observed_disk: ConflictObservation },
-    Error { local_revision: Revision, error: SaveFailure },
-    Missing { local_revision: Revision, dirty: bool },
+    Dirty {
+        revision: Revision,
+    },
+    Saving {
+        snapshot_revision: Revision,
+        current_revision: Revision,
+    },
+    Conflict {
+        local_revision: Revision,
+        observed_disk: ConflictObservation,
+    },
+    Error {
+        local_revision: Revision,
+        error: SaveFailure,
+    },
+    Missing {
+        local_revision: Revision,
+        dirty: bool,
+    },
 }
 
 #[derive(Clone, Debug)]

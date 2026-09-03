@@ -5,22 +5,32 @@ use inkvault_search_index::{IndexDocument, SearchDatabase};
 fn upsert_search_rename_delete_lifecycle() {
     let temp = tempfile::tempdir().expect("tempdir");
     let db = SearchDatabase::open(temp.path().join("index.sqlite")).expect("db");
-    let id = db.upsert(&IndexDocument {
-        relative_path: "notes/vault.md".into(),
-        file_name: "vault.md".into(),
-        title: Some("HashiCorp Vault".into()),
-        body: "production secrets and development mode".into(),
-        mtime_ns: 1,
-        size_bytes: 39,
-        content_hash: None,
-    }).expect("upsert");
+    let id = db
+        .upsert(&IndexDocument {
+            relative_path: "notes/vault.md".into(),
+            file_name: "vault.md".into(),
+            title: Some("HashiCorp Vault".into()),
+            body: "production secrets and development mode".into(),
+            mtime_ns: 1,
+            size_bytes: 39,
+            content_hash: None,
+        })
+        .expect("upsert");
     let results = db.search(QueryGeneration(1), "production").expect("search");
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].index_file_id, id);
-    db.rename(id, "archive/vault.md", "vault.md", "HashiCorp Vault").expect("rename");
-    assert_eq!(db.search(QueryGeneration(2), "production").expect("search")[0].relative_path, "archive/vault.md");
+    db.rename(id, "archive/vault.md", "vault.md", "HashiCorp Vault")
+        .expect("rename");
+    assert_eq!(
+        db.search(QueryGeneration(2), "production").expect("search")[0].relative_path,
+        "archive/vault.md"
+    );
     db.delete(id).expect("delete");
-    assert!(db.search(QueryGeneration(3), "production").expect("search").is_empty());
+    assert!(
+        db.search(QueryGeneration(3), "production")
+            .expect("search")
+            .is_empty()
+    );
 }
 
 #[test]
@@ -43,7 +53,8 @@ fn schema_mismatch_is_rebuilt_without_user_data_assumptions() {
         mtime_ns: 0,
         size_bytes: 17,
         content_hash: None,
-    }).unwrap();
+    })
+    .unwrap();
 
     let hits = db.search(QueryGeneration(1), "reindexed").unwrap();
     assert_eq!(hits.len(), 1);

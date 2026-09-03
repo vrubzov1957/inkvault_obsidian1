@@ -11,6 +11,8 @@ pub mod session;
 pub mod vault;
 
 pub use errors::{CoreError, CoreResult};
-pub use ids::{DocumentId, FileId, QueryGeneration, Revision, SourceOffset, TextPoint, Utf16Offset, VaultId};
+pub use ids::{
+    DocumentId, FileId, QueryGeneration, Revision, SourceOffset, TextPoint, Utf16Offset, VaultId,
+};
 
 pub use paths::{TrackedFile, VaultRelativePath, VaultRoot};

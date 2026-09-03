@@ -32,12 +32,16 @@ impl VaultRoot {
         if !path.is_dir() {
             return Err(CoreError::NotDirectory(path.to_path_buf()));
         }
-        let canonical = path.canonicalize().map_err(|e| crate::errors::io_error(path, e))?;
+        let canonical = path
+            .canonicalize()
+            .map_err(|e| crate::errors::io_error(path, e))?;
         Ok(Self { native: canonical })
     }
 
     pub fn relative_utf8(&self, path: &Path) -> CoreResult<VaultRelativePath> {
-        let rel = path.strip_prefix(&self.native).map_err(|_| CoreError::OutsideVault(path.to_path_buf()))?;
+        let rel = path
+            .strip_prefix(&self.native)
+            .map_err(|_| CoreError::OutsideVault(path.to_path_buf()))?;
         let rel = Utf8PathBuf::from_path_buf(rel.to_path_buf()).map_err(CoreError::NonUtf8Path)?;
         Ok(VaultRelativePath(rel))
     }

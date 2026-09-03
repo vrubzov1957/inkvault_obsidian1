@@ -1,6 +1,15 @@
-use crate::{models::AppModel, ui::{LandingWindow, WorkspaceWindow}};
-use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
-use inkvault_core::{VaultRoot, session::{AppSettings, load_settings, load_vault_session}, vault::{VaultInstanceLock, ensure_metadata, scan_vault}};
+use crate::{
+    models::AppModel,
+    ui::{LandingWindow, WorkspaceWindow},
+};
+use gpui::{
+    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
+};
+use inkvault_core::{
+    VaultRoot,
+    session::{AppSettings, load_settings, load_vault_session},
+    vault::{VaultInstanceLock, ensure_metadata, scan_vault},
+};
 use inkvault_search_index::{IndexWriter, SearchWorker};
 use std::path::PathBuf;
 
@@ -8,6 +17,22 @@ pub struct LaunchOptions {
     pub vault_path: Option<PathBuf>,
     pub diagnostics: bool,
     pub clear_derived_cache: bool,
+}
+
+fn window_options(
+    bounds: Bounds<gpui::Pixels>,
+    min_size: gpui::Size<gpui::Pixels>,
+) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(min_size),
+        titlebar: Some(TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(16.0), px(16.0))),
+        }),
+        ..Default::default()
+    }
 }
 
 pub struct WorkspaceInit {
@@ -21,9 +46,18 @@ pub struct WorkspaceInit {
 
 pub fn launch(cx: &mut App, options: LaunchOptions) {
     let settings = load_settings();
-    let path = options.vault_path.clone().or_else(|| settings.last_vault.clone());
+    let path = options
+        .vault_path
+        .clone()
+        .or_else(|| settings.last_vault.clone());
     if let Some(path) = path {
-        prepare_and_open(path, settings, options.diagnostics, options.clear_derived_cache, cx);
+        prepare_and_open(
+            path,
+            settings,
+            options.diagnostics,
+            options.clear_derived_cache,
+            cx,
+        );
     } else {
         open_landing(settings, options.diagnostics, cx);
     }
@@ -31,34 +65,45 @@ pub fn launch(cx: &mut App, options: LaunchOptions) {
 
 pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(620.0), px(390.0)), cx);
-    let _ = cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), window_min_size: Some(size(px(520.0), px(320.0))), ..Default::default() }, move |_, cx| {
-        cx.new(|_| LandingWindow::new(settings, diagnostics))
-    });
+    let _ = cx.open_window(
+        window_options(bounds, size(px(520.0), px(320.0))),
+        move |_, cx| cx.new(|_| LandingWindow::new(settings, diagnostics)),
+    );
 }
 
-pub fn prepare_and_open(path: PathBuf, settings: AppSettings, diagnostics: bool, clear_cache: bool, cx: &mut App) {
-    let task = cx.background_executor().spawn(async move { prepare_workspace(path, clear_cache) });
-    cx.spawn(async move |cx| {
-        match task.await {
-            Ok(init) => {
-                let _ = cx.update(|cx| open_workspace(init, settings, diagnostics, cx));
-            }
-            Err(message) => {
-                tracing::error!(error = %message, "vault bootstrap failed");
-                let _ = cx.update(|cx| open_landing_with_error(settings, diagnostics, message, cx));
-            }
+pub fn prepare_and_open(
+    path: PathBuf,
+    settings: AppSettings,
+    diagnostics: bool,
+    clear_cache: bool,
+    cx: &mut App,
+) {
+    let task = cx
+        .background_executor()
+        .spawn(async move { prepare_workspace(path, clear_cache) });
+    cx.spawn(async move |cx| match task.await {
+        Ok(init) => {
+            let _ = cx.update(|cx| open_workspace(init, settings, diagnostics, cx));
         }
-    }).detach();
+        Err(message) => {
+            tracing::error!(error = %message, "vault bootstrap failed");
+            let _ = cx.update(|cx| open_landing_with_error(settings, diagnostics, message, cx));
+        }
+    })
+    .detach();
 }
 
 fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<WorkspaceInit, String> {
     let root = VaultRoot::open(&path).map_err(|e| e.to_string())?;
-    let _metadata = ensure_metadata(&root.native, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
+    let _metadata =
+        ensure_metadata(&root.native, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
     let lock = VaultInstanceLock::acquire(&root).map_err(|e| e.to_string())?;
     if clear_cache {
         for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
             let file = lock.cache_dir.join(name);
-            if file.exists() { std::fs::remove_file(&file).map_err(|e| e.to_string())?; }
+            if file.exists() {
+                std::fs::remove_file(&file).map_err(|e| e.to_string())?;
+            }
         }
     }
     let tree = scan_vault(&root, 1).map_err(|e| e.to_string())?;
@@ -66,20 +111,33 @@ fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<WorkspaceInit, 
     let index_path = lock.cache_dir.join("index.sqlite");
     let index_writer = IndexWriter::spawn(index_path.clone(), 4096).map_err(|e| e.to_string())?;
     let search_worker = SearchWorker::spawn(index_path, 32).map_err(|e| e.to_string())?;
-    Ok(WorkspaceInit { root, tree, lock, session, index_writer, search_worker })
+    Ok(WorkspaceInit {
+        root,
+        tree,
+        lock,
+        session,
+        index_writer,
+        search_worker,
+    })
 }
 
 fn open_workspace(init: WorkspaceInit, settings: AppSettings, diagnostics: bool, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
-    let _ = cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), window_min_size: Some(size(px(900.0), px(620.0))), ..Default::default() }, move |window, cx| {
-        cx.new(|cx| WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx))
-    });
+    let _ = cx.open_window(
+        window_options(bounds, size(px(900.0), px(620.0))),
+        move |window, cx| {
+            cx.new(|cx| {
+                WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx)
+            })
+        },
+    );
     cx.activate(true);
 }
 
 fn open_landing_with_error(settings: AppSettings, diagnostics: bool, error: String, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(620.0), px(420.0)), cx);
-    let _ = cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, move |_, cx| {
-        cx.new(|_| LandingWindow::with_error(settings, diagnostics, error))
-    });
+    let _ = cx.open_window(
+        window_options(bounds, size(px(520.0), px(320.0))),
+        move |_, cx| cx.new(|_| LandingWindow::with_error(settings, diagnostics, error)),
+    );
 }
