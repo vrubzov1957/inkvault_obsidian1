@@ -21,6 +21,7 @@ pub const BG_HOVER: Rgba = rgba(0x252a31ff);
 pub const BG_CODE: Rgba = rgba(0x282c34ff); // fenced code surface
 pub const SEARCH_MATCH_BG: Rgba = rgba(0x5a4a2fff); // global-search term highlight
 pub const BORDER: Rgba = rgba(0x35393fff);
+pub const SCROLLBAR_THUMB: Rgba = rgba(0x70778099);
 pub const TEXT: Rgba = rgba(0xdadadaff);
 pub const TEXT_CHROME: Rgba = rgba(0xbfc6cfff);
 pub const TEXT_MUTED: Rgba = rgba(0x9aa1aaff);
@@ -32,5 +33,5 @@ pub const SYNTAX_KEYWORD: Rgba = rgba(0xc678ddff);
 pub const SYNTAX_STRING: Rgba = rgba(0x98c379ff);
 pub const SYNTAX_NUMBER: Rgba = rgba(0xd19a66ff);
 
-// One family across chrome, editor, search, and overlays keeps metrics deterministic for now.
+// Default family for new/legacy settings. Users can choose installed families per surface.
 pub const UI_FONT_FAMILY: &str = "Menlo";

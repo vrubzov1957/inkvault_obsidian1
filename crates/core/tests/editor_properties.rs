@@ -40,3 +40,56 @@ fn selection_and_revision_contracts_match_pinned_editor_core() {
     let revisions = HashSet::from([Revision(1)]);
     assert!(revisions.contains(&Revision(1)));
 }
+
+#[test]
+fn markdown_enter_continues_non_empty_bullets_and_clears_empty_bullets() {
+    let mut editor = EditorAdapter::new("- first");
+    editor.set_cursor(SourceOffset(7), false).expect("cursor");
+    editor.insert_markdown_newline().expect("smart newline");
+    assert_eq!(editor.source(), "- first\n- ");
+
+    editor
+        .insert_markdown_newline()
+        .expect("clear empty bullet");
+    assert_eq!(editor.source(), "- first\n");
+}
+
+#[test]
+fn markdown_enter_continues_tasks_and_ordered_lists() {
+    let mut task = EditorAdapter::new("  * [x] done");
+    task.set_cursor(SourceOffset("  * [x] done".len()), false)
+        .expect("cursor");
+    task.insert_markdown_newline().expect("task newline");
+    assert_eq!(task.source(), "  * [x] done\n  * [ ] ");
+
+    let mut ordered = EditorAdapter::new("9. item");
+    ordered.set_cursor(SourceOffset(7), false).expect("cursor");
+    ordered.insert_markdown_newline().expect("ordered newline");
+    assert_eq!(ordered.source(), "9. item\n10. ");
+}
+
+#[test]
+fn markdown_wrap_toggles_selection_without_splitting_utf8() {
+    let mut editor = EditorAdapter::new("привет");
+    editor
+        .select(SourceOffset(0), SourceOffset("привет".len()))
+        .expect("selection");
+    editor.toggle_markdown_wrap("**").expect("bold");
+    assert_eq!(editor.source(), "**привет**");
+    assert_eq!(
+        editor.selection(),
+        Some((SourceOffset(2), SourceOffset(2 + "привет".len())))
+    );
+    editor.toggle_markdown_wrap("**").expect("unbold");
+    assert_eq!(editor.source(), "привет");
+}
+
+#[test]
+fn markdown_heading_toggle_targets_current_line() {
+    let mut editor = EditorAdapter::new("alpha\nbeta");
+    editor.set_cursor(SourceOffset(8), false).expect("cursor");
+    editor.toggle_markdown_heading(2).expect("heading");
+    assert_eq!(editor.source(), "alpha\n## beta");
+    editor.toggle_markdown_heading(2).expect("heading off");
+    assert_eq!(editor.source(), "alpha\nbeta");
+}

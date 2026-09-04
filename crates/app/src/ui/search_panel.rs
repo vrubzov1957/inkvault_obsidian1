@@ -50,10 +50,7 @@ mod tests {
             "Vault contains VAULT and v.au.lt",
             &["vault".into(), "v.au.lt".into()],
         );
-        assert_eq!(
-            ranges,
-            vec![0..5, 15..20, 25..32]
-        );
+        assert_eq!(ranges, vec![0..5, 15..20, 25..32]);
     }
 
     #[test]

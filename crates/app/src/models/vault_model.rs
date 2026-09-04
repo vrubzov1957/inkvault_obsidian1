@@ -192,8 +192,7 @@ impl VaultModel {
     }
 
     pub fn remove_files_from_navigation(&mut self, removed: &HashSet<FileId>) {
-        self.tabs
-            .retain(|tab| !removed.contains(&tab.current_file));
+        self.tabs.retain(|tab| !removed.contains(&tab.current_file));
         for tab in &mut self.tabs {
             tab.back.retain(|file_id| !removed.contains(file_id));
             tab.forward.retain(|file_id| !removed.contains(file_id));
@@ -206,7 +205,6 @@ impl VaultModel {
         }
         self.sync_active_document();
     }
-
 
     pub fn prune_unreferenced_clean_documents(&mut self) -> Vec<DocumentId> {
         let referenced = self

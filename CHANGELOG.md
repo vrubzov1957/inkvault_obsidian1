@@ -1,5 +1,17 @@
 # Changelog
 
+## Iteration 6 — search focus, typography, Markdown editing and scroll affordances — 2026-09-04
+
+- Decoupled global-search visibility from text-input ownership. Search mode/query/results can stay open while an editor click returns normal typing and formatting commands to the document; clicking the search field explicitly reclaims typing focus.
+- Added additive/backward-compatible app settings for interface, file-tree and editor font families plus independent interface/tree/editor font sizes. GPUI's operating-system font list drives the settings picker and changes persist immediately through the existing settings path.
+- Added rounded custom vertical scroll-position thumbs for the file tree and virtualized editor. They render only when the native GPUI scroll state reports overflow, follow wheel scrolling, and are draggable without forcing full-document measurement.
+- Added Markdown-aware Enter behavior for unordered/task/ordered list rows: non-empty items continue their marker, checked tasks continue unchecked, and an empty marker exits the current list item.
+- Added inactive Live Preview replacement of `-`/`*`/`+` list markers with source-addressable typographic bullets while the active line continues to expose raw Markdown.
+- Added centralized formatting actions and cross-platform bindings for bold, italic, strikethrough, inline code and heading levels 1–3. Source mutations stay in `EditorAdapter`, including selection toggling, no-selection paired markers/current-line headings and UTF-8-safe ranges.
+- Added `docs/architecture/inkvault-git-integration-research-v1.md` for the requested later vault-Git feature. The design keeps Git off the GPUI thread behind one serialized worker, uses literal pathspecs and porcelain-v2/NUL parsing, gates commits on durable saves, preserves unrelated staged files, keeps history preview read-only, and restores historical content as an ordinary dirty editor transaction without auto-commit.
+- Ran a temporary-repository Git 2.47.3 spike: tracked `commit --only` preserved unrelated staged changes, direct untracked commit failed as expected, intent-to-add + path-limited commit succeeded, hook-failure behavior was inspected, and literal metacharacter paths were verified.
+- Expanded `scripts/source-audit.sh`; current source audit passes 206 checks. `Cargo.toml` and `Cargo.lock` remain unchanged. Native Rust/GPUI checks are not-run in the artifact sandbox because the Rust toolchain is unavailable.
+
 ## Iteration 5 — vault manager, settings shell and sidebar interaction — 2026-09-04
 
 - Fixed right-click menu hit testing by making context-menu surfaces explicitly occlude the workspace beneath them; menu rows now have visible hover and pressed states instead of allowing clicks to fall through to tree/editor targets.

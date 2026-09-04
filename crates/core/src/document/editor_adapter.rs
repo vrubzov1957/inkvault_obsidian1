@@ -139,6 +139,179 @@ impl EditorAdapter {
         Ok(())
     }
 
+    /// Insert a Markdown-aware newline.
+    ///
+    /// Non-empty list items continue their marker. Pressing Enter on an empty item removes the
+    /// marker instead, matching the editing contract used by Live Preview list rows.
+    pub fn insert_markdown_newline(&mut self) -> CoreResult<EditOutcome> {
+        if self.selection().is_some_and(|(a, b)| a != b) {
+            return self.insert("\n");
+        }
+
+        let source = self.source();
+        let cursor = self.cursor.offset();
+        let line_start = source[..cursor].rfind('\n').map_or(0, |index| index + 1);
+        let line_end = source[cursor..]
+            .find('\n')
+            .map_or(source.len(), |index| cursor + index);
+        let line = &source[line_start..line_end];
+        let Some(prefix) = parse_markdown_list_prefix(line) else {
+            return self.insert("\n");
+        };
+        let relative_cursor = cursor - line_start;
+        if relative_cursor < prefix.content_start {
+            return self.insert("\n");
+        }
+
+        if line[prefix.content_start..].trim().is_empty() {
+            let marker_start = line_start + prefix.indent_len;
+            let marker_end = line_start + prefix.content_start;
+            let outcome = self.replace(marker_start..marker_end, "")?;
+            self.set_cursor(SourceOffset(marker_start), false)?;
+            return Ok(outcome);
+        }
+
+        self.insert(&format!(
+            "\n{}{}",
+            &line[..prefix.indent_len],
+            prefix.continuation
+        ))
+    }
+
+    /// Toggle an inline Markdown wrapper around the selection, or insert a paired wrapper at the
+    /// caret when there is no selection. This keeps all source edits in the editor adapter so the
+    /// UI never mutates UTF-8 byte ranges directly.
+    pub fn toggle_markdown_wrap(&mut self, marker: &str) -> CoreResult<EditOutcome> {
+        if marker.is_empty() {
+            return Err(CoreError::InvalidOffset {
+                offset: self.cursor.offset(),
+                len: self.rope.len(),
+            });
+        }
+        let source = self.source();
+        if let Some((a, b)) = self.selection().filter(|(a, b)| a != b) {
+            let start = a.0.min(b.0);
+            let end = a.0.max(b.0);
+            let selected = &source[start..end];
+
+            if selected.len() >= marker.len() * 2
+                && selected.starts_with(marker)
+                && selected.ends_with(marker)
+            {
+                let inner = &selected[marker.len()..selected.len() - marker.len()];
+                let inner_len = inner.len();
+                let outcome = self.replace(start..end, inner)?;
+                self.select(SourceOffset(start), SourceOffset(start + inner_len))?;
+                return Ok(outcome);
+            }
+
+            if start >= marker.len()
+                && source[..start].ends_with(marker)
+                && source[end..].starts_with(marker)
+            {
+                let expanded_start = start - marker.len();
+                let expanded_end = end + marker.len();
+                let selected = selected.to_owned();
+                let selected_len = selected.len();
+                let outcome = self.replace(expanded_start..expanded_end, &selected)?;
+                self.select(
+                    SourceOffset(expanded_start),
+                    SourceOffset(expanded_start + selected_len),
+                )?;
+                return Ok(outcome);
+            }
+
+            let replacement = format!("{marker}{selected}{marker}");
+            let outcome = self.replace(start..end, &replacement)?;
+            self.select(
+                SourceOffset(start + marker.len()),
+                SourceOffset(start + marker.len() + selected.len()),
+            )?;
+            return Ok(outcome);
+        }
+
+        let cursor = self.cursor.offset();
+        if cursor >= marker.len()
+            && source[..cursor].ends_with(marker)
+            && source[cursor..].starts_with(marker)
+        {
+            let start = cursor - marker.len();
+            let outcome = self.replace(start..cursor + marker.len(), "")?;
+            self.set_cursor(SourceOffset(start), false)?;
+            return Ok(outcome);
+        }
+
+        let pair = format!("{marker}{marker}");
+        let outcome = self.replace(cursor..cursor, &pair)?;
+        self.set_cursor(SourceOffset(cursor + marker.len()), false)?;
+        Ok(outcome)
+    }
+
+    /// Toggle a Markdown ATX heading on the current line or every line touched by the selection.
+    pub fn toggle_markdown_heading(&mut self, level: usize) -> CoreResult<EditOutcome> {
+        let level = level.clamp(1, 6);
+        let source = self.source();
+        let (selection_start, selection_end, had_selection) =
+            self.selection().filter(|(a, b)| a != b).map_or_else(
+                || {
+                    let cursor = self.cursor.offset();
+                    (cursor, cursor, false)
+                },
+                |(a, b)| (a.0.min(b.0), a.0.max(b.0), true),
+            );
+        let line_start = source[..selection_start]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let end_anchor = if selection_end > selection_start
+            && source.as_bytes().get(selection_end.saturating_sub(1)) == Some(&b'\n')
+        {
+            selection_end - 1
+        } else {
+            selection_end
+        };
+        let line_end = source[end_anchor..]
+            .find('\n')
+            .map_or(source.len(), |index| end_anchor + index);
+        let original = &source[line_start..line_end];
+        let desired = "#".repeat(level) + " ";
+        let mut replacement = String::with_capacity(original.len() + desired.len());
+        for (index, line) in original.split('\n').enumerate() {
+            if index > 0 {
+                replacement.push('\n');
+            }
+            let existing = markdown_heading_prefix_len(line);
+            if existing == Some(desired.len()) {
+                replacement.push_str(&line[desired.len()..]);
+            } else {
+                replacement.push_str(&desired);
+                replacement.push_str(existing.map_or(line, |prefix| &line[prefix..]));
+            }
+        }
+
+        let old_cursor = self.cursor.offset();
+        let outcome = self.replace(line_start..line_end, &replacement)?;
+        if had_selection {
+            self.select(
+                SourceOffset(line_start),
+                SourceOffset(line_start + replacement.len()),
+            )?;
+        } else {
+            let relative = old_cursor.saturating_sub(line_start);
+            let old_prefix = markdown_heading_prefix_len(original).unwrap_or(0);
+            let new_prefix = markdown_heading_prefix_len(&replacement).unwrap_or(0);
+            let adjusted = if relative >= old_prefix {
+                relative.saturating_sub(old_prefix) + new_prefix
+            } else {
+                new_prefix
+            };
+            self.set_cursor(
+                SourceOffset(line_start + adjusted.min(replacement.len())),
+                false,
+            )?;
+        }
+        Ok(outcome)
+    }
+
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> CoreResult<EditOutcome> {
         self.validate_offset(range.start)?;
         self.validate_offset(range.end)?;
@@ -223,4 +396,73 @@ impl EditorAdapter {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug)]
+struct MarkdownListPrefix {
+    indent_len: usize,
+    content_start: usize,
+    continuation: String,
+}
+
+fn parse_markdown_list_prefix(line: &str) -> Option<MarkdownListPrefix> {
+    let indent_len = line
+        .char_indices()
+        .find_map(|(index, ch)| (!matches!(ch, ' ' | '\t')).then_some(index))
+        .unwrap_or(line.len());
+    let rest = &line[indent_len..];
+
+    let (marker, after_marker) = if rest.starts_with("- ") {
+        ("- ", &rest[2..])
+    } else if rest.starts_with("* ") {
+        ("* ", &rest[2..])
+    } else if rest.starts_with("+ ") {
+        ("+ ", &rest[2..])
+    } else {
+        let digits = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits == 0
+            || rest.as_bytes().get(digits) != Some(&b'.')
+            || rest.as_bytes().get(digits + 1) != Some(&b' ')
+        {
+            return None;
+        }
+        let number = rest[..digits].parse::<u64>().ok()?;
+        let marker_len = digits + 2;
+        return Some(MarkdownListPrefix {
+            indent_len,
+            content_start: indent_len + marker_len,
+            continuation: format!("{}. ", number.saturating_add(1)),
+        });
+    };
+
+    let task_len = if after_marker.starts_with("[ ] ")
+        || after_marker.starts_with("[x] ")
+        || after_marker.starts_with("[X] ")
+    {
+        4
+    } else {
+        0
+    };
+    let continuation = if task_len > 0 {
+        format!("{marker}[ ] ")
+    } else {
+        marker.to_owned()
+    };
+    Some(MarkdownListPrefix {
+        indent_len,
+        content_start: indent_len + marker.len() + task_len,
+        continuation,
+    })
+}
+
+fn markdown_heading_prefix_len(line: &str) -> Option<usize> {
+    let hashes = line.bytes().take_while(|byte| *byte == b'#').count();
+    (1..=6)
+        .contains(&hashes)
+        .then_some(())
+        .filter(|_| line.as_bytes().get(hashes) == Some(&b' '))
+        .map(|_| hashes + 1)
 }

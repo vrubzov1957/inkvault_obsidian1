@@ -48,7 +48,7 @@ check "reference image bundled" test -f docs/ui/ink-ref.png
 check "transparent custom titlebar enabled" grep_q 'appears_transparent: true' crates/app/src/bootstrap.rs
 check "macOS traffic-light position explicit" grep_q 'traffic_light_position: Some\(' crates/app/src/bootstrap.rs
 check "custom topbar is a native drag control area" grep_q 'window_control_area\(WindowControlArea::Drag\)' crates/app/src/ui/window.rs
-check "monospace UI font selected" grep_q 'font_family\(UI_FONT_FAMILY\)' crates/app/src/ui/window.rs
+check "configured UI font is applied at window roots" grep_q 'font_family\(self\.settings\.ui_font_family\.clone\(\)\)|font_family\(ui_font_family\)' crates/app/src/ui/window.rs
 check "monospace font token is centralized" grep_q 'UI_FONT_FAMILY: &str = "Menlo"' crates/app/src/ui/shell.rs
 check "editor readable width capped at 800px" grep_q 'EDITOR_CONTENT_MAX_WIDTH: f32 = 800\.0' crates/app/src/ui/editor.rs
 check "body text uses soft wrapping" grep_q '\.whitespace_normal\(\)' crates/app/src/ui/window.rs
@@ -200,7 +200,7 @@ check "status-bar setting affects actual status bar" grep_q 'if !self\.app\.sett
 check "context menu explicitly occludes underlying hitboxes" bash -c 'grep -A35 "fn render_context_menu" crates/app/src/ui/window.rs | grep -q "occlude()"'
 check "context menu has visible hover and active states" bash -c 'grep -A25 "let item_base" crates/app/src/ui/window.rs | grep -q "hover" && grep -A25 "let item_base" crates/app/src/ui/window.rs | grep -q "active"'
 check "quick-open overlay also occludes underlying hitboxes" bash -c 'grep -B5 -A12 "\.occlude()" crates/app/src/ui/window.rs | grep -q "MODAL_WIDTH"'
-check "legacy app settings regression test covers iteration-5 fields" grep_q 'legacy_settings_load_missing_iteration_five_fields_from_defaults' crates/core/src/session.rs
+check "legacy app settings regression test covers additive workspace/font fields" grep_q 'legacy_settings_load_missing_font_and_workspace_fields_from_defaults' crates/core/src/session.rs
 check "iteration-5 GPUI scroll surfaces are stateful before scroll behavior" bash -c 'for id in landing-recent-scroll landing-main-scroll vault-switcher-scroll settings-content-scroll; do grep -A12 "id(\"$id\")" crates/app/src/ui/window.rs | grep -q "overflow_y_scroll()" || exit 1; done'
 check "context-menu active styling is attached after a stable element id" bash -c 'grep -A20 "let item_base = |id:" crates/app/src/ui/window.rs | grep -q "\.id(id)" && grep -A20 "let item_base = |id:" crates/app/src/ui/window.rs | grep -q "\.active("'
 check "settings overlay return type matches its stateful root" bash -c 'grep -A5 "fn render_settings_overlay" crates/app/src/ui/window.rs | grep -q "gpui::Stateful<gpui::Div>"'
@@ -209,6 +209,34 @@ check "GPUI 0.2.2 live-resize chrome avoids truncating text-overflow path" not_g
 check "live-resize chrome uses one-line clipping workaround" bash -c 'test "$(grep -c "\.whitespace_nowrap()" crates/app/src/ui/window.rs)" -ge 12'
 check "redundant UI sidebar default constant removed" not_grep 'DEFAULT_TREE_WIDTH' crates/app/src/ui/sidebar.rs
 check "Cyrillic search highlight regression guards UTF-8 byte boundaries" grep_q 'cyrillic_highlights_are_utf8_byte_boundaries' crates/app/src/ui/search_panel.rs
+
+check "global search keeps a separate logical input-focus state" grep_q 'pub input_focused: bool' crates/app/src/models/search_state.rs
+check "editor click releases global-search typing focus without destroying search mode" bash -c 'grep -A14 "fn begin_editor_selection" crates/app/src/ui/window.rs | grep -q "search.input_focused = false" && grep -q "search_captures_keyboard" crates/app/src/ui/window.rs'
+check "global search input can explicitly reclaim typing focus" grep_q 'global-search-input' crates/app/src/ui/window.rs
+check "Markdown Enter routes through smart list continuation" grep_q 'insert_markdown_newline' crates/app/src/ui/window.rs crates/core/src/document/editor_adapter.rs
+check "smart list continuation has bullet task and ordered-list regressions" bash -c 'grep -q "markdown_enter_continues_non_empty_bullets_and_clears_empty_bullets" crates/core/tests/editor_properties.rs && grep -q "markdown_enter_continues_tasks_and_ordered_lists" crates/core/tests/editor_properties.rs'
+check "inactive unordered list markers project as typographic bullets" grep_q 'label: "• ".to_owned()' crates/core/src/display_map/builder.rs
+check "typographic list bullet remains source-addressable" grep_q 'inactive_unordered_list_marker_is_typographic_bullet_but_source_addressable' crates/core/tests/display_map_golden.rs
+check "Markdown formatting commands are centralized as actions" bash -c 'grep -q "ToggleBold" crates/app/src/commands.rs && grep -q "ToggleItalic" crates/app/src/commands.rs && grep -q "ToggleHeading3" crates/app/src/commands.rs'
+check "bold and italic shortcuts are cross-platform" bash -c 'grep -q "KeyBinding::new(\"cmd-b\", ToggleBold" crates/app/src/keymap.rs && grep -q "KeyBinding::new(\"ctrl-b\", ToggleBold" crates/app/src/keymap.rs && grep -q "KeyBinding::new(\"cmd-i\", ToggleItalic" crates/app/src/keymap.rs && grep -q "KeyBinding::new(\"ctrl-i\", ToggleItalic" crates/app/src/keymap.rs'
+check "formatting mutations stay in EditorAdapter" bash -c 'grep -q "toggle_markdown_wrap" crates/core/src/document/editor_adapter.rs && grep -q "toggle_markdown_heading" crates/core/src/document/editor_adapter.rs'
+check "formatting has UTF-8 and heading regressions" bash -c 'grep -q "markdown_wrap_toggles_selection_without_splitting_utf8" crates/core/tests/editor_properties.rs && grep -q "markdown_heading_toggle_targets_current_line" crates/core/tests/editor_properties.rs'
+check "font settings enumerate installed system fonts through GPUI" grep_q 'text_system\(\)\.all_font_names\(\)' crates/app/src/ui/window.rs
+check "app settings persist separate interface tree and editor font families" bash -c 'grep -q "pub ui_font_family: String" crates/core/src/session.rs && grep -q "pub tree_font_family: String" crates/core/src/session.rs && grep -q "pub editor_font_family: String" crates/core/src/session.rs'
+check "app settings persist separate interface tree and editor sizes" bash -c 'grep -q "pub ui_font_size: f32" crates/core/src/session.rs && grep -q "pub tree_font_size: f32" crates/core/src/session.rs && grep -q "Editor font size" crates/app/src/ui/window.rs'
+check "settings expose installed-font pickers for all three typography targets" bash -c 'grep -q "FontSettingTarget::Interface" crates/app/src/ui/window.rs && grep -q "FontSettingTarget::Tree" crates/app/src/ui/window.rs && grep -q "FontSettingTarget::Editor" crates/app/src/ui/window.rs && grep -q "font-choice-" crates/app/src/ui/window.rs'
+check "tree rows use persisted tree typography" bash -c 'grep -q "font_family(tree_font_family.clone())" crates/app/src/ui/window.rs && grep -q "text_size(px(tree_font_size))" crates/app/src/ui/window.rs'
+check "editor blocks use persisted editor font family" grep_q 'font_family\(editor_font_family.clone\(\)\)' crates/app/src/ui/window.rs
+check "workspace chrome uses persisted interface font size" grep_q 'ui_text_px\(&self\.app\.settings' crates/app/src/ui/window.rs
+check "file tree has a tracked GPUI scroll handle" bash -c 'grep -q "tree_scroll: ScrollHandle" crates/app/src/ui/window.rs && grep -q "track_scroll(&self.tree_scroll)" crates/app/src/ui/window.rs'
+check "tree and editor custom scroll thumbs are conditional on max scroll" bash -c 'grep -q "ScrollbarKind::Tree" crates/app/src/ui/window.rs && grep -q "ScrollbarKind::Editor" crates/app/src/ui/window.rs && grep -q "max_scroll <= 0.5" crates/app/src/ui/window.rs'
+check "editor scrollbar uses ListState scrollbar contract" bash -c 'grep -q "max_offset_for_scrollbar" crates/app/src/ui/window.rs && grep -q "set_offset_from_scrollbar" crates/app/src/ui/window.rs && grep -q "scrollbar_drag_started" crates/app/src/ui/window.rs && grep -q "scrollbar_drag_ended" crates/app/src/ui/window.rs'
+check "custom scrollbar thumb is rounded and vertically draggable" bash -c 'grep -q "tree-scrollbar-thumb" crates/app/src/ui/window.rs && grep -q "editor-scrollbar-thumb" crates/app/src/ui/window.rs && grep -A35 "fn render_scrollbar" crates/app/src/ui/window.rs | grep -q "rounded_full" && grep -q "CursorStyle::ResizeUpDown" crates/app/src/ui/window.rs'
+check "iteration-6 Git integration research is bundled" test -f docs/architecture/inkvault-git-integration-research-v1.md
+check "Git research keeps commands off the GPUI thread and uses porcelain v2" bash -c 'grep -q "serialized background worker" docs/architecture/inkvault-git-integration-research-v1.md && grep -q "porcelain=v2" docs/architecture/inkvault-git-integration-research-v1.md'
+check "Git history preview research preserves live document state" grep_q 'ephemeral read-only projection' docs/architecture/inkvault-git-integration-research-v1.md
+check "Git research treats vault paths literally" grep_q 'GIT_LITERAL_PATHSPECS=1' docs/architecture/inkvault-git-integration-research-v1.md
+check "Git research records the command-line safety spike" grep_q 'Iteration 6 command spike' docs/architecture/inkvault-git-integration-research-v1.md
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

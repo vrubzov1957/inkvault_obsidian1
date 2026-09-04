@@ -18,7 +18,13 @@ pub const SIDEBAR_DEFAULT_WIDTH: f32 = 280.0;
 pub struct AppSettings {
     pub schema: u32,
     pub theme: String,
+    /// Editor font size. The serialized field name is retained for schema-1 compatibility.
     pub font_size: f32,
+    pub ui_font_family: String,
+    pub tree_font_family: String,
+    pub editor_font_family: String,
+    pub ui_font_size: f32,
+    pub tree_font_size: f32,
     pub sidebar_width: f32,
     pub sidebar_visible: bool,
     pub show_status_bar: bool,
@@ -32,6 +38,11 @@ impl Default for AppSettings {
             schema: 1,
             theme: "dark".into(),
             font_size: 16.0,
+            ui_font_family: "Menlo".into(),
+            tree_font_family: "Menlo".into(),
+            editor_font_family: "Menlo".into(),
+            ui_font_size: 13.0,
+            tree_font_size: 13.5,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_visible: true,
             show_status_bar: true,
@@ -46,7 +57,18 @@ impl AppSettings {
         self.sidebar_width = self
             .sidebar_width
             .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-        self.font_size = self.font_size.clamp(12.0, 24.0);
+        self.font_size = self.font_size.clamp(12.0, 28.0);
+        self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
+        self.tree_font_size = self.tree_font_size.clamp(10.0, 22.0);
+        if self.ui_font_family.trim().is_empty() {
+            self.ui_font_family = "Menlo".into();
+        }
+        if self.tree_font_family.trim().is_empty() {
+            self.tree_font_family = "Menlo".into();
+        }
+        if self.editor_font_family.trim().is_empty() {
+            self.editor_font_family = "Menlo".into();
+        }
 
         let mut deduplicated = Vec::with_capacity(self.recent_vaults.len());
         for path in self.recent_vaults.drain(..) {
@@ -168,9 +190,10 @@ impl VaultSession {
         cursor_offset: usize,
         top_line: usize,
     ) -> bool {
-        if self.file_view_state(&path).is_some_and(|state| {
-            state.cursor_offset == cursor_offset && state.top_line == top_line
-        }) {
+        if self
+            .file_view_state(&path)
+            .is_some_and(|state| state.cursor_offset == cursor_offset && state.top_line == top_line)
+        {
             return false;
         }
 
@@ -319,12 +342,17 @@ mod tests {
     }
 
     #[test]
-    fn legacy_settings_load_missing_iteration_five_fields_from_defaults() {
+    fn legacy_settings_load_missing_font_and_workspace_fields_from_defaults() {
         let legacy = br#"{"schema":1,"theme":"dark","font_size":16.0,"sidebar_width":360.0,"last_vault":null}"#;
         let settings: AppSettings = serde_json::from_slice(legacy).expect("legacy settings parse");
         assert!(settings.sidebar_visible);
         assert!(settings.show_status_bar);
         assert!(settings.recent_vaults.is_empty());
+        assert_eq!(settings.ui_font_family, "Menlo");
+        assert_eq!(settings.tree_font_family, "Menlo");
+        assert_eq!(settings.editor_font_family, "Menlo");
+        assert_eq!(settings.ui_font_size, 13.0);
+        assert_eq!(settings.tree_font_size, 13.5);
     }
 
     #[test]
@@ -345,11 +373,21 @@ mod tests {
         let mut settings = AppSettings {
             sidebar_width: 900.0,
             font_size: 99.0,
+            ui_font_size: 99.0,
+            tree_font_size: 1.0,
+            ui_font_family: "   ".into(),
+            tree_font_family: String::new(),
+            editor_font_family: " ".into(),
             ..AppSettings::default()
         };
         settings.normalize();
         assert_eq!(settings.sidebar_width, SIDEBAR_MAX_WIDTH);
-        assert_eq!(settings.font_size, 24.0);
+        assert_eq!(settings.font_size, 28.0);
+        assert_eq!(settings.ui_font_size, 22.0);
+        assert_eq!(settings.tree_font_size, 10.0);
+        assert_eq!(settings.ui_font_family, "Menlo");
+        assert_eq!(settings.tree_font_family, "Menlo");
+        assert_eq!(settings.editor_font_family, "Menlo");
     }
 
     #[test]

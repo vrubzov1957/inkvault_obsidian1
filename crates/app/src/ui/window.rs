@@ -22,7 +22,8 @@ use crate::{
         },
         shell::{
             BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_INACTIVE,
-            BORDER, CODE, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY,
+            BORDER, CODE, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED,
+            UI_FONT_FAMILY,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -31,11 +32,11 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    AnyWindowHandle, App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, HighlightStyle, Hsla,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, Render, SharedString,
-    StyledText, TextLayout, Timer, Window, WindowControlArea, canvas, div, fill, img, list, prelude::*,
-    px, size,
+    AnyWindowHandle, App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable,
+    HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollHandle, SharedString, StyledText,
+    TextLayout, Timer, Window, WindowControlArea, canvas, div, fill, img, list, prelude::*, px,
+    size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, VaultRelativePath,
@@ -70,6 +71,9 @@ const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 const SEARCH_DELAY: Duration = Duration::from_millis(75);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
+const SCROLLBAR_INSET: f32 = 4.0;
+const SCROLLBAR_WIDTH: f32 = 7.0;
+const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 
 // GPUI 0.2.2 maps `text_ellipsis()` to its truncating text-overflow path. On macOS
 // that path can leave a font run ending in the middle of a multi-byte UTF-8 codepoint
@@ -132,7 +136,8 @@ impl LandingWindow {
     ) {
         if let Some(target) = self.target_workspace {
             let Some(target) = target.downcast::<WorkspaceWindow>() else {
-                self.error = Some("The workspace that opened this manager is no longer available.".into());
+                self.error =
+                    Some("The workspace that opened this manager is no longer available.".into());
                 cx.notify();
                 return;
             };
@@ -145,8 +150,7 @@ impl LandingWindow {
                 } else {
                     let _ = this.update(cx, |landing, cx| {
                         landing.error = Some(
-                            "The workspace that opened this manager is no longer available."
-                                .into(),
+                            "The workspace that opened this manager is no longer available.".into(),
                         );
                         cx.notify();
                     });
@@ -164,17 +168,13 @@ impl LandingWindow {
             Ok(init) => {
                 let replaced = source_window.update(cx, move |_, window, app| {
                     window.replace_root(app, move |window, cx| {
-                        WorkspaceWindow::new(
-                            init,
-                            AppModel::new(settings, diagnostics),
-                            window,
-                            cx,
-                        )
+                        WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx)
                     });
                 });
                 if let Err(error) = replaced {
                     let _ = this.update(cx, |landing, cx| {
-                        landing.error = Some(format!("Could not replace the vault window: {error}"));
+                        landing.error =
+                            Some(format!("Could not replace the vault window: {error}"));
                         cx.notify();
                     });
                 }
@@ -196,21 +196,21 @@ impl LandingWindow {
             if let Ok(Ok(Some(paths))) = receiver.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = this.update(cx, |landing, cx| {
-                    landing.open_path(path, source_window, cx)
-                });
+                let _ = this.update(cx, |landing, cx| landing.open_path(path, source_window, cx));
             }
         })
         .detach();
     }
 
     fn show_sync_mock(&mut self, cx: &mut Context<Self>) {
-        self.landing_notice = Some("InkVault Sync is planned; local vaults are available now.".into());
+        self.landing_notice =
+            Some("InkVault Sync is planned; local vaults are available now.".into());
         cx.notify();
     }
 
     fn show_language_mock(&mut self, cx: &mut Context<Self>) {
-        self.landing_notice = Some("Language switching is not wired yet. UI remains in the current locale.".into());
+        self.landing_notice =
+            Some("Language switching is not wired yet. UI remains in the current locale.".into());
         cx.notify();
     }
 
@@ -221,7 +221,7 @@ impl LandingWindow {
                 div()
                     .px_3()
                     .py_3()
-                    .text_size(px(12.0))
+                    .text_size(ui_text_px(&self.settings, 12.0))
                     .text_color(TEXT_MUTED)
                     .child("Previously opened vaults will appear here."),
             );
@@ -262,7 +262,7 @@ impl LandingWindow {
                                                 .w_full()
                                                 .min_w(px(0.0))
                                                 .overflow_hidden()
-                                                .text_size(px(14.0))
+                                                .text_size(ui_text_px(&self.settings, 14.0))
                                                 .text_color(TEXT)
                                                 .whitespace_nowrap()
                                                 .child(name),
@@ -272,7 +272,7 @@ impl LandingWindow {
                                                 .w_full()
                                                 .min_w(px(0.0))
                                                 .overflow_hidden()
-                                                .text_size(px(10.5))
+                                                .text_size(ui_text_px(&self.settings, 10.5))
                                                 .text_color(TEXT_MUTED)
                                                 .whitespace_nowrap()
                                                 .child(display_path),
@@ -281,7 +281,7 @@ impl LandingWindow {
                                 .child(
                                     div()
                                         .ml_2()
-                                        .text_size(px(18.0))
+                                        .text_size(ui_text_px(&self.settings, 18.0))
                                         .text_color(TEXT_MUTED)
                                         .child("•••"),
                                 ),
@@ -293,6 +293,7 @@ impl LandingWindow {
     }
 
     fn landing_action_row(
+        settings: &AppSettings,
         title: &'static str,
         description: &'static str,
         button_label: &'static str,
@@ -311,13 +312,15 @@ impl LandingWindow {
             .border_1()
             .border_color(BORDER)
             .cursor_pointer()
-            .text_size(px(13.0))
+            .text_size(ui_text_px(settings, 13.0))
             .text_color(TEXT)
             .hover(|style| style.bg(BG_HOVER))
             .on_click(listener)
             .child(button_label);
         if primary {
-            button = button.bg(gpui::rgba(0x8b5cf6ff)).border_color(gpui::rgba(0x8b5cf6ff));
+            button = button
+                .bg(gpui::rgba(0x8b5cf6ff))
+                .border_color(gpui::rgba(0x8b5cf6ff));
         } else {
             button = button.bg(BG_SELECTED);
         }
@@ -336,11 +339,16 @@ impl LandingWindow {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_size(px(14.0)).text_color(TEXT).child(title))
                     .child(
                         div()
-                            .text_size(px(12.0))
-                            .line_height(px(18.0))
+                            .text_size(ui_text_px(settings, 14.0))
+                            .text_color(TEXT)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(settings, 12.0))
+                            .line_height(ui_text_px(settings, 18.0))
                             .text_color(TEXT_MUTED)
                             .child(description),
                     ),
@@ -353,6 +361,7 @@ impl Render for LandingWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let recent = self.render_recent_vaults(cx);
         let open = Self::landing_action_row(
+            &self.settings,
             "Open folder as Vault",
             "Choose a folder that contains Markdown files.",
             "Open",
@@ -361,6 +370,7 @@ impl Render for LandingWindow {
             cx.listener(Self::open_vault),
         );
         let create = Self::landing_action_row(
+            &self.settings,
             "Create a new Vault",
             "Choose or create a folder in the system file manager; InkVault will initialize it as a vault.",
             "Create",
@@ -369,6 +379,7 @@ impl Render for LandingWindow {
             cx.listener(Self::open_vault),
         );
         let sync = Self::landing_action_row(
+            &self.settings,
             "Connect InkVault Sync",
             "Cloud synchronization will be connected in a later product stage.",
             "Sign in",
@@ -380,7 +391,8 @@ impl Render for LandingWindow {
         div()
             .size_full()
             .bg(BG_ROOT)
-            .font_family(UI_FONT_FAMILY)
+            .font_family(self.settings.ui_font_family.clone())
+            .text_size(px(self.settings.ui_font_size))
             .text_color(TEXT)
             .flex()
             .child(
@@ -399,7 +411,7 @@ impl Render for LandingWindow {
                         div()
                             .px_5()
                             .pb_3()
-                            .text_size(px(12.0))
+                            .text_size(ui_text_px(&self.settings, 12.0))
                             .text_color(TEXT_MUTED)
                             .child("Recent Vaults"),
                     )
@@ -416,7 +428,7 @@ impl Render for LandingWindow {
                             .pt_3()
                             .border_t_1()
                             .border_color(BORDER)
-                            .text_size(px(10.5))
+                            .text_size(ui_text_px(&self.settings, 10.5))
                             .text_color(TEXT_MUTED)
                             .child("Local vaults stay on this device unless you connect a sync provider."),
                     ),
@@ -445,13 +457,13 @@ impl Render for LandingWindow {
                             .child(
                                 div()
                                     .mt_1()
-                                    .text_size(px(34.0))
+                                    .text_size(ui_text_px(&self.settings, 34.0))
                                     .text_color(TEXT)
                                     .child("InkVault"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(ui_text_px(&self.settings, 13.0))
                                     .text_color(TEXT_MUTED)
                                     .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
                             ),
@@ -535,7 +547,7 @@ impl Render for LandingWindow {
                                 .bg(BG_TAB)
                                 .border_1()
                                 .border_color(BORDER)
-                                .text_size(px(11.5))
+                                .text_size(ui_text_px(&self.settings, 11.5))
                                 .text_color(TEXT_MUTED)
                                 .child(notice),
                         )
@@ -605,6 +617,35 @@ impl SettingsSection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontSettingTarget {
+    Interface,
+    Tree,
+    Editor,
+}
+
+impl FontSettingTarget {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Interface => "Interface font",
+            Self::Tree => "File tree font",
+            Self::Editor => "Editor font",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollbarKind {
+    Tree,
+    Editor,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollbarDrag {
+    kind: ScrollbarKind,
+    pointer_delta: f32,
+}
+
 #[derive(Clone, Debug)]
 enum FileOperationKind {
     Rename {
@@ -660,6 +701,7 @@ pub struct WorkspaceWindow {
     search_worker: SearchWorker,
     save_worker: SaveWorker,
     focus_handle: FocusHandle,
+    tree_scroll: ScrollHandle,
     editor_list: ListState,
     editor_list_document: Option<DocumentId>,
     editor_list_revision: Option<Revision>,
@@ -672,7 +714,10 @@ pub struct WorkspaceWindow {
     vault_switcher_open: bool,
     settings_open: bool,
     settings_section: SettingsSection,
+    font_picker: Option<FontSettingTarget>,
+    available_fonts: Vec<String>,
     sidebar_resize_active: bool,
+    scrollbar_drag: Option<ScrollbarDrag>,
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
     pending_file_operation: Option<PendingFileOperation>,
     pending_vault_switch: Option<PendingVaultSwitch>,
@@ -722,6 +767,19 @@ impl WorkspaceWindow {
         .detach();
 
         let last_persisted_session = init.session.clone();
+        let mut available_fonts = cx.text_system().all_font_names();
+        for configured in [
+            app.settings.ui_font_family.clone(),
+            app.settings.tree_font_family.clone(),
+            app.settings.editor_font_family.clone(),
+            UI_FONT_FAMILY.to_owned(),
+        ] {
+            if !available_fonts.iter().any(|name| name == &configured) {
+                available_fonts.push(configured);
+            }
+        }
+        available_fonts.sort_by_key(|name| name.to_lowercase());
+        available_fonts.dedup();
         let mut workspace = Self {
             vault: VaultModel::new(init.root, init.tree, init.lock, init.session),
             app,
@@ -733,6 +791,7 @@ impl WorkspaceWindow {
             search_worker: init.search_worker,
             save_worker: SaveWorker::spawn(64),
             focus_handle,
+            tree_scroll: ScrollHandle::new(),
             editor_list: ListState::new(0, ListAlignment::Top, px(720.0)),
             editor_list_document: None,
             editor_list_revision: None,
@@ -745,7 +804,10 @@ impl WorkspaceWindow {
             vault_switcher_open: false,
             settings_open: false,
             settings_section: SettingsSection::General,
+            font_picker: None,
+            available_fonts,
             sidebar_resize_active: false,
+            scrollbar_drag: None,
             pending_tab_close: HashMap::new(),
             pending_file_operation: None,
             pending_vault_switch: None,
@@ -1301,7 +1363,9 @@ impl WorkspaceWindow {
             .unwrap_or((document.editor.cursor_offset().0, 0));
         let source = document.editor.source();
         let cursor_offset = clamp_char_boundary(&source, cursor_offset.min(source.len()));
-        let _ = document.editor.set_cursor(SourceOffset(cursor_offset), false);
+        let _ = document
+            .editor
+            .set_cursor(SourceOffset(cursor_offset), false);
         self.editor.reveal_line = source[..cursor_offset]
             .bytes()
             .filter(|byte| *byte == b'\n')
@@ -1377,6 +1441,9 @@ impl WorkspaceWindow {
 
     fn begin_editor_selection(&mut self, line: usize, offset: SourceOffset, extend: bool) {
         self.reset_caret_blink();
+        if self.search.mode == SearchMode::Global {
+            self.search.input_focused = false;
+        }
         self.context_menu = None;
         let Some(document_id) = self.vault.active_document else {
             return;
@@ -1429,6 +1496,10 @@ impl WorkspaceWindow {
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
         if event.keystroke.key == "escape" {
+            if self.font_picker.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.settings_open {
                 self.settings_open = false;
                 cx.notify();
@@ -1449,7 +1520,9 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        if self.search.mode != SearchMode::None {
+        let search_captures_keyboard = self.search.mode == SearchMode::QuickOpen
+            || (self.search.mode == SearchMode::Global && self.search.input_focused);
+        if search_captures_keyboard {
             self.handle_search_key(event);
             cx.notify();
             return;
@@ -1466,7 +1539,7 @@ impl WorkspaceWindow {
             let edited = match key {
                 "backspace" => document.editor.backspace().ok().flatten().is_some(),
                 "delete" => document.editor.delete_forward().ok().flatten().is_some(),
-                "enter" => document.editor.insert("\n").is_ok(),
+                "enter" => document.editor.insert_markdown_newline().is_ok(),
                 "tab" => document.editor.insert("    ").is_ok(),
                 "left" => {
                     moved = document
@@ -1547,6 +1620,7 @@ impl WorkspaceWindow {
 
     fn begin_rename_on(&mut self, file_id: FileId, surface: RenameSurface) {
         self.search.mode = SearchMode::None;
+        self.search.input_focused = false;
         self.context_menu = None;
         self.vault.selected_node = Some(file_id);
         let Some(node) = self.vault.tree.node(file_id).cloned() else {
@@ -1680,12 +1754,15 @@ impl WorkspaceWindow {
             .collect::<Vec<_>>();
 
         if affected_documents.iter().any(|document_id| {
-            self.vault.documents.get(document_id).is_some_and(|document| {
-                matches!(
-                    document.disk.save_state,
-                    SaveState::Conflict { .. } | SaveState::Missing { .. }
-                )
-            })
+            self.vault
+                .documents
+                .get(document_id)
+                .is_some_and(|document| {
+                    matches!(
+                        document.disk.save_state,
+                        SaveState::Conflict { .. } | SaveState::Missing { .. }
+                    )
+                })
         }) {
             self.app.status_message =
                 Some("Resolve missing/conflicted affected notes before the file operation".into());
@@ -1696,9 +1773,10 @@ impl WorkspaceWindow {
         let waiting_for_save = affected_documents
             .into_iter()
             .filter(|document_id| {
-                self.vault.documents.get(document_id).is_some_and(|document| {
-                    !matches!(document.disk.save_state, SaveState::Clean)
-                })
+                self.vault
+                    .documents
+                    .get(document_id)
+                    .is_some_and(|document| !matches!(document.disk.save_state, SaveState::Clean))
             })
             .collect::<HashSet<_>>();
 
@@ -1765,8 +1843,8 @@ impl WorkspaceWindow {
         thread::spawn(move || match kind {
             FileOperationKind::Rename { from, new_stem } => {
                 let result = (|| {
-                    let target = rename(&root, &from, &new_stem)
-                        .map_err(|error| error.to_string())?;
+                    let target =
+                        rename(&root, &from, &new_stem).map_err(|error| error.to_string())?;
                     let to = root
                         .relative_utf8(&target)
                         .map_err(|error| error.to_string())?;
@@ -1803,7 +1881,10 @@ impl WorkspaceWindow {
                     Ok((tree, deltas, to)) => {
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
                         let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                            message: format!("Moved to {}", to.0.parent().unwrap_or(to.0.as_path())),
+                            message: format!(
+                                "Moved to {}",
+                                to.0.parent().unwrap_or(to.0.as_path())
+                            ),
                         });
                     }
                     Err(message) => {
@@ -1894,7 +1975,10 @@ impl WorkspaceWindow {
             self.show_notice("A folder cannot be moved into itself or its descendants");
             return;
         }
-        self.begin_file_operation(FileOperationKind::Move { from: source, destination });
+        self.begin_file_operation(FileOperationKind::Move {
+            from: source,
+            destination,
+        });
     }
 
     fn begin_trash(&mut self, file_id: FileId) {
@@ -1942,7 +2026,12 @@ impl WorkspaceWindow {
     fn handle_search_key(&mut self, event: &KeyDownEvent) {
         match event.keystroke.key.as_str() {
             "escape" => {
-                self.search.mode = SearchMode::None;
+                if self.search.mode == SearchMode::Global {
+                    self.search.input_focused = false;
+                } else {
+                    self.search.mode = SearchMode::None;
+                    self.search.input_focused = false;
+                }
                 return;
             }
             "up" => {
@@ -2030,6 +2119,7 @@ impl WorkspaceWindow {
         if let Some(file_id) = file_id {
             self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
             self.search.mode = SearchMode::None;
+            self.search.input_focused = false;
         }
     }
 
@@ -2219,18 +2309,12 @@ impl WorkspaceWindow {
                         };
                         self.editor.dirty_since.insert(document_id, Instant::now());
                         flush_latest = self.pending_tab_close.contains_key(&document_id)
-                            || self
-                                .pending_file_operation
-                                .as_ref()
-                                .is_some_and(|pending| {
-                                    pending.waiting_for_save.contains(&document_id)
-                                })
-                            || self
-                                .pending_vault_switch
-                                .as_ref()
-                                .is_some_and(|pending| {
-                                    pending.waiting_for_save.contains(&document_id)
-                                });
+                            || self.pending_file_operation.as_ref().is_some_and(|pending| {
+                                pending.waiting_for_save.contains(&document_id)
+                            })
+                            || self.pending_vault_switch.as_ref().is_some_and(|pending| {
+                                pending.waiting_for_save.contains(&document_id)
+                            });
                     }
                 }
                 if clean {
@@ -2378,11 +2462,7 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn advance_pending_vault_switch(
-        &mut self,
-        document_id: DocumentId,
-        cx: &mut Context<Self>,
-    ) {
+    fn advance_pending_vault_switch(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
         let ready = if let Some(pending) = self.pending_vault_switch.as_mut() {
             pending.waiting_for_save.remove(&document_id);
             pending.waiting_for_save.is_empty()
@@ -2427,37 +2507,27 @@ impl WorkspaceWindow {
                 let Some(workspace_handle) = window_handle.downcast::<WorkspaceWindow>() else {
                     return;
                 };
-                let can_replace = workspace_handle
-                    .update(cx, |workspace, _, _| {
-                        workspace
-                            .vault
-                            .documents
-                            .values()
-                            .all(|document| matches!(document.disk.save_state, SaveState::Clean))
-                    })
-                    .unwrap_or(false);
+                let can_replace =
+                    workspace_handle
+                        .update(cx, |workspace, _, _| {
+                            workspace.vault.documents.values().all(|document| {
+                                matches!(document.disk.save_state, SaveState::Clean)
+                            })
+                        })
+                        .unwrap_or(false);
                 if !can_replace {
                     drop(init);
                     let _ = workspace_handle.update(cx, move |workspace, window, cx| {
                         workspace.show_notice(
                             "New edits arrived while opening the next vault; saving them first…",
                         );
-                        workspace.request_vault_switch(
-                            retry_path,
-                            window.window_handle(),
-                            cx,
-                        );
+                        workspace.request_vault_switch(retry_path, window.window_handle(), cx);
                     });
                     return;
                 }
                 let replaced = window_handle.update(cx, move |_, window, app| {
                     window.replace_root(app, move |window, cx| {
-                        WorkspaceWindow::new(
-                            init,
-                            AppModel::new(settings, diagnostics),
-                            window,
-                            cx,
-                        )
+                        WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx)
                     });
                 });
                 if let Err(error) = replaced {
@@ -2564,12 +2634,14 @@ impl WorkspaceWindow {
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.vault_switcher_open = false;
         self.context_menu = None;
+        self.font_picker = None;
         self.settings_open = true;
         cx.notify();
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         if self.settings_open {
+            self.font_picker = None;
             self.settings_open = false;
             cx.notify();
         }
@@ -2600,6 +2672,154 @@ impl WorkspaceWindow {
         self.persist_app_settings();
         cx.notify();
     }
+
+    fn scrollbar_metrics(&self, kind: ScrollbarKind) -> Option<(f32, f32, f32, f32)> {
+        let (origin_y, viewport_height, max_scroll, current_scroll) = match kind {
+            ScrollbarKind::Tree => {
+                let bounds = self.tree_scroll.bounds();
+                (
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.height),
+                    f32::from(self.tree_scroll.max_offset().height).abs(),
+                    f32::from(self.tree_scroll.offset().y).abs(),
+                )
+            }
+            ScrollbarKind::Editor => {
+                let bounds = self.editor_list.viewport_bounds();
+                (
+                    f32::from(bounds.origin.y),
+                    f32::from(bounds.size.height),
+                    f32::from(self.editor_list.max_offset_for_scrollbar().height).abs(),
+                    f32::from(self.editor_list.scroll_px_offset_for_scrollbar().y).abs(),
+                )
+            }
+        };
+        if viewport_height <= 0.5 || max_scroll <= 0.5 {
+            return None;
+        }
+        Some((
+            origin_y,
+            viewport_height,
+            max_scroll,
+            current_scroll.min(max_scroll),
+        ))
+    }
+
+    fn begin_scrollbar_drag(
+        &mut self,
+        kind: ScrollbarKind,
+        pointer_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((origin_y, viewport_height, max_scroll, current_scroll)) =
+            self.scrollbar_metrics(kind)
+        else {
+            return;
+        };
+        let Some((thumb_top, _)) =
+            vertical_scrollbar_geometry(viewport_height, max_scroll, current_scroll)
+        else {
+            return;
+        };
+        if kind == ScrollbarKind::Editor {
+            self.editor_list.scrollbar_drag_started();
+        }
+        self.scrollbar_drag = Some(ScrollbarDrag {
+            kind,
+            pointer_delta: pointer_y - origin_y - thumb_top,
+        });
+        cx.notify();
+    }
+
+    fn update_scrollbar_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_scrollbar_drag(cx);
+            return;
+        }
+        let Some((origin_y, viewport_height, max_scroll, current_scroll)) =
+            self.scrollbar_metrics(drag.kind)
+        else {
+            return;
+        };
+        let Some((_, thumb_height)) =
+            vertical_scrollbar_geometry(viewport_height, max_scroll, current_scroll)
+        else {
+            return;
+        };
+        let travel = (viewport_height - thumb_height).max(0.0);
+        if travel <= 0.0 {
+            return;
+        }
+        let thumb_top =
+            (f32::from(event.position.y) - origin_y - drag.pointer_delta).clamp(0.0, travel);
+        let offset = max_scroll * (thumb_top / travel);
+        match drag.kind {
+            ScrollbarKind::Tree => {
+                self.tree_scroll
+                    .set_offset(Point::new(self.tree_scroll.offset().x, px(-offset)));
+            }
+            ScrollbarKind::Editor => {
+                self.editor_list
+                    .set_offset_from_scrollbar(Point::new(px(0.0), px(-offset)));
+            }
+        }
+        cx.notify();
+    }
+
+    fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.scrollbar_drag.take() else {
+            return;
+        };
+        if drag.kind == ScrollbarKind::Editor {
+            self.editor_list.scrollbar_drag_ended();
+        }
+        cx.notify();
+    }
+
+    fn render_scrollbar(
+        &self,
+        kind: ScrollbarKind,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = match kind {
+            ScrollbarKind::Tree => "tree-scrollbar-thumb",
+            ScrollbarKind::Editor => "editor-scrollbar-thumb",
+        };
+        let Some((_origin_y, viewport_height, max_scroll, current_scroll)) =
+            self.scrollbar_metrics(kind)
+        else {
+            return div().id(id);
+        };
+        let Some((thumb_top, thumb_height)) =
+            vertical_scrollbar_geometry(viewport_height, max_scroll, current_scroll)
+        else {
+            return div().id(id);
+        };
+        let weak = cx.weak_entity();
+        div()
+            .id(id)
+            .absolute()
+            .top(px(thumb_top + SCROLLBAR_INSET))
+            .right(px(SCROLLBAR_INSET))
+            .w(px(SCROLLBAR_WIDTH))
+            .h(px(
+                (thumb_height - SCROLLBAR_INSET * 2.0).max(SCROLLBAR_WIDTH)
+            ))
+            .rounded_full()
+            .bg(SCROLLBAR_THUMB)
+            .cursor(CursorStyle::ResizeUpDown)
+            .hover(|style| style.bg(TEXT_MUTED))
+            .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+                app.stop_propagation();
+                let pointer_y = f32::from(event.position.y);
+                let _ = weak.update(app, |this, cx| {
+                    this.begin_scrollbar_drag(kind, pointer_y, cx);
+                });
+            })
+    }
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
         if self.rename_edit.is_some() && !self.commit_rename() {
@@ -2608,6 +2828,7 @@ impl WorkspaceWindow {
             return;
         }
         self.search.mode = SearchMode::QuickOpen;
+        self.search.input_focused = true;
         self.search.query.clear();
         self.search.selected = 0;
         self.search.quick_results = self.vault.quick_open.query("", 100);
@@ -2625,6 +2846,7 @@ impl WorkspaceWindow {
         self.app.settings.sidebar_visible = true;
         self.persist_app_settings();
         self.search.mode = SearchMode::Global;
+        self.search.input_focused = true;
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
         window.focus(&self.focus_handle);
@@ -2647,6 +2869,105 @@ impl WorkspaceWindow {
     fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
         self.edit_history(false);
         cx.notify();
+    }
+
+    fn formatting_targets_editor(&self) -> bool {
+        self.rename_edit.is_none()
+            && !self.settings_open
+            && self.search.mode != SearchMode::QuickOpen
+            && !(self.search.mode == SearchMode::Global && self.search.input_focused)
+    }
+
+    fn apply_markdown_wrap(&mut self, marker: &str, cx: &mut Context<Self>) {
+        if !self.formatting_targets_editor() {
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let edited = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| {
+                let edited = document.editor.toggle_markdown_wrap(marker).is_ok();
+                if edited {
+                    document.mark_edited();
+                }
+                edited
+            });
+        if edited {
+            self.editor.dirty_since.insert(document_id, Instant::now());
+            self.app.status_message = None;
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
+            cx.notify();
+        }
+    }
+
+    fn apply_markdown_heading(&mut self, level: usize, cx: &mut Context<Self>) {
+        if !self.formatting_targets_editor() {
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let edited = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| {
+                let edited = document.editor.toggle_markdown_heading(level).is_ok();
+                if edited {
+                    document.mark_edited();
+                }
+                edited
+            });
+        if edited {
+            self.editor.dirty_since.insert(document_id, Instant::now());
+            self.app.status_message = None;
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_bold(&mut self, _: &ToggleBold, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_markdown_wrap("**", cx);
+    }
+
+    fn on_toggle_italic(&mut self, _: &ToggleItalic, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_markdown_wrap("*", cx);
+    }
+
+    fn on_toggle_strikethrough(
+        &mut self,
+        _: &ToggleStrikethrough,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_markdown_wrap("~~", cx);
+    }
+
+    fn on_toggle_inline_code(
+        &mut self,
+        _: &ToggleInlineCode,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_markdown_wrap("`", cx);
+    }
+
+    fn on_toggle_heading_1(&mut self, _: &ToggleHeading1, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_markdown_heading(1, cx);
+    }
+
+    fn on_toggle_heading_2(&mut self, _: &ToggleHeading2, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_markdown_heading(2, cx);
+    }
+
+    fn on_toggle_heading_3(&mut self, _: &ToggleHeading3, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_markdown_heading(3, cx);
     }
     fn copy_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.vault.active_document else {
@@ -2796,7 +3117,8 @@ impl WorkspaceWindow {
                         Some("Close requested; waiting for durable save".into());
                 } else {
                     self.pending_tab_close.remove(&document_id);
-                    self.app.status_message = Some("Could not queue durable save; tab remains open".into());
+                    self.app.status_message =
+                        Some("Could not queue durable save; tab remains open".into());
                 }
                 cx.notify();
                 return;
@@ -3075,7 +3397,8 @@ impl WorkspaceWindow {
                 }
                 Ok((_snapshot, Err(message))) => {
                     tracing::warn!(%message, "failed to persist vault session");
-                    self.app.status_message = Some(format!("Session state could not be saved: {message}"));
+                    self.app.status_message =
+                        Some(format!("Session state could not be saved: {message}"));
                     if self.session_dirty_since.is_none() {
                         self.session_dirty_since = Some(Instant::now());
                     }
@@ -3105,20 +3428,30 @@ impl WorkspaceWindow {
             let snapshot = self.vault.session.clone();
             self.session_dirty_since = None;
             self.session_write_thread = Some(thread::spawn(move || {
-                let result = save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string());
+                let result =
+                    save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string());
                 (snapshot, result)
             }));
         }
         changed
     }
 
-    fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let rows = visible_rows(&self.vault.tree, &self.vault.expanded, self.vault.tree_sort);
         let weak = cx.weak_entity();
+        let tree_scroll_weak = weak.clone();
+        let tree_font_family = self.app.settings.tree_font_family.clone();
+        let tree_font_size = self.app.settings.tree_font_size;
         let mut tree = div()
             .id("file-tree-scroll")
             .flex_1()
+            .min_h(px(0.0))
+            .h_full()
             .overflow_y_scroll()
+            .track_scroll(&self.tree_scroll)
+            .on_scroll_wheel(move |_, _, app| {
+                let _ = tree_scroll_weak.update(app, |_, cx| cx.notify());
+            })
             .py_2();
         for row in rows {
             let id = row.node.id;
@@ -3220,7 +3553,8 @@ impl WorkspaceWindow {
                 .gap_1()
                 .pl(px(left))
                 .pr_2()
-                .text_size(px(13.5))
+                .font_family(tree_font_family.clone())
+                .text_size(px(tree_font_size))
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
@@ -3256,7 +3590,14 @@ impl WorkspaceWindow {
                 });
             tree = tree.child(line);
         }
-        tree
+        let scrollbar = self.render_scrollbar(ScrollbarKind::Tree, cx);
+        div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .h_full()
+            .child(tree)
+            .child(scrollbar)
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -3319,7 +3660,7 @@ impl WorkspaceWindow {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_size(px(11.5))
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
                     .text_color(TEXT_MUTED)
                     .child(
                         div()
@@ -3343,7 +3684,11 @@ impl WorkspaceWindow {
                                     .whitespace_nowrap()
                                     .child(vault_name),
                             )
-                            .child(div().text_size(px(12.0)).child("⌃")),
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.app.settings, 12.0))
+                                    .child("⌃"),
+                            ),
                     )
                     .child(
                         div()
@@ -3440,7 +3785,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(15.0))
+            .text_size(ui_text_px(&self.app.settings, 15.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
@@ -3456,7 +3801,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(15.0))
+            .text_size(ui_text_px(&self.app.settings, 15.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
@@ -3472,7 +3817,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(15.0))
+            .text_size(ui_text_px(&self.app.settings, 15.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
@@ -3496,7 +3841,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(14.0))
+            .text_size(ui_text_px(&self.app.settings, 14.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
@@ -3520,7 +3865,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(14.0))
+            .text_size(ui_text_px(&self.app.settings, 14.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
@@ -3540,7 +3885,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(14.0))
+            .text_size(ui_text_px(&self.app.settings, 14.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
@@ -3556,7 +3901,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(14.0))
+            .text_size(ui_text_px(&self.app.settings, 14.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
@@ -3604,7 +3949,7 @@ impl WorkspaceWindow {
                         .min_w(px(0.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(13.5))
+                        .text_size(ui_text_px(&self.app.settings, 13.5))
                         .text_color(TEXT)
                         .child(result_file_name(&hit.relative_path).to_owned()),
                 )
@@ -3614,7 +3959,7 @@ impl WorkspaceWindow {
                         .min_w(px(0.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_size(px(12.0))
+                        .text_size(ui_text_px(&self.app.settings, 12.0))
                         .text_color(TEXT_MUTED)
                         .child(snippet),
                 );
@@ -3637,6 +3982,7 @@ impl WorkspaceWindow {
                     this.search.pending_jump = Some(pending.clone());
                     this.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
                     this.search.mode = SearchMode::None;
+                    this.search.input_focused = false;
                     cx.notify();
                 }
             }));
@@ -3657,7 +4003,7 @@ impl WorkspaceWindow {
                     .gap_1()
                     .border_b_1()
                     .border_color(BORDER)
-                    .text_size(px(13.0))
+                    .text_size(ui_text_px(&self.app.settings, 13.0))
                     .text_color(TEXT)
                     .child(
                         div()
@@ -3672,6 +4018,7 @@ impl WorkspaceWindow {
                             .hover(|style| style.bg(BG_HOVER))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.search.mode = SearchMode::None;
+                                this.search.input_focused = false;
                                 this.search.pending_jump = None;
                                 this.reset_caret_blink();
                                 window.focus(&this.focus_handle);
@@ -3681,14 +4028,32 @@ impl WorkspaceWindow {
                     )
                     .child(
                         div()
+                            .id("global-search-input")
                             .flex_1()
                             .min_w(px(0.0))
+                            .h(px(30.0))
+                            .px_2()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .cursor(CursorStyle::IBeam)
+                            .when(self.search.input_focused, |input| input.bg(BG_SELECTED))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.search.input_focused = true;
+                                this.reset_caret_blink();
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }))
                             .child(format!(
                                 "Search: {}{}",
                                 self.search.query,
-                                if self.caret_visible { "▏" } else { " " }
+                                if self.search.input_focused && self.caret_visible {
+                                    "▏"
+                                } else {
+                                    " "
+                                }
                             )),
                     ),
             )
@@ -3734,7 +4099,7 @@ impl WorkspaceWindow {
                     .px_3()
                     .flex()
                     .items_center()
-                    .text_size(px(13.0))
+                    .text_size(ui_text_px(&self.app.settings, 13.0))
                     .text_color(TEXT_MUTED)
                     .child("No open flow"),
             );
@@ -3814,7 +4179,7 @@ impl WorkspaceWindow {
                     .items_center()
                     .border_r_1()
                     .border_color(BORDER)
-                    .text_size(px(13.0))
+                    .text_size(ui_text_px(&self.app.settings, 13.0))
                     .text_color(if active { TEXT } else { TEXT_MUTED })
                     .bg(if active { BG_ROOT } else { BG_TAB_INACTIVE })
                     .child(select)
@@ -3860,7 +4225,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(12.5))
+            .text_size(ui_text_px(&self.app.settings, 12.5))
             .text_color(TEXT_CHROME);
 
         if let Some((file_id, _)) = active {
@@ -4043,7 +4408,7 @@ impl WorkspaceWindow {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(14.0))
+                .text_size(ui_text_px(&self.app.settings, 14.0))
                 .text_color(TEXT_MUTED)
                 .child("Open a Markdown note from the file tree or press Cmd/Ctrl+P");
         };
@@ -4077,12 +4442,14 @@ impl WorkspaceWindow {
         }
 
         let weak = cx.weak_entity();
+        let editor_scroll_weak = weak.clone();
         let focus_handle = self.focus_handle.clone();
         let map_for_list = map.clone();
         let source_for_list = Arc::new(source);
         let block_count = map.blocks.len();
         let caret_visible = self.caret_visible;
         let editor_font_size = self.app.settings.font_size;
+        let editor_font_family = self.app.settings.editor_font_family.clone();
         let editor_list = list(self.editor_list.clone(), move |index, _window, _app| {
             let block = map_for_list.blocks[index].clone();
             let line_index = block.line_index;
@@ -4102,6 +4469,7 @@ impl WorkspaceWindow {
                 round_bottom,
                 copy_text,
                 editor_font_size,
+                editor_font_family.clone(),
                 weak.clone(),
             );
 
@@ -4166,6 +4534,9 @@ impl WorkspaceWindow {
                                 cx.notify();
                                 return;
                             }
+                            if this.search.mode == SearchMode::Global {
+                                this.search.input_focused = false;
+                            }
                             this.open_context_menu(ContextMenuTarget::Editor, event.position);
                             cx.notify();
                         });
@@ -4174,6 +4545,7 @@ impl WorkspaceWindow {
                 .into_any_element()
         });
 
+        let editor_scrollbar = self.render_scrollbar(ScrollbarKind::Editor, cx);
         let mut body = div()
             .relative()
             .flex_1()
@@ -4181,7 +4553,27 @@ impl WorkspaceWindow {
             .w_full()
             .bg(BG_ROOT)
             .cursor(CursorStyle::IBeam)
-            .child(editor_list.w_full().h_full());
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.search.mode == SearchMode::Global && this.search.input_focused {
+                        this.search.input_focused = false;
+                        this.reset_caret_blink();
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .id("editor-scroll-surface")
+                    .size_full()
+                    .on_scroll_wheel(move |_, _, app| {
+                        let _ = editor_scroll_weak.update(app, |_, cx| cx.notify());
+                    })
+                    .child(editor_list.w_full().h_full()),
+            )
+            .child(editor_scrollbar);
         if self.editor.scrolled_from_top {
             body = body.child(
                 div()
@@ -4226,7 +4618,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .gap_3()
-            .text_size(px(13.0))
+            .text_size(ui_text_px(&self.app.settings, 13.0))
             .text_color(gpui::rgb(0xffd5df))
             .child(div().flex_1().child(CONFLICT_COPY))
             .child(
@@ -4311,7 +4703,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_between()
-            .text_size(px(10.5))
+            .text_size(ui_text_px(&self.app.settings, 10.5))
             .text_color(TEXT_MUTED)
             .child(
                 self.app
@@ -4351,13 +4743,13 @@ impl WorkspaceWindow {
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(12.5))
+                .text_size(ui_text_px(&self.app.settings, 12.5))
                 .text_color(TEXT)
                 .child(item.file_name.clone())
                 .child(
                     div()
                         .text_color(TEXT_MUTED)
-                        .text_size(px(10.5))
+                        .text_size(ui_text_px(&self.app.settings, 10.5))
                         .child(item.relative_path.0.to_string()),
                 );
             if selected {
@@ -4370,7 +4762,11 @@ impl WorkspaceWindow {
             .top(px(0.0))
             .left(px(0.0))
             .right(px(0.0))
-            .bottom(px(if self.app.settings.show_status_bar { 24.0 } else { 0.0 }))
+            .bottom(px(if self.app.settings.show_status_bar {
+                24.0
+            } else {
+                0.0
+            }))
             .flex()
             .justify_center()
             .items_start()
@@ -4393,7 +4789,7 @@ impl WorkspaceWindow {
                             .items_center()
                             .border_b_1()
                             .border_color(BORDER)
-                            .text_size(px(14.0))
+                            .text_size(ui_text_px(&self.app.settings, 14.0))
                             .text_color(TEXT)
                             .child(format!(
                                 "› {}{}",
@@ -4410,7 +4806,11 @@ impl WorkspaceWindow {
             return div().id("vault-switcher-empty");
         }
         let current = self.vault.root.native.clone();
-        let width = self.app.settings.sidebar_width.clamp(240.0, SIDEBAR_MAX_WIDTH);
+        let width = self
+            .app
+            .settings
+            .sidebar_width
+            .clamp(240.0, SIDEBAR_MAX_WIDTH);
         let mut entries = div().flex().flex_col().gap_1();
         for (index, path) in self.app.settings.recent_vaults.iter().cloned().enumerate() {
             let name = path
@@ -4435,7 +4835,7 @@ impl WorkspaceWindow {
                     div()
                         .w(px(16.0))
                         .flex_none()
-                        .text_size(px(11.0))
+                        .text_size(ui_text_px(&self.app.settings, 11.0))
                         .text_color(TEXT_MUTED)
                         .child(if active { "✓" } else { "" }),
                 )
@@ -4451,7 +4851,7 @@ impl WorkspaceWindow {
                                 .w_full()
                                 .min_w(px(0.0))
                                 .overflow_hidden()
-                                .text_size(px(12.5))
+                                .text_size(ui_text_px(&self.app.settings, 12.5))
                                 .text_color(if active { TEXT } else { TEXT_CHROME })
                                 .whitespace_nowrap()
                                 .child(name),
@@ -4461,7 +4861,7 @@ impl WorkspaceWindow {
                                 .w_full()
                                 .min_w(px(0.0))
                                 .overflow_hidden()
-                                .text_size(px(9.5))
+                                .text_size(ui_text_px(&self.app.settings, 9.5))
                                 .text_color(TEXT_MUTED)
                                 .whitespace_nowrap()
                                 .child(path_text),
@@ -4479,7 +4879,7 @@ impl WorkspaceWindow {
                 div()
                     .px_3()
                     .py_3()
-                    .text_size(px(11.0))
+                    .text_size(ui_text_px(&self.app.settings, 11.0))
                     .text_color(TEXT_MUTED)
                     .child("No recent vaults yet"),
             );
@@ -4489,7 +4889,11 @@ impl WorkspaceWindow {
             .id("vault-switcher")
             .absolute()
             .left(px(RAIL_WIDTH + 6.0))
-            .bottom(px(if self.app.settings.show_status_bar { 64.0 } else { 40.0 }))
+            .bottom(px(if self.app.settings.show_status_bar {
+                64.0
+            } else {
+                40.0
+            }))
             .w(px(width))
             .max_h(px(430.0))
             .p_1()
@@ -4510,7 +4914,7 @@ impl WorkspaceWindow {
                     .px_3()
                     .pt_2()
                     .pb_1()
-                    .text_size(px(10.0))
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
                     .text_color(TEXT_MUTED)
                     .child("VAULTS"),
             )
@@ -4533,17 +4937,218 @@ impl WorkspaceWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(px(11.5))
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
                     .text_color(TEXT_CHROME)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_vault_manager(window, cx)
-                    }))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_vault_manager(window, cx)),
+                    )
                     .child(icons::icon(icons::FOLDER, 15.0, TEXT_MUTED))
                     .child("Управление хранилищем…"),
             )
     }
 
+    fn font_family_for_target(&self, target: FontSettingTarget) -> &str {
+        match target {
+            FontSettingTarget::Interface => &self.app.settings.ui_font_family,
+            FontSettingTarget::Tree => &self.app.settings.tree_font_family,
+            FontSettingTarget::Editor => &self.app.settings.editor_font_family,
+        }
+    }
+
+    fn adjust_font_size(&mut self, target: FontSettingTarget, delta: f32, cx: &mut Context<Self>) {
+        match target {
+            FontSettingTarget::Interface => {
+                self.app.settings.ui_font_size =
+                    (self.app.settings.ui_font_size + delta).clamp(10.0, 22.0);
+            }
+            FontSettingTarget::Tree => {
+                self.app.settings.tree_font_size =
+                    (self.app.settings.tree_font_size + delta).clamp(10.0, 22.0);
+            }
+            FontSettingTarget::Editor => {
+                self.app.settings.font_size =
+                    (self.app.settings.font_size + delta).clamp(12.0, 28.0);
+            }
+        }
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn set_font_family(
+        &mut self,
+        target: FontSettingTarget,
+        family: String,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            FontSettingTarget::Interface => self.app.settings.ui_font_family = family,
+            FontSettingTarget::Tree => self.app.settings.tree_font_family = family,
+            FontSettingTarget::Editor => self.app.settings.editor_font_family = family,
+        }
+        self.font_picker = None;
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn settings_font_button(
+        &self,
+        target: FontSettingTarget,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let family = self.font_family_for_target(target).to_owned();
+        div()
+            .id(SharedString::from(format!(
+                "settings-font-picker-{target:?}"
+            )))
+            .h(px(34.0))
+            .w(px(210.0))
+            .min_w(px(0.0))
+            .px_3()
+            .rounded_md()
+            .bg(BG_SELECTED)
+            .border_1()
+            .border_color(BORDER)
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .text_size(ui_text_px(&self.app.settings, 11.5))
+            .text_color(TEXT)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.font_picker = Some(target);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font_family(family.clone())
+                    .child(family),
+            )
+            .child("⌄")
+    }
+
+    fn render_font_picker(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let Some(target) = self.font_picker else {
+            return div().id("font-picker-empty");
+        };
+        let selected = self.font_family_for_target(target).to_owned();
+        let fonts = self.available_fonts.clone();
+        let mut rows = div()
+            .id("font-picker-scroll")
+            .max_h(px(440.0))
+            .overflow_y_scroll()
+            .py_1();
+        for (index, family) in fonts.into_iter().enumerate() {
+            let active = family == selected;
+            let choice = family.clone();
+            let mut row = div()
+                .id(SharedString::from(format!("font-choice-{index}")))
+                .h(px(36.0))
+                .mx_1()
+                .px_3()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_font_family(target, choice.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .flex_none()
+                        .text_size(ui_text_px(&self.app.settings, 11.0))
+                        .text_color(TEXT_MUTED)
+                        .child(if active { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .font_family(family.clone())
+                        .text_size(ui_text_px(&self.app.settings, 12.5))
+                        .text_color(TEXT_CHROME)
+                        .child(family),
+                );
+            if active {
+                row = row.bg(BG_SELECTED);
+            }
+            rows = rows.child(row);
+        }
+
+        div()
+            .id("font-picker-overlay")
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .bg(gpui::rgba(0x00000055))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(430.0))
+                    .max_h(px(540.0))
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(48.0))
+                            .flex_none()
+                            .px_4()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.app.settings, 13.0))
+                                    .text_color(TEXT)
+                                    .child(target.title()),
+                            )
+                            .child(
+                                div()
+                                    .id("font-picker-close")
+                                    .size(px(28.0))
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.font_picker = None;
+                                        cx.notify();
+                                    }))
+                                    .child(icons::icon(icons::CLOSE, 14.0, TEXT_MUTED)),
+                            ),
+                    )
+                    .child(rows),
+            )
+    }
+
     fn settings_button(
+        settings: &AppSettings,
         label: &'static str,
         id: &'static str,
         listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -4561,7 +5166,7 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(11.5))
+            .text_size(ui_text_px(settings, 11.5))
             .text_color(TEXT)
             .on_click(listener)
             .child(label)
@@ -4582,9 +5187,10 @@ impl WorkspaceWindow {
             .hover(|style| style.bg(BG_HOVER))
             .flex()
             .items_center()
-            .text_size(px(12.5))
+            .text_size(ui_text_px(&self.app.settings, 12.5))
             .text_color(if active { TEXT } else { TEXT_CHROME })
             .on_click(cx.listener(move |this, _, _, cx| {
+                this.font_picker = None;
                 this.settings_section = section;
                 cx.notify();
             }));
@@ -4594,7 +5200,11 @@ impl WorkspaceWindow {
         row.child(section.title())
     }
 
-    fn settings_row(label: &'static str, description: &'static str) -> gpui::Div {
+    fn settings_row(
+        settings: &AppSettings,
+        label: &'static str,
+        description: &'static str,
+    ) -> gpui::Div {
         div()
             .min_h(px(78.0))
             .py_3()
@@ -4608,11 +5218,16 @@ impl WorkspaceWindow {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_size(px(12.5)).text_color(TEXT).child(label))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .line_height(px(15.0))
+                            .text_size(ui_text_px(settings, 12.5))
+                            .text_color(TEXT)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(settings, 10.5))
+                            .line_height(ui_text_px(settings, 15.0))
                             .text_color(TEXT_MUTED)
                             .child(description),
                     ),
@@ -4621,17 +5236,12 @@ impl WorkspaceWindow {
 
     fn render_settings_content(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let section = self.settings_section;
-        let mut content = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .text_size(px(20.0))
-                    .text_color(TEXT)
-                    .child(section.title()),
-            );
+        let mut content = div().w_full().flex().flex_col().gap_4().child(
+            div()
+                .text_size(ui_text_px(&self.app.settings, 20.0))
+                .text_color(TEXT)
+                .child(section.title()),
+        );
 
         match section {
             SettingsSection::General => {
@@ -4644,7 +5254,7 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .px_5()
                     .child(
-                        Self::settings_row("Version", "InkVault desktop application build.")
+                        Self::settings_row(&self.app.settings, "Version", "InkVault desktop application build.")
                             .child(
                                 div()
                                     .flex()
@@ -4652,11 +5262,12 @@ impl WorkspaceWindow {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(ui_text_px(&self.app.settings, 11.5))
                                             .text_color(TEXT_MUTED)
                                             .child(version),
                                     )
                                     .child(Self::settings_button(
+                                        &self.app.settings,
                                         "Check for updates",
                                         "settings-check-updates",
                                         cx.listener(|this, _, _, cx| {
@@ -4669,6 +5280,7 @@ impl WorkspaceWindow {
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::settings_row(
+                                &self.app.settings,
                             "Automatic updates",
                             "The updater is a planned integration. This control is intentionally a mock for now.",
                         )
@@ -4689,7 +5301,7 @@ impl WorkspaceWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::settings_row("Language", "Interface language selection will be connected later.")
+                        Self::settings_row(&self.app.settings, "Language", "Interface language selection will be connected later.")
                             .child(
                                 div()
                                     .id("settings-language-mock")
@@ -4715,7 +5327,7 @@ impl WorkspaceWindow {
                     );
                 content = content.child(card).child(
                     div()
-                        .text_size(px(15.0))
+                        .text_size(ui_text_px(&self.app.settings, 15.0))
                         .text_color(TEXT)
                         .mt_2()
                         .child("Account"),
@@ -4729,10 +5341,12 @@ impl WorkspaceWindow {
                         .px_5()
                         .child(
                             Self::settings_row(
+                                &self.app.settings,
                                 "Your account",
                                 "Sync and account services are not connected in this local-first milestone.",
                             )
                             .child(Self::settings_button(
+                                        &self.app.settings,
                                 "Sign in",
                                 "settings-sign-in",
                                 cx.listener(|this, _, _, cx| {
@@ -4754,6 +5368,7 @@ impl WorkspaceWindow {
                         .px_5()
                         .child(
                             Self::settings_row(
+                                &self.app.settings,
                                 "Color scheme",
                                 "The current native dark theme is active. Light/system themes remain planned.",
                             )
@@ -4776,6 +5391,10 @@ impl WorkspaceWindow {
                 let sidebar_on = self.app.sidebar_visible;
                 let status_on = self.app.settings.show_status_bar;
                 let width_label = format!("{:.0} px", self.app.settings.sidebar_width);
+                let ui_size_label = format!("{:.0} px", self.app.settings.ui_font_size);
+                let tree_size_label = format!("{:.1} px", self.app.settings.tree_font_size);
+                let ui_font_button = self.settings_font_button(FontSettingTarget::Interface, cx);
+                let tree_font_button = self.settings_font_button(FontSettingTarget::Tree, cx);
                 content = content.child(
                     div()
                         .w_full()
@@ -4786,10 +5405,106 @@ impl WorkspaceWindow {
                         .px_5()
                         .child(
                             Self::settings_row(
+                                &self.app.settings,
+                                "Interface font",
+                                "Uses fonts installed on this system for application chrome and controls.",
+                            )
+                            .child(ui_font_button),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Interface font size",
+                                "Changes the base size used by workspace chrome independently from the editor and file tree.",
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Self::settings_button(
+                                        &self.app.settings,
+                                        "−",
+                                        "settings-ui-font-smaller",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_size(FontSettingTarget::Interface, -1.0, cx);
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(58.0))
+                                            .text_center()
+                                            .text_size(ui_text_px(&self.app.settings, 11.5))
+                                            .text_color(TEXT_MUTED)
+                                            .child(ui_size_label),
+                                    )
+                                    .child(Self::settings_button(
+                                        &self.app.settings,
+                                        "+",
+                                        "settings-ui-font-larger",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_size(FontSettingTarget::Interface, 1.0, cx);
+                                        }),
+                                    )),
+                            ),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "File tree font",
+                                "Uses an installed font independently from the rest of the interface.",
+                            )
+                            .child(tree_font_button),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "File tree font size",
+                                "Changes only file and folder rows, preserving editor typography.",
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Self::settings_button(
+                                        &self.app.settings,
+                                        "−",
+                                        "settings-tree-font-smaller",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_size(FontSettingTarget::Tree, -0.5, cx);
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(58.0))
+                                            .text_center()
+                                            .text_size(ui_text_px(&self.app.settings, 11.5))
+                                            .text_color(TEXT_MUTED)
+                                            .child(tree_size_label),
+                                    )
+                                    .child(Self::settings_button(
+                                        &self.app.settings,
+                                        "+",
+                                        "settings-tree-font-larger",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.adjust_font_size(FontSettingTarget::Tree, 0.5, cx);
+                                        }),
+                                    )),
+                            ),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
                                 "Show file sidebar",
                                 "Keeps the file rail and tree available in the workspace.",
                             )
                             .child(Self::settings_button(
+                                        &self.app.settings,
                                 if sidebar_on { "Hide" } else { "Show" },
                                 "settings-sidebar-visible",
                                 cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
@@ -4798,6 +5513,7 @@ impl WorkspaceWindow {
                         .child(div().h(px(1.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
+                                &self.app.settings,
                                 "Sidebar width",
                                 "Drag the divider in the workspace, or reset to the handbook default.",
                             )
@@ -4808,11 +5524,12 @@ impl WorkspaceWindow {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(ui_text_px(&self.app.settings, 11.5))
                                             .text_color(TEXT_MUTED)
                                             .child(width_label),
                                     )
                                     .child(Self::settings_button(
+                                        &self.app.settings,
                                         "Reset",
                                         "settings-sidebar-reset",
                                         cx.listener(|this, _, _, cx| {
@@ -4826,10 +5543,12 @@ impl WorkspaceWindow {
                         .child(div().h(px(1.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
+                                &self.app.settings,
                                 "Status bar",
                                 "Show save/index state and document statistics at the bottom of the editor.",
                             )
                             .child(Self::settings_button(
+                                        &self.app.settings,
                                 if status_on { "Hide" } else { "Show" },
                                 "settings-status-visible",
                                 cx.listener(|this, _, _, cx| {
@@ -4843,6 +5562,7 @@ impl WorkspaceWindow {
             }
             SettingsSection::Editor => {
                 let font_label = format!("{:.0} px", self.app.settings.font_size);
+                let editor_font_button = self.settings_font_button(FontSettingTarget::Editor, cx);
                 content = content.child(
                     div()
                         .w_full()
@@ -4853,6 +5573,16 @@ impl WorkspaceWindow {
                         .px_5()
                         .child(
                             Self::settings_row(
+                                &self.app.settings,
+                                "Editor font",
+                                "Choose any font family reported by the operating system text service.",
+                            )
+                            .child(editor_font_button),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
                                 "Editor font size",
                                 "Applies to rendered Markdown text and code without restarting the app.",
                             )
@@ -4862,29 +5592,27 @@ impl WorkspaceWindow {
                                     .items_center()
                                     .gap_2()
                                     .child(Self::settings_button(
+                                        &self.app.settings,
                                         "−",
                                         "settings-font-smaller",
                                         cx.listener(|this, _, _, cx| {
-                                            this.app.settings.font_size = (this.app.settings.font_size - 1.0).clamp(12.0, 24.0);
-                                            this.persist_app_settings();
-                                            cx.notify();
+                                            this.adjust_font_size(FontSettingTarget::Editor, -1.0, cx);
                                         }),
                                     ))
                                     .child(
                                         div()
                                             .w(px(56.0))
                                             .text_center()
-                                            .text_size(px(11.5))
+                                            .text_size(ui_text_px(&self.app.settings, 11.5))
                                             .text_color(TEXT_MUTED)
                                             .child(font_label),
                                     )
                                     .child(Self::settings_button(
+                                        &self.app.settings,
                                         "+",
                                         "settings-font-larger",
                                         cx.listener(|this, _, _, cx| {
-                                            this.app.settings.font_size = (this.app.settings.font_size + 1.0).clamp(12.0, 24.0);
-                                            this.persist_app_settings();
-                                            cx.notify();
+                                            this.adjust_font_size(FontSettingTarget::Editor, 1.0, cx);
                                         }),
                                     )),
                             ),
@@ -4903,10 +5631,12 @@ impl WorkspaceWindow {
                         .px_5()
                         .child(
                             Self::settings_row(
+                                &self.app.settings,
                                 "File tree sort",
                                 "This is the same persisted per-vault sorting mode used by the tree toolbar.",
                             )
                             .child(Self::settings_button(
+                                        &self.app.settings,
                                 sort_label,
                                 "settings-tree-sort",
                                 cx.listener(|this, _, _, cx| {
@@ -4918,7 +5648,9 @@ impl WorkspaceWindow {
                         ),
                 );
             }
-            SettingsSection::Hotkeys | SettingsSection::CorePlugins | SettingsSection::CommunityPlugins => {
+            SettingsSection::Hotkeys
+            | SettingsSection::CorePlugins
+            | SettingsSection::CommunityPlugins => {
                 content = content.child(
                     div()
                         .w_full()
@@ -4927,7 +5659,7 @@ impl WorkspaceWindow {
                         .border_1()
                         .border_color(BORDER)
                         .p_5()
-                        .text_size(px(11.5))
+                        .text_size(ui_text_px(&self.app.settings, 11.5))
                         .line_height(px(17.0))
                         .text_color(TEXT_MUTED)
                         .child("This section is intentionally present as product-shell scaffolding. Its backing subsystem is not part of this iteration and the controls are not presented as functional."),
@@ -4937,14 +5669,12 @@ impl WorkspaceWindow {
         content
     }
 
-    fn render_settings_overlay(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    fn render_settings_overlay(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         if !self.settings_open {
             return div().id("settings-overlay-empty");
         }
         let content = self.render_settings_content(cx);
+        let font_picker = self.render_font_picker(cx);
         let nav = div()
             .w(px(300.0))
             .h_full()
@@ -4969,7 +5699,7 @@ impl WorkspaceWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(px(11.5))
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
                     .text_color(TEXT_MUTED)
                     .child(icons::icon(icons::SEARCH, 15.0, TEXT_MUTED))
                     .child("Search settings…"),
@@ -4978,7 +5708,7 @@ impl WorkspaceWindow {
                 div()
                     .px_2()
                     .py_1()
-                    .text_size(px(10.0))
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
                     .text_color(TEXT_MUTED)
                     .child("SETTINGS"),
             )
@@ -4993,7 +5723,7 @@ impl WorkspaceWindow {
                     .px_2()
                     .pt_4()
                     .pb_1()
-                    .text_size(px(10.0))
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
                     .text_color(TEXT_MUTED)
                     .child("PLUGINS"),
             )
@@ -5042,7 +5772,7 @@ impl WorkspaceWindow {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(ui_text_px(&self.app.settings, 13.0))
                                     .text_color(TEXT_CHROME)
                                     .child(format!("Settings — {}", self.settings_section.title())),
                             )
@@ -5061,30 +5791,27 @@ impl WorkspaceWindow {
                             ),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .flex()
-                            .child(nav)
-                            .child(
-                                div()
-                                    .id("settings-content-scroll")
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .h_full()
-                                    .overflow_y_scroll()
-                                    .px(px(46.0))
-                                    .py(px(38.0))
-                                    .child(content),
-                            ),
+                        div().flex_1().min_h(px(0.0)).flex().child(nav).child(
+                            div()
+                                .id("settings-content-scroll")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h_full()
+                                .overflow_y_scroll()
+                                .px(px(46.0))
+                                .py(px(38.0))
+                                .child(content),
+                        ),
                     ),
             )
+            .child(font_picker)
     }
 
     fn render_context_menu(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let Some(menu) = self.context_menu.clone() else {
             return div().id("context-menu-empty");
         };
+        let ui_font_size = self.app.settings.ui_font_size;
         let item_base = |id: &'static str| {
             div()
                 .id(id)
@@ -5094,7 +5821,7 @@ impl WorkspaceWindow {
                 .rounded_sm()
                 .flex()
                 .items_center()
-                .text_size(px(12.5))
+                .text_size(scaled_ui_text_px(ui_font_size, 12.5))
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
@@ -5122,43 +5849,42 @@ impl WorkspaceWindow {
 
         match menu.target {
             ContextMenuTarget::Editor => {
-                panel =
-                    panel
-                        .child(
-                            item_base("context-cut")
-                                .child("Cut")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.cut_editor_selection(cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            item_base("context-copy")
-                                .child("Copy")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.copy_editor_selection(cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(item_base("context-paste").child("Paste").on_click(
-                            cx.listener(|this, _, _, cx| {
+                panel = panel
+                    .child(item_base("context-cut").child("Cut").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.cut_editor_selection(cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        item_base("context-copy")
+                            .child("Copy")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.copy_editor_selection(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-paste")
+                            .child("Paste")
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.paste_editor_clipboard(cx);
                                 cx.notify();
-                            }),
-                        ))
-                        .child(div().h(px(1.0)).my_1().bg(BORDER))
-                        .child(
-                            item_base("context-select-all")
-                                .child("Select All")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.select_all_editor();
-                                    cx.notify();
-                                })),
-                        );
+                            })),
+                    )
+                    .child(div().h(px(1.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-select-all")
+                            .child("Select All")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.select_all_editor();
+                                cx.notify();
+                            })),
+                    );
             }
             ContextMenuTarget::Tree(file_id) => {
                 let is_markdown = self
@@ -5180,59 +5906,64 @@ impl WorkspaceWindow {
                         )
                         .child(div().h(px(1.0)).my_1().bg(BORDER));
                 }
-                panel = panel
-                    .child(
-                        item_base("context-new-note")
-                            .child("New Note")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                panel =
+                    panel
+                        .child(item_base("context-new-note").child("New Note").on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.vault.selected_node = Some(file_id);
                                 this.spawn_create(false);
                                 this.show_notice("Creating note…");
                                 cx.notify();
-                            })),
-                    )
-                    .child(
-                        item_base("context-new-folder")
-                            .child("New Folder")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            }),
+                        ))
+                        .child(
+                            item_base("context-new-folder")
+                                .child("New Folder")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.vault.selected_node = Some(file_id);
+                                    this.spawn_create(true);
+                                    this.show_notice("Creating folder…");
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(px(1.0)).my_1().bg(BORDER))
+                        .child(
+                            item_base("context-rename")
+                                .child("Rename")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.context_menu = None;
+                                    this.begin_rename_on(file_id, RenameSurface::Tree);
+                                    window.focus(&this.focus_handle);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            item_base("context-move")
+                                .child("Move…")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.begin_move(file_id, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(item_base("context-trash").child("Move to Trash").on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
-                                this.vault.selected_node = Some(file_id);
-                                this.spawn_create(true);
-                                this.show_notice("Creating folder…");
+                                this.begin_trash(file_id);
                                 cx.notify();
-                            })),
-                    )
-                    .child(div().h(px(1.0)).my_1().bg(BORDER))
-                    .child(item_base("context-rename").child("Rename").on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.context_menu = None;
-                            this.begin_rename_on(file_id, RenameSurface::Tree);
-                            window.focus(&this.focus_handle);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(item_base("context-move").child("Move…").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            this.begin_move(file_id, cx);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(item_base("context-trash").child("Move to Trash").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            this.begin_trash(file_id);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(div().h(px(1.0)).my_1().bg(BORDER))
-                    .child(item_base("context-reveal").child("Reveal in File Manager").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.reveal_in_file_manager(file_id, cx);
-                            cx.notify();
-                        }),
-                    ));
+                            }),
+                        ))
+                        .child(div().h(px(1.0)).my_1().bg(BORDER))
+                        .child(
+                            item_base("context-reveal")
+                                .child("Reveal in File Manager")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_in_file_manager(file_id, cx);
+                                    cx.notify();
+                                })),
+                        );
             }
         }
         panel
@@ -5245,7 +5976,11 @@ impl WorkspaceWindow {
         div()
             .absolute()
             .right(px(18.0))
-            .bottom(px(if self.app.settings.show_status_bar { 42.0 } else { 18.0 }))
+            .bottom(px(if self.app.settings.show_status_bar {
+                42.0
+            } else {
+                18.0
+            }))
             .max_w(px(420.0))
             .px_3()
             .py_2()
@@ -5254,7 +5989,7 @@ impl WorkspaceWindow {
             .border_1()
             .border_color(BORDER)
             .shadow_lg()
-            .text_size(px(12.0))
+            .text_size(ui_text_px(&self.app.settings, 12.0))
             .text_color(TEXT)
             .child(notice.message.clone())
     }
@@ -5272,10 +6007,9 @@ impl Drop for WorkspaceWindow {
         if self.vault.session.persistence_writable()
             && self.vault.session != self.last_persisted_session
         {
-            if let Err(error) = save_vault_session(
-                &self.vault._instance_lock.cache_dir,
-                &self.vault.session,
-            ) {
+            if let Err(error) =
+                save_vault_session(&self.vault._instance_lock.cache_dir, &self.vault.session)
+            {
                 tracing::warn!(%error, "failed final vault session flush");
             }
         }
@@ -5300,25 +6034,40 @@ impl Render for WorkspaceWindow {
         let vault_switcher = self.render_vault_switcher(cx);
         let context_menu = self.render_context_menu(cx);
         let settings_overlay = self.render_settings_overlay(cx);
+        let ui_font_family = self.app.settings.ui_font_family.clone();
+        let ui_font_size = self.app.settings.ui_font_size;
 
         div()
             .size_full()
             .bg(BG_ROOT)
-            .font_family(UI_FONT_FAMILY)
+            .font_family(ui_font_family)
+            .text_size(px(ui_font_size))
             .text_color(TEXT)
             .track_focus(&self.focus_handle)
             .key_context("Workspace")
-            .when(self.sidebar_resize_active, |root| root.cursor(CursorStyle::ResizeLeftRight))
+            .when(self.sidebar_resize_active, |root| {
+                root.cursor(CursorStyle::ResizeLeftRight)
+            })
+            .when(self.scrollbar_drag.is_some(), |root| {
+                root.cursor(CursorStyle::ResizeUpDown)
+            })
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                this.update_sidebar_resize(event, cx)
+                this.update_scrollbar_drag(event, cx);
+                this.update_sidebar_resize(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.end_sidebar_resize(cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.end_scrollbar_drag(cx);
+                    this.end_sidebar_resize(cx);
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.end_sidebar_resize(cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.end_scrollbar_drag(cx);
+                    this.end_sidebar_resize(cx);
+                }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::on_open_vault))
@@ -5332,6 +6081,13 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_rename_selected))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
+            .on_action(cx.listener(Self::on_toggle_bold))
+            .on_action(cx.listener(Self::on_toggle_italic))
+            .on_action(cx.listener(Self::on_toggle_strikethrough))
+            .on_action(cx.listener(Self::on_toggle_inline_code))
+            .on_action(cx.listener(Self::on_toggle_heading_1))
+            .on_action(cx.listener(Self::on_toggle_heading_2))
+            .on_action(cx.listener(Self::on_toggle_heading_3))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_paste))
@@ -5378,6 +6134,7 @@ fn render_editor_block(
     round_bottom: bool,
     copy_text: Option<String>,
     editor_font_size: f32,
+    editor_font_family: String,
     weak: gpui::WeakEntity<WorkspaceWindow>,
 ) -> (gpui::Stateful<gpui::Div>, Option<TextLayout>) {
     let prepared = editor_block::prepare(block, decorations);
@@ -5405,6 +6162,7 @@ fn render_editor_block(
             .px(px(18.0))
             .pt(px(if round_top { 10.0 } else { 3.0 }))
             .pb(px(if round_bottom { 10.0 } else { 3.0 }))
+            .font_family(editor_font_family.clone())
             .text_size(px(editor_block::font_px(style) * font_scale))
             .line_height(px(editor_block::line_height_px(style) * font_scale))
             .text_color(CODE)
@@ -5538,6 +6296,7 @@ fn render_editor_block(
             .relative()
             .w_full()
             .min_w(px(0.0))
+            .font_family(editor_font_family.clone())
             .text_size(px(editor_block::font_px(style) * font_scale))
             .line_height(px(editor_block::line_height_px(style) * font_scale))
             .text_color(editor_block::color(style))
@@ -5741,6 +6500,34 @@ fn code_block_copy_text(map: &DisplayMap, source: &str, index: usize) -> Option<
     }
     let body = &source[body_start..body_end];
     Some(body.strip_suffix('\n').unwrap_or(body).to_owned())
+}
+
+fn scaled_ui_text_px(ui_font_size: f32, base: f32) -> Pixels {
+    let scale = (ui_font_size / 13.0).clamp(0.75, 1.7);
+    px(base * scale)
+}
+
+fn ui_text_px(settings: &AppSettings, base: f32) -> Pixels {
+    scaled_ui_text_px(settings.ui_font_size, base)
+}
+
+fn vertical_scrollbar_geometry(
+    viewport_height: f32,
+    max_scroll: f32,
+    current_scroll: f32,
+) -> Option<(f32, f32)> {
+    if viewport_height <= 0.5 || max_scroll <= 0.5 {
+        return None;
+    }
+    let content_height = viewport_height + max_scroll;
+    let thumb_height = (viewport_height * (viewport_height / content_height))
+        .clamp(SCROLLBAR_MIN_THUMB.min(viewport_height), viewport_height);
+    let travel = viewport_height - thumb_height;
+    if travel <= 0.5 {
+        return None;
+    }
+    let progress = (current_scroll / max_scroll).clamp(0.0, 1.0);
+    Some((travel * progress, thumb_height))
 }
 
 fn start_watcher_service(

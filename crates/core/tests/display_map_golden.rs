@@ -1,5 +1,5 @@
 use inkvault_core::{
-    Revision,
+    Revision, SourceOffset,
     display_map::{CodeBlockPart, TextStyleId, VisualRun, build_display_map},
 };
 
@@ -179,4 +179,32 @@ fn fenced_code_accepts_indented_fences_but_rejects_backticks_in_info_string() {
 
     assert_eq!(map.blocks[6].code_block, None);
     assert_eq!(map.blocks[7].code_block, None);
+}
+
+#[test]
+fn inactive_unordered_list_marker_is_typographic_bullet_but_source_addressable() {
+    let source = "  - item\n";
+    let map = build_display_map(source, Revision(20), 99);
+    assert!(map.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Replacement { source, label }
+            if source.start == SourceOffset(2)
+                && source.end == SourceOffset(4)
+                && label == "• "
+    )));
+}
+
+#[test]
+fn active_unordered_list_line_reveals_markdown_marker() {
+    let source = "* item\n";
+    let map = build_display_map(source, Revision(21), 0);
+    let visible = map.blocks[0]
+        .runs
+        .iter()
+        .filter_map(|run| match run {
+            VisualRun::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert_eq!(visible, "* item");
 }

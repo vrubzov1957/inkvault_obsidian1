@@ -17,6 +17,8 @@ pub struct PendingSearchJump {
 
 pub struct SearchState {
     pub mode: SearchMode,
+    /// Logical text-input focus. Global search may remain visible while the editor owns typing.
+    pub input_focused: bool,
     pub query: String,
     pub quick_results: Vec<PathItem>,
     pub global_results: Vec<SearchHit>,
@@ -32,6 +34,7 @@ impl Default for SearchState {
     fn default() -> Self {
         Self {
             mode: SearchMode::None,
+            input_focused: false,
             query: String::new(),
             quick_results: Vec::new(),
             global_results: Vec::new(),

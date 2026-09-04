@@ -242,7 +242,34 @@ fn project_line_with_reveal(line: &str, base: usize, reveal_markers: bool) -> Ve
         ));
         return runs;
     }
+    if !reveal_markers && let Some((marker_start, marker_end)) = unordered_list_marker(line) {
+        let mut runs = Vec::new();
+        if marker_start > 0 {
+            push_text(&mut runs, line, 0, marker_start, base, style);
+        }
+        runs.push(VisualRun::Replacement {
+            source: SourceOffset(base + marker_start)..SourceOffset(base + marker_end),
+            label: "• ".to_owned(),
+        });
+        runs.extend(project_inline(
+            &line[marker_end..],
+            base + marker_end,
+            style,
+            false,
+        ));
+        return runs;
+    }
     project_inline(line, base, style, reveal_markers)
+}
+
+fn unordered_list_marker(line: &str) -> Option<(usize, usize)> {
+    let leading = line
+        .char_indices()
+        .find_map(|(index, ch)| (!matches!(ch, ' ' | '\t')).then_some(index))
+        .unwrap_or(line.len());
+    let rest = &line[leading..];
+    (rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ "))
+        .then_some((leading, leading + 2))
 }
 
 fn project_inline(
