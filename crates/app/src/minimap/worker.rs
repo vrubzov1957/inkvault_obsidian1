@@ -82,7 +82,7 @@ pub fn build_snapshot(
     let mut rows = Vec::with_capacity(source_line_count.min(MAX_MINIMAP_ROWS));
     let mut in_fence = false;
     let mut bucket_start = 0usize;
-    let mut candidate: Option<(MinimapSegment, usize, u8)> = None;
+    let mut candidate: Option<(Arc<[MinimapSegment]>, usize, usize, u8)> = None;
 
     for (line_index, line) in source.split('\n').enumerate() {
         let bucket = line_index / bucket_span;
@@ -97,23 +97,27 @@ pub fn build_snapshot(
             bucket_start = line_index;
         }
 
-        let (segment, priority) = classify_line(line, in_fence, max_columns);
+        let (segments, priority) = classify_line(line, in_fence, max_columns);
         let trimmed = line.trim_start();
         let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
         if fence {
             in_fence = !in_fence;
         }
-        if let Some(segment) = segment {
-            let width = usize::from(segment.end_column.saturating_sub(segment.start_column));
-            let replace =
-                candidate
-                    .as_ref()
-                    .is_none_or(|(_, existing_width, existing_priority)| {
-                        priority > *existing_priority
-                            || (priority == *existing_priority && width > *existing_width)
-                    });
+        if !segments.is_empty() {
+            let ink = segments
+                .iter()
+                .map(|segment| usize::from(segment.end_column.saturating_sub(segment.start_column)))
+                .sum::<usize>();
+            let segment_count = segments.len();
+            let replace = candidate.as_ref().is_none_or(
+                |(_, existing_ink, existing_segment_count, existing_priority)| {
+                    priority > *existing_priority
+                        || (priority == *existing_priority
+                            && (ink, segment_count) > (*existing_ink, *existing_segment_count))
+                },
+            );
             if replace {
-                candidate = Some((segment, width, priority));
+                candidate = Some((segments, ink, segment_count, priority));
             }
         }
     }
@@ -134,13 +138,13 @@ fn push_bucket(
     rows: &mut Vec<MinimapRow>,
     start: usize,
     end: usize,
-    candidate: Option<(MinimapSegment, usize, u8)>,
+    candidate: Option<(Arc<[MinimapSegment]>, usize, usize, u8)>,
 ) {
     if rows.len() >= MAX_MINIMAP_ROWS {
         return;
     }
-    let segments: Arc<[MinimapSegment]> = candidate
-        .map(|(segment, _, _)| Arc::from([segment]))
+    let segments = candidate
+        .map(|(segments, _, _, _)| segments)
         .unwrap_or_else(|| Arc::from([]));
     rows.push(MinimapRow {
         source_line_start: start.min(u32::MAX as usize) as u32,
@@ -149,19 +153,14 @@ fn push_bucket(
     });
 }
 
-fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Option<MinimapSegment>, u8) {
+const MAX_SEGMENTS_PER_ROW: usize = 24;
+const TAB_COLUMNS: usize = 4;
+
+fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Arc<[MinimapSegment]>, u8) {
     let trimmed = line.trim_start_matches(|ch| ch == ' ' || ch == '\t');
     if trimmed.is_empty() {
-        return (None, 0);
+        return (Arc::from([]), 0);
     }
-
-    let leading = line.chars().take_while(|ch| ch.is_whitespace()).count();
-    let start = leading.min(usize::from(max_columns.saturating_sub(1))) as u16;
-    let visible = trimmed.chars().count().max(1);
-    let end = start
-        .saturating_add(visible.min(usize::from(max_columns.saturating_sub(start))) as u16)
-        .max(start.saturating_add(1))
-        .min(max_columns);
 
     let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
     let (kind, priority) = if in_fence || fence {
@@ -181,14 +180,53 @@ fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Option<Minima
         (MinimapSegmentKind::Text, 2)
     };
 
-    (
-        Some(MinimapSegment {
-            start_column: start,
-            end_column: end,
-            kind,
-        }),
-        priority,
-    )
+    // VS Code's character minimap keeps the gaps between tokens. Painting one full bar per
+    // source line (our iteration-8 implementation) erased that texture and made most lines look
+    // identical. Keep a bounded set of non-whitespace runs instead. This remains source-derived,
+    // allocation-bounded and independent of GPUI text shaping while preserving indentation and
+    // word/punctuation gaps closely enough to make document structure recognizable.
+    let max_columns = usize::from(max_columns);
+    let mut segments = Vec::with_capacity(8);
+    let mut column = 0usize;
+    let mut run_start: Option<usize> = None;
+
+    let flush_run =
+        |segments: &mut Vec<MinimapSegment>, run_start: &mut Option<usize>, end: usize| {
+            let Some(start) = run_start.take() else {
+                return;
+            };
+            if start >= max_columns || segments.len() >= MAX_SEGMENTS_PER_ROW {
+                return;
+            }
+            let end = end.min(max_columns).max(start.saturating_add(1));
+            segments.push(MinimapSegment {
+                start_column: start as u16,
+                end_column: end as u16,
+                kind,
+            });
+        };
+
+    for ch in line.chars() {
+        if column >= max_columns || segments.len() >= MAX_SEGMENTS_PER_ROW {
+            break;
+        }
+        if ch == '\t' {
+            flush_run(&mut segments, &mut run_start, column);
+            let width = TAB_COLUMNS - (column % TAB_COLUMNS);
+            column = column.saturating_add(width);
+        } else if ch.is_whitespace() {
+            flush_run(&mut segments, &mut run_start, column);
+            column = column.saturating_add(1);
+        } else {
+            run_start.get_or_insert(column);
+            // The minimap is column based rather than UTF-8-byte based. Wide Unicode glyphs are
+            // intentionally one logical cell here; the goal is stable texture, not terminal width.
+            column = column.saturating_add(1);
+        }
+    }
+    flush_run(&mut segments, &mut run_start, column);
+
+    (segments.into(), priority)
 }
 
 fn is_list_line(trimmed: &str) -> bool {
@@ -229,6 +267,15 @@ mod tests {
             MinimapSegmentKind::Accent
         );
         assert!(snapshot.sampled_rows[0].segments[0].end_column < source.len() as u16);
+    }
+
+    #[test]
+    fn line_texture_preserves_indent_and_word_gaps() {
+        let (segments, _) = classify_line("    alpha beta  gamma", false, 96);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].start_column, 4);
+        assert!(segments[0].end_column < segments[1].start_column);
+        assert!(segments[1].end_column + 1 < segments[2].start_column);
     }
 
     #[test]

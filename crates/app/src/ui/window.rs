@@ -2,20 +2,23 @@ use crate::{
     app_events::AppEvent,
     bootstrap::{self, WorkspaceInit},
     commands::*,
+    find_in_file::{FindRequest, FindResult, FindWorker},
     font_catalog::FontCatalogWorker,
     git::{GitRepoState, GitRequest, GitResult, GitWorker},
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
-        ActiveGitFileStatus, AppModel, EditorViewState, GitUiState, HistoricalPreview,
-        PendingGitCommit, PendingSearchJump, SearchMode, SearchState, TabId, VaultModel,
+        ActiveGitFileStatus, AppModel, EditorViewState, FindOptions, FindState, GitUiState,
+        HistoricalPreview, PendingGitCommit, PendingSearchJump, SearchMode, SearchState, TabId,
+        VaultModel,
     },
     platform::paths::{move_prompt_options, vault_prompt_options},
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
     ui::{
         conflict_banner::CONFLICT_COPY,
         editor::{
-            EDITOR_BLANK_LINE_HEIGHT, EDITOR_BOTTOM_PADDING, EDITOR_CONTENT_MAX_WIDTH,
+            EDITOR_BLANK_LINE_HEIGHT, EDITOR_BOTTOM_PADDING, EDITOR_FALLBACK_CH_EM,
             EDITOR_HIDDEN_LINE_HEIGHT, EDITOR_HORIZONTAL_PADDING, EDITOR_TOP_PADDING,
+            readable_content_width,
         },
         editor_block,
         file_tree::visible_rows,
@@ -40,20 +43,21 @@ use gpui::{
     AnyWindowHandle, App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable,
     HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollHandle, SharedString, StyledText,
-    TextLayout, Timer, Window, WindowControlArea, canvas, div, fill, img, list, prelude::*, px,
-    size,
+    TextLayout, Timer, Window, WindowControlArea, canvas, div, fill, font, img, list, prelude::*,
+    px, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, VaultRelativePath,
     display_map::{CodeBlockPart, DisplayMap, VisualBlock, visible_byte_to_source},
     document::{Document, encode_utf8, load_note_file},
+    links::{LinkResolution, internal_link_at, resolve_wikilink},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
         SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
     },
     session::{
         AppSettings, MinimapMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
-        VaultSession, save_settings, save_vault_session,
+        UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
     },
     vault::{
         VaultDelta, VaultNodeKind, VaultWatcher, create_folder, create_note, full_reconcile,
@@ -82,9 +86,11 @@ const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
 const GIT_HISTORY_LIMIT: usize = 100;
-const MINIMAP_UPDATE_DELAY: Duration = Duration::from_secs(2);
+const MINIMAP_UPDATE_DELAY: Duration = Duration::from_millis(400);
 const MINIMAP_RETRY_DELAY: Duration = Duration::from_millis(120);
 const MINIMAP_AUTO_LINE_THRESHOLD: u32 = 200;
+const BASE_REM_SIZE: f32 = 16.0;
+const UI_ZOOM_STEP: f32 = 0.10;
 
 // GPUI 0.2.2 maps `text_ellipsis()` to its truncating text-overflow path. On macOS
 // that path can leave a font run ending in the middle of a multi-byte UTF-8 codepoint
@@ -263,7 +269,7 @@ impl LandingWindow {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .min_w(px(0.0))
+                                        .min_w(rems(0.0 / 16.0))
                                         .flex_1()
                                         .flex()
                                         .flex_col()
@@ -271,7 +277,7 @@ impl LandingWindow {
                                         .child(
                                             div()
                                                 .w_full()
-                                                .min_w(px(0.0))
+                                                .min_w(rems(0.0 / 16.0))
                                                 .overflow_hidden()
                                                 .text_size(ui_text_px(&self.settings, 14.0))
                                                 .text_color(TEXT)
@@ -281,7 +287,7 @@ impl LandingWindow {
                                         .child(
                                             div()
                                                 .w_full()
-                                                .min_w(px(0.0))
+                                                .min_w(rems(0.0 / 16.0))
                                                 .overflow_hidden()
                                                 .text_size(ui_text_px(&self.settings, 10.5))
                                                 .text_color(TEXT_MUTED)
@@ -314,8 +320,8 @@ impl LandingWindow {
     ) -> gpui::Div {
         let mut button = div()
             .id(button_id)
-            .w(px(148.0))
-            .h(px(42.0))
+            .w(rems(148.0 / 16.0))
+            .h(rems(42.0 / 16.0))
             .rounded_md()
             .flex()
             .items_center()
@@ -336,7 +342,7 @@ impl LandingWindow {
             button = button.bg(BG_SELECTED);
         }
         div()
-            .min_h(px(92.0))
+            .min_h(rems(92.0 / 16.0))
             .px_5()
             .py_4()
             .flex()
@@ -345,7 +351,7 @@ impl LandingWindow {
             .gap_5()
             .child(
                 div()
-                    .min_w(px(0.0))
+                    .min_w(rems(0.0 / 16.0))
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -369,7 +375,8 @@ impl LandingWindow {
 }
 
 impl Render for LandingWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(BASE_REM_SIZE * self.settings.ui_zoom));
         let recent = self.render_recent_vaults(cx);
         let open = Self::landing_action_row(
             &self.settings,
@@ -403,18 +410,18 @@ impl Render for LandingWindow {
             .size_full()
             .bg(BG_ROOT)
             .font_family(self.settings.ui_font_family.clone())
-            .text_size(px(self.settings.ui_font_size))
+            .text_size(px(self.settings.ui_font_size * self.settings.ui_zoom))
             .text_color(TEXT)
             .flex()
             .child(
                 div()
-                    .w(px(350.0))
+                    .w(rems(350.0 / 16.0))
                     .h_full()
                     .flex_none()
                     .bg(BG_SIDEBAR)
                     .border_r_1()
                     .border_color(BORDER)
-                    .pt(px(66.0))
+                    .pt(rems(66.0 / 16.0))
                     .pb_4()
                     .flex()
                     .flex_col()
@@ -448,11 +455,11 @@ impl Render for LandingWindow {
                 div()
                     .id("landing-main-scroll")
                     .flex_1()
-                    .min_w(px(0.0))
+                    .min_w(rems(0.0 / 16.0))
                     .h_full()
-                    .pt(px(70.0))
-                    .pb(px(40.0))
-                    .px(px(54.0))
+                    .pt(rems(70.0 / 16.0))
+                    .pb(rems(40.0 / 16.0))
+                    .px(rems(54.0 / 16.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -464,7 +471,7 @@ impl Render for LandingWindow {
                             .flex_col()
                             .items_center()
                             .gap_2()
-                            .child(img(SharedString::from("icons/InkVault.png")).size(px(92.0)))
+                            .child(img(SharedString::from("icons/InkVault.png")).size(rems(92.0 / 16.0)))
                             .child(
                                 div()
                                     .mt_1()
@@ -481,23 +488,23 @@ impl Render for LandingWindow {
                     )
                     .child(
                         div()
-                            .mt(px(42.0))
+                            .mt(rems(42.0 / 16.0))
                             .w_full()
-                            .max_w(px(680.0))
+                            .max_w(rems(680.0 / 16.0))
                             .rounded_xl()
                             .bg(BG_SELECTED)
                             .border_1()
                             .border_color(BORDER)
                             .overflow_hidden()
                             .child(create)
-                            .child(div().mx_5().h(px(1.0)).bg(BORDER))
+                            .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
                             .child(open)
-                            .child(div().mx_5().h(px(1.0)).bg(BORDER))
+                            .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
                             .child(sync)
-                            .child(div().mx_5().h(px(1.0)).bg(BORDER))
+                            .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
                             .child(
                                 div()
-                                    .min_h(px(74.0))
+                                    .min_h(rems(74.0 / 16.0))
                                     .px_5()
                                     .flex()
                                     .items_center()
@@ -514,8 +521,8 @@ impl Render for LandingWindow {
                                     .child(
                                         div()
                                             .id("landing-language")
-                                            .w(px(190.0))
-                                            .h(px(38.0))
+                                            .w(rems(190.0 / 16.0))
+                                            .h(rems(38.0 / 16.0))
                                             .px_3()
                                             .rounded_md()
                                             .bg(BG_TAB)
@@ -539,7 +546,7 @@ impl Render for LandingWindow {
                             div()
                                 .mt_4()
                                 .w_full()
-                                .max_w(px(680.0))
+                                .max_w(rems(680.0 / 16.0))
                                 .p_3()
                                 .rounded_md()
                                 .bg(gpui::rgba(0x5a2630cc))
@@ -552,7 +559,7 @@ impl Render for LandingWindow {
                             div()
                                 .mt_3()
                                 .w_full()
-                                .max_w(px(680.0))
+                                .max_w(rems(680.0 / 16.0))
                                 .p_3()
                                 .rounded_md()
                                 .bg(BG_TAB)
@@ -706,6 +713,8 @@ pub struct WorkspaceWindow {
     vault: VaultModel,
     editor: EditorViewState,
     search: SearchState,
+    find: FindState,
+    find_worker: FindWorker,
     events_tx: Sender<AppEvent>,
     events_rx: Receiver<AppEvent>,
     index_writer: IndexWriter,
@@ -813,6 +822,8 @@ impl WorkspaceWindow {
             app,
             editor: EditorViewState::default(),
             search: SearchState::default(),
+            find: FindState::default(),
+            find_worker: FindWorker::spawn(8),
             events_tx,
             events_rx,
             index_writer: init.index_writer,
@@ -887,6 +898,9 @@ impl WorkspaceWindow {
         while let Ok(result) = self.search_highlight_worker.results.try_recv() {
             changed |= self.apply_search_highlight_result(result);
         }
+        while let Ok(result) = self.find_worker.results.try_recv() {
+            changed |= self.apply_find_result(result);
+        }
         while let Ok(result) = self.git_worker.results.try_recv() {
             self.apply_git_result(result, cx);
             changed = true;
@@ -912,6 +926,7 @@ impl WorkspaceWindow {
         changed |= self.maybe_autosave();
         changed |= self.maybe_dispatch_search();
         changed |= self.maybe_dispatch_search_highlights();
+        changed |= self.maybe_dispatch_find();
         changed |= self.maybe_dispatch_git_status();
         changed |= self.maybe_dispatch_minimap();
         changed |= self.capture_scroll_position_if_changed();
@@ -1521,6 +1536,39 @@ impl WorkspaceWindow {
         self.context_menu = Some(ContextMenuState { position, target });
     }
 
+    fn toggle_task_checkbox_at(&mut self, offset: SourceOffset, cx: &mut Context<Self>) -> bool {
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        if self.editor_is_read_only() {
+            return false;
+        }
+        let edited = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| {
+                let edited = document
+                    .editor
+                    .toggle_task_checkbox_at(offset)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if edited {
+                    document.mark_edited();
+                }
+                edited
+            });
+        if edited {
+            self.editor.dirty_since.insert(document_id, Instant::now());
+            self.app.status_message = None;
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
+            cx.notify();
+        }
+        edited
+    }
+
     fn begin_editor_selection(&mut self, line: usize, offset: SourceOffset, extend: bool) {
         self.reset_caret_blink();
         if self.search.mode == SearchMode::Global {
@@ -1622,6 +1670,10 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        if event.keystroke.key == "escape" && self.find.open {
+            self.close_find_in_file(cx);
+            return;
+        }
         if event.keystroke.key == "escape" {
             if self.font_picker.take().is_some() {
                 cx.notify();
@@ -1644,6 +1696,11 @@ impl WorkspaceWindow {
         }
         if self.rename_edit.is_some() {
             self.handle_rename_key(event);
+            cx.notify();
+            return;
+        }
+        if self.find.open && self.find.input_focused {
+            self.handle_find_key(event, cx);
             cx.notify();
             return;
         }
@@ -2432,11 +2489,297 @@ impl WorkspaceWindow {
         changed
     }
 
+    fn open_find_in_file(&mut self, cx: &mut Context<Self>) {
+        self.find.open = true;
+        self.find.input_focused = true;
+        self.search.input_focused = false;
+        self.context_menu = None;
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    fn close_find_in_file(&mut self, cx: &mut Context<Self>) {
+        if !self.find.open {
+            return;
+        }
+        self.find.open = false;
+        self.find.input_focused = false;
+        self.find.last_request = None;
+        self.find.error = None;
+        cx.notify();
+    }
+
+    fn handle_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.close_find_in_file(cx);
+                return;
+            }
+            "enter" => {
+                self.navigate_find_match(!event.keystroke.modifiers.shift);
+                return;
+            }
+            "backspace" => {
+                self.find.query.pop();
+            }
+            _ => {
+                if !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                {
+                    if let Some(text) = event.keystroke.key_char.as_deref() {
+                        self.find.query.push_str(text);
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+        self.find.active_index = 0;
+        self.find.last_request = None;
+        self.find.error = None;
+    }
+
+    fn set_find_options(&mut self, options: FindOptions, cx: &mut Context<Self>) {
+        if self.find.options == options {
+            return;
+        }
+        self.find.options = options;
+        self.find.active_index = 0;
+        self.find.last_request = None;
+        self.find.error = None;
+        cx.notify();
+    }
+
+    fn maybe_dispatch_find(&mut self) -> bool {
+        let Some(document_id) = self.vault.active_document else {
+            return self.clear_find_results();
+        };
+        if !self.find.open || self.find.query.is_empty() {
+            return self.clear_find_results();
+        }
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return self.clear_find_results();
+        };
+        let revision = document.editor.revision();
+        let query = self.find.query.clone();
+        let options = self.find.options;
+        let signature = (document_id, revision, query.clone(), options);
+        if self.find.last_request.as_ref() == Some(&signature) {
+            return false;
+        }
+
+        self.find.generation = self.find.generation.wrapping_add(1).max(1);
+        let request = FindRequest {
+            generation: self.find.generation,
+            document_id,
+            revision,
+            query,
+            options,
+            source: Arc::<str>::from(document.editor.source()),
+        };
+        if self.find_worker.requests.try_send(request).is_ok() {
+            self.find.last_request = Some(signature);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_find_result(&mut self, result: FindResult) -> bool {
+        if result.generation != self.find.generation
+            || !self.find.open
+            || self.find.query != result.query
+            || self.find.options != result.options
+            || self.vault.active_document != Some(result.document_id)
+        {
+            return false;
+        }
+        let Some(document) = self.vault.documents.get(&result.document_id) else {
+            return false;
+        };
+        if document.editor.revision() != result.revision {
+            return false;
+        }
+
+        let cursor = document.editor.cursor_offset().0;
+        self.find.document = Some(result.document_id);
+        self.find.revision = Some(result.revision);
+        self.find.result_query = result.query;
+        self.find.result_options = result.options;
+        self.find.error = result.error;
+        self.find.ranges = result.ranges;
+        if self.find.ranges.is_empty() {
+            self.find.active_index = 0;
+            return true;
+        }
+        self.find.active_index = self
+            .find
+            .ranges
+            .iter()
+            .position(|range| range.start.0 >= cursor)
+            .unwrap_or(0);
+        self.scroll_to_active_find_match();
+        true
+    }
+
+    fn clear_find_results(&mut self) -> bool {
+        let changed = self.find.document.take().is_some()
+            || self.find.revision.take().is_some()
+            || !self.find.result_query.is_empty()
+            || !self.find.ranges.is_empty()
+            || self.find.error.take().is_some()
+            || self.find.last_request.take().is_some();
+        self.find.result_query.clear();
+        self.find.ranges = Arc::from([]);
+        self.find.active_index = 0;
+        changed
+    }
+
+    fn navigate_find_match(&mut self, forward: bool) {
+        if self.find.ranges.is_empty() {
+            return;
+        }
+        let len = self.find.ranges.len();
+        self.find.active_index = if forward {
+            (self.find.active_index + 1) % len
+        } else if self.find.active_index == 0 {
+            len - 1
+        } else {
+            self.find.active_index - 1
+        };
+        self.scroll_to_active_find_match();
+    }
+
+    fn scroll_to_active_find_match(&mut self) {
+        let Some(range) = self.find.ranges.get(self.find.active_index) else {
+            return;
+        };
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        let offset = range.start.0.min(source.len());
+        let line = source[..offset]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        self.editor.pending_scroll_line = Some(line);
+    }
+
+    fn open_internal_link_at(&mut self, offset: SourceOffset, cx: &mut Context<Self>) -> bool {
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        let Some((current_path, target)) =
+            self.vault.documents.get(&document_id).and_then(|document| {
+                let source = document.editor.source();
+                internal_link_at(&source, offset)
+                    .map(|link| (document.relative_path.clone(), link.target))
+            })
+        else {
+            return false;
+        };
+
+        match resolve_wikilink(&self.vault.tree, &current_path, &target) {
+            LinkResolution::Resolved(file_id) => {
+                self.search.pending_jump = None;
+                self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                cx.notify();
+                true
+            }
+            LinkResolution::Ambiguous(matches) => {
+                self.show_notice(format!(
+                    "Link is ambiguous: {target} ({} matching notes)",
+                    matches.len()
+                ));
+                cx.notify();
+                true
+            }
+            LinkResolution::Missing => {
+                self.show_notice(format!("Link target not found: {target}"));
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    fn on_open_link(&mut self, _: &OpenLink, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(offset) = self
+            .vault
+            .active_document
+            .and_then(|id| self.vault.documents.get(&id))
+            .map(|document| document.editor.cursor_offset())
+        else {
+            return;
+        };
+        if !self.open_internal_link_at(offset, cx) {
+            self.show_notice("No internal link at caret");
+            cx.notify();
+        }
+    }
+
+    fn on_find_in_file(&mut self, _: &FindInFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_in_file(cx);
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(cx);
+    }
+
+    fn on_open_vault_manager(
+        &mut self,
+        _: &OpenVaultManager,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_vault_manager(window, cx);
+    }
+
+    fn set_ui_zoom(&mut self, requested: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let top_line = self.editor_list.logical_scroll_top().item_ix;
+        let previous = self.app.settings.ui_zoom;
+        let zoom = requested.clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
+        if (previous - zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.app.settings.ui_zoom = zoom;
+        window.set_rem_size(px(BASE_REM_SIZE * zoom));
+        // Direct-pixel editor metrics and rem-based shell metrics change together. Reset the
+        // virtual list so cached row heights cannot survive the scale transition.
+        self.editor.invalidate_projection();
+        self.editor_list_document = None;
+        self.editor_list_revision = None;
+        self.editor.pending_scroll_line = Some(top_line);
+        self.persist_app_settings();
+        self.show_notice(format!("Zoom {}%", (zoom * 100.0).round() as u32));
+        cx.notify();
+    }
+
+    fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_ui_zoom(self.app.settings.ui_zoom + UI_ZOOM_STEP, window, cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_ui_zoom(self.app.settings.ui_zoom - UI_ZOOM_STEP, window, cx);
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_ui_zoom(1.0, window, cx);
+    }
+
     fn toggle_reading_mode(&mut self, cx: &mut Context<Self>) {
+        // A reading/editing projection switch must not teleport the document. The display map
+        // keeps one block per source line, so retaining the logical top block is a stable anchor.
+        let top_line = self.editor_list.logical_scroll_top().item_ix;
         self.app.settings.reading_mode = !self.app.settings.reading_mode;
         self.mouse_selection_anchor = None;
         self.editor.invalidate_projection();
         self.editor_list_document = None;
+        self.editor.pending_scroll_line = Some(top_line);
         self.persist_app_settings();
         self.show_notice(if self.app.settings.reading_mode {
             "Reading mode enabled"
@@ -3727,7 +4070,8 @@ impl WorkspaceWindow {
             return;
         }
         let x = f32::from(event.position.x);
-        let width = (x - RAIL_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        let logical_x = x / self.app.settings.ui_zoom.max(UI_ZOOM_MIN);
+        let width = (logical_x - RAIL_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         if (self.app.settings.sidebar_width - width).abs() >= 0.5 {
             self.app.settings.sidebar_width = width;
             cx.notify();
@@ -3856,9 +4200,12 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        let Some((thumb_top, _)) =
-            vertical_scrollbar_geometry(viewport_height, visible_fraction, progress)
-        else {
+        let Some((thumb_top, _)) = vertical_scrollbar_geometry(
+            viewport_height,
+            visible_fraction,
+            progress,
+            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
+        ) else {
             return;
         };
         if kind == ScrollbarKind::Editor {
@@ -3884,9 +4231,12 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        let Some((_, thumb_height)) =
-            vertical_scrollbar_geometry(viewport_height, visible_fraction, progress)
-        else {
+        let Some((_, thumb_height)) = vertical_scrollbar_geometry(
+            viewport_height,
+            visible_fraction,
+            progress,
+            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
+        ) else {
             return;
         };
         let travel = (viewport_height - thumb_height).max(0.0);
@@ -3944,21 +4294,25 @@ impl WorkspaceWindow {
         else {
             return div().id(id);
         };
-        let Some((thumb_top, thumb_height)) =
-            vertical_scrollbar_geometry(viewport_height, visible_fraction, progress)
-        else {
+        let Some((thumb_top, thumb_height)) = vertical_scrollbar_geometry(
+            viewport_height,
+            visible_fraction,
+            progress,
+            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
+        ) else {
             return div().id(id);
         };
         let weak = cx.weak_entity();
+        let zoom = self.app.settings.ui_zoom;
+        let inset = SCROLLBAR_INSET * zoom;
+        let width = SCROLLBAR_WIDTH * zoom;
         div()
             .id(id)
             .absolute()
-            .top(px(thumb_top + SCROLLBAR_INSET))
-            .right(px(SCROLLBAR_INSET))
-            .w(px(SCROLLBAR_WIDTH))
-            .h(px(
-                (thumb_height - SCROLLBAR_INSET * 2.0).max(SCROLLBAR_WIDTH)
-            ))
+            .top(px(thumb_top + inset))
+            .right(px(inset))
+            .w(px(width))
+            .h(px((thumb_height - inset * 2.0).max(width)))
             .rounded_full()
             .bg(SCROLLBAR_THUMB)
             .cursor(CursorStyle::ResizeUpDown)
@@ -4617,7 +4971,7 @@ impl WorkspaceWindow {
         let mut tree = div()
             .id("file-tree-scroll")
             .flex_1()
-            .min_h(px(0.0))
+            .min_h(rems(0.0 / 16.0))
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.tree_scroll)
@@ -4649,7 +5003,7 @@ impl WorkspaceWindow {
                 let weak = weak.clone();
                 div()
                     .id(SharedString::from(format!("tree-disclosure-{}", id.0)))
-                    .size(px(18.0))
+                    .size(rems(18.0 / 16.0))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -4676,7 +5030,7 @@ impl WorkspaceWindow {
                     })
             } else {
                 div()
-                    .size(px(18.0))
+                    .size(rems(18.0 / 16.0))
                     .flex_none()
                     .id(SharedString::from(format!(
                         "tree-disclosure-placeholder-{}",
@@ -4687,14 +5041,14 @@ impl WorkspaceWindow {
             let mut label = div()
                 .id(SharedString::from(format!("tree-label-{}", id.0)))
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(rems(0.0 / 16.0))
                 .overflow_hidden()
                 .whitespace_nowrap();
             if let Some(edit) = self.rename_edit.as_ref().filter(|edit| edit.file_id == id) {
                 if edit.surface == RenameSurface::Tree {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
                     let (before, after) = edit.value.split_at(cursor);
-                    let mut caret = div().w(px(1.0)).h(px(15.0)).flex_none();
+                    let mut caret = div().w(rems(1.0 / 16.0)).h(rems(15.0 / 16.0)).flex_none();
                     if self.caret_visible {
                         caret = caret.bg(TEXT);
                     }
@@ -4719,14 +5073,14 @@ impl WorkspaceWindow {
             let left = 4.0 + row.depth as f32 * 18.0;
             let mut line = div()
                 .id(SharedString::from(format!("tree-{}", id.0)))
-                .h(px(TREE_ROW_HEIGHT))
+                .h(rems(TREE_ROW_HEIGHT / 16.0))
                 .flex()
                 .items_center()
                 .gap_1()
-                .pl(px(left))
+                .pl(rems(left / 16.0))
                 .pr_2()
                 .font_family(tree_font_family.clone())
-                .text_size(px(tree_font_size))
+                .text_size(rems(tree_font_size / 16.0))
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
@@ -4766,7 +5120,7 @@ impl WorkspaceWindow {
         div()
             .relative()
             .flex_1()
-            .min_h(px(0.0))
+            .min_h(rems(0.0 / 16.0))
             .h_full()
             .child(tree)
             .child(scrollbar)
@@ -4808,7 +5162,7 @@ impl WorkspaceWindow {
             row = row.child(
                 div()
                     .id("git-init-vault")
-                    .h(px(28.0))
+                    .h(rems(28.0 / 16.0))
                     .px_3()
                     .rounded_md()
                     .bg(BG_TAB)
@@ -4833,7 +5187,7 @@ impl WorkspaceWindow {
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let rail = div()
-            .w(px(RAIL_WIDTH))
+            .w(rems(RAIL_WIDTH / 16.0))
             .h_full()
             .flex_none()
             .border_r_1()
@@ -4849,7 +5203,7 @@ impl WorkspaceWindow {
             .child(self.rail_open_vault_button(cx));
 
         let content = if !self.app.sidebar_visible {
-            div().w(px(0.0)).h_full()
+            div().w(rems(0.0 / 16.0)).h_full()
         } else {
             let width = self.app.settings.sidebar_width;
             let body = if self.search.mode == SearchMode::Global {
@@ -4864,7 +5218,7 @@ impl WorkspaceWindow {
                     .unwrap_or("Vault")
                     .to_owned();
                 let toolbar = div()
-                    .h(px(SIDEBAR_TOOLBAR_HEIGHT))
+                    .h(rems(SIDEBAR_TOOLBAR_HEIGHT / 16.0))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -4883,7 +5237,7 @@ impl WorkspaceWindow {
                             .child(self.collapse_tree_button(cx)),
                     );
                 let footer = div()
-                    .h(px(36.0))
+                    .h(rems(36.0 / 16.0))
                     .flex_none()
                     .border_t_1()
                     .border_color(BORDER)
@@ -4896,9 +5250,9 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .id("vault-switcher-trigger")
-                            .min_w(px(0.0))
+                            .min_w(rems(0.0 / 16.0))
                             .flex_1()
-                            .h(px(28.0))
+                            .h(rems(28.0 / 16.0))
                             .px_2()
                             .rounded_sm()
                             .cursor_pointer()
@@ -4909,7 +5263,7 @@ impl WorkspaceWindow {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_vault_switcher(cx)))
                             .child(
                                 div()
-                                    .min_w(px(0.0))
+                                    .min_w(rems(0.0 / 16.0))
                                     .flex_1()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -4924,7 +5278,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .id("vault-settings-trigger")
-                            .size(px(28.0))
+                            .size(rems(28.0 / 16.0))
                             .rounded_sm()
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER))
@@ -4948,7 +5302,7 @@ impl WorkspaceWindow {
 
             div()
                 .relative()
-                .w(px(width))
+                .w(rems(width / 16.0))
                 .h_full()
                 .flex_none()
                 .child(body)
@@ -4956,10 +5310,10 @@ impl WorkspaceWindow {
                     div()
                         .id("sidebar-resize-handle")
                         .absolute()
-                        .right(px(-2.0))
-                        .top(px(0.0))
-                        .bottom(px(0.0))
-                        .w(px(5.0))
+                        .right(rems(-2.0 / 16.0))
+                        .top(rems(0.0 / 16.0))
+                        .bottom(rems(0.0 / 16.0))
+                        .w(rems(5.0 / 16.0))
                         .cursor(CursorStyle::ResizeLeftRight)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -4973,7 +5327,7 @@ impl WorkspaceWindow {
     fn tree_sort_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("sidebar-sort")
-            .size(px(26.0))
+            .size(rems(26.0 / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
@@ -4993,7 +5347,7 @@ impl WorkspaceWindow {
     fn collapse_tree_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("sidebar-collapse")
-            .size(px(26.0))
+            .size(rems(26.0 / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
@@ -5013,7 +5367,7 @@ impl WorkspaceWindow {
     fn rail_search_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("rail-search")
-            .size(px(32.0))
+            .size(rems(32.0 / 16.0))
             .rounded_md()
             .flex()
             .items_center()
@@ -5029,7 +5383,7 @@ impl WorkspaceWindow {
     fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("rail-open-vault")
-            .size(px(32.0))
+            .size(rems(32.0 / 16.0))
             .rounded_md()
             .flex()
             .items_center()
@@ -5045,7 +5399,7 @@ impl WorkspaceWindow {
     fn rail_new_note_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("rail-new-note")
-            .size(px(32.0))
+            .size(rems(32.0 / 16.0))
             .rounded_md()
             .flex()
             .items_center()
@@ -5069,7 +5423,7 @@ impl WorkspaceWindow {
     ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
-            .size(px(26.0))
+            .size(rems(26.0 / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
@@ -5093,7 +5447,7 @@ impl WorkspaceWindow {
     ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
-            .size(px(26.0))
+            .size(rems(26.0 / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
@@ -5113,7 +5467,7 @@ impl WorkspaceWindow {
     fn top_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("top-open-vault")
-            .size(px(26.0))
+            .size(rems(26.0 / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
@@ -5129,7 +5483,7 @@ impl WorkspaceWindow {
     fn top_toggle_sidebar_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
             .id("top-toggle-sidebar")
-            .size(px(26.0))
+            .size(rems(26.0 / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
@@ -5166,7 +5520,7 @@ impl WorkspaceWindow {
             let snippet = StyledText::new(snippet_text).with_highlights(highlights);
             let mut row = div()
                 .id(SharedString::from(format!("search-{index}")))
-                .h(px(SEARCH_RESULT_HEIGHT))
+                .h(rems(SEARCH_RESULT_HEIGHT / 16.0))
                 .px_3()
                 .py_1()
                 .border_b_1()
@@ -5178,8 +5532,8 @@ impl WorkspaceWindow {
                 .hover(|style| style.bg(BG_HOVER))
                 .child(
                     div()
-                        .h(px(20.0))
-                        .min_w(px(0.0))
+                        .h(rems(20.0 / 16.0))
+                        .min_w(rems(0.0 / 16.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_size(ui_text_px(&self.app.settings, 13.5))
@@ -5188,8 +5542,8 @@ impl WorkspaceWindow {
                 )
                 .child(
                     div()
-                        .h(px(20.0))
-                        .min_w(px(0.0))
+                        .h(rems(20.0 / 16.0))
+                        .min_w(rems(0.0 / 16.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_size(ui_text_px(&self.app.settings, 12.0))
@@ -5228,7 +5582,7 @@ impl WorkspaceWindow {
             .flex_col()
             .child(
                 div()
-                    .h(px(SEARCH_INPUT_HEIGHT))
+                    .h(rems(SEARCH_INPUT_HEIGHT / 16.0))
                     .px_2()
                     .flex()
                     .items_center()
@@ -5240,7 +5594,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .id("search-back-to-tree")
-                            .size(px(28.0))
+                            .size(rems(28.0 / 16.0))
                             .flex_none()
                             .rounded_sm()
                             .flex()
@@ -5262,8 +5616,8 @@ impl WorkspaceWindow {
                         div()
                             .id("global-search-input")
                             .flex_1()
-                            .min_w(px(0.0))
-                            .h(px(30.0))
+                            .min_w(rems(0.0 / 16.0))
+                            .h(rems(30.0 / 16.0))
                             .px_2()
                             .rounded_sm()
                             .flex()
@@ -5299,13 +5653,13 @@ impl WorkspaceWindow {
             144.0
         };
         let left_chrome = div()
-            .w(px(left_width))
+            .w(rems(left_width / 16.0))
             .h_full()
             .flex_none()
             .border_r_1()
             .border_color(BORDER)
             .bg(BG_TAB)
-            .pl(px(76.0))
+            .pl(rems(76.0 / 16.0))
             .pr_2()
             .flex()
             .items_center()
@@ -5317,7 +5671,7 @@ impl WorkspaceWindow {
         let mut tabs = div()
             .h_full()
             .flex_1()
-            .min_w(px(0.0))
+            .min_w(rems(0.0 / 16.0))
             .overflow_hidden()
             .bg(BG_TAB)
             .flex()
@@ -5326,8 +5680,8 @@ impl WorkspaceWindow {
             tabs = tabs.child(
                 div()
                     .h_full()
-                    .min_w(px(0.0))
-                    .max_w(px(220.0))
+                    .min_w(rems(0.0 / 16.0))
+                    .max_w(rems(220.0 / 16.0))
                     .px_3()
                     .flex()
                     .items_center()
@@ -5359,7 +5713,7 @@ impl WorkspaceWindow {
                 let select = div()
                     .id(SharedString::from(format!("tab-select-{}", tab_id.0)))
                     .flex_1()
-                    .min_w(px(0.0))
+                    .min_w(rems(0.0 / 16.0))
                     .h_full()
                     .pl_3()
                     .pr_1()
@@ -5378,7 +5732,7 @@ impl WorkspaceWindow {
                     }))
                     .child(
                         div()
-                            .min_w(px(0.0))
+                            .min_w(rems(0.0 / 16.0))
                             .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -5386,7 +5740,7 @@ impl WorkspaceWindow {
                     );
                 let close = div()
                     .id(SharedString::from(format!("tab-close-{}", tab_id.0)))
-                    .size(px(28.0))
+                    .size(rems(28.0 / 16.0))
                     .mr_1()
                     .rounded_sm()
                     .flex_none()
@@ -5404,8 +5758,8 @@ impl WorkspaceWindow {
                     .id(SharedString::from(format!("tab-{}", tab_id.0)))
                     .h_full()
                     .flex_1()
-                    .min_w(px(92.0))
-                    .max_w(px(250.0))
+                    .min_w(rems(92.0 / 16.0))
+                    .max_w(rems(250.0 / 16.0))
                     .overflow_hidden()
                     .flex()
                     .items_center()
@@ -5421,7 +5775,7 @@ impl WorkspaceWindow {
         }
 
         div()
-            .h(px(48.0))
+            .h(rems(48.0 / 16.0))
             .w_full()
             .flex_none()
             .window_control_area(WindowControlArea::Drag)
@@ -5448,9 +5802,8 @@ impl WorkspaceWindow {
         let mut title = div()
             .id("editor-title")
             .flex_1()
-            .min_w(px(0.0))
-            .max_w(px(720.0))
-            .h(px(30.0))
+            .min_w(rems(0.0 / 16.0))
+            .h(rems(30.0 / 16.0))
             .px_3()
             .rounded_sm()
             .overflow_hidden()
@@ -5465,7 +5818,7 @@ impl WorkspaceWindow {
             if historical_preview {
                 title = title.child(
                     div()
-                        .min_w(px(0.0))
+                        .min_w(rems(0.0 / 16.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .child(breadcrumb.clone()),
@@ -5479,7 +5832,7 @@ impl WorkspaceWindow {
                 if edit.surface == RenameSurface::Header {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
                     let (before, after) = edit.value.split_at(cursor);
-                    let mut caret = div().w(px(1.0)).h(px(16.0)).flex_none();
+                    let mut caret = div().w(rems(1.0 / 16.0)).h(rems(16.0 / 16.0)).flex_none();
                     if self.caret_visible {
                         caret = caret.bg(TEXT);
                     }
@@ -5495,7 +5848,7 @@ impl WorkspaceWindow {
                 } else {
                     title = title.child(
                         div()
-                            .min_w(px(0.0))
+                            .min_w(rems(0.0 / 16.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .child(edit.value.clone()),
@@ -5512,7 +5865,7 @@ impl WorkspaceWindow {
                     }))
                     .child(
                         div()
-                            .min_w(px(0.0))
+                            .min_w(rems(0.0 / 16.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .child(breadcrumb),
@@ -5522,8 +5875,11 @@ impl WorkspaceWindow {
             title = title.child(breadcrumb);
         }
 
+        // Symmetric side lanes keep the title centered in the editor viewport itself. The
+        // left Git/navigation controls may change width, but they no longer move the title.
+        let side_lane = 230.0 * self.app.settings.ui_zoom;
         div()
-            .h(px(40.0))
+            .h(px(40.0 * self.app.settings.ui_zoom))
             .w_full()
             .flex_none()
             .bg(BG_ROOT)
@@ -5532,11 +5888,12 @@ impl WorkspaceWindow {
             .px_3()
             .flex()
             .items_center()
-            .justify_between()
             .child(
                 div()
-                    .min_w(px(68.0))
+                    .w(px(side_lane))
+                    .min_w(rems(0.0 / 16.0))
                     .flex_none()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -5557,7 +5914,15 @@ impl WorkspaceWindow {
                     .child(self.render_git_navigation_controls(cx)),
             )
             .child(title)
-            .child(self.render_reading_mode_control(cx))
+            .child(
+                div()
+                    .w(px(side_lane))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .child(self.render_reading_mode_control(cx)),
+            )
     }
 
     fn render_git_navigation_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -5579,7 +5944,7 @@ impl WorkspaceWindow {
             controls = controls
                 .child(
                     div()
-                        .h(px(24.0))
+                        .h(rems(24.0 / 16.0))
                         .px_2()
                         .rounded_sm()
                         .bg(BG_SELECTED)
@@ -5592,7 +5957,7 @@ impl WorkspaceWindow {
                 .child(
                     div()
                         .id("git-return-current")
-                        .h(px(28.0))
+                        .h(rems(28.0 / 16.0))
                         .px_2()
                         .rounded_sm()
                         .cursor_pointer()
@@ -5613,7 +5978,7 @@ impl WorkspaceWindow {
         controls = controls.child(
             div()
                 .id("git-history-toggle")
-                .size(px(28.0))
+                .size(rems(28.0 / 16.0))
                 .rounded_sm()
                 .bg(if history_active { BG_SELECTED } else { BG_ROOT })
                 .cursor_pointer()
@@ -5641,7 +6006,7 @@ impl WorkspaceWindow {
             controls = controls.child(
                 div()
                     .id("git-commit-active-note")
-                    .h(px(28.0))
+                    .h(rems(28.0 / 16.0))
                     .px_3()
                     .rounded_md()
                     .bg(BG_ROOT)
@@ -5668,8 +6033,8 @@ impl WorkspaceWindow {
     fn render_reading_mode_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let active = self.app.settings.reading_mode;
         div()
-            .w(px(36.0))
-            .h(px(30.0))
+            .w(rems(36.0 / 16.0))
+            .h(rems(30.0 / 16.0))
             .flex_none()
             .rounded_sm()
             .cursor_pointer()
@@ -5693,7 +6058,7 @@ impl WorkspaceWindow {
         let mut rows = div()
             .id("git-history-scroll")
             .flex_1()
-            .min_h(px(0.0))
+            .min_h(rems(0.0 / 16.0))
             .overflow_y_scroll()
             .py_1();
         let active_history_path = self.vault.active_document.and_then(|document_id| {
@@ -5750,7 +6115,7 @@ impl WorkspaceWindow {
                 };
                 let row = div()
                     .id(SharedString::from(format!("git-history-row-{index}")))
-                    .min_h(px(58.0))
+                    .min_h(rems(58.0 / 16.0))
                     .mx_1()
                     .px_2()
                     .py_1()
@@ -5763,7 +6128,7 @@ impl WorkspaceWindow {
                         div()
                             .id(SharedString::from(format!("git-history-preview-{index}")))
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(rems(0.0 / 16.0))
                             .h_full()
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER))
@@ -5775,7 +6140,7 @@ impl WorkspaceWindow {
                             }))
                             .child(
                                 div()
-                                    .min_w(px(0.0))
+                                    .min_w(rems(0.0 / 16.0))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_size(ui_text_px(&self.app.settings, 11.5))
@@ -5802,7 +6167,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .id(SharedString::from(format!("git-history-restore-{index}")))
-                            .size(px(28.0))
+                            .size(rems(28.0 / 16.0))
                             .flex_none()
                             .rounded_sm()
                             .cursor_pointer()
@@ -5829,10 +6194,10 @@ impl WorkspaceWindow {
         div()
             .id("git-history-popup")
             .absolute()
-            .top(px(92.0))
-            .left(px(editor_left + 76.0))
-            .w(px(410.0))
-            .h(px(430.0))
+            .top(rems(92.0 / 16.0))
+            .left(rems((editor_left + 76.0) / 16.0))
+            .w(rems(410.0 / 16.0))
+            .h(rems(430.0 / 16.0))
             .rounded_xl()
             .overflow_hidden()
             .bg(BG_TAB)
@@ -5844,7 +6209,7 @@ impl WorkspaceWindow {
             .flex_col()
             .child(
                 div()
-                    .h(px(44.0))
+                    .h(rems(44.0 / 16.0))
                     .flex_none()
                     .px_3()
                     .border_b_1()
@@ -5861,7 +6226,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .id("git-history-close")
-                            .size(px(28.0))
+                            .size(rems(28.0 / 16.0))
                             .rounded_sm()
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER))
@@ -5879,7 +6244,7 @@ impl WorkspaceWindow {
             .child(rows)
             .child(
                 div()
-                    .h(px(34.0))
+                    .h(rems(34.0 / 16.0))
                     .flex_none()
                     .px_3()
                     .border_t_1()
@@ -5903,7 +6268,7 @@ impl WorkspaceWindow {
         let color = if enabled { TEXT_CHROME } else { TEXT_MUTED };
         let mut button = div()
             .id(id)
-            .size(px(28.0))
+            .size(rems(28.0 / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
@@ -6024,7 +6389,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_editor(&mut self, readable_width: f32, cx: &mut Context<Self>) -> gpui::Div {
         let Some(document_id) = self.vault.active_document else {
             return div()
                 .flex_1()
@@ -6113,7 +6478,14 @@ impl WorkspaceWindow {
         let source_for_list = Arc::new(source);
         let block_count = map.blocks.len();
         let caret_visible = self.caret_visible && caret.is_some();
-        let search_matches = if self.search.mode == SearchMode::Global
+        let search_matches = if self.find.open
+            && self.find.document == Some(document_id)
+            && self.find.revision == Some(revision)
+            && self.find.result_query == self.find.query
+            && self.find.result_options == self.find.options
+        {
+            self.find.ranges.clone()
+        } else if self.search.mode == SearchMode::Global
             && self.search.highlight_document == Some(document_id)
             && self.search.highlight_revision == Some(revision)
             && self.search.highlight_query == self.search.query.trim()
@@ -6124,6 +6496,7 @@ impl WorkspaceWindow {
         };
         let editor_font_size = self.app.settings.font_size;
         let editor_font_family = self.app.settings.editor_font_family.clone();
+        let ui_zoom = self.app.settings.ui_zoom;
         let editor_list = list(self.editor_list.clone(), move |index, _window, _app| {
             let block = map_for_list.blocks[index].clone();
             let line_index = block.line_index;
@@ -6145,10 +6518,13 @@ impl WorkspaceWindow {
                 copy_text,
                 editor_font_size,
                 editor_font_family.clone(),
+                ui_zoom,
+                readable_width,
                 weak.clone(),
             );
 
             let down_block = block.clone();
+            let down_task_marker = block.task_marker.clone();
             let down_layout = text_layout.clone();
             let down_weak = weak.clone();
             let down_focus = focus_handle.clone();
@@ -6170,12 +6546,25 @@ impl WorkspaceWindow {
                             down_layout.as_ref(),
                             event.position,
                         );
+                        let open_link = event.click_count == 1
+                            && (event.modifiers.platform || event.modifiers.control);
                         let _ = down_weak.update(app, |this, cx| {
                             if historical_preview {
                                 return;
                             }
                             if this.rename_edit.is_some() && !this.commit_rename() {
                                 cx.notify();
+                                return;
+                            }
+                            if open_link && this.open_internal_link_at(offset, cx) {
+                                return;
+                            }
+                            let task_click = event.click_count == 1
+                                && !event.modifiers.shift
+                                && down_task_marker.as_ref().is_some_and(|marker| {
+                                    offset.0 >= marker.start.0 && offset.0 < marker.end.0
+                                });
+                            if task_click && this.toggle_task_checkbox_at(offset, cx) {
                                 return;
                             }
                             this.begin_editor_click_selection(
@@ -6236,9 +6625,9 @@ impl WorkspaceWindow {
             div()
                 .id("editor-minimap")
                 .relative()
-                .w(px(self.app.settings.minimap_width))
+                .w(rems(self.app.settings.minimap_width / 16.0))
                 .h_full()
-                .mr(px(SCROLLBAR_WIDTH + SCROLLBAR_INSET + 2.0))
+                .mr(rems((SCROLLBAR_WIDTH + SCROLLBAR_INSET + 2.0) / 16.0))
                 .flex_none()
                 .overflow_hidden()
                 .bg(BG_TAB)
@@ -6263,15 +6652,23 @@ impl WorkspaceWindow {
         let mut body = div()
             .relative()
             .flex_1()
-            .min_h(px(0.0))
+            .min_h(rems(0.0 / 16.0))
             .w_full()
             .bg(BG_ROOT)
             .when(!editor_read_only, |body| body.cursor(CursorStyle::IBeam))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    let mut changed = false;
                     if this.search.mode == SearchMode::Global && this.search.input_focused {
                         this.search.input_focused = false;
+                        changed = true;
+                    }
+                    if this.find.open && this.find.input_focused {
+                        this.find.input_focused = false;
+                        changed = true;
+                    }
+                    if changed {
                         this.reset_caret_blink();
                         window.focus(&this.focus_handle);
                         cx.notify();
@@ -6287,7 +6684,7 @@ impl WorkspaceWindow {
                         div()
                             .id("editor-scroll-surface")
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(rems(0.0 / 16.0))
                             .h_full()
                             .on_scroll_wheel(move |_, _, app| {
                                 let _ = editor_scroll_weak.update(app, |_, cx| cx.notify());
@@ -6307,9 +6704,9 @@ impl WorkspaceWindow {
                 div()
                     .id("editor-scroll-top")
                     .absolute()
-                    .top(px(14.0))
-                    .right(px(scroll_top_right))
-                    .size(px(34.0))
+                    .top(rems(14.0 / 16.0))
+                    .right(rems(scroll_top_right / 16.0))
+                    .size(rems(34.0 / 16.0))
                     .rounded_md()
                     .bg(BG_TAB)
                     .border_1()
@@ -6327,17 +6724,220 @@ impl WorkspaceWindow {
                     .child(icons::icon(icons::ARROW_UP, 17.0, TEXT_CHROME)),
             );
         }
-        let mut root = div().flex_1().h_full().min_w(px(0.0)).flex().flex_col();
+        if self.find.open {
+            let base_right = if minimap_visible {
+                self.app.settings.minimap_width * self.app.settings.ui_zoom
+                    + (SCROLLBAR_WIDTH + SCROLLBAR_INSET + 12.0) * self.app.settings.ui_zoom
+            } else {
+                16.0 * self.app.settings.ui_zoom
+            };
+            let find_right = base_right
+                + if self.editor.scrolled_from_top {
+                    48.0 * self.app.settings.ui_zoom
+                } else {
+                    0.0
+                };
+            body = body.child(self.render_find_in_file(find_right, cx));
+        }
+        let mut root = div()
+            .flex_1()
+            .h_full()
+            .min_w(rems(0.0 / 16.0))
+            .flex()
+            .flex_col();
         if conflict {
             root = root.child(self.render_conflict_banner(cx));
         }
         root.child(body)
     }
 
+    fn render_find_in_file(
+        &mut self,
+        right: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let zoom = self.app.settings.ui_zoom;
+        let input_focused = self.find.input_focused;
+        let query = self.find.query.clone();
+        let total = self.find.ranges.len();
+        let count_label = if let Some(error) = self.find.error.as_ref() {
+            format!("Regex: {}", single_line_snippet(error))
+        } else if query.is_empty() {
+            "0/0".to_owned()
+        } else if total == 0 {
+            "0/0".to_owned()
+        } else {
+            format!("{}/{}", self.find.active_index.min(total - 1) + 1, total)
+        };
+
+        let input = div()
+            .id("find-in-file-input")
+            .h(px(30.0 * zoom))
+            .w(px(188.0 * zoom))
+            .px_2()
+            .rounded_sm()
+            .bg(BG_ROOT)
+            .border_1()
+            .border_color(if input_focused { LINK } else { BORDER })
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.find.input_focused = true;
+                    this.search.input_focused = false;
+                    window.focus(&this.focus_handle);
+                    this.reset_caret_blink();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                    .text_color(if query.is_empty() { TEXT_MUTED } else { TEXT })
+                    .child(if query.is_empty() {
+                        "Find".to_owned()
+                    } else {
+                        query
+                    }),
+            )
+            .when(input_focused && self.caret_visible, |input| {
+                input.child(div().w(rems(1.0 / 16.0)).h(px(16.0 * zoom)).bg(TEXT))
+            });
+
+        let case_active = self.find.options.case_sensitive;
+        let word_active = self.find.options.whole_word;
+        let regex_active = self.find.options.regex;
+        let option_button = |id: &'static str, label: &'static str, active: bool| {
+            div()
+                .id(id)
+                .size(px(28.0 * zoom))
+                .rounded_sm()
+                .bg(if active { BG_SELECTED } else { BG_TAB })
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .text_size(ui_text_px(&self.app.settings, 10.0))
+                .text_color(if active { LINK } else { TEXT_MUTED })
+                .child(label)
+        };
+
+        div()
+            .id("find-in-file")
+            .absolute()
+            .top(px(10.0 * zoom))
+            .right(px(right))
+            .h(px(38.0 * zoom))
+            .px_1()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap_1()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+            .child(input)
+            .child(
+                option_button("find-case", "Aa", case_active).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let mut options = this.find.options;
+                        options.case_sensitive = !options.case_sensitive;
+                        this.set_find_options(options, cx);
+                    },
+                )),
+            )
+            .child(
+                option_button("find-word", "W", word_active).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let mut options = this.find.options;
+                        options.whole_word = !options.whole_word;
+                        this.set_find_options(options, cx);
+                    },
+                )),
+            )
+            .child(
+                option_button("find-regex", ".*", regex_active).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        let mut options = this.find.options;
+                        options.regex = !options.regex;
+                        this.set_find_options(options, cx);
+                    },
+                )),
+            )
+            .child(
+                div()
+                    .min_w(px(46.0 * zoom))
+                    .px_1()
+                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                    .text_color(if self.find.error.is_some() {
+                        ACCENT
+                    } else {
+                        TEXT_MUTED
+                    })
+                    .child(count_label),
+            )
+            .child(
+                div()
+                    .id("find-previous")
+                    .size(px(28.0 * zoom))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_find_match(false);
+                        cx.notify();
+                    }))
+                    .child(icons::icon(icons::CHEVRON_UP, 14.0, TEXT_MUTED)),
+            )
+            .child(
+                div()
+                    .id("find-next")
+                    .size(px(28.0 * zoom))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_find_match(true);
+                        cx.notify();
+                    }))
+                    .child(icons::icon(icons::CHEVRON_DOWN, 14.0, TEXT_MUTED)),
+            )
+            .child(
+                div()
+                    .id("find-close")
+                    .size(px(28.0 * zoom))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_find_in_file(cx)))
+                    .child(icons::icon(icons::CLOSE, 13.0, TEXT_MUTED)),
+            )
+    }
+
     fn render_conflict_banner(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .w_full()
-            .min_h(px(62.0))
+            .min_h(rems(62.0 / 16.0))
             .px_4()
             .py_2()
             .bg(gpui::rgba(0x5a2630dd))
@@ -6421,7 +7021,7 @@ impl WorkspaceWindow {
             })
             .unwrap_or_default();
         div()
-            .h(px(24.0))
+            .h(rems(24.0 / 16.0))
             .w_full()
             .flex_none()
             .bg(BG_TAB)
@@ -6455,7 +7055,7 @@ impl WorkspaceWindow {
         }
         let mut results = div()
             .id("quick-open-results")
-            .max_h(px(480.0))
+            .max_h(rems(480.0 / 16.0))
             .overflow_y_scroll();
         for (index, item) in self
             .search
@@ -6466,7 +7066,7 @@ impl WorkspaceWindow {
         {
             let selected = index == self.search.selected;
             let mut row = div()
-                .h(px(38.0))
+                .h(rems(38.0 / 16.0))
                 .px_3()
                 .flex()
                 .items_center()
@@ -6487,21 +7087,21 @@ impl WorkspaceWindow {
         }
         div()
             .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .right(px(0.0))
-            .bottom(px(if self.app.settings.show_status_bar {
-                24.0
+            .top(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(if self.app.settings.show_status_bar {
+                24.0 / 16.0
             } else {
                 0.0
             }))
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(72.0))
+            .pt(rems(72.0 / 16.0))
             .child(
                 div()
-                    .w(px(MODAL_WIDTH))
+                    .w(rems(MODAL_WIDTH / 16.0))
                     .rounded_lg()
                     .bg(BG_TAB)
                     .occlude()
@@ -6511,7 +7111,7 @@ impl WorkspaceWindow {
                     .overflow_hidden()
                     .child(
                         div()
-                            .h(px(48.0))
+                            .h(rems(48.0 / 16.0))
                             .px_4()
                             .flex()
                             .items_center()
@@ -6561,7 +7161,7 @@ impl WorkspaceWindow {
                 .gap_2()
                 .child(
                     div()
-                        .w(px(16.0))
+                        .w(rems(16.0 / 16.0))
                         .flex_none()
                         .text_size(ui_text_px(&self.app.settings, 11.0))
                         .text_color(TEXT_MUTED)
@@ -6569,7 +7169,7 @@ impl WorkspaceWindow {
                 )
                 .child(
                     div()
-                        .min_w(px(0.0))
+                        .min_w(rems(0.0 / 16.0))
                         .flex_1()
                         .flex()
                         .flex_col()
@@ -6577,7 +7177,7 @@ impl WorkspaceWindow {
                         .child(
                             div()
                                 .w_full()
-                                .min_w(px(0.0))
+                                .min_w(rems(0.0 / 16.0))
                                 .overflow_hidden()
                                 .text_size(ui_text_px(&self.app.settings, 12.5))
                                 .text_color(if active { TEXT } else { TEXT_CHROME })
@@ -6587,7 +7187,7 @@ impl WorkspaceWindow {
                         .child(
                             div()
                                 .w_full()
-                                .min_w(px(0.0))
+                                .min_w(rems(0.0 / 16.0))
                                 .overflow_hidden()
                                 .text_size(ui_text_px(&self.app.settings, 9.5))
                                 .text_color(TEXT_MUTED)
@@ -6616,14 +7216,14 @@ impl WorkspaceWindow {
         div()
             .id("vault-switcher")
             .absolute()
-            .left(px(RAIL_WIDTH + 6.0))
-            .bottom(px(if self.app.settings.show_status_bar {
-                64.0
+            .left(rems((RAIL_WIDTH + 6.0) / 16.0))
+            .bottom(rems(if self.app.settings.show_status_bar {
+                64.0 / 16.0
             } else {
-                40.0
+                40.0 / 16.0
             }))
-            .w(px(width))
-            .max_h(px(430.0))
+            .w(rems(width / 16.0))
+            .max_h(rems(430.0 / 16.0))
             .p_1()
             .rounded_lg()
             .bg(BG_TAB)
@@ -6649,15 +7249,15 @@ impl WorkspaceWindow {
             .child(
                 div()
                     .id("vault-switcher-scroll")
-                    .max_h(px(320.0))
+                    .max_h(rems(320.0 / 16.0))
                     .overflow_y_scroll()
                     .child(entries),
             )
-            .child(div().my_1().h(px(1.0)).bg(BORDER))
+            .child(div().my_1().h(rems(1.0 / 16.0)).bg(BORDER))
             .child(
                 div()
                     .id("vault-manager-open")
-                    .h(px(34.0))
+                    .h(rems(34.0 / 16.0))
                     .px_3()
                     .rounded_sm()
                     .cursor_pointer()
@@ -6728,9 +7328,9 @@ impl WorkspaceWindow {
             .id(SharedString::from(format!(
                 "settings-font-picker-{target:?}"
             )))
-            .h(px(34.0))
-            .w(px(210.0))
-            .min_w(px(0.0))
+            .h(rems(34.0 / 16.0))
+            .w(rems(210.0 / 16.0))
+            .min_w(rems(0.0 / 16.0))
             .px_3()
             .rounded_md()
             .bg(BG_SELECTED)
@@ -6751,7 +7351,7 @@ impl WorkspaceWindow {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.0))
+                    .min_w(rems(0.0 / 16.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .font_family(family.clone())
@@ -6770,7 +7370,7 @@ impl WorkspaceWindow {
         }
         let fonts = Arc::new(self.available_fonts.clone());
         let weak = cx.weak_entity();
-        let ui_font_size = self.app.settings.ui_font_size;
+        let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
         let rows = list(
             self.font_picker_list.clone(),
             move |index, _window, _app| {
@@ -6780,7 +7380,7 @@ impl WorkspaceWindow {
                 let row_weak = weak.clone();
                 let mut row = div()
                     .id(SharedString::from(format!("font-choice-{index}")))
-                    .h(px(36.0))
+                    .h(rems(36.0 / 16.0))
                     .mx_1()
                     .px_3()
                     .rounded_md()
@@ -6796,7 +7396,7 @@ impl WorkspaceWindow {
                     })
                     .child(
                         div()
-                            .w(px(18.0))
+                            .w(rems(18.0 / 16.0))
                             .flex_none()
                             .text_size(scaled_ui_text_px(ui_font_size, 11.0))
                             .text_color(TEXT_MUTED)
@@ -6805,7 +7405,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(rems(0.0 / 16.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             // Do not preview every installed family in-place: asking GPUI to shape
@@ -6822,16 +7422,16 @@ impl WorkspaceWindow {
                 row.into_any_element()
             },
         )
-        .h(px(440.0))
+        .h(rems(440.0 / 16.0))
         .w_full();
 
         div()
             .id("font-picker-overlay")
             .absolute()
-            .top(px(0.0))
-            .right(px(0.0))
-            .bottom(px(0.0))
-            .left(px(0.0))
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
             .bg(gpui::rgba(0x00000055))
             .occlude()
             .flex()
@@ -6839,8 +7439,8 @@ impl WorkspaceWindow {
             .justify_center()
             .child(
                 div()
-                    .w(px(430.0))
-                    .max_h(px(540.0))
+                    .w(rems(430.0 / 16.0))
+                    .max_h(rems(540.0 / 16.0))
                     .rounded_xl()
                     .overflow_hidden()
                     .bg(BG_TAB)
@@ -6852,7 +7452,7 @@ impl WorkspaceWindow {
                     .flex_col()
                     .child(
                         div()
-                            .h(px(48.0))
+                            .h(rems(48.0 / 16.0))
                             .flex_none()
                             .px_4()
                             .border_b_1()
@@ -6869,7 +7469,7 @@ impl WorkspaceWindow {
                             .child(
                                 div()
                                     .id("font-picker-close")
-                                    .size(px(28.0))
+                                    .size(rems(28.0 / 16.0))
                                     .rounded_sm()
                                     .flex()
                                     .items_center()
@@ -6887,7 +7487,7 @@ impl WorkspaceWindow {
                     .when(self.font_catalog_loading, |panel| {
                         panel.child(
                             div()
-                                .h(px(32.0))
+                                .h(rems(32.0 / 16.0))
                                 .flex_none()
                                 .px_3()
                                 .border_t_1()
@@ -6910,7 +7510,7 @@ impl WorkspaceWindow {
     ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
-            .h(px(34.0))
+            .h(rems(34.0 / 16.0))
             .px_3()
             .rounded_md()
             .bg(BG_SELECTED)
@@ -6935,7 +7535,7 @@ impl WorkspaceWindow {
         let active = self.settings_section == section;
         let mut row = div()
             .id(SharedString::from(format!("settings-nav-{:?}", section)))
-            .h(px(34.0))
+            .h(rems(34.0 / 16.0))
             .px_3()
             .rounded_md()
             .cursor_pointer()
@@ -6961,14 +7561,14 @@ impl WorkspaceWindow {
         description: &'static str,
     ) -> gpui::Div {
         div()
-            .min_h(px(78.0))
+            .min_h(rems(78.0 / 16.0))
             .py_3()
             .flex()
             .items_center()
             .gap_4()
             .child(
                 div()
-                    .min_w(px(0.0))
+                    .min_w(rems(0.0 / 16.0))
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -7032,7 +7632,7 @@ impl WorkspaceWindow {
                                     )),
                             ),
                     )
-                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                     .child(
                         Self::settings_row(
                                 &self.app.settings,
@@ -7041,8 +7641,8 @@ impl WorkspaceWindow {
                         )
                         .child(
                             div()
-                                .w(px(46.0))
-                                .h(px(24.0))
+                                .w(rems(46.0 / 16.0))
+                                .h(rems(24.0 / 16.0))
                                 .rounded_full()
                                 .bg(BG_SELECTED)
                                 .border_1()
@@ -7051,17 +7651,17 @@ impl WorkspaceWindow {
                                 .items_center()
                                 .justify_end()
                                 .px_1()
-                                .child(div().size(px(16.0)).rounded_full().bg(TEXT_MUTED)),
+                                .child(div().size(rems(16.0 / 16.0)).rounded_full().bg(TEXT_MUTED)),
                         ),
                     )
-                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                     .child(
                         Self::settings_row(&self.app.settings, "Language", "Interface language selection will be connected later.")
                             .child(
                                 div()
                                     .id("settings-language-mock")
-                                    .h(px(34.0))
-                                    .w(px(132.0))
+                                    .h(rems(34.0 / 16.0))
+                                    .w(rems(132.0 / 16.0))
                                     .px_3()
                                     .rounded_md()
                                     .bg(BG_SELECTED)
@@ -7129,7 +7729,7 @@ impl WorkspaceWindow {
                             )
                             .child(
                                 div()
-                                    .h(px(34.0))
+                                    .h(rems(34.0 / 16.0))
                                     .px_3()
                                     .rounded_md()
                                     .bg(BG_SELECTED)
@@ -7166,7 +7766,7 @@ impl WorkspaceWindow {
                             )
                             .child(ui_font_button),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7188,7 +7788,7 @@ impl WorkspaceWindow {
                                     ))
                                     .child(
                                         div()
-                                            .w(px(58.0))
+                                            .w(rems(58.0 / 16.0))
                                             .text_center()
                                             .text_size(ui_text_px(&self.app.settings, 11.5))
                                             .text_color(TEXT_MUTED)
@@ -7204,7 +7804,7 @@ impl WorkspaceWindow {
                                     )),
                             ),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7213,7 +7813,7 @@ impl WorkspaceWindow {
                             )
                             .child(tree_font_button),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7235,7 +7835,7 @@ impl WorkspaceWindow {
                                     ))
                                     .child(
                                         div()
-                                            .w(px(58.0))
+                                            .w(rems(58.0 / 16.0))
                                             .text_center()
                                             .text_size(ui_text_px(&self.app.settings, 11.5))
                                             .text_color(TEXT_MUTED)
@@ -7251,7 +7851,7 @@ impl WorkspaceWindow {
                                     )),
                             ),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7265,7 +7865,7 @@ impl WorkspaceWindow {
                                 cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
                             )),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7295,7 +7895,7 @@ impl WorkspaceWindow {
                                     )),
                             ),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7341,7 +7941,7 @@ impl WorkspaceWindow {
                             )
                             .child(editor_font_button),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7363,7 +7963,7 @@ impl WorkspaceWindow {
                                     ))
                                     .child(
                                         div()
-                                            .w(px(56.0))
+                                            .w(rems(56.0 / 16.0))
                                             .text_center()
                                             .text_size(ui_text_px(&self.app.settings, 11.5))
                                             .text_color(TEXT_MUTED)
@@ -7379,7 +7979,7 @@ impl WorkspaceWindow {
                                     )),
                             ),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7393,7 +7993,7 @@ impl WorkspaceWindow {
                                 cx.listener(|this, _, _, cx| this.toggle_reading_mode(cx)),
                             )),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7412,7 +8012,7 @@ impl WorkspaceWindow {
                                 }),
                             )),
                         )
-                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
@@ -7437,7 +8037,7 @@ impl WorkspaceWindow {
                                     ))
                                     .child(
                                         div()
-                                            .w(px(56.0))
+                                            .w(rems(56.0 / 16.0))
                                             .text_center()
                                             .text_size(ui_text_px(&self.app.settings, 11.5))
                                             .text_color(TEXT_MUTED)
@@ -7499,7 +8099,7 @@ impl WorkspaceWindow {
                         .border_color(BORDER)
                         .p_5()
                         .text_size(ui_text_px(&self.app.settings, 11.5))
-                        .line_height(px(17.0))
+                        .line_height(rems(17.0 / 16.0))
                         .text_color(TEXT_MUTED)
                         .child("This section is intentionally present as product-shell scaffolding. Its backing subsystem is not part of this iteration and the controls are not presented as functional."),
                 );
@@ -7515,7 +8115,7 @@ impl WorkspaceWindow {
         let content = self.render_settings_content(cx);
         let font_picker = self.render_font_picker(cx);
         let nav = div()
-            .w(px(300.0))
+            .w(rems(300.0 / 16.0))
             .h_full()
             .flex_none()
             .bg(BG_SIDEBAR)
@@ -7528,7 +8128,7 @@ impl WorkspaceWindow {
             .child(
                 div()
                     .id("settings-search-mock")
-                    .h(px(38.0))
+                    .h(rems(38.0 / 16.0))
                     .mb_3()
                     .px_3()
                     .rounded_lg()
@@ -7572,10 +8172,10 @@ impl WorkspaceWindow {
         div()
             .id("settings-overlay")
             .absolute()
-            .top(px(0.0))
-            .right(px(0.0))
-            .bottom(px(0.0))
-            .left(px(0.0))
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
             .bg(gpui::rgba(0x00000066))
             .occlude()
             .flex()
@@ -7585,8 +8185,8 @@ impl WorkspaceWindow {
                 div()
                     .w_full()
                     .h_full()
-                    .max_w(px(1180.0))
-                    .max_h(px(780.0))
+                    .max_w(rems(1180.0 / 16.0))
+                    .max_h(rems(780.0 / 16.0))
                     .mx(px(36.0))
                     .my(px(34.0))
                     .rounded_xl()
@@ -7600,7 +8200,7 @@ impl WorkspaceWindow {
                     .flex_col()
                     .child(
                         div()
-                            .h(px(44.0))
+                            .h(rems(44.0 / 16.0))
                             .flex_none()
                             .bg(BG_TAB)
                             .border_b_1()
@@ -7618,7 +8218,7 @@ impl WorkspaceWindow {
                             .child(
                                 div()
                                     .id("settings-close")
-                                    .size(px(28.0))
+                                    .size(rems(28.0 / 16.0))
                                     .rounded_sm()
                                     .cursor_pointer()
                                     .hover(|style| style.bg(BG_HOVER))
@@ -7630,17 +8230,22 @@ impl WorkspaceWindow {
                             ),
                     )
                     .child(
-                        div().flex_1().min_h(px(0.0)).flex().child(nav).child(
-                            div()
-                                .id("settings-content-scroll")
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .h_full()
-                                .overflow_y_scroll()
-                                .px(px(46.0))
-                                .py(px(38.0))
-                                .child(content),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_h(rems(0.0 / 16.0))
+                            .flex()
+                            .child(nav)
+                            .child(
+                                div()
+                                    .id("settings-content-scroll")
+                                    .flex_1()
+                                    .min_w(rems(0.0 / 16.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .px(rems(46.0 / 16.0))
+                                    .py(rems(38.0 / 16.0))
+                                    .child(content),
+                            ),
                     ),
             )
             .child(font_picker)
@@ -7650,11 +8255,11 @@ impl WorkspaceWindow {
         let Some(menu) = self.context_menu.clone() else {
             return div().id("context-menu-empty");
         };
-        let ui_font_size = self.app.settings.ui_font_size;
+        let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
         let item_base = |id: &'static str| {
             div()
                 .id(id)
-                .h(px(30.0))
+                .h(rems(30.0 / 16.0))
                 .w_full()
                 .px_3()
                 .rounded_sm()
@@ -7672,7 +8277,7 @@ impl WorkspaceWindow {
             .absolute()
             .left(menu.position.x)
             .top(menu.position.y)
-            .w(px(190.0))
+            .w(rems(190.0 / 16.0))
             .p_1()
             .rounded_md()
             .bg(BG_TAB)
@@ -7714,7 +8319,7 @@ impl WorkspaceWindow {
                                 cx.notify();
                             })),
                     )
-                    .child(div().h(px(1.0)).my_1().bg(BORDER))
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
                         item_base("context-select-all")
                             .child("Select All")
@@ -7743,7 +8348,7 @@ impl WorkspaceWindow {
                                     cx.notify();
                                 })),
                         )
-                        .child(div().h(px(1.0)).my_1().bg(BORDER));
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 }
                 panel =
                     panel
@@ -7767,7 +8372,7 @@ impl WorkspaceWindow {
                                     cx.notify();
                                 })),
                         )
-                        .child(div().h(px(1.0)).my_1().bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                         .child(
                             item_base("context-rename")
                                 .child("Rename")
@@ -7794,7 +8399,7 @@ impl WorkspaceWindow {
                                 cx.notify();
                             }),
                         ))
-                        .child(div().h(px(1.0)).my_1().bg(BORDER))
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                         .child(
                             item_base("context-reveal")
                                 .child("Reveal in File Manager")
@@ -7814,13 +8419,13 @@ impl WorkspaceWindow {
         };
         div()
             .absolute()
-            .right(px(18.0))
-            .bottom(px(if self.app.settings.show_status_bar {
-                42.0
+            .right(rems(18.0 / 16.0))
+            .bottom(rems(if self.app.settings.show_status_bar {
+                42.0 / 16.0
             } else {
-                18.0
+                18.0 / 16.0
             }))
-            .max_w(px(420.0))
+            .max_w(rems(420.0 / 16.0))
             .px_3()
             .py_2()
             .rounded_md()
@@ -7862,11 +8467,21 @@ impl Focusable for WorkspaceWindow {
 }
 
 impl Render for WorkspaceWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(BASE_REM_SIZE * self.app.settings.ui_zoom));
+        window.set_window_title("InkVault");
         let topbar = self.render_topbar(cx);
         let sidebar = self.render_sidebar(cx);
         let editor_toolbar = self.render_editor_toolbar(cx);
-        let editor = self.render_editor(cx);
+        let editor_font_size = self.app.settings.font_size * self.app.settings.ui_zoom;
+        let editor_font = font(self.app.settings.editor_font_family.clone());
+        let editor_font_id = window.text_system().resolve_font(&editor_font);
+        let ch_advance = window
+            .text_system()
+            .ch_advance(editor_font_id, px(editor_font_size))
+            .map(f32::from)
+            .unwrap_or(editor_font_size * EDITOR_FALLBACK_CH_EM);
+        let editor = self.render_editor(readable_content_width(ch_advance), cx);
         let status = self.render_status();
         let quick_open = self.render_quick_open();
         let notice = self.render_notice();
@@ -7875,7 +8490,7 @@ impl Render for WorkspaceWindow {
         let git_history_popup = self.render_git_history_popup(cx);
         let settings_overlay = self.render_settings_overlay(cx);
         let ui_font_family = self.app.settings.ui_font_family.clone();
-        let ui_font_size = self.app.settings.ui_font_size;
+        let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
 
         div()
             .size_full()
@@ -7917,6 +8532,13 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::on_search_all))
+            .on_action(cx.listener(Self::on_find_in_file))
+            .on_action(cx.listener(Self::on_open_link))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_open_vault_manager))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
             .on_action(cx.listener(Self::on_save_note))
             .on_action(cx.listener(Self::on_new_note))
             .on_action(cx.listener(Self::on_new_folder))
@@ -7944,14 +8566,14 @@ impl Render for WorkspaceWindow {
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(0.0))
+                    .min_h(rems(0.0 / 16.0))
                     .w_full()
                     .flex()
                     .child(sidebar)
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(rems(0.0 / 16.0))
                             .h_full()
                             .flex()
                             .flex_col()
@@ -7979,6 +8601,8 @@ fn render_editor_block(
     copy_text: Option<String>,
     editor_font_size: f32,
     editor_font_family: String,
+    ui_zoom: f32,
+    readable_width: f32,
     weak: gpui::WeakEntity<WorkspaceWindow>,
 ) -> (gpui::Stateful<gpui::Div>, Option<TextLayout>) {
     let prepared = editor_block::prepare(block, decorations);
@@ -7988,11 +8612,12 @@ fn render_editor_block(
     let is_blank = prepared.is_blank;
     let is_hidden_only = prepared.is_hidden_only;
     let caret_byte = prepared.caret_byte;
-    let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.5);
+    let hanging_prefix_byte = prepared.hanging_prefix_byte;
+    let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
     let mut text_layout = None;
 
     let inner = if is_hidden_only {
-        div().w_full().h(px(EDITOR_HIDDEN_LINE_HEIGHT))
+        div().w_full().h(px(EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom))
     } else if is_code {
         let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
         let layout = text.layout().clone();
@@ -8000,12 +8625,12 @@ fn render_editor_block(
         let mut row = div()
             .relative()
             .w_full()
-            .min_w(px(0.0))
-            .min_h(px(31.0))
+            .min_w(rems(0.0 / 16.0))
+            .min_h(rems(31.0 / 16.0))
             .bg(BG_CODE)
-            .px(px(18.0))
-            .pt(px(if round_top { 10.0 } else { 3.0 }))
-            .pb(px(if round_bottom { 10.0 } else { 3.0 }))
+            .px(rems(18.0 / 16.0))
+            .pt(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
+            .pb(px((if round_bottom { 10.0 } else { 3.0 }) * ui_zoom))
             .font_family(editor_font_family.clone())
             .text_size(px(editor_block::font_px(style) * font_scale))
             .line_height(px(editor_block::line_height_px(style) * font_scale))
@@ -8024,10 +8649,10 @@ fn render_editor_block(
                 row = row.child(
                     div()
                         .absolute()
-                        .left(px(18.0))
-                        .top(px(if round_top { 11.0 } else { 4.0 }))
-                        .w(px(1.0))
-                        .h(px(20.0))
+                        .left(rems(18.0 / 16.0))
+                        .top(px((if round_top { 11.0 } else { 4.0 }) * ui_zoom))
+                        .w(rems(1.0 / 16.0))
+                        .h(rems(20.0 / 16.0))
                         .bg(TEXT),
                 );
             } else {
@@ -8048,10 +8673,10 @@ fn render_editor_block(
                         },
                     )
                     .absolute()
-                    .top(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(0.0))
-                    .left(px(0.0)),
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
                 );
             }
         }
@@ -8061,20 +8686,20 @@ fn render_editor_block(
             row = row.child(
                 div()
                     .absolute()
-                    .top(px(7.0))
-                    .right(px(10.0))
+                    .top(rems(7.0 / 16.0))
+                    .right(rems(10.0 / 16.0))
                     .flex()
                     .items_center()
                     .gap_1()
                     .when_some(language, |controls, language| {
                         controls.child(
                             div()
-                                .h(px(22.0))
+                                .h(rems(22.0 / 16.0))
                                 .px_2()
                                 .rounded_sm()
                                 .flex()
                                 .items_center()
-                                .text_size(px(9.5))
+                                .text_size(rems(9.5 / 16.0))
                                 .text_color(TEXT_MUTED)
                                 .child(language),
                         )
@@ -8082,13 +8707,13 @@ fn render_editor_block(
                     .child(
                         div()
                             .id(SharedString::from(format!("code-copy-{index}")))
-                            .h(px(22.0))
+                            .h(rems(22.0 / 16.0))
                             .px_2()
                             .rounded_sm()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(10.0))
+                            .text_size(rems(10.0 / 16.0))
                             .text_color(TEXT_MUTED)
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
@@ -8110,7 +8735,7 @@ fn render_editor_block(
     } else if is_rule {
         div()
             .w_full()
-            .h(px(38.0))
+            .h(rems(38.0 / 16.0))
             .flex()
             .items_center()
             .child(div().w_full().border_t_1().border_color(BORDER))
@@ -8118,87 +8743,150 @@ fn render_editor_block(
         let mut blank = div()
             .relative()
             .w_full()
-            .h(px(EDITOR_BLANK_LINE_HEIGHT))
+            .h(px(EDITOR_BLANK_LINE_HEIGHT * ui_zoom))
             .cursor(CursorStyle::IBeam);
         if caret_byte == Some(0) {
             blank = blank.child(
                 div()
                     .absolute()
-                    .left(px(0.0))
-                    .top(px(4.0))
-                    .w(px(1.0))
-                    .h(px(20.0))
+                    .left(rems(0.0 / 16.0))
+                    .top(rems(4.0 / 16.0))
+                    .w(rems(1.0 / 16.0))
+                    .h(rems(20.0 / 16.0))
                     .bg(TEXT),
             );
         }
         blank
     } else {
-        let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
-        let layout = text.layout().clone();
-        text_layout = Some(layout.clone());
-        let mut row = div()
-            .relative()
-            .w_full()
-            .min_w(px(0.0))
-            .font_family(editor_font_family.clone())
-            .text_size(px(editor_block::font_px(style) * font_scale))
-            .line_height(px(editor_block::line_height_px(style) * font_scale))
-            .text_color(editor_block::color(style))
-            .cursor(CursorStyle::IBeam)
-            .whitespace_normal()
-            .child(text);
-        if let Some(caret_byte) = caret_byte {
-            let caret_layout = layout;
-            row = row.child(
-                canvas(
-                    |_, _, _| (),
-                    move |_, _, window, _| {
-                        if let Some(position) = caret_layout.position_for_index(caret_byte) {
-                            window.paint_quad(fill(
-                                gpui::Bounds::new(
-                                    position,
-                                    size(px(1.0), caret_layout.line_height()),
-                                ),
-                                TEXT,
-                            ));
-                        }
-                    },
-                )
-                .absolute()
-                .top(px(0.0))
-                .right(px(0.0))
-                .bottom(px(0.0))
-                .left(px(0.0)),
-            );
+        let split_prefix = hanging_prefix_byte
+            .map(|prefix| clamp_char_boundary(&prepared.text, prefix))
+            .filter(|prefix| *prefix > 0 && *prefix < prepared.text.len())
+            // Keep the raw marker editable when the caret itself is inside it. As soon as the
+            // caret is in list content (the common case), the hanging layout is safe to use.
+            .filter(|prefix| caret_byte.is_none_or(|caret| caret >= *prefix));
+
+        if let Some(prefix_byte) = split_prefix {
+            let prefix = StyledText::new(prepared.text[..prefix_byte].to_owned())
+                .with_highlights(clip_highlights(&prepared.highlights, 0..prefix_byte));
+            let body_text =
+                StyledText::new(prepared.text[prefix_byte..].to_owned()).with_highlights(
+                    clip_highlights(&prepared.highlights, prefix_byte..prepared.text.len()),
+                );
+            let layout = body_text.layout().clone();
+            text_layout = Some(layout.clone());
+            let mut row = div()
+                .relative()
+                .w_full()
+                .min_w(rems(0.0 / 16.0))
+                .flex()
+                .items_start()
+                .font_family(editor_font_family.clone())
+                .text_size(px(editor_block::font_px(style) * font_scale))
+                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .text_color(editor_block::color(style))
+                .cursor(CursorStyle::IBeam)
+                .child(div().flex_none().whitespace_nowrap().child(prefix))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(rems(0.0 / 16.0))
+                        .whitespace_normal()
+                        .child(body_text),
+                );
+            if let Some(caret_byte) = caret_byte {
+                let body_caret = caret_byte.saturating_sub(prefix_byte);
+                let caret_layout = layout;
+                row = row.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            if let Some(position) = caret_layout.position_for_index(body_caret) {
+                                window.paint_quad(fill(
+                                    gpui::Bounds::new(
+                                        position,
+                                        size(px(1.0), caret_layout.line_height()),
+                                    ),
+                                    TEXT,
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+            }
+            row
+        } else {
+            let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
+            let layout = text.layout().clone();
+            text_layout = Some(layout.clone());
+            let mut row = div()
+                .relative()
+                .w_full()
+                .min_w(rems(0.0 / 16.0))
+                .font_family(editor_font_family.clone())
+                .text_size(px(editor_block::font_px(style) * font_scale))
+                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .text_color(editor_block::color(style))
+                .cursor(CursorStyle::IBeam)
+                .whitespace_normal()
+                .child(text);
+            if let Some(caret_byte) = caret_byte {
+                let caret_layout = layout;
+                row = row.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            if let Some(position) = caret_layout.position_for_index(caret_byte) {
+                                window.paint_quad(fill(
+                                    gpui::Bounds::new(
+                                        position,
+                                        size(px(1.0), caret_layout.line_height()),
+                                    ),
+                                    TEXT,
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+            }
+            if style == inkvault_core::display_map::TextStyleId::Quote {
+                row = row
+                    .border_l_2()
+                    .border_color(BORDER)
+                    .pl_3()
+                    .text_color(TEXT_MUTED);
+            }
+            row
         }
-        if style == inkvault_core::display_map::TextStyleId::Quote {
-            row = row
-                .border_l_2()
-                .border_color(BORDER)
-                .pl_3()
-                .text_color(TEXT_MUTED);
-        }
-        row
     };
 
     let heading_top = match style {
-        inkvault_core::display_map::TextStyleId::Heading1 => 18.0,
-        inkvault_core::display_map::TextStyleId::Heading2 => 14.0,
+        inkvault_core::display_map::TextStyleId::Heading1 => 18.0 * ui_zoom,
+        inkvault_core::display_map::TextStyleId::Heading2 => 14.0 * ui_zoom,
         inkvault_core::display_map::TextStyleId::Heading3
-        | inkvault_core::display_map::TextStyleId::Heading => 10.0,
+        | inkvault_core::display_map::TextStyleId::Heading => 10.0 * ui_zoom,
         _ => 0.0,
     };
     let heading_bottom = match style {
-        inkvault_core::display_map::TextStyleId::Heading1 => 8.0,
-        inkvault_core::display_map::TextStyleId::Heading2 => 6.0,
+        inkvault_core::display_map::TextStyleId::Heading1 => 8.0 * ui_zoom,
+        inkvault_core::display_map::TextStyleId::Heading2 => 6.0 * ui_zoom,
         inkvault_core::display_map::TextStyleId::Heading3
-        | inkvault_core::display_map::TextStyleId::Heading => 4.0,
+        | inkvault_core::display_map::TextStyleId::Heading => 4.0 * ui_zoom,
         _ => 0.0,
     };
 
     let mut content = div()
         .w_full()
-        .max_w(px(EDITOR_CONTENT_MAX_WIDTH))
+        .max_w(px(readable_width))
         .mx_auto()
         .child(inner);
     if is_code && round_top {
@@ -8208,7 +8896,7 @@ fn render_editor_block(
         content = content.mb_1();
     }
     let top_padding = if index == 0 {
-        EDITOR_TOP_PADDING
+        EDITOR_TOP_PADDING * ui_zoom
     } else if is_code {
         0.0
     } else {
@@ -8218,7 +8906,7 @@ fn render_editor_block(
         content = content.pt(px(top_padding));
     }
     let bottom_padding = if index + 1 == block_count {
-        EDITOR_BOTTOM_PADDING
+        EDITOR_BOTTOM_PADDING * ui_zoom
     } else if is_code {
         0.0
     } else {
@@ -8235,7 +8923,7 @@ fn render_editor_block(
                 block.line_index
             )))
             .w_full()
-            .px(px(EDITOR_HORIZONTAL_PADDING))
+            .px(px(EDITOR_HORIZONTAL_PADDING * ui_zoom))
             .child(content),
         text_layout,
     )
@@ -8249,11 +8937,36 @@ fn source_offset_for_pointer(
     let Some(layout) = layout else {
         return block.source.start;
     };
-    let visible = layout
+    let mut visible = layout
         .index_for_position(position)
         .unwrap_or_else(|nearest| nearest)
         .min(layout.len());
+    if let Some(prefix) = editor_block::hanging_prefix_byte(block) {
+        let full_visible_len = block.visible_text().len();
+        if prefix > 0 && layout.len().saturating_add(prefix) == full_visible_len {
+            if f32::from(position.x) < f32::from(layout.bounds().origin.x)
+                && let Some(task_marker) = block.task_marker.as_ref()
+            {
+                return task_marker.start;
+            }
+            visible = visible.saturating_add(prefix).min(full_visible_len);
+        }
+    }
     visible_byte_to_source(block, visible)
+}
+
+fn clip_highlights(
+    highlights: &[(std::ops::Range<usize>, HighlightStyle)],
+    slice: std::ops::Range<usize>,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    highlights
+        .iter()
+        .filter_map(|(range, style)| {
+            let start = range.start.max(slice.start);
+            let end = range.end.min(slice.end);
+            (start < end).then(|| (start - slice.start..end - slice.start, style.clone()))
+        })
+        .collect()
 }
 
 fn clamp_char_boundary(text: &str, cursor: usize) -> usize {
@@ -8368,19 +9081,21 @@ fn scaled_ui_text_px(ui_font_size: f32, base: f32) -> Pixels {
 }
 
 fn ui_text_px(settings: &AppSettings, base: f32) -> Pixels {
-    scaled_ui_text_px(settings.ui_font_size, base)
+    let scaled = scaled_ui_text_px(settings.ui_font_size, base);
+    px(f32::from(scaled) * settings.ui_zoom)
 }
 
 fn vertical_scrollbar_geometry(
     viewport_height: f32,
     visible_fraction: f32,
     progress: f32,
+    min_thumb: f32,
 ) -> Option<(f32, f32)> {
     if viewport_height <= 0.5 || !(0.0..1.0).contains(&visible_fraction) {
         return None;
     }
-    let thumb_height = (viewport_height * visible_fraction)
-        .clamp(SCROLLBAR_MIN_THUMB.min(viewport_height), viewport_height);
+    let thumb_height =
+        (viewport_height * visible_fraction).clamp(min_thumb.min(viewport_height), viewport_height);
     let travel = viewport_height - thumb_height;
     if travel <= 0.5 {
         return None;

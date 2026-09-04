@@ -21,6 +21,7 @@ pub struct PreparedBlock {
     pub text: String,
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
     pub caret_byte: Option<usize>,
+    pub hanging_prefix_byte: Option<usize>,
     pub primary_style: TextStyleId,
     pub is_rule: bool,
     pub is_blank: bool,
@@ -191,6 +192,9 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
         caret_byte = Some(0);
     }
 
+    let hanging_prefix_byte =
+        hanging_prefix_byte(block).filter(|prefix| *prefix > 0 && *prefix < text.len());
+
     let trimmed = text.trim();
     PreparedBlock {
         is_rule: !block.raw_reveal && matches!(trimmed, "---" | "***" | "___"),
@@ -200,8 +204,55 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
         text,
         highlights,
         caret_byte: decorations.caret_visible.then_some(caret_byte).flatten(),
+        hanging_prefix_byte,
         primary_style,
     }
+}
+
+#[must_use]
+pub fn hanging_prefix_byte(block: &VisualBlock) -> Option<usize> {
+    block
+        .list_content_start
+        .and_then(|content_start| source_to_visible_byte(block, content_start))
+}
+
+fn source_to_visible_byte(block: &VisualBlock, target: SourceOffset) -> Option<usize> {
+    if target.0 < block.source.start.0 || target.0 > block.source.end.0 {
+        return None;
+    }
+    let mut visible = 0usize;
+    for run in &block.runs {
+        match run {
+            VisualRun::Text { source, text, .. } => {
+                if target.0 <= source.start.0 {
+                    return Some(visible);
+                }
+                if target.0 <= source.end.0 {
+                    let source_len = source.end.0.saturating_sub(source.start.0);
+                    if source_len == text.len() {
+                        return Some(visible + (target.0 - source.start.0).min(text.len()));
+                    }
+                    return Some(visible + text.len());
+                }
+                visible += text.len();
+            }
+            VisualRun::Hidden { source } => {
+                if target.0 <= source.end.0 {
+                    return Some(visible);
+                }
+            }
+            VisualRun::Replacement { source, label } => {
+                if target.0 <= source.start.0 {
+                    return Some(visible);
+                }
+                if target.0 <= source.end.0 {
+                    return Some(visible + label.len());
+                }
+                visible += label.len();
+            }
+        }
+    }
+    Some(visible)
 }
 
 fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> HighlightStyle {
@@ -292,6 +343,23 @@ mod tests {
     use inkvault_core::display_map::{CodeBlockPart, VisualBlock};
 
     #[test]
+    fn list_projection_exposes_hanging_indent_after_task_marker() {
+        let map = inkvault_core::display_map::build_display_map(
+            "- [ ] a long task body",
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
+        let prefix = prepared.hanging_prefix_byte.expect("list prefix");
+        assert_eq!(&prepared.text[..prefix], "• [ ] ");
+        assert_eq!(&prepared.text[prefix..], "a long task body");
+        assert_eq!(
+            map.blocks[0].task_marker,
+            Some(SourceOffset(2)..SourceOffset(5))
+        );
+    }
+
+    #[test]
     fn inline_code_does_not_turn_the_entire_paragraph_into_a_code_block() {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(12),
@@ -299,6 +367,8 @@ mod tests {
             raw_reveal: false,
             code_block: None,
             code_language: None,
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Body,
             runs: vec![
                 VisualRun::Text {
@@ -332,6 +402,8 @@ mod tests {
             raw_reveal: true,
             code_block: Some(CodeBlockPart::Body),
             code_language: Some("yaml".into()),
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(9),
@@ -353,6 +425,8 @@ mod tests {
             raw_reveal: true,
             code_block: None,
             code_language: None,
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Heading1,
             runs: vec![
                 VisualRun::Text {
@@ -380,6 +454,8 @@ mod tests {
             raw_reveal: true,
             code_block: None,
             code_language: None,
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(5),
@@ -412,6 +488,8 @@ mod tests {
             raw_reveal: false,
             code_block: Some(CodeBlockPart::Body),
             code_language: Some("rust".into()),
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),
@@ -431,6 +509,8 @@ mod tests {
             raw_reveal: false,
             code_block: Some(CodeBlockPart::Body),
             code_language: Some("rust".into()),
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(19),
@@ -463,6 +543,8 @@ mod tests {
             raw_reveal: true,
             code_block: None,
             code_language: None,
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),

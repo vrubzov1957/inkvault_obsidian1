@@ -1,5 +1,19 @@
 # Changelog
 
+## Iteration 9 — readable editor, native app chrome, zoom, find and list fidelity — 2026-09-04
+
+- Replaced the previous fixed editor-width cap with an 83-column readable measure derived from GPUI 0.2.2 `TextSystem::ch_advance` for the configured editor font at the effective zoomed font size. The text column stays centered and surplus viewport width becomes symmetric outer space.
+- Made the note title center against symmetric toolbar side lanes, so Git Commit/history controls no longer shift the title when they appear or change width.
+- Corrected the Iteration 8 minimap fidelity failure: sampled lines now retain bounded non-whitespace runs/indentation instead of one solid bar, dense/semantic rows win sampling collisions, and the coalesced edit refresh delay is 400 ms. Added `docs/architecture/inkvault-minimap-iteration-9-followup.md` with the VS Code/Monaco comparison and the bounded follow-up decision.
+- Added explicit runtime application identity (`InkVault`, `io.inkvault.app`), native GPUI application menus, and activation. The macOS menu now exposes Settings, Vault Manager, Find in Note, Open Link and View zoom commands while retaining the existing packaged bundle identity.
+- Added persisted application zoom (`75%..150%`, 10% steps) on `Cmd/Ctrl+=`, `Cmd/Ctrl+-`, and `Cmd/Ctrl+0`. Shell geometry and SVG icon sizes use GPUI rem scaling; editor text/layout geometry follows the same zoom explicitly, persisted logical widths remain unscaled, and virtual editor rows preserve the top source-line anchor across scale changes. ADR-0003 records the contract.
+- Added in-file `Cmd/Ctrl+F`: a floating upper-right search surface with yellow match highlights, previous/next navigation, case-sensitive, whole-word and regex toggles, bounded/coalescing background matching, and generation/document/revision stale-result guards.
+- Reading/editing-mode transitions now restore the logical top source line instead of resetting the document position.
+- Reworked Markdown list projection around one shared list-prefix parser. Wrapped list/task content now uses a hanging indent aligned under the first content character; ordered `1.`/`1)`, unordered and task markers share the same source-derived anchor.
+- Completed the next handbook §19.6 slice: task-checkbox clicks mutate only the task state in one undoable editor transaction, and internal Markdown/wikilinks support `Cmd/Ctrl+click` plus an explicit `Cmd/Ctrl+Enter` Open Link command while ordinary clicks still place the caret.
+- Bundled the four Iteration 9 visual inputs under `docs/ui/` and updated the source audit to validate the evidence actually present in the Iteration 8 baseline rather than four historical PNG assertions whose files were absent from that archive.
+- Expanded `scripts/source-audit.sh`; Iteration 9 source audit passes 260 checks. `Cargo.toml`, `Cargo.lock`, and `rust-toolchain.toml` remain unchanged. Native Rust/GPUI format/test/clippy/build checks are not-run in this sandbox because Rust 1.98.0/cargo/rustfmt/clippy/just are not installed and outbound package/toolchain download is unavailable.
+
 ## Iteration 8 — Git hardening, reading mode, minimap and indentation — 2026-09-04
 
 - Closed the four project-local `dead_code` warnings from the Iteration 7 native run by either consuming the file/revision scope fields in stale-result guards or removing the unused projection wrapper. The remaining `block 0.1.6` / `proc-macro-error2 2.0.1` future-incompat notices are transitive through the handbook-pinned GPUI 0.2.2 dependency graph and were not hidden by dependency churn.

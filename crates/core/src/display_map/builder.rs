@@ -1,7 +1,7 @@
 use super::{CodeBlockPart, DisplayMap, TextStyleId, VisualBlock, VisualRun};
 use crate::{
     Revision, SourceOffset,
-    markdown::{LineStyle, classify_line},
+    markdown::{LineStyle, classify_line, projection::markdown_list_prefix},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +32,18 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
         let raw_reveal = line_index == reveal_line;
         let code_block = line.code_block.map(|(_, part)| part);
         let code_language = line.code_language.clone();
+        let list_prefix = code_block
+            .is_none()
+            .then(|| markdown_list_prefix(line.raw))
+            .flatten();
+        let list_content_start = list_prefix
+            .as_ref()
+            .map(|prefix| SourceOffset(line.start + prefix.content_start));
+        let task_marker = list_prefix.as_ref().and_then(|prefix| {
+            prefix.task_marker.as_ref().map(|range| {
+                SourceOffset(line.start + range.start)..SourceOffset(line.start + range.end)
+            })
+        });
         let block_style = if code_block.is_some() {
             TextStyleId::Code
         } else {
@@ -65,6 +77,8 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
             raw_reveal,
             code_block,
             code_language,
+            list_content_start,
+            task_marker,
             block_style,
             runs,
         });
@@ -77,6 +91,8 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
             raw_reveal: true,
             code_block: None,
             code_language: None,
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Body,
             runs: Vec::new(),
         });

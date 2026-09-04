@@ -46,6 +46,8 @@ mod tests {
             raw_reveal: false,
             code_block: None,
             code_language: None,
+            list_content_start: None,
+            task_marker: None,
             block_style: TextStyleId::Body,
             runs,
         }

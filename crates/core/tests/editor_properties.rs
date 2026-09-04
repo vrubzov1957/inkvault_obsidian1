@@ -159,3 +159,28 @@ fn shift_tab_unindents_spaces_or_tab_without_normalizing_other_bytes() {
     );
     assert_eq!(editor.source(), "alpha\nβeta\ngamma");
 }
+
+#[test]
+fn task_checkbox_toggle_is_one_undoable_transaction() {
+    let mut editor = EditorAdapter::new("- [ ] ship it\nnext");
+    editor
+        .set_cursor(SourceOffset("- [ ] ship it".len()), false)
+        .expect("cursor");
+    let outcome = editor
+        .toggle_task_checkbox_at(SourceOffset(2))
+        .expect("toggle task")
+        .expect("task marker");
+    assert_eq!(editor.source(), "- [x] ship it\nnext");
+    assert_eq!(outcome.old_range, SourceOffset(3)..SourceOffset(4));
+    assert_eq!(editor.cursor_offset(), SourceOffset("- [ ] ship it".len()));
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "- [ ] ship it\nnext");
+}
+
+#[test]
+fn markdown_enter_preserves_parenthesized_ordered_list_style() {
+    let mut editor = EditorAdapter::new("9) item");
+    editor.set_cursor(SourceOffset(7), false).expect("cursor");
+    editor.insert_markdown_newline().expect("ordered newline");
+    assert_eq!(editor.source(), "9) item\n10) ");
+}

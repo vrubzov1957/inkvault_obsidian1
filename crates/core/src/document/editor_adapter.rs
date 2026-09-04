@@ -1,4 +1,6 @@
-use crate::{CoreError, CoreResult, Revision, SourceOffset};
+use crate::{
+    CoreError, CoreResult, Revision, SourceOffset, markdown::projection::markdown_list_prefix,
+};
 use floem_editor_core::{
     cursor::Cursor,
     selection::Selection,
@@ -212,7 +214,7 @@ impl EditorAdapter {
             .find('\n')
             .map_or(source.len(), |index| cursor + index);
         let line = &source[line_start..line_end];
-        let Some(prefix) = parse_markdown_list_prefix(line) else {
+        let Some(prefix) = markdown_list_prefix(line) else {
             return self.insert("\n");
         };
         let relative_cursor = cursor - line_start;
@@ -233,6 +235,44 @@ impl EditorAdapter {
             &line[..prefix.indent_len],
             prefix.continuation
         ))
+    }
+
+    /// Toggle a Markdown task marker at `offset` as one editor transaction. The offset must fall
+    /// inside an existing `[ ]`, `[x]`, or `[X]` task marker on a list item.
+    pub fn toggle_task_checkbox_at(
+        &mut self,
+        offset: SourceOffset,
+    ) -> CoreResult<Option<EditOutcome>> {
+        self.validate_offset(offset.0)?;
+        let source = self.source();
+        let line_start = source[..offset.0].rfind('\n').map_or(0, |index| index + 1);
+        let line_end = source[offset.0..]
+            .find('\n')
+            .map_or(source.len(), |index| offset.0 + index);
+        let line = &source[line_start..line_end];
+        let Some(prefix) = markdown_list_prefix(line) else {
+            return Ok(None);
+        };
+        let Some(marker) = prefix.task_marker else {
+            return Ok(None);
+        };
+        let absolute = (line_start + marker.start)..(line_start + marker.end);
+        if offset.0 < absolute.start || offset.0 >= absolute.end {
+            return Ok(None);
+        }
+
+        let state = source.as_bytes().get(absolute.start + 1).copied();
+        let replacement = match state {
+            Some(b' ') => "x",
+            Some(b'x' | b'X') => " ",
+            _ => return Ok(None),
+        };
+        let cursor = self.cursor_offset();
+        let outcome = self.replace(absolute.start + 1..absolute.start + 2, replacement)?;
+        // Replacement length is stable, so preserving the existing caret is always valid and
+        // avoids a task click unexpectedly moving keyboard focus into the marker.
+        self.set_cursor(cursor, false)?;
+        Ok(Some(outcome))
     }
 
     /// Indent every logical line touched by a non-empty selection, or insert four spaces at the
@@ -574,66 +614,6 @@ fn selection_char_class(ch: char) -> SelectionCharClass {
     } else {
         SelectionCharClass::Punctuation
     }
-}
-
-#[derive(Clone, Debug)]
-struct MarkdownListPrefix {
-    indent_len: usize,
-    content_start: usize,
-    continuation: String,
-}
-
-fn parse_markdown_list_prefix(line: &str) -> Option<MarkdownListPrefix> {
-    let indent_len = line
-        .char_indices()
-        .find_map(|(index, ch)| (!matches!(ch, ' ' | '\t')).then_some(index))
-        .unwrap_or(line.len());
-    let rest = &line[indent_len..];
-
-    let (marker, after_marker) = if rest.starts_with("- ") {
-        ("- ", &rest[2..])
-    } else if rest.starts_with("* ") {
-        ("* ", &rest[2..])
-    } else if rest.starts_with("+ ") {
-        ("+ ", &rest[2..])
-    } else {
-        let digits = rest
-            .bytes()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        if digits == 0
-            || rest.as_bytes().get(digits) != Some(&b'.')
-            || rest.as_bytes().get(digits + 1) != Some(&b' ')
-        {
-            return None;
-        }
-        let number = rest[..digits].parse::<u64>().ok()?;
-        let marker_len = digits + 2;
-        return Some(MarkdownListPrefix {
-            indent_len,
-            content_start: indent_len + marker_len,
-            continuation: format!("{}. ", number.saturating_add(1)),
-        });
-    };
-
-    let task_len = if after_marker.starts_with("[ ] ")
-        || after_marker.starts_with("[x] ")
-        || after_marker.starts_with("[X] ")
-    {
-        4
-    } else {
-        0
-    };
-    let continuation = if task_len > 0 {
-        format!("{marker}[ ] ")
-    } else {
-        marker.to_owned()
-    };
-    Some(MarkdownListPrefix {
-        indent_len,
-        content_start: indent_len + marker.len() + task_len,
-        continuation,
-    })
 }
 
 fn markdown_heading_prefix_len(line: &str) -> Option<usize> {

@@ -12,6 +12,8 @@ pub const RECENT_FILE_VIEW_LIMIT: usize = 200;
 pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 280.0;
+pub const UI_ZOOM_MIN: f32 = 0.75;
+pub const UI_ZOOM_MAX: f32 = 1.50;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +56,8 @@ pub struct AppSettings {
     pub editor_font_family: String,
     pub ui_font_size: f32,
     pub tree_font_size: f32,
+    /// Application-wide logical zoom. `1.0` is the baseline UI scale.
+    pub ui_zoom: f32,
     pub sidebar_width: f32,
     pub sidebar_visible: bool,
     pub show_status_bar: bool,
@@ -77,6 +81,7 @@ impl Default for AppSettings {
             editor_font_family: "Menlo".into(),
             ui_font_size: 13.0,
             tree_font_size: 13.5,
+            ui_zoom: 1.0,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_visible: true,
             show_status_bar: true,
@@ -98,6 +103,7 @@ impl AppSettings {
         self.font_size = self.font_size.clamp(12.0, 28.0);
         self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
         self.tree_font_size = self.tree_font_size.clamp(10.0, 22.0);
+        self.ui_zoom = self.ui_zoom.clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
         self.minimap_width = self.minimap_width.clamp(64.0, 120.0);
         self.minimap_max_columns = self.minimap_max_columns.clamp(48, 160);
         if self.ui_font_family.trim().is_empty() {
@@ -393,6 +399,7 @@ mod tests {
         assert_eq!(settings.editor_font_family, "Menlo");
         assert_eq!(settings.ui_font_size, 13.0);
         assert_eq!(settings.tree_font_size, 13.5);
+        assert_eq!(settings.ui_zoom, 1.0);
         assert!(!settings.reading_mode);
         assert_eq!(settings.minimap_mode, MinimapMode::Off);
         assert_eq!(settings.minimap_width, 88.0);
@@ -419,6 +426,7 @@ mod tests {
             font_size: 99.0,
             ui_font_size: 99.0,
             tree_font_size: 1.0,
+            ui_zoom: 99.0,
             minimap_width: 999.0,
             minimap_max_columns: usize::MAX,
             ui_font_family: "   ".into(),
@@ -431,6 +439,7 @@ mod tests {
         assert_eq!(settings.font_size, 28.0);
         assert_eq!(settings.ui_font_size, 22.0);
         assert_eq!(settings.tree_font_size, 10.0);
+        assert_eq!(settings.ui_zoom, UI_ZOOM_MAX);
         assert_eq!(settings.minimap_width, 120.0);
         assert_eq!(settings.minimap_max_columns, 160);
         assert_eq!(settings.ui_font_family, "Menlo");

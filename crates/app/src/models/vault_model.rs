@@ -370,7 +370,7 @@ fn restore_tabs(
                 })
             })
         })
-        .or_else(|| (!tabs.is_empty()).then_some(tabs.len() - 1));
+        .or_else(|| (!tabs.is_empty()).then(|| tabs.len() - 1));
     let active_tab = active_index.and_then(|index| tabs.get(index).map(|tab| tab.id));
     let next_tab_id = tabs.len() as u64 + 1;
     (tabs, active_tab, next_tab_id)

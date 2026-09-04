@@ -10,6 +10,7 @@ impl AssetSource for Assets {
             "icons/folder.svg" => Some(include_bytes!("../assets/icons/folder.svg")),
             "icons/chevron-right.svg" => Some(include_bytes!("../assets/icons/chevron-right.svg")),
             "icons/chevron-down.svg" => Some(include_bytes!("../assets/icons/chevron-down.svg")),
+            "icons/chevron-up.svg" => Some(include_bytes!("../assets/icons/chevron-up.svg")),
             "icons/edit.svg" => Some(include_bytes!("../assets/icons/edit.svg")),
             "icons/folder-plus.svg" => Some(include_bytes!("../assets/icons/folder-plus.svg")),
             "icons/sort.svg" => Some(include_bytes!("../assets/icons/sort.svg")),

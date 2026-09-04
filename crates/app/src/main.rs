@@ -3,6 +3,7 @@ mod assets;
 mod bootstrap;
 mod commands;
 mod diagnostics;
+mod find_in_file;
 mod font_catalog;
 mod git;
 mod keymap;
@@ -36,6 +37,8 @@ fn main() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             keymap::bind(cx);
+            platform::app_menu::install(cx);
+            cx.activate(true);
             bootstrap::launch(
                 cx,
                 LaunchOptions {

@@ -48,6 +48,11 @@ pub struct VisualBlock {
     pub code_block: Option<CodeBlockPart>,
     /// Normalized fenced-code info-string language, propagated to every line in the block.
     pub code_language: Option<String>,
+    /// Source byte where list item content begins after indentation, marker, and optional task box.
+    /// Presentation uses this as a hanging-indent anchor for soft-wrapped list paragraphs.
+    pub list_content_start: Option<SourceOffset>,
+    /// Source range of `[ ]` / `[x]` / `[X]` for task-list rows.
+    pub task_marker: Option<Range<SourceOffset>>,
     pub block_style: TextStyleId,
     pub runs: Vec<VisualRun>,
 }

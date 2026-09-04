@@ -1,9 +1,10 @@
-use gpui::{Rgba, Svg, prelude::*, px, svg};
+use gpui::{Rgba, Svg, prelude::*, rems, svg};
 
 pub const SEARCH: &str = "icons/search.svg";
 pub const FOLDER: &str = "icons/folder.svg";
 pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
+pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
 pub const EDIT: &str = "icons/edit.svg";
 pub const FOLDER_PLUS: &str = "icons/folder-plus.svg";
 pub const SORT: &str = "icons/sort.svg";
@@ -20,5 +21,5 @@ pub const BOOK_OPEN: &str = "icons/book-open.svg";
 
 #[must_use]
 pub fn icon(path: &'static str, size: f32, color: Rgba) -> Svg {
-    svg().size(px(size)).path(path).text_color(color)
+    svg().size(rems(size / 16.0)).path(path).text_color(color)
 }
