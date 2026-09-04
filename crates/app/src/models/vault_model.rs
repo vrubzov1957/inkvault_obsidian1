@@ -2,10 +2,24 @@ use inkvault_core::{
     DocumentId, FileId, VaultRelativePath, VaultRoot,
     document::Document,
     quick_open::{PathItem, QuickOpenMatcher},
-    session::VaultSession,
+    save::SaveState,
+    session::{SessionTab, TreeSortMode, VaultSession},
     vault::{VaultInstanceLock, VaultNodeKind, VaultTreeSnapshot},
 };
 use std::collections::{HashMap, HashSet};
+
+const NAVIGATION_HISTORY_LIMIT: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabId(pub u64);
+
+#[derive(Clone, Debug)]
+pub struct NavigationTab {
+    pub id: TabId,
+    pub current_file: FileId,
+    pub back: Vec<FileId>,
+    pub forward: Vec<FileId>,
+}
 
 pub struct VaultModel {
     pub root: VaultRoot,
@@ -14,11 +28,15 @@ pub struct VaultModel {
     pub session: VaultSession,
     pub documents: HashMap<DocumentId, Document>,
     pub file_to_document: HashMap<FileId, DocumentId>,
-    pub tabs: Vec<DocumentId>,
+    pub loading_files: HashSet<FileId>,
+    pub tabs: Vec<NavigationTab>,
+    pub active_tab: Option<TabId>,
     pub active_document: Option<DocumentId>,
     pub selected_node: Option<FileId>,
     pub expanded: HashSet<String>,
+    pub tree_sort: TreeSortMode,
     pub quick_open: QuickOpenMatcher,
+    next_tab_id: u64,
 }
 
 impl VaultModel {
@@ -34,42 +52,240 @@ impl VaultModel {
             .iter()
             .map(|path| path.0.to_string())
             .collect();
-        Self {
+        let (tabs, active_tab, next_tab_id) = restore_tabs(&tree, &session);
+        let mut model = Self {
             root,
             tree,
             _instance_lock: lock,
+            tree_sort: session.tree_sort,
             session,
             documents: HashMap::new(),
             file_to_document: HashMap::new(),
-            tabs: Vec::new(),
+            loading_files: HashSet::new(),
+            tabs,
+            active_tab,
             active_document: None,
             selected_node: None,
             expanded,
             quick_open: QuickOpenMatcher::new(items),
-        }
+            next_tab_id,
+        };
+        model.selected_node = model.active_file();
+        model
     }
 
     pub fn replace_tree(&mut self, tree: VaultTreeSnapshot) {
         self.quick_open.replace_items(path_items(&tree));
         self.tree = tree;
+        self.sync_active_document();
     }
 
-    pub fn add_document(&mut self, document: Document) {
+    pub fn attach_document(&mut self, document: Document) {
         let id = document.id;
+        self.loading_files.remove(&document.file_id);
         self.file_to_document.insert(document.file_id, id);
-        if !self.tabs.contains(&id) {
-            self.tabs.push(id);
-        }
-        self.active_document = Some(id);
         self.documents.insert(id, document);
+        self.sync_active_document();
     }
 
-    pub fn activate_file(&mut self, file_id: FileId) -> bool {
-        let Some(document_id) = self.file_to_document.get(&file_id).copied() else {
+    #[must_use]
+    pub fn active_tab(&self) -> Option<&NavigationTab> {
+        let id = self.active_tab?;
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut NavigationTab> {
+        let id = self.active_tab?;
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    #[must_use]
+    pub fn active_file(&self) -> Option<FileId> {
+        self.active_tab().map(|tab| tab.current_file)
+    }
+
+    #[must_use]
+    pub fn can_go_back(&self) -> bool {
+        self.active_tab().is_some_and(|tab| !tab.back.is_empty())
+    }
+
+    #[must_use]
+    pub fn can_go_forward(&self) -> bool {
+        self.active_tab().is_some_and(|tab| !tab.forward.is_empty())
+    }
+
+    pub fn navigate_active(&mut self, file_id: FileId) -> TabId {
+        if self.active_tab.is_none() {
+            return self.open_new_tab(file_id);
+        }
+        if self.active_file() == Some(file_id) {
+            return self.active_tab.expect("active tab checked above");
+        }
+        let tab_id = self.active_tab.expect("active tab checked above");
+        if let Some(tab) = self.active_tab_mut() {
+            tab.back.push(tab.current_file);
+            trim_history(&mut tab.back);
+            tab.current_file = file_id;
+            tab.forward.clear();
+        }
+        self.sync_active_document();
+        tab_id
+    }
+
+    pub fn open_new_tab(&mut self, file_id: FileId) -> TabId {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        self.tabs.push(NavigationTab {
+            id,
+            current_file: file_id,
+            back: Vec::new(),
+            forward: Vec::new(),
+        });
+        self.active_tab = Some(id);
+        self.sync_active_document();
+        id
+    }
+
+    pub fn activate_tab(&mut self, tab_id: TabId) -> bool {
+        if !self.tabs.iter().any(|tab| tab.id == tab_id) {
+            return false;
+        }
+        self.active_tab = Some(tab_id);
+        self.sync_active_document();
+        true
+    }
+
+    pub fn go_back(&mut self) -> Option<FileId> {
+        let tab = self.active_tab_mut()?;
+        let target = tab.back.pop()?;
+        tab.forward.push(tab.current_file);
+        trim_history(&mut tab.forward);
+        tab.current_file = target;
+        self.sync_active_document();
+        Some(target)
+    }
+
+    pub fn go_forward(&mut self) -> Option<FileId> {
+        let tab = self.active_tab_mut()?;
+        let target = tab.forward.pop()?;
+        tab.back.push(tab.current_file);
+        trim_history(&mut tab.back);
+        tab.current_file = target;
+        self.sync_active_document();
+        Some(target)
+    }
+
+    pub fn close_tab(&mut self, tab_id: TabId) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return false;
         };
-        self.active_document = Some(document_id);
+        let was_active = self.active_tab == Some(tab_id);
+        self.tabs.remove(index);
+        if was_active {
+            self.active_tab = self
+                .tabs
+                .get(index.min(self.tabs.len().saturating_sub(1)))
+                .map(|tab| tab.id);
+        }
+        self.sync_active_document();
         true
+    }
+
+    pub fn remove_files_from_navigation(&mut self, removed: &HashSet<FileId>) {
+        self.tabs.retain(|tab| !removed.contains(&tab.current_file));
+        for tab in &mut self.tabs {
+            tab.back.retain(|file_id| !removed.contains(file_id));
+            tab.forward.retain(|file_id| !removed.contains(file_id));
+        }
+        if self
+            .active_tab
+            .is_some_and(|active| !self.tabs.iter().any(|tab| tab.id == active))
+        {
+            self.active_tab = self.tabs.last().map(|tab| tab.id);
+        }
+        self.sync_active_document();
+    }
+
+    pub fn prune_unreferenced_clean_documents(&mut self) -> Vec<DocumentId> {
+        let referenced = self
+            .tabs
+            .iter()
+            .flat_map(|tab| {
+                std::iter::once(tab.current_file)
+                    .chain(tab.back.iter().copied())
+                    .chain(tab.forward.iter().copied())
+            })
+            .collect::<HashSet<_>>();
+        let removable = self
+            .documents
+            .iter()
+            .filter_map(|(document_id, document)| {
+                (!referenced.contains(&document.file_id)
+                    && matches!(document.disk.save_state, SaveState::Clean))
+                .then_some((*document_id, document.file_id))
+            })
+            .collect::<Vec<_>>();
+        for (document_id, file_id) in &removable {
+            self.documents.remove(document_id);
+            self.file_to_document.remove(file_id);
+        }
+        self.sync_active_document();
+        removable
+            .into_iter()
+            .map(|(document_id, _)| document_id)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn path_for_file(&self, file_id: FileId) -> Option<VaultRelativePath> {
+        self.tree
+            .node(file_id)
+            .map(|node| node.relative_path.clone())
+            .or_else(|| {
+                self.file_to_document
+                    .get(&file_id)
+                    .and_then(|id| self.documents.get(id))
+                    .map(|document| document.relative_path.clone())
+            })
+    }
+
+    pub fn sync_session_navigation(&mut self) {
+        let mut flows = Vec::with_capacity(self.tabs.len());
+        let mut active_index = None;
+        for tab in &self.tabs {
+            let Some(current_path) = self.path_for_file(tab.current_file) else {
+                continue;
+            };
+            if self.active_tab == Some(tab.id) {
+                active_index = Some(flows.len());
+            }
+            flows.push(SessionTab {
+                current_path,
+                back: tab
+                    .back
+                    .iter()
+                    .filter_map(|file_id| self.path_for_file(*file_id))
+                    .collect(),
+                forward: tab
+                    .forward
+                    .iter()
+                    .filter_map(|file_id| self.path_for_file(*file_id))
+                    .collect(),
+            });
+        }
+
+        self.session.tab_flows = flows;
+        self.session.active_tab_index = active_index;
+        self.session.open_tabs = self
+            .session
+            .tab_flows
+            .iter()
+            .map(|tab| tab.current_path.clone())
+            .collect();
+        self.session.active_tab = active_index
+            .and_then(|index| self.session.tab_flows.get(index))
+            .map(|tab| tab.current_path.clone());
+        self.session.tree_sort = self.tree_sort;
     }
 
     #[must_use]
@@ -87,11 +303,83 @@ impl VaultModel {
             };
         }
 
-        self.active_document
-            .and_then(|id| self.documents.get(&id))
-            .and_then(|document| document.relative_path.parent())
-            .filter(|parent| !parent.as_str().is_empty())
-            .map(|parent| VaultRelativePath(parent.to_path_buf()))
+        self.active_file()
+            .and_then(|file_id| self.path_for_file(file_id))
+            .and_then(|path| {
+                path.parent()
+                    .filter(|parent| !parent.as_str().is_empty())
+                    .map(|parent| VaultRelativePath(parent.to_path_buf()))
+            })
+    }
+
+    fn sync_active_document(&mut self) {
+        self.active_document = self
+            .active_file()
+            .and_then(|file_id| self.file_to_document.get(&file_id).copied());
+    }
+}
+
+fn restore_tabs(
+    tree: &VaultTreeSnapshot,
+    session: &VaultSession,
+) -> (Vec<NavigationTab>, Option<TabId>, u64) {
+    let source = if session.tab_flows.is_empty() {
+        session
+            .open_tabs
+            .iter()
+            .map(|path| SessionTab {
+                current_path: path.clone(),
+                back: Vec::new(),
+                forward: Vec::new(),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        session.tab_flows.clone()
+    };
+
+    let mut tabs = Vec::new();
+    for flow in source {
+        let Some(current_file) = tree.by_path(&flow.current_path).map(|node| node.id) else {
+            continue;
+        };
+        let id = TabId(tabs.len() as u64 + 1);
+        tabs.push(NavigationTab {
+            id,
+            current_file,
+            back: flow
+                .back
+                .iter()
+                .filter_map(|path| tree.by_path(path).map(|node| node.id))
+                .collect(),
+            forward: flow
+                .forward
+                .iter()
+                .filter_map(|path| tree.by_path(path).map(|node| node.id))
+                .collect(),
+        });
+    }
+
+    let active_index = session
+        .active_tab_index
+        .filter(|index| *index < tabs.len())
+        .or_else(|| {
+            session.active_tab.as_ref().and_then(|path| {
+                tabs.iter().position(|tab| {
+                    tree.node(tab.current_file)
+                        .is_some_and(|node| &node.relative_path == path)
+                })
+            })
+        })
+        .or_else(|| (!tabs.is_empty()).then_some(tabs.len() - 1));
+    let active_tab = active_index.and_then(|index| tabs.get(index).map(|tab| tab.id));
+    let next_tab_id = tabs.len() as u64 + 1;
+    (tabs, active_tab, next_tab_id)
+}
+
+fn trim_history(history: &mut Vec<FileId>) {
+    if history.len() > NAVIGATION_HISTORY_LIMIT {
+        let excess = history.len() - NAVIGATION_HISTORY_LIMIT;
+        history.drain(0..excess);
     }
 }
 
@@ -106,4 +394,23 @@ fn path_items(tree: &VaultTreeSnapshot) -> Vec<PathItem> {
             title: None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_switches_content_inside_one_tab() {
+        let mut tab = NavigationTab {
+            id: TabId(1),
+            current_file: FileId(1),
+            back: Vec::new(),
+            forward: Vec::new(),
+        };
+        tab.back.push(tab.current_file);
+        tab.current_file = FileId(2);
+        assert_eq!(tab.back, vec![FileId(1)]);
+        assert_eq!(tab.current_file, FileId(2));
+    }
 }

@@ -2,11 +2,7 @@ use inkvault_core::{
     DocumentId, Revision,
     display_map::{DisplayMap, build_display_map},
 };
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 #[derive(Clone)]
 struct ProjectionCache {
@@ -21,8 +17,9 @@ pub struct EditorViewState {
     pub reveal_line: usize,
     pub dirty_since: HashMap<DocumentId, Instant>,
     pub save_in_flight: HashMap<DocumentId, u64>,
-    pub pending_close: HashSet<DocumentId>,
     pub pending_scroll_line: Option<usize>,
+    pub top_visible_line: usize,
+    pub scrolled_from_top: bool,
     projection: Option<ProjectionCache>,
 }
 

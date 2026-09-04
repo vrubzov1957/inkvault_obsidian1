@@ -6,4 +6,4 @@ pub mod vault_model;
 pub use app_model::AppModel;
 pub use editor_view_state::EditorViewState;
 pub use search_state::{PendingSearchJump, SearchMode, SearchState};
-pub use vault_model::VaultModel;
+pub use vault_model::{TabId, VaultModel};

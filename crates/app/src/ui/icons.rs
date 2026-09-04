@@ -8,13 +8,10 @@ pub const EDIT: &str = "icons/edit.svg";
 pub const FOLDER_PLUS: &str = "icons/folder-plus.svg";
 pub const SORT: &str = "icons/sort.svg";
 pub const PANEL_LEFT: &str = "icons/panel-left.svg";
-pub const BOOKMARK: &str = "icons/bookmark.svg";
-pub const MORE: &str = "icons/more.svg";
 pub const CLOSE: &str = "icons/x.svg";
-pub const PLUS: &str = "icons/plus.svg";
-pub const BOOK_OPEN: &str = "icons/book-open.svg";
 pub const ARROW_LEFT: &str = "icons/arrow-left.svg";
 pub const ARROW_RIGHT: &str = "icons/arrow-right.svg";
+pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const COLLAPSE: &str = "icons/collapse.svg";
 
 #[must_use]

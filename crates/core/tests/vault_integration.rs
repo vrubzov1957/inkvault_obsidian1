@@ -173,3 +173,68 @@ fn app_initiated_folder_rename_preserves_descendant_identities() {
         Some(folder_id)
     );
 }
+
+#[test]
+fn app_initiated_note_move_preserves_file_identity_and_emits_rename_delta() {
+    use inkvault_core::{
+        VaultRelativePath,
+        vault::{VaultDelta, full_reconcile_after_rename, move_to},
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(temp.path().join("archive")).expect("archive folder");
+    fs::write(temp.path().join("before.md"), "body").expect("write note");
+    let root = VaultRoot::open(temp.path()).expect("vault");
+    let baseline = scan_vault(&root, 1).expect("baseline scan");
+    let before = VaultRelativePath(camino::Utf8PathBuf::from("before.md"));
+    let archive = VaultRelativePath(camino::Utf8PathBuf::from("archive"));
+    let original_id = baseline.by_path(&before).expect("before node").id;
+
+    let target = move_to(&root, &before, Some(&archive)).expect("move note");
+    let after = root.relative_utf8(&target).expect("after path");
+    let (tree, deltas) =
+        full_reconcile_after_rename(&root, &baseline, &before, &after).expect("reconcile move");
+
+    assert_eq!(tree.by_path(&after).expect("moved note").id, original_id);
+    assert!(deltas.iter().any(|delta| matches!(
+        delta,
+        VaultDelta::Renamed {
+            file_id: Some(id),
+            from,
+            to,
+        } if *id == original_id && from == &before && to == &after
+    )));
+}
+
+#[test]
+fn app_initiated_folder_move_preserves_descendant_identities() {
+    use inkvault_core::{
+        VaultRelativePath,
+        vault::{full_reconcile_after_rename, move_to},
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(temp.path().join("before")).expect("source folder");
+    fs::create_dir(temp.path().join("archive")).expect("destination folder");
+    fs::write(temp.path().join("before/note.md"), "body").expect("write note");
+    let root = VaultRoot::open(temp.path()).expect("vault");
+    let baseline = scan_vault(&root, 1).expect("baseline scan");
+    let before = VaultRelativePath(camino::Utf8PathBuf::from("before"));
+    let archive = VaultRelativePath(camino::Utf8PathBuf::from("archive"));
+    let old_note = VaultRelativePath(camino::Utf8PathBuf::from("before/note.md"));
+    let folder_id = baseline.by_path(&before).expect("folder node").id;
+    let note_id = baseline.by_path(&old_note).expect("note node").id;
+
+    let target = move_to(&root, &before, Some(&archive)).expect("move folder");
+    let after = root.relative_utf8(&target).expect("after path");
+    let new_note = VaultRelativePath(camino::Utf8PathBuf::from("archive/before/note.md"));
+    let (tree, _) =
+        full_reconcile_after_rename(&root, &baseline, &before, &after).expect("reconcile move");
+
+    assert_eq!(tree.by_path(&after).expect("moved folder").id, folder_id);
+    assert_eq!(tree.by_path(&new_note).expect("moved note").id, note_id);
+    assert_eq!(
+        tree.by_path(&new_note).expect("moved note").parent,
+        Some(folder_id)
+    );
+}

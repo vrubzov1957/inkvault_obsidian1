@@ -2,8 +2,10 @@ use crate::{
     app_events::AppEvent,
     bootstrap::{self, WorkspaceInit},
     commands::*,
-    models::{AppModel, EditorViewState, PendingSearchJump, SearchMode, SearchState, VaultModel},
-    platform::paths::vault_prompt_options,
+    models::{
+        AppModel, EditorViewState, PendingSearchJump, SearchMode, SearchState, TabId, VaultModel,
+    },
+    platform::paths::{move_prompt_options, vault_prompt_options},
     ui::{
         conflict_banner::CONFLICT_COPY,
         editor::{
@@ -14,10 +16,13 @@ use crate::{
         file_tree::visible_rows,
         icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
-        search_panel::{SEARCH_INPUT_HEIGHT, SEARCH_RESULT_HEIGHT},
+        search_panel::{
+            SEARCH_INPUT_HEIGHT, SEARCH_RESULT_HEIGHT, result_file_name, single_line_snippet,
+            snippet_highlights,
+        },
         shell::{
             BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_INACTIVE,
-            BORDER, CODE, TEXT, TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY,
+            BORDER, CODE, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY,
         },
         sidebar::{DEFAULT_TREE_WIDTH, RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -26,23 +31,23 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, KeyDownEvent, ListAlignment,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, SharedString,
-    StyledText, TextLayout, Timer, Window, WindowControlArea, canvas, div, fill, list, prelude::*,
-    px, size,
+    App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, HighlightStyle, Hsla,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, Render, SharedString, StyledText, TextLayout, Timer, Window,
+    WindowControlArea, canvas, div, fill, list, prelude::*, px, size,
 };
 use inkvault_core::{
-    DocumentId, FileId, Revision, SourceOffset,
+    DocumentId, FileId, Revision, SourceOffset, VaultRelativePath,
     display_map::{CodeBlockPart, DisplayMap, VisualBlock, visible_byte_to_source},
     document::{Document, encode_utf8, load_note_file},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
         SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
     },
-    session::{AppSettings, save_settings, save_vault_session},
+    session::{AppSettings, VaultSession, save_settings, save_vault_session},
     vault::{
         VaultDelta, VaultNodeKind, VaultWatcher, create_folder, create_note, full_reconcile,
-        full_reconcile_after_rename, rename, validate_rename_stem,
+        full_reconcile_after_rename, move_to, move_to_trash, rename, validate_rename_stem,
     },
 };
 use inkvault_search_index::{
@@ -50,6 +55,7 @@ use inkvault_search_index::{
     query::locate_current_match, title_from_source,
 };
 use std::{
+    collections::{HashMap, HashSet},
     sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -59,6 +65,7 @@ const EVENT_PUMP: Duration = Duration::from_millis(32);
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 const SEARCH_DELAY: Duration = Duration::from_millis(75);
 const CARET_BLINK: Duration = Duration::from_millis(530);
+const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 
 pub struct LandingWindow {
     settings: AppSettings,
@@ -177,6 +184,50 @@ struct ContextMenuState {
     target: ContextMenuTarget,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationDisposition {
+    CurrentTab,
+    NewTab,
+}
+
+#[derive(Clone, Debug)]
+enum FileOperationKind {
+    Rename {
+        from: VaultRelativePath,
+        new_stem: String,
+    },
+    Move {
+        from: VaultRelativePath,
+        destination: Option<VaultRelativePath>,
+    },
+    Trash {
+        from: VaultRelativePath,
+        affected_files: Vec<FileId>,
+    },
+}
+
+impl FileOperationKind {
+    fn source(&self) -> &VaultRelativePath {
+        match self {
+            Self::Rename { from, .. } | Self::Move { from, .. } | Self::Trash { from, .. } => from,
+        }
+    }
+
+    fn progress_message(&self) -> &'static str {
+        match self {
+            Self::Rename { .. } => "Renaming…",
+            Self::Move { .. } => "Moving…",
+            Self::Trash { .. } => "Moving to Trash…",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingFileOperation {
+    kind: FileOperationKind,
+    waiting_for_save: HashSet<DocumentId>,
+}
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -197,6 +248,11 @@ pub struct WorkspaceWindow {
     rename_edit: Option<RenameEdit>,
     mouse_selection_anchor: Option<SourceOffset>,
     context_menu: Option<ContextMenuState>,
+    pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
+    pending_file_operation: Option<PendingFileOperation>,
+    session_dirty_since: Option<Instant>,
+    last_persisted_session: VaultSession,
+    session_write_thread: Option<thread::JoinHandle<(VaultSession, Result<(), String>)>>,
 }
 
 impl WorkspaceWindow {
@@ -238,7 +294,7 @@ impl WorkspaceWindow {
         })
         .detach();
 
-        let restore_tabs = init.session.open_tabs.clone();
+        let last_persisted_session = init.session.clone();
         let mut workspace = Self {
             vault: VaultModel::new(init.root, init.tree, init.lock, init.session),
             app,
@@ -259,12 +315,23 @@ impl WorkspaceWindow {
             rename_edit: None,
             mouse_selection_anchor: None,
             context_menu: None,
+            pending_tab_close: HashMap::new(),
+            pending_file_operation: None,
+            session_dirty_since: None,
+            last_persisted_session,
+            session_write_thread: None,
         };
-        for path in restore_tabs {
-            if let Some(node) = workspace.vault.tree.by_path(&path) {
-                workspace.spawn_open_note(node.id);
-            }
+        let restore_files = workspace
+            .vault
+            .tabs
+            .iter()
+            .map(|tab| tab.current_file)
+            .collect::<HashSet<_>>();
+        for file_id in restore_files {
+            workspace.ensure_note_loaded(file_id);
         }
+        // Legacy session tabs are migrated to flow tabs on the first coalesced session flush.
+        workspace.mark_session_dirty();
         workspace
     }
 
@@ -284,6 +351,8 @@ impl WorkspaceWindow {
         }
         changed |= self.maybe_autosave();
         changed |= self.maybe_dispatch_search();
+        changed |= self.capture_scroll_position_if_changed();
+        changed |= self.maybe_persist_session();
         if (self.vault.active_document.is_some()
             || self.search.mode != SearchMode::None
             || self.rename_edit.is_some())
@@ -323,7 +392,7 @@ impl WorkspaceWindow {
                 self.handle_external_deltas(&deltas);
                 self.reindex_vault_deltas(&deltas);
                 self.vault.replace_tree(tree);
-                self.persist_session();
+                self.mark_session_dirty();
             }
             AppEvent::NoteLoaded {
                 file_id,
@@ -332,10 +401,8 @@ impl WorkspaceWindow {
                 decoded,
                 fingerprint,
             } => {
-                if self.vault.activate_file(file_id) {
-                    if let Some(document_id) = self.vault.active_document {
-                        self.apply_pending_search_jump(document_id);
-                    }
+                if self.vault.file_to_document.contains_key(&file_id) {
+                    self.vault.loading_files.remove(&file_id);
                     return;
                 }
                 let document = Document::from_decoded(
@@ -346,13 +413,18 @@ impl WorkspaceWindow {
                     fingerprint,
                 );
                 let document_id = document.id;
-                self.vault.add_document(document);
-                self.editor.reveal_line = 0;
-                self.editor.invalidate_projection();
-                self.apply_pending_search_jump(document_id);
-                self.persist_session();
+                self.vault.attach_document(document);
+                if self.vault.active_file() == Some(file_id) {
+                    self.restore_active_view_state();
+                    self.apply_pending_search_jump(document_id);
+                }
             }
-            AppEvent::NoteLoadFailed { path, message } => {
+            AppEvent::NoteLoadFailed {
+                file_id,
+                path,
+                message,
+            } => {
+                self.vault.loading_files.remove(&file_id);
                 self.app.status_message =
                     Some(format!("Failed to open {}: {message}", path.display()))
             }
@@ -378,8 +450,10 @@ impl WorkspaceWindow {
                 }
                 self.vault.selected_node = created_id;
                 if open_note && let Some(file_id) = created_id {
-                    self.spawn_open_note(file_id);
+                    self.search.pending_jump = None;
+                    self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
                 }
+                self.mark_session_dirty();
             }
             AppEvent::ExternalObserved {
                 document_id,
@@ -416,18 +490,15 @@ impl WorkspaceWindow {
                 decoded,
                 fingerprint,
             } => {
-                let mut close_after_reload = false;
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     document.reload_from_decoded(decoded, fingerprint);
                     self.editor.dirty_since.remove(&document_id);
                     self.editor.save_in_flight.remove(&document_id);
-                    close_after_reload = self.editor.pending_close.remove(&document_id);
                     self.editor.invalidate_projection();
                     self.app.status_message = Some("Reloaded disk version".into());
                 }
-                if close_after_reload {
-                    self.close_document(document_id);
-                }
+                self.close_pending_tabs_for_document(document_id);
+                self.advance_pending_file_operation(document_id);
             }
             AppEvent::IndexProgress { indexed, total } => {
                 self.search.indexing = Some((indexed, total))
@@ -451,6 +522,24 @@ impl WorkspaceWindow {
                 self.app.status_message = Some("Using polling for file changes".into())
             }
             AppEvent::OperationSucceeded { message } => {
+                self.app.status_message = Some(message.clone());
+                self.show_notice(message);
+            }
+            AppEvent::ItemsTrashed { file_ids, message } => {
+                let removed = file_ids.iter().copied().collect::<HashSet<_>>();
+                self.vault.remove_files_from_navigation(&removed);
+                for file_id in file_ids {
+                    self.vault.loading_files.remove(&file_id);
+                    if let Some(document_id) = self.vault.file_to_document.remove(&file_id) {
+                        self.editor.dirty_since.remove(&document_id);
+                        self.editor.save_in_flight.remove(&document_id);
+                        self.pending_tab_close.remove(&document_id);
+                        self.vault.documents.remove(&document_id);
+                    }
+                }
+                self.vault.selected_node = self.vault.active_file();
+                self.restore_active_view_state();
+                self.mark_session_dirty();
                 self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
@@ -502,8 +591,21 @@ impl WorkspaceWindow {
                     }
                 }
                 VaultDelta::Renamed { file_id, from, to } => {
-                    if self.vault.expanded.remove(from.0.as_str()) {
-                        self.vault.expanded.insert(to.0.to_string());
+                    self.vault.expanded = std::mem::take(&mut self.vault.expanded)
+                        .into_iter()
+                        .map(|value| {
+                            let path = VaultRelativePath(value.into());
+                            rewritten_relative_path(&path, from, to)
+                                .unwrap_or(path)
+                                .0
+                                .to_string()
+                        })
+                        .collect();
+                    self.vault.session.rewrite_path_prefix(from, to);
+                    if let Some(pending) = self.search.pending_jump.as_mut()
+                        && pending.relative_path == from.0.as_str()
+                    {
+                        pending.relative_path = to.0.to_string();
                     }
                     let document_id = file_id
                         .as_ref()
@@ -588,15 +690,18 @@ impl WorkspaceWindow {
         });
     }
 
-    fn spawn_open_note(&mut self, file_id: FileId) {
-        self.vault.selected_node = Some(file_id);
-        if self.vault.activate_file(file_id) {
+    fn ensure_note_loaded(&mut self, file_id: FileId) {
+        if self.vault.file_to_document.contains_key(&file_id)
+            || !self.vault.loading_files.insert(file_id)
+        {
             return;
         }
         let Some(node) = self.vault.tree.node(file_id).cloned() else {
+            self.vault.loading_files.remove(&file_id);
             return;
         };
         if !matches!(node.kind, VaultNodeKind::Markdown) {
+            self.vault.loading_files.remove(&file_id);
             return;
         }
         let path = self.vault.root.resolve(&node.relative_path);
@@ -613,9 +718,168 @@ impl WorkspaceWindow {
                     fingerprint: loaded.fingerprint,
                 })
             })();
-            let event = result.unwrap_or_else(|message| AppEvent::NoteLoadFailed { path, message });
+            let event = result.unwrap_or_else(|message| AppEvent::NoteLoadFailed {
+                file_id,
+                path,
+                message,
+            });
             let _ = tx.send_blocking(event);
         });
+    }
+
+    fn navigate_to_file(&mut self, file_id: FileId, disposition: NavigationDisposition) {
+        let Some(node) = self.vault.tree.node(file_id) else {
+            return;
+        };
+        if !matches!(&node.kind, VaultNodeKind::Markdown) {
+            return;
+        }
+        self.capture_active_view_state();
+        match disposition {
+            NavigationDisposition::CurrentTab => {
+                self.vault.navigate_active(file_id);
+            }
+            NavigationDisposition::NewTab => {
+                self.vault.open_new_tab(file_id);
+            }
+        }
+        self.vault.selected_node = Some(file_id);
+        self.context_menu = None;
+        self.editor.invalidate_projection();
+        self.editor_list_document = None;
+        self.ensure_note_loaded(file_id);
+        self.restore_active_view_state();
+        if let Some(document_id) = self.vault.active_document {
+            self.apply_pending_search_jump(document_id);
+        }
+        self.reset_caret_blink();
+        self.prune_unreferenced_clean_documents();
+        self.mark_session_dirty();
+    }
+
+    fn spawn_open_note(&mut self, file_id: FileId) {
+        self.search.pending_jump = None;
+        self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+    }
+
+    fn activate_tab_flow(&mut self, tab_id: TabId) {
+        if self.vault.active_tab == Some(tab_id) {
+            return;
+        }
+        self.capture_active_view_state();
+        self.search.pending_jump = None;
+        if !self.vault.activate_tab(tab_id) {
+            return;
+        }
+        self.vault.selected_node = self.vault.active_file();
+        self.editor.invalidate_projection();
+        self.editor_list_document = None;
+        if let Some(file_id) = self.vault.active_file() {
+            self.ensure_note_loaded(file_id);
+        }
+        self.restore_active_view_state();
+        self.reset_caret_blink();
+        self.mark_session_dirty();
+    }
+
+    fn navigate_history(&mut self, back: bool) {
+        self.capture_active_view_state();
+        self.search.pending_jump = None;
+        let target = if back {
+            self.vault.go_back()
+        } else {
+            self.vault.go_forward()
+        };
+        let Some(file_id) = target else {
+            return;
+        };
+        self.vault.selected_node = Some(file_id);
+        self.editor.invalidate_projection();
+        self.editor_list_document = None;
+        self.ensure_note_loaded(file_id);
+        self.restore_active_view_state();
+        self.reset_caret_blink();
+        self.mark_session_dirty();
+    }
+
+    fn capture_active_view_state(&mut self) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let top_line = if self.editor_list_document == Some(document_id) {
+            self.editor_list.logical_scroll_top().item_ix
+        } else {
+            self.editor.top_visible_line
+        };
+        self.editor.top_visible_line = top_line;
+        self.editor.scrolled_from_top = top_line > 0;
+        if self.vault.session.upsert_file_view_state(
+            document.relative_path.clone(),
+            document.editor.cursor_offset().0,
+            top_line,
+        ) {
+            self.schedule_session_write();
+        }
+    }
+
+    fn capture_scroll_position_if_changed(&mut self) -> bool {
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        if self.editor_list_document != Some(document_id) {
+            return false;
+        }
+        let top_line = self.editor_list.logical_scroll_top().item_ix;
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        self.editor.top_visible_line = top_line;
+        self.editor.scrolled_from_top = top_line > 0;
+        let changed = self.vault.session.upsert_file_view_state(
+            document.relative_path.clone(),
+            document.editor.cursor_offset().0,
+            top_line,
+        );
+        if changed {
+            self.schedule_session_write();
+        }
+        changed
+    }
+
+    fn restore_active_view_state(&mut self) {
+        let Some(document_id) = self.vault.active_document else {
+            self.editor.top_visible_line = 0;
+            self.editor.scrolled_from_top = false;
+            self.editor.pending_scroll_line = None;
+            return;
+        };
+        let Some(document) = self.vault.documents.get_mut(&document_id) else {
+            return;
+        };
+        let state = self
+            .vault
+            .session
+            .file_view_state(&document.relative_path)
+            .cloned();
+        let (cursor_offset, top_line) = state
+            .map(|state| (state.cursor_offset, state.top_line))
+            .unwrap_or((document.editor.cursor_offset().0, 0));
+        let source = document.editor.source();
+        let cursor_offset = clamp_char_boundary(&source, cursor_offset.min(source.len()));
+        let _ = document
+            .editor
+            .set_cursor(SourceOffset(cursor_offset), false);
+        self.editor.reveal_line = source[..cursor_offset]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        self.editor.top_visible_line = top_line;
+        self.editor.scrolled_from_top = top_line > 0;
+        self.editor.pending_scroll_line = Some(top_line);
+        self.editor.invalidate_projection();
     }
 
     fn on_tree_click(&mut self, file_id: FileId, window: &mut Window, cx: &mut Context<Self>) {
@@ -653,14 +917,14 @@ impl WorkspaceWindow {
         let Some(node) = self.vault.tree.node(file_id) else {
             return;
         };
-        if !matches!(node.kind, VaultNodeKind::Folder) {
+        if !matches!(&node.kind, VaultNodeKind::Folder) {
             return;
         }
         let key = node.relative_path.0.to_string();
         if !self.vault.expanded.remove(&key) {
             self.vault.expanded.insert(key);
         }
-        self.persist_session();
+        self.mark_session_dirty();
     }
 
     fn on_tree_double_click(&mut self, file_id: FileId, cx: &mut Context<Self>) {
@@ -846,20 +1110,6 @@ impl WorkspaceWindow {
         let Some(node) = self.vault.tree.node(file_id).cloned() else {
             return;
         };
-        let has_unsafe_open_document = self.vault.documents.values().any(|document| {
-            let affected = if matches!(node.kind, VaultNodeKind::Folder) {
-                document.relative_path.0.starts_with(&node.relative_path.0)
-            } else {
-                document.file_id == file_id
-            };
-            affected && !matches!(document.disk.save_state, SaveState::Clean)
-        });
-        if has_unsafe_open_document {
-            self.app.status_message = Some("Save affected notes before renaming this item".into());
-            self.show_notice("Rename paused until affected notes are durably saved");
-            return;
-        }
-
         let value = match node.kind {
             VaultNodeKind::Folder => node.name.clone(),
             VaultNodeKind::Markdown | VaultNodeKind::Image(_) => node
@@ -965,37 +1215,285 @@ impl WorkspaceWindow {
             return false;
         }
         let edit = self.rename_edit.take().expect("rename edit checked above");
-        let root = self.vault.root.clone();
-        let baseline = self.vault.tree.clone();
-        let from = edit.relative_path;
-        let new_stem = edit.value;
-        let tx = self.events_tx.clone();
-        self.show_notice("Renaming…");
-        thread::spawn(move || {
-            let result = (|| {
-                let target = rename(&root, &from, &new_stem).map_err(|error| error.to_string())?;
-                let to = root
-                    .relative_utf8(&target)
-                    .map_err(|error| error.to_string())?;
-                let (tree, deltas) = full_reconcile_after_rename(&root, &baseline, &from, &to)
-                    .map_err(|error| error.to_string())?;
-                Ok::<_, String>((tree, deltas, to))
-            })();
-            match result {
-                Ok((tree, deltas, to)) => {
-                    let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
-                    let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                        message: format!("Renamed to {}", to.file_name()),
-                    });
-                }
-                Err(message) => {
-                    let _ = tx.send_blocking(AppEvent::OperationFailed {
-                        message: format!("Rename failed: {message}"),
-                    });
-                }
-            }
+        self.begin_file_operation(FileOperationKind::Rename {
+            from: edit.relative_path,
+            new_stem: edit.value,
         });
         true
+    }
+
+    fn begin_file_operation(&mut self, kind: FileOperationKind) {
+        if self.pending_file_operation.is_some() {
+            self.show_notice("Another file operation is waiting for save completion");
+            return;
+        }
+        let source = kind.source().clone();
+        let affected_documents = self
+            .vault
+            .documents
+            .iter()
+            .filter_map(|(document_id, document)| {
+                path_is_within(&document.relative_path, &source).then_some(*document_id)
+            })
+            .collect::<Vec<_>>();
+
+        if affected_documents.iter().any(|document_id| {
+            self.vault
+                .documents
+                .get(document_id)
+                .is_some_and(|document| {
+                    matches!(
+                        document.disk.save_state,
+                        SaveState::Conflict { .. } | SaveState::Missing { .. }
+                    )
+                })
+        }) {
+            self.app.status_message =
+                Some("Resolve missing/conflicted affected notes before the file operation".into());
+            self.show_notice("File operation blocked by unresolved note state");
+            return;
+        }
+
+        let waiting_for_save = affected_documents
+            .into_iter()
+            .filter(|document_id| {
+                self.vault
+                    .documents
+                    .get(document_id)
+                    .is_some_and(|document| !matches!(document.disk.save_state, SaveState::Clean))
+            })
+            .collect::<HashSet<_>>();
+
+        if waiting_for_save.is_empty() {
+            self.spawn_file_operation(kind);
+            return;
+        }
+
+        self.app.status_message = Some("Saving affected notes before file operation…".into());
+        self.show_notice("Saving affected notes before file operation…");
+        let to_queue = waiting_for_save
+            .iter()
+            .copied()
+            .filter(|document_id| !self.editor.save_in_flight.contains_key(document_id))
+            .collect::<Vec<_>>();
+        self.pending_file_operation = Some(PendingFileOperation {
+            kind,
+            waiting_for_save,
+        });
+        for document_id in to_queue {
+            if !self.queue_save(document_id, SaveIntent::CloseFlush, None) {
+                self.cancel_pending_file_operation_for(
+                    document_id,
+                    "File operation cancelled because the save queue is unavailable",
+                );
+                break;
+            }
+        }
+    }
+
+    fn advance_pending_file_operation(&mut self, document_id: DocumentId) {
+        let ready = if let Some(pending) = self.pending_file_operation.as_mut() {
+            pending.waiting_for_save.remove(&document_id);
+            pending.waiting_for_save.is_empty()
+        } else {
+            false
+        };
+        if ready {
+            let pending = self
+                .pending_file_operation
+                .take()
+                .expect("pending operation checked above");
+            self.spawn_file_operation(pending.kind);
+        }
+    }
+
+    fn cancel_pending_file_operation_for(&mut self, document_id: DocumentId, message: &str) {
+        let affected = self
+            .pending_file_operation
+            .as_ref()
+            .is_some_and(|pending| pending.waiting_for_save.contains(&document_id));
+        if affected {
+            self.pending_file_operation = None;
+            self.app.status_message = Some(message.into());
+            self.show_notice(message);
+        }
+    }
+
+    fn spawn_file_operation(&mut self, kind: FileOperationKind) {
+        let root = self.vault.root.clone();
+        let baseline = self.vault.tree.clone();
+        let tx = self.events_tx.clone();
+        self.show_notice(kind.progress_message());
+        thread::spawn(move || match kind {
+            FileOperationKind::Rename { from, new_stem } => {
+                let result = (|| {
+                    let target =
+                        rename(&root, &from, &new_stem).map_err(|error| error.to_string())?;
+                    let to = root
+                        .relative_utf8(&target)
+                        .map_err(|error| error.to_string())?;
+                    let (tree, deltas) = full_reconcile_after_rename(&root, &baseline, &from, &to)
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>((tree, deltas, to))
+                })();
+                match result {
+                    Ok((tree, deltas, to)) => {
+                        let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                        let _ = tx.send_blocking(AppEvent::OperationSucceeded {
+                            message: format!("Renamed to {}", to.file_name()),
+                        });
+                    }
+                    Err(message) => {
+                        let _ = tx.send_blocking(AppEvent::OperationFailed {
+                            message: format!("Rename failed: {message}"),
+                        });
+                    }
+                }
+            }
+            FileOperationKind::Move { from, destination } => {
+                let result = (|| {
+                    let target = move_to(&root, &from, destination.as_ref())
+                        .map_err(|error| error.to_string())?;
+                    let to = root
+                        .relative_utf8(&target)
+                        .map_err(|error| error.to_string())?;
+                    let (tree, deltas) = full_reconcile_after_rename(&root, &baseline, &from, &to)
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>((tree, deltas, to))
+                })();
+                match result {
+                    Ok((tree, deltas, to)) => {
+                        let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                        let _ = tx.send_blocking(AppEvent::OperationSucceeded {
+                            message: format!(
+                                "Moved to {}",
+                                to.0.parent().unwrap_or(to.0.as_path())
+                            ),
+                        });
+                    }
+                    Err(message) => {
+                        let _ = tx.send_blocking(AppEvent::OperationFailed {
+                            message: format!("Move failed: {message}"),
+                        });
+                    }
+                }
+            }
+            FileOperationKind::Trash {
+                from,
+                affected_files,
+            } => match move_to_trash(&root, &from) {
+                Ok(()) => {
+                    let message = format!("Moved {} to Trash", from.file_name());
+                    let _ = tx.send_blocking(AppEvent::ItemsTrashed {
+                        file_ids: affected_files,
+                        message,
+                    });
+                    match full_reconcile(&root, &baseline) {
+                        Ok((tree, deltas)) => {
+                            let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                        }
+                        Err(error) => {
+                            let _ = tx.send_blocking(AppEvent::OperationFailed {
+                                message: format!(
+                                    "Item was moved to Trash, but vault refresh failed: {error}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send_blocking(AppEvent::OperationFailed {
+                        message: format!("Trash failed: {error}"),
+                    });
+                }
+            },
+        });
+    }
+
+    fn begin_move(&mut self, file_id: FileId, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(move_prompt_options());
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.finish_move_destination(file_id, path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn finish_move_destination(&mut self, file_id: FileId, path: std::path::PathBuf) {
+        let Some(source) = self
+            .vault
+            .tree
+            .node(file_id)
+            .map(|node| node.relative_path.clone())
+        else {
+            return;
+        };
+        let selected = path.canonicalize().unwrap_or(path);
+        let destination = if selected == self.vault.root.native {
+            None
+        } else {
+            let Ok(relative) = self.vault.root.relative_utf8(&selected) else {
+                self.show_notice("Move destination must be inside the open vault");
+                return;
+            };
+            let Some(node) = self.vault.tree.by_path(&relative) else {
+                self.show_notice("Move destination is not a tracked vault folder");
+                return;
+            };
+            if !matches!(&node.kind, VaultNodeKind::Folder) {
+                self.show_notice("Move destination must be a folder");
+                return;
+            }
+            Some(relative)
+        };
+        if destination
+            .as_ref()
+            .is_some_and(|folder| path_is_within(folder, &source))
+        {
+            self.show_notice("A folder cannot be moved into itself or its descendants");
+            return;
+        }
+        self.begin_file_operation(FileOperationKind::Move {
+            from: source,
+            destination,
+        });
+    }
+
+    fn begin_trash(&mut self, file_id: FileId) {
+        let Some(source) = self
+            .vault
+            .tree
+            .node(file_id)
+            .map(|node| node.relative_path.clone())
+        else {
+            return;
+        };
+        let affected_files = self
+            .vault
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| path_is_within(&node.relative_path, &source))
+            .map(|node| node.id)
+            .collect::<Vec<_>>();
+        self.begin_file_operation(FileOperationKind::Trash {
+            from: source,
+            affected_files,
+        });
+    }
+
+    fn reveal_in_file_manager(&mut self, file_id: FileId, cx: &mut Context<Self>) {
+        let Some(node) = self.vault.tree.node(file_id) else {
+            return;
+        };
+        cx.reveal_path(&self.vault.root.resolve(&node.relative_path));
+        self.context_menu = None;
     }
 
     fn on_rename_selected(
@@ -1064,11 +1562,13 @@ impl WorkspaceWindow {
 
     fn activate_search_selection(&mut self) {
         let file_id = match self.search.mode {
-            SearchMode::QuickOpen => self
-                .search
-                .quick_results
-                .get(self.search.selected)
-                .map(|item| item.file_id),
+            SearchMode::QuickOpen => {
+                self.search.pending_jump = None;
+                self.search
+                    .quick_results
+                    .get(self.search.selected)
+                    .map(|item| item.file_id)
+            }
             SearchMode::Global => {
                 let hit = self
                     .search
@@ -1096,13 +1596,7 @@ impl WorkspaceWindow {
             SearchMode::None => None,
         };
         if let Some(file_id) = file_id {
-            if self.vault.activate_file(file_id) {
-                if let Some(document_id) = self.vault.active_document {
-                    self.apply_pending_search_jump(document_id);
-                }
-            } else {
-                self.spawn_open_note(file_id);
-            }
+            self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
             self.search.mode = SearchMode::None;
         }
     }
@@ -1210,8 +1704,7 @@ impl WorkspaceWindow {
             if self.editor.save_in_flight.contains_key(&document_id) {
                 continue;
             }
-            self.queue_save(document_id, SaveIntent::Autosave, None);
-            queued = true;
+            queued |= self.queue_save(document_id, SaveIntent::Autosave, None);
         }
         queued
     }
@@ -1221,12 +1714,12 @@ impl WorkspaceWindow {
         document_id: DocumentId,
         intent: SaveIntent,
         forced_base: Option<SaveBase>,
-    ) {
+    ) -> bool {
         let Some(document) = self.vault.documents.get_mut(&document_id) else {
-            return;
+            return false;
         };
         if matches!(document.disk.save_state, SaveState::Conflict { .. }) && forced_base.is_none() {
-            return;
+            return false;
         }
         let revision = document.editor.revision();
         let raw = encode_utf8(
@@ -1257,11 +1750,13 @@ impl WorkspaceWindow {
         if self.save_worker.requests.try_send(request).is_ok() {
             self.editor.save_in_flight.insert(document_id, revision.0);
             self.editor.dirty_since.remove(&document_id);
+            true
         } else {
             document.disk.save_state = SaveState::Error {
                 local_revision: revision,
                 error: SaveFailure::Io("save queue is full".into()),
             };
+            false
         }
     }
 
@@ -1273,8 +1768,8 @@ impl WorkspaceWindow {
                 fingerprint,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
-                let mut close_after_save = false;
-                let mut flush_latest_for_close = false;
+                let mut clean = false;
+                let mut flush_latest = false;
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     document.disk.base_fingerprint = Some(fingerprint);
                     document.last_saved_revision = revision;
@@ -1285,21 +1780,35 @@ impl WorkspaceWindow {
                             .index_writer
                             .commands
                             .try_send(IndexCommand::Upsert(doc));
-                        close_after_save = self.editor.pending_close.remove(&document_id);
+                        clean = true;
                     } else {
                         document.disk.save_state = SaveState::Dirty {
                             revision: document.editor.revision(),
                         };
                         self.editor.dirty_since.insert(document_id, Instant::now());
-                        flush_latest_for_close = self.editor.pending_close.contains(&document_id);
+                        flush_latest = self.pending_tab_close.contains_key(&document_id)
+                            || self.pending_file_operation.as_ref().is_some_and(|pending| {
+                                pending.waiting_for_save.contains(&document_id)
+                            });
                     }
                 }
-                if close_after_save {
-                    self.close_document(document_id);
-                } else if flush_latest_for_close {
-                    self.queue_save(document_id, SaveIntent::CloseFlush, None);
-                    self.app.status_message =
-                        Some("Close requested; saving the latest edits".into());
+                if clean {
+                    self.close_pending_tabs_for_document(document_id);
+                    self.advance_pending_file_operation(document_id);
+                    self.prune_unreferenced_clean_documents();
+                } else if flush_latest && !self.editor.save_in_flight.contains_key(&document_id) {
+                    if self.queue_save(document_id, SaveIntent::CloseFlush, None) {
+                        self.app.status_message =
+                            Some("Waiting for the latest edits to reach disk".into());
+                    } else {
+                        self.pending_tab_close.remove(&document_id);
+                        self.cancel_pending_file_operation_for(
+                            document_id,
+                            "File operation cancelled because the save queue is unavailable",
+                        );
+                        self.app.status_message =
+                            Some("Could not queue the latest edits for durable save".into());
+                    }
                 }
             }
             SaveResult::Conflict {
@@ -1318,6 +1827,10 @@ impl WorkspaceWindow {
                         },
                     };
                 }
+                self.cancel_pending_file_operation_for(
+                    document_id,
+                    "File operation paused because a note has a disk conflict",
+                );
             }
             SaveResult::Failed {
                 document_id,
@@ -1331,6 +1844,10 @@ impl WorkspaceWindow {
                         error: SaveFailure::Io(message),
                     };
                 }
+                self.cancel_pending_file_operation_for(
+                    document_id,
+                    "File operation cancelled because a note could not be saved",
+                );
             }
         }
     }
@@ -1384,6 +1901,7 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
+        self.app.sidebar_visible = true;
         self.search.mode = SearchMode::Global;
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
@@ -1524,8 +2042,19 @@ impl WorkspaceWindow {
             self.sync_reveal_to_active_cursor();
         }
     }
-    fn request_close_document(&mut self, id: DocumentId, cx: &mut Context<Self>) {
-        if let Some(document) = self.vault.documents.get(&id) {
+    fn request_close_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let document_id = self
+            .vault
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| self.vault.file_to_document.get(&tab.current_file).copied());
+        let Some(document_id) = document_id else {
+            self.close_tab(tab_id);
+            cx.notify();
+            return;
+        };
+        if let Some(document) = self.vault.documents.get(&document_id) {
             if matches!(document.disk.save_state, SaveState::Conflict { .. }) {
                 self.app.status_message =
                     Some("Resolve the disk conflict before closing this tab".into());
@@ -1533,28 +2062,57 @@ impl WorkspaceWindow {
                 return;
             }
             if !matches!(document.disk.save_state, SaveState::Clean) {
-                self.editor.pending_close.insert(id);
-                if self.editor.save_in_flight.contains_key(&id) {
+                let tabs = self.pending_tab_close.entry(document_id).or_default();
+                if !tabs.contains(&tab_id) {
+                    tabs.push(tab_id);
+                }
+                if self.editor.save_in_flight.contains_key(&document_id) {
                     self.app.status_message =
                         Some("Close requested; waiting for the current save".into());
-                } else {
-                    self.queue_save(id, SaveIntent::CloseFlush, None);
+                } else if self.queue_save(document_id, SaveIntent::CloseFlush, None) {
                     self.app.status_message =
                         Some("Close requested; waiting for durable save".into());
+                } else {
+                    self.pending_tab_close.remove(&document_id);
+                    self.app.status_message =
+                        Some("Could not queue durable save; tab remains open".into());
                 }
                 cx.notify();
                 return;
             }
         }
-        self.close_document(id);
+        self.close_tab(tab_id);
         cx.notify();
     }
 
-    fn on_close_tab(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.vault.active_document else {
+    fn close_pending_tabs_for_document(&mut self, document_id: DocumentId) {
+        let Some(tabs) = self.pending_tab_close.remove(&document_id) else {
             return;
         };
-        self.request_close_document(id, cx);
+        let file_id = self
+            .vault
+            .documents
+            .get(&document_id)
+            .map(|document| document.file_id);
+        for tab_id in tabs {
+            let still_points_to_document = file_id.is_some_and(|file_id| {
+                self.vault
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .is_some_and(|tab| tab.current_file == file_id)
+            });
+            if still_points_to_document {
+                self.close_tab(tab_id);
+            }
+        }
+    }
+
+    fn on_close_tab(&mut self, _: &CloseTab, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.vault.active_tab else {
+            return;
+        };
+        self.request_close_tab(tab_id, cx);
     }
 
     fn on_new_note(&mut self, _: &NewNote, _: &mut Window, cx: &mut Context<Self>) {
@@ -1713,54 +2271,36 @@ impl WorkspaceWindow {
         self.save_copy(cx);
     }
 
-    fn close_document(&mut self, id: DocumentId) {
-        let was_active = self.vault.active_document == Some(id);
-        let closed_index = self.vault.tabs.iter().position(|tab| *tab == id);
-        self.editor.dirty_since.remove(&id);
-        self.editor.save_in_flight.remove(&id);
-        self.editor.pending_close.remove(&id);
-        self.vault.tabs.retain(|tab| *tab != id);
-        if let Some(document) = self.vault.documents.remove(&id) {
-            self.vault.file_to_document.remove(&document.file_id);
+    fn close_tab(&mut self, tab_id: TabId) {
+        if self.vault.active_tab == Some(tab_id) {
+            self.capture_active_view_state();
         }
-        if was_active {
-            self.vault.active_document = closed_index.and_then(|index| {
-                self.vault
-                    .tabs
-                    .get(index.min(self.vault.tabs.len().saturating_sub(1)))
-                    .copied()
-            });
-            self.vault.selected_node = self
-                .vault
-                .active_document
-                .and_then(|active| self.vault.documents.get(&active))
-                .map(|document| document.file_id);
-            self.editor.reveal_line = 0;
-            self.editor.invalidate_projection();
+        if !self.vault.close_tab(tab_id) {
+            return;
         }
-        self.persist_session();
+        self.vault.selected_node = self.vault.active_file();
+        self.editor.invalidate_projection();
+        self.editor_list_document = None;
+        if let Some(file_id) = self.vault.active_file() {
+            self.ensure_note_loaded(file_id);
+        }
+        self.restore_active_view_state();
+        self.prune_unreferenced_clean_documents();
+        self.mark_session_dirty();
     }
 
-    fn persist_session(&mut self) {
+    fn prune_unreferenced_clean_documents(&mut self) {
+        for document_id in self.vault.prune_unreferenced_clean_documents() {
+            self.editor.dirty_since.remove(&document_id);
+            self.editor.save_in_flight.remove(&document_id);
+            self.pending_tab_close.remove(&document_id);
+        }
+    }
+
+    fn sync_session_model(&mut self) {
         self.vault.session.schema = 1;
-        self.vault.session.open_tabs = self
-            .vault
-            .tabs
-            .iter()
-            .filter_map(|id| {
-                self.vault
-                    .documents
-                    .get(id)
-                    .map(|document| document.relative_path.clone())
-            })
-            .collect();
-        self.vault.session.active_tab = self.vault.active_document.and_then(|id| {
-            self.vault
-                .documents
-                .get(&id)
-                .map(|document| document.relative_path.clone())
-        });
-        self.vault.session.expanded_folders = self
+        self.vault.sync_session_navigation();
+        let mut expanded = self
             .vault
             .expanded
             .iter()
@@ -1772,16 +2312,89 @@ impl WorkspaceWindow {
                     .find(|node| node.relative_path.0.as_str() == path)
                     .map(|node| node.relative_path.clone())
             })
-            .collect();
-        if let Err(error) =
-            save_vault_session(&self.vault._instance_lock.cache_dir, &self.vault.session)
-        {
-            tracing::warn!(%error, "failed to persist vault session");
+            .collect::<Vec<_>>();
+        expanded.sort_by(|a, b| a.0.cmp(&b.0));
+        self.vault.session.expanded_folders = expanded;
+        self.vault.session.tree_sort = self.vault.tree_sort;
+    }
+
+    fn schedule_session_write(&mut self) {
+        if !self.vault.session.persistence_writable() {
+            return;
+        }
+        if self.vault.session != self.last_persisted_session && self.session_dirty_since.is_none() {
+            self.session_dirty_since = Some(Instant::now());
         }
     }
 
+    fn mark_session_dirty(&mut self) {
+        self.sync_session_model();
+        self.schedule_session_write();
+    }
+
+    fn maybe_persist_session(&mut self) -> bool {
+        let mut changed = false;
+        if self
+            .session_write_thread
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            let handle = self
+                .session_write_thread
+                .take()
+                .expect("finished session writer checked above");
+            match handle.join() {
+                Ok((snapshot, Ok(()))) => {
+                    self.last_persisted_session = snapshot;
+                    if self.vault.session == self.last_persisted_session {
+                        self.session_dirty_since = None;
+                    } else if self.session_dirty_since.is_none() {
+                        self.session_dirty_since = Some(Instant::now());
+                    }
+                }
+                Ok((_snapshot, Err(message))) => {
+                    tracing::warn!(%message, "failed to persist vault session");
+                    self.app.status_message =
+                        Some(format!("Session state could not be saved: {message}"));
+                    if self.session_dirty_since.is_none() {
+                        self.session_dirty_since = Some(Instant::now());
+                    }
+                    changed = true;
+                }
+                Err(_) => {
+                    tracing::warn!("vault session writer panicked");
+                    self.app.status_message = Some("Session state writer failed".into());
+                    if self.session_dirty_since.is_none() {
+                        self.session_dirty_since = Some(Instant::now());
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        let due = self
+            .session_dirty_since
+            .is_some_and(|since| since.elapsed() >= SESSION_WRITE_DELAY);
+        if due && self.session_write_thread.is_none() {
+            self.sync_session_model();
+            if self.vault.session == self.last_persisted_session {
+                self.session_dirty_since = None;
+                return changed;
+            }
+            let cache_dir = self.vault._instance_lock.cache_dir.clone();
+            let snapshot = self.vault.session.clone();
+            self.session_dirty_since = None;
+            self.session_write_thread = Some(thread::spawn(move || {
+                let result =
+                    save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string());
+                (snapshot, result)
+            }));
+        }
+        changed
+    }
+
     fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let rows = visible_rows(&self.vault.tree, &self.vault.expanded);
+        let rows = visible_rows(&self.vault.tree, &self.vault.expanded, self.vault.tree_sort);
         let weak = cx.weak_entity();
         let mut tree = div()
             .id("file-tree-scroll")
@@ -1928,37 +2541,6 @@ impl WorkspaceWindow {
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let rail_top = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .child(self.rail_search_button(cx))
-            .child(self.rail_new_note_button(cx))
-            .child(self.rail_open_vault_button(cx))
-            .child(self.placeholder_icon_button(
-                "rail-bookmark",
-                icons::BOOKMARK,
-                "Bookmarks are not implemented in this bootstrap",
-                cx,
-            ));
-        let rail_bottom = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .child(self.placeholder_button(
-                "rail-help",
-                "?",
-                "Help panel is not implemented yet",
-                cx,
-            ))
-            .child(self.placeholder_button(
-                "rail-settings",
-                "⚙",
-                "Settings panel is not implemented yet",
-                cx,
-            ));
         let rail = div()
             .w(px(RAIL_WIDTH))
             .h_full()
@@ -1968,13 +2550,15 @@ impl WorkspaceWindow {
             .flex()
             .flex_col()
             .items_center()
-            .justify_between()
             .pt_2()
-            .pb_3()
-            .child(rail_top)
-            .child(rail_bottom);
+            .gap_2()
+            .child(self.rail_search_button(cx))
+            .child(self.rail_new_note_button(cx))
+            .child(self.rail_open_vault_button(cx));
 
-        let content = if self.search.mode == SearchMode::Global {
+        let content = if !self.app.sidebar_visible {
+            div().w(px(0.0)).h_full()
+        } else if self.search.mode == SearchMode::Global {
             self.render_global_search(cx)
         } else {
             let vault_name = self
@@ -1982,7 +2566,7 @@ impl WorkspaceWindow {
                 .root
                 .native
                 .file_name()
-                .and_then(|s| s.to_str())
+                .and_then(|value| value.to_str())
                 .unwrap_or("Vault")
                 .to_owned();
             let toolbar = div()
@@ -2001,29 +2585,17 @@ impl WorkspaceWindow {
                         .gap_1()
                         .child(self.new_note_button("sidebar-new-note", cx))
                         .child(self.new_folder_button("sidebar-new-folder", cx))
-                        .child(self.placeholder_icon_button(
-                            "sidebar-sort",
-                            icons::SORT,
-                            "Tree sorting options are not implemented yet",
-                            cx,
-                        ))
-                        .child(self.placeholder_icon_button(
-                            "sidebar-collapse",
-                            icons::COLLAPSE,
-                            "Collapse-all is not implemented yet",
-                            cx,
-                        )),
+                        .child(self.tree_sort_button(cx))
+                        .child(self.collapse_tree_button(cx)),
                 );
             let footer = div()
                 .h(px(34.0))
                 .flex_none()
                 .border_t_1()
                 .border_color(BORDER)
-                .pl_3()
-                .pr_2()
+                .px_3()
                 .flex()
                 .items_center()
-                .justify_between()
                 .text_size(px(11.5))
                 .text_color(TEXT_MUTED)
                 .child(
@@ -2032,24 +2604,6 @@ impl WorkspaceWindow {
                         .flex_1()
                         .text_ellipsis()
                         .child(vault_name),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(self.placeholder_button(
-                            "sidebar-footer-help",
-                            "?",
-                            "Help panel is not implemented yet",
-                            cx,
-                        ))
-                        .child(self.placeholder_button(
-                            "sidebar-footer-settings",
-                            "⚙",
-                            "Settings panel is not implemented yet",
-                            cx,
-                        )),
                 );
             div()
                 .w(px(DEFAULT_TREE_WIDTH))
@@ -2062,6 +2616,46 @@ impl WorkspaceWindow {
                 .child(footer)
         };
         div().h_full().flex().child(rail).child(content)
+    }
+
+    fn tree_sort_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("sidebar-sort")
+            .size(px(26.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.vault.tree_sort = this.vault.tree_sort.next();
+                let label = this.vault.tree_sort.label();
+                this.show_notice(format!("File tree sort: {label}"));
+                this.mark_session_dirty();
+                cx.notify();
+            }))
+            .child(icons::icon(icons::SORT, 16.0, TEXT_MUTED))
+    }
+
+    fn collapse_tree_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("sidebar-collapse")
+            .size(px(26.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.vault.expanded.is_empty() {
+                    this.vault.expanded.clear();
+                    this.mark_session_dirty();
+                }
+                cx.notify();
+            }))
+            .child(icons::icon(icons::COLLAPSE, 16.0, TEXT_MUTED))
     }
 
     fn rail_search_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -2196,55 +2790,6 @@ impl WorkspaceWindow {
             .child(icons::icon(icons::PANEL_LEFT, 16.0, TEXT_MUTED))
     }
 
-    fn placeholder_icon_button(
-        &self,
-        id: &'static str,
-        icon_path: &'static str,
-        message: &'static str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .size(px(30.0))
-            .rounded_sm()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(TEXT_MUTED)
-            .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.show_notice(message);
-                cx.notify();
-            }))
-            .child(icons::icon(icon_path, 16.0, TEXT_MUTED))
-    }
-
-    fn placeholder_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        message: &'static str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .size(px(28.0))
-            .rounded_sm()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(13.0))
-            .text_color(TEXT_MUTED)
-            .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.show_notice(message);
-                cx.notify();
-            }))
-            .child(label)
-    }
-
     fn render_global_search(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let mut results = div()
             .id("global-search-scroll")
@@ -2252,37 +2797,52 @@ impl WorkspaceWindow {
             .overflow_y_scroll();
         for (index, hit) in self.search.global_results.iter().enumerate() {
             let selected = index == self.search.selected;
+            let snippet_text = single_line_snippet(&hit.snippet);
+            let highlights = snippet_highlights(&snippet_text, &hit.terms)
+                .into_iter()
+                .map(|range| {
+                    (
+                        range,
+                        HighlightStyle {
+                            color: Some(Hsla::from(TEXT)),
+                            background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let snippet = StyledText::new(snippet_text).with_highlights(highlights);
             let mut row = div()
                 .id(SharedString::from(format!("search-{index}")))
-                .min_h(px(SEARCH_RESULT_HEIGHT))
+                .h(px(SEARCH_RESULT_HEIGHT))
                 .px_3()
-                .py_2()
+                .py_1()
                 .border_b_1()
                 .border_color(BORDER)
                 .flex()
                 .flex_col()
-                .gap_1()
+                .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(BG_HOVER))
+                .hover(|style| style.bg(BG_HOVER))
                 .child(
-                    div().text_size(px(13.5)).text_color(TEXT).child(
-                        hit.title
-                            .clone()
-                            .unwrap_or_else(|| hit.relative_path.clone()),
-                    ),
+                    div()
+                        .h(px(20.0))
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(13.5))
+                        .text_color(TEXT)
+                        .child(result_file_name(&hit.relative_path).to_owned()),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .h(px(20.0))
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(12.0))
                         .text_color(TEXT_MUTED)
-                        .child(hit.relative_path.clone()),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(TEXT_MUTED)
-                        .whitespace_normal()
-                        .child(hit.snippet.clone()),
+                        .child(snippet),
                 );
             if selected {
                 row = row.bg(BG_SELECTED);
@@ -2301,13 +2861,7 @@ impl WorkspaceWindow {
             row = row.on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(file_id) = file_id {
                     this.search.pending_jump = Some(pending.clone());
-                    if this.vault.activate_file(file_id) {
-                        if let Some(document_id) = this.vault.active_document {
-                            this.apply_pending_search_jump(document_id);
-                        }
-                    } else {
-                        this.spawn_open_note(file_id);
-                    }
+                    this.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
                     this.search.mode = SearchMode::None;
                     cx.notify();
                 }
@@ -2368,8 +2922,13 @@ impl WorkspaceWindow {
     }
 
     fn render_topbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let left_width = if self.app.sidebar_visible {
+            RAIL_WIDTH + DEFAULT_TREE_WIDTH
+        } else {
+            104.0
+        };
         let left_chrome = div()
-            .w(px(RAIL_WIDTH + DEFAULT_TREE_WIDTH))
+            .w(px(left_width))
             .h_full()
             .flex_none()
             .border_r_1()
@@ -2381,12 +2940,6 @@ impl WorkspaceWindow {
             .items_center()
             .gap_1()
             .child(self.top_open_vault_button(cx))
-            .child(self.placeholder_icon_button(
-                "top-bookmark",
-                icons::BOOKMARK,
-                "Bookmarks are not implemented yet",
-                cx,
-            ))
             .child(div().flex_1())
             .child(self.top_toggle_sidebar_button(cx));
 
@@ -2409,125 +2962,92 @@ impl WorkspaceWindow {
                     .items_center()
                     .text_size(px(13.0))
                     .text_color(TEXT_MUTED)
-                    .child("New tab"),
+                    .child("No open flow"),
             );
         } else {
-            for id in self.vault.tabs.clone() {
-                if let Some(document) = self.vault.documents.get(&id) {
-                    let active = self.vault.active_document == Some(id);
-                    let label = tab_label(document);
-                    let select = div()
-                        .id(SharedString::from(format!("tab-select-{}", id.0)))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h_full()
-                        .pl_3()
-                        .pr_1()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.rename_edit.is_some() && !this.commit_rename() {
-                                cx.notify();
-                                return;
-                            }
-                            this.vault.active_document = Some(id);
-                            this.vault.selected_node = this
-                                .vault
-                                .documents
-                                .get(&id)
-                                .map(|document| document.file_id);
-                            this.context_menu = None;
-                            this.editor.invalidate_projection();
-                            this.sync_reveal_to_active_cursor();
-                            this.reset_caret_blink();
-                            this.persist_session();
+            for tab in self.vault.tabs.clone() {
+                let tab_id = tab.id;
+                let file_id = tab.current_file;
+                let active = self.vault.active_tab == Some(tab_id);
+                let label = self
+                    .vault
+                    .file_to_document
+                    .get(&file_id)
+                    .and_then(|document_id| self.vault.documents.get(document_id))
+                    .map(tab_label)
+                    .or_else(|| {
+                        self.vault.tree.node(file_id).map(|node| {
+                            node.relative_path
+                                .0
+                                .file_stem()
+                                .unwrap_or(node.name.as_str())
+                                .to_owned()
+                        })
+                    })
+                    .unwrap_or_else(|| "Missing note".into());
+                let select = div()
+                    .id(SharedString::from(format!("tab-select-{}", tab_id.0)))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .pl_3()
+                    .pr_1()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.rename_edit.is_some() && !this.commit_rename() {
                             cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(label),
-                        );
-                    let close = div()
-                        .id(SharedString::from(format!("tab-close-{}", id.0)))
-                        .size(px(28.0))
-                        .mr_1()
-                        .rounded_sm()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(TEXT_MUTED)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.request_close_document(id, cx);
-                        }))
-                        .child(icons::icon(icons::CLOSE, 13.5, TEXT_MUTED));
-                    let tab = div()
-                        .id(SharedString::from(format!("tab-{}", id.0)))
-                        .h_full()
-                        .flex_1()
-                        .min_w(px(92.0))
-                        .max_w(px(250.0))
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .border_r_1()
-                        .border_color(BORDER)
-                        .text_size(px(13.0))
-                        .text_color(if active { TEXT } else { TEXT_MUTED })
-                        .bg(if active { BG_ROOT } else { BG_TAB_INACTIVE })
-                        .child(select)
-                        .child(close);
-                    tabs = tabs.child(tab);
-                }
+                            return;
+                        }
+                        this.context_menu = None;
+                        this.activate_tab_flow(tab_id);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(label),
+                    );
+                let close = div()
+                    .id(SharedString::from(format!("tab-close-{}", tab_id.0)))
+                    .size(px(28.0))
+                    .mr_1()
+                    .rounded_sm()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(TEXT_MUTED)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_close_tab(tab_id, cx);
+                    }))
+                    .child(icons::icon(icons::CLOSE, 13.5, TEXT_MUTED));
+                let tab = div()
+                    .id(SharedString::from(format!("tab-{}", tab_id.0)))
+                    .h_full()
+                    .flex_1()
+                    .min_w(px(92.0))
+                    .max_w(px(250.0))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .border_r_1()
+                    .border_color(BORDER)
+                    .text_size(px(13.0))
+                    .text_color(if active { TEXT } else { TEXT_MUTED })
+                    .bg(if active { BG_ROOT } else { BG_TAB_INACTIVE })
+                    .child(select)
+                    .child(close);
+                tabs = tabs.child(tab);
             }
         }
-        let new_tab = div()
-            .id("top-new-tab")
-            .size(px(30.0))
-            .mx_1()
-            .mb(px(9.0))
-            .rounded_sm()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(BG_HOVER))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.spawn_create(false);
-                this.show_notice("Creating note…");
-                cx.notify();
-            }))
-            .child(icons::icon(icons::PLUS, 15.0, TEXT_MUTED));
-        tabs = tabs.child(new_tab);
-
-        let right = div()
-            .h_full()
-            .flex_none()
-            .px_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(self.placeholder_icon_button(
-                "top-chevron",
-                icons::CHEVRON_DOWN,
-                "Window menu is not implemented yet",
-                cx,
-            ))
-            .child(self.placeholder_icon_button(
-                "top-panel",
-                icons::PANEL_LEFT,
-                "Right sidebar is deferred",
-                cx,
-            ));
 
         div()
             .h(px(48.0))
@@ -2541,17 +3061,13 @@ impl WorkspaceWindow {
             .items_center()
             .child(left_chrome)
             .child(tabs)
-            .child(right)
     }
 
     fn render_editor_toolbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let active = self.vault.active_document.and_then(|id| {
-            self.vault.documents.get(&id).map(|document| {
-                (
-                    document.file_id,
-                    document.relative_path.0.as_str().to_owned(),
-                )
-            })
+        let active = self.vault.active_file().and_then(|file_id| {
+            self.vault
+                .path_for_file(file_id)
+                .map(|path| (file_id, path.0.to_string()))
         });
         let breadcrumb = active
             .as_ref()
@@ -2639,41 +3155,57 @@ impl WorkspaceWindow {
             .justify_between()
             .child(
                 div()
+                    .w(px(68.0))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(self.placeholder_icon_button(
+                    .child(self.history_button(
                         "editor-back",
                         icons::ARROW_LEFT,
-                        "Back navigation is not implemented yet",
+                        self.vault.can_go_back(),
+                        true,
                         cx,
                     ))
-                    .child(self.placeholder_icon_button(
+                    .child(self.history_button(
                         "editor-forward",
                         icons::ARROW_RIGHT,
-                        "Forward navigation is not implemented yet",
+                        self.vault.can_go_forward(),
+                        false,
                         cx,
                     )),
             )
             .child(title)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(self.placeholder_icon_button(
-                        "editor-reading",
-                        icons::BOOK_OPEN,
-                        "Reading mode is not implemented yet",
-                        cx,
-                    ))
-                    .child(self.placeholder_icon_button(
-                        "editor-more",
-                        icons::MORE,
-                        "More editor actions are not implemented yet",
-                        cx,
-                    )),
-            )
+            .child(div().w(px(68.0)).flex_none())
+    }
+
+    fn history_button(
+        &self,
+        id: &'static str,
+        icon_path: &'static str,
+        enabled: bool,
+        back: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let color = if enabled { TEXT_CHROME } else { TEXT_MUTED };
+        let mut button = div()
+            .id(id)
+            .size(px(28.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icons::icon(icon_path, 15.0, color));
+        if enabled {
+            button = button
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.navigate_history(back);
+                    cx.notify();
+                }));
+        }
+        button
     }
 
     fn sync_editor_list(
@@ -2707,6 +3239,27 @@ impl WorkspaceWindow {
         self.editor_list_reveal_line = self.editor.reveal_line;
     }
 
+    fn scroll_editor_to_top(&mut self) {
+        if self.editor_list.item_count() > 0 {
+            self.editor_list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            });
+        }
+        self.editor.top_visible_line = 0;
+        self.editor.scrolled_from_top = false;
+        if let Some(document_id) = self.vault.active_document
+            && let Some(document) = self.vault.documents.get(&document_id)
+            && self.vault.session.upsert_file_view_state(
+                document.relative_path.clone(),
+                document.editor.cursor_offset().0,
+                0,
+            )
+        {
+            self.schedule_session_write();
+        }
+    }
+
     fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let Some(document_id) = self.vault.active_document else {
             return div()
@@ -2733,10 +3286,20 @@ impl WorkspaceWindow {
         let conflict = matches!(document.disk.save_state, SaveState::Conflict { .. });
         let map = self.editor.projection(document_id, revision, &source);
         self.sync_editor_list(document_id, revision, map.blocks.len());
-        if let Some(line) = self.editor.pending_scroll_line.take()
-            && line < self.editor_list.item_count()
-        {
-            self.editor_list.scroll_to_reveal_item(line);
+        if let Some(line) = self.editor.pending_scroll_line.take() {
+            let item_count = self.editor_list.item_count();
+            if item_count == 0 {
+                self.editor.top_visible_line = 0;
+                self.editor.scrolled_from_top = false;
+            } else {
+                let line = line.min(item_count - 1);
+                self.editor_list.scroll_to(ListOffset {
+                    item_ix: line,
+                    offset_in_item: px(0.0),
+                });
+                self.editor.top_visible_line = line;
+                self.editor.scrolled_from_top = line > 0;
+            }
         }
 
         let weak = cx.weak_entity();
@@ -2835,13 +3398,39 @@ impl WorkspaceWindow {
                 .into_any_element()
         });
 
-        let body = div()
+        let mut body = div()
+            .relative()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .bg(BG_ROOT)
             .cursor(CursorStyle::IBeam)
             .child(editor_list.w_full().h_full());
+        if self.editor.scrolled_from_top {
+            body = body.child(
+                div()
+                    .id("editor-scroll-top")
+                    .absolute()
+                    .top(px(14.0))
+                    .right(px(16.0))
+                    .size(px(34.0))
+                    .rounded_md()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.scroll_editor_to_top();
+                        cx.notify();
+                    }))
+                    .child(icons::icon(icons::ARROW_UP, 17.0, TEXT_CHROME)),
+            );
+        }
         let mut root = div().flex_1().h_full().min_w(px(0.0)).flex().flex_col();
         if conflict {
             root = root.child(self.render_conflict_banner(cx));
@@ -3116,6 +3705,26 @@ impl WorkspaceWindow {
                         );
             }
             ContextMenuTarget::Tree(file_id) => {
+                let is_markdown = self
+                    .vault
+                    .tree
+                    .node(file_id)
+                    .is_some_and(|node| matches!(&node.kind, VaultNodeKind::Markdown));
+                if is_markdown {
+                    panel = panel
+                        .child(
+                            item_base()
+                                .id("context-open-new-tab")
+                                .child("Open in New Tab")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.search.pending_jump = None;
+                                    this.navigate_to_file(file_id, NavigationDisposition::NewTab);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(px(1.0)).my_1().bg(BORDER));
+                }
                 panel =
                     panel
                         .child(
@@ -3150,7 +3759,37 @@ impl WorkspaceWindow {
                                 window.focus(&this.focus_handle);
                                 cx.notify();
                             }),
-                        ));
+                        ))
+                        .child(
+                            item_base()
+                                .id("context-move")
+                                .child("Move…")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.begin_move(file_id, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            item_base()
+                                .id("context-trash")
+                                .child("Move to Trash")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.begin_trash(file_id);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(px(1.0)).my_1().bg(BORDER))
+                        .child(
+                            item_base()
+                                .id("context-reveal")
+                                .child("Reveal in File Manager")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reveal_in_file_manager(file_id, cx);
+                                    cx.notify();
+                                })),
+                        );
             }
         }
         panel
@@ -3178,6 +3817,27 @@ impl WorkspaceWindow {
     }
 }
 
+impl Drop for WorkspaceWindow {
+    fn drop(&mut self) {
+        self.capture_active_view_state();
+        self.sync_session_model();
+        if let Some(handle) = self.session_write_thread.take() {
+            if let Ok((snapshot, Ok(()))) = handle.join() {
+                self.last_persisted_session = snapshot;
+            }
+        }
+        if self.vault.session.persistence_writable()
+            && self.vault.session != self.last_persisted_session
+        {
+            if let Err(error) =
+                save_vault_session(&self.vault._instance_lock.cache_dir, &self.vault.session)
+            {
+                tracing::warn!(%error, "failed final vault session flush");
+            }
+        }
+    }
+}
+
 impl Focusable for WorkspaceWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -3187,11 +3847,7 @@ impl Focusable for WorkspaceWindow {
 impl Render for WorkspaceWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let topbar = self.render_topbar(cx);
-        let sidebar = if self.app.sidebar_visible {
-            self.render_sidebar(cx)
-        } else {
-            div().w(px(0.0))
-        };
+        let sidebar = self.render_sidebar(cx);
         let editor_toolbar = self.render_editor_toolbar(cx);
         let editor = self.render_editor(cx);
         let status = self.render_status();
@@ -3728,6 +4384,23 @@ fn index_document(document: &Document, fingerprint: ContentFingerprint) -> Index
         size_bytes: fingerprint.len.min(i64::MAX as u64) as i64,
         content_hash: Some(fingerprint.blake3.to_vec()),
     }
+}
+
+fn path_is_within(path: &VaultRelativePath, parent: &VaultRelativePath) -> bool {
+    path.0.strip_prefix(&parent.0).is_ok()
+}
+
+fn rewritten_relative_path(
+    path: &VaultRelativePath,
+    from: &VaultRelativePath,
+    to: &VaultRelativePath,
+) -> Option<VaultRelativePath> {
+    let suffix = path.0.strip_prefix(&from.0).ok()?;
+    Some(if suffix.as_str().is_empty() {
+        to.clone()
+    } else {
+        VaultRelativePath(to.0.join(suffix))
+    })
 }
 
 fn is_markdown_path(path: &inkvault_core::VaultRelativePath) -> bool {

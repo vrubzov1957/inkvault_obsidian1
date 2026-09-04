@@ -21,6 +21,7 @@ impl AssetSource for Assets {
             "icons/book-open.svg" => Some(include_bytes!("../assets/icons/book-open.svg")),
             "icons/arrow-left.svg" => Some(include_bytes!("../assets/icons/arrow-left.svg")),
             "icons/arrow-right.svg" => Some(include_bytes!("../assets/icons/arrow-right.svg")),
+            "icons/arrow-up.svg" => Some(include_bytes!("../assets/icons/arrow-up.svg")),
             "icons/collapse.svg" => Some(include_bytes!("../assets/icons/collapse.svg")),
             _ => None,
         };

@@ -2,24 +2,25 @@
 
 InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A vault remains an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative identity metadata only. Search indexes and other derived caches stay outside the vault.
 
-**Iteration 2 status:** this source iteration concentrates on the supplied Obsidian visual reference and the editor interaction defects reported against `archive_v1.zip`. It adds a visible blinking caret, preserves semantic heading/inline styling while source syntax is revealed, treats fenced code as a stable block with rounded corners/fence reveal/copy affordance, adds per-tab close controls, makes global-search activation jump to and select a current-source match, aligns sidebar/tab geometry and uses a single monospaced font family, and adds keyboard inline rename (`F2`) with stable file identity for app-initiated rename reconciliation.
+**Iteration 4 status:** this source iteration takes the next handbook file-tree/session batch. Tabs are now browser-like navigation flows with independent Back/Forward history; ordinary file activation replaces the active flow while **Open in New Tab** is explicit in the tree context menu. Tree sorting/collapse/sidebar visibility controls are functional, the context menu now implements Move, Move to Trash and Reveal, per-file cursor/top-visible position is persisted through the coalesced session writer, and global-search results use a strict two-line filename/snippet layout with match-background highlighting. ADR-0002 records the deliberate tab-identity deviation from handbook §19.5 while keeping `DocumentId` as loaded-document identity.
 
-The repository is still **not handbook-complete**. In particular, Gate 1 requires a real GPUI `EntityInputHandler`/IME bridge and shaped hit-testing; the live `DisplayMap` is not yet driven by the `MarkdownTree` syntax snapshot; projection rebuild cost is still O(document); move/trash and full durable quit flows remain incomplete; and scale/release gates require native evidence. This artifact-building sandbox has no Rust toolchain, so Iteration 2 has source-level audit evidence only, not a fresh compile/runtime proof.
+The repository is still **not handbook-complete**. Gate 1 still requires a real GPUI `EntityInputHandler`/IME bridge; the live `DisplayMap` is not yet driven by the immutable `MarkdownTree` snapshot; projection/large-vault performance gates and full release evidence remain open. This artifact-building sandbox has no Rust toolchain, so Iteration 4 has source-level audit evidence only, not a fresh compile/runtime proof.
 
 ## Current vertical slice
 
 - launcher and native Open Vault flow;
-- Obsidian-like activity rail, Markdown/image tree, extensionless note labels and tabs;
-- explicit tab close controls using the durable close/save contract;
-- source-preserving Markdown Live Preview with semantic active-line styling and visible caret/selection;
-- fenced code block styling with rounded boundaries, raw code body, revealable fences and copy control;
-- `F2` inline tree rename with stem-only note rename and known-operation FileId preservation;
-- 500 ms autosave with expected-base fingerprint check and explicit conflict states;
+- Obsidian-like activity rail and collapsible/sortable Markdown/image tree;
+- navigation-flow tabs with per-flow Back/Forward stacks and explicit context-menu **Open in New Tab**;
+- tree context operations for New Note/New Folder/Rename/Move/Move to Trash/Reveal;
+- source-preserving Markdown Live Preview with semantic active-line styling, caret/selection and fenced-code treatment;
+- 500 ms autosave with expected-base fingerprint checks, durable tab-close flush and explicit conflict states;
+- identity-preserving app-known rename/move reconcile for files and folder descendants;
+- per-file cursor/top-visible editor position in atomically replaced `session.json`, coalesced to one-second writes with a 200-entry LRU;
+- conditional floating scroll-to-top control;
 - filesystem watcher/reconcile model;
 - Nucleo filename Quick Open;
-- SQLite FTS5 `unicode61` + BM25 background indexing and global search with current-source jump;
-- session/settings persistence and diagnostics;
-- macOS-first packaging with Windows/Linux compile targets.
+- SQLite FTS5 `unicode61` + BM25 background indexing and two-line global-search results with current-source jump;
+- settings/session persistence, diagnostics, CI and macOS packaging/release recipes.
 
 ## Start
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## Iteration 4 — navigation flows, tree operations and durable view state — 2026-09-04
+
+- Changed tabs into independent navigation flows with bounded Back/Forward history; normal note activation replaces the active flow, while tree context **Open in New Tab** is the explicit new-flow action.
+- Added ADR-0002 for the narrow product deviation from handbook §19.5 while retaining `DocumentId` as loaded-document identity.
+- Implemented file-tree sorting, collapse-all and sidebar visibility behavior, and removed remaining non-functional chrome controls from the active workspace.
+- Completed tree context operations for Move, Move to Trash and Reveal; dirty affected notes flush before structural operations, and app-known move reconciliation preserves `FileId`/`DocumentId` identity through moved subtrees.
+- Added per-file cursor/top-visible editor state to the 200-entry session LRU with one-second coalesced background persistence, change-only writes, final shutdown flush and protection against overwriting newer session schemas.
+- Added exact list-position restore plus a conditional floating SVG scroll-to-top button.
+- Reduced global-search rows to exactly two visual lines: file name plus one-line snippet with background-highlighted query matches and ellipsis overflow.
+- Added move-identity/session regressions and expanded `scripts/source-audit.sh`; current source audit passes 139 checks.
+
 ## Iteration 3 — editor interaction and visual fidelity pass — 2026-09-03
 
 - Follow-up correction: removed the unused `set_editor_cursor` helper that produced the native `dead_code` warning.

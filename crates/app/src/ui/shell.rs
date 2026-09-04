@@ -19,6 +19,7 @@ pub const BG_TAB_INACTIVE: Rgba = BG_TAB;
 pub const BG_SELECTED: Rgba = rgba(0x272b2fff); // selected tree row
 pub const BG_HOVER: Rgba = rgba(0x252a31ff);
 pub const BG_CODE: Rgba = rgba(0x282c34ff); // fenced code surface
+pub const SEARCH_MATCH_BG: Rgba = rgba(0x5a4a2fff); // global-search term highlight
 pub const BORDER: Rgba = rgba(0x35393fff);
 pub const TEXT: Rgba = rgba(0xdadadaff);
 pub const TEXT_CHROME: Rgba = rgba(0xbfc6cfff);

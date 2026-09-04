@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const RECENT_FILE_VIEW_LIMIT: usize = 200;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
     pub schema: u32,
@@ -29,12 +31,162 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TreeSortMode {
+    #[default]
+    NameAscending,
+    NameDescending,
+    ModifiedNewest,
+    ModifiedOldest,
+}
+
+impl TreeSortMode {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::NameAscending => Self::NameDescending,
+            Self::NameDescending => Self::ModifiedNewest,
+            Self::ModifiedNewest => Self::ModifiedOldest,
+            Self::ModifiedOldest => Self::NameAscending,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NameAscending => "Name A-Z",
+            Self::NameDescending => "Name Z-A",
+            Self::ModifiedNewest => "Modified newest",
+            Self::ModifiedOldest => "Modified oldest",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTab {
+    pub current_path: VaultRelativePath,
+    #[serde(default)]
+    pub back: Vec<VaultRelativePath>,
+    #[serde(default)]
+    pub forward: Vec<VaultRelativePath>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCursorScrollState {
+    pub path: VaultRelativePath,
+    pub cursor_offset: usize,
+    pub top_line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VaultSession {
     pub schema: u32,
+    // Legacy v1 fields are intentionally retained so existing sessions can migrate in place.
     pub open_tabs: Vec<VaultRelativePath>,
     pub active_tab: Option<VaultRelativePath>,
     pub expanded_folders: Vec<VaultRelativePath>,
+    pub tab_flows: Vec<SessionTab>,
+    pub active_tab_index: Option<usize>,
+    pub tree_sort: TreeSortMode,
+    pub per_file_cursor_and_scroll_lru: Vec<FileCursorScrollState>,
+    #[serde(skip)]
+    persistence_blocked: bool,
+}
+
+impl Default for VaultSession {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            open_tabs: Vec::new(),
+            active_tab: None,
+            expanded_folders: Vec::new(),
+            tab_flows: Vec::new(),
+            active_tab_index: None,
+            tree_sort: TreeSortMode::default(),
+            per_file_cursor_and_scroll_lru: Vec::new(),
+            persistence_blocked: false,
+        }
+    }
+}
+
+impl VaultSession {
+    #[must_use]
+    pub const fn persistence_writable(&self) -> bool {
+        !self.persistence_blocked
+    }
+
+    #[must_use]
+    pub fn file_view_state(&self, path: &VaultRelativePath) -> Option<&FileCursorScrollState> {
+        self.per_file_cursor_and_scroll_lru
+            .iter()
+            .rev()
+            .find(|state| &state.path == path)
+    }
+
+    pub fn upsert_file_view_state(
+        &mut self,
+        path: VaultRelativePath,
+        cursor_offset: usize,
+        top_line: usize,
+    ) -> bool {
+        if self
+            .file_view_state(&path)
+            .is_some_and(|state| state.cursor_offset == cursor_offset && state.top_line == top_line)
+        {
+            return false;
+        }
+
+        self.per_file_cursor_and_scroll_lru
+            .retain(|state| state.path != path);
+        self.per_file_cursor_and_scroll_lru
+            .push(FileCursorScrollState {
+                path,
+                cursor_offset,
+                top_line,
+            });
+        if self.per_file_cursor_and_scroll_lru.len() > RECENT_FILE_VIEW_LIMIT {
+            let extra = self.per_file_cursor_and_scroll_lru.len() - RECENT_FILE_VIEW_LIMIT;
+            self.per_file_cursor_and_scroll_lru.drain(0..extra);
+        }
+        true
+    }
+
+    pub fn rewrite_path_prefix(&mut self, from: &VaultRelativePath, to: &VaultRelativePath) {
+        for path in &mut self.open_tabs {
+            rewrite_path(path, from, to);
+        }
+        if let Some(path) = self.active_tab.as_mut() {
+            rewrite_path(path, from, to);
+        }
+        for path in &mut self.expanded_folders {
+            rewrite_path(path, from, to);
+        }
+        for tab in &mut self.tab_flows {
+            rewrite_path(&mut tab.current_path, from, to);
+            for path in &mut tab.back {
+                rewrite_path(path, from, to);
+            }
+            for path in &mut tab.forward {
+                rewrite_path(path, from, to);
+            }
+        }
+        for state in &mut self.per_file_cursor_and_scroll_lru {
+            rewrite_path(&mut state.path, from, to);
+        }
+    }
+}
+
+fn rewrite_path(path: &mut VaultRelativePath, from: &VaultRelativePath, to: &VaultRelativePath) {
+    let Ok(suffix) = path.0.strip_prefix(&from.0) else {
+        return;
+    };
+    path.0 = if suffix.as_str().is_empty() {
+        to.0.clone()
+    } else {
+        to.0.join(suffix)
+    };
 }
 
 pub fn config_dir() -> Option<PathBuf> {
@@ -58,17 +210,39 @@ pub fn save_settings(settings: &AppSettings) -> std::io::Result<()> {
 }
 
 pub fn load_vault_session(cache_dir: &Path) -> VaultSession {
-    fs::read(cache_dir.join("session.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(|session: &VaultSession| session.schema == 1)
-        .unwrap_or(VaultSession {
-            schema: 1,
-            ..VaultSession::default()
-        })
+    let path = cache_dir.join("session.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return VaultSession::default();
+    };
+    let Ok(session) = serde_json::from_slice::<VaultSession>(&bytes) else {
+        tracing::warn!(path = %path.display(), "vault session is corrupt; using defaults");
+        return VaultSession::default();
+    };
+    if session.schema == 1 {
+        return session;
+    }
+    if session.schema > 1 {
+        tracing::warn!(
+            path = %path.display(),
+            schema = session.schema,
+            "vault session schema is newer than this binary; persistence is disabled to avoid overwriting it"
+        );
+        let mut fallback = VaultSession::default();
+        fallback.persistence_blocked = true;
+        return fallback;
+    }
+    tracing::warn!(
+        path = %path.display(),
+        schema = session.schema,
+        "unsupported vault session schema; using defaults"
+    );
+    VaultSession::default()
 }
 
 pub fn save_vault_session(cache_dir: &Path, session: &VaultSession) -> std::io::Result<()> {
+    if !session.persistence_writable() {
+        return Ok(());
+    }
     fs::create_dir_all(cache_dir)?;
     write_json_atomic(&cache_dir.join("session.json"), session)
 }
@@ -79,4 +253,75 @@ fn write_json_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()>
     file.write_all(&bytes)?;
     file.write_all(b"\n")?;
     file.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(value: &str) -> VaultRelativePath {
+        VaultRelativePath(value.into())
+    }
+
+    #[test]
+    fn view_state_is_changed_only_when_values_change_and_is_bounded() {
+        let mut session = VaultSession::default();
+        assert!(session.upsert_file_view_state(path("note.md"), 3, 1));
+        assert!(!session.upsert_file_view_state(path("note.md"), 3, 1));
+        assert!(session.upsert_file_view_state(path("note.md"), 4, 1));
+
+        for index in 0..(RECENT_FILE_VIEW_LIMIT + 10) {
+            session.upsert_file_view_state(path(&format!("{index}.md")), index, index);
+        }
+        assert_eq!(
+            session.per_file_cursor_and_scroll_lru.len(),
+            RECENT_FILE_VIEW_LIMIT
+        );
+        assert!(session.file_view_state(&path("0.md")).is_none());
+    }
+
+    #[test]
+    fn newer_session_schema_is_not_overwritten_by_an_older_binary() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let original = br#"{"schema":2,"future_field":true}"#;
+        fs::write(temp.path().join("session.json"), original).expect("write future session");
+
+        let mut session = load_vault_session(temp.path());
+        assert!(!session.persistence_writable());
+        session.expanded_folders.push(path("docs"));
+        save_vault_session(temp.path(), &session).expect("blocked save is a safe no-op");
+
+        assert_eq!(
+            fs::read(temp.path().join("session.json")).expect("future session remains"),
+            original
+        );
+    }
+
+    #[test]
+    fn rename_rewrites_session_paths_in_tabs_history_and_view_state() {
+        let mut session = VaultSession {
+            open_tabs: vec![path("docs/a.md")],
+            active_tab: Some(path("docs/a.md")),
+            expanded_folders: vec![path("docs")],
+            tab_flows: vec![SessionTab {
+                current_path: path("docs/a.md"),
+                back: vec![path("docs/older.md")],
+                forward: vec![],
+            }],
+            per_file_cursor_and_scroll_lru: vec![FileCursorScrollState {
+                path: path("docs/a.md"),
+                cursor_offset: 7,
+                top_line: 2,
+            }],
+            ..VaultSession::default()
+        };
+
+        session.rewrite_path_prefix(&path("docs"), &path("archive"));
+        assert_eq!(session.open_tabs, vec![path("archive/a.md")]);
+        assert_eq!(session.tab_flows[0].back, vec![path("archive/older.md")]);
+        assert_eq!(
+            session.per_file_cursor_and_scroll_lru[0].path,
+            path("archive/a.md")
+        );
+    }
 }

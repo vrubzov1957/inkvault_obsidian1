@@ -20,6 +20,7 @@ pub enum AppEvent {
         fingerprint: ContentFingerprint,
     },
     NoteLoadFailed {
+        file_id: FileId,
         path: PathBuf,
         message: String,
     },
@@ -55,6 +56,10 @@ pub enum AppEvent {
         message: String,
     },
     OperationSucceeded {
+        message: String,
+    },
+    ItemsTrashed {
+        file_ids: Vec<FileId>,
         message: String,
     },
 }
