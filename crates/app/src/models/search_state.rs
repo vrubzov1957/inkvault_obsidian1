@@ -1,6 +1,6 @@
-use inkvault_core::{QueryGeneration, quick_open::PathItem};
+use inkvault_core::{DocumentId, QueryGeneration, Revision, SourceOffset, quick_open::PathItem};
 use inkvault_search_index::SearchHit;
-use std::{sync::Arc, time::Instant};
+use std::{ops::Range, sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchMode {
@@ -28,6 +28,12 @@ pub struct SearchState {
     pub last_dispatched_query: String,
     pub indexing: Option<(usize, usize)>,
     pub pending_jump: Option<PendingSearchJump>,
+    pub highlight_generation: u64,
+    pub highlight_last_request: Option<(DocumentId, Revision, String)>,
+    pub highlight_document: Option<DocumentId>,
+    pub highlight_revision: Option<Revision>,
+    pub highlight_query: String,
+    pub highlight_ranges: Arc<[Range<SourceOffset>]>,
 }
 
 impl Default for SearchState {
@@ -44,6 +50,12 @@ impl Default for SearchState {
             last_dispatched_query: String::new(),
             indexing: None,
             pending_jump: None,
+            highlight_generation: 0,
+            highlight_last_request: None,
+            highlight_document: None,
+            highlight_revision: None,
+            highlight_query: String::new(),
+            highlight_ranges: Arc::from([]),
         }
     }
 }

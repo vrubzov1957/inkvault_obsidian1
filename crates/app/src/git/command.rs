@@ -1,0 +1,273 @@
+use super::{
+    parse,
+    worker::{FileStatus, GitHistoryEntry, GitRepoState},
+};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("LC_ALL", "C");
+    command
+}
+
+fn run(mut command: Command) -> Result<Output, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("Could not launch Git: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Could not capture Git stdout".to_owned())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Could not capture Git stderr".to_owned())?;
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+
+    let started = Instant::now();
+    let status = loop {
+        match child
+            .try_wait()
+            .map_err(|error| format!("Could not wait for Git: {error}"))?
+        {
+            Some(status) => break status,
+            None if started.elapsed() >= GIT_COMMAND_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(format!(
+                    "Git command timed out after {} seconds",
+                    GIT_COMMAND_TIMEOUT.as_secs()
+                ));
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| "Git stdout reader thread panicked".to_owned())?
+        .map_err(|error| format!("Could not read Git stdout: {error}"))?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "Git stderr reader thread panicked".to_owned())?
+        .map_err(|error| format!("Could not read Git stderr: {error}"))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn stderr_message(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if stderr.is_empty() {
+        format!("Git exited with status {}", output.status)
+    } else {
+        stderr
+    }
+}
+
+pub fn probe_repo(root: &Path) -> GitRepoState {
+    let version = Command::new("git")
+        .arg("--version")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    match version {
+        Err(error) => return GitRepoState::Unavailable(format!("Git is not available: {error}")),
+        Ok(output) if !output.status.success() => {
+            return GitRepoState::Unavailable(stderr_message(&output));
+        }
+        Ok(_) => {}
+    }
+
+    let mut command = git_command(root);
+    command.args(["rev-parse", "--show-toplevel"]);
+    let output = match run(command) {
+        Ok(output) => output,
+        Err(message) => return GitRepoState::Unavailable(message),
+    };
+    if !output.status.success() {
+        let message = stderr_message(&output);
+        if message.contains("not a git repository") {
+            return GitRepoState::NotRepository;
+        }
+        return GitRepoState::Error(message);
+    }
+
+    let top = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if top.is_empty() {
+        return GitRepoState::Error("Git returned an empty repository root".into());
+    }
+    let top_path = PathBuf::from(top);
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let canonical_top = top_path.canonicalize().unwrap_or(top_path.clone());
+    if canonical_root == canonical_top {
+        GitRepoState::Ready
+    } else if canonical_root.starts_with(&canonical_top) {
+        GitRepoState::InheritedRepository {
+            top_level: top_path,
+        }
+    } else {
+        GitRepoState::Error("Git repository root does not contain this vault".into())
+    }
+}
+
+pub fn init_repo(root: &Path) -> Result<GitRepoState, String> {
+    let mut command = git_command(root);
+    command.args(["init", "--initial-branch=main"]);
+    let output = run(command)?;
+    if !output.status.success() {
+        return Err(stderr_message(&output));
+    }
+    match probe_repo(root) {
+        GitRepoState::Ready => Ok(GitRepoState::Ready),
+        state => Err(format!(
+            "Git initialized but repository probe returned {state:?}"
+        )),
+    }
+}
+
+pub fn status_file(root: &Path, path: &str) -> Result<FileStatus, String> {
+    let mut command = git_command(root);
+    command.args([
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+        "--",
+    ]);
+    command.arg(path);
+    let output = run(command)?;
+    if !output.status.success() {
+        return Err(stderr_message(&output));
+    }
+    Ok(parse::parse_porcelain_v2(&output.stdout))
+}
+
+pub fn commit_file(root: &Path, path: &str, message: &str) -> Result<FileStatus, String> {
+    let status = status_file(root, path)?;
+    if !status.changed {
+        return Ok(status);
+    }
+    if status.ignored && !status.untracked {
+        return Err("The active note is ignored by Git".into());
+    }
+
+    let mut intent_to_add = false;
+    if status.untracked {
+        let mut add = git_command(root);
+        add.args(["add", "--intent-to-add", "--"]);
+        add.arg(path);
+        let output = run(add)?;
+        if !output.status.success() {
+            return Err(stderr_message(&output));
+        }
+        intent_to_add = true;
+    }
+
+    let mut commit = git_command(root);
+    commit.args(["commit", "--only", "-m"]);
+    commit.arg(message);
+    commit.arg("--");
+    commit.arg(path);
+    let output = run(commit)?;
+    if !output.status.success() {
+        let message = stderr_message(&output);
+        if intent_to_add {
+            let mut reset = git_command(root);
+            reset.args(["reset", "--"]);
+            reset.arg(path);
+            let cleanup_failed = match run(reset) {
+                Ok(output) => !output.status.success(),
+                Err(_) => true,
+            };
+            if cleanup_failed {
+                return Err(format!(
+                    "{message}\nGit also could not clean up the temporary intent-to-add entry; run `git reset -- <file>` manually."
+                ));
+            }
+        }
+        return Err(message);
+    }
+    status_file(root, path)
+}
+
+pub fn history_file(root: &Path, path: &str, limit: usize) -> Result<Vec<GitHistoryEntry>, String> {
+    let mut command = git_command(root);
+    command.args(["--no-optional-locks", "log", "--follow"]);
+    command.arg(format!("-n{}", limit.clamp(1, 100)));
+    command.arg("--format=%x1e%H%x1f%cI%x1f%s");
+    command.args(["--numstat", "-z", "--"]);
+    command.arg(path);
+    let output = run(command)?;
+    if !output.status.success() {
+        let message = stderr_message(&output);
+        if message.contains("does not have any commits yet")
+            || message.contains("bad default revision")
+        {
+            return Ok(Vec::new());
+        }
+        return Err(message);
+    }
+    parse::parse_history(&output.stdout)
+}
+
+pub fn read_historical_file(root: &Path, path: &str, oid: &str) -> Result<String, String> {
+    let mut tree = git_command(root);
+    tree.args(["--no-optional-locks", "ls-tree", "-z", oid, "--"]);
+    tree.arg(path);
+    let output = run(tree)?;
+    if !output.status.success() {
+        return Err(stderr_message(&output));
+    }
+    let record = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .find(|record| !record.is_empty())
+        .ok_or_else(|| "That file path does not exist in the selected commit".to_owned())?;
+    let header_end = record
+        .iter()
+        .position(|byte| *byte == b'\t')
+        .ok_or_else(|| "Git ls-tree returned malformed output".to_owned())?;
+    let header = std::str::from_utf8(&record[..header_end])
+        .map_err(|_| "Git ls-tree metadata is not valid UTF-8".to_owned())?;
+    let mut parts = header.split_whitespace();
+    let _mode = parts.next();
+    let kind = parts.next().unwrap_or_default();
+    let blob_oid = parts.next().unwrap_or_default();
+    if kind != "blob" || blob_oid.is_empty() {
+        return Err("The selected historical path is not a regular file".into());
+    }
+
+    let mut cat = git_command(root);
+    cat.args(["cat-file", "blob", blob_oid]);
+    let output = run(cat)?;
+    if !output.status.success() {
+        return Err(stderr_message(&output));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|_| "Historical note content is not valid UTF-8".to_owned())
+}

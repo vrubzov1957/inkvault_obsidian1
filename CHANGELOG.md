@@ -1,5 +1,18 @@
 # Changelog
 
+## Iteration 7 — viewport stability, async highlighting/fonts and Git MVP — 2026-09-04
+
+- Preserved the editor's logical top-line anchor across local line-count changes instead of invalidating the whole virtual list. Enter/newline and other small edits now splice only the affected rows and re-apply the prior `ListOffset`, avoiding the whole-document jump seen during typing.
+- Reworked the virtual-editor scrollbar away from GPUI 0.2.2's measurement-dependent pixel maximum. The thumb now uses stable logical item progress plus measured visible-row bounds (with a first-frame estimate), so it no longer shrinks or reports a false near-top position as more virtual rows become measured. The file-tree scrollbar keeps its exact native `ScrollHandle` metrics.
+- Added editor multi-click semantics: double-click selects a UTF-8-safe lexical word/run and triple-click selects the complete logical line without its line ending. Added core regressions for Cyrillic selection boundaries.
+- Added small outer vertical breathing room to fenced code blocks while preserving their existing contiguous rounded code surface.
+- Moved installed-font enumeration off the GPUI thread and virtualized the picker. Catalog rows deliberately stay in the already-loaded UI font so opening/scrolling the font chooser does not synchronously load and shape every installed family; the chosen family is still previewed by the setting control.
+- Added a coalescing background active-note highlighter for Global Search. All current-query matches are rendered with a muted yellow background under normal syntax styling and selection, with generation/document/revision guards to discard stale work. Opening a result keeps Global Search visible instead of switching the sidebar back to the file tree.
+- Implemented the first vault-level Git slice from `docs/architecture/inkvault-git-integration-research-v1.md`: explicit vault-root initialization, parent-repository safety, serialized background Git commands, literal pathspecs, async active-file status, file-scoped one-click commit after durable save, and a 100-entry file history popup with date/line stats.
+- Git history preview is an ephemeral read-only projection and never checks out the worktree. The play/restore action replaces the live note through one editor transaction, marks it dirty and lets the normal autosave/conflict machinery persist it without creating a commit. Tracked and untracked file commits remain path-scoped so unrelated staged changes are not committed.
+- Added `docs/architecture/inkvault-minimap-research-v1.md`: a current primary-source review of VS Code/Monaco, Zed and pinned GPUI 0.2.2, plus a phased plan for a bounded source-derived Canvas/quad minimap. The minimap itself is intentionally not enabled in Iteration 7 so performance can be gated with a paint spike first.
+- Added embedded Git history/restore SVG controls plus parser/adapter/highlight regressions and expanded `scripts/source-audit.sh`; current source audit passes 228 checks. `Cargo.toml` and `Cargo.lock` remain unchanged. Native Rust/GPUI checks are explicitly not-run in the artifact sandbox because the Rust toolchain is unavailable.
+
 ## Iteration 6 — search focus, typography, Markdown editing and scroll affordances — 2026-09-04
 
 - Decoupled global-search visibility from text-input ownership. Search mode/query/results can stay open while an editor click returns normal typing and formatting commands to the document; clicking the search field explicitly reclaims typing focus.

@@ -30,19 +30,29 @@ impl EditorViewState {
         revision: Revision,
         source: &str,
     ) -> Arc<DisplayMap> {
+        self.projection_with_reveal(document_id, revision, source, self.reveal_line)
+    }
+
+    pub fn projection_with_reveal(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        source: &str,
+        reveal_line: usize,
+    ) -> Arc<DisplayMap> {
         if let Some(cache) = &self.projection
             && cache.document_id == document_id
             && cache.revision == revision
-            && cache.reveal_line == self.reveal_line
+            && cache.reveal_line == reveal_line
         {
             return cache.map.clone();
         }
 
-        let map = Arc::new(build_display_map(source, revision, self.reveal_line));
+        let map = Arc::new(build_display_map(source, revision, reveal_line));
         self.projection = Some(ProjectionCache {
             document_id,
             revision,
-            reveal_line: self.reveal_line,
+            reveal_line,
             map: map.clone(),
         });
         map

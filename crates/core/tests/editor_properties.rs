@@ -93,3 +93,37 @@ fn markdown_heading_toggle_targets_current_line() {
     editor.toggle_markdown_heading(2).expect("heading off");
     assert_eq!(editor.source(), "alpha\nbeta");
 }
+
+#[test]
+fn double_click_word_selection_is_utf8_safe() {
+    let mut editor = EditorAdapter::new("alpha привет_42 omega");
+    let inside = "alpha пр".len();
+    editor
+        .select_word_at(SourceOffset(inside))
+        .expect("word selection");
+    let (start, end) = editor.selection().expect("selected word");
+    assert_eq!(&editor.source()[start.0..end.0], "привет_42");
+    assert!(editor.source().is_char_boundary(start.0));
+    assert!(editor.source().is_char_boundary(end.0));
+}
+
+#[test]
+fn triple_click_line_selection_excludes_line_ending() {
+    let mut editor = EditorAdapter::new("first\nвторая строка\nthird");
+    editor
+        .select_line_at(SourceOffset("first\nвтор".len()))
+        .expect("line selection");
+    let (start, end) = editor.selection().expect("selected line");
+    assert_eq!(&editor.source()[start.0..end.0], "вторая строка");
+}
+
+#[test]
+fn replace_all_restore_is_a_single_undo_transaction() {
+    let mut editor = EditorAdapter::new("current\ncontents");
+    editor
+        .replace_all_as_transaction("historical\ncontents")
+        .expect("restore transaction");
+    assert_eq!(editor.source(), "historical\ncontents");
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "current\ncontents");
+}

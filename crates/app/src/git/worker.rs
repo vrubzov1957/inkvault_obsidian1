@@ -1,0 +1,216 @@
+use super::command;
+use async_channel::{Receiver, Sender};
+use inkvault_core::{DocumentId, Revision};
+use std::{path::PathBuf, thread};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitRepoState {
+    Probing,
+    Unavailable(String),
+    NotRepository,
+    InheritedRepository { top_level: PathBuf },
+    Ready,
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileStatus {
+    pub changed: bool,
+    pub untracked: bool,
+    pub ignored: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitHistoryEntry {
+    pub oid: String,
+    pub committed_at: String,
+    pub subject: String,
+    pub added: u64,
+    pub deleted: u64,
+    pub binary: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum GitRequest {
+    ProbeRepo {
+        generation: u64,
+    },
+    InitRepo {
+        generation: u64,
+    },
+    StatusFile {
+        generation: u64,
+        document_id: DocumentId,
+        path: String,
+        document_revision: Revision,
+    },
+    CommitFile {
+        generation: u64,
+        document_id: DocumentId,
+        path: String,
+        expected_revision: Revision,
+        message: String,
+    },
+    HistoryFile {
+        generation: u64,
+        document_id: DocumentId,
+        path: String,
+        limit: usize,
+    },
+    ReadHistoricalFile {
+        generation: u64,
+        document_id: DocumentId,
+        path: String,
+        commit_oid: String,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Debug)]
+pub enum GitResult {
+    RepoState {
+        generation: u64,
+        state: GitRepoState,
+    },
+    Status {
+        generation: u64,
+        document_id: DocumentId,
+        path: String,
+        document_revision: Revision,
+        status: Result<FileStatus, String>,
+    },
+    Commit {
+        generation: u64,
+        document_id: DocumentId,
+        path: String,
+        expected_revision: Revision,
+        status: Result<FileStatus, String>,
+    },
+    History {
+        generation: u64,
+        document_id: DocumentId,
+        path: String,
+        entries: Result<Vec<GitHistoryEntry>, String>,
+    },
+    HistoricalFile {
+        generation: u64,
+        document_id: DocumentId,
+        path: String,
+        commit_oid: String,
+        source: Result<String, String>,
+    },
+}
+
+pub struct GitWorker {
+    pub requests: Sender<GitRequest>,
+    pub results: Receiver<GitResult>,
+}
+
+impl GitWorker {
+    pub fn spawn(root: PathBuf, capacity: usize) -> Self {
+        let (request_tx, request_rx) = async_channel::bounded(capacity.max(4));
+        let (result_tx, result_rx) = async_channel::bounded(capacity.max(4));
+        thread::Builder::new()
+            .name("inkvault-git".into())
+            .spawn(move || worker_loop(root, request_rx, result_tx))
+            .expect("failed to start Git worker");
+        Self {
+            requests: request_tx,
+            results: result_rx,
+        }
+    }
+}
+
+impl Drop for GitWorker {
+    fn drop(&mut self) {
+        let _ = self.requests.try_send(GitRequest::Shutdown);
+    }
+}
+
+fn worker_loop(root: PathBuf, rx: Receiver<GitRequest>, tx: Sender<GitResult>) {
+    while let Ok(mut request) = rx.recv_blocking() {
+        if matches!(request, GitRequest::Shutdown) {
+            break;
+        }
+
+        // Read-only status requests are safe to coalesce aggressively during rapid navigation.
+        if matches!(request, GitRequest::StatusFile { .. }) {
+            while let Ok(next) = rx.try_recv() {
+                if matches!(next, GitRequest::Shutdown) {
+                    return;
+                }
+                if matches!(next, GitRequest::StatusFile { .. }) {
+                    request = next;
+                } else {
+                    process_request(&root, request, &tx);
+                    request = next;
+                    break;
+                }
+            }
+        }
+        process_request(&root, request, &tx);
+    }
+}
+
+fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitResult>) {
+    let result = match request {
+        GitRequest::ProbeRepo { generation } => GitResult::RepoState {
+            generation,
+            state: command::probe_repo(root),
+        },
+        GitRequest::InitRepo { generation } => GitResult::RepoState {
+            generation,
+            state: command::init_repo(root).unwrap_or_else(GitRepoState::Error),
+        },
+        GitRequest::StatusFile {
+            generation,
+            document_id,
+            path,
+            document_revision,
+        } => GitResult::Status {
+            generation,
+            document_id,
+            status: command::status_file(root, &path),
+            path,
+            document_revision,
+        },
+        GitRequest::CommitFile {
+            generation,
+            document_id,
+            path,
+            expected_revision,
+            message,
+        } => GitResult::Commit {
+            generation,
+            document_id,
+            status: command::commit_file(root, &path, &message),
+            path,
+            expected_revision,
+        },
+        GitRequest::HistoryFile {
+            generation,
+            document_id,
+            path,
+            limit,
+        } => GitResult::History {
+            generation,
+            document_id,
+            entries: command::history_file(root, &path, limit),
+            path,
+        },
+        GitRequest::ReadHistoricalFile {
+            generation,
+            document_id,
+            path,
+            commit_oid,
+        } => GitResult::HistoricalFile {
+            generation,
+            document_id,
+            source: command::read_historical_file(root, &path, &commit_oid),
+            path,
+            commit_oid,
+        },
+        GitRequest::Shutdown => return,
+    };
+    let _ = tx.send_blocking(result);
+}

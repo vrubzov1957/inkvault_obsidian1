@@ -1,5 +1,5 @@
 use crate::ui::{
-    shell::{ACCENT, BG_CODE, BG_SELECTED, CODE, LINK, TEXT, TEXT_MUTED},
+    shell::{ACCENT, BG_CODE, BG_SELECTED, CODE, LINK, SEARCH_MATCH_BG, TEXT, TEXT_MUTED},
     syntax,
 };
 use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, Rgba};
@@ -7,13 +7,14 @@ use inkvault_core::{
     SourceOffset,
     display_map::{CodeBlockPart, TextStyleId, VisualBlock, VisualRun},
 };
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Debug, Default)]
 pub struct BlockDecorations {
     pub selection: Option<Range<SourceOffset>>,
     pub caret: Option<SourceOffset>,
     pub caret_visible: bool,
+    pub search_matches: Arc<[Range<SourceOffset>]>,
 }
 
 pub struct PreparedBlock {
@@ -134,6 +135,26 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
                 }
             })
         });
+        let visible_search_matches = source_range.as_ref().map_or_else(Vec::new, |source_range| {
+            decorations
+                .search_matches
+                .iter()
+                .filter_map(|search| {
+                    let match_start = search.start.0.max(source_range.start.0);
+                    let match_end = search.end.0.min(source_range.end.0);
+                    if match_start >= match_end {
+                        return None;
+                    }
+                    if !replacement
+                        && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
+                    {
+                        Some(match_start - source_range.start.0..match_end - source_range.start.0)
+                    } else {
+                        Some(0..value.len())
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
 
         push_composed_highlights(
             &mut highlights,
@@ -141,6 +162,7 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
             value.len(),
             base_highlight(style, all_visible_text_is_code),
             &syntax_spans,
+            &visible_search_matches,
             visible_selection.as_ref(),
         );
 
@@ -214,15 +236,22 @@ fn push_composed_highlights(
     len: usize,
     base: HighlightStyle,
     syntax_spans: &[syntax::SyntaxHighlight],
+    search_matches: &[Range<usize>],
     selection: Option<&Range<usize>>,
 ) {
     let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
-    let mut boundaries = Vec::with_capacity(2 + syntax_spans.len() * 2 + selection_boundary_count);
+    let mut boundaries = Vec::with_capacity(
+        2 + syntax_spans.len() * 2 + search_matches.len() * 2 + selection_boundary_count,
+    );
     boundaries.push(0);
     boundaries.push(len);
     for syntax in syntax_spans {
         boundaries.push(syntax.range.start.min(len));
         boundaries.push(syntax.range.end.min(len));
+    }
+    for search in search_matches {
+        boundaries.push(search.start.min(len));
+        boundaries.push(search.end.min(len));
     }
     if let Some(selection) = selection {
         boundaries.push(selection.start.min(len));
@@ -243,6 +272,12 @@ fn push_composed_highlights(
             .find(|syntax| syntax.range.start <= start && end <= syntax.range.end)
         {
             highlight.color = Some(Hsla::from(syntax.color));
+        }
+        if search_matches
+            .iter()
+            .any(|search| search.start <= start && end <= search.end)
+        {
+            highlight.background_color = Some(Hsla::from(SEARCH_MATCH_BG));
         }
         if selection.is_some_and(|selection| selection.start <= start && end <= selection.end) {
             highlight.background_color = Some(Hsla::from(BG_SELECTED));
@@ -356,6 +391,7 @@ mod tests {
             selection: Some(SourceOffset(1)..SourceOffset(4)),
             caret: Some(SourceOffset(4)),
             caret_visible: true,
+            search_matches: Arc::from([]),
         };
         let prepared = prepare(&block, &decorations);
         assert_eq!(prepared.text, "hello");
@@ -408,6 +444,7 @@ mod tests {
                 selection: Some(SourceOffset(4)..SourceOffset(10)),
                 caret: None,
                 caret_visible: false,
+                search_matches: Arc::from([]),
             },
         );
         let mut cursor = 0;
@@ -417,5 +454,36 @@ mod tests {
             cursor = range.end;
         }
         assert_eq!(cursor, prepared.text.len());
+    }
+    #[test]
+    fn search_background_is_composed_under_selection() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(11),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_language: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(11),
+                text: "hello world".into(),
+                style: TextStyleId::Body,
+            }],
+        };
+        let prepared = prepare(
+            &block,
+            &BlockDecorations {
+                selection: Some(SourceOffset(6)..SourceOffset(11)),
+                caret: None,
+                caret_visible: false,
+                search_matches: Arc::from([SourceOffset(0)..SourceOffset(5)]),
+            },
+        );
+        assert!(prepared.highlights.iter().any(|(range, style)| {
+            range == &(0..5) && style.background_color == Some(Hsla::from(SEARCH_MATCH_BG))
+        }));
+        assert!(prepared.highlights.iter().any(|(range, style)| {
+            range == &(6..11) && style.background_color == Some(Hsla::from(BG_SELECTED))
+        }));
     }
 }

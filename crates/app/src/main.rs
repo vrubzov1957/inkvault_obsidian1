@@ -3,9 +3,12 @@ mod assets;
 mod bootstrap;
 mod commands;
 mod diagnostics;
+mod font_catalog;
+mod git;
 mod keymap;
 mod models;
 mod platform;
+mod search_highlight;
 mod ui;
 
 use bootstrap::LaunchOptions;

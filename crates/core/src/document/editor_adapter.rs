@@ -91,6 +91,63 @@ impl EditorAdapter {
         Ok(())
     }
 
+    /// Select the lexical run under a UTF-8 byte offset. Unicode letters/digits and `_` form
+    /// words; whitespace and punctuation form their own contiguous runs so double-click remains
+    /// predictable even outside ASCII text.
+    pub fn select_word_at(&mut self, offset: SourceOffset) -> CoreResult<()> {
+        self.validate_offset(offset.0)?;
+        let source = self.source();
+        if source.is_empty() {
+            return self.select(SourceOffset(0), SourceOffset(0));
+        }
+
+        let mut probe = offset.0.min(source.len());
+        if probe == source.len() {
+            probe = source[..probe]
+                .char_indices()
+                .next_back()
+                .map(|(index, _)| index)
+                .unwrap_or(0);
+        }
+        let target = source[probe..]
+            .chars()
+            .next()
+            .ok_or(CoreError::InvalidOffset {
+                offset: probe,
+                len: source.len(),
+            })?;
+        let class = selection_char_class(target);
+
+        let mut start = probe;
+        for (index, ch) in source[..probe].char_indices().rev() {
+            if selection_char_class(ch) != class {
+                break;
+            }
+            start = index;
+        }
+
+        let mut end = probe;
+        for ch in source[probe..].chars() {
+            if selection_char_class(ch) != class {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        self.select(SourceOffset(start), SourceOffset(end))
+    }
+
+    /// Select the full logical line containing `offset`, excluding the line ending.
+    pub fn select_line_at(&mut self, offset: SourceOffset) -> CoreResult<()> {
+        self.validate_offset(offset.0)?;
+        let source = self.source();
+        let at = offset.0.min(source.len());
+        let line_start = source[..at].rfind('\n').map_or(0, |index| index + 1);
+        let line_end = source[at..]
+            .find('\n')
+            .map_or(source.len(), |index| at + index);
+        self.select(SourceOffset(line_start), SourceOffset(line_end))
+    }
+
     pub fn insert(&mut self, text: &str) -> CoreResult<EditOutcome> {
         let (start, end) = self.selection().unwrap_or_else(|| {
             let at = self.cursor_offset();
@@ -312,6 +369,12 @@ impl EditorAdapter {
         Ok(outcome)
     }
 
+    /// Replace the complete document as one undoable editor transaction.
+    pub fn replace_all_as_transaction(&mut self, text: &str) -> CoreResult<EditOutcome> {
+        let len = self.rope.len();
+        self.replace(0..len, text)
+    }
+
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> CoreResult<EditOutcome> {
         self.validate_offset(range.start)?;
         self.validate_offset(range.end)?;
@@ -395,6 +458,23 @@ impl EditorAdapter {
             });
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionCharClass {
+    Word,
+    Whitespace,
+    Punctuation,
+}
+
+fn selection_char_class(ch: char) -> SelectionCharClass {
+    if ch.is_alphanumeric() || ch == '_' {
+        SelectionCharClass::Word
+    } else if ch.is_whitespace() {
+        SelectionCharClass::Whitespace
+    } else {
+        SelectionCharClass::Punctuation
     }
 }
 

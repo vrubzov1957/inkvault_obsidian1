@@ -1,0 +1,105 @@
+use crate::git::{FileStatus, GitHistoryEntry, GitRepoState};
+use inkvault_core::{DocumentId, Revision};
+use std::{sync::Arc, time::Instant};
+
+#[derive(Clone, Debug)]
+pub struct ActiveGitFileStatus {
+    pub document_id: DocumentId,
+    pub path: String,
+    pub document_revision: Revision,
+    pub status: FileStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistoricalPreview {
+    pub document_id: DocumentId,
+    pub path: String,
+    pub commit_oid: String,
+    pub source: Arc<str>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingGitCommit {
+    pub document_id: DocumentId,
+    pub path: String,
+    pub expected_revision: Revision,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitUiState {
+    pub repo_state: GitRepoState,
+    pub generation: u64,
+    pub repo_generation: u64,
+    pub status_generation: u64,
+    pub history_generation: u64,
+    pub preview_generation: u64,
+    pub operation_generation: u64,
+    pub last_status_signature: Option<(DocumentId, Revision, String)>,
+    pub active_status: Option<ActiveGitFileStatus>,
+    pub status_refresh_due: Option<Instant>,
+    pub history_open: bool,
+    pub history_loading: bool,
+    pub history_for_document: Option<DocumentId>,
+    pub history_entries: Arc<[GitHistoryEntry]>,
+    pub preview_loading_oid: Option<String>,
+    pub restore_after_preview: Option<String>,
+    pub live_top_line_before_preview: Option<usize>,
+    pub preview: Option<HistoricalPreview>,
+    pub pending_commit: Option<PendingGitCommit>,
+    pub operation_in_flight: bool,
+    pub error: Option<String>,
+}
+
+impl Default for GitUiState {
+    fn default() -> Self {
+        Self {
+            repo_state: GitRepoState::Probing,
+            generation: 0,
+            repo_generation: 0,
+            status_generation: 0,
+            history_generation: 0,
+            preview_generation: 0,
+            operation_generation: 0,
+            last_status_signature: None,
+            active_status: None,
+            status_refresh_due: Some(Instant::now()),
+            history_open: false,
+            history_loading: false,
+            history_for_document: None,
+            history_entries: Arc::from([]),
+            preview_loading_oid: None,
+            restore_after_preview: None,
+            live_top_line_before_preview: None,
+            preview: None,
+            pending_commit: None,
+            operation_in_flight: false,
+            error: None,
+        }
+    }
+}
+
+impl GitUiState {
+    pub fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+
+    pub fn clear_file_state(&mut self) {
+        self.last_status_signature = None;
+        self.active_status = None;
+        self.status_refresh_due = None;
+        self.history_open = false;
+        self.history_loading = false;
+        self.history_for_document = None;
+        self.history_entries = Arc::from([]);
+        self.preview_loading_oid = None;
+        self.restore_after_preview = None;
+        self.live_top_line_before_preview = None;
+        self.preview = None;
+        self.pending_commit = None;
+        self.status_generation = 0;
+        self.history_generation = 0;
+        self.preview_generation = 0;
+        self.operation_generation = 0;
+    }
+}

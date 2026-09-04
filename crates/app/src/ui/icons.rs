@@ -14,6 +14,8 @@ pub const ARROW_RIGHT: &str = "icons/arrow-right.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const COLLAPSE: &str = "icons/collapse.svg";
 pub const SETTINGS: &str = "icons/settings.svg";
+pub const GIT_HISTORY: &str = "icons/git-history.svg";
+pub const PLAY: &str = "icons/play.svg";
 
 #[must_use]
 pub fn icon(path: &'static str, size: f32, color: Rgba) -> Svg {

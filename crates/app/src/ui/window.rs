@@ -2,10 +2,14 @@ use crate::{
     app_events::AppEvent,
     bootstrap::{self, WorkspaceInit},
     commands::*,
+    font_catalog::FontCatalogWorker,
+    git::{GitRepoState, GitRequest, GitResult, GitWorker},
     models::{
-        AppModel, EditorViewState, PendingSearchJump, SearchMode, SearchState, TabId, VaultModel,
+        ActiveGitFileStatus, AppModel, EditorViewState, GitUiState, HistoricalPreview,
+        PendingGitCommit, PendingSearchJump, SearchMode, SearchState, TabId, VaultModel,
     },
     platform::paths::{move_prompt_options, vault_prompt_options},
+    search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
     ui::{
         conflict_banner::CONFLICT_COPY,
         editor::{
@@ -22,7 +26,7 @@ use crate::{
         },
         shell::{
             BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_INACTIVE,
-            BORDER, CODE, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED,
+            BORDER, CODE, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED,
             UI_FONT_FAMILY,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
@@ -74,6 +78,9 @@ const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const SCROLLBAR_INSET: f32 = 4.0;
 const SCROLLBAR_WIDTH: f32 = 7.0;
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
+const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
+const GIT_HISTORY_LIMIT: usize = 100;
 
 // GPUI 0.2.2 maps `text_ellipsis()` to its truncating text-overflow path. On macOS
 // that path can leave a font run ending in the middle of a multi-byte UTF-8 codepoint
@@ -699,7 +706,12 @@ pub struct WorkspaceWindow {
     events_rx: Receiver<AppEvent>,
     index_writer: IndexWriter,
     search_worker: SearchWorker,
+    search_highlight_worker: SearchHighlightWorker,
     save_worker: SaveWorker,
+    git_worker: GitWorker,
+    git: GitUiState,
+    font_catalog: FontCatalogWorker,
+    font_catalog_loading: bool,
     focus_handle: FocusHandle,
     tree_scroll: ScrollHandle,
     editor_list: ListState,
@@ -716,6 +728,7 @@ pub struct WorkspaceWindow {
     settings_section: SettingsSection,
     font_picker: Option<FontSettingTarget>,
     available_fonts: Vec<String>,
+    font_picker_list: ListState,
     sidebar_resize_active: bool,
     scrollbar_drag: Option<ScrollbarDrag>,
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
@@ -767,19 +780,22 @@ impl WorkspaceWindow {
         .detach();
 
         let last_persisted_session = init.session.clone();
-        let mut available_fonts = cx.text_system().all_font_names();
-        for configured in [
+        let mut available_fonts = vec![
             app.settings.ui_font_family.clone(),
             app.settings.tree_font_family.clone(),
             app.settings.editor_font_family.clone(),
             UI_FONT_FAMILY.to_owned(),
-        ] {
-            if !available_fonts.iter().any(|name| name == &configured) {
-                available_fonts.push(configured);
-            }
-        }
+        ];
         available_fonts.sort_by_key(|name| name.to_lowercase());
         available_fonts.dedup();
+        let font_catalog = FontCatalogWorker::spawn(available_fonts.clone());
+        let git_worker = GitWorker::spawn(init.root.native.clone(), 32);
+        let mut git = GitUiState::default();
+        let repo_generation = git.next_generation();
+        git.repo_generation = repo_generation;
+        let _ = git_worker.requests.try_send(GitRequest::ProbeRepo {
+            generation: repo_generation,
+        });
         let mut workspace = Self {
             vault: VaultModel::new(init.root, init.tree, init.lock, init.session),
             app,
@@ -789,7 +805,12 @@ impl WorkspaceWindow {
             events_rx,
             index_writer: init.index_writer,
             search_worker: init.search_worker,
+            search_highlight_worker: SearchHighlightWorker::spawn(8),
             save_worker: SaveWorker::spawn(64),
+            git_worker,
+            git,
+            font_catalog,
+            font_catalog_loading: true,
             focus_handle,
             tree_scroll: ScrollHandle::new(),
             editor_list: ListState::new(0, ListAlignment::Top, px(720.0)),
@@ -805,7 +826,8 @@ impl WorkspaceWindow {
             settings_open: false,
             settings_section: SettingsSection::General,
             font_picker: None,
-            available_fonts,
+            available_fonts: available_fonts.clone(),
+            font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(220.0)),
             sidebar_resize_active: false,
             scrollbar_drag: None,
             pending_tab_close: HashMap::new(),
@@ -843,8 +865,32 @@ impl WorkspaceWindow {
             self.apply_search_result(result);
             changed = true;
         }
+        while let Ok(result) = self.search_highlight_worker.results.try_recv() {
+            changed |= self.apply_search_highlight_result(result);
+        }
+        while let Ok(result) = self.git_worker.results.try_recv() {
+            self.apply_git_result(result, cx);
+            changed = true;
+        }
+        if self.font_catalog_loading
+            && let Ok(result) = self.font_catalog.results.try_recv()
+        {
+            self.font_catalog_loading = false;
+            match result {
+                Ok(fonts) => {
+                    self.available_fonts = fonts;
+                    self.font_picker_list.reset(self.available_fonts.len());
+                }
+                Err(message) => {
+                    tracing::warn!(%message, "installed font catalog failed");
+                }
+            }
+            changed = true;
+        }
         changed |= self.maybe_autosave();
         changed |= self.maybe_dispatch_search();
+        changed |= self.maybe_dispatch_search_highlights();
+        changed |= self.maybe_dispatch_git_status();
         changed |= self.capture_scroll_position_if_changed();
         changed |= self.maybe_persist_session();
         if (self.vault.active_document.is_some()
@@ -887,6 +933,7 @@ impl WorkspaceWindow {
                 self.reindex_vault_deltas(&deltas);
                 self.vault.replace_tree(tree);
                 self.mark_session_dirty();
+                self.schedule_git_status_refresh();
             }
             AppEvent::NoteLoaded {
                 file_id,
@@ -1229,6 +1276,7 @@ impl WorkspaceWindow {
             return;
         }
         self.capture_active_view_state();
+        self.reset_git_view_for_navigation();
         match disposition {
             NavigationDisposition::CurrentTab => {
                 self.vault.navigate_active(file_id);
@@ -1262,6 +1310,7 @@ impl WorkspaceWindow {
         }
         self.capture_active_view_state();
         self.search.pending_jump = None;
+        self.reset_git_view_for_navigation();
         if !self.vault.activate_tab(tab_id) {
             return;
         }
@@ -1279,6 +1328,7 @@ impl WorkspaceWindow {
     fn navigate_history(&mut self, back: bool) {
         self.capture_active_view_state();
         self.search.pending_jump = None;
+        self.reset_git_view_for_navigation();
         let target = if back {
             self.vault.go_back()
         } else {
@@ -1297,6 +1347,9 @@ impl WorkspaceWindow {
     }
 
     fn capture_active_view_state(&mut self) {
+        if self.editor_is_historical_preview() {
+            return;
+        }
         let Some(document_id) = self.vault.active_document else {
             return;
         };
@@ -1320,6 +1373,9 @@ impl WorkspaceWindow {
     }
 
     fn capture_scroll_position_if_changed(&mut self) -> bool {
+        if self.editor_is_historical_preview() {
+            return false;
+        }
         let Some(document_id) = self.vault.active_document else {
             return false;
         };
@@ -1448,6 +1504,10 @@ impl WorkspaceWindow {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
+        if self.editor_is_historical_preview() {
+            self.mouse_selection_anchor = None;
+            return;
+        }
         let mut anchor = offset;
         if let Some(document) = self.vault.documents.get_mut(&document_id) {
             let safe = SourceOffset(offset.0.min(document.editor.len()));
@@ -1471,6 +1531,43 @@ impl WorkspaceWindow {
         }
     }
 
+    fn begin_editor_click_selection(
+        &mut self,
+        line: usize,
+        offset: SourceOffset,
+        click_count: usize,
+        extend: bool,
+    ) {
+        if extend || click_count < 2 {
+            self.begin_editor_selection(line, offset, extend);
+            return;
+        }
+        self.reset_caret_blink();
+        if self.search.mode == SearchMode::Global {
+            self.search.input_focused = false;
+        }
+        self.context_menu = None;
+        self.mouse_selection_anchor = None;
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        if self.editor_is_historical_preview() {
+            return;
+        }
+        if let Some(document) = self.vault.documents.get_mut(&document_id) {
+            let safe = SourceOffset(offset.0.min(document.editor.len()));
+            if click_count >= 3 {
+                let _ = document.editor.select_line_at(safe);
+            } else {
+                let _ = document.editor.select_word_at(safe);
+            }
+        }
+        if self.editor.reveal_line != line {
+            self.editor.reveal_line = line;
+            self.editor.invalidate_projection();
+        }
+    }
+
     fn extend_editor_selection(&mut self, line: usize, offset: SourceOffset) {
         let Some(anchor) = self.mouse_selection_anchor else {
             return;
@@ -1478,6 +1575,10 @@ impl WorkspaceWindow {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
+        if self.editor_is_historical_preview() {
+            self.mouse_selection_anchor = None;
+            return;
+        }
         if let Some(document) = self.vault.documents.get_mut(&document_id) {
             let safe = SourceOffset(offset.0.min(document.editor.len()));
             let _ = document.editor.select(anchor, safe);
@@ -1530,6 +1631,9 @@ impl WorkspaceWindow {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
+        if self.editor_is_historical_preview() {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let (edited, moved) = {
             let Some(document) = self.vault.documents.get_mut(&document_id) else {
@@ -2117,8 +2221,11 @@ impl WorkspaceWindow {
             SearchMode::None => None,
         };
         if let Some(file_id) = file_id {
+            let keep_global_search = self.search.mode == SearchMode::Global;
             self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
-            self.search.mode = SearchMode::None;
+            if !keep_global_search {
+                self.search.mode = SearchMode::None;
+            }
             self.search.input_focused = false;
         }
     }
@@ -2211,6 +2318,583 @@ impl WorkspaceWindow {
             | SearchWorkerResult::InvalidQuery { .. }
             | SearchWorkerResult::Failed { .. } => {}
         }
+    }
+
+    fn maybe_dispatch_search_highlights(&mut self) -> bool {
+        let Some(document_id) = self.vault.active_document else {
+            return self.clear_search_highlights();
+        };
+        if self.search.mode != SearchMode::Global || self.search.query.trim().is_empty() {
+            return self.clear_search_highlights();
+        }
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return self.clear_search_highlights();
+        };
+        let revision = document.editor.revision();
+        let query = self.search.query.trim().to_owned();
+        let signature = (document_id, revision, query.clone());
+        if self.search.highlight_last_request.as_ref() == Some(&signature) {
+            return false;
+        }
+
+        self.search.highlight_generation = self.search.highlight_generation.wrapping_add(1).max(1);
+        let request = SearchHighlightRequest {
+            generation: self.search.highlight_generation,
+            document_id,
+            revision,
+            query,
+            source: Arc::<str>::from(document.editor.source()),
+        };
+        if self
+            .search_highlight_worker
+            .requests
+            .try_send(request)
+            .is_ok()
+        {
+            self.search.highlight_last_request = Some(signature);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_search_highlight_result(&mut self, result: SearchHighlightResult) -> bool {
+        if result.generation != self.search.highlight_generation
+            || self.search.mode != SearchMode::Global
+            || self.search.query.trim() != result.query
+            || self.vault.active_document != Some(result.document_id)
+        {
+            return false;
+        }
+        let Some(document) = self.vault.documents.get(&result.document_id) else {
+            return false;
+        };
+        if document.editor.revision() != result.revision {
+            return false;
+        }
+        self.search.highlight_document = Some(result.document_id);
+        self.search.highlight_revision = Some(result.revision);
+        self.search.highlight_query = result.query;
+        self.search.highlight_ranges = result.ranges;
+        true
+    }
+
+    fn clear_search_highlights(&mut self) -> bool {
+        let changed = self.search.highlight_document.take().is_some()
+            || self.search.highlight_revision.take().is_some()
+            || !self.search.highlight_query.is_empty()
+            || !self.search.highlight_ranges.is_empty()
+            || self.search.highlight_last_request.take().is_some();
+        self.search.highlight_query.clear();
+        self.search.highlight_ranges = Arc::from([]);
+        changed
+    }
+
+    fn editor_is_historical_preview(&self) -> bool {
+        self.git
+            .preview
+            .as_ref()
+            .is_some_and(|preview| self.vault.active_document == Some(preview.document_id))
+    }
+
+    fn close_git_preview(&mut self) -> bool {
+        let changed = self.git.preview.take().is_some()
+            || self.git.preview_loading_oid.take().is_some()
+            || self.git.restore_after_preview.take().is_some();
+        if changed {
+            self.editor.invalidate_projection();
+            self.editor_list_document = None;
+            self.mouse_selection_anchor = None;
+            if let Some(top_line) = self.git.live_top_line_before_preview.take() {
+                self.editor.pending_scroll_line = Some(top_line);
+            }
+        }
+        changed
+    }
+
+    fn reset_git_view_for_navigation(&mut self) {
+        self.close_git_preview();
+        self.git.active_status = None;
+        self.git.last_status_signature = None;
+        self.git.status_refresh_due =
+            matches!(self.git.repo_state, GitRepoState::Ready).then(Instant::now);
+        self.git.history_open = false;
+        self.git.history_loading = false;
+        self.git.history_for_document = None;
+        self.git.history_entries = Arc::from([]);
+    }
+
+    fn schedule_git_status_refresh(&mut self) {
+        if matches!(self.git.repo_state, GitRepoState::Ready) {
+            self.git.last_status_signature = None;
+            self.git.status_refresh_due = Some(Instant::now() + GIT_STATUS_DELAY);
+        }
+    }
+
+    fn maybe_dispatch_git_status(&mut self) -> bool {
+        if !matches!(self.git.repo_state, GitRepoState::Ready)
+            || self.git.operation_in_flight
+            || self.editor_is_historical_preview()
+        {
+            return false;
+        }
+        if self
+            .git
+            .status_refresh_due
+            .is_some_and(|due| Instant::now() < due)
+        {
+            return false;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            self.git.active_status = None;
+            self.git.last_status_signature = None;
+            return false;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        if !matches!(document.disk.save_state, SaveState::Clean) {
+            return false;
+        }
+        let revision = document.editor.revision();
+        let path = document.relative_path.0.to_string();
+        let signature = (document_id, revision, path.clone());
+        if self.git.last_status_signature.as_ref() == Some(&signature)
+            && self.git.status_refresh_due.is_none()
+        {
+            return false;
+        }
+        let generation = self.git.next_generation();
+        let request = GitRequest::StatusFile {
+            generation,
+            document_id,
+            path,
+            document_revision: revision,
+        };
+        if self.git_worker.requests.try_send(request).is_ok() {
+            self.git.status_generation = generation;
+            self.git.last_status_signature = Some(signature);
+            self.git.status_refresh_due = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_git_result(&mut self, result: GitResult, cx: &mut Context<Self>) {
+        match result {
+            GitResult::RepoState { generation, state } => {
+                if generation != self.git.repo_generation {
+                    return;
+                }
+                self.git.operation_in_flight = false;
+                self.git.repo_state = state.clone();
+                self.git.error = match &state {
+                    GitRepoState::Error(message) | GitRepoState::Unavailable(message) => {
+                        Some(message.clone())
+                    }
+                    _ => None,
+                };
+                self.git.clear_file_state();
+                if matches!(state, GitRepoState::Ready) {
+                    self.git.status_refresh_due = Some(Instant::now());
+                    self.show_notice("Git repository ready");
+                }
+            }
+            GitResult::Status {
+                generation,
+                document_id,
+                path,
+                document_revision,
+                status,
+            } => {
+                if generation != self.git.status_generation {
+                    return;
+                }
+                let current_matches = self.vault.active_document == Some(document_id)
+                    && self
+                        .vault
+                        .documents
+                        .get(&document_id)
+                        .is_some_and(|document| {
+                            document.relative_path.0.as_str() == path
+                                && document.editor.revision() == document_revision
+                                && matches!(document.disk.save_state, SaveState::Clean)
+                        });
+                if !current_matches {
+                    return;
+                }
+                match status {
+                    Ok(status) => {
+                        self.git.error = None;
+                        self.git.active_status = Some(ActiveGitFileStatus {
+                            document_id,
+                            path,
+                            document_revision,
+                            status,
+                        });
+                    }
+                    Err(message) => {
+                        self.git.error = Some(message.clone());
+                        self.app.status_message = Some(format!("Git status: {message}"));
+                    }
+                }
+            }
+            GitResult::Commit {
+                generation,
+                document_id,
+                path,
+                expected_revision,
+                status,
+            } => {
+                if generation != self.git.operation_generation {
+                    return;
+                }
+                self.git.operation_in_flight = false;
+                self.git.pending_commit = None;
+                match status {
+                    Ok(status) => {
+                        let still_same_revision = self
+                            .vault
+                            .documents
+                            .get(&document_id)
+                            .is_some_and(|document| {
+                                document.relative_path.0.as_str() == path
+                                    && document.editor.revision() == expected_revision
+                                    && matches!(document.disk.save_state, SaveState::Clean)
+                            });
+                        if still_same_revision && self.vault.active_document == Some(document_id) {
+                            self.git.active_status = Some(ActiveGitFileStatus {
+                                document_id,
+                                path: path.clone(),
+                                document_revision: expected_revision,
+                                status,
+                            });
+                        } else {
+                            self.schedule_git_status_refresh();
+                        }
+                        self.git.history_entries = Arc::from([]);
+                        self.show_notice("Committed active note to Git");
+                        if self.git.history_open && self.vault.active_document == Some(document_id)
+                        {
+                            self.request_git_history(cx);
+                        }
+                    }
+                    Err(message) => {
+                        self.git.error = Some(message.clone());
+                        self.app.status_message = Some(format!("Git commit failed: {message}"));
+                        self.show_notice("Git commit failed");
+                    }
+                }
+            }
+            GitResult::History {
+                generation,
+                document_id,
+                path: _,
+                entries,
+            } => {
+                if generation != self.git.history_generation
+                    || self.vault.active_document != Some(document_id)
+                {
+                    return;
+                }
+                self.git.history_loading = false;
+                match entries {
+                    Ok(entries) => {
+                        self.git.error = None;
+                        self.git.history_entries = entries.into();
+                        self.git.history_for_document = Some(document_id);
+                    }
+                    Err(message) => {
+                        self.git.error = Some(message.clone());
+                        self.app.status_message = Some(format!("Git history: {message}"));
+                    }
+                }
+            }
+            GitResult::HistoricalFile {
+                generation,
+                document_id,
+                path,
+                commit_oid,
+                source,
+            } => {
+                if generation != self.git.preview_generation
+                    || self.vault.active_document != Some(document_id)
+                {
+                    return;
+                }
+                self.git.preview_loading_oid = None;
+                match source {
+                    Ok(source) => {
+                        let restore_now =
+                            self.git.restore_after_preview.as_deref() == Some(commit_oid.as_str());
+                        self.git.preview = Some(HistoricalPreview {
+                            document_id,
+                            path,
+                            commit_oid: commit_oid.clone(),
+                            source: Arc::<str>::from(source),
+                        });
+                        self.editor.invalidate_projection();
+                        self.editor_list_document = None;
+                        if restore_now {
+                            self.git.restore_after_preview = None;
+                            self.restore_git_preview(cx);
+                        }
+                    }
+                    Err(message) => {
+                        self.git.restore_after_preview = None;
+                        self.git.error = Some(message.clone());
+                        self.app.status_message = Some(format!("Git preview: {message}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn initialize_git_repo(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.git.repo_state, GitRepoState::NotRepository)
+            || self.git.operation_in_flight
+        {
+            return;
+        }
+        let generation = self.git.next_generation();
+        self.git.repo_generation = generation;
+        self.git.operation_in_flight = true;
+        self.git.repo_state = GitRepoState::Probing;
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::InitRepo { generation })
+            .is_err()
+        {
+            self.git.operation_in_flight = false;
+            self.git.repo_state = GitRepoState::NotRepository;
+            self.app.status_message = Some("Git worker is busy; try again".into());
+        }
+        cx.notify();
+    }
+
+    fn dispatch_git_commit(&mut self, pending: PendingGitCommit, cx: &mut Context<Self>) {
+        let generation = self.git.next_generation();
+        let file_name = pending
+            .path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("note.md");
+        let request = GitRequest::CommitFile {
+            generation,
+            document_id: pending.document_id,
+            path: pending.path.clone(),
+            expected_revision: pending.expected_revision,
+            message: format!("Update {file_name}"),
+        };
+        if self.git_worker.requests.try_send(request).is_ok() {
+            self.git.operation_generation = generation;
+            self.git.operation_in_flight = true;
+            self.git.pending_commit = None;
+            self.app.status_message = Some("Committing active note…".into());
+        } else {
+            self.git.pending_commit = None;
+            self.app.status_message = Some("Git worker is busy; try commit again".into());
+        }
+        cx.notify();
+    }
+
+    fn request_git_commit(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.git.repo_state, GitRepoState::Ready)
+            || self.git.operation_in_flight
+            || self.editor_is_historical_preview()
+        {
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let status_changed = self
+            .git
+            .active_status
+            .as_ref()
+            .is_some_and(|active| active.document_id == document_id && active.status.changed);
+        if !status_changed && matches!(document.disk.save_state, SaveState::Clean) {
+            self.show_notice("No Git changes for the active note");
+            cx.notify();
+            return;
+        }
+        if matches!(
+            document.disk.save_state,
+            SaveState::Conflict { .. } | SaveState::Missing { .. } | SaveState::Error { .. }
+        ) {
+            self.show_notice("Resolve the note save state before committing");
+            cx.notify();
+            return;
+        }
+        let pending = PendingGitCommit {
+            document_id,
+            path: document.relative_path.0.to_string(),
+            expected_revision: document.editor.revision(),
+        };
+        if matches!(document.disk.save_state, SaveState::Clean)
+            && !self.editor.save_in_flight.contains_key(&document_id)
+        {
+            self.dispatch_git_commit(pending, cx);
+            return;
+        }
+        self.git.pending_commit = Some(pending);
+        self.app.status_message = Some("Saving the active note before Git commit…".into());
+        if !self.editor.save_in_flight.contains_key(&document_id)
+            && !self.queue_save(document_id, SaveIntent::Explicit, None)
+        {
+            self.git.pending_commit = None;
+            self.app.status_message = Some("Could not queue the note save before commit".into());
+        }
+        cx.notify();
+    }
+
+    fn advance_pending_git_commit(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
+        let Some(pending) = self.git.pending_commit.clone() else {
+            return;
+        };
+        if pending.document_id != document_id {
+            return;
+        }
+        let ready = self
+            .vault
+            .documents
+            .get(&document_id)
+            .is_some_and(|document| {
+                document.editor.revision() == pending.expected_revision
+                    && matches!(document.disk.save_state, SaveState::Clean)
+            });
+        if ready {
+            self.dispatch_git_commit(pending, cx);
+        } else {
+            self.git.pending_commit = None;
+            self.show_notice("New edits arrived; press Commit again when ready");
+        }
+    }
+
+    fn request_git_history(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let generation = self.git.next_generation();
+        let request = GitRequest::HistoryFile {
+            generation,
+            document_id,
+            path: document.relative_path.0.to_string(),
+            limit: GIT_HISTORY_LIMIT,
+        };
+        if self.git_worker.requests.try_send(request).is_ok() {
+            self.git.history_generation = generation;
+            self.git.history_loading = true;
+            self.git.history_for_document = Some(document_id);
+        } else {
+            self.git.history_loading = false;
+            self.app.status_message =
+                Some("Git worker is busy; history will not refresh yet".into());
+        }
+        cx.notify();
+    }
+
+    fn toggle_git_history(&mut self, cx: &mut Context<Self>) {
+        if self.git.history_open {
+            self.git.history_open = false;
+            self.close_git_preview();
+        } else {
+            self.git.history_open = true;
+            self.request_git_history(cx);
+        }
+        cx.notify();
+    }
+
+    fn request_git_preview(
+        &mut self,
+        commit_oid: String,
+        restore_after_load: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        if self.git.preview.is_none() && self.git.preview_loading_oid.is_none() {
+            let top_line = if self.editor_list_document == Some(document_id) {
+                self.editor_list.logical_scroll_top().item_ix
+            } else {
+                self.editor.top_visible_line
+            };
+            self.git.live_top_line_before_preview = Some(top_line);
+        }
+        if restore_after_load
+            && self.git.preview.as_ref().is_some_and(|preview| {
+                preview.document_id == document_id && preview.commit_oid == commit_oid
+            })
+        {
+            self.restore_git_preview(cx);
+            return;
+        }
+        let generation = self.git.next_generation();
+        let request = GitRequest::ReadHistoricalFile {
+            generation,
+            document_id,
+            path: document.relative_path.0.to_string(),
+            commit_oid: commit_oid.clone(),
+        };
+        if self.git_worker.requests.try_send(request).is_ok() {
+            self.git.preview_generation = generation;
+            self.git.preview_loading_oid = Some(commit_oid.clone());
+            self.git.restore_after_preview = restore_after_load.then_some(commit_oid);
+        } else {
+            self.app.status_message =
+                Some("Git worker is busy; preview could not be loaded".into());
+        }
+        cx.notify();
+    }
+
+    fn restore_git_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.git.preview.take() else {
+            return;
+        };
+        if self.vault.active_document != Some(preview.document_id) {
+            return;
+        }
+        let Some(document) = self.vault.documents.get_mut(&preview.document_id) else {
+            return;
+        };
+        match document.editor.replace_all_as_transaction(&preview.source) {
+            Ok(_) => {
+                document.mark_edited();
+                self.editor
+                    .dirty_since
+                    .insert(preview.document_id, Instant::now());
+                self.editor.invalidate_projection();
+                self.editor_list_document = None;
+                if let Some(top_line) = self.git.live_top_line_before_preview.take() {
+                    self.editor.pending_scroll_line = Some(top_line);
+                }
+                self.sync_reveal_to_active_cursor();
+                self.git.last_status_signature = None;
+                self.git.active_status = None;
+                self.show_notice("Historical content restored locally; not committed");
+            }
+            Err(error) => {
+                self.git.preview = Some(preview);
+                self.app.status_message = Some(format!("Could not restore Git revision: {error}"));
+            }
+        }
+        cx.notify();
     }
 
     fn maybe_autosave(&mut self) -> bool {
@@ -2318,10 +3002,20 @@ impl WorkspaceWindow {
                     }
                 }
                 if clean {
+                    self.schedule_git_status_refresh();
                     self.close_pending_tabs_for_document(document_id);
                     self.advance_pending_file_operation(document_id);
                     self.advance_pending_vault_switch(document_id, cx);
+                    self.advance_pending_git_commit(document_id, cx);
                     self.prune_unreferenced_clean_documents();
+                } else if self
+                    .git
+                    .pending_commit
+                    .as_ref()
+                    .is_some_and(|pending| pending.document_id == document_id)
+                {
+                    self.git.pending_commit = None;
+                    self.show_notice("New edits arrived while saving; press Commit again");
                 } else if flush_latest && !self.editor.save_in_flight.contains_key(&document_id) {
                     if self.queue_save(document_id, SaveIntent::CloseFlush, None) {
                         self.app.status_message =
@@ -2347,6 +3041,14 @@ impl WorkspaceWindow {
                 observed,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
+                if self
+                    .git
+                    .pending_commit
+                    .as_ref()
+                    .is_some_and(|pending| pending.document_id == document_id)
+                {
+                    self.git.pending_commit = None;
+                }
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     document.disk.save_state = SaveState::Conflict {
                         local_revision: document.editor.revision(),
@@ -2372,6 +3074,14 @@ impl WorkspaceWindow {
                 message,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
+                if self
+                    .git
+                    .pending_commit
+                    .as_ref()
+                    .is_some_and(|pending| pending.document_id == document_id)
+                {
+                    self.git.pending_commit = None;
+                }
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     document.disk.save_state = SaveState::Error {
                         local_revision: document.editor.revision(),
@@ -2673,36 +3383,106 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    fn editor_scroll_visible_items(
+        &self,
+        viewport_height: f32,
+        top_item: usize,
+        item_count: usize,
+    ) -> usize {
+        if viewport_height <= 0.5 || item_count == 0 {
+            return 1;
+        }
+
+        // Prefer rows GPUI has actually measured around the current viewport. This keeps the
+        // custom thumb representative for headings, wrapped paragraphs and code rows without
+        // forcing `measure_all()` (which would defeat editor virtualization on large notes).
+        let viewport = self.editor_list.viewport_bounds();
+        let viewport_top = f32::from(viewport.origin.y);
+        let viewport_bottom = viewport_top + f32::from(viewport.size.height);
+        let mut measured_visible = 0_usize;
+        for index in top_item..item_count.min(top_item.saturating_add(512)) {
+            let Some(bounds) = self.editor_list.bounds_for_item(index) else {
+                if measured_visible > 0 {
+                    break;
+                }
+                continue;
+            };
+            let item_top = f32::from(bounds.origin.y);
+            let item_bottom = item_top + f32::from(bounds.size.height);
+            if item_top >= viewport_bottom {
+                break;
+            }
+            if item_bottom > viewport_top {
+                measured_visible = measured_visible.saturating_add(1);
+            }
+        }
+        if measured_visible > 0 {
+            return measured_visible.min(item_count);
+        }
+
+        // First-frame fallback before any rows have bounds. It is intentionally only a fallback:
+        // subsequent frames use the real measured visible-row count above.
+        let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
+        let estimated_row = (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale).max(18.0);
+        (viewport_height / estimated_row)
+            .floor()
+            .max(1.0)
+            .min(item_count as f32) as usize
+    }
+
+    /// Returns `(origin_y, viewport_height, visible_fraction, progress)`.
+    ///
+    /// GPUI 0.2.2's pixel scrollbar maximum is based on the subset of virtual-list rows
+    /// measured so far. For a long Markdown note that makes the thumb shrink/grow and report a
+    /// false position while more rows are measured. The editor scrollbar therefore uses stable
+    /// logical item progress; the ordinary tree scrollbar can keep exact pixel metrics.
     fn scrollbar_metrics(&self, kind: ScrollbarKind) -> Option<(f32, f32, f32, f32)> {
-        let (origin_y, viewport_height, max_scroll, current_scroll) = match kind {
+        match kind {
             ScrollbarKind::Tree => {
                 let bounds = self.tree_scroll.bounds();
-                (
-                    f32::from(bounds.origin.y),
-                    f32::from(bounds.size.height),
-                    f32::from(self.tree_scroll.max_offset().height).abs(),
-                    f32::from(self.tree_scroll.offset().y).abs(),
-                )
+                let origin_y = f32::from(bounds.origin.y);
+                let viewport_height = f32::from(bounds.size.height);
+                let max_scroll = f32::from(self.tree_scroll.max_offset().height).abs();
+                let current_scroll = f32::from(self.tree_scroll.offset().y).abs().min(max_scroll);
+                if viewport_height <= 0.5 || max_scroll <= 0.5 {
+                    return None;
+                }
+                let content_height = viewport_height + max_scroll;
+                Some((
+                    origin_y,
+                    viewport_height,
+                    (viewport_height / content_height).clamp(0.0, 1.0),
+                    (current_scroll / max_scroll).clamp(0.0, 1.0),
+                ))
             }
             ScrollbarKind::Editor => {
                 let bounds = self.editor_list.viewport_bounds();
-                (
-                    f32::from(bounds.origin.y),
-                    f32::from(bounds.size.height),
-                    f32::from(self.editor_list.max_offset_for_scrollbar().height).abs(),
-                    f32::from(self.editor_list.scroll_px_offset_for_scrollbar().y).abs(),
-                )
+                let origin_y = f32::from(bounds.origin.y);
+                let viewport_height = f32::from(bounds.size.height);
+                let item_count = self.editor_list.item_count();
+                if viewport_height <= 0.5 || item_count <= 1 {
+                    return None;
+                }
+                let logical_top = self.editor_list.logical_scroll_top().item_ix;
+                let visible = self
+                    .editor_scroll_visible_items(viewport_height, logical_top, item_count)
+                    .min(item_count);
+                if visible >= item_count {
+                    return None;
+                }
+                let max_top = item_count.saturating_sub(visible);
+                if max_top == 0 {
+                    return None;
+                }
+                let top = logical_top.min(max_top);
+                Some((
+                    origin_y,
+                    viewport_height,
+                    (visible as f32 / item_count as f32).clamp(0.0, 1.0),
+                    (top as f32 / max_top as f32).clamp(0.0, 1.0),
+                ))
             }
-        };
-        if viewport_height <= 0.5 || max_scroll <= 0.5 {
-            return None;
         }
-        Some((
-            origin_y,
-            viewport_height,
-            max_scroll,
-            current_scroll.min(max_scroll),
-        ))
     }
 
     fn begin_scrollbar_drag(
@@ -2711,13 +3491,13 @@ impl WorkspaceWindow {
         pointer_y: f32,
         cx: &mut Context<Self>,
     ) {
-        let Some((origin_y, viewport_height, max_scroll, current_scroll)) =
+        let Some((origin_y, viewport_height, visible_fraction, progress)) =
             self.scrollbar_metrics(kind)
         else {
             return;
         };
         let Some((thumb_top, _)) =
-            vertical_scrollbar_geometry(viewport_height, max_scroll, current_scroll)
+            vertical_scrollbar_geometry(viewport_height, visible_fraction, progress)
         else {
             return;
         };
@@ -2739,13 +3519,13 @@ impl WorkspaceWindow {
             self.end_scrollbar_drag(cx);
             return;
         }
-        let Some((origin_y, viewport_height, max_scroll, current_scroll)) =
+        let Some((origin_y, viewport_height, visible_fraction, progress)) =
             self.scrollbar_metrics(drag.kind)
         else {
             return;
         };
         let Some((_, thumb_height)) =
-            vertical_scrollbar_geometry(viewport_height, max_scroll, current_scroll)
+            vertical_scrollbar_geometry(viewport_height, visible_fraction, progress)
         else {
             return;
         };
@@ -2755,15 +3535,26 @@ impl WorkspaceWindow {
         }
         let thumb_top =
             (f32::from(event.position.y) - origin_y - drag.pointer_delta).clamp(0.0, travel);
-        let offset = max_scroll * (thumb_top / travel);
+        let target_progress = (thumb_top / travel).clamp(0.0, 1.0);
         match drag.kind {
             ScrollbarKind::Tree => {
+                let max_scroll = f32::from(self.tree_scroll.max_offset().height).abs();
+                let offset = max_scroll * target_progress;
                 self.tree_scroll
                     .set_offset(Point::new(self.tree_scroll.offset().x, px(-offset)));
             }
             ScrollbarKind::Editor => {
-                self.editor_list
-                    .set_offset_from_scrollbar(Point::new(px(0.0), px(-offset)));
+                let item_count = self.editor_list.item_count();
+                let logical_top = self.editor_list.logical_scroll_top().item_ix;
+                let visible = self
+                    .editor_scroll_visible_items(viewport_height, logical_top, item_count)
+                    .min(item_count);
+                let max_top = item_count.saturating_sub(visible);
+                let item_ix = ((max_top as f32) * target_progress).round() as usize;
+                self.editor_list.scroll_to(ListOffset {
+                    item_ix: item_ix.min(item_count.saturating_sub(1)),
+                    offset_in_item: px(0.0),
+                });
             }
         }
         cx.notify();
@@ -2788,13 +3579,13 @@ impl WorkspaceWindow {
             ScrollbarKind::Tree => "tree-scrollbar-thumb",
             ScrollbarKind::Editor => "editor-scrollbar-thumb",
         };
-        let Some((_origin_y, viewport_height, max_scroll, current_scroll)) =
+        let Some((_origin_y, viewport_height, visible_fraction, progress)) =
             self.scrollbar_metrics(kind)
         else {
             return div().id(id);
         };
         let Some((thumb_top, thumb_height)) =
-            vertical_scrollbar_geometry(viewport_height, max_scroll, current_scroll)
+            vertical_scrollbar_geometry(viewport_height, visible_fraction, progress)
         else {
             return div().id(id);
         };
@@ -2857,6 +3648,11 @@ impl WorkspaceWindow {
         self.activate_global_search(window, cx);
     }
     fn on_save_note(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_is_historical_preview() {
+            self.show_notice("Historical preview is read-only");
+            cx.notify();
+            return;
+        }
         if let Some(id) = self.vault.active_document {
             self.queue_save(id, SaveIntent::Explicit, None);
             cx.notify();
@@ -2876,6 +3672,7 @@ impl WorkspaceWindow {
             && !self.settings_open
             && self.search.mode != SearchMode::QuickOpen
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
+            && !self.editor_is_historical_preview()
     }
 
     fn apply_markdown_wrap(&mut self, marker: &str, cx: &mut Context<Self>) {
@@ -2970,6 +3767,9 @@ impl WorkspaceWindow {
         self.apply_markdown_heading(3, cx);
     }
     fn copy_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.editor_is_historical_preview() {
+            return false;
+        }
         let Some(id) = self.vault.active_document else {
             return false;
         };
@@ -2986,6 +3786,9 @@ impl WorkspaceWindow {
     }
 
     fn cut_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.editor_is_historical_preview() {
+            return false;
+        }
         let Some(id) = self.vault.active_document else {
             return false;
         };
@@ -3009,6 +3812,9 @@ impl WorkspaceWindow {
     }
 
     fn paste_editor_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.editor_is_historical_preview() {
+            return false;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return false;
         };
@@ -3029,6 +3835,9 @@ impl WorkspaceWindow {
     }
 
     fn select_all_editor(&mut self) -> bool {
+        if self.editor_is_historical_preview() {
+            return false;
+        }
         let Some(id) = self.vault.active_document else {
             return false;
         };
@@ -3063,6 +3872,9 @@ impl WorkspaceWindow {
         }
     }
     fn edit_history(&mut self, undo: bool) {
+        if self.editor_is_historical_preview() {
+            return;
+        }
         let Some(id) = self.vault.active_document else {
             return;
         };
@@ -3600,6 +4412,63 @@ impl WorkspaceWindow {
             .child(scrollbar)
     }
 
+    fn render_git_sidebar_callout(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let (message, action) = match &self.git.repo_state {
+            GitRepoState::NotRepository => (
+                "Version history is available with Git. Initialize this vault?".to_owned(),
+                true,
+            ),
+            GitRepoState::InheritedRepository { top_level } => (
+                format!(
+                    "This vault is inside another Git repository ({}). One-click Git is disabled for safety.",
+                    top_level.display()
+                ),
+                false,
+            ),
+            GitRepoState::Unavailable(message) | GitRepoState::Error(message) => {
+                (format!("Git unavailable: {message}"), false)
+            }
+            GitRepoState::Probing | GitRepoState::Ready => return None,
+        };
+        let mut row = div()
+            .mx_2()
+            .mb_2()
+            .p_2()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(ui_text_px(&self.app.settings, 10.5))
+            .text_color(TEXT_MUTED)
+            .child(message);
+        if action {
+            row = row.child(
+                div()
+                    .id("git-init-vault")
+                    .h(px(28.0))
+                    .px_3()
+                    .rounded_md()
+                    .bg(LINK)
+                    .text_color(TEXT)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_SELECTED))
+                    .on_click(cx.listener(|this, _, _, cx| this.initialize_git_repo(cx)))
+                    .child(if self.git.operation_in_flight {
+                        "Initializing…"
+                    } else {
+                        "Initialize Git"
+                    }),
+            );
+        }
+        Some(row)
+    }
+
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let rail = div()
             .w(px(RAIL_WIDTH))
@@ -3703,6 +4572,7 @@ impl WorkspaceWindow {
                             .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
                             .child(icons::icon(icons::SETTINGS, 16.0, TEXT_MUTED)),
                     );
+                let git_callout = self.render_git_sidebar_callout(cx);
                 div()
                     .size_full()
                     .bg(BG_SIDEBAR)
@@ -3710,6 +4580,7 @@ impl WorkspaceWindow {
                     .flex_col()
                     .child(toolbar)
                     .child(self.render_tree(cx))
+                    .when_some(git_callout, |sidebar, callout| sidebar.child(callout))
                     .child(footer)
             };
 
@@ -3981,7 +4852,6 @@ impl WorkspaceWindow {
                 if let Some(file_id) = file_id {
                     this.search.pending_jump = Some(pending.clone());
                     this.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
-                    this.search.mode = SearchMode::None;
                     this.search.input_focused = false;
                     cx.notify();
                 }
@@ -4228,8 +5098,17 @@ impl WorkspaceWindow {
             .text_size(ui_text_px(&self.app.settings, 12.5))
             .text_color(TEXT_CHROME);
 
+        let historical_preview = self.editor_is_historical_preview();
         if let Some((file_id, _)) = active {
-            if let Some(edit) = self
+            if historical_preview {
+                title = title.child(
+                    div()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(breadcrumb.clone()),
+                );
+            } else if let Some(edit) = self
                 .rename_edit
                 .as_ref()
                 .filter(|edit| edit.file_id == file_id)
@@ -4315,7 +5194,279 @@ impl WorkspaceWindow {
                     )),
             )
             .child(title)
-            .child(div().w(px(68.0)).flex_none())
+            .child(self.render_git_header_controls(cx))
+    }
+
+    fn render_git_header_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut controls = div()
+            .min_w(px(68.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1();
+        if !matches!(self.git.repo_state, GitRepoState::Ready)
+            || self.vault.active_document.is_none()
+        {
+            return controls;
+        }
+
+        if self.editor_is_historical_preview() {
+            controls = controls
+                .child(
+                    div()
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded_sm()
+                        .bg(BG_SELECTED)
+                        .flex()
+                        .items_center()
+                        .text_size(ui_text_px(&self.app.settings, 9.5))
+                        .text_color(TEXT_MUTED)
+                        .child("READ ONLY"),
+                )
+                .child(
+                    div()
+                        .id("git-return-current")
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(BG_HOVER))
+                        .flex()
+                        .items_center()
+                        .text_size(ui_text_px(&self.app.settings, 10.5))
+                        .text_color(TEXT_CHROME)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_git_preview();
+                            cx.notify();
+                        }))
+                        .child("Current"),
+                );
+        }
+
+        let history_active = self.git.history_open;
+        controls = controls.child(
+            div()
+                .id("git-history-toggle")
+                .size(px(28.0))
+                .rounded_sm()
+                .bg(if history_active { BG_SELECTED } else { BG_ROOT })
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_git_history(cx)))
+                .child(icons::icon(icons::GIT_HISTORY, 16.0, LINK)),
+        );
+
+        let changed = self.git.active_status.as_ref().is_some_and(|active| {
+            self.vault.active_document == Some(active.document_id) && active.status.changed
+        });
+        if changed && !self.editor_is_historical_preview() {
+            controls = controls.child(
+                div()
+                    .id("git-commit-active-note")
+                    .h(px(28.0))
+                    .px_3()
+                    .rounded_md()
+                    .bg(LINK)
+                    .text_color(TEXT)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(gpui::rgb(0x2e7fd8)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                    .on_click(cx.listener(|this, _, _, cx| this.request_git_commit(cx)))
+                    .child(if self.git.operation_in_flight {
+                        "Committing…"
+                    } else {
+                        "Commit"
+                    }),
+            );
+        }
+        controls
+    }
+
+    fn render_git_history_popup(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        if !self.git.history_open || !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return div().id("git-history-popup-empty");
+        }
+        let mut rows = div()
+            .id("git-history-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .py_1();
+        if self.git.history_loading {
+            rows = rows.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                    .text_color(TEXT_MUTED)
+                    .child("Loading Git history…"),
+            );
+        } else if self.git.history_entries.is_empty() {
+            rows = rows.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                    .text_color(TEXT_MUTED)
+                    .child("No commits for this note yet."),
+            );
+        } else {
+            for (index, entry) in self.git.history_entries.iter().cloned().enumerate() {
+                let oid_for_preview = entry.oid.clone();
+                let oid_for_restore = entry.oid.clone();
+                let selected = self.git.preview.as_ref().is_some_and(|preview| {
+                    preview.commit_oid == entry.oid
+                        && Some(preview.document_id) == self.vault.active_document
+                });
+                let loading = self.git.preview_loading_oid.as_deref() == Some(entry.oid.as_str());
+                let stats = if entry.binary {
+                    "binary".to_owned()
+                } else {
+                    format!("+{}  -{}", entry.added, entry.deleted)
+                };
+                let row = div()
+                    .id(SharedString::from(format!("git-history-row-{index}")))
+                    .min_h(px(58.0))
+                    .mx_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if selected { BG_SELECTED } else { BG_TAB })
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-history-preview-{index}")))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .rounded_sm()
+                            .px_2()
+                            .py_1()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_git_preview(oid_for_preview.clone(), false, cx);
+                            }))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                                    .text_color(TEXT)
+                                    .child(if loading {
+                                        "Loading revision…".to_owned()
+                                    } else {
+                                        entry.subject.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                                    .text_color(TEXT_MUTED)
+                                    .child(git_history_date_label(&entry.committed_at))
+                                    .child(stats),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-history-restore-{index}")))
+                            .size(px(28.0))
+                            .flex_none()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.request_git_preview(oid_for_restore.clone(), true, cx);
+                            }))
+                            .child(icons::icon(icons::PLAY, 15.0, LINK)),
+                    );
+                rows = rows.child(row);
+            }
+        }
+
+        div()
+            .id("git-history-popup")
+            .absolute()
+            .top(px(92.0))
+            .right(px(16.0))
+            .w(px(410.0))
+            .h(px(430.0))
+            .rounded_xl()
+            .overflow_hidden()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .occlude()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(44.0))
+                    .flex_none()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 12.5))
+                            .text_color(TEXT)
+                            .child("Git history"),
+                    )
+                    .child(
+                        div()
+                            .id("git-history-close")
+                            .size(px(28.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git.history_open = false;
+                                this.close_git_preview();
+                                cx.notify();
+                            }))
+                            .child(icons::icon(icons::CLOSE, 13.0, TEXT_MUTED)),
+                    ),
+            )
+            .child(rows)
+            .child(
+                div()
+                    .h(px(34.0))
+                    .flex_none()
+                    .px_3()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .items_center()
+                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                    .text_color(TEXT_MUTED)
+                    .child("Click a revision to preview · ▶ restores locally without committing"),
+            )
     }
 
     fn history_button(
@@ -4355,10 +5506,54 @@ impl WorkspaceWindow {
     ) {
         let old_count = self.editor_list.item_count();
         let document_changed = self.editor_list_document != Some(document_id);
+        let preserve_scroll = !document_changed && self.editor.pending_scroll_line.is_none();
+        let mut anchor = preserve_scroll.then(|| self.editor_list.logical_scroll_top());
+
         if document_changed {
             self.editor_list.reset(block_count);
         } else if old_count != block_count {
-            self.editor_list.splice(0..old_count, block_count);
+            if block_count == 0 {
+                self.editor_list.reset(0);
+                anchor = None;
+            } else if old_count.abs_diff(block_count) > 8 {
+                // A wholesale content replacement (for example restoring a Git revision) is not
+                // a line-local edit. Reset once, then restore the logical top anchor below.
+                self.editor_list.reset(block_count);
+            } else {
+                // Do not replace the whole virtual list for a single newline edit. A full splice
+                // invalidates every measured row and GPUI has to reconstruct the scroll offset,
+                // which is visible as the document jumping. Markdown display blocks are line based,
+                // so the smallest coherent invalidation is around the old/new reveal line.
+                let start = self
+                    .editor_list_reveal_line
+                    .min(self.editor.reveal_line)
+                    .min(old_count.saturating_sub(1));
+                if block_count > old_count {
+                    let inserted = block_count - old_count;
+                    let old_replace = usize::from(old_count > 0);
+                    self.editor_list.splice(
+                        start..start.saturating_add(old_replace),
+                        old_replace + inserted,
+                    );
+                    if let Some(anchor) = anchor.as_mut()
+                        && start < anchor.item_ix
+                    {
+                        anchor.item_ix = anchor.item_ix.saturating_add(inserted);
+                    }
+                } else {
+                    let removed = old_count - block_count;
+                    let old_replace = (removed + usize::from(block_count > 0))
+                        .min(old_count.saturating_sub(start));
+                    let new_replace = usize::from(block_count > 0);
+                    self.editor_list
+                        .splice(start..start.saturating_add(old_replace), new_replace);
+                    if let Some(anchor) = anchor.as_mut()
+                        && start < anchor.item_ix
+                    {
+                        anchor.item_ix = anchor.item_ix.saturating_sub(removed);
+                    }
+                }
+            }
         } else if block_count > 0 {
             if self.editor_list_revision != Some(revision) {
                 let index = self.editor.reveal_line.min(block_count - 1);
@@ -4372,6 +5567,13 @@ impl WorkspaceWindow {
                     self.editor_list.splice(new..new + 1, 1);
                 }
             }
+        }
+
+        if let Some(mut anchor) = anchor
+            && block_count > 0
+        {
+            anchor.item_ix = anchor.item_ix.min(block_count - 1);
+            self.editor_list.scroll_to(anchor);
         }
         self.editor_list_document = Some(document_id);
         self.editor_list_revision = Some(revision);
@@ -4416,14 +5618,42 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&document_id) else {
             return div().flex_1();
         };
-        let source = document.editor.source();
-        let revision = document.editor.revision();
-        let caret = document.editor.cursor_offset();
-        let selection = document.editor.selection().and_then(|(a, b)| {
-            (a != b).then_some(SourceOffset(a.0.min(b.0))..SourceOffset(a.0.max(b.0)))
-        });
-        let conflict = matches!(document.disk.save_state, SaveState::Conflict { .. });
-        let map = self.editor.projection(document_id, revision, &source);
+        let historical = self
+            .git
+            .preview
+            .as_ref()
+            .filter(|preview| preview.document_id == document_id)
+            .cloned();
+        let (source, revision, caret, selection, conflict, reveal_line) =
+            if let Some(preview) = historical {
+                (
+                    preview.source.to_string(),
+                    Revision(u64::MAX),
+                    None,
+                    None,
+                    false,
+                    usize::MAX,
+                )
+            } else {
+                let source = document.editor.source();
+                let revision = document.editor.revision();
+                let caret = Some(document.editor.cursor_offset());
+                let selection = document.editor.selection().and_then(|(a, b)| {
+                    (a != b).then_some(SourceOffset(a.0.min(b.0))..SourceOffset(a.0.max(b.0)))
+                });
+                let conflict = matches!(document.disk.save_state, SaveState::Conflict { .. });
+                (
+                    source,
+                    revision,
+                    caret,
+                    selection,
+                    conflict,
+                    self.editor.reveal_line,
+                )
+            };
+        let map = self
+            .editor
+            .projection_with_reveal(document_id, revision, &source, reveal_line);
         self.sync_editor_list(document_id, revision, map.blocks.len());
         if let Some(line) = self.editor.pending_scroll_line.take() {
             let item_count = self.editor_list.item_count();
@@ -4447,7 +5677,16 @@ impl WorkspaceWindow {
         let map_for_list = map.clone();
         let source_for_list = Arc::new(source);
         let block_count = map.blocks.len();
-        let caret_visible = self.caret_visible;
+        let caret_visible = self.caret_visible && caret.is_some();
+        let search_matches = if self.search.mode == SearchMode::Global
+            && self.search.highlight_document == Some(document_id)
+            && self.search.highlight_revision == Some(revision)
+            && self.search.highlight_query == self.search.query.trim()
+        {
+            self.search.highlight_ranges.clone()
+        } else {
+            Arc::from([])
+        };
         let editor_font_size = self.app.settings.font_size;
         let editor_font_family = self.app.settings.editor_font_family.clone();
         let editor_list = list(self.editor_list.clone(), move |index, _window, _app| {
@@ -4455,8 +5694,9 @@ impl WorkspaceWindow {
             let line_index = block.line_index;
             let decorations = editor_block::BlockDecorations {
                 selection: selection.clone(),
-                caret: Some(caret),
+                caret,
                 caret_visible,
+                search_matches: search_matches.clone(),
             };
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_text = code_block_copy_text(&map_for_list, &source_for_list, index);
@@ -4500,7 +5740,12 @@ impl WorkspaceWindow {
                                 cx.notify();
                                 return;
                             }
-                            this.begin_editor_selection(line_index, offset, event.modifiers.shift);
+                            this.begin_editor_click_selection(
+                                line_index,
+                                offset,
+                                event.click_count,
+                                event.modifiers.shift,
+                            );
                             cx.notify();
                         });
                     },
@@ -5037,53 +6282,65 @@ impl WorkspaceWindow {
             return div().id("font-picker-empty");
         };
         let selected = self.font_family_for_target(target).to_owned();
-        let fonts = self.available_fonts.clone();
-        let mut rows = div()
-            .id("font-picker-scroll")
-            .max_h(px(440.0))
-            .overflow_y_scroll()
-            .py_1();
-        for (index, family) in fonts.into_iter().enumerate() {
-            let active = family == selected;
-            let choice = family.clone();
-            let mut row = div()
-                .id(SharedString::from(format!("font-choice-{index}")))
-                .h(px(36.0))
-                .mx_1()
-                .px_3()
-                .rounded_md()
-                .flex()
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_font_family(target, choice.clone(), cx);
-                }))
-                .child(
-                    div()
-                        .w(px(18.0))
-                        .flex_none()
-                        .text_size(ui_text_px(&self.app.settings, 11.0))
-                        .text_color(TEXT_MUTED)
-                        .child(if active { "✓" } else { "" }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .font_family(family.clone())
-                        .text_size(ui_text_px(&self.app.settings, 12.5))
-                        .text_color(TEXT_CHROME)
-                        .child(family),
-                );
-            if active {
-                row = row.bg(BG_SELECTED);
-            }
-            rows = rows.child(row);
+        if self.font_picker_list.item_count() != self.available_fonts.len() {
+            self.font_picker_list.reset(self.available_fonts.len());
         }
+        let fonts = Arc::new(self.available_fonts.clone());
+        let weak = cx.weak_entity();
+        let ui_font_size = self.app.settings.ui_font_size;
+        let rows = list(
+            self.font_picker_list.clone(),
+            move |index, _window, _app| {
+                let family = fonts[index].clone();
+                let active = family == selected;
+                let choice = family.clone();
+                let row_weak = weak.clone();
+                let mut row = div()
+                    .id(SharedString::from(format!("font-choice-{index}")))
+                    .h(px(36.0))
+                    .mx_1()
+                    .px_3()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(move |_, _, app| {
+                        let _ = row_weak.update(app, |this, cx| {
+                            this.set_font_family(target, choice.clone(), cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .flex_none()
+                            .text_size(scaled_ui_text_px(ui_font_size, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child(if active { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            // Do not preview every installed family in-place: asking GPUI to shape
+                            // each list row with a different family forces synchronous font loading
+                            // while scrolling the picker. The selected family is previewed by the
+                            // setting control itself; catalog rows stay on the already-loaded UI font.
+                            .text_size(scaled_ui_text_px(ui_font_size, 12.5))
+                            .text_color(TEXT_CHROME)
+                            .child(family),
+                    );
+                if active {
+                    row = row.bg(BG_SELECTED);
+                }
+                row.into_any_element()
+            },
+        )
+        .h(px(440.0))
+        .w_full();
 
         div()
             .id("font-picker-overlay")
@@ -5143,7 +6400,22 @@ impl WorkspaceWindow {
                                     .child(icons::icon(icons::CLOSE, 14.0, TEXT_MUTED)),
                             ),
                     )
-                    .child(rows),
+                    .child(rows)
+                    .when(self.font_catalog_loading, |panel| {
+                        panel.child(
+                            div()
+                                .h(px(32.0))
+                                .flex_none()
+                                .px_3()
+                                .border_t_1()
+                                .border_color(BORDER)
+                                .flex()
+                                .items_center()
+                                .text_size(ui_text_px(&self.app.settings, 11.0))
+                                .text_color(TEXT_MUTED)
+                                .child("Loading installed fonts in the background…"),
+                        )
+                    }),
             )
     }
 
@@ -6033,6 +7305,7 @@ impl Render for WorkspaceWindow {
         let notice = self.render_notice();
         let vault_switcher = self.render_vault_switcher(cx);
         let context_menu = self.render_context_menu(cx);
+        let git_history_popup = self.render_git_history_popup(cx);
         let settings_overlay = self.render_settings_overlay(cx);
         let ui_font_family = self.app.settings.ui_font_family.clone();
         let ui_font_size = self.app.settings.ui_font_size;
@@ -6120,6 +7393,7 @@ impl Render for WorkspaceWindow {
             .child(quick_open)
             .child(notice)
             .child(vault_switcher)
+            .child(git_history_popup)
             .child(context_menu)
             .child(settings_overlay)
     }
@@ -6357,6 +7631,12 @@ fn render_editor_block(
         .max_w(px(EDITOR_CONTENT_MAX_WIDTH))
         .mx_auto()
         .child(inner);
+    if is_code && round_top {
+        content = content.mt_1();
+    }
+    if is_code && round_bottom {
+        content = content.mb_1();
+    }
     let top_padding = if index == 0 {
         EDITOR_TOP_PADDING
     } else if is_code {
@@ -6502,6 +7782,16 @@ fn code_block_copy_text(map: &DisplayMap, source: &str, index: usize) -> Option<
     Some(body.strip_suffix('\n').unwrap_or(body).to_owned())
 }
 
+fn git_history_date_label(value: &str) -> String {
+    let date = value.get(0..10).unwrap_or(value);
+    let time = value.get(11..16).unwrap_or("");
+    if time.is_empty() {
+        date.to_owned()
+    } else {
+        format!("{date} {time}")
+    }
+}
+
 fn scaled_ui_text_px(ui_font_size: f32, base: f32) -> Pixels {
     let scale = (ui_font_size / 13.0).clamp(0.75, 1.7);
     px(base * scale)
@@ -6513,21 +7803,19 @@ fn ui_text_px(settings: &AppSettings, base: f32) -> Pixels {
 
 fn vertical_scrollbar_geometry(
     viewport_height: f32,
-    max_scroll: f32,
-    current_scroll: f32,
+    visible_fraction: f32,
+    progress: f32,
 ) -> Option<(f32, f32)> {
-    if viewport_height <= 0.5 || max_scroll <= 0.5 {
+    if viewport_height <= 0.5 || !(0.0..1.0).contains(&visible_fraction) {
         return None;
     }
-    let content_height = viewport_height + max_scroll;
-    let thumb_height = (viewport_height * (viewport_height / content_height))
+    let thumb_height = (viewport_height * visible_fraction)
         .clamp(SCROLLBAR_MIN_THUMB.min(viewport_height), viewport_height);
     let travel = viewport_height - thumb_height;
     if travel <= 0.5 {
         return None;
     }
-    let progress = (current_scroll / max_scroll).clamp(0.0, 1.0);
-    Some((travel * progress, thumb_height))
+    Some((travel * progress.clamp(0.0, 1.0), thumb_height))
 }
 
 fn start_watcher_service(
