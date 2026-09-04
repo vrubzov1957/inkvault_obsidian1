@@ -17,9 +17,10 @@ pub struct AppModel {
 
 impl AppModel {
     pub fn new(settings: AppSettings, diagnostics: bool) -> Self {
+        let sidebar_visible = settings.sidebar_visible;
         Self {
             settings,
-            sidebar_visible: true,
+            sidebar_visible,
             status_message: None,
             notice: None,
             diagnostics,

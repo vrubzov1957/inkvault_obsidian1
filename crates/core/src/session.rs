@@ -9,14 +9,21 @@ use std::{
 };
 
 pub const RECENT_FILE_VIEW_LIMIT: usize = 200;
+pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 280.0;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub schema: u32,
     pub theme: String,
     pub font_size: f32,
     pub sidebar_width: f32,
+    pub sidebar_visible: bool,
+    pub show_status_bar: bool,
     pub last_vault: Option<PathBuf>,
+    pub recent_vaults: Vec<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -25,9 +32,39 @@ impl Default for AppSettings {
             schema: 1,
             theme: "dark".into(),
             font_size: 16.0,
-            sidebar_width: 360.0,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            sidebar_visible: true,
+            show_status_bar: true,
             last_vault: None,
+            recent_vaults: Vec::new(),
         }
+    }
+}
+
+impl AppSettings {
+    pub fn normalize(&mut self) {
+        self.sidebar_width = self
+            .sidebar_width
+            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        self.font_size = self.font_size.clamp(12.0, 24.0);
+
+        let mut deduplicated = Vec::with_capacity(self.recent_vaults.len());
+        for path in self.recent_vaults.drain(..) {
+            if !deduplicated.iter().any(|known: &PathBuf| known == &path) {
+                deduplicated.push(path);
+            }
+        }
+        self.recent_vaults = deduplicated;
+
+        if let Some(last) = self.last_vault.clone() {
+            self.remember_vault(last);
+        }
+    }
+
+    pub fn remember_vault(&mut self, path: PathBuf) {
+        self.recent_vaults.retain(|known| known != &path);
+        self.recent_vaults.insert(0, path.clone());
+        self.last_vault = Some(path);
     }
 }
 
@@ -131,10 +168,9 @@ impl VaultSession {
         cursor_offset: usize,
         top_line: usize,
     ) -> bool {
-        if self
-            .file_view_state(&path)
-            .is_some_and(|state| state.cursor_offset == cursor_offset && state.top_line == top_line)
-        {
+        if self.file_view_state(&path).is_some_and(|state| {
+            state.cursor_offset == cursor_offset && state.top_line == top_line
+        }) {
             return false;
         }
 
@@ -194,11 +230,13 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 pub fn load_settings() -> AppSettings {
-    config_dir()
+    let mut settings = config_dir()
         .and_then(|dir| fs::read(dir.join("settings.json")).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .filter(|settings: &AppSettings| settings.schema == 1)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    settings.normalize();
+    settings
 }
 
 pub fn save_settings(settings: &AppSettings) -> std::io::Result<()> {
@@ -278,6 +316,40 @@ mod tests {
             RECENT_FILE_VIEW_LIMIT
         );
         assert!(session.file_view_state(&path("0.md")).is_none());
+    }
+
+    #[test]
+    fn legacy_settings_load_missing_iteration_five_fields_from_defaults() {
+        let legacy = br#"{"schema":1,"theme":"dark","font_size":16.0,"sidebar_width":360.0,"last_vault":null}"#;
+        let settings: AppSettings = serde_json::from_slice(legacy).expect("legacy settings parse");
+        assert!(settings.sidebar_visible);
+        assert!(settings.show_status_bar);
+        assert!(settings.recent_vaults.is_empty());
+    }
+
+    #[test]
+    fn recent_vaults_are_deduplicated_newest_first_without_forgetting_known_vaults() {
+        let mut settings = AppSettings::default();
+        for index in 0..24 {
+            settings.remember_vault(PathBuf::from(format!("/vault/{index}")));
+        }
+        settings.remember_vault(PathBuf::from("/vault/5"));
+
+        assert_eq!(settings.recent_vaults.len(), 24);
+        assert_eq!(settings.recent_vaults[0], PathBuf::from("/vault/5"));
+        assert_eq!(settings.last_vault, Some(PathBuf::from("/vault/5")));
+    }
+
+    #[test]
+    fn app_settings_normalize_sidebar_and_font_ranges() {
+        let mut settings = AppSettings {
+            sidebar_width: 900.0,
+            font_size: 99.0,
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.sidebar_width, SIDEBAR_MAX_WIDTH);
+        assert_eq!(settings.font_size, 24.0);
     }
 
     #[test]

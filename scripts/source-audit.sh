@@ -56,7 +56,7 @@ check "editor and fenced code use handbook soft-wrap semantics" bash -c 'test "$
 check "editor uses GPUI ListState" grep_q 'editor_list: ListState' crates/app/src/ui/window.rs
 check "editor renders via GPUI list()" grep_q 'let editor_list = list\(' crates/app/src/ui/window.rs
 check "editor ListState remeasures changed rows" grep_q 'editor_list\.splice\(' crates/app/src/ui/window.rs
-check "event pump redraw is conditional" grep_q 'if workspace\.tick\(\)' crates/app/src/ui/window.rs
+check "event pump redraw is conditional" grep_q 'if workspace\.tick\(cx\)' crates/app/src/ui/window.rs
 check "visible new-note button uses direct entity listener" grep_q 'fn new_note_button' crates/app/src/ui/window.rs
 check "visible new-folder button uses direct entity listener" grep_q 'fn new_folder_button' crates/app/src/ui/window.rs
 check "new-note click invokes create flow directly" grep_q 'this\.spawn_create\(false\)' crates/app/src/ui/window.rs
@@ -168,6 +168,47 @@ check "global search snippet is forced to one line" grep_q 'single_line_snippet\
 check "global search match background is rendered" grep_q 'background_color: Some\(Hsla::from\(SEARCH_MATCH_BG\)\)' crates/app/src/ui/window.rs
 check "search highlight ranges merge overlaps" grep_q 'overlapping_search_terms_merge_into_non_overlapping_highlights' crates/app/src/ui/search_panel.rs
 check "tab-flow architecture deviation is documented" test -f docs/adr/0002-navigation-flow-tabs.md
+
+check "iteration-5 vault-manager reference is bundled" test -f docs/ui/iteration-5-vault-manager-reference.png
+check "iteration-5 settings reference is bundled" test -f docs/ui/iteration-5-settings-reference.png
+check "iteration-5 settings are backward-compatible via serde defaults" grep_q '#\[serde\(default\)\][[:space:]]*pub struct AppSettings|#\[serde\(default\)\]' crates/core/src/session.rs
+check "sidebar width handbook bounds are centralized" bash -c 'grep -q "SIDEBAR_MIN_WIDTH: f32 = 180.0" crates/core/src/session.rs && grep -q "SIDEBAR_MAX_WIDTH: f32 = 480.0" crates/core/src/session.rs && grep -q "SIDEBAR_DEFAULT_WIDTH: f32 = 280.0" crates/core/src/session.rs'
+check "known vault list is deduplicated without forgetting older vaults" bash -c 'grep -q "pub fn remember_vault" crates/core/src/session.rs && grep -q "recent_vaults_are_deduplicated_newest_first_without_forgetting_known_vaults" crates/core/src/session.rs && ! grep -q "RECENT_VAULT_LIMIT" crates/core/src/session.rs'
+check "successful workspace startup remembers vault" grep_q 'app\.settings\.remember_vault\(init\.root\.native\.clone\(\)\)' crates/app/src/ui/window.rs
+check "vault manager launches from footer gear/name workflow" bash -c 'grep -q "vault-switcher-trigger" crates/app/src/ui/window.rs && grep -q "vault-manager-open" crates/app/src/ui/window.rs && grep -q "open_vault_manager" crates/app/src/bootstrap.rs'
+check "vault switcher lists persisted recent vaults" grep_q 'self\.app\.settings\.recent_vaults\.iter\(\)\.cloned\(\)' crates/app/src/ui/window.rs
+check "vault switch manager action has required Russian label" grep_q 'Управление хранилищем…' crates/app/src/ui/window.rs
+check "landing manager has recent-vault pane" grep_q 'landing-recent-vault-' crates/app/src/ui/window.rs
+check "landing manager exposes create/open/sync/language shell" bash -c 'grep -q "landing-create-vault" crates/app/src/ui/window.rs && grep -q "landing-open-vault" crates/app/src/ui/window.rs && grep -q "landing-sync" crates/app/src/ui/window.rs && grep -q "landing-language" crates/app/src/ui/window.rs'
+check "landing replaces its own root after successful vault preparation" grep_q 'source_window\.update\(cx, move \|_, window, app\|' crates/app/src/ui/window.rs
+check "manager routes switching through live workspace" grep_q 'workspace\.request_vault_switch\(path, window\.window_handle\(\), cx\)' crates/app/src/ui/window.rs
+check "vault switching waits for durable saves" bash -c 'grep -q "struct PendingVaultSwitch" crates/app/src/ui/window.rs && grep -q "Saving notes before switching vaults" crates/app/src/ui/window.rs && grep -q "SaveIntent::CloseFlush" crates/app/src/ui/window.rs'
+check "vault switching replaces current workspace root rather than opening a second vault window" grep_q 'window\.replace_root\(app, move \|window, cx\|' crates/app/src/ui/window.rs
+check "vault switching rechecks durable state after target preparation" bash -c 'grep -q "let can_replace" crates/app/src/ui/window.rs && grep -q "New edits arrived while opening the next vault" crates/app/src/ui/window.rs'
+check "folder rail button restores file-tree mode" bash -c 'grep -A20 "fn rail_open_vault_button" crates/app/src/ui/window.rs | grep -q "show_file_tree"'
+check "folder top button restores file-tree mode" bash -c 'grep -A20 "fn top_open_vault_button" crates/app/src/ui/window.rs | grep -q "show_file_tree"'
+check "sidebar hide leaves activity rail rendered" bash -c 'grep -q "let rail = div()" crates/app/src/ui/window.rs && grep -q "div().w(px(0.0)).h_full()" crates/app/src/ui/window.rs'
+check "sidebar visibility persists in app settings" bash -c 'grep -q "pub sidebar_visible: bool" crates/core/src/session.rs && grep -q "self.app.settings.sidebar_visible = self.app.sidebar_visible" crates/app/src/ui/window.rs'
+check "sidebar resize handle uses horizontal resize cursor" bash -c 'grep -q "sidebar-resize-handle" crates/app/src/ui/window.rs && grep -q "CursorStyle::ResizeLeftRight" crates/app/src/ui/window.rs'
+check "sidebar resize is clamped and persists on drag end" bash -c 'grep -q "clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)" crates/app/src/ui/window.rs && grep -A10 "fn end_sidebar_resize" crates/app/src/ui/window.rs | grep -q "persist_app_settings"'
+check "settings gear uses embedded svg" bash -c 'test -f crates/app/assets/icons/settings.svg && grep -q "icons/settings.svg" crates/app/src/assets.rs && grep -q "vault-settings-trigger" crates/app/src/ui/window.rs'
+check "settings overlay occludes workspace hit testing" bash -c 'grep -A90 "fn render_settings_overlay" crates/app/src/ui/window.rs | grep -q "occlude()"'
+check "settings interface page mutates real sidebar/status settings" bash -c 'grep -q "settings-sidebar-visible" crates/app/src/ui/window.rs && grep -q "settings-status-visible" crates/app/src/ui/window.rs'
+check "settings editor page mutates persisted font size" bash -c 'grep -q "settings-font-smaller" crates/app/src/ui/window.rs && grep -q "settings-font-larger" crates/app/src/ui/window.rs && grep -q "editor_font_size" crates/app/src/ui/window.rs'
+check "settings files page mutates real tree sort" grep_q 'settings-tree-sort' crates/app/src/ui/window.rs
+check "status-bar setting affects actual status bar" grep_q 'if !self\.app\.settings\.show_status_bar' crates/app/src/ui/window.rs
+check "context menu explicitly occludes underlying hitboxes" bash -c 'grep -A35 "fn render_context_menu" crates/app/src/ui/window.rs | grep -q "occlude()"'
+check "context menu has visible hover and active states" bash -c 'grep -A25 "let item_base" crates/app/src/ui/window.rs | grep -q "hover" && grep -A25 "let item_base" crates/app/src/ui/window.rs | grep -q "active"'
+check "quick-open overlay also occludes underlying hitboxes" bash -c 'grep -B5 -A12 "\.occlude()" crates/app/src/ui/window.rs | grep -q "MODAL_WIDTH"'
+check "legacy app settings regression test covers iteration-5 fields" grep_q 'legacy_settings_load_missing_iteration_five_fields_from_defaults' crates/core/src/session.rs
+check "iteration-5 GPUI scroll surfaces are stateful before scroll behavior" bash -c 'for id in landing-recent-scroll landing-main-scroll vault-switcher-scroll settings-content-scroll; do grep -A12 "id(\"$id\")" crates/app/src/ui/window.rs | grep -q "overflow_y_scroll()" || exit 1; done'
+check "context-menu active styling is attached after a stable element id" bash -c 'grep -A20 "let item_base = |id:" crates/app/src/ui/window.rs | grep -q "\.id(id)" && grep -A20 "let item_base = |id:" crates/app/src/ui/window.rs | grep -q "\.active("'
+check "settings overlay return type matches its stateful root" bash -c 'grep -A5 "fn render_settings_overlay" crates/app/src/ui/window.rs | grep -q "gpui::Stateful<gpui::Div>"'
+check "vault-manager action buttons render their labels" grep_q '\.child\(button_label\)' crates/app/src/ui/window.rs
+check "GPUI 0.2.2 live-resize chrome avoids truncating text-overflow path" not_grep '\.text_ellipsis\(\)' crates/app/src/ui/window.rs
+check "live-resize chrome uses one-line clipping workaround" bash -c 'test "$(grep -c "\.whitespace_nowrap()" crates/app/src/ui/window.rs)" -ge 12'
+check "redundant UI sidebar default constant removed" not_grep 'DEFAULT_TREE_WIDTH' crates/app/src/ui/sidebar.rs
+check "Cyrillic search highlight regression guards UTF-8 byte boundaries" grep_q 'cyrillic_highlights_are_utf8_byte_boundaries' crates/app/src/ui/search_panel.rs
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

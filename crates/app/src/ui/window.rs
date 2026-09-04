@@ -24,17 +24,18 @@ use crate::{
             BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_INACTIVE,
             BORDER, CODE, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY,
         },
-        sidebar::{DEFAULT_TREE_WIDTH, RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
+        sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
         tab_bar::tab_label,
     },
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, HighlightStyle, Hsla,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, Render, SharedString, StyledText, TextLayout, Timer, Window,
-    WindowControlArea, canvas, div, fill, list, prelude::*, px, size,
+    AnyWindowHandle, App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, HighlightStyle, Hsla,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, Render, SharedString,
+    StyledText, TextLayout, Timer, Window, WindowControlArea, canvas, div, fill, img, list, prelude::*,
+    px, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, VaultRelativePath,
@@ -44,7 +45,10 @@ use inkvault_core::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
         SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
     },
-    session::{AppSettings, VaultSession, save_settings, save_vault_session},
+    session::{
+        AppSettings, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, VaultSession,
+        save_settings, save_vault_session,
+    },
     vault::{
         VaultDelta, VaultNodeKind, VaultWatcher, create_folder, create_note, full_reconcile,
         full_reconcile_after_rename, move_to, move_to_trash, rename, validate_rename_stem,
@@ -67,10 +71,19 @@ const SEARCH_DELAY: Duration = Duration::from_millis(75);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 
+// GPUI 0.2.2 maps `text_ellipsis()` to its truncating text-overflow path. On macOS
+// that path can leave a font run ending in the middle of a multi-byte UTF-8 codepoint
+// while a container is being resized, which panics inside the platform text system.
+// Dynamic labels therefore use `overflow_hidden()` + `whitespace_nowrap()` while this
+// workspace is pinned to GPUI 0.2.2. This preserves one-line clipping without asking
+// GPUI to rewrite the text/run lengths during live sidebar resizing.
+
 pub struct LandingWindow {
     settings: AppSettings,
     diagnostics: bool,
     error: Option<String>,
+    landing_notice: Option<String>,
+    target_workspace: Option<AnyWindowHandle>,
 }
 
 impl LandingWindow {
@@ -80,49 +93,289 @@ impl LandingWindow {
             settings,
             diagnostics,
             error: None,
+            landing_notice: None,
+            target_workspace: None,
         }
     }
+
+    #[must_use]
+    pub fn for_vault_manager(
+        settings: AppSettings,
+        diagnostics: bool,
+        target_workspace: AnyWindowHandle,
+    ) -> Self {
+        Self {
+            settings,
+            diagnostics,
+            error: None,
+            landing_notice: None,
+            target_workspace: Some(target_workspace),
+        }
+    }
+
     #[must_use]
     pub fn with_error(settings: AppSettings, diagnostics: bool, error: String) -> Self {
         Self {
             settings,
             diagnostics,
             error: Some(error),
+            landing_notice: None,
+            target_workspace: None,
         }
     }
 
-    fn open_vault(&mut self, _: &gpui::ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(vault_prompt_options());
+    fn open_path(
+        &mut self,
+        path: std::path::PathBuf,
+        source_window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.target_workspace {
+            let Some(target) = target.downcast::<WorkspaceWindow>() else {
+                self.error = Some("The workspace that opened this manager is no longer available.".into());
+                cx.notify();
+                return;
+            };
+            cx.spawn(async move |this, cx| {
+                let requested = target.update(cx, move |workspace, window, cx| {
+                    workspace.request_vault_switch(path, window.window_handle(), cx);
+                });
+                if requested.is_ok() {
+                    let _ = source_window.update(cx, |_, window, _| window.remove_window());
+                } else {
+                    let _ = this.update(cx, |landing, cx| {
+                        landing.error = Some(
+                            "The workspace that opened this manager is no longer available."
+                                .into(),
+                        );
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
         let settings = self.settings.clone();
         let diagnostics = self.diagnostics;
-        cx.spawn(async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = cx.update(|cx| {
-                    bootstrap::prepare_and_open(path, settings, diagnostics, false, cx)
+        let task = gpui::background_executor()
+            .spawn(async move { bootstrap::prepare_workspace(path, false) });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(init) => {
+                let replaced = source_window.update(cx, move |_, window, app| {
+                    window.replace_root(app, move |window, cx| {
+                        WorkspaceWindow::new(
+                            init,
+                            AppModel::new(settings, diagnostics),
+                            window,
+                            cx,
+                        )
+                    });
+                });
+                if let Err(error) = replaced {
+                    let _ = this.update(cx, |landing, cx| {
+                        landing.error = Some(format!("Could not replace the vault window: {error}"));
+                        cx.notify();
+                    });
+                }
+            }
+            Err(message) => {
+                let _ = this.update(cx, |landing, cx| {
+                    landing.error = Some(message);
+                    cx.notify();
                 });
             }
         })
         .detach();
     }
+
+    fn open_vault(&mut self, _: &gpui::ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(vault_prompt_options());
+        let source_window = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |landing, cx| {
+                    landing.open_path(path, source_window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn show_sync_mock(&mut self, cx: &mut Context<Self>) {
+        self.landing_notice = Some("InkVault Sync is planned; local vaults are available now.".into());
+        cx.notify();
+    }
+
+    fn show_language_mock(&mut self, cx: &mut Context<Self>) {
+        self.landing_notice = Some("Language switching is not wired yet. UI remains in the current locale.".into());
+        cx.notify();
+    }
+
+    fn render_recent_vaults(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut recent = div().flex().flex_col().gap_1();
+        if self.settings.recent_vaults.is_empty() {
+            recent = recent.child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .text_size(px(12.0))
+                    .text_color(TEXT_MUTED)
+                    .child("Previously opened vaults will appear here."),
+            );
+        } else {
+            for (index, path) in self.settings.recent_vaults.iter().cloned().enumerate() {
+                let name = path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("Vault")
+                    .to_owned();
+                let display_path = path.to_string_lossy().to_string();
+                recent = recent.child(
+                    div()
+                        .id(SharedString::from(format!("landing-recent-vault-{index}")))
+                        .mx_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(BG_HOVER))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_path(path.clone(), window.window_handle(), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .text_size(px(14.0))
+                                                .text_color(TEXT)
+                                                .whitespace_nowrap()
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .text_size(px(10.5))
+                                                .text_color(TEXT_MUTED)
+                                                .whitespace_nowrap()
+                                                .child(display_path),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .ml_2()
+                                        .text_size(px(18.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child("•••"),
+                                ),
+                        ),
+                );
+            }
+        }
+        recent
+    }
+
+    fn landing_action_row(
+        title: &'static str,
+        description: &'static str,
+        button_label: &'static str,
+        button_id: &'static str,
+        primary: bool,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Div {
+        let mut button = div()
+            .id(button_id)
+            .w(px(148.0))
+            .h(px(42.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(BORDER)
+            .cursor_pointer()
+            .text_size(px(13.0))
+            .text_color(TEXT)
+            .hover(|style| style.bg(BG_HOVER))
+            .on_click(listener)
+            .child(button_label);
+        if primary {
+            button = button.bg(gpui::rgba(0x8b5cf6ff)).border_color(gpui::rgba(0x8b5cf6ff));
+        } else {
+            button = button.bg(BG_SELECTED);
+        }
+        div()
+            .min_h(px(92.0))
+            .px_5()
+            .py_4()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_5()
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_size(px(14.0)).text_color(TEXT).child(title))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(TEXT_MUTED)
+                            .child(description),
+                    ),
+            )
+            .child(button)
+    }
 }
 
 impl Render for LandingWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = div()
-            .id("open-vault")
-            .px_5()
-            .py_3()
-            .rounded_md()
-            .bg(BG_SELECTED)
-            .border_1()
-            .border_color(BORDER)
-            .cursor_pointer()
-            .hover(|style| style.bg(BG_HOVER))
-            .text_color(TEXT)
-            .child("Open folder as Vault")
-            .on_click(cx.listener(Self::open_vault));
+        let recent = self.render_recent_vaults(cx);
+        let open = Self::landing_action_row(
+            "Open folder as Vault",
+            "Choose a folder that contains Markdown files.",
+            "Open",
+            "landing-open-vault",
+            false,
+            cx.listener(Self::open_vault),
+        );
+        let create = Self::landing_action_row(
+            "Create a new Vault",
+            "Choose or create a folder in the system file manager; InkVault will initialize it as a vault.",
+            "Create",
+            "landing-create-vault",
+            true,
+            cx.listener(Self::open_vault),
+        );
+        let sync = Self::landing_action_row(
+            "Connect InkVault Sync",
+            "Cloud synchronization will be connected in a later product stage.",
+            "Sign in",
+            "landing-sync",
+            false,
+            cx.listener(|this, _, _, cx| this.show_sync_mock(cx)),
+        );
 
         div()
             .size_full()
@@ -130,29 +383,164 @@ impl Render for LandingWindow {
             .font_family(UI_FONT_FAMILY)
             .text_color(TEXT)
             .flex()
-            .flex_col()
-            .justify_center()
-            .items_center()
-            .gap_4()
-            .child(div().text_size(px(34.0)).child("InkVault"))
             .child(
                 div()
-                    .text_color(TEXT_MUTED)
-                    .text_size(px(15.0))
-                    .child("Local Markdown. Native editor. No web runtime."),
+                    .w(px(350.0))
+                    .h_full()
+                    .flex_none()
+                    .bg(BG_SIDEBAR)
+                    .border_r_1()
+                    .border_color(BORDER)
+                    .pt(px(66.0))
+                    .pb_4()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_5()
+                            .pb_3()
+                            .text_size(px(12.0))
+                            .text_color(TEXT_MUTED)
+                            .child("Recent Vaults"),
+                    )
+                    .child(
+                        div()
+                            .id("landing-recent-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .child(recent),
+                    )
+                    .child(
+                        div()
+                            .mx_4()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(BORDER)
+                            .text_size(px(10.5))
+                            .text_color(TEXT_MUTED)
+                            .child("Local vaults stay on this device unless you connect a sync provider."),
+                    ),
             )
-            .child(button)
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div()
-                        .max_w(px(500.0))
-                        .p_3()
-                        .rounded_md()
-                        .bg(gpui::rgba(0x5a2630aa))
-                        .text_color(gpui::rgb(0xffb3c4))
-                        .child(error),
-                )
-            })
+            .child(
+                div()
+                    .id("landing-main-scroll")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .pt(px(70.0))
+                    .pb(px(40.0))
+                    .px(px(54.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(img(SharedString::from("icons/InkVault.png")).size(px(92.0)))
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .text_size(px(34.0))
+                                    .text_color(TEXT)
+                                    .child("InkVault"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(42.0))
+                            .w_full()
+                            .max_w(px(680.0))
+                            .rounded_xl()
+                            .bg(BG_SELECTED)
+                            .border_1()
+                            .border_color(BORDER)
+                            .overflow_hidden()
+                            .child(create)
+                            .child(div().mx_5().h(px(1.0)).bg(BORDER))
+                            .child(open)
+                            .child(div().mx_5().h(px(1.0)).bg(BORDER))
+                            .child(sync)
+                            .child(div().mx_5().h(px(1.0)).bg(BORDER))
+                            .child(
+                                div()
+                                    .min_h(px(74.0))
+                                    .px_5()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_color(TEXT_MUTED)
+                                            .child("?")
+                                            .child("Language"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("landing-language")
+                                            .w(px(190.0))
+                                            .h(px(38.0))
+                                            .px_3()
+                                            .rounded_md()
+                                            .bg(BG_TAB)
+                                            .border_1()
+                                            .border_color(BORDER)
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(BG_HOVER))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_language_mock(cx)
+                                            }))
+                                            .child("System")
+                                            .child("⌄"),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |this, error| {
+                        this.child(
+                            div()
+                                .mt_4()
+                                .w_full()
+                                .max_w(px(680.0))
+                                .p_3()
+                                .rounded_md()
+                                .bg(gpui::rgba(0x5a2630cc))
+                                .text_color(gpui::rgb(0xffb3c4))
+                                .child(error),
+                        )
+                    })
+                    .when_some(self.landing_notice.clone(), |this, notice| {
+                        this.child(
+                            div()
+                                .mt_3()
+                                .w_full()
+                                .max_w(px(680.0))
+                                .p_3()
+                                .rounded_md()
+                                .bg(BG_TAB)
+                                .border_1()
+                                .border_color(BORDER)
+                                .text_size(px(11.5))
+                                .text_color(TEXT_MUTED)
+                                .child(notice),
+                        )
+                    }),
+            )
     }
 }
 
@@ -188,6 +576,33 @@ struct ContextMenuState {
 enum NavigationDisposition {
     CurrentTab,
     NewTab,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    Appearance,
+    Interface,
+    Editor,
+    FilesAndLinks,
+    Hotkeys,
+    CorePlugins,
+    CommunityPlugins,
+}
+
+impl SettingsSection {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Interface => "Interface",
+            Self::Editor => "Editor",
+            Self::FilesAndLinks => "Files & Links",
+            Self::Hotkeys => "Hotkeys",
+            Self::CorePlugins => "Core Plugins",
+            Self::CommunityPlugins => "Community Plugins",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +643,12 @@ struct PendingFileOperation {
     waiting_for_save: HashSet<DocumentId>,
 }
 
+struct PendingVaultSwitch {
+    path: std::path::PathBuf,
+    window: AnyWindowHandle,
+    waiting_for_save: HashSet<DocumentId>,
+}
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -248,8 +669,13 @@ pub struct WorkspaceWindow {
     rename_edit: Option<RenameEdit>,
     mouse_selection_anchor: Option<SourceOffset>,
     context_menu: Option<ContextMenuState>,
+    vault_switcher_open: bool,
+    settings_open: bool,
+    settings_section: SettingsSection,
+    sidebar_resize_active: bool,
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
     pending_file_operation: Option<PendingFileOperation>,
+    pending_vault_switch: Option<PendingVaultSwitch>,
     session_dirty_since: Option<Instant>,
     last_persisted_session: VaultSession,
     session_write_thread: Option<thread::JoinHandle<(VaultSession, Result<(), String>)>>,
@@ -262,7 +688,8 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        app.settings.last_vault = Some(init.root.native.clone());
+        app.settings.remember_vault(init.root.native.clone());
+        app.sidebar_visible = app.settings.sidebar_visible;
         if let Err(error) = save_settings(&app.settings) {
             tracing::warn!(%error, "failed to persist last vault");
         }
@@ -282,7 +709,7 @@ impl WorkspaceWindow {
                 Timer::after(EVENT_PUMP).await;
                 if this
                     .update(cx, |workspace, cx| {
-                        if workspace.tick() {
+                        if workspace.tick(cx) {
                             cx.notify();
                         }
                     })
@@ -315,8 +742,13 @@ impl WorkspaceWindow {
             rename_edit: None,
             mouse_selection_anchor: None,
             context_menu: None,
+            vault_switcher_open: false,
+            settings_open: false,
+            settings_section: SettingsSection::General,
+            sidebar_resize_active: false,
             pending_tab_close: HashMap::new(),
             pending_file_operation: None,
+            pending_vault_switch: None,
             session_dirty_since: None,
             last_persisted_session,
             session_write_thread: None,
@@ -335,14 +767,14 @@ impl WorkspaceWindow {
         workspace
     }
 
-    fn tick(&mut self) -> bool {
+    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         while let Ok(event) = self.events_rx.try_recv() {
             self.apply_event(event);
             changed = true;
         }
         while let Ok(result) = self.save_worker.results.try_recv() {
-            self.apply_save_result(result);
+            self.apply_save_result(result, cx);
             changed = true;
         }
         while let Ok(result) = self.search_worker.results.try_recv() {
@@ -869,9 +1301,7 @@ impl WorkspaceWindow {
             .unwrap_or((document.editor.cursor_offset().0, 0));
         let source = document.editor.source();
         let cursor_offset = clamp_char_boundary(&source, cursor_offset.min(source.len()));
-        let _ = document
-            .editor
-            .set_cursor(SourceOffset(cursor_offset), false);
+        let _ = document.editor.set_cursor(SourceOffset(cursor_offset), false);
         self.editor.reveal_line = source[..cursor_offset]
             .bytes()
             .filter(|byte| *byte == b'\n')
@@ -998,9 +1428,21 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
-        if event.keystroke.key == "escape" && self.context_menu.take().is_some() {
-            cx.notify();
-            return;
+        if event.keystroke.key == "escape" {
+            if self.settings_open {
+                self.settings_open = false;
+                cx.notify();
+                return;
+            }
+            if self.vault_switcher_open {
+                self.vault_switcher_open = false;
+                cx.notify();
+                return;
+            }
+            if self.context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
         }
         if self.rename_edit.is_some() {
             self.handle_rename_key(event);
@@ -1223,7 +1665,7 @@ impl WorkspaceWindow {
     }
 
     fn begin_file_operation(&mut self, kind: FileOperationKind) {
-        if self.pending_file_operation.is_some() {
+        if self.pending_file_operation.is_some() || self.pending_vault_switch.is_some() {
             self.show_notice("Another file operation is waiting for save completion");
             return;
         }
@@ -1238,15 +1680,12 @@ impl WorkspaceWindow {
             .collect::<Vec<_>>();
 
         if affected_documents.iter().any(|document_id| {
-            self.vault
-                .documents
-                .get(document_id)
-                .is_some_and(|document| {
-                    matches!(
-                        document.disk.save_state,
-                        SaveState::Conflict { .. } | SaveState::Missing { .. }
-                    )
-                })
+            self.vault.documents.get(document_id).is_some_and(|document| {
+                matches!(
+                    document.disk.save_state,
+                    SaveState::Conflict { .. } | SaveState::Missing { .. }
+                )
+            })
         }) {
             self.app.status_message =
                 Some("Resolve missing/conflicted affected notes before the file operation".into());
@@ -1257,10 +1696,9 @@ impl WorkspaceWindow {
         let waiting_for_save = affected_documents
             .into_iter()
             .filter(|document_id| {
-                self.vault
-                    .documents
-                    .get(document_id)
-                    .is_some_and(|document| !matches!(document.disk.save_state, SaveState::Clean))
+                self.vault.documents.get(document_id).is_some_and(|document| {
+                    !matches!(document.disk.save_state, SaveState::Clean)
+                })
             })
             .collect::<HashSet<_>>();
 
@@ -1327,8 +1765,8 @@ impl WorkspaceWindow {
         thread::spawn(move || match kind {
             FileOperationKind::Rename { from, new_stem } => {
                 let result = (|| {
-                    let target =
-                        rename(&root, &from, &new_stem).map_err(|error| error.to_string())?;
+                    let target = rename(&root, &from, &new_stem)
+                        .map_err(|error| error.to_string())?;
                     let to = root
                         .relative_utf8(&target)
                         .map_err(|error| error.to_string())?;
@@ -1365,10 +1803,7 @@ impl WorkspaceWindow {
                     Ok((tree, deltas, to)) => {
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
                         let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                            message: format!(
-                                "Moved to {}",
-                                to.0.parent().unwrap_or(to.0.as_path())
-                            ),
+                            message: format!("Moved to {}", to.0.parent().unwrap_or(to.0.as_path())),
                         });
                     }
                     Err(message) => {
@@ -1459,10 +1894,7 @@ impl WorkspaceWindow {
             self.show_notice("A folder cannot be moved into itself or its descendants");
             return;
         }
-        self.begin_file_operation(FileOperationKind::Move {
-            from: source,
-            destination,
-        });
+        self.begin_file_operation(FileOperationKind::Move { from: source, destination });
     }
 
     fn begin_trash(&mut self, file_id: FileId) {
@@ -1760,7 +2192,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn apply_save_result(&mut self, result: SaveResult) {
+    fn apply_save_result(&mut self, result: SaveResult, cx: &mut Context<Self>) {
         match result {
             SaveResult::Committed {
                 document_id,
@@ -1787,14 +2219,24 @@ impl WorkspaceWindow {
                         };
                         self.editor.dirty_since.insert(document_id, Instant::now());
                         flush_latest = self.pending_tab_close.contains_key(&document_id)
-                            || self.pending_file_operation.as_ref().is_some_and(|pending| {
-                                pending.waiting_for_save.contains(&document_id)
-                            });
+                            || self
+                                .pending_file_operation
+                                .as_ref()
+                                .is_some_and(|pending| {
+                                    pending.waiting_for_save.contains(&document_id)
+                                })
+                            || self
+                                .pending_vault_switch
+                                .as_ref()
+                                .is_some_and(|pending| {
+                                    pending.waiting_for_save.contains(&document_id)
+                                });
                     }
                 }
                 if clean {
                     self.close_pending_tabs_for_document(document_id);
                     self.advance_pending_file_operation(document_id);
+                    self.advance_pending_vault_switch(document_id, cx);
                     self.prune_unreferenced_clean_documents();
                 } else if flush_latest && !self.editor.save_in_flight.contains_key(&document_id) {
                     if self.queue_save(document_id, SaveIntent::CloseFlush, None) {
@@ -1805,6 +2247,10 @@ impl WorkspaceWindow {
                         self.cancel_pending_file_operation_for(
                             document_id,
                             "File operation cancelled because the save queue is unavailable",
+                        );
+                        self.cancel_pending_vault_switch_for(
+                            document_id,
+                            "Vault switch cancelled because the save queue is unavailable",
                         );
                         self.app.status_message =
                             Some("Could not queue the latest edits for durable save".into());
@@ -1831,6 +2277,10 @@ impl WorkspaceWindow {
                     document_id,
                     "File operation paused because a note has a disk conflict",
                 );
+                self.cancel_pending_vault_switch_for(
+                    document_id,
+                    "Vault switch blocked because a note has a disk conflict",
+                );
             }
             SaveResult::Failed {
                 document_id,
@@ -1848,37 +2298,307 @@ impl WorkspaceWindow {
                     document_id,
                     "File operation cancelled because a note could not be saved",
                 );
+                self.cancel_pending_vault_switch_for(
+                    document_id,
+                    "Vault switch cancelled because a note could not be saved",
+                );
             }
         }
     }
 
-    fn begin_open_vault(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(vault_prompt_options());
+    fn request_vault_switch(
+        &mut self,
+        path: std::path::PathBuf,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.vault_switcher_open = false;
+        self.settings_open = false;
+        self.context_menu = None;
+
+        if path == self.vault.root.native {
+            self.show_notice("This vault is already open");
+            cx.notify();
+            return;
+        }
+        if self.pending_vault_switch.is_some() || self.pending_file_operation.is_some() {
+            self.show_notice("Finish the current save/file operation before switching vaults");
+            cx.notify();
+            return;
+        }
+
+        if self.vault.documents.values().any(|document| {
+            matches!(
+                document.disk.save_state,
+                SaveState::Conflict { .. } | SaveState::Missing { .. }
+            )
+        }) {
+            self.app.status_message =
+                Some("Resolve conflicted or missing notes before switching vaults".into());
+            self.show_notice("Vault switch blocked by unresolved note state");
+            cx.notify();
+            return;
+        }
+
+        let waiting_for_save = self
+            .vault
+            .documents
+            .iter()
+            .filter_map(|(document_id, document)| {
+                (!matches!(document.disk.save_state, SaveState::Clean)).then_some(*document_id)
+            })
+            .collect::<HashSet<_>>();
+
+        if waiting_for_save.is_empty() {
+            self.spawn_workspace_switch(path, window, cx);
+            return;
+        }
+
+        self.app.status_message = Some("Saving notes before switching vaults…".into());
+        self.show_notice("Saving notes before switching vaults…");
+        let to_queue = waiting_for_save
+            .iter()
+            .copied()
+            .filter(|document_id| !self.editor.save_in_flight.contains_key(document_id))
+            .collect::<Vec<_>>();
+        self.pending_vault_switch = Some(PendingVaultSwitch {
+            path,
+            window,
+            waiting_for_save,
+        });
+        for document_id in to_queue {
+            if !self.queue_save(document_id, SaveIntent::CloseFlush, None) {
+                self.cancel_pending_vault_switch_for(
+                    document_id,
+                    "Vault switch cancelled because the save queue is unavailable",
+                );
+                break;
+            }
+        }
+        cx.notify();
+    }
+
+    fn advance_pending_vault_switch(
+        &mut self,
+        document_id: DocumentId,
+        cx: &mut Context<Self>,
+    ) {
+        let ready = if let Some(pending) = self.pending_vault_switch.as_mut() {
+            pending.waiting_for_save.remove(&document_id);
+            pending.waiting_for_save.is_empty()
+        } else {
+            false
+        };
+        if ready {
+            let pending = self
+                .pending_vault_switch
+                .take()
+                .expect("pending vault switch checked above");
+            self.spawn_workspace_switch(pending.path, pending.window, cx);
+        }
+    }
+
+    fn cancel_pending_vault_switch_for(&mut self, document_id: DocumentId, message: &str) {
+        let affected = self
+            .pending_vault_switch
+            .as_ref()
+            .is_some_and(|pending| pending.waiting_for_save.contains(&document_id));
+        if affected {
+            self.pending_vault_switch = None;
+            self.app.status_message = Some(message.into());
+            self.show_notice(message);
+        }
+    }
+
+    fn spawn_workspace_switch(
+        &mut self,
+        path: std::path::PathBuf,
+        window_handle: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
         let settings = self.app.settings.clone();
         let diagnostics = self.app.diagnostics;
-        cx.spawn(async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = cx.update(|cx| {
-                    bootstrap::prepare_and_open(path, settings, diagnostics, false, cx)
+        let retry_path = path.clone();
+        self.app.status_message = Some("Opening vault…".into());
+        let task = gpui::background_executor()
+            .spawn(async move { bootstrap::prepare_workspace(path, false) });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(init) => {
+                let Some(workspace_handle) = window_handle.downcast::<WorkspaceWindow>() else {
+                    return;
+                };
+                let can_replace = workspace_handle
+                    .update(cx, |workspace, _, _| {
+                        workspace
+                            .vault
+                            .documents
+                            .values()
+                            .all(|document| matches!(document.disk.save_state, SaveState::Clean))
+                    })
+                    .unwrap_or(false);
+                if !can_replace {
+                    drop(init);
+                    let _ = workspace_handle.update(cx, move |workspace, window, cx| {
+                        workspace.show_notice(
+                            "New edits arrived while opening the next vault; saving them first…",
+                        );
+                        workspace.request_vault_switch(
+                            retry_path,
+                            window.window_handle(),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+                let replaced = window_handle.update(cx, move |_, window, app| {
+                    window.replace_root(app, move |window, cx| {
+                        WorkspaceWindow::new(
+                            init,
+                            AppModel::new(settings, diagnostics),
+                            window,
+                            cx,
+                        )
+                    });
+                });
+                if let Err(error) = replaced {
+                    let _ = this.update(cx, |workspace, cx| {
+                        workspace.app.status_message =
+                            Some(format!("Could not switch vault window: {error}"));
+                        workspace.show_notice("Could not switch vault window");
+                        cx.notify();
+                    });
+                }
+            }
+            Err(message) => {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.app.status_message = Some(message.clone());
+                    workspace.show_notice(format!("Could not open vault: {message}"));
+                    cx.notify();
                 });
             }
         })
         .detach();
     }
 
-    fn on_open_vault(&mut self, _: &OpenVault, _window: &mut Window, cx: &mut Context<Self>) {
-        self.begin_open_vault(cx);
+    fn begin_open_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(vault_prompt_options());
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |workspace, cx| {
+                    workspace.request_vault_switch(path, window_handle, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_open_vault(&mut self, _: &OpenVault, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_open_vault(window, cx);
+    }
+
+    fn persist_app_settings(&mut self) {
+        self.app.settings.sidebar_visible = self.app.sidebar_visible;
+        self.app.settings.normalize();
+        if let Err(error) = save_settings(&self.app.settings) {
+            tracing::warn!(%error, "failed to persist app settings");
+            self.app.status_message = Some(format!("Settings persistence failed: {error}"));
+        }
+    }
+
+    fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.app.sidebar_visible = visible;
+        self.app.settings.sidebar_visible = visible;
+        if !visible {
+            self.sidebar_resize_active = false;
+        }
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn show_file_tree(&mut self, cx: &mut Context<Self>) {
+        self.search.mode = SearchMode::None;
+        self.set_sidebar_visible(true, cx);
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.app.sidebar_visible = !self.app.sidebar_visible;
-        cx.notify();
+        self.set_sidebar_visible(!self.app.sidebar_visible, cx);
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         self.toggle_sidebar(cx);
+    }
+
+    fn toggle_vault_switcher(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.settings_open = false;
+        self.vault_switcher_open = !self.vault_switcher_open;
+        cx.notify();
+    }
+
+    fn open_known_vault(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_vault_switch(path, window.window_handle(), cx);
+    }
+
+    fn open_vault_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault_switcher_open = false;
+        let settings = self.app.settings.clone();
+        let diagnostics = self.app.diagnostics;
+        let target_workspace = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                bootstrap::open_vault_manager(settings, diagnostics, target_workspace, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.vault_switcher_open = false;
+        self.context_menu = None;
+        self.settings_open = true;
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            cx.notify();
+        }
+    }
+
+    fn begin_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_resize_active = true;
+        cx.notify();
+    }
+
+    fn update_sidebar_resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.sidebar_resize_active || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let x = f32::from(event.position.x);
+        let width = (x - RAIL_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        if (self.app.settings.sidebar_width - width).abs() >= 0.5 {
+            self.app.settings.sidebar_width = width;
+            cx.notify();
+        }
+    }
+
+    fn end_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        if !self.sidebar_resize_active {
+            return;
+        }
+        self.sidebar_resize_active = false;
+        self.persist_app_settings();
+        cx.notify();
     }
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
@@ -1902,6 +2622,8 @@ impl WorkspaceWindow {
             return;
         }
         self.app.sidebar_visible = true;
+        self.app.settings.sidebar_visible = true;
+        self.persist_app_settings();
         self.search.mode = SearchMode::Global;
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
@@ -2074,8 +2796,7 @@ impl WorkspaceWindow {
                         Some("Close requested; waiting for durable save".into());
                 } else {
                     self.pending_tab_close.remove(&document_id);
-                    self.app.status_message =
-                        Some("Could not queue durable save; tab remains open".into());
+                    self.app.status_message = Some("Could not queue durable save; tab remains open".into());
                 }
                 cx.notify();
                 return;
@@ -2354,8 +3075,7 @@ impl WorkspaceWindow {
                 }
                 Ok((_snapshot, Err(message))) => {
                     tracing::warn!(%message, "failed to persist vault session");
-                    self.app.status_message =
-                        Some(format!("Session state could not be saved: {message}"));
+                    self.app.status_message = Some(format!("Session state could not be saved: {message}"));
                     if self.session_dirty_since.is_none() {
                         self.session_dirty_since = Some(Instant::now());
                     }
@@ -2385,8 +3105,7 @@ impl WorkspaceWindow {
             let snapshot = self.vault.session.clone();
             self.session_dirty_since = None;
             self.session_write_thread = Some(thread::spawn(move || {
-                let result =
-                    save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string());
+                let result = save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string());
                 (snapshot, result)
             }));
         }
@@ -2465,7 +3184,7 @@ impl WorkspaceWindow {
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
-                .text_ellipsis();
+                .whitespace_nowrap();
             if let Some(edit) = self.rename_edit.as_ref().filter(|edit| edit.file_id == id) {
                 if edit.surface == RenameSurface::Tree {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
@@ -2544,6 +3263,7 @@ impl WorkspaceWindow {
         let rail = div()
             .w(px(RAIL_WIDTH))
             .h_full()
+            .flex_none()
             .border_r_1()
             .border_color(BORDER)
             .bg(BG_RAIL)
@@ -2558,62 +3278,116 @@ impl WorkspaceWindow {
 
         let content = if !self.app.sidebar_visible {
             div().w(px(0.0)).h_full()
-        } else if self.search.mode == SearchMode::Global {
-            self.render_global_search(cx)
         } else {
-            let vault_name = self
-                .vault
-                .root
-                .native
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("Vault")
-                .to_owned();
-            let toolbar = div()
-                .h(px(SIDEBAR_TOOLBAR_HEIGHT))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_end()
-                .px_3()
-                .border_b_1()
-                .border_color(BORDER)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(self.new_note_button("sidebar-new-note", cx))
-                        .child(self.new_folder_button("sidebar-new-folder", cx))
-                        .child(self.tree_sort_button(cx))
-                        .child(self.collapse_tree_button(cx)),
-                );
-            let footer = div()
-                .h(px(34.0))
-                .flex_none()
-                .border_t_1()
-                .border_color(BORDER)
-                .px_3()
-                .flex()
-                .items_center()
-                .text_size(px(11.5))
-                .text_color(TEXT_MUTED)
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .text_ellipsis()
-                        .child(vault_name),
-                );
+            let width = self.app.settings.sidebar_width;
+            let body = if self.search.mode == SearchMode::Global {
+                self.render_global_search(cx)
+            } else {
+                let vault_name = self
+                    .vault
+                    .root
+                    .native
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("Vault")
+                    .to_owned();
+                let toolbar = div()
+                    .h(px(SIDEBAR_TOOLBAR_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(self.new_note_button("sidebar-new-note", cx))
+                            .child(self.new_folder_button("sidebar-new-folder", cx))
+                            .child(self.tree_sort_button(cx))
+                            .child(self.collapse_tree_button(cx)),
+                    );
+                let footer = div()
+                    .h(px(36.0))
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(11.5))
+                    .text_color(TEXT_MUTED)
+                    .child(
+                        div()
+                            .id("vault-switcher-trigger")
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .h(px(28.0))
+                            .px_2()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_vault_switcher(cx)))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(vault_name),
+                            )
+                            .child(div().text_size(px(12.0)).child("⌃")),
+                    )
+                    .child(
+                        div()
+                            .id("vault-settings-trigger")
+                            .size(px(28.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
+                            .child(icons::icon(icons::SETTINGS, 16.0, TEXT_MUTED)),
+                    );
+                div()
+                    .size_full()
+                    .bg(BG_SIDEBAR)
+                    .flex()
+                    .flex_col()
+                    .child(toolbar)
+                    .child(self.render_tree(cx))
+                    .child(footer)
+            };
+
             div()
-                .w(px(DEFAULT_TREE_WIDTH))
+                .relative()
+                .w(px(width))
                 .h_full()
-                .bg(BG_SIDEBAR)
-                .flex()
-                .flex_col()
-                .child(toolbar)
-                .child(self.render_tree(cx))
-                .child(footer)
+                .flex_none()
+                .child(body)
+                .child(
+                    div()
+                        .id("sidebar-resize-handle")
+                        .absolute()
+                        .right(px(-2.0))
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .w(px(5.0))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.begin_sidebar_resize(cx)),
+                        ),
+                )
         };
         div().h_full().flex().child(rail).child(content)
     }
@@ -2686,7 +3460,7 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(|this, _, _, cx| this.begin_open_vault(cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
             .child(icons::icon(icons::FOLDER, 17.0, TEXT_MUTED))
     }
 
@@ -2770,7 +3544,7 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(|this, _, _, cx| this.begin_open_vault(cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
             .child(icons::icon(icons::FOLDER, 17.0, TEXT_MUTED))
     }
 
@@ -2829,7 +3603,7 @@ impl WorkspaceWindow {
                         .h(px(20.0))
                         .min_w(px(0.0))
                         .overflow_hidden()
-                        .text_ellipsis()
+                        .whitespace_nowrap()
                         .text_size(px(13.5))
                         .text_color(TEXT)
                         .child(result_file_name(&hit.relative_path).to_owned()),
@@ -2839,7 +3613,7 @@ impl WorkspaceWindow {
                         .h(px(20.0))
                         .min_w(px(0.0))
                         .overflow_hidden()
-                        .text_ellipsis()
+                        .whitespace_nowrap()
                         .text_size(px(12.0))
                         .text_color(TEXT_MUTED)
                         .child(snippet),
@@ -2869,7 +3643,7 @@ impl WorkspaceWindow {
             results = results.child(row);
         }
         div()
-            .w(px(DEFAULT_TREE_WIDTH))
+            .w_full()
             .h_full()
             .bg(BG_SIDEBAR)
             .flex()
@@ -2910,7 +3684,7 @@ impl WorkspaceWindow {
                             .flex_1()
                             .min_w(px(0.0))
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(format!(
                                 "Search: {}{}",
                                 self.search.query,
@@ -2923,9 +3697,9 @@ impl WorkspaceWindow {
 
     fn render_topbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let left_width = if self.app.sidebar_visible {
-            RAIL_WIDTH + DEFAULT_TREE_WIDTH
+            RAIL_WIDTH + self.app.settings.sidebar_width
         } else {
-            104.0
+            144.0
         };
         let left_chrome = div()
             .w(px(left_width))
@@ -3010,7 +3784,7 @@ impl WorkspaceWindow {
                             .min_w(px(0.0))
                             .flex_1()
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(label),
                     );
                 let close = div()
@@ -3117,7 +3891,7 @@ impl WorkspaceWindow {
                         div()
                             .min_w(px(0.0))
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(edit.value.clone()),
                     );
                 }
@@ -3134,7 +3908,7 @@ impl WorkspaceWindow {
                         div()
                             .min_w(px(0.0))
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .whitespace_nowrap()
                             .child(breadcrumb),
                     );
             }
@@ -3308,6 +4082,7 @@ impl WorkspaceWindow {
         let source_for_list = Arc::new(source);
         let block_count = map.blocks.len();
         let caret_visible = self.caret_visible;
+        let editor_font_size = self.app.settings.font_size;
         let editor_list = list(self.editor_list.clone(), move |index, _window, _app| {
             let block = map_for_list.blocks[index].clone();
             let line_index = block.line_index;
@@ -3326,6 +4101,7 @@ impl WorkspaceWindow {
                 round_top,
                 round_bottom,
                 copy_text,
+                editor_font_size,
                 weak.clone(),
             );
 
@@ -3498,6 +4274,9 @@ impl WorkspaceWindow {
     }
 
     fn render_status(&self) -> gpui::Div {
+        if !self.app.settings.show_status_bar {
+            return div();
+        }
         let save = self
             .vault
             .active_document
@@ -3591,7 +4370,7 @@ impl WorkspaceWindow {
             .top(px(0.0))
             .left(px(0.0))
             .right(px(0.0))
-            .bottom(px(24.0))
+            .bottom(px(if self.app.settings.show_status_bar { 24.0 } else { 0.0 }))
             .flex()
             .justify_center()
             .items_start()
@@ -3601,6 +4380,7 @@ impl WorkspaceWindow {
                     .w(px(MODAL_WIDTH))
                     .rounded_lg()
                     .bg(BG_TAB)
+                    .occlude()
                     .border_1()
                     .border_color(BORDER)
                     .shadow_lg()
@@ -3625,12 +4405,689 @@ impl WorkspaceWindow {
             )
     }
 
+    fn render_vault_switcher(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        if !self.vault_switcher_open {
+            return div().id("vault-switcher-empty");
+        }
+        let current = self.vault.root.native.clone();
+        let width = self.app.settings.sidebar_width.clamp(240.0, SIDEBAR_MAX_WIDTH);
+        let mut entries = div().flex().flex_col().gap_1();
+        for (index, path) in self.app.settings.recent_vaults.iter().cloned().enumerate() {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("Vault")
+                .to_owned();
+            let path_text = path.to_string_lossy().to_string();
+            let active = path == current;
+            let mut row = div()
+                .id(SharedString::from(format!("vault-switcher-item-{index}")))
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(TEXT_MUTED)
+                        .child(if active { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .text_size(px(12.5))
+                                .text_color(if active { TEXT } else { TEXT_CHROME })
+                                .whitespace_nowrap()
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .text_size(px(9.5))
+                                .text_color(TEXT_MUTED)
+                                .whitespace_nowrap()
+                                .child(path_text),
+                        ),
+                );
+            if !active {
+                row = row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_known_vault(path.clone(), window, cx)
+                }));
+            }
+            entries = entries.child(row);
+        }
+        if self.app.settings.recent_vaults.is_empty() {
+            entries = entries.child(
+                div()
+                    .px_3()
+                    .py_3()
+                    .text_size(px(11.0))
+                    .text_color(TEXT_MUTED)
+                    .child("No recent vaults yet"),
+            );
+        }
+
+        div()
+            .id("vault-switcher")
+            .absolute()
+            .left(px(RAIL_WIDTH + 6.0))
+            .bottom(px(if self.app.settings.show_status_bar { 64.0 } else { 40.0 }))
+            .w(px(width))
+            .max_h(px(430.0))
+            .p_1()
+            .rounded_lg()
+            .bg(BG_TAB)
+            .occlude()
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.vault_switcher_open {
+                    this.vault_switcher_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .text_size(px(10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("VAULTS"),
+            )
+            .child(
+                div()
+                    .id("vault-switcher-scroll")
+                    .max_h(px(320.0))
+                    .overflow_y_scroll()
+                    .child(entries),
+            )
+            .child(div().my_1().h(px(1.0)).bg(BORDER))
+            .child(
+                div()
+                    .id("vault-manager-open")
+                    .h(px(34.0))
+                    .px_3()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.5))
+                    .text_color(TEXT_CHROME)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_vault_manager(window, cx)
+                    }))
+                    .child(icons::icon(icons::FOLDER, 15.0, TEXT_MUTED))
+                    .child("Управление хранилищем…"),
+            )
+    }
+
+    fn settings_button(
+        label: &'static str,
+        id: &'static str,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .h(px(34.0))
+            .px_3()
+            .rounded_md()
+            .bg(BG_SELECTED)
+            .border_1()
+            .border_color(BORDER)
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(11.5))
+            .text_color(TEXT)
+            .on_click(listener)
+            .child(label)
+    }
+
+    fn settings_nav_item(
+        &self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = self.settings_section == section;
+        let mut row = div()
+            .id(SharedString::from(format!("settings-nav-{:?}", section)))
+            .h(px(34.0))
+            .px_3()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .text_size(px(12.5))
+            .text_color(if active { TEXT } else { TEXT_CHROME })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.settings_section = section;
+                cx.notify();
+            }));
+        if active {
+            row = row.bg(BG_SELECTED);
+        }
+        row.child(section.title())
+    }
+
+    fn settings_row(label: &'static str, description: &'static str) -> gpui::Div {
+        div()
+            .min_h(px(78.0))
+            .py_3()
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_size(px(12.5)).text_color(TEXT).child(label))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(15.0))
+                            .text_color(TEXT_MUTED)
+                            .child(description),
+                    ),
+            )
+    }
+
+    fn render_settings_content(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let section = self.settings_section;
+        let mut content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .text_color(TEXT)
+                    .child(section.title()),
+            );
+
+        match section {
+            SettingsSection::General => {
+                let version = env!("CARGO_PKG_VERSION");
+                let card = div()
+                    .w_full()
+                    .rounded_lg()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .px_5()
+                    .child(
+                        Self::settings_row("Version", "InkVault desktop application build.")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(TEXT_MUTED)
+                                            .child(version),
+                                    )
+                                    .child(Self::settings_button(
+                                        "Check for updates",
+                                        "settings-check-updates",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.show_notice("Update service is not connected yet");
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::settings_row(
+                            "Automatic updates",
+                            "The updater is a planned integration. This control is intentionally a mock for now.",
+                        )
+                        .child(
+                            div()
+                                .w(px(46.0))
+                                .h(px(24.0))
+                                .rounded_full()
+                                .bg(BG_SELECTED)
+                                .border_1()
+                                .border_color(BORDER)
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .px_1()
+                                .child(div().size(px(16.0)).rounded_full().bg(TEXT_MUTED)),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::settings_row("Language", "Interface language selection will be connected later.")
+                            .child(
+                                div()
+                                    .id("settings-language-mock")
+                                    .h(px(34.0))
+                                    .w(px(132.0))
+                                    .px_3()
+                                    .rounded_md()
+                                    .bg(BG_SELECTED)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_notice("Language switching is not connected yet");
+                                        cx.notify();
+                                    }))
+                                    .child("System")
+                                    .child("⌄"),
+                            ),
+                    );
+                content = content.child(card).child(
+                    div()
+                        .text_size(px(15.0))
+                        .text_color(TEXT)
+                        .mt_2()
+                        .child("Account"),
+                ).child(
+                    div()
+                        .w_full()
+                        .rounded_lg()
+                        .bg(BG_TAB)
+                        .border_1()
+                        .border_color(BORDER)
+                        .px_5()
+                        .child(
+                            Self::settings_row(
+                                "Your account",
+                                "Sync and account services are not connected in this local-first milestone.",
+                            )
+                            .child(Self::settings_button(
+                                "Sign in",
+                                "settings-sign-in",
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_notice("Account service is not connected yet");
+                                    cx.notify();
+                                }),
+                            )),
+                        ),
+                );
+            }
+            SettingsSection::Appearance => {
+                content = content.child(
+                    div()
+                        .w_full()
+                        .rounded_lg()
+                        .bg(BG_TAB)
+                        .border_1()
+                        .border_color(BORDER)
+                        .px_5()
+                        .child(
+                            Self::settings_row(
+                                "Color scheme",
+                                "The current native dark theme is active. Light/system themes remain planned.",
+                            )
+                            .child(
+                                div()
+                                    .h(px(34.0))
+                                    .px_3()
+                                    .rounded_md()
+                                    .bg(BG_SELECTED)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .flex()
+                                    .items_center()
+                                    .child("Dark"),
+                            ),
+                        ),
+                );
+            }
+            SettingsSection::Interface => {
+                let sidebar_on = self.app.sidebar_visible;
+                let status_on = self.app.settings.show_status_bar;
+                let width_label = format!("{:.0} px", self.app.settings.sidebar_width);
+                content = content.child(
+                    div()
+                        .w_full()
+                        .rounded_lg()
+                        .bg(BG_TAB)
+                        .border_1()
+                        .border_color(BORDER)
+                        .px_5()
+                        .child(
+                            Self::settings_row(
+                                "Show file sidebar",
+                                "Keeps the file rail and tree available in the workspace.",
+                            )
+                            .child(Self::settings_button(
+                                if sidebar_on { "Hide" } else { "Show" },
+                                "settings-sidebar-visible",
+                                cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
+                            )),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                "Sidebar width",
+                                "Drag the divider in the workspace, or reset to the handbook default.",
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(TEXT_MUTED)
+                                            .child(width_label),
+                                    )
+                                    .child(Self::settings_button(
+                                        "Reset",
+                                        "settings-sidebar-reset",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app.settings.sidebar_width = SIDEBAR_DEFAULT_WIDTH;
+                                            this.persist_app_settings();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                "Status bar",
+                                "Show save/index state and document statistics at the bottom of the editor.",
+                            )
+                            .child(Self::settings_button(
+                                if status_on { "Hide" } else { "Show" },
+                                "settings-status-visible",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.show_status_bar = !this.app.settings.show_status_bar;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        ),
+                );
+            }
+            SettingsSection::Editor => {
+                let font_label = format!("{:.0} px", self.app.settings.font_size);
+                content = content.child(
+                    div()
+                        .w_full()
+                        .rounded_lg()
+                        .bg(BG_TAB)
+                        .border_1()
+                        .border_color(BORDER)
+                        .px_5()
+                        .child(
+                            Self::settings_row(
+                                "Editor font size",
+                                "Applies to rendered Markdown text and code without restarting the app.",
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Self::settings_button(
+                                        "−",
+                                        "settings-font-smaller",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app.settings.font_size = (this.app.settings.font_size - 1.0).clamp(12.0, 24.0);
+                                            this.persist_app_settings();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(56.0))
+                                            .text_center()
+                                            .text_size(px(11.5))
+                                            .text_color(TEXT_MUTED)
+                                            .child(font_label),
+                                    )
+                                    .child(Self::settings_button(
+                                        "+",
+                                        "settings-font-larger",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app.settings.font_size = (this.app.settings.font_size + 1.0).clamp(12.0, 24.0);
+                                            this.persist_app_settings();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                        ),
+                );
+            }
+            SettingsSection::FilesAndLinks => {
+                let sort_label = self.vault.tree_sort.label();
+                content = content.child(
+                    div()
+                        .w_full()
+                        .rounded_lg()
+                        .bg(BG_TAB)
+                        .border_1()
+                        .border_color(BORDER)
+                        .px_5()
+                        .child(
+                            Self::settings_row(
+                                "File tree sort",
+                                "This is the same persisted per-vault sorting mode used by the tree toolbar.",
+                            )
+                            .child(Self::settings_button(
+                                sort_label,
+                                "settings-tree-sort",
+                                cx.listener(|this, _, _, cx| {
+                                    this.vault.tree_sort = this.vault.tree_sort.next();
+                                    this.mark_session_dirty();
+                                    cx.notify();
+                                }),
+                            )),
+                        ),
+                );
+            }
+            SettingsSection::Hotkeys | SettingsSection::CorePlugins | SettingsSection::CommunityPlugins => {
+                content = content.child(
+                    div()
+                        .w_full()
+                        .rounded_lg()
+                        .bg(BG_TAB)
+                        .border_1()
+                        .border_color(BORDER)
+                        .p_5()
+                        .text_size(px(11.5))
+                        .line_height(px(17.0))
+                        .text_color(TEXT_MUTED)
+                        .child("This section is intentionally present as product-shell scaffolding. Its backing subsystem is not part of this iteration and the controls are not presented as functional."),
+                );
+            }
+        }
+        content
+    }
+
+    fn render_settings_overlay(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        if !self.settings_open {
+            return div().id("settings-overlay-empty");
+        }
+        let content = self.render_settings_content(cx);
+        let nav = div()
+            .w(px(300.0))
+            .h_full()
+            .flex_none()
+            .bg(BG_SIDEBAR)
+            .border_r_1()
+            .border_color(BORDER)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .id("settings-search-mock")
+                    .h(px(38.0))
+                    .mb_3()
+                    .px_3()
+                    .rounded_lg()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.5))
+                    .text_color(TEXT_MUTED)
+                    .child(icons::icon(icons::SEARCH, 15.0, TEXT_MUTED))
+                    .child("Search settings…"),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("SETTINGS"),
+            )
+            .child(self.settings_nav_item(SettingsSection::General, cx))
+            .child(self.settings_nav_item(SettingsSection::Appearance, cx))
+            .child(self.settings_nav_item(SettingsSection::Interface, cx))
+            .child(self.settings_nav_item(SettingsSection::Editor, cx))
+            .child(self.settings_nav_item(SettingsSection::FilesAndLinks, cx))
+            .child(self.settings_nav_item(SettingsSection::Hotkeys, cx))
+            .child(
+                div()
+                    .px_2()
+                    .pt_4()
+                    .pb_1()
+                    .text_size(px(10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("PLUGINS"),
+            )
+            .child(self.settings_nav_item(SettingsSection::CorePlugins, cx))
+            .child(self.settings_nav_item(SettingsSection::CommunityPlugins, cx));
+
+        div()
+            .id("settings-overlay")
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .bg(gpui::rgba(0x00000066))
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .max_w(px(1180.0))
+                    .max_h(px(780.0))
+                    .mx(px(36.0))
+                    .my(px(34.0))
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(BG_ROOT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(44.0))
+                            .flex_none()
+                            .bg(BG_TAB)
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .px_4()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(TEXT_CHROME)
+                                    .child(format!("Settings — {}", self.settings_section.title())),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-close")
+                                    .size(px(28.0))
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx)))
+                                    .child(icons::icon(icons::CLOSE, 15.0, TEXT_MUTED)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .flex()
+                            .child(nav)
+                            .child(
+                                div()
+                                    .id("settings-content-scroll")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .px(px(46.0))
+                                    .py(px(38.0))
+                                    .child(content),
+                            ),
+                    ),
+            )
+    }
+
     fn render_context_menu(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let Some(menu) = self.context_menu.clone() else {
             return div().id("context-menu-empty");
         };
-        let item_base = || {
+        let item_base = |id: &'static str| {
             div()
+                .id(id)
                 .h(px(30.0))
                 .w_full()
                 .px_3()
@@ -3641,6 +5098,7 @@ impl WorkspaceWindow {
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                .active(|style| style.bg(BG_SELECTED).text_color(TEXT))
         };
 
         let mut panel = div()
@@ -3652,6 +5110,7 @@ impl WorkspaceWindow {
             .p_1()
             .rounded_md()
             .bg(BG_TAB)
+            .occlude()
             .border_1()
             .border_color(BORDER)
             .shadow_lg()
@@ -3666,8 +5125,7 @@ impl WorkspaceWindow {
                 panel =
                     panel
                         .child(
-                            item_base()
-                                .id("context-cut")
+                            item_base("context-cut")
                                 .child("Cut")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
@@ -3676,8 +5134,7 @@ impl WorkspaceWindow {
                                 })),
                         )
                         .child(
-                            item_base()
-                                .id("context-copy")
+                            item_base("context-copy")
                                 .child("Copy")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
@@ -3685,7 +5142,7 @@ impl WorkspaceWindow {
                                     cx.notify();
                                 })),
                         )
-                        .child(item_base().id("context-paste").child("Paste").on_click(
+                        .child(item_base("context-paste").child("Paste").on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.paste_editor_clipboard(cx);
@@ -3694,8 +5151,7 @@ impl WorkspaceWindow {
                         ))
                         .child(div().h(px(1.0)).my_1().bg(BORDER))
                         .child(
-                            item_base()
-                                .id("context-select-all")
+                            item_base("context-select-all")
                                 .child("Select All")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.context_menu = None;
@@ -3713,8 +5169,7 @@ impl WorkspaceWindow {
                 if is_markdown {
                     panel = panel
                         .child(
-                            item_base()
-                                .id("context-open-new-tab")
+                            item_base("context-open-new-tab")
                                 .child("Open in New Tab")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
@@ -3725,71 +5180,59 @@ impl WorkspaceWindow {
                         )
                         .child(div().h(px(1.0)).my_1().bg(BORDER));
                 }
-                panel =
-                    panel
-                        .child(
-                            item_base()
-                                .id("context-new-note")
-                                .child("New Note")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.vault.selected_node = Some(file_id);
-                                    this.spawn_create(false);
-                                    this.show_notice("Creating note…");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            item_base()
-                                .id("context-new-folder")
-                                .child("New Folder")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.vault.selected_node = Some(file_id);
-                                    this.spawn_create(true);
-                                    this.show_notice("Creating folder…");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().h(px(1.0)).my_1().bg(BORDER))
-                        .child(item_base().id("context-rename").child("Rename").on_click(
-                            cx.listener(move |this, _, window, cx| {
+                panel = panel
+                    .child(
+                        item_base("context-new-note")
+                            .child("New Note")
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
-                                this.begin_rename_on(file_id, RenameSurface::Tree);
-                                window.focus(&this.focus_handle);
+                                this.vault.selected_node = Some(file_id);
+                                this.spawn_create(false);
+                                this.show_notice("Creating note…");
                                 cx.notify();
-                            }),
-                        ))
-                        .child(
-                            item_base()
-                                .id("context-move")
-                                .child("Move…")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.begin_move(file_id, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            item_base()
-                                .id("context-trash")
-                                .child("Move to Trash")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.begin_trash(file_id);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().h(px(1.0)).my_1().bg(BORDER))
-                        .child(
-                            item_base()
-                                .id("context-reveal")
-                                .child("Reveal in File Manager")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.reveal_in_file_manager(file_id, cx);
-                                    cx.notify();
-                                })),
-                        );
+                            })),
+                    )
+                    .child(
+                        item_base("context-new-folder")
+                            .child("New Folder")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.vault.selected_node = Some(file_id);
+                                this.spawn_create(true);
+                                this.show_notice("Creating folder…");
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().h(px(1.0)).my_1().bg(BORDER))
+                    .child(item_base("context-rename").child("Rename").on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.context_menu = None;
+                            this.begin_rename_on(file_id, RenameSurface::Tree);
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(item_base("context-move").child("Move…").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.begin_move(file_id, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(item_base("context-trash").child("Move to Trash").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.begin_trash(file_id);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(div().h(px(1.0)).my_1().bg(BORDER))
+                    .child(item_base("context-reveal").child("Reveal in File Manager").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.reveal_in_file_manager(file_id, cx);
+                            cx.notify();
+                        }),
+                    ));
             }
         }
         panel
@@ -3802,7 +5245,7 @@ impl WorkspaceWindow {
         div()
             .absolute()
             .right(px(18.0))
-            .bottom(px(42.0))
+            .bottom(px(if self.app.settings.show_status_bar { 42.0 } else { 18.0 }))
             .max_w(px(420.0))
             .px_3()
             .py_2()
@@ -3829,9 +5272,10 @@ impl Drop for WorkspaceWindow {
         if self.vault.session.persistence_writable()
             && self.vault.session != self.last_persisted_session
         {
-            if let Err(error) =
-                save_vault_session(&self.vault._instance_lock.cache_dir, &self.vault.session)
-            {
+            if let Err(error) = save_vault_session(
+                &self.vault._instance_lock.cache_dir,
+                &self.vault.session,
+            ) {
                 tracing::warn!(%error, "failed final vault session flush");
             }
         }
@@ -3853,7 +5297,9 @@ impl Render for WorkspaceWindow {
         let status = self.render_status();
         let quick_open = self.render_quick_open();
         let notice = self.render_notice();
+        let vault_switcher = self.render_vault_switcher(cx);
         let context_menu = self.render_context_menu(cx);
+        let settings_overlay = self.render_settings_overlay(cx);
 
         div()
             .size_full()
@@ -3862,6 +5308,18 @@ impl Render for WorkspaceWindow {
             .text_color(TEXT)
             .track_focus(&self.focus_handle)
             .key_context("Workspace")
+            .when(self.sidebar_resize_active, |root| root.cursor(CursorStyle::ResizeLeftRight))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.update_sidebar_resize(event, cx)
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_sidebar_resize(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_sidebar_resize(cx)),
+            )
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::on_open_vault))
             .on_action(cx.listener(Self::on_toggle_sidebar))
@@ -3905,7 +5363,9 @@ impl Render for WorkspaceWindow {
             )
             .child(quick_open)
             .child(notice)
+            .child(vault_switcher)
             .child(context_menu)
+            .child(settings_overlay)
     }
 }
 
@@ -3917,6 +5377,7 @@ fn render_editor_block(
     round_top: bool,
     round_bottom: bool,
     copy_text: Option<String>,
+    editor_font_size: f32,
     weak: gpui::WeakEntity<WorkspaceWindow>,
 ) -> (gpui::Stateful<gpui::Div>, Option<TextLayout>) {
     let prepared = editor_block::prepare(block, decorations);
@@ -3926,6 +5387,7 @@ fn render_editor_block(
     let is_blank = prepared.is_blank;
     let is_hidden_only = prepared.is_hidden_only;
     let caret_byte = prepared.caret_byte;
+    let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.5);
     let mut text_layout = None;
 
     let inner = if is_hidden_only {
@@ -3943,8 +5405,8 @@ fn render_editor_block(
             .px(px(18.0))
             .pt(px(if round_top { 10.0 } else { 3.0 }))
             .pb(px(if round_bottom { 10.0 } else { 3.0 }))
-            .text_size(px(editor_block::font_px(style)))
-            .line_height(px(editor_block::line_height_px(style)))
+            .text_size(px(editor_block::font_px(style) * font_scale))
+            .line_height(px(editor_block::line_height_px(style) * font_scale))
             .text_color(CODE)
             .whitespace_normal()
             .cursor(CursorStyle::IBeam)
@@ -4076,8 +5538,8 @@ fn render_editor_block(
             .relative()
             .w_full()
             .min_w(px(0.0))
-            .text_size(px(editor_block::font_px(style)))
-            .line_height(px(editor_block::line_height_px(style)))
+            .text_size(px(editor_block::font_px(style) * font_scale))
+            .line_height(px(editor_block::line_height_px(style) * font_scale))
             .text_color(editor_block::color(style))
             .cursor(CursorStyle::IBeam)
             .whitespace_normal()

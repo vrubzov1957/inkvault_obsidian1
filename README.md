@@ -2,14 +2,16 @@
 
 InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A vault remains an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative identity metadata only. Search indexes and other derived caches stay outside the vault.
 
-**Iteration 4 status:** this source iteration takes the next handbook file-tree/session batch. Tabs are now browser-like navigation flows with independent Back/Forward history; ordinary file activation replaces the active flow while **Open in New Tab** is explicit in the tree context menu. Tree sorting/collapse/sidebar visibility controls are functional, the context menu now implements Move, Move to Trash and Reveal, per-file cursor/top-visible position is persisted through the coalesced session writer, and global-search results use a strict two-line filename/snippet layout with match-background highlighting. ADR-0002 records the deliberate tab-identity deviation from handbook §19.5 while keeping `DocumentId` as loaded-document identity.
+**Iteration 5 status:** this source iteration takes the next handbook Stage 8 settings/session/product-shell batch. The file-tree rail no longer opens a vault picker; the current vault footer now exposes a recent-vault switcher and a dedicated vault manager. Switching a vault stays in the current workspace, waits for dirty notes to reach durable storage, and rechecks the old workspace before replacement. The sidebar is resizable with the handbook 180–480 px bounds and persists its width/visibility. The SVG gear opens an Obsidian-shaped settings surface with real sidebar/status/font/tree-sort controls and clearly labelled scaffold-only account/update/plugin sections. Context menus now occlude underlying hitboxes so hover/press/click cannot fall through to the row/editor beneath them.
 
-The repository is still **not handbook-complete**. Gate 1 still requires a real GPUI `EntityInputHandler`/IME bridge; the live `DisplayMap` is not yet driven by the immutable `MarkdownTree` snapshot; projection/large-vault performance gates and full release evidence remain open. This artifact-building sandbox has no Rust toolchain, so Iteration 4 has source-level audit evidence only, not a fresh compile/runtime proof.
+The repository is still **not handbook-complete**. Gate 1 still requires a real GPUI `EntityInputHandler`/IME bridge; the live `DisplayMap` is not yet driven by the immutable `MarkdownTree` snapshot; projection/large-vault performance gates and full release evidence remain open. The second native macOS Iteration 5 run reached the application successfully, then exposed a GPUI 0.2.2 UTF-8 text-truncation panic while live-resizing the sidebar. The refreshed Iteration 5 source removes that truncation path from dynamic chrome and removes the only app-level `dead_code` warning reported by that run. This artifact-building sandbox still has no Rust toolchain, so the latest runtime hotfix requires a target-Mac rerun before it can be called native-verified.
 
 ## Current vertical slice
 
 - launcher and native Open Vault flow;
-- Obsidian-like activity rail and collapsible/sortable Markdown/image tree;
+- Obsidian-like activity rail and collapsible/sortable Markdown/image tree with persistent 180–480 px resize;
+- recent-vault switcher plus a reference-shaped vault manager; successful switching replaces the current workspace only after durable-save gating;
+- reference-shaped settings overlay with real sidebar/status/font-size/tree-sort settings and explicit mock-only future integrations;
 - navigation-flow tabs with per-flow Back/Forward stacks and explicit context-menu **Open in New Tab**;
 - tree context operations for New Note/New Folder/Rename/Move/Move to Trash/Reveal;
 - source-preserving Markdown Live Preview with semantic active-line styling, caret/selection and fenced-code treatment;
@@ -20,7 +22,8 @@ The repository is still **not handbook-complete**. Gate 1 still requires a real 
 - filesystem watcher/reconcile model;
 - Nucleo filename Quick Open;
 - SQLite FTS5 `unicode61` + BM25 background indexing and two-line global-search results with current-source jump;
-- settings/session persistence, diagnostics, CI and macOS packaging/release recipes.
+- versioned settings/session persistence including recent vaults, sidebar width/visibility and status-bar preference;
+- diagnostics, CI and macOS packaging/release recipes.
 
 ## Start
 

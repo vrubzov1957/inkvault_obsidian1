@@ -50,13 +50,30 @@ mod tests {
             "Vault contains VAULT and v.au.lt",
             &["vault".into(), "v.au.lt".into()],
         );
-        assert_eq!(ranges, vec![0..5, 15..20, 25..32]);
+        assert_eq!(
+            ranges,
+            vec![0..5, 15..20, 25..32]
+        );
     }
 
     #[test]
     fn overlapping_search_terms_merge_into_non_overlapping_highlights() {
         let ranges = snippet_highlights("vault", &["vault".into(), "ault".into()]);
         assert_eq!(ranges, vec![0..5]);
+    }
+
+    #[test]
+    fn cyrillic_highlights_are_utf8_byte_boundaries() {
+        let snippet = "Настройка хранилища и файла";
+        let ranges = snippet_highlights(snippet, &["хранилища".into(), "файла".into()]);
+
+        assert_eq!(ranges.len(), 2);
+        for range in &ranges {
+            assert!(snippet.is_char_boundary(range.start));
+            assert!(snippet.is_char_boundary(range.end));
+        }
+        assert_eq!(&snippet[ranges[0].clone()], "хранилища");
+        assert_eq!(&snippet[ranges[1].clone()], "файла");
     }
 
     #[test]

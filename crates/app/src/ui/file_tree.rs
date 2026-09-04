@@ -67,8 +67,14 @@ fn compare_nodes(a: &VaultNode, b: &VaultNode, sort_mode: TreeSortMode) -> Order
     match sort_mode {
         TreeSortMode::NameAscending => name_ascending(),
         TreeSortMode::NameDescending => name_ascending().reverse(),
-        TreeSortMode::ModifiedNewest => b.modified.cmp(&a.modified).then_with(name_ascending),
-        TreeSortMode::ModifiedOldest => a.modified.cmp(&b.modified).then_with(name_ascending),
+        TreeSortMode::ModifiedNewest => b
+            .modified
+            .cmp(&a.modified)
+            .then_with(name_ascending),
+        TreeSortMode::ModifiedOldest => a
+            .modified
+            .cmp(&b.modified)
+            .then_with(name_ascending),
     }
 }
 
@@ -109,10 +115,7 @@ mod tests {
             unsupported: Arc::from([]),
         };
         let rows = visible_rows(&tree, &HashSet::new(), TreeSortMode::NameAscending);
-        let names = rows
-            .iter()
-            .map(|row| row.node.name.as_str())
-            .collect::<Vec<_>>();
+        let names = rows.iter().map(|row| row.node.name.as_str()).collect::<Vec<_>>();
         assert_eq!(names, vec!["A", "Alpha.md", "alpha.md", "beta.md"]);
     }
 }

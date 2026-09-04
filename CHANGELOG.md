@@ -1,5 +1,19 @@
 # Changelog
 
+## Iteration 5 — vault manager, settings shell and sidebar interaction — 2026-09-04
+
+- Fixed right-click menu hit testing by making context-menu surfaces explicitly occlude the workspace beneath them; menu rows now have visible hover and pressed states instead of allowing clicks to fall through to tree/editor targets.
+- Changed the folder controls in the top chrome and activity rail to restore file-tree mode instead of opening a new-vault picker.
+- Added a persisted, complete known-vault list and a footer vault switcher with **Управление хранилищем…**; successful workspace startup records the vault only after preparation succeeds.
+- Added a reference-shaped vault manager with recent vaults on the left, Create/Open actions, intentional Sync/language mocks, and same-window replacement for the initial launcher.
+- Reworked vault switching to follow the handbook single-workspace contract: dirty notes are flushed before switching, conflicts/missing notes block the switch, late edits are rechecked after target preparation, and the current root is replaced only when durable state is clean.
+- Added sidebar drag-resizing with the handbook 280 px default and 180/480 px bounds, a horizontal resize cursor, persistence on drag end, and always-available rail/top controls so hiding the tree cannot strand the user.
+- Added a settings gear and Obsidian-shaped settings surface. Interface (sidebar visibility/width/status bar), editor font size and file-tree sorting are real persisted controls; updater/account/language/plugin areas are explicitly marked scaffold-only.
+- Added settings/recent-vault backward-compatible serde defaults and regression tests; bundled both supplied Iteration 5 visual references under `docs/ui/`.
+- Follow-up compiler correction from the native macOS Iteration 5 test: GPUI 0.2.2 stateful-only `overflow_y_scroll()` / `active()` calls now receive stable element IDs first; `render_settings_overlay` returns `Stateful<Div>` consistently, and vault-manager action buttons render their labels.
+- Follow-up runtime correction from the next native macOS run: the app now avoids GPUI 0.2.2's truncating text-overflow path for dynamic Unicode chrome during live width changes, using one-line clipping instead; this removes the resize-triggered UTF-8 char-boundary panic path. Added a Cyrillic highlight-boundary regression and removed the redundant unused `DEFAULT_TREE_WIDTH` UI constant (the persisted core `SIDEBAR_DEFAULT_WIDTH` remains authoritative).
+- Expanded `scripts/source-audit.sh`; current source audit passes 179 checks. No dependency versions changed.
+
 ## Iteration 4 — navigation flows, tree operations and durable view state — 2026-09-04
 
 - Changed tabs into independent navigation flows with bounded Back/Forward history; normal note activation replaces the active flow, while tree context **Open in New Tab** is the explicit new-flow action.

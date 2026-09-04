@@ -3,7 +3,8 @@ use crate::{
     ui::{LandingWindow, WorkspaceWindow},
 };
 use gpui::{
-    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point,
+    px, size,
 };
 use inkvault_core::{
     VaultRoot,
@@ -64,10 +65,25 @@ pub fn launch(cx: &mut App, options: LaunchOptions) {
 }
 
 pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(620.0), px(390.0)), cx);
+    let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
     let _ = cx.open_window(
-        window_options(bounds, size(px(520.0), px(320.0))),
+        window_options(bounds, size(px(900.0), px(580.0))),
         move |_, cx| cx.new(|_| LandingWindow::new(settings, diagnostics)),
+    );
+}
+
+pub fn open_vault_manager(
+    settings: AppSettings,
+    diagnostics: bool,
+    target_workspace: AnyWindowHandle,
+    cx: &mut App,
+) {
+    let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
+    let _ = cx.open_window(
+        window_options(bounds, size(px(900.0), px(580.0))),
+        move |_, cx| {
+            cx.new(|_| LandingWindow::for_vault_manager(settings, diagnostics, target_workspace))
+        },
     );
 }
 
@@ -93,7 +109,7 @@ pub fn prepare_and_open(
     .detach();
 }
 
-fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<WorkspaceInit, String> {
+pub(crate) fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<WorkspaceInit, String> {
     let root = VaultRoot::open(&path).map_err(|e| e.to_string())?;
     let _metadata =
         ensure_metadata(&root.native, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
@@ -135,9 +151,9 @@ fn open_workspace(init: WorkspaceInit, settings: AppSettings, diagnostics: bool,
 }
 
 fn open_landing_with_error(settings: AppSettings, diagnostics: bool, error: String, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(620.0), px(420.0)), cx);
+    let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
     let _ = cx.open_window(
-        window_options(bounds, size(px(520.0), px(320.0))),
+        window_options(bounds, size(px(900.0), px(580.0))),
         move |_, cx| cx.new(|_| LandingWindow::with_error(settings, diagnostics, error)),
     );
 }
