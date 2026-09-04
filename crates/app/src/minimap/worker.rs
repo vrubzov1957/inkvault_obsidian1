@@ -1,0 +1,244 @@
+use super::model::{
+    MAX_MINIMAP_ROWS, MinimapRow, MinimapSegment, MinimapSegmentKind, MinimapSnapshot,
+};
+use async_channel::{Receiver, Sender};
+use inkvault_core::{DocumentId, Revision};
+use std::{sync::Arc, thread};
+
+#[derive(Clone, Debug)]
+pub struct MinimapRequest {
+    pub generation: u64,
+    pub document_id: DocumentId,
+    pub revision: Revision,
+    pub source: Arc<str>,
+    pub max_columns: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MinimapResult {
+    pub generation: u64,
+    pub snapshot: Arc<MinimapSnapshot>,
+}
+
+pub struct MinimapWorker {
+    pub requests: Sender<MinimapRequest>,
+    pub results: Receiver<MinimapResult>,
+}
+
+impl MinimapWorker {
+    #[must_use]
+    pub fn spawn(capacity: usize) -> Self {
+        let (request_tx, request_rx) = async_channel::bounded(capacity.max(2));
+        let (result_tx, result_rx) = async_channel::bounded(capacity.max(2));
+        thread::Builder::new()
+            .name("inkvault-minimap".into())
+            .spawn(move || worker_loop(request_rx, result_tx))
+            .expect("failed to start minimap worker");
+        Self {
+            requests: request_tx,
+            results: result_rx,
+        }
+    }
+}
+
+fn worker_loop(rx: Receiver<MinimapRequest>, tx: Sender<MinimapResult>) {
+    while let Ok(mut request) = rx.recv_blocking() {
+        // Minimap freshness is deliberately lossy: only the newest pending document revision
+        // matters. This keeps typing/navigation independent from source scanning.
+        while let Ok(newer) = rx.try_recv() {
+            request = newer;
+        }
+        let snapshot = Arc::new(build_snapshot(
+            request.document_id,
+            request.revision,
+            &request.source,
+            request.max_columns,
+        ));
+        let _ = tx.send_blocking(MinimapResult {
+            generation: request.generation,
+            snapshot,
+        });
+    }
+}
+
+#[must_use]
+pub fn build_snapshot(
+    document_id: DocumentId,
+    revision: Revision,
+    source: &str,
+    max_columns: usize,
+) -> MinimapSnapshot {
+    let source_line_count = source
+        .as_bytes()
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count()
+        .saturating_add(1)
+        .min(u32::MAX as usize);
+    let max_columns = max_columns.clamp(48, u16::MAX as usize) as u16;
+    let bucket_span =
+        (source_line_count.saturating_add(MAX_MINIMAP_ROWS - 1) / MAX_MINIMAP_ROWS).max(1);
+
+    let mut rows = Vec::with_capacity(source_line_count.min(MAX_MINIMAP_ROWS));
+    let mut in_fence = false;
+    let mut bucket_start = 0usize;
+    let mut candidate: Option<(MinimapSegment, usize, u8)> = None;
+
+    for (line_index, line) in source.split('\n').enumerate() {
+        let bucket = line_index / bucket_span;
+        let expected_bucket = bucket_start / bucket_span;
+        if bucket != expected_bucket {
+            push_bucket(
+                &mut rows,
+                bucket_start,
+                line_index.saturating_sub(1),
+                candidate.take(),
+            );
+            bucket_start = line_index;
+        }
+
+        let (segment, priority) = classify_line(line, in_fence, max_columns);
+        let trimmed = line.trim_start();
+        let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+        if fence {
+            in_fence = !in_fence;
+        }
+        if let Some(segment) = segment {
+            let width = usize::from(segment.end_column.saturating_sub(segment.start_column));
+            let replace =
+                candidate
+                    .as_ref()
+                    .is_none_or(|(_, existing_width, existing_priority)| {
+                        priority > *existing_priority
+                            || (priority == *existing_priority && width > *existing_width)
+                    });
+            if replace {
+                candidate = Some((segment, width, priority));
+            }
+        }
+    }
+
+    let last_line = source_line_count.saturating_sub(1);
+    push_bucket(&mut rows, bucket_start, last_line, candidate.take());
+
+    MinimapSnapshot {
+        document_id,
+        revision,
+        source_line_count: source_line_count as u32,
+        max_columns,
+        sampled_rows: rows.into(),
+    }
+}
+
+fn push_bucket(
+    rows: &mut Vec<MinimapRow>,
+    start: usize,
+    end: usize,
+    candidate: Option<(MinimapSegment, usize, u8)>,
+) {
+    if rows.len() >= MAX_MINIMAP_ROWS {
+        return;
+    }
+    let segments: Arc<[MinimapSegment]> = candidate
+        .map(|(segment, _, _)| Arc::from([segment]))
+        .unwrap_or_else(|| Arc::from([]));
+    rows.push(MinimapRow {
+        source_line_start: start.min(u32::MAX as usize) as u32,
+        source_line_end: end.max(start).min(u32::MAX as usize) as u32,
+        segments,
+    });
+}
+
+fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Option<MinimapSegment>, u8) {
+    let trimmed = line.trim_start_matches(|ch| ch == ' ' || ch == '\t');
+    if trimmed.is_empty() {
+        return (None, 0);
+    }
+
+    let leading = line.chars().take_while(|ch| ch.is_whitespace()).count();
+    let start = leading.min(usize::from(max_columns.saturating_sub(1))) as u16;
+    let visible = trimmed.chars().count().max(1);
+    let end = start
+        .saturating_add(visible.min(usize::from(max_columns.saturating_sub(start))) as u16)
+        .max(start.saturating_add(1))
+        .min(max_columns);
+
+    let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
+    let (kind, priority) = if in_fence || fence {
+        (MinimapSegmentKind::Code, 5)
+    } else if trimmed.starts_with('#') {
+        (MinimapSegmentKind::Heading, 5)
+    } else if is_list_line(trimmed) {
+        (MinimapSegmentKind::List, 4)
+    } else if trimmed.contains("[[")
+        || trimmed.contains("](")
+        || trimmed.contains("**")
+        || trimmed.contains("__")
+        || trimmed.contains('`')
+    {
+        (MinimapSegmentKind::Accent, 3)
+    } else {
+        (MinimapSegmentKind::Text, 2)
+    };
+
+    (
+        Some(MinimapSegment {
+            start_column: start,
+            end_column: end,
+            kind,
+        }),
+        priority,
+    )
+}
+
+fn is_list_line(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    let digit_count = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    digit_count > 0
+        && trimmed
+            .get(digit_count..)
+            .is_some_and(|rest| rest.starts_with(". ") || rest.starts_with(") "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_is_utf8_column_based_and_classifies_structure() {
+        let source = "# Заголовок\n- пункт\n```rust\nprintln!(\"привет\");\n```\n[[ссылка]]";
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), source, 96);
+        assert_eq!(snapshot.source_line_count, 6);
+        assert_eq!(snapshot.sampled_rows.len(), 6);
+        assert_eq!(
+            snapshot.sampled_rows[0].segments[0].kind,
+            MinimapSegmentKind::Heading
+        );
+        assert_eq!(
+            snapshot.sampled_rows[1].segments[0].kind,
+            MinimapSegmentKind::List
+        );
+        assert_eq!(
+            snapshot.sampled_rows[3].segments[0].kind,
+            MinimapSegmentKind::Code
+        );
+        assert_eq!(
+            snapshot.sampled_rows[5].segments[0].kind,
+            MinimapSegmentKind::Accent
+        );
+        assert!(snapshot.sampled_rows[0].segments[0].end_column < source.len() as u16);
+    }
+
+    #[test]
+    fn huge_documents_are_bounded_to_fixed_row_budget() {
+        let mut source = String::new();
+        for index in 0..20_000 {
+            source.push_str(&format!("line {index} value\n"));
+        }
+        let snapshot = build_snapshot(DocumentId(3), Revision(4), &source, 96);
+        assert!(snapshot.sampled_rows.len() <= MAX_MINIMAP_ROWS);
+        assert!(snapshot.source_line_count >= 20_000);
+    }
+}

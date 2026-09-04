@@ -2,13 +2,11 @@
 
 InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A vault remains an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative identity metadata only. Search indexes and other derived caches stay outside the vault.
 
-**Iteration 7 status:** this source iteration keeps the pinned Rust/GPUI foundation and focuses on editor viewport stability plus the first practical vault-Git slice. Small line-count edits preserve the virtual editor's logical top anchor instead of rebuilding the whole list, and the custom editor scrollbar now uses stable logical progress with measured visible-row bounds instead of GPUI 0.2.2's measurement-dependent pixel maximum. Double/triple click selects a word/line, fenced code has slightly more outer breathing room, and installed-font discovery plus the font picker are moved off the interaction-critical path.
+**Iteration 8 status:** this source iteration keeps the pinned Rust/GPUI foundation and hardens the first vault-Git slice while adding two editor-facing modes. Git status/history/preview/restore/commit are now guarded by the active document, relative path and revision; file-only commits preserve unrelated staged work, restore closes history only after success and reports the restored commit date, and the Git controls use quieter outline styling beside Back/Forward. A persisted global reading mode is available from the book icon beside the editor title.
 
-Global Search now runs a separate coalescing active-note highlighter and paints all current-query matches with a muted yellow background while the sidebar search remains open; choosing a result no longer forces the file tree back into view. Vault Git support is now **implemented as an MVP** according to `docs/architecture/inkvault-git-integration-research-v1.md`: explicit `git init`, parent-repository safety, serialized background status/commit/history work, literal path handling, durable-save-gated file-only commits, read-only historical preview, and restore-to-editor without auto-commit. No Cargo dependency changed.
+The Iteration 7 minimap research is now implemented as a deliberately low-priority source-derived overview. A coalescing background worker samples a bounded snapshot, refreshes on a relaxed two-second cadence and paints simple GPUI Canvas quads rather than shaping a second tiny editor. Off/Auto/Always plus minimap width are real persisted settings, and the editor reserves the strip only when the minimap is visible. Handbook §19.6 `Tab`/`Shift+Tab` indentation behavior is also implemented without normalizing existing tab bytes.
 
-A separate Iteration 7 research note, `docs/architecture/inkvault-minimap-research-v1.md`, evaluates a VS Code-like document minimap against the current virtual-editor constraints. It intentionally does **not** enable a minimap yet; the recommended next slice is a source-derived, bounded GPUI Canvas/quad overview rather than a second tiny text editor.
-
-The repository is still **not handbook-complete**. Gate 1 still requires the real GPUI `EntityInputHandler`/IME bridge; the live `DisplayMap` is not yet driven by the immutable `MarkdownTree` snapshot; large-document/large-vault performance gates and full release evidence remain open. This artifact-building sandbox still has no Rust toolchain, so Iteration 7 native compile/clippy/tests/runtime remain explicitly not-run here and require a target-Mac rerun.
+The repository is still **not handbook-complete**. Gate 1 still requires the real GPUI `EntityInputHandler`/IME bridge; the live `DisplayMap` is not yet driven by the immutable `MarkdownTree` snapshot; large-document/large-vault performance gates and full release evidence remain open. This artifact-building sandbox still has no Rust toolchain, so Iteration 8 native compile/clippy/tests/runtime remain explicitly not-run here and require a target-Mac rerun.
 
 ## Current vertical slice
 
@@ -19,7 +17,7 @@ The repository is still **not handbook-complete**. Gate 1 still requires the rea
 - navigation-flow tabs with per-flow Back/Forward stacks and explicit context-menu **Open in New Tab**;
 - tree context operations for New Note/New Folder/Rename/Move/Move to Trash/Reveal;
 - source-preserving Markdown Live Preview with semantic active-line styling, caret/selection, fenced-code treatment and inactive typographic unordered-list bullets;
-- smart Markdown list Enter handling plus Cmd/Ctrl formatting actions for bold, italic, strikethrough, inline code and heading levels 1–3;
+- smart Markdown list Enter handling, Tab/Shift+Tab indentation, plus Cmd/Ctrl formatting actions for bold, italic, strikethrough, inline code and heading levels 1–3;
 - 500 ms autosave with expected-base fingerprint checks, durable tab-close flush and explicit conflict states;
 - identity-preserving app-known rename/move reconcile for files and folder descendants;
 - per-file cursor/top-visible editor position in atomically replaced `session.json`, coalesced to one-second writes with a 200-entry LRU;
@@ -28,7 +26,8 @@ The repository is still **not handbook-complete**. Gate 1 still requires the rea
 - Nucleo filename Quick Open;
 - SQLite FTS5 `unicode61` + BM25 background indexing, two-line global-search results/current-source jump, and coalesced active-note yellow match highlighting;
 - versioned settings/session persistence including recent vaults, sidebar width/visibility and status-bar preference;
-- vault-root Git MVP with explicit initialization, async active-file status, durable-save-gated file-only commit, bounded history popup, read-only historical preview and non-committing restore;
+- vault-root Git MVP with explicit initialization, async file/path/revision-scoped status, durable-save-gated file-only commit, bounded history popup, dated read-only preview and non-committing restore;
+- persisted global reading mode plus an asynchronous bounded Canvas/quad minimap with Off/Auto/Always and width settings;
 - diagnostics, CI and macOS packaging/release recipes.
 
 ## Start

@@ -15,6 +15,7 @@ pub struct HistoricalPreview {
     pub document_id: DocumentId,
     pub path: String,
     pub commit_oid: String,
+    pub committed_at: Option<String>,
     pub source: Arc<str>,
 }
 
@@ -40,6 +41,7 @@ pub struct GitUiState {
     pub history_open: bool,
     pub history_loading: bool,
     pub history_for_document: Option<DocumentId>,
+    pub history_for_path: Option<String>,
     pub history_entries: Arc<[GitHistoryEntry]>,
     pub preview_loading_oid: Option<String>,
     pub restore_after_preview: Option<String>,
@@ -66,6 +68,7 @@ impl Default for GitUiState {
             history_open: false,
             history_loading: false,
             history_for_document: None,
+            history_for_path: None,
             history_entries: Arc::from([]),
             preview_loading_oid: None,
             restore_after_preview: None,
@@ -91,6 +94,7 @@ impl GitUiState {
         self.history_open = false;
         self.history_loading = false;
         self.history_for_document = None;
+        self.history_for_path = None;
         self.history_entries = Arc::from([]);
         self.preview_loading_oid = None;
         self.restore_after_preview = None;

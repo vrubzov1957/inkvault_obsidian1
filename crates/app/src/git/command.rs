@@ -271,3 +271,162 @@ pub fn read_historical_file(root: &Path, path: &str, oid: &str) -> Result<String
     String::from_utf8(output.stdout)
         .map_err(|_| "Historical note content is not valid UTF-8".to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn git_available() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn temp_repo() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!("inkvault-git-scope-{}-{nonce}", std::process::id()))
+    }
+
+    fn raw_git(root: &Path, args: &[&str]) -> Output {
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("LC_ALL", "C")
+            .output()
+            .expect("git command")
+    }
+
+    fn assert_git_ok(root: &Path, args: &[&str]) -> Output {
+        let output = raw_git(root, args);
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    #[test]
+    fn commit_history_and_historical_read_are_strictly_file_scoped() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        fs::create_dir_all(&root).expect("create repo dir");
+        assert_git_ok(&root, &["init", "--initial-branch=main"]);
+        assert_git_ok(&root, &["config", "user.name", "InkVault Test"]);
+        assert_git_ok(
+            &root,
+            &["config", "user.email", "inkvault-test@example.invalid"],
+        );
+
+        fs::write(root.join("a.md"), "a baseline\n").expect("write a baseline");
+        fs::write(root.join("b.md"), "b baseline\n").expect("write b baseline");
+        assert_git_ok(&root, &["add", "--", "a.md", "b.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        fs::write(root.join("a.md"), "a changed\n").expect("write a change");
+        fs::write(root.join("b.md"), "b staged but unrelated\n").expect("write b change");
+        assert_git_ok(&root, &["add", "--", "b.md"]);
+
+        let after = commit_file(&root, "a.md", "a.md").expect("file-scoped commit");
+        assert!(
+            !after.changed,
+            "active file should be clean after its own commit"
+        );
+
+        let committed_names = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["show", "--pretty=format:", "--name-only", "HEAD"]).stdout,
+        )
+        .to_string();
+        assert!(committed_names.lines().any(|line| line == "a.md"));
+        assert!(!committed_names.lines().any(|line| line == "b.md"));
+
+        let still_staged = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["diff", "--cached", "--name-only"]).stdout,
+        )
+        .to_string();
+        assert_eq!(
+            still_staged.trim(),
+            "b.md",
+            "unrelated staged state must survive"
+        );
+
+        let a_history = history_file(&root, "a.md", 20).expect("a history");
+        assert_eq!(
+            a_history.first().map(|entry| entry.subject.as_str()),
+            Some("a.md")
+        );
+        let b_history = history_file(&root, "b.md", 20).expect("b history");
+        assert!(
+            b_history.iter().all(|entry| entry.subject != "a.md"),
+            "history for b.md must not leak commits that touched only a.md"
+        );
+
+        let oid = a_history.first().expect("a commit").oid.clone();
+        assert_eq!(
+            read_historical_file(&root, "a.md", &oid).expect("historical a"),
+            "a changed\n"
+        );
+        assert_eq!(
+            read_historical_file(&root, "b.md", &oid).expect("historical b"),
+            "b baseline\n",
+            "reading a commit through b.md must resolve only b.md's blob"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn committing_an_untracked_note_preserves_unrelated_staged_changes() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        fs::create_dir_all(&root).expect("create repo dir");
+        assert_git_ok(&root, &["init", "--initial-branch=main"]);
+        assert_git_ok(&root, &["config", "user.name", "InkVault Test"]);
+        assert_git_ok(
+            &root,
+            &["config", "user.email", "inkvault-test@example.invalid"],
+        );
+
+        fs::write(root.join("existing.md"), "base\n").expect("write baseline");
+        assert_git_ok(&root, &["add", "--", "existing.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        fs::write(root.join("existing.md"), "staged unrelated\n").expect("stage unrelated");
+        assert_git_ok(&root, &["add", "--", "existing.md"]);
+        fs::write(root.join("new-note.md"), "new note\n").expect("write untracked note");
+
+        let after =
+            commit_file(&root, "new-note.md", "new-note.md").expect("commit untracked note");
+        assert!(!after.changed);
+        let committed_names = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["show", "--pretty=format:", "--name-only", "HEAD"]).stdout,
+        )
+        .to_string();
+        assert_eq!(committed_names.trim(), "new-note.md");
+        let still_staged = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["diff", "--cached", "--name-only"]).stdout,
+        )
+        .to_string();
+        assert_eq!(still_staged.trim(), "existing.md");
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

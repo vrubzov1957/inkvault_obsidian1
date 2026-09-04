@@ -24,15 +24,6 @@ pub struct EditorViewState {
 }
 
 impl EditorViewState {
-    pub fn projection(
-        &mut self,
-        document_id: DocumentId,
-        revision: Revision,
-        source: &str,
-    ) -> Arc<DisplayMap> {
-        self.projection_with_reveal(document_id, revision, source, self.reveal_line)
-    }
-
     pub fn projection_with_reveal(
         &mut self,
         document_id: DocumentId,

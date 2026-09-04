@@ -13,6 +13,35 @@ pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 280.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimapMode {
+    #[default]
+    Off,
+    Auto,
+    Always,
+}
+
+impl MinimapMode {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Auto,
+            Self::Auto => Self::Always,
+            Self::Always => Self::Off,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Auto => "Auto",
+            Self::Always => "Always",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -28,6 +57,11 @@ pub struct AppSettings {
     pub sidebar_width: f32,
     pub sidebar_visible: bool,
     pub show_status_bar: bool,
+    /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
+    pub reading_mode: bool,
+    pub minimap_mode: MinimapMode,
+    pub minimap_width: f32,
+    pub minimap_max_columns: usize,
     pub last_vault: Option<PathBuf>,
     pub recent_vaults: Vec<PathBuf>,
 }
@@ -46,6 +80,10 @@ impl Default for AppSettings {
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_visible: true,
             show_status_bar: true,
+            reading_mode: false,
+            minimap_mode: MinimapMode::Off,
+            minimap_width: 88.0,
+            minimap_max_columns: 96,
             last_vault: None,
             recent_vaults: Vec::new(),
         }
@@ -60,6 +98,8 @@ impl AppSettings {
         self.font_size = self.font_size.clamp(12.0, 28.0);
         self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
         self.tree_font_size = self.tree_font_size.clamp(10.0, 22.0);
+        self.minimap_width = self.minimap_width.clamp(64.0, 120.0);
+        self.minimap_max_columns = self.minimap_max_columns.clamp(48, 160);
         if self.ui_font_family.trim().is_empty() {
             self.ui_font_family = "Menlo".into();
         }
@@ -353,6 +393,10 @@ mod tests {
         assert_eq!(settings.editor_font_family, "Menlo");
         assert_eq!(settings.ui_font_size, 13.0);
         assert_eq!(settings.tree_font_size, 13.5);
+        assert!(!settings.reading_mode);
+        assert_eq!(settings.minimap_mode, MinimapMode::Off);
+        assert_eq!(settings.minimap_width, 88.0);
+        assert_eq!(settings.minimap_max_columns, 96);
     }
 
     #[test]
@@ -375,6 +419,8 @@ mod tests {
             font_size: 99.0,
             ui_font_size: 99.0,
             tree_font_size: 1.0,
+            minimap_width: 999.0,
+            minimap_max_columns: usize::MAX,
             ui_font_family: "   ".into(),
             tree_font_family: String::new(),
             editor_font_family: " ".into(),
@@ -385,6 +431,8 @@ mod tests {
         assert_eq!(settings.font_size, 28.0);
         assert_eq!(settings.ui_font_size, 22.0);
         assert_eq!(settings.tree_font_size, 10.0);
+        assert_eq!(settings.minimap_width, 120.0);
+        assert_eq!(settings.minimap_max_columns, 160);
         assert_eq!(settings.ui_font_family, "Menlo");
         assert_eq!(settings.tree_font_family, "Menlo");
         assert_eq!(settings.editor_font_family, "Menlo");

@@ -1,5 +1,18 @@
 # Changelog
 
+## Iteration 8 — Git hardening, reading mode, minimap and indentation — 2026-09-04
+
+- Closed the four project-local `dead_code` warnings from the Iteration 7 native run by either consuming the file/revision scope fields in stale-result guards or removing the unused projection wrapper. The remaining `block 0.1.6` / `proc-macro-error2 2.0.1` future-incompat notices are transitive through the handbook-pinned GPUI 0.2.2 dependency graph and were not hidden by dependency churn.
+- Hardened Git UI state to the active `DocumentId + relative path + revision`: history results carry and validate the requested path, history UI stores its path scope, preview/restore validates the live path again, navigation invalidates in-flight generations, and file-only commit checks the saved revision before dispatch.
+- Added repository-level Git scope regressions and repeated the CLI safety spike: `git commit --only -- <active-file>` commits only that note while preserving unrelated staged changes, including the intent-to-add path used for an untracked active note. History remains `--follow -- <active-file>` and historical reads resolve only the requested blob path.
+- Git restore now closes the history popup only after a successful editor transaction and shows a transient corner notice containing the restored commit date/time. Merely selecting revisions keeps the history popup open. Historical mode is labeled `PREVIEW · <date>` and returning to current content remains explicit.
+- Moved Git history/Commit controls beside editor Back/Forward, moved the history popup under that control cluster, changed Commit/Initialize Git to transparent blue-outline treatment, and changed automatic commit subjects from `Update file`-style copy to the active filename.
+- Added a persisted global reading mode with a book SVG beside the editor title. Active reading mode uses the existing purple accent, suppresses source-marker reveal/caret/editing, and follows navigation across every note until toggled off.
+- Implemented the Iteration 7 minimap plan as a low-priority source-derived overview: a coalescing background worker samples at most 4096 rows, updates on an intentionally relaxed two-second cadence, never shapes tiny text or calls `measure_all()`, and paints bounded quads through GPUI Canvas. The editor reserves a configurable 64–120 px strip when visible; clicking/dragging the minimap maps source-line ratios back to the virtual list.
+- Added persisted Minimap Off/Auto/Always and width controls to Editor settings. Auto mode reserves space only for longer notes, while first load is immediate and subsequent edits keep the previous snapshot until a fresh revision arrives.
+- Completed the next handbook §19.6 editing slice: `Tab` indents selected logical lines (or inserts four spaces at the caret) and `Shift+Tab` removes one indentation level without normalizing existing tab bytes, with UTF-8/source-preservation regressions.
+- Expanded `scripts/source-audit.sh`; current source audit passes 245 checks before packaging. `Cargo.toml` and `Cargo.lock` remain unchanged. Native Rust/GPUI compile/test/clippy/runtime are not-run in the artifact sandbox because no Rust toolchain is installed.
+
 ## Iteration 7 — viewport stability, async highlighting/fonts and Git MVP — 2026-09-04
 
 - Preserved the editor's logical top-line anchor across local line-count changes instead of invalidating the whole virtual list. Enter/newline and other small edits now splice only the affected rows and re-apply the prior `ListOffset`, avoiding the whole-document jump seen during typing.

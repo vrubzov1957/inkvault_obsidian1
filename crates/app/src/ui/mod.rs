@@ -3,6 +3,7 @@ pub mod editor;
 pub mod editor_block;
 pub mod file_tree;
 pub mod icons;
+pub mod minimap;
 pub mod quick_open;
 pub mod search_panel;
 pub mod shell;

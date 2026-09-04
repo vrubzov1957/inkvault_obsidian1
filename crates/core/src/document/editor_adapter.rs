@@ -235,6 +235,104 @@ impl EditorAdapter {
         ))
     }
 
+    /// Indent every logical line touched by a non-empty selection, or insert four spaces at the
+    /// caret when no range is selected. Existing tab bytes are never normalized.
+    pub fn indent_selection_or_insert(&mut self) -> CoreResult<Option<EditOutcome>> {
+        let Some((a, b)) = self.selection().filter(|(a, b)| a != b) else {
+            return self.insert("    ").map(Some);
+        };
+        let source = self.source();
+        let start = a.0.min(b.0);
+        let end = a.0.max(b.0);
+        let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
+        let last_touched =
+            if end > start && source.as_bytes().get(end.saturating_sub(1)) == Some(&b'\n') {
+                end.saturating_sub(1)
+            } else {
+                end
+            };
+        let line_end = source[last_touched..]
+            .find('\n')
+            .map_or(source.len(), |index| last_touched + index);
+        let region = &source[line_start..line_end];
+        let mut replacement = String::with_capacity(region.len() + 16);
+        replacement.push_str("    ");
+        replacement.push_str(&region.replace('\n', "\n    "));
+        let outcome = self.replace(line_start..line_end, &replacement)?;
+        self.select(
+            SourceOffset(line_start),
+            SourceOffset(line_start + replacement.len()),
+        )?;
+        Ok(Some(outcome))
+    }
+
+    /// Remove one indentation level (one tab or up to four leading spaces) from the selected
+    /// logical lines, or from the current line when there is no selection.
+    pub fn unindent_selection_or_line(&mut self) -> CoreResult<Option<EditOutcome>> {
+        let source = self.source();
+        let selection = self.selection().filter(|(a, b)| a != b);
+        let (start, end, preserve_selection) = selection
+            .map(|(a, b)| (a.0.min(b.0), a.0.max(b.0), true))
+            .unwrap_or_else(|| {
+                let cursor = self.cursor.offset();
+                (cursor, cursor, false)
+            });
+        let line_start = source[..start].rfind('\n').map_or(0, |index| index + 1);
+        let last_touched = if preserve_selection
+            && end > start
+            && source.as_bytes().get(end.saturating_sub(1)) == Some(&b'\n')
+        {
+            end.saturating_sub(1)
+        } else {
+            end
+        };
+        let line_end = source[last_touched..]
+            .find('\n')
+            .map_or(source.len(), |index| last_touched + index);
+        let region = &source[line_start..line_end];
+        let mut replacement = String::with_capacity(region.len());
+        let mut changed = false;
+        let mut first_removed = 0usize;
+        for (index, line) in region.split('\n').enumerate() {
+            if index > 0 {
+                replacement.push('\n');
+            }
+            let remove = if line.starts_with('\t') {
+                1
+            } else {
+                line.as_bytes()
+                    .iter()
+                    .take(4)
+                    .take_while(|byte| **byte == b' ')
+                    .count()
+            };
+            if index == 0 {
+                first_removed = remove;
+            }
+            changed |= remove > 0;
+            replacement.push_str(&line[remove..]);
+        }
+        if !changed {
+            return Ok(None);
+        }
+        let old_cursor = self.cursor.offset();
+        let outcome = self.replace(line_start..line_end, &replacement)?;
+        if preserve_selection {
+            self.select(
+                SourceOffset(line_start),
+                SourceOffset(line_start + replacement.len()),
+            )?;
+        } else {
+            let relative = old_cursor.saturating_sub(line_start);
+            let adjusted = relative.saturating_sub(first_removed.min(relative));
+            self.set_cursor(
+                SourceOffset(line_start + adjusted.min(replacement.len())),
+                false,
+            )?;
+        }
+        Ok(Some(outcome))
+    }
+
     /// Toggle an inline Markdown wrapper around the selection, or insert a paired wrapper at the
     /// caret when there is no selection. This keeps all source edits in the editor adapter so the
     /// UI never mutates UTF-8 byte ranges directly.

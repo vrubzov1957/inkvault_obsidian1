@@ -127,3 +127,35 @@ fn replace_all_restore_is_a_single_undo_transaction() {
     assert!(editor.undo());
     assert_eq!(editor.source(), "current\ncontents");
 }
+
+#[test]
+fn tab_indents_selected_lines_as_one_transaction() {
+    let mut editor = EditorAdapter::new("alpha\nβeta\ngamma");
+    editor
+        .select(SourceOffset(1), SourceOffset("alpha\nβeta".len()))
+        .expect("selection");
+    assert!(
+        editor
+            .indent_selection_or_insert()
+            .expect("indent")
+            .is_some()
+    );
+    assert_eq!(editor.source(), "    alpha\n    βeta\ngamma");
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "alpha\nβeta\ngamma");
+}
+
+#[test]
+fn shift_tab_unindents_spaces_or_tab_without_normalizing_other_bytes() {
+    let mut editor = EditorAdapter::new("    alpha\n\tβeta\ngamma");
+    editor
+        .select(SourceOffset(0), SourceOffset("    alpha\n\tβeta".len()))
+        .expect("selection");
+    assert!(
+        editor
+            .unindent_selection_or_line()
+            .expect("unindent")
+            .is_some()
+    );
+    assert_eq!(editor.source(), "alpha\nβeta\ngamma");
+}

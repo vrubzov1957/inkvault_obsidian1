@@ -4,6 +4,7 @@ use crate::{
     commands::*,
     font_catalog::FontCatalogWorker,
     git::{GitRepoState, GitRequest, GitResult, GitWorker},
+    minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
         ActiveGitFileStatus, AppModel, EditorViewState, GitUiState, HistoricalPreview,
         PendingGitCommit, PendingSearchJump, SearchMode, SearchState, TabId, VaultModel,
@@ -25,9 +26,9 @@ use crate::{
             snippet_highlights,
         },
         shell::{
-            BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_INACTIVE,
-            BORDER, CODE, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED,
-            UI_FONT_FAMILY,
+            ACCENT, BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB,
+            BG_TAB_INACTIVE, BORDER, CODE, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT,
+            TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -51,8 +52,8 @@ use inkvault_core::{
         SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
     },
     session::{
-        AppSettings, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, VaultSession,
-        save_settings, save_vault_session,
+        AppSettings, MinimapMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+        VaultSession, save_settings, save_vault_session,
     },
     vault::{
         VaultDelta, VaultNodeKind, VaultWatcher, create_folder, create_note, full_reconcile,
@@ -81,6 +82,9 @@ const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
 const GIT_HISTORY_LIMIT: usize = 100;
+const MINIMAP_UPDATE_DELAY: Duration = Duration::from_secs(2);
+const MINIMAP_RETRY_DELAY: Duration = Duration::from_millis(120);
+const MINIMAP_AUTO_LINE_THRESHOLD: u32 = 200;
 
 // GPUI 0.2.2 maps `text_ellipsis()` to its truncating text-overflow path. On macOS
 // that path can leave a font run ending in the middle of a multi-byte UTF-8 codepoint
@@ -710,6 +714,13 @@ pub struct WorkspaceWindow {
     save_worker: SaveWorker,
     git_worker: GitWorker,
     git: GitUiState,
+    minimap_worker: MinimapWorker,
+    minimap_generation: u64,
+    minimap_observed_signature: Option<(DocumentId, Revision, usize)>,
+    minimap_dispatched_signature: Option<(DocumentId, Revision, usize)>,
+    minimap_dispatch_due: Option<Instant>,
+    minimap_snapshot: Option<Arc<MinimapSnapshot>>,
+    minimap_drag_active: bool,
     font_catalog: FontCatalogWorker,
     font_catalog_loading: bool,
     focus_handle: FocusHandle,
@@ -790,6 +801,7 @@ impl WorkspaceWindow {
         available_fonts.dedup();
         let font_catalog = FontCatalogWorker::spawn(available_fonts.clone());
         let git_worker = GitWorker::spawn(init.root.native.clone(), 32);
+        let minimap_worker = MinimapWorker::spawn(4);
         let mut git = GitUiState::default();
         let repo_generation = git.next_generation();
         git.repo_generation = repo_generation;
@@ -809,6 +821,13 @@ impl WorkspaceWindow {
             save_worker: SaveWorker::spawn(64),
             git_worker,
             git,
+            minimap_worker,
+            minimap_generation: 0,
+            minimap_observed_signature: None,
+            minimap_dispatched_signature: None,
+            minimap_dispatch_due: Some(Instant::now()),
+            minimap_snapshot: None,
+            minimap_drag_active: false,
             font_catalog,
             font_catalog_loading: true,
             focus_handle,
@@ -872,6 +891,9 @@ impl WorkspaceWindow {
             self.apply_git_result(result, cx);
             changed = true;
         }
+        while let Ok(result) = self.minimap_worker.results.try_recv() {
+            changed |= self.apply_minimap_result(result);
+        }
         if self.font_catalog_loading
             && let Ok(result) = self.font_catalog.results.try_recv()
         {
@@ -891,6 +913,7 @@ impl WorkspaceWindow {
         changed |= self.maybe_dispatch_search();
         changed |= self.maybe_dispatch_search_highlights();
         changed |= self.maybe_dispatch_git_status();
+        changed |= self.maybe_dispatch_minimap();
         changed |= self.capture_scroll_position_if_changed();
         changed |= self.maybe_persist_session();
         if (self.vault.active_document.is_some()
@@ -1277,6 +1300,7 @@ impl WorkspaceWindow {
         }
         self.capture_active_view_state();
         self.reset_git_view_for_navigation();
+        self.reset_minimap_for_navigation();
         match disposition {
             NavigationDisposition::CurrentTab => {
                 self.vault.navigate_active(file_id);
@@ -1311,6 +1335,7 @@ impl WorkspaceWindow {
         self.capture_active_view_state();
         self.search.pending_jump = None;
         self.reset_git_view_for_navigation();
+        self.reset_minimap_for_navigation();
         if !self.vault.activate_tab(tab_id) {
             return;
         }
@@ -1329,6 +1354,7 @@ impl WorkspaceWindow {
         self.capture_active_view_state();
         self.search.pending_jump = None;
         self.reset_git_view_for_navigation();
+        self.reset_minimap_for_navigation();
         let target = if back {
             self.vault.go_back()
         } else {
@@ -1525,7 +1551,7 @@ impl WorkspaceWindow {
             }
         }
         self.mouse_selection_anchor = Some(anchor);
-        if self.editor.reveal_line != line {
+        if !self.app.settings.reading_mode && self.editor.reveal_line != line {
             self.editor.reveal_line = line;
             self.editor.invalidate_projection();
         }
@@ -1562,7 +1588,7 @@ impl WorkspaceWindow {
                 let _ = document.editor.select_word_at(safe);
             }
         }
-        if self.editor.reveal_line != line {
+        if !self.app.settings.reading_mode && self.editor.reveal_line != line {
             self.editor.reveal_line = line;
             self.editor.invalidate_projection();
         }
@@ -1583,7 +1609,7 @@ impl WorkspaceWindow {
             let safe = SourceOffset(offset.0.min(document.editor.len()));
             let _ = document.editor.select(anchor, safe);
         }
-        if self.editor.reveal_line != line {
+        if !self.app.settings.reading_mode && self.editor.reveal_line != line {
             self.editor.reveal_line = line;
             self.editor.invalidate_projection();
         }
@@ -1631,7 +1657,7 @@ impl WorkspaceWindow {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
-        if self.editor_is_historical_preview() {
+        if self.editor_is_read_only() {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -1644,7 +1670,23 @@ impl WorkspaceWindow {
                 "backspace" => document.editor.backspace().ok().flatten().is_some(),
                 "delete" => document.editor.delete_forward().ok().flatten().is_some(),
                 "enter" => document.editor.insert_markdown_newline().is_ok(),
-                "tab" => document.editor.insert("    ").is_ok(),
+                "tab" => {
+                    if event.keystroke.modifiers.shift {
+                        document
+                            .editor
+                            .unindent_selection_or_line()
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    } else {
+                        document
+                            .editor
+                            .indent_selection_or_insert()
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    }
+                }
                 "left" => {
                     moved = document
                         .editor
@@ -2390,11 +2432,275 @@ impl WorkspaceWindow {
         changed
     }
 
-    fn editor_is_historical_preview(&self) -> bool {
-        self.git
-            .preview
+    fn toggle_reading_mode(&mut self, cx: &mut Context<Self>) {
+        self.app.settings.reading_mode = !self.app.settings.reading_mode;
+        self.mouse_selection_anchor = None;
+        self.editor.invalidate_projection();
+        self.editor_list_document = None;
+        self.persist_app_settings();
+        self.show_notice(if self.app.settings.reading_mode {
+            "Reading mode enabled"
+        } else {
+            "Reading mode disabled"
+        });
+        cx.notify();
+    }
+
+    fn editor_is_read_only(&self) -> bool {
+        self.editor_is_historical_preview() || self.app.settings.reading_mode
+    }
+
+    fn reset_minimap_for_navigation(&mut self) {
+        self.minimap_generation = self.minimap_generation.wrapping_add(1).max(1);
+        self.minimap_observed_signature = None;
+        self.minimap_dispatched_signature = None;
+        self.minimap_snapshot = None;
+        self.minimap_drag_active = false;
+        self.minimap_dispatch_due =
+            (!matches!(self.app.settings.minimap_mode, MinimapMode::Off)).then(Instant::now);
+    }
+
+    fn apply_minimap_result(&mut self, result: crate::minimap::MinimapResult) -> bool {
+        if result.generation != self.minimap_generation
+            || matches!(self.app.settings.minimap_mode, MinimapMode::Off)
+            || self.editor_is_historical_preview()
+        {
+            return false;
+        }
+        let snapshot = result.snapshot;
+        let current_matches =
+            self.vault
+                .documents
+                .get(&snapshot.document_id)
+                .is_some_and(|document| {
+                    self.vault.active_document == Some(snapshot.document_id)
+                        && document.editor.revision() == snapshot.revision
+                        && self.app.settings.minimap_max_columns
+                            == usize::from(snapshot.max_columns)
+                });
+        if !current_matches {
+            return false;
+        }
+        self.minimap_snapshot = Some(snapshot);
+        true
+    }
+
+    fn maybe_dispatch_minimap(&mut self) -> bool {
+        if matches!(self.app.settings.minimap_mode, MinimapMode::Off)
+            || self.editor_is_historical_preview()
+        {
+            let changed = self.minimap_snapshot.take().is_some()
+                || self.minimap_dispatch_due.take().is_some()
+                || self.minimap_observed_signature.take().is_some()
+                || self.minimap_dispatched_signature.take().is_some();
+            return changed;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return self.minimap_snapshot.take().is_some();
+        };
+        let Some(revision) = self
+            .vault
+            .documents
+            .get(&document_id)
+            .map(|document| document.editor.revision())
+        else {
+            return false;
+        };
+        let signature = (document_id, revision, self.app.settings.minimap_max_columns);
+        if self.minimap_observed_signature != Some(signature) {
+            let document_changed = self
+                .minimap_observed_signature
+                .is_none_or(|(observed_document, _, _)| observed_document != document_id);
+            self.minimap_observed_signature = Some(signature);
+            if document_changed {
+                self.minimap_snapshot = None;
+                self.minimap_dispatch_due = Some(Instant::now());
+            } else if self.minimap_dispatch_due.is_none() {
+                self.minimap_dispatch_due = Some(Instant::now() + MINIMAP_UPDATE_DELAY);
+            }
+        }
+        let Some(due) = self.minimap_dispatch_due else {
+            return false;
+        };
+        if Instant::now() < due {
+            return false;
+        }
+        if self.minimap_dispatched_signature == Some(signature) {
+            self.minimap_dispatch_due = None;
+            return false;
+        }
+
+        let Some(source) = self.vault.documents.get(&document_id).and_then(|document| {
+            (document.editor.revision() == signature.1)
+                .then(|| Arc::<str>::from(document.editor.source()))
+        }) else {
+            self.minimap_dispatch_due = Some(Instant::now() + MINIMAP_RETRY_DELAY);
+            return false;
+        };
+        let generation = self.minimap_generation.wrapping_add(1).max(1);
+        let request = MinimapRequest {
+            generation,
+            document_id,
+            revision: signature.1,
+            source,
+            max_columns: signature.2,
+        };
+        if self.minimap_worker.requests.try_send(request).is_ok() {
+            self.minimap_generation = generation;
+            self.minimap_dispatched_signature = Some(signature);
+            self.minimap_dispatch_due = None;
+            true
+        } else {
+            self.minimap_dispatch_due = Some(Instant::now() + MINIMAP_RETRY_DELAY);
+            false
+        }
+    }
+
+    fn minimap_should_reserve(&self) -> bool {
+        if self.editor_is_historical_preview() {
+            return false;
+        }
+        match self.app.settings.minimap_mode {
+            MinimapMode::Off => false,
+            MinimapMode::Always => self.vault.active_document.is_some(),
+            MinimapMode::Auto => self
+                .minimap_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.source_line_count > MINIMAP_AUTO_LINE_THRESHOLD),
+        }
+    }
+
+    fn minimap_viewport_ratios(&self, map: &DisplayMap) -> (f32, f32) {
+        let total_lines = self
+            .minimap_snapshot
             .as_ref()
-            .is_some_and(|preview| self.vault.active_document == Some(preview.document_id))
+            .map_or_else(
+                || map.blocks.last().map_or(1, |block| block.line_index + 1),
+                |snapshot| snapshot.source_line_count.max(1) as usize,
+            )
+            .max(1);
+        if map.blocks.is_empty() {
+            return (0.0, 1.0);
+        }
+        let top_index = self
+            .editor_list
+            .logical_scroll_top()
+            .item_ix
+            .min(map.blocks.len().saturating_sub(1));
+        let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
+        let visible = self
+            .editor_scroll_visible_items(viewport_height, top_index, map.blocks.len())
+            .max(1);
+        let bottom_index = top_index
+            .saturating_add(visible.saturating_sub(1))
+            .min(map.blocks.len().saturating_sub(1));
+        let top_line = map.blocks[top_index]
+            .line_index
+            .min(total_lines.saturating_sub(1));
+        let bottom_line = map.blocks[bottom_index]
+            .line_index
+            .saturating_add(1)
+            .min(total_lines);
+        (
+            top_line as f32 / total_lines as f32,
+            (bottom_line as f32 / total_lines as f32).clamp(0.0, 1.0),
+        )
+    }
+
+    fn scroll_editor_to_minimap_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        if self.editor_is_historical_preview() {
+            return;
+        }
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        let revision = document.editor.revision();
+        let reveal_line = if self.app.settings.reading_mode {
+            usize::MAX
+        } else {
+            self.editor.reveal_line
+        };
+        let map = self
+            .editor
+            .projection_with_reveal(document_id, revision, &source, reveal_line);
+        if map.blocks.is_empty() {
+            return;
+        }
+        self.sync_editor_list(document_id, revision, map.blocks.len());
+        let total_lines = self
+            .minimap_snapshot
+            .as_ref()
+            .map_or_else(
+                || source.bytes().filter(|byte| *byte == b'\n').count() + 1,
+                |snapshot| snapshot.source_line_count.max(1) as usize,
+            )
+            .max(1);
+        let target_line =
+            ((total_lines.saturating_sub(1) as f32) * ratio.clamp(0.0, 1.0)).round() as usize;
+        let item_ix = map
+            .blocks
+            .partition_point(|block| block.line_index < target_line)
+            .min(map.blocks.len().saturating_sub(1));
+        self.editor_list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: px(0.0),
+        });
+        self.editor.top_visible_line = item_ix;
+        self.editor.scrolled_from_top = item_ix > 0;
+        cx.notify();
+    }
+
+    fn begin_minimap_drag(&mut self, pointer_y: f32, cx: &mut Context<Self>) {
+        if !self.minimap_should_reserve() {
+            return;
+        }
+        self.minimap_drag_active = true;
+        self.editor_list.scrollbar_drag_started();
+        self.update_minimap_pointer(pointer_y, cx);
+    }
+
+    fn update_minimap_pointer(&mut self, pointer_y: f32, cx: &mut Context<Self>) {
+        let bounds = self.editor_list.viewport_bounds();
+        let height = f32::from(bounds.size.height);
+        if height <= 1.0 {
+            return;
+        }
+        let ratio = ((pointer_y - f32::from(bounds.origin.y)) / height).clamp(0.0, 1.0);
+        self.scroll_editor_to_minimap_ratio(ratio, cx);
+    }
+
+    fn update_minimap_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.minimap_drag_active {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_minimap_drag(cx);
+            return;
+        }
+        self.update_minimap_pointer(f32::from(event.position.y), cx);
+    }
+
+    fn end_minimap_drag(&mut self, cx: &mut Context<Self>) {
+        if self.minimap_drag_active {
+            self.minimap_drag_active = false;
+            self.editor_list.scrollbar_drag_ended();
+            cx.notify();
+        }
+    }
+
+    fn editor_is_historical_preview(&self) -> bool {
+        self.git.preview.as_ref().is_some_and(|preview| {
+            self.vault.active_document == Some(preview.document_id)
+                && self
+                    .vault
+                    .documents
+                    .get(&preview.document_id)
+                    .is_some_and(|document| document.relative_path.0.as_str() == preview.path)
+        })
     }
 
     fn close_git_preview(&mut self) -> bool {
@@ -2402,6 +2708,8 @@ impl WorkspaceWindow {
             || self.git.preview_loading_oid.take().is_some()
             || self.git.restore_after_preview.take().is_some();
         if changed {
+            let generation = self.git.next_generation();
+            self.git.preview_generation = generation;
             self.editor.invalidate_projection();
             self.editor_list_document = None;
             self.mouse_selection_anchor = None;
@@ -2414,6 +2722,10 @@ impl WorkspaceWindow {
 
     fn reset_git_view_for_navigation(&mut self) {
         self.close_git_preview();
+        let generation = self.git.next_generation();
+        self.git.status_generation = generation;
+        self.git.history_generation = generation;
+        self.git.preview_generation = generation;
         self.git.active_status = None;
         self.git.last_status_signature = None;
         self.git.status_refresh_due =
@@ -2421,7 +2733,11 @@ impl WorkspaceWindow {
         self.git.history_open = false;
         self.git.history_loading = false;
         self.git.history_for_document = None;
+        self.git.history_for_path = None;
         self.git.history_entries = Arc::from([]);
+        self.git.preview_loading_oid = None;
+        self.git.restore_after_preview = None;
+        self.git.live_top_line_before_preview = None;
     }
 
     fn schedule_git_status_refresh(&mut self) {
@@ -2590,12 +2906,16 @@ impl WorkspaceWindow {
             GitResult::History {
                 generation,
                 document_id,
-                path: _,
+                path,
                 entries,
             } => {
-                if generation != self.git.history_generation
-                    || self.vault.active_document != Some(document_id)
-                {
+                let current_matches = self.vault.active_document == Some(document_id)
+                    && self
+                        .vault
+                        .documents
+                        .get(&document_id)
+                        .is_some_and(|document| document.relative_path.0.as_str() == path);
+                if generation != self.git.history_generation || !current_matches {
                     return;
                 }
                 self.git.history_loading = false;
@@ -2604,6 +2924,7 @@ impl WorkspaceWindow {
                         self.git.error = None;
                         self.git.history_entries = entries.into();
                         self.git.history_for_document = Some(document_id);
+                        self.git.history_for_path = Some(path);
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
@@ -2618,9 +2939,13 @@ impl WorkspaceWindow {
                 commit_oid,
                 source,
             } => {
-                if generation != self.git.preview_generation
-                    || self.vault.active_document != Some(document_id)
-                {
+                let current_matches = self.vault.active_document == Some(document_id)
+                    && self
+                        .vault
+                        .documents
+                        .get(&document_id)
+                        .is_some_and(|document| document.relative_path.0.as_str() == path);
+                if generation != self.git.preview_generation || !current_matches {
                     return;
                 }
                 self.git.preview_loading_oid = None;
@@ -2628,10 +2953,17 @@ impl WorkspaceWindow {
                     Ok(source) => {
                         let restore_now =
                             self.git.restore_after_preview.as_deref() == Some(commit_oid.as_str());
+                        let committed_at = self
+                            .git
+                            .history_entries
+                            .iter()
+                            .find(|entry| entry.oid == commit_oid)
+                            .map(|entry| entry.committed_at.clone());
                         self.git.preview = Some(HistoricalPreview {
                             document_id,
                             path,
                             commit_oid: commit_oid.clone(),
+                            committed_at,
                             source: Arc::<str>::from(source),
                         });
                         self.editor.invalidate_projection();
@@ -2687,7 +3019,7 @@ impl WorkspaceWindow {
             document_id: pending.document_id,
             path: pending.path.clone(),
             expected_revision: pending.expected_revision,
-            message: format!("Update {file_name}"),
+            message: file_name.to_owned(),
         };
         if self.git_worker.requests.try_send(request).is_ok() {
             self.git.operation_generation = generation;
@@ -2714,11 +3046,12 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
-        let status_changed = self
-            .git
-            .active_status
-            .as_ref()
-            .is_some_and(|active| active.document_id == document_id && active.status.changed);
+        let status_changed = self.git.active_status.as_ref().is_some_and(|active| {
+            active.document_id == document_id
+                && active.path == document.relative_path.0.as_str()
+                && active.document_revision == document.editor.revision()
+                && active.status.changed
+        });
         if !status_changed && matches!(document.disk.save_state, SaveState::Clean) {
             self.show_notice("No Git changes for the active note");
             cx.notify();
@@ -2766,7 +3099,8 @@ impl WorkspaceWindow {
             .documents
             .get(&document_id)
             .is_some_and(|document| {
-                document.editor.revision() == pending.expected_revision
+                document.relative_path.0.as_str() == pending.path
+                    && document.editor.revision() == pending.expected_revision
                     && matches!(document.disk.save_state, SaveState::Clean)
             });
         if ready {
@@ -2788,16 +3122,19 @@ impl WorkspaceWindow {
             return;
         };
         let generation = self.git.next_generation();
+        let path = document.relative_path.0.to_string();
         let request = GitRequest::HistoryFile {
             generation,
             document_id,
-            path: document.relative_path.0.to_string(),
+            path: path.clone(),
             limit: GIT_HISTORY_LIMIT,
         };
         if self.git_worker.requests.try_send(request).is_ok() {
             self.git.history_generation = generation;
             self.git.history_loading = true;
             self.git.history_for_document = Some(document_id);
+            self.git.history_for_path = Some(path);
+            self.git.history_entries = Arc::from([]);
         } else {
             self.git.history_loading = false;
             self.app.status_message =
@@ -2839,7 +3176,9 @@ impl WorkspaceWindow {
         }
         if restore_after_load
             && self.git.preview.as_ref().is_some_and(|preview| {
-                preview.document_id == document_id && preview.commit_oid == commit_oid
+                preview.document_id == document_id
+                    && preview.path == document.relative_path.0.as_str()
+                    && preview.commit_oid == commit_oid
             })
         {
             self.restore_git_preview(cx);
@@ -2867,9 +3206,20 @@ impl WorkspaceWindow {
         let Some(preview) = self.git.preview.take() else {
             return;
         };
-        if self.vault.active_document != Some(preview.document_id) {
+        let current_matches = self.vault.active_document == Some(preview.document_id)
+            && self
+                .vault
+                .documents
+                .get(&preview.document_id)
+                .is_some_and(|document| document.relative_path.0.as_str() == preview.path);
+        if !current_matches {
             return;
         }
+        let restored_at = preview
+            .committed_at
+            .as_deref()
+            .map(git_history_date_label)
+            .unwrap_or_else(|| "unknown date".to_owned());
         let Some(document) = self.vault.documents.get_mut(&preview.document_id) else {
             return;
         };
@@ -2887,7 +3237,17 @@ impl WorkspaceWindow {
                 self.sync_reveal_to_active_cursor();
                 self.git.last_status_signature = None;
                 self.git.active_status = None;
-                self.show_notice("Historical content restored locally; not committed");
+                self.git.history_open = false;
+                self.git.history_loading = false;
+                self.git.history_for_document = None;
+                self.git.history_for_path = None;
+                self.git.preview_loading_oid = None;
+                self.git.restore_after_preview = None;
+                let generation = self.git.next_generation();
+                self.git.preview_generation = generation;
+                self.show_notice(format!(
+                    "Restored Git version from {restored_at}; not committed"
+                ));
             }
             Err(error) => {
                 self.git.preview = Some(preview);
@@ -3672,7 +4032,7 @@ impl WorkspaceWindow {
             && !self.settings_open
             && self.search.mode != SearchMode::QuickOpen
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
-            && !self.editor_is_historical_preview()
+            && !self.editor_is_read_only()
     }
 
     fn apply_markdown_wrap(&mut self, marker: &str, cx: &mut Context<Self>) {
@@ -3786,7 +4146,7 @@ impl WorkspaceWindow {
     }
 
     fn cut_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.editor_is_historical_preview() {
+        if self.editor_is_read_only() {
             return false;
         }
         let Some(id) = self.vault.active_document else {
@@ -3812,7 +4172,7 @@ impl WorkspaceWindow {
     }
 
     fn paste_editor_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.editor_is_historical_preview() {
+        if self.editor_is_read_only() {
             return false;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
@@ -3872,7 +4232,7 @@ impl WorkspaceWindow {
         }
     }
     fn edit_history(&mut self, undo: bool) {
-        if self.editor_is_historical_preview() {
+        if self.editor_is_read_only() {
             return;
         }
         let Some(id) = self.vault.active_document else {
@@ -4451,13 +4811,15 @@ impl WorkspaceWindow {
                     .h(px(28.0))
                     .px_3()
                     .rounded_md()
-                    .bg(LINK)
-                    .text_color(TEXT)
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(LINK)
+                    .text_color(LINK)
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|style| style.bg(BG_SELECTED))
+                    .hover(|style| style.bg(BG_HOVER))
                     .on_click(cx.listener(|this, _, _, cx| this.initialize_git_repo(cx)))
                     .child(if self.git.operation_in_flight {
                         "Initializing…"
@@ -5173,7 +5535,7 @@ impl WorkspaceWindow {
             .justify_between()
             .child(
                 div()
-                    .w(px(68.0))
+                    .min_w(px(68.0))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -5191,20 +5553,15 @@ impl WorkspaceWindow {
                         self.vault.can_go_forward(),
                         false,
                         cx,
-                    )),
+                    ))
+                    .child(self.render_git_navigation_controls(cx)),
             )
             .child(title)
-            .child(self.render_git_header_controls(cx))
+            .child(self.render_reading_mode_control(cx))
     }
 
-    fn render_git_header_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut controls = div()
-            .min_w(px(68.0))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_1();
+    fn render_git_navigation_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut controls = div().flex_none().flex().items_center().gap_1();
         if !matches!(self.git.repo_state, GitRepoState::Ready)
             || self.vault.active_document.is_none()
         {
@@ -5212,6 +5569,13 @@ impl WorkspaceWindow {
         }
 
         if self.editor_is_historical_preview() {
+            let preview_label = self
+                .git
+                .preview
+                .as_ref()
+                .and_then(|preview| preview.committed_at.as_deref())
+                .map(git_history_date_label)
+                .map_or_else(|| "PREVIEW".to_owned(), |date| format!("PREVIEW · {date}"));
             controls = controls
                 .child(
                     div()
@@ -5223,7 +5587,7 @@ impl WorkspaceWindow {
                         .items_center()
                         .text_size(ui_text_px(&self.app.settings, 9.5))
                         .text_color(TEXT_MUTED)
-                        .child("READ ONLY"),
+                        .child(preview_label),
                 )
                 .child(
                     div()
@@ -5262,7 +5626,16 @@ impl WorkspaceWindow {
         );
 
         let changed = self.git.active_status.as_ref().is_some_and(|active| {
-            self.vault.active_document == Some(active.document_id) && active.status.changed
+            self.vault.active_document == Some(active.document_id)
+                && self
+                    .vault
+                    .documents
+                    .get(&active.document_id)
+                    .is_some_and(|document| {
+                        document.relative_path.0.as_str() == active.path
+                            && document.editor.revision() == active.document_revision
+                    })
+                && active.status.changed
         });
         if changed && !self.editor_is_historical_preview() {
             controls = controls.child(
@@ -5271,10 +5644,12 @@ impl WorkspaceWindow {
                     .h(px(28.0))
                     .px_3()
                     .rounded_md()
-                    .bg(LINK)
-                    .text_color(TEXT)
+                    .bg(BG_ROOT)
+                    .border_1()
+                    .border_color(LINK)
+                    .text_color(LINK)
                     .cursor_pointer()
-                    .hover(|style| style.bg(gpui::rgb(0x2e7fd8)))
+                    .hover(|style| style.bg(BG_HOVER))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -5290,6 +5665,27 @@ impl WorkspaceWindow {
         controls
     }
 
+    fn render_reading_mode_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let active = self.app.settings.reading_mode;
+        div()
+            .w(px(36.0))
+            .h(px(30.0))
+            .flex_none()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .id("reading-mode-control")
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_reading_mode(cx)))
+            .child(icons::icon(
+                icons::BOOK_OPEN,
+                16.0,
+                if active { ACCENT } else { TEXT_MUTED },
+            ))
+    }
+
     fn render_git_history_popup(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         if !self.git.history_open || !matches!(self.git.repo_state, GitRepoState::Ready) {
             return div().id("git-history-popup-empty");
@@ -5300,7 +5696,17 @@ impl WorkspaceWindow {
             .min_h(px(0.0))
             .overflow_y_scroll()
             .py_1();
-        if self.git.history_loading {
+        let active_history_path = self.vault.active_document.and_then(|document_id| {
+            self.vault
+                .documents
+                .get(&document_id)
+                .map(|document| (document_id, document.relative_path.0.as_str()))
+        });
+        let history_scope_matches = active_history_path.is_some_and(|(document_id, path)| {
+            self.git.history_for_document == Some(document_id)
+                && self.git.history_for_path.as_deref() == Some(path)
+        });
+        if self.git.history_loading && history_scope_matches {
             rows = rows.child(
                 div()
                     .px_3()
@@ -5308,6 +5714,15 @@ impl WorkspaceWindow {
                     .text_size(ui_text_px(&self.app.settings, 11.5))
                     .text_color(TEXT_MUTED)
                     .child("Loading Git history…"),
+            );
+        } else if !history_scope_matches {
+            rows = rows.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                    .text_color(TEXT_MUTED)
+                    .child("History scope changed; reopen Git history for this note."),
             );
         } else if self.git.history_entries.is_empty() {
             rows = rows.child(
@@ -5325,6 +5740,7 @@ impl WorkspaceWindow {
                 let selected = self.git.preview.as_ref().is_some_and(|preview| {
                     preview.commit_oid == entry.oid
                         && Some(preview.document_id) == self.vault.active_document
+                        && active_history_path.is_some_and(|(_, path)| path == preview.path)
                 });
                 let loading = self.git.preview_loading_oid.as_deref() == Some(entry.oid.as_str());
                 let stats = if entry.binary {
@@ -5403,11 +5819,18 @@ impl WorkspaceWindow {
             }
         }
 
+        let editor_left = RAIL_WIDTH
+            + if self.app.sidebar_visible {
+                self.app.settings.sidebar_width
+            } else {
+                0.0
+            };
+
         div()
             .id("git-history-popup")
             .absolute()
             .top(px(92.0))
-            .right(px(16.0))
+            .left(px(editor_left + 76.0))
             .w(px(410.0))
             .h(px(430.0))
             .rounded_xl()
@@ -5622,35 +6045,38 @@ impl WorkspaceWindow {
             .git
             .preview
             .as_ref()
-            .filter(|preview| preview.document_id == document_id)
+            .filter(|preview| {
+                preview.document_id == document_id
+                    && document.relative_path.0.as_str() == preview.path
+            })
             .cloned();
-        let (source, revision, caret, selection, conflict, reveal_line) =
-            if let Some(preview) = historical {
-                (
-                    preview.source.to_string(),
-                    Revision(u64::MAX),
-                    None,
-                    None,
-                    false,
-                    usize::MAX,
-                )
+        let historical_preview = historical.is_some();
+        let (source, revision, caret, selection, conflict, reveal_line) = if let Some(preview) =
+            historical
+        {
+            (
+                preview.source.to_string(),
+                Revision(u64::MAX),
+                None,
+                None,
+                false,
+                usize::MAX,
+            )
+        } else {
+            let source = document.editor.source();
+            let revision = document.editor.revision();
+            let caret = (!self.app.settings.reading_mode).then(|| document.editor.cursor_offset());
+            let selection = document.editor.selection().and_then(|(a, b)| {
+                (a != b).then_some(SourceOffset(a.0.min(b.0))..SourceOffset(a.0.max(b.0)))
+            });
+            let conflict = matches!(document.disk.save_state, SaveState::Conflict { .. });
+            let reveal_line = if self.app.settings.reading_mode {
+                usize::MAX
             } else {
-                let source = document.editor.source();
-                let revision = document.editor.revision();
-                let caret = Some(document.editor.cursor_offset());
-                let selection = document.editor.selection().and_then(|(a, b)| {
-                    (a != b).then_some(SourceOffset(a.0.min(b.0))..SourceOffset(a.0.max(b.0)))
-                });
-                let conflict = matches!(document.disk.save_state, SaveState::Conflict { .. });
-                (
-                    source,
-                    revision,
-                    caret,
-                    selection,
-                    conflict,
-                    self.editor.reveal_line,
-                )
+                self.editor.reveal_line
             };
+            (source, revision, caret, selection, conflict, reveal_line)
+        };
         let map = self
             .editor
             .projection_with_reveal(document_id, revision, &source, reveal_line);
@@ -5674,6 +6100,15 @@ impl WorkspaceWindow {
         let weak = cx.weak_entity();
         let editor_scroll_weak = weak.clone();
         let focus_handle = self.focus_handle.clone();
+        let minimap_visible = self.minimap_should_reserve();
+        let minimap_snapshot = minimap_visible
+            .then(|| self.minimap_snapshot.clone())
+            .flatten();
+        let (minimap_viewport_start, minimap_viewport_end) = if minimap_visible {
+            self.minimap_viewport_ratios(&map)
+        } else {
+            (0.0, 1.0)
+        };
         let map_for_list = map.clone();
         let source_for_list = Arc::new(source);
         let block_count = map.blocks.len();
@@ -5736,6 +6171,9 @@ impl WorkspaceWindow {
                             event.position,
                         );
                         let _ = down_weak.update(app, |this, cx| {
+                            if historical_preview {
+                                return;
+                            }
                             if this.rename_edit.is_some() && !this.commit_rename() {
                                 cx.notify();
                                 return;
@@ -5760,6 +6198,9 @@ impl WorkspaceWindow {
                         event.position,
                     );
                     let _ = move_weak.update(app, |this, cx| {
+                        if historical_preview {
+                            return;
+                        }
                         this.extend_editor_selection(line_index, offset);
                         cx.notify();
                     });
@@ -5791,13 +6232,41 @@ impl WorkspaceWindow {
         });
 
         let editor_scrollbar = self.render_scrollbar(ScrollbarKind::Editor, cx);
+        let minimap_panel = minimap_visible.then(|| {
+            div()
+                .id("editor-minimap")
+                .relative()
+                .w(px(self.app.settings.minimap_width))
+                .h_full()
+                .mr(px(SCROLLBAR_WIDTH + SCROLLBAR_INSET + 2.0))
+                .flex_none()
+                .overflow_hidden()
+                .bg(BG_TAB)
+                .border_l_1()
+                .border_color(BORDER)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.begin_minimap_drag(f32::from(event.position.y), cx);
+                    }),
+                )
+                .when_some(minimap_snapshot, |panel, snapshot| {
+                    panel.child(crate::ui::minimap::render(
+                        snapshot,
+                        minimap_viewport_start,
+                        minimap_viewport_end,
+                    ))
+                })
+        });
+        let editor_read_only = self.editor_is_read_only();
         let mut body = div()
             .relative()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
             .bg(BG_ROOT)
-            .cursor(CursorStyle::IBeam)
+            .when(!editor_read_only, |body| body.cursor(CursorStyle::IBeam))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -5811,21 +6280,35 @@ impl WorkspaceWindow {
             )
             .child(
                 div()
-                    .id("editor-scroll-surface")
+                    .id("editor-content-row")
                     .size_full()
-                    .on_scroll_wheel(move |_, _, app| {
-                        let _ = editor_scroll_weak.update(app, |_, cx| cx.notify());
-                    })
-                    .child(editor_list.w_full().h_full()),
+                    .flex()
+                    .child(
+                        div()
+                            .id("editor-scroll-surface")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .on_scroll_wheel(move |_, _, app| {
+                                let _ = editor_scroll_weak.update(app, |_, cx| cx.notify());
+                            })
+                            .child(editor_list.w_full().h_full()),
+                    )
+                    .when_some(minimap_panel, |row, panel| row.child(panel)),
             )
             .child(editor_scrollbar);
         if self.editor.scrolled_from_top {
+            let scroll_top_right = if minimap_visible {
+                self.app.settings.minimap_width + SCROLLBAR_WIDTH + SCROLLBAR_INSET + 12.0
+            } else {
+                16.0
+            };
             body = body.child(
                 div()
                     .id("editor-scroll-top")
                     .absolute()
                     .top(px(14.0))
-                    .right(px(16.0))
+                    .right(px(scroll_top_right))
                     .size(px(34.0))
                     .rounded_md()
                     .bg(BG_TAB)
@@ -6834,6 +7317,13 @@ impl WorkspaceWindow {
             }
             SettingsSection::Editor => {
                 let font_label = format!("{:.0} px", self.app.settings.font_size);
+                let minimap_width_label = format!("{:.0} px", self.app.settings.minimap_width);
+                let minimap_mode_label = self.app.settings.minimap_mode.label();
+                let reading_label = if self.app.settings.reading_mode {
+                    "On"
+                } else {
+                    "Off"
+                };
                 let editor_font_button = self.settings_font_button(FontSettingTarget::Editor, cx);
                 content = content.child(
                     div()
@@ -6885,6 +7375,83 @@ impl WorkspaceWindow {
                                         "settings-font-larger",
                                         cx.listener(|this, _, _, cx| {
                                             this.adjust_font_size(FontSettingTarget::Editor, 1.0, cx);
+                                        }),
+                                    )),
+                            ),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Reading mode",
+                                "Global rendered-reading mode. The toolbar book button toggles the same persisted setting for every note.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                reading_label,
+                                "settings-reading-mode",
+                                cx.listener(|this, _, _, cx| this.toggle_reading_mode(cx)),
+                            )),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Minimap",
+                                "Off, automatic for longer notes, or always visible. Snapshots are prepared asynchronously and typing never waits for them.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                minimap_mode_label,
+                                "settings-minimap-mode",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.minimap_mode = this.app.settings.minimap_mode.next();
+                                    this.reset_minimap_for_navigation();
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(px(1.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Minimap width",
+                                "Reserve a narrow right-hand strip for the document overview when the minimap is visible.",
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Self::settings_button(
+                                        &self.app.settings,
+                                        "−",
+                                        "settings-minimap-narrower",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app.settings.minimap_width =
+                                                (this.app.settings.minimap_width - 8.0).clamp(64.0, 120.0);
+                                            this.persist_app_settings();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(56.0))
+                                            .text_center()
+                                            .text_size(ui_text_px(&self.app.settings, 11.5))
+                                            .text_color(TEXT_MUTED)
+                                            .child(minimap_width_label),
+                                    )
+                                    .child(Self::settings_button(
+                                        &self.app.settings,
+                                        "+",
+                                        "settings-minimap-wider",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.app.settings.minimap_width =
+                                                (this.app.settings.minimap_width + 8.0).clamp(64.0, 120.0);
+                                            this.persist_app_settings();
+                                            cx.notify();
                                         }),
                                     )),
                             ),
@@ -7327,12 +7894,14 @@ impl Render for WorkspaceWindow {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 this.update_scrollbar_drag(event, cx);
                 this.update_sidebar_resize(event, cx);
+                this.update_minimap_drag(event, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.end_scrollbar_drag(cx);
                     this.end_sidebar_resize(cx);
+                    this.end_minimap_drag(cx);
                 }),
             )
             .on_mouse_up_out(
@@ -7340,6 +7909,7 @@ impl Render for WorkspaceWindow {
                 cx.listener(|this, _, _, cx| {
                     this.end_scrollbar_drag(cx);
                     this.end_sidebar_resize(cx);
+                    this.end_minimap_drag(cx);
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
