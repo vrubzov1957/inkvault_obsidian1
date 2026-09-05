@@ -209,6 +209,20 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
     }
 }
 
+
+#[must_use]
+pub fn indent_guide_count(text: &str) -> usize {
+    let mut columns = 0usize;
+    for ch in text.chars() {
+        match ch {
+            ' ' => columns += 1,
+            '\t' => columns += 4 - (columns % 4),
+            _ => break,
+        }
+    }
+    columns / 4
+}
+
 #[must_use]
 pub fn hanging_prefix_byte(block: &VisualBlock) -> Option<usize> {
     block
@@ -216,7 +230,8 @@ pub fn hanging_prefix_byte(block: &VisualBlock) -> Option<usize> {
         .and_then(|content_start| source_to_visible_byte(block, content_start))
 }
 
-fn source_to_visible_byte(block: &VisualBlock, target: SourceOffset) -> Option<usize> {
+#[must_use]
+pub fn source_to_visible_byte(block: &VisualBlock, target: SourceOffset) -> Option<usize> {
     if target.0 < block.source.start.0 || target.0 > block.source.end.0 {
         return None;
     }
@@ -568,4 +583,13 @@ mod tests {
             range == &(6..11) && style.background_color == Some(Hsla::from(BG_SELECTED))
         }));
     }
+
+    #[test]
+    fn indent_guides_follow_four_column_stops() {
+        assert_eq!(indent_guide_count("body"), 0);
+        assert_eq!(indent_guide_count("    child"), 1);
+        assert_eq!(indent_guide_count("        grandchild"), 2);
+        assert_eq!(indent_guide_count("\t    mixed"), 2);
+    }
+
 }

@@ -1,6 +1,6 @@
 use crate::{
     models::AppModel,
-    ui::{LandingWindow, WorkspaceWindow},
+    ui::{LandingWindow, SettingsWindow, WorkspaceWindow},
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point,
@@ -8,7 +8,7 @@ use gpui::{
 };
 use inkvault_core::{
     VaultRoot,
-    session::{AppSettings, load_settings, load_vault_session},
+    session::{AppSettings, TreeSortMode, load_settings, load_vault_session},
     vault::{VaultInstanceLock, ensure_metadata, scan_vault},
 };
 use inkvault_search_index::{IndexWriter, SearchWorker};
@@ -86,6 +86,25 @@ pub fn open_vault_manager(
             cx.new(|_| LandingWindow::for_vault_manager(settings, diagnostics, target_workspace))
         },
     );
+}
+
+pub fn open_settings_window(
+    settings: AppSettings,
+    tree_sort: TreeSortMode,
+    available_fonts: Vec<String>,
+    target_workspace: AnyWindowHandle,
+    cx: &mut App,
+) {
+    let bounds = Bounds::centered(None, size(px(1040.0), px(700.0)), cx);
+    let mut options = window_options(bounds, size(px(820.0), px(560.0)));
+    if let Some(titlebar) = options.titlebar.as_mut() {
+        titlebar.title = Some("InkVault Settings".into());
+    }
+    let zoom = settings.ui_zoom;
+    let _ = cx.open_window(options, move |window, cx| {
+        window.set_rem_size(px(16.0 * zoom));
+        cx.new(|_| SettingsWindow::new(settings, tree_sort, available_fonts, target_workspace))
+    });
 }
 
 pub fn prepare_and_open(

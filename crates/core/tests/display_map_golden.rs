@@ -208,3 +208,26 @@ fn active_unordered_list_line_reveals_markdown_marker() {
         .collect::<String>();
     assert_eq!(visible, "* item");
 }
+
+#[test]
+fn strong_delimiters_are_never_reinterpreted_as_single_emphasis() {
+    for reveal_line in [0, 99] {
+        let map = build_display_map("before **bold** after", Revision(17), reveal_line);
+        assert!(map.blocks[0].runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Text {
+                style: TextStyleId::Strong,
+                text,
+                ..
+            } if text == "bold"
+        )));
+        assert!(!map.blocks[0].runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Text {
+                style: TextStyleId::Emphasis,
+                text,
+                ..
+            } if text.contains("bold")
+        )));
+    }
+}

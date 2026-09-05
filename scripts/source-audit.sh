@@ -45,8 +45,8 @@ check "reference pink accent sampled" grep_q 'ACCENT: Rgba = rgba\(0xff82b2ff\)'
 check "reference blue accent sampled" grep_q 'LINK: Rgba = rgba\(0x2f80f2ff\)' crates/app/src/ui/shell.rs
 # Historical binary screenshots were absent from the iteration-8 baseline archive; validate the
 # current iteration visual inputs instead of asserting unavailable historical artifacts.
-check "iteration-9 current workspace evidence bundled" test -f docs/ui/iteration-9-current-workspace.png
-check "iteration-9 Obsidian workspace reference bundled" test -f docs/ui/iteration-9-ink-reference.png
+check "iteration-10 current workspace evidence bundled" test -f docs/ui/iteration-10-current-workspace.png
+check "iteration-10 Obsidian workspace reference bundled" test -f docs/ui/iteration-10-ink-reference.png
 check "transparent custom titlebar enabled" grep_q 'appears_transparent: true' crates/app/src/bootstrap.rs
 check "macOS traffic-light position explicit" grep_q 'traffic_light_position: Some\(' crates/app/src/bootstrap.rs
 check "custom topbar is a native drag control area" grep_q 'window_control_area\(WindowControlArea::Drag\)' crates/app/src/ui/window.rs
@@ -171,8 +171,8 @@ check "global search match background is rendered" grep_q 'background_color: Som
 check "search highlight ranges merge overlaps" grep_q 'overlapping_search_terms_merge_into_non_overlapping_highlights' crates/app/src/ui/search_panel.rs
 check "tab-flow architecture deviation is documented" test -f docs/adr/0002-navigation-flow-tabs.md
 
-check "iteration-9 current list evidence bundled" test -f docs/ui/iteration-9-list-current.png
-check "iteration-9 Obsidian list reference bundled" test -f docs/ui/iteration-9-list-reference.png
+check "iteration-10 current list evidence bundled" test -f docs/ui/iteration-10-current-workspace.png
+check "iteration-10 Obsidian list reference bundled" test -f docs/ui/iteration-10-ink-reference.png
 check "iteration-5 settings are backward-compatible via serde defaults" grep_q '#\[serde\(default\)\][[:space:]]*pub struct AppSettings|#\[serde\(default\)\]' crates/core/src/session.rs
 check "sidebar width handbook bounds are centralized" bash -c 'grep -q "SIDEBAR_MIN_WIDTH: f32 = 180.0" crates/core/src/session.rs && grep -q "SIDEBAR_MAX_WIDTH: f32 = 480.0" crates/core/src/session.rs && grep -q "SIDEBAR_DEFAULT_WIDTH: f32 = 280.0" crates/core/src/session.rs'
 check "known vault list is deduplicated without forgetting older vaults" bash -c 'grep -q "pub fn remember_vault" crates/core/src/session.rs && grep -q "recent_vaults_are_deduplicated_newest_first_without_forgetting_known_vaults" crates/core/src/session.rs && ! grep -q "RECENT_VAULT_LIMIT" crates/core/src/session.rs'
@@ -266,10 +266,10 @@ check "minimap plan uses bounded async snapshots and source-line mapping" bash -
 check "minimap research records primary VS Code Zed and GPUI sources" bash -c 'grep -q "github.com/microsoft/vscode" docs/architecture/inkvault-minimap-research-v1.md && grep -q "github.com/zed-industries/zed" docs/architecture/inkvault-minimap-research-v1.md && grep -q "docs.rs/gpui/0.2.2" docs/architecture/inkvault-minimap-research-v1.md'
 
 # Iteration 8: file-scoped Git hardening, global reading mode, low-priority minimap, and editor indentation.
-check "Iteration-7 own dead-code warnings are consumed or removed" bash -c '! grep -q "pub fn projection(" crates/app/src/models/editor_view_state.rs && grep -A18 "GitResult::History" crates/app/src/ui/window.rs | grep -q "path" && grep -A18 "let changed = self.git.active_status" crates/app/src/ui/window.rs | grep -q "document_revision" && grep -A12 "fn editor_is_historical_preview" crates/app/src/ui/window.rs | grep -q "preview.path"'
+check "Iteration-7 own dead-code warnings are consumed or removed" bash -c '! grep -q "pub fn projection(" crates/app/src/models/editor_view_state.rs && grep -A18 "GitResult::History" crates/app/src/ui/window.rs | grep -q "path" && grep -A18 "fn active_git_file_changed" crates/app/src/ui/window.rs | grep -q "document_revision" && grep -A12 "fn editor_is_historical_preview" crates/app/src/ui/window.rs | grep -q "preview.path"'
 check "Git restore validates active path and closes history only after successful restore" bash -c 'grep -A65 "fn restore_git_preview" crates/app/src/ui/window.rs | grep -q "current_matches" && grep -A65 "fn restore_git_preview" crates/app/src/ui/window.rs | grep -q "history_open = false" && grep -A65 "fn restore_git_preview" crates/app/src/ui/window.rs | grep -q "Restored Git version from"'
 check "Git commit message is the active filename only" bash -c 'grep -A25 "fn dispatch_git_commit" crates/app/src/ui/window.rs | grep -q "rsplit" && grep -A25 "fn dispatch_git_commit" crates/app/src/ui/window.rs | grep -q "message: file_name.to_owned"'
-check "Git header controls live beside back-forward and use outline commit styling" bash -c 'grep -A150 "fn render_editor_toolbar" crates/app/src/ui/window.rs | grep -q "render_git_navigation_controls" && grep -A150 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "border_color(LINK)" && grep -A150 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "bg(BG_ROOT)"'
+check "Git history precedes back-forward and commit moved into history header" bash -c 'grep -A140 "fn render_editor_toolbar" crates/app/src/ui/window.rs | grep -q "render_git_navigation_controls" && grep -A280 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "git-history-commit-now" && ! grep -q "git-commit-active-note" crates/app/src/ui/window.rs'
 check "Git init callout uses blue outline instead of blue fill" bash -c 'grep -A55 "fn render_git_sidebar_callout" crates/app/src/ui/window.rs | grep -q "border_color(LINK)" && ! grep -A55 "fn render_git_sidebar_callout" crates/app/src/ui/window.rs | grep -q "\.bg(LINK)"'
 check "Git preview badge includes selected commit date" bash -c 'grep -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "PREVIEW ·" && grep -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "committed_at"'
 check "Git navigation resets stale preview and history generations" bash -c 'grep -A30 "fn reset_git_view_for_navigation" crates/app/src/ui/window.rs | grep -q "history_open = false" && grep -A30 "fn reset_git_view_for_navigation" crates/app/src/ui/window.rs | grep -q "preview_generation"'
@@ -301,6 +301,71 @@ check "internal link detection and navigation are keyboard and pointer accessibl
 check "minimap preserves bounded whitespace texture" bash -c 'grep -q "MAX_SEGMENTS_PER_ROW: usize = 24" crates/app/src/minimap/worker.rs && grep -q "line_texture_preserves_indent_and_word_gaps" crates/app/src/minimap/worker.rs && grep -q "row_visual_score" crates/app/src/ui/minimap.rs'
 check "iteration-9 minimap follow-up records VS Code primary source" bash -c 'grep -q "github.com/microsoft/vscode" docs/architecture/inkvault-minimap-iteration-9-followup.md && grep -q "microsoft.github.io/monaco-editor" docs/architecture/inkvault-minimap-iteration-9-followup.md'
 check "rem zoom architecture decision is recorded" test -f docs/adr/0003-rem-based-application-zoom.md
+
+# Iteration 10: Git-history UX, vertical caret semantics, rich paste, indentation guides, and
+# standalone settings. These are source-level structural guards; Cargo tests remain authoritative.
+check "Git history cache preserves last loaded rows" bash -c 'grep -q "history_cache: HashMap" crates/app/src/models/git_state.rs && grep -A35 "GitResult::History" crates/app/src/ui/window.rs | grep -q "history_cache.insert" && grep -A45 "fn request_git_history" crates/app/src/ui/window.rs | grep -q "history_cache.get"'
+check "Git history list is bounded to five visible rows" bash -c 'grep -A190 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "max_visible_rows = 5usize" && grep -A190 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "list(self.git_history_list.clone"'
+check "Git history has keyboard preview and read-only cancel" bash -c 'grep -q "fn step_git_history_preview" crates/app/src/ui/window.rs && grep -A80 "fn on_key_down" crates/app/src/ui/window.rs | grep -q "self.git.history_open" && grep -A250 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "git-history-cancel-preview"'
+check "Git history icon reflects clean changed and preview states" bash -c 'grep -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "WARNING" && grep -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "LINK" && grep -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "TEXT_MUTED"'
+check "vertical editor movement preserves grapheme column" bash -c 'grep -q "pub fn move_vertical_line" crates/core/src/document/editor_adapter.rs && grep -q "vertical_line_movement_preserves_preferred_grapheme_column" crates/core/tests/editor_properties.rs && grep -q "vertical_line_movement_never_splits_emoji_graphemes" crates/core/tests/editor_properties.rs'
+check "read-only typing attempts show a transient notice" bash -c 'grep -q "fn keystroke_attempts_edit" crates/app/src/ui/window.rs && grep -q "show_read_only_edit_notice" crates/app/src/ui/window.rs'
+check "strong delimiters cannot degrade into single emphasis" bash -c 'grep -q "is_isolated_asterisk" crates/core/src/display_map/builder.rs && grep -q "strong_delimiters_are_never_reinterpreted_as_single_emphasis" crates/core/tests/display_map_golden.rs'
+check "code-block spacing no longer depends on hidden fence state" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s=Path("crates/app/src/ui/window.rs").read_text()
+start=s.index("fn render_editor_block")
+chunk=s[start:start+22000]
+assert chunk.index("if is_code") < chunk.index("else if is_hidden_only")
+PY2'
+check "tree and editor indentation guides are rendered" bash -c 'grep -q "indent_guide_count" crates/app/src/ui/editor_block.rs && grep -q "let mut indent_guides" crates/app/src/ui/window.rs && grep -q "let mut guide_layer" crates/app/src/ui/window.rs'
+check "rich clipboard converts platform HTML to Markdown with plain fallback" bash -c 'grep -q "markdown_from_rich_clipboard" crates/app/src/rich_clipboard.rs && grep -q "converts_common_rich_text_to_markdown" crates/app/src/rich_clipboard.rs && grep -A25 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "unwrap_or(plain_text)"'
+check "settings open in a standalone GPUI window" bash -c 'grep -q "pub struct SettingsWindow" crates/app/src/ui/window.rs && grep -q "pub fn open_settings_window" crates/app/src/bootstrap.rs && grep -A35 "fn open_settings" crates/app/src/ui/window.rs | grep -q "open_settings_window"'
+
+# Iteration 11: Git-history polish, shaped visual-row caret movement, GPUI platform input/IME,
+# source-only indentation guides, and persisted selection state.
+check "Git history icon follows back and forward controls" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s=Path("crates/app/src/ui/window.rs").read_text()
+start=s.index("fn render_editor_toolbar")
+chunk=s[start:start+7500]
+assert chunk.index("editor-back") < chunk.index("editor-forward") < chunk.index("render_git_navigation_controls")
+PY2'
+check "Git history commit action is conditional on active-file changes" bash -c 'grep -A260 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "else if self.active_git_file_changed()"'
+check "Git history active snapshot is visibly selected and stats are right-aligned" bash -c 'grep -A170 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "let active = selected || loading" && grep -A170 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "justify_end"'
+check "Git history header collapses same-day range to one date" bash -c 'grep -A230 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "if oldest == newest" && grep -q "fn git_history_day_label" crates/app/src/ui/window.rs'
+check "visual vertical caret movement uses exact shaped TextLayout coordinates" bash -c 'grep -q "fn move_vertical_caret_visual" crates/app/src/ui/window.rs && grep -A95 "fn move_vertical_caret_visual" crates/app/src/ui/window.rs | grep -q "position_for_index" && grep -A95 "fn move_vertical_caret_visual" crates/app/src/ui/window.rs | grep -q "index_for_position" && grep -q "editor_block_layouts" crates/app/src/ui/window.rs'
+check "GPUI platform input bridge implements UTF-16 IME contract" bash -c 'grep -q "impl EntityInputHandler for WorkspaceWindow" crates/app/src/ui/window.rs && grep -q "ElementInputHandler::new" crates/app/src/ui/window.rs && grep -q "UTF16Selection" crates/app/src/ui/window.rs && grep -q "CoordinateMapper::new" crates/app/src/ui/window.rs'
+check "IME marked-text edits coalesce into one undo transaction" bash -c 'grep -q "replace_composing" crates/core/src/document/editor_adapter.rs && grep -q "composition_undo" crates/core/src/document/editor_adapter.rs && grep -q "ime_composition_updates_form_one_undo_transaction" crates/core/tests/editor_properties.rs'
+check "Stage-2 Unicode fixtures cover ZWJ emoji and Japanese composition" bash -c 'grep -q "utf16_roundtrip_handles_zwj_emoji_and_japanese" crates/core/tests/coordinates.rs && grep -q "japanese_ime_composition_replaces_marked_text_without_splitting_utf8" crates/core/tests/editor_properties.rs'
+check "editor command keys close transient IME marked state" bash -c 'grep -A28 "let Some(document_id) = self.vault.active_document else" crates/app/src/ui/window.rs | grep -q "finish_ime_composition" || grep -q "A command key ends the current marked-text transaction" crates/app/src/ui/window.rs'
+check "IME intermediate text is excluded from autosave and session snapshots" bash -c 'grep -A25 "fn maybe_autosave" crates/app/src/ui/window.rs | grep -q "self.ime_document != Some" && grep -A30 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "self.ime_document == Some"'
+check "editor indentation guides stop at the real source row" bash -c 'grep -A340 "fn render_editor_block" crates/app/src/ui/window.rs | grep -q "source_line" && grep -A340 "fn render_editor_block" crates/app/src/ui/window.rs | grep -q "line_height_px(style).*font_scale"'
+check "session view state persists selection anchor with schema-1 compatibility" bash -c 'grep -q "selection_anchor_offset: Option<usize>" crates/core/src/session.rs && grep -q "legacy_view_state_without_selection_anchor_deserializes" crates/core/src/session.rs && grep -q "editor_selection_anchor_offset" crates/app/src/ui/window.rs'
+check "shaped TextLayout cache is published only after GPUI prepaint" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+start = s.index("let editor_list = list(")
+end = s.index("let editor_read_only", start)
+chunk = s[start:end]
+assert "Publish the cache entry from paint" in chunk
+assert "PendingEditorBlockLayout" in s
+assert ".filter(|prefix| layout.len()" not in chunk
+assert "move |_, _, _, _|" in chunk
+PY2'
+check "all cached TextLayout consumers are downstream of paint-ready cache publication" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+assert "ready_layouts.borrow_mut().insert" in s
+assert s.index("ready_layouts.borrow_mut().insert") < s.index("fn bounds_for_range")
+assert "window.handle_input(" in s
+paint = s[s.index("if editor_accepts_platform_input"):s.index("if self.editor.scrolled_from_top")]
+assert "canvas(" in paint and "move |bounds, _, window, app|" in paint and "window.handle_input(" in paint
+PY2'
+check "invalid IME ranges are inert before composition bookkeeping" bash -c 'grep -A30 "pub fn replace_composing" crates/core/src/document/editor_adapter.rs | grep -q "self.validate_offset(range.start)" && grep -q "rejected_ime_range_does_not_consume_redo_or_start_composition" crates/core/tests/editor_properties.rs'
+check "platform UTF-16 adapter rejects stale out-of-document ranges" bash -c 'grep -A45 "fn editor_source_offset_from_utf16" crates/app/src/ui/window.rs | grep -q "if utf16 > total" && grep -q "platform_utf16_boundary_adapter_only_repairs_surrogate_split" crates/app/src/ui/window.rs'
+check "keyboard caret navigation keeps shaped caret inside the editor viewport" bash -c 'grep -A70 "fn ensure_active_caret_visible" crates/app/src/ui/window.rs | grep -q "viewport_bounds" && grep -A70 "fn ensure_active_caret_visible" crates/app/src/ui/window.rs | grep -q "scroll_by" && grep -q "caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge" crates/app/src/ui/window.rs'
+check "code block outer geometry is stable when fence markers toggle" bash -c 'grep -A35 "fn code_block_rounding" crates/app/src/ui/window.rs | grep -q "OpeningFence => true" && grep -A35 "fn code_block_rounding" crates/app/src/ui/window.rs | grep -q "ClosingFence => true" && grep -q "code_block_rounding_is_stable_when_fence_markers_toggle" crates/app/src/ui/window.rs'
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

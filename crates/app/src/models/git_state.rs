@@ -1,6 +1,6 @@
 use crate::git::{FileStatus, GitHistoryEntry, GitRepoState};
 use inkvault_core::{DocumentId, Revision};
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 #[derive(Clone, Debug)]
 pub struct ActiveGitFileStatus {
@@ -43,6 +43,7 @@ pub struct GitUiState {
     pub history_for_document: Option<DocumentId>,
     pub history_for_path: Option<String>,
     pub history_entries: Arc<[GitHistoryEntry]>,
+    pub history_cache: HashMap<String, Arc<[GitHistoryEntry]>>,
     pub preview_loading_oid: Option<String>,
     pub restore_after_preview: Option<String>,
     pub live_top_line_before_preview: Option<usize>,
@@ -70,6 +71,7 @@ impl Default for GitUiState {
             history_for_document: None,
             history_for_path: None,
             history_entries: Arc::from([]),
+            history_cache: HashMap::new(),
             preview_loading_oid: None,
             restore_after_preview: None,
             live_top_line_before_preview: None,
@@ -96,6 +98,7 @@ impl GitUiState {
         self.history_for_document = None;
         self.history_for_path = None;
         self.history_entries = Arc::from([]);
+        self.history_cache.clear();
         self.preview_loading_oid = None;
         self.restore_after_preview = None;
         self.live_top_line_before_preview = None;

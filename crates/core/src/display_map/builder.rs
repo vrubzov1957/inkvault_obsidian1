@@ -490,8 +490,21 @@ fn project_delimited(
     if !text[cursor..].starts_with(marker) {
         return None;
     }
+    // A single-asterisk emphasis delimiter must never consume one byte from a strong `**`
+    // delimiter. Besides rendering bold text as italic for a frame, doing so changed source/
+    // visible mapping under the mouse and could make a subsequent click reveal only one `*`.
+    if marker == "*" && !is_isolated_asterisk(text, cursor) {
+        return None;
+    }
     let content_start = cursor + marker.len();
-    let close = content_start + text[content_start..].find(marker)?;
+    let close = if marker == "*" {
+        text[content_start..]
+            .match_indices('*')
+            .map(|(relative, _)| content_start + relative)
+            .find(|candidate| is_isolated_asterisk(text, *candidate))?
+    } else {
+        content_start + text[content_start..].find(marker)?
+    };
     if close == content_start {
         return None;
     }
@@ -500,6 +513,12 @@ fn project_delimited(
     push_text(out, text, content_start, close, base, style);
     push_marker_or_hidden(out, text, close, end, base, reveal_markers);
     Some(end)
+}
+
+fn is_isolated_asterisk(text: &str, offset: usize) -> bool {
+    text.as_bytes().get(offset) == Some(&b'*')
+        && offset.checked_sub(1).and_then(|previous| text.as_bytes().get(previous)) != Some(&b'*')
+        && text.as_bytes().get(offset + 1) != Some(&b'*')
 }
 
 fn next_special(text: &str, cursor: usize) -> Option<usize> {

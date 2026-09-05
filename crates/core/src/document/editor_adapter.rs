@@ -27,6 +27,10 @@ pub struct EditorAdapter {
     revision: Revision,
     undo: Vec<(Rope, Cursor)>,
     redo: Vec<(Rope, Cursor)>,
+    /// Snapshot taken before an IME marked-text composition starts. Intermediate marked-text
+    /// replacements intentionally do not create separate undo entries; `finish_composition`
+    /// commits this single pre-composition snapshot to the normal bounded undo stack.
+    composition_undo: Option<(Rope, Cursor)>,
 }
 
 impl Clone for EditorAdapter {
@@ -37,6 +41,7 @@ impl Clone for EditorAdapter {
             revision: self.revision,
             undo: self.undo.clone(),
             redo: self.redo.clone(),
+            composition_undo: self.composition_undo.clone(),
         }
     }
 }
@@ -50,6 +55,7 @@ impl EditorAdapter {
             revision: Revision(0),
             undo: Vec::new(),
             redo: Vec::new(),
+            composition_undo: None,
         }
     }
 
@@ -196,6 +202,71 @@ impl EditorAdapter {
         };
         self.cursor.set_offset(next, modify, false);
         Ok(())
+    }
+
+    /// Move to the previous/next logical line while preserving the preferred grapheme column.
+    ///
+    /// The adapter owns this fallback because it is the only layer allowed to touch xi-rope
+    /// grapheme boundaries. The GPUI layer keeps the preferred column across a sequence of
+    /// vertical moves. Soft-wrapped visual-row navigation can later replace the target selection
+    /// with shaped-layout x coordinates without changing the editor/document contract.
+    pub fn move_vertical_line(
+        &mut self,
+        down: bool,
+        preferred_column: Option<usize>,
+        modify: bool,
+    ) -> CoreResult<usize> {
+        let current = self.cursor.offset();
+        let row = self.rope.line_of_offset(current);
+        let last_row = self.rope.line_of_offset(self.rope.len());
+        let column = preferred_column.unwrap_or_else(|| self.grapheme_column_at(current));
+        let target_row = if down {
+            if row >= last_row {
+                return Ok(column);
+            }
+            row + 1
+        } else {
+            if row == 0 {
+                return Ok(column);
+            }
+            row - 1
+        };
+
+        let target_start = self.rope.offset_of_line(target_row);
+        let target_end = if target_row < last_row {
+            self.rope.offset_of_line(target_row + 1).saturating_sub(1)
+        } else {
+            self.rope.len()
+        };
+        let mut target = target_start;
+        for _ in 0..column {
+            let Some(next) = self.rope.next_grapheme_offset(target) else {
+                break;
+            };
+            if next > target_end {
+                break;
+            }
+            target = next;
+        }
+        self.cursor.set_offset(target.min(target_end), modify, false);
+        Ok(column)
+    }
+
+    fn grapheme_column_at(&self, offset: usize) -> usize {
+        let row = self.rope.line_of_offset(offset);
+        let mut probe = self.rope.offset_of_line(row);
+        let mut column = 0usize;
+        while probe < offset {
+            let Some(next) = self.rope.next_grapheme_offset(probe) else {
+                break;
+            };
+            if next > offset {
+                break;
+            }
+            probe = next;
+            column += 1;
+        }
+        column
     }
 
     /// Insert a Markdown-aware newline.
@@ -514,6 +585,67 @@ impl EditorAdapter {
     }
 
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> CoreResult<EditOutcome> {
+        self.finish_composition();
+        self.replace_impl(range, text, true)
+    }
+
+    /// Replace the current IME marked-text range without creating one undo record per platform
+    /// composition update. The first call snapshots the document; `finish_composition` turns the
+    /// whole composition into one undoable transaction.
+    pub fn replace_composing(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+    ) -> CoreResult<EditOutcome> {
+        // Validate before mutating composition/redo bookkeeping. Platform IME callbacks can carry
+        // stale ranges across a document/layout transition; a rejected callback must be inert.
+        self.validate_offset(range.start)?;
+        self.validate_offset(range.end)?;
+        if range.start > range.end {
+            return Err(CoreError::InvalidOffset {
+                offset: range.start,
+                len: self.rope.len(),
+            });
+        }
+        if self.composition_undo.is_none() {
+            self.composition_undo = Some((self.rope.clone(), self.cursor.clone()));
+            self.redo.clear();
+        }
+        self.replace_impl(range, text, false)
+    }
+
+    /// Commit the current platform IME composition to the normal undo history.
+    pub fn finish_composition(&mut self) {
+        let Some(snapshot) = self.composition_undo.take() else {
+            return;
+        };
+        self.undo.push(snapshot);
+        if self.undo.len() > 256 {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Replace the final marked-text range and close the composition as a single undo group.
+    pub fn replace_and_finish_composition(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+    ) -> CoreResult<EditOutcome> {
+        if self.composition_undo.is_some() {
+            let outcome = self.replace_impl(range, text, false)?;
+            self.finish_composition();
+            Ok(outcome)
+        } else {
+            self.replace_impl(range, text, true)
+        }
+    }
+
+    fn replace_impl(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        record_undo: bool,
+    ) -> CoreResult<EditOutcome> {
         self.validate_offset(range.start)?;
         self.validate_offset(range.end)?;
         if range.start > range.end {
@@ -524,11 +656,13 @@ impl EditorAdapter {
         }
         let base_len = self.rope.len();
         let delta = RopeDelta::simple_edit(range.clone(), Rope::from(text), base_len);
-        self.undo.push((self.rope.clone(), self.cursor.clone()));
-        if self.undo.len() > 256 {
-            self.undo.remove(0);
+        if record_undo {
+            self.undo.push((self.rope.clone(), self.cursor.clone()));
+            if self.undo.len() > 256 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
         }
-        self.redo.clear();
         self.rope = delta.apply(&self.rope);
         let new_cursor = range.start + text.len();
         self.cursor.apply_delta(&delta);
@@ -543,6 +677,7 @@ impl EditorAdapter {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.finish_composition();
         let Some(previous) = self.undo.pop() else {
             return false;
         };
@@ -554,6 +689,7 @@ impl EditorAdapter {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.finish_composition();
         let Some(next) = self.redo.pop() else {
             return false;
         };

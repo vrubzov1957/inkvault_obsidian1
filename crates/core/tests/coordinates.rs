@@ -64,3 +64,26 @@ fn rejects_non_boundary_source_offsets_and_out_of_range_utf16() {
     assert!(mapper.utf16_to_source(Utf16Offset(1)).is_err());
     assert!(mapper.utf16_to_source(Utf16Offset(3)).is_err());
 }
+
+#[test]
+fn utf16_roundtrip_handles_zwj_emoji_and_japanese() {
+    let text = "A👩‍💻東京";
+    let editor = EditorAdapter::new(text);
+    let mapper = CoordinateMapper::new(&editor);
+
+    for source in text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain(std::iter::once(text.len()))
+    {
+        let utf16 = mapper
+            .source_to_utf16(SourceOffset(source))
+            .expect("valid source boundary maps to UTF-16");
+        assert_eq!(
+            mapper
+                .utf16_to_source(utf16)
+                .expect("UTF-16 boundary maps back to source"),
+            SourceOffset(source)
+        );
+    }
+}

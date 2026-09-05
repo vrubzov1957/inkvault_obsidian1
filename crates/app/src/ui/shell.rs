@@ -27,6 +27,7 @@ pub const TEXT_CHROME: Rgba = rgba(0xbfc6cfff);
 pub const TEXT_MUTED: Rgba = rgba(0x9aa1aaff);
 pub const ACCENT: Rgba = rgba(0xff82b2ff);
 pub const LINK: Rgba = rgba(0x2f80f2ff);
+pub const WARNING: Rgba = rgba(0xe5b567ff);
 pub const CODE: Rgba = rgba(0xd7dae0ff);
 pub const SYNTAX_COMMENT: Rgba = rgba(0x7f8790ff);
 pub const SYNTAX_KEYWORD: Rgba = rgba(0xc678ddff);

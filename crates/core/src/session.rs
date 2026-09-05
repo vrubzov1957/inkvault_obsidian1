@@ -181,6 +181,10 @@ pub struct SessionTab {
 pub struct FileCursorScrollState {
     pub path: VaultRelativePath,
     pub cursor_offset: usize,
+    /// Opposite edge of a non-empty selection. `None` means an insertion caret only.
+    /// Kept optional so schema-1 session files from pre-selection builds deserialize in place.
+    #[serde(default)]
+    pub selection_anchor_offset: Option<usize>,
     pub top_line: usize,
 }
 
@@ -234,11 +238,16 @@ impl VaultSession {
         &mut self,
         path: VaultRelativePath,
         cursor_offset: usize,
+        selection_anchor_offset: Option<usize>,
         top_line: usize,
     ) -> bool {
         if self
             .file_view_state(&path)
-            .is_some_and(|state| state.cursor_offset == cursor_offset && state.top_line == top_line)
+            .is_some_and(|state| {
+                state.cursor_offset == cursor_offset
+                    && state.selection_anchor_offset == selection_anchor_offset
+                    && state.top_line == top_line
+            })
         {
             return false;
         }
@@ -249,6 +258,7 @@ impl VaultSession {
             .push(FileCursorScrollState {
                 path,
                 cursor_offset,
+                selection_anchor_offset,
                 top_line,
             });
         if self.per_file_cursor_and_scroll_lru.len() > RECENT_FILE_VIEW_LIMIT {
@@ -373,18 +383,34 @@ mod tests {
     #[test]
     fn view_state_is_changed_only_when_values_change_and_is_bounded() {
         let mut session = VaultSession::default();
-        assert!(session.upsert_file_view_state(path("note.md"), 3, 1));
-        assert!(!session.upsert_file_view_state(path("note.md"), 3, 1));
-        assert!(session.upsert_file_view_state(path("note.md"), 4, 1));
+        assert!(session.upsert_file_view_state(path("note.md"), 3, None, 1));
+        assert!(!session.upsert_file_view_state(path("note.md"), 3, None, 1));
+        assert!(session.upsert_file_view_state(path("note.md"), 4, None, 1));
+        assert!(session.upsert_file_view_state(path("note.md"), 4, Some(1), 1));
 
         for index in 0..(RECENT_FILE_VIEW_LIMIT + 10) {
-            session.upsert_file_view_state(path(&format!("{index}.md")), index, index);
+            session.upsert_file_view_state(path(&format!("{index}.md")), index, None, index);
         }
         assert_eq!(
             session.per_file_cursor_and_scroll_lru.len(),
             RECENT_FILE_VIEW_LIMIT
         );
         assert!(session.file_view_state(&path("0.md")).is_none());
+    }
+
+    #[test]
+    fn legacy_view_state_without_selection_anchor_deserializes() {
+        let json = r#"{
+          "schema": 1,
+          "per_file_cursor_and_scroll_lru": [
+            {"path":"note.md","cursor_offset":9,"top_line":4}
+          ]
+        }"#;
+        let session: VaultSession = serde_json::from_str(json).expect("legacy session parse");
+        let state = session.file_view_state(&path("note.md")).expect("view state");
+        assert_eq!(state.cursor_offset, 9);
+        assert_eq!(state.selection_anchor_offset, None);
+        assert_eq!(state.top_line, 4);
     }
 
     #[test]
@@ -478,6 +504,7 @@ mod tests {
             per_file_cursor_and_scroll_lru: vec![FileCursorScrollState {
                 path: path("docs/a.md"),
                 cursor_offset: 7,
+                selection_anchor_offset: None,
                 top_line: 2,
             }],
             ..VaultSession::default()

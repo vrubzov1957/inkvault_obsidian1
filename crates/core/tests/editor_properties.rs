@@ -184,3 +184,88 @@ fn markdown_enter_preserves_parenthesized_ordered_list_style() {
     editor.insert_markdown_newline().expect("ordered newline");
     assert_eq!(editor.source(), "9) item\n10) ");
 }
+
+#[test]
+fn vertical_line_movement_preserves_preferred_grapheme_column() {
+    let mut editor = EditorAdapter::new("abcdef\nxy\nuvwxyz");
+    editor.set_cursor(SourceOffset(5), false).expect("cursor");
+    let column = editor
+        .move_vertical_line(true, None, false)
+        .expect("down to short line");
+    assert_eq!(column, 5);
+    assert_eq!(editor.cursor_offset(), SourceOffset("abcdef\nxy".len()));
+    editor
+        .move_vertical_line(true, Some(column), false)
+        .expect("down to long line");
+    assert_eq!(editor.cursor_offset(), SourceOffset("abcdef\nxy\nuvwxy".len()));
+}
+
+#[test]
+fn vertical_line_movement_never_splits_emoji_graphemes() {
+    let mut editor = EditorAdapter::new("a👩‍💻b\nxy👩‍💻z");
+    editor
+        .set_cursor(SourceOffset("a👩‍💻".len()), false)
+        .expect("cursor");
+    let column = editor
+        .move_vertical_line(true, None, false)
+        .expect("vertical move");
+    assert_eq!(column, 2);
+    assert_eq!(editor.cursor_offset(), SourceOffset("a👩‍💻b\nxy".len()));
+    assert!(editor.source().is_char_boundary(editor.cursor_offset().0));
+}
+
+#[test]
+fn ime_composition_updates_form_one_undo_transaction() {
+    let mut editor = EditorAdapter::new("A");
+    editor.set_cursor(SourceOffset(1), false).expect("cursor");
+
+    let first = editor
+        .replace_composing(1..1, "e")
+        .expect("first marked-text update");
+    editor
+        .replace_composing(first.new_range.start.0..first.new_range.end.0, "é")
+        .expect("second marked-text update");
+    editor.finish_composition();
+
+    assert_eq!(editor.source(), "Aé");
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "A");
+    assert!(!editor.undo(), "composition must create exactly one undo group");
+}
+
+#[test]
+fn japanese_ime_composition_replaces_marked_text_without_splitting_utf8() {
+    let mut editor = EditorAdapter::new("前後");
+    let insertion = "前".len();
+    editor
+        .set_cursor(SourceOffset(insertion), false)
+        .expect("cursor");
+
+    let first = editor
+        .replace_composing(insertion..insertion, "に")
+        .expect("kana marked text");
+    editor
+        .replace_and_finish_composition(
+            first.new_range.start.0..first.new_range.end.0,
+            "日本",
+        )
+        .expect("converted marked text");
+
+    assert_eq!(editor.source(), "前日本後");
+    assert!(editor.source().is_char_boundary(editor.cursor_offset().0));
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "前後");
+}
+
+#[test]
+fn rejected_ime_range_does_not_consume_redo_or_start_composition() {
+    let mut editor = EditorAdapter::new("a");
+    editor.set_cursor(SourceOffset(1), false).expect("cursor");
+    editor.insert("b").expect("edit");
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "a");
+
+    assert!(editor.replace_composing(99..99, "x").is_err());
+    assert!(editor.redo(), "invalid IME callbacks must not clear redo state");
+    assert_eq!(editor.source(), "ab");
+}

@@ -13,4 +13,4 @@ pub mod syntax;
 pub mod tab_bar;
 pub mod window;
 
-pub use window::{LandingWindow, WorkspaceWindow};
+pub use window::{LandingWindow, SettingsWindow, WorkspaceWindow};

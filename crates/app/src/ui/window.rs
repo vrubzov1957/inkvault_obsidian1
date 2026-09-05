@@ -31,7 +31,7 @@ use crate::{
         shell::{
             ACCENT, BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB,
             BG_TAB_INACTIVE, BORDER, CODE, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT,
-            TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY,
+            TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -40,16 +40,16 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    AnyWindowHandle, App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable,
-    HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, ScrollHandle, SharedString, StyledText,
-    TextLayout, Timer, Window, WindowControlArea, canvas, div, fill, font, img, list, prelude::*,
-    px, rems, size,
+    AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
+    ScrollHandle, SharedString, StyledText, TextLayout, Timer, UTF16Selection, Window,
+    WindowControlArea, canvas, div, fill, font, img, list, prelude::*, px, rems, size,
 };
 use inkvault_core::{
-    DocumentId, FileId, Revision, SourceOffset, VaultRelativePath,
+    DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
     display_map::{CodeBlockPart, DisplayMap, VisualBlock, visible_byte_to_source},
-    document::{Document, encode_utf8, load_note_file},
+    document::{CoordinateMapper, Document, EditorAdapter, encode_utf8, load_note_file},
     links::{LinkResolution, internal_link_at, resolve_wikilink},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
@@ -57,7 +57,7 @@ use inkvault_core::{
     },
     session::{
         AppSettings, MinimapMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
-        UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
+        TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
     },
     vault::{
         VaultDelta, VaultNodeKind, VaultWatcher, create_folder, create_note, full_reconcile,
@@ -69,7 +69,10 @@ use inkvault_search_index::{
     query::locate_current_match, title_from_source,
 };
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    ops::Range,
+    rc::Rc,
     sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -652,6 +655,566 @@ impl FontSettingTarget {
     }
 }
 
+/// Standalone settings root. Settings keep their own presentation state, while every mutation is
+/// mirrored back to the originating workspace on that window's GPUI context. This keeps Settings
+/// a real independent OS window instead of a modal layer over the editor.
+pub struct SettingsWindow {
+    settings: AppSettings,
+    section: SettingsSection,
+    tree_sort: TreeSortMode,
+    available_fonts: Vec<String>,
+    target_workspace: AnyWindowHandle,
+}
+
+impl SettingsWindow {
+    #[must_use]
+    pub fn new(
+        settings: AppSettings,
+        tree_sort: TreeSortMode,
+        mut available_fonts: Vec<String>,
+        target_workspace: AnyWindowHandle,
+    ) -> Self {
+        if available_fonts.is_empty() {
+            available_fonts.push(settings.ui_font_family.clone());
+            available_fonts.push(settings.tree_font_family.clone());
+            available_fonts.push(settings.editor_font_family.clone());
+        }
+        available_fonts.sort_by_key(|font| font.to_lowercase());
+        available_fonts.dedup();
+        Self {
+            settings,
+            section: SettingsSection::General,
+            tree_sort,
+            available_fonts,
+            target_workspace,
+        }
+    }
+
+    fn apply_to_workspace(&mut self, cx: &mut Context<Self>) {
+        self.settings.normalize();
+        let settings = self.settings.clone();
+        let tree_sort = self.tree_sort;
+        let target_workspace = self.target_workspace;
+        let Some(target) = target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let _ = target.update(cx, move |workspace, window, cx| {
+                let reading_changed = workspace.app.settings.reading_mode != settings.reading_mode;
+                let zoom_changed =
+                    (workspace.app.settings.ui_zoom - settings.ui_zoom).abs() >= f32::EPSILON;
+                let top_line = workspace.editor_list.logical_scroll_top().item_ix;
+                workspace.app.settings = settings.clone();
+                workspace.app.sidebar_visible = settings.sidebar_visible;
+                workspace.vault.tree_sort = tree_sort;
+                workspace.sidebar_resize_active = false;
+                if zoom_changed {
+                    window.set_rem_size(px(BASE_REM_SIZE * settings.ui_zoom));
+                }
+                workspace.editor.invalidate_projection();
+                workspace.editor_list_document = None;
+                workspace.editor_list_revision = None;
+                if reading_changed || zoom_changed {
+                    workspace.editor.pending_scroll_line = Some(top_line);
+                }
+                workspace.reset_minimap_for_navigation();
+                workspace.mark_session_dirty();
+                workspace.persist_app_settings();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cycle_font(&mut self, target: FontSettingTarget, forward: bool, cx: &mut Context<Self>) {
+        if self.available_fonts.is_empty() {
+            return;
+        }
+        let current = match target {
+            FontSettingTarget::Interface => &self.settings.ui_font_family,
+            FontSettingTarget::Tree => &self.settings.tree_font_family,
+            FontSettingTarget::Editor => &self.settings.editor_font_family,
+        };
+        let current_index = self
+            .available_fonts
+            .iter()
+            .position(|font| font == current)
+            .unwrap_or(0);
+        let next = if forward {
+            (current_index + 1) % self.available_fonts.len()
+        } else {
+            current_index
+                .checked_sub(1)
+                .unwrap_or(self.available_fonts.len() - 1)
+        };
+        let family = self.available_fonts[next].clone();
+        match target {
+            FontSettingTarget::Interface => self.settings.ui_font_family = family,
+            FontSettingTarget::Tree => self.settings.tree_font_family = family,
+            FontSettingTarget::Editor => self.settings.editor_font_family = family,
+        }
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn adjust_font(&mut self, target: FontSettingTarget, delta: f32, cx: &mut Context<Self>) {
+        match target {
+            FontSettingTarget::Interface => {
+                self.settings.ui_font_size = (self.settings.ui_font_size + delta).clamp(10.0, 22.0)
+            }
+            FontSettingTarget::Tree => {
+                self.settings.tree_font_size =
+                    (self.settings.tree_font_size + delta).clamp(10.0, 22.0)
+            }
+            FontSettingTarget::Editor => {
+                self.settings.font_size = (self.settings.font_size + delta).clamp(12.0, 28.0)
+            }
+        }
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn control_button(
+        settings: &AppSettings,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id: SharedString = id.into();
+        let label: SharedString = label.into();
+        div()
+            .id(id)
+            .h(rems(34.0 / 16.0))
+            .px_3()
+            .rounded_md()
+            .bg(BG_SELECTED)
+            .border_1()
+            .border_color(BORDER)
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(ui_text_px(settings, 11.5))
+            .text_color(TEXT)
+            .on_click(listener)
+            .child(label)
+    }
+
+    fn setting_row(settings: &AppSettings, label: &'static str, description: &'static str) -> gpui::Div {
+        div()
+            .min_h(rems(74.0 / 16.0))
+            .py_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_5()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(settings, 12.5))
+                            .text_color(TEXT)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(settings, 10.5))
+                            .line_height(rems(16.0 / 16.0))
+                            .text_color(TEXT_MUTED)
+                            .child(description),
+                    ),
+            )
+    }
+
+    fn nav_item(&self, section: SettingsSection, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let active = self.section == section;
+        let mut row = div()
+            .id(SharedString::from(format!("standalone-settings-nav-{section:?}")))
+            .h(rems(34.0 / 16.0))
+            .px_3()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .text_size(ui_text_px(&self.settings, 12.0))
+            .text_color(if active { TEXT } else { TEXT_CHROME })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.section = section;
+                cx.notify();
+            }));
+        if active {
+            row = row.bg(BG_SELECTED);
+        }
+        row.child(section.title())
+    }
+
+    fn font_control(&self, target: FontSettingTarget, cx: &mut Context<Self>) -> gpui::Div {
+        let family = match target {
+            FontSettingTarget::Interface => self.settings.ui_font_family.clone(),
+            FontSettingTarget::Tree => self.settings.tree_font_family.clone(),
+            FontSettingTarget::Editor => self.settings.editor_font_family.clone(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-font-prev-{target:?}")),
+                "‹",
+                cx.listener(move |this, _, _, cx| this.cycle_font(target, false, cx)),
+            ))
+            .child(
+                div()
+                    .w(rems(180.0 / 16.0))
+                    .min_w(rems(0.0 / 16.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_center()
+                    .font_family(family.clone())
+                    .text_size(ui_text_px(&self.settings, 11.0))
+                    .text_color(TEXT_CHROME)
+                    .child(family),
+            )
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-font-next-{target:?}")),
+                "›",
+                cx.listener(move |this, _, _, cx| this.cycle_font(target, true, cx)),
+            ))
+    }
+
+    fn section_content(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut card = div()
+            .w_full()
+            .rounded_lg()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .px_5();
+        match self.section {
+            SettingsSection::General => {
+                let label = if self.settings.show_status_bar { "On" } else { "Off" };
+                card = card.child(
+                    Self::setting_row(
+                        &self.settings,
+                        "Status bar",
+                        "Show save/indexing state and document statistics at the bottom of the workspace.",
+                    )
+                    .child(Self::control_button(
+                        &self.settings,
+                        "settings-window-status-bar",
+                        label,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.show_status_bar = !this.settings.show_status_bar;
+                            this.apply_to_workspace(cx);
+                            cx.notify();
+                        }),
+                    )),
+                );
+            }
+            SettingsSection::Appearance => {
+                let zoom = format!("{}%", (self.settings.ui_zoom * 100.0).round() as u32);
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Theme",
+                            "InkVault currently ships the reference-matched dark theme.",
+                        )
+                        .child(
+                            div()
+                                .text_size(ui_text_px(&self.settings, 11.5))
+                                .text_color(TEXT_MUTED)
+                                .child("Dark"),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Interface zoom",
+                            "Scale shell and editor metrics together while preserving the current scroll anchor.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-zoom-out",
+                                    "−",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.ui_zoom =
+                                            (this.settings.ui_zoom - UI_ZOOM_STEP).clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .w(rems(58.0 / 16.0))
+                                        .text_center()
+                                        .text_size(ui_text_px(&self.settings, 11.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child(zoom),
+                                )
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-zoom-in",
+                                    "+",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.ui_zoom =
+                                            (this.settings.ui_zoom + UI_ZOOM_STEP).clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                    );
+            }
+            SettingsSection::Interface => {
+                let ui_size = format!("{:.0}", self.settings.ui_font_size);
+                let tree_size = format!("{:.0}", self.settings.tree_font_size);
+                let sidebar = if self.settings.sidebar_visible { "Shown" } else { "Hidden" };
+                let sidebar_width = format!("{:.0}px", self.settings.sidebar_width);
+                card = card
+                    .child(
+                        Self::setting_row(&self.settings, "Interface font", "Cycle through fonts reported by the operating system.")
+                            .child(self.font_control(FontSettingTarget::Interface, cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Interface font size", "Toolbar, tab, status and settings chrome size.")
+                            .child(
+                                div().flex().items_center().gap_2()
+                                    .child(Self::control_button(&self.settings, "settings-window-ui-size-down", "−", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Interface, -1.0, cx))))
+                                    .child(div().w(rems(48.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(ui_size))
+                                    .child(Self::control_button(&self.settings, "settings-window-ui-size-up", "+", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Interface, 1.0, cx)))),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "File tree font", "Cycle the font used by vault tree rows.")
+                            .child(self.font_control(FontSettingTarget::Tree, cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "File tree font size", "Adjust file/folder row text without changing editor text.")
+                            .child(
+                                div().flex().items_center().gap_2()
+                                    .child(Self::control_button(&self.settings, "settings-window-tree-size-down", "−", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Tree, -1.0, cx))))
+                                    .child(div().w(rems(48.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(tree_size))
+                                    .child(Self::control_button(&self.settings, "settings-window-tree-size-up", "+", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Tree, 1.0, cx)))),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Sidebar", "Show or hide the vault navigation pane.")
+                            .child(Self::control_button(&self.settings, "settings-window-sidebar-visible", sidebar, cx.listener(|this, _, _, cx| {
+                                this.settings.sidebar_visible = !this.settings.sidebar_visible;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Sidebar width", "Set the persisted width used when the sidebar is visible.")
+                            .child(
+                                div().flex().items_center().gap_2()
+                                    .child(Self::control_button(&self.settings, "settings-window-sidebar-narrower", "−", cx.listener(|this, _, _, cx| {
+                                        this.settings.sidebar_width = (this.settings.sidebar_width - 16.0).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    })))
+                                    .child(div().w(rems(62.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(sidebar_width))
+                                    .child(Self::control_button(&self.settings, "settings-window-sidebar-wider", "+", cx.listener(|this, _, _, cx| {
+                                        this.settings.sidebar_width = (this.settings.sidebar_width + 16.0).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }))),
+                            ),
+                    );
+            }
+            SettingsSection::Editor => {
+                let editor_size = format!("{:.0}", self.settings.font_size);
+                let reading = if self.settings.reading_mode { "On" } else { "Off" };
+                let minimap = self.settings.minimap_mode.label();
+                let minimap_width = format!("{:.0}px", self.settings.minimap_width);
+                card = card
+                    .child(
+                        Self::setting_row(&self.settings, "Editor font", "Cycle the font used for rendered Markdown and code.")
+                            .child(self.font_control(FontSettingTarget::Editor, cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Editor font size", "Adjust document text while retaining the selected UI scale.")
+                            .child(
+                                div().flex().items_center().gap_2()
+                                    .child(Self::control_button(&self.settings, "settings-window-editor-size-down", "−", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Editor, -1.0, cx))))
+                                    .child(div().w(rems(48.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(editor_size))
+                                    .child(Self::control_button(&self.settings, "settings-window-editor-size-up", "+", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Editor, 1.0, cx)))),
+                            ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Reading mode", "Read-only rendered mode shared with the book control in the workspace toolbar.")
+                            .child(Self::control_button(&self.settings, "settings-window-reading", reading, cx.listener(|this, _, _, cx| {
+                                this.settings.reading_mode = !this.settings.reading_mode;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Minimap", "Cycle Off, Auto and Always modes for the asynchronous document overview.")
+                            .child(Self::control_button(&self.settings, "settings-window-minimap", minimap, cx.listener(|this, _, _, cx| {
+                                this.settings.minimap_mode = this.settings.minimap_mode.next();
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Minimap width", "Adjust the right-hand overview strip width.")
+                            .child(
+                                div().flex().items_center().gap_2()
+                                    .child(Self::control_button(&self.settings, "settings-window-minimap-narrower", "−", cx.listener(|this, _, _, cx| {
+                                        this.settings.minimap_width = (this.settings.minimap_width - 8.0).clamp(64.0, 120.0);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    })))
+                                    .child(div().w(rems(62.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(minimap_width))
+                                    .child(Self::control_button(&self.settings, "settings-window-minimap-wider", "+", cx.listener(|this, _, _, cx| {
+                                        this.settings.minimap_width = (this.settings.minimap_width + 8.0).clamp(64.0, 120.0);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }))),
+                            ),
+                    );
+            }
+            SettingsSection::FilesAndLinks => {
+                card = card.child(
+                    Self::setting_row(&self.settings, "File tree sort", "Cycle the persisted per-vault ordering used by the tree.")
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-tree-sort",
+                            self.tree_sort.label(),
+                            cx.listener(|this, _, _, cx| {
+                                this.tree_sort = this.tree_sort.next();
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                );
+            }
+            SettingsSection::Hotkeys | SettingsSection::CorePlugins | SettingsSection::CommunityPlugins => {
+                card = card.child(
+                    div()
+                        .py_5()
+                        .text_size(ui_text_px(&self.settings, 11.5))
+                        .line_height(rems(18.0 / 16.0))
+                        .text_color(TEXT_MUTED)
+                        .child("This product area is visible for navigation continuity, but its backing subsystem is not part of the current implementation foundation."),
+                );
+            }
+        }
+        card
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(px(BASE_REM_SIZE * self.settings.ui_zoom));
+        window.set_window_title("InkVault Settings");
+        let nav = div()
+            .w(rems(270.0 / 16.0))
+            .h_full()
+            .flex_none()
+            .bg(BG_SIDEBAR)
+            .border_r_1()
+            .border_color(BORDER)
+            .px_3()
+            .pt(rems(58.0 / 16.0))
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .px_2()
+                    .pb_2()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("SETTINGS"),
+            )
+            .child(self.nav_item(SettingsSection::General, cx))
+            .child(self.nav_item(SettingsSection::Appearance, cx))
+            .child(self.nav_item(SettingsSection::Interface, cx))
+            .child(self.nav_item(SettingsSection::Editor, cx))
+            .child(self.nav_item(SettingsSection::FilesAndLinks, cx))
+            .child(self.nav_item(SettingsSection::Hotkeys, cx))
+            .child(
+                div()
+                    .px_2()
+                    .pt_4()
+                    .pb_1()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("PLUGINS"),
+            )
+            .child(self.nav_item(SettingsSection::CorePlugins, cx))
+            .child(self.nav_item(SettingsSection::CommunityPlugins, cx));
+        let content = self.section_content(cx);
+        div()
+            .size_full()
+            .bg(BG_ROOT)
+            .font_family(self.settings.ui_font_family.clone())
+            .flex()
+            .child(nav)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(rems(46.0 / 16.0))
+                            .flex_none()
+                            .px_5()
+                            .bg(BG_TAB)
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .text_size(ui_text_px(&self.settings, 13.0))
+                            .text_color(TEXT_CHROME)
+                            .child(format!("Settings — {}", self.section.title())),
+                    )
+                    .child(
+                        div()
+                            .id("settings-window-content-scroll")
+                            .flex_1()
+                            .min_h(rems(0.0 / 16.0))
+                            .overflow_y_scroll()
+                            .px(rems(42.0 / 16.0))
+                            .py(rems(34.0 / 16.0))
+                            .child(content),
+                    ),
+            )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollbarKind {
     Tree,
@@ -708,6 +1271,21 @@ struct PendingVaultSwitch {
     waiting_for_save: HashSet<DocumentId>,
 }
 
+#[derive(Clone)]
+struct EditorBlockLayout {
+    block: VisualBlock,
+    layout: TextLayout,
+    /// Byte offset in the block's visible text where this shaped layout begins. Hanging-list
+    /// prefixes are shaped separately, so their body layout starts after the Markdown marker.
+    visible_offset: usize,
+}
+
+#[derive(Clone)]
+struct PendingEditorBlockLayout {
+    layout: TextLayout,
+    visible_offset: usize,
+}
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -738,6 +1316,12 @@ pub struct WorkspaceWindow {
     editor_list_document: Option<DocumentId>,
     editor_list_revision: Option<Revision>,
     editor_list_reveal_line: usize,
+    vertical_caret_column: Option<usize>,
+    vertical_caret_x: Option<f32>,
+    editor_block_layouts: Rc<RefCell<HashMap<usize, EditorBlockLayout>>>,
+    ime_document: Option<DocumentId>,
+    ime_marked_range: Option<Range<SourceOffset>>,
+    git_history_list: ListState,
     caret_visible: bool,
     next_caret_toggle: Instant,
     rename_edit: Option<RenameEdit>,
@@ -847,6 +1431,12 @@ impl WorkspaceWindow {
             editor_list_document: None,
             editor_list_revision: None,
             editor_list_reveal_line: 0,
+            vertical_caret_column: None,
+            vertical_caret_x: None,
+            editor_block_layouts: Rc::new(RefCell::new(HashMap::new())),
+            ime_document: None,
+            ime_marked_range: None,
+            git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
             caret_visible: true,
             next_caret_toggle: Instant::now() + CARET_BLINK,
             rename_edit: None,
@@ -929,7 +1519,7 @@ impl WorkspaceWindow {
         changed |= self.maybe_dispatch_find();
         changed |= self.maybe_dispatch_git_status();
         changed |= self.maybe_dispatch_minimap();
-        changed |= self.capture_scroll_position_if_changed();
+        changed |= self.capture_live_view_state_if_changed();
         changed |= self.maybe_persist_session();
         if (self.vault.active_document.is_some()
             || self.search.mode != SearchMode::None
@@ -1388,6 +1978,7 @@ impl WorkspaceWindow {
     }
 
     fn capture_active_view_state(&mut self) {
+        self.finish_ime_composition();
         if self.editor_is_historical_preview() {
             return;
         }
@@ -1397,41 +1988,56 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
-        let top_line = if self.editor_list_document == Some(document_id) {
-            self.editor_list.logical_scroll_top().item_ix
+        let top = if self.editor_list_document == Some(document_id) {
+            self.editor_list.logical_scroll_top()
         } else {
-            self.editor.top_visible_line
+            ListOffset {
+                item_ix: self.editor.top_visible_line,
+                offset_in_item: px(0.0),
+            }
         };
+        let top_line = top.item_ix;
         self.editor.top_visible_line = top_line;
-        self.editor.scrolled_from_top = top_line > 0;
+        self.editor.scrolled_from_top =
+            top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
         if self.vault.session.upsert_file_view_state(
             document.relative_path.clone(),
             document.editor.cursor_offset().0,
+            editor_selection_anchor_offset(document),
             top_line,
         ) {
             self.schedule_session_write();
         }
     }
 
-    fn capture_scroll_position_if_changed(&mut self) -> bool {
+    fn capture_live_view_state_if_changed(&mut self) -> bool {
         if self.editor_is_historical_preview() {
             return false;
         }
         let Some(document_id) = self.vault.active_document else {
             return false;
         };
+        // A platform IME composition is transient marked text until it is committed. Do not
+        // persist offsets into that transient snapshot: after a crash the file on disk may still
+        // contain the pre-composition text, and restoring a marked-text caret would be misleading.
+        if self.ime_document == Some(document_id) {
+            return false;
+        }
         if self.editor_list_document != Some(document_id) {
             return false;
         }
-        let top_line = self.editor_list.logical_scroll_top().item_ix;
+        let top = self.editor_list.logical_scroll_top();
+        let top_line = top.item_ix;
         let Some(document) = self.vault.documents.get(&document_id) else {
             return false;
         };
         self.editor.top_visible_line = top_line;
-        self.editor.scrolled_from_top = top_line > 0;
+        self.editor.scrolled_from_top =
+            top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
         let changed = self.vault.session.upsert_file_view_state(
             document.relative_path.clone(),
             document.editor.cursor_offset().0,
+            editor_selection_anchor_offset(document),
             top_line,
         );
         if changed {
@@ -1455,14 +2061,29 @@ impl WorkspaceWindow {
             .session
             .file_view_state(&document.relative_path)
             .cloned();
-        let (cursor_offset, top_line) = state
-            .map(|state| (state.cursor_offset, state.top_line))
-            .unwrap_or((document.editor.cursor_offset().0, 0));
+        let (cursor_offset, selection_anchor_offset, top_line) = state
+            .map(|state| {
+                (
+                    state.cursor_offset,
+                    state.selection_anchor_offset,
+                    state.top_line,
+                )
+            })
+            .unwrap_or((document.editor.cursor_offset().0, None, 0));
         let source = document.editor.source();
         let cursor_offset = clamp_char_boundary(&source, cursor_offset.min(source.len()));
-        let _ = document
-            .editor
-            .set_cursor(SourceOffset(cursor_offset), false);
+        let selection_anchor_offset = selection_anchor_offset
+            .map(|anchor| clamp_char_boundary(&source, anchor.min(source.len())))
+            .filter(|anchor| *anchor != cursor_offset);
+        if let Some(anchor) = selection_anchor_offset {
+            let _ = document
+                .editor
+                .select(SourceOffset(anchor), SourceOffset(cursor_offset));
+        } else {
+            let _ = document
+                .editor
+                .set_cursor(SourceOffset(cursor_offset), false);
+        }
         self.editor.reveal_line = source[..cursor_offset]
             .bytes()
             .filter(|byte| *byte == b'\n')
@@ -1571,6 +2192,8 @@ impl WorkspaceWindow {
 
     fn begin_editor_selection(&mut self, line: usize, offset: SourceOffset, extend: bool) {
         self.reset_caret_blink();
+        self.vertical_caret_column = None;
+        self.vertical_caret_x = None;
         if self.search.mode == SearchMode::Global {
             self.search.input_focused = false;
         }
@@ -1617,6 +2240,8 @@ impl WorkspaceWindow {
             return;
         }
         self.reset_caret_blink();
+        self.vertical_caret_column = None;
+        self.vertical_caret_x = None;
         if self.search.mode == SearchMode::Global {
             self.search.input_focused = false;
         }
@@ -1643,6 +2268,8 @@ impl WorkspaceWindow {
     }
 
     fn extend_editor_selection(&mut self, line: usize, offset: SourceOffset) {
+        self.vertical_caret_column = None;
+        self.vertical_caret_x = None;
         let Some(anchor) = self.mouse_selection_anchor else {
             return;
         };
@@ -1696,11 +2323,13 @@ impl WorkspaceWindow {
         }
         if self.rename_edit.is_some() {
             self.handle_rename_key(event);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
         if self.find.open && self.find.input_focused {
             self.handle_find_key(event, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -1708,21 +2337,72 @@ impl WorkspaceWindow {
             || (self.search.mode == SearchMode::Global && self.search.input_focused);
         if search_captures_keyboard {
             self.handle_search_key(event);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
+
+        let key = event.keystroke.key.as_str();
+        if self.git.history_open && matches!(key, "up" | "down") {
+            if self.step_git_history_preview(key == "down", cx) {
+                return;
+            }
+        }
+
         let Some(document_id) = self.vault.active_document else {
             return;
         };
         if self.editor_is_read_only() {
+            if Self::keystroke_attempts_edit(event) {
+                self.show_read_only_edit_notice();
+                cx.notify();
+            }
             return;
         }
-        let key = event.keystroke.key.as_str();
-        let (edited, moved) = {
+
+        if matches!(key, "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down")
+            && self.ime_document == Some(document_id)
+        {
+            // A command key ends the current marked-text transaction before applying an editor
+            // command. This keeps the platform marked range from surviving a cursor/delete move.
+            self.finish_ime_composition();
+        }
+
+        if matches!(key, "up" | "down") {
+            let before = self
+                .vault
+                .documents
+                .get(&document_id)
+                .map(|document| document.editor.cursor_offset());
+            if let Some(preferred_x) = self.move_vertical_caret_visual(
+                key == "down",
+                event.keystroke.modifiers.shift,
+            ) {
+                cx.stop_propagation();
+                self.vertical_caret_x = Some(preferred_x);
+                self.vertical_caret_column = None;
+                let after = self
+                    .vault
+                    .documents
+                    .get(&document_id)
+                    .map(|document| document.editor.cursor_offset());
+                if before != after {
+                    self.sync_reveal_to_active_cursor();
+                    self.ensure_active_caret_visible();
+                    cx.notify();
+                }
+                return;
+            }
+            self.vertical_caret_x = None;
+        }
+
+        let preferred_vertical = self.vertical_caret_column;
+        let (edited, moved, vertical_column) = {
             let Some(document) = self.vault.documents.get_mut(&document_id) else {
                 return;
             };
             let mut moved = false;
+            let mut vertical_column = None;
             let edited = match key {
                 "backspace" => document.editor.backspace().ok().flatten().is_some(),
                 "delete" => document.editor.delete_forward().ok().flatten().is_some(),
@@ -1745,38 +2425,58 @@ impl WorkspaceWindow {
                     }
                 }
                 "left" => {
-                    moved = document
+                    let before = document.editor.cursor_offset();
+                    if document
                         .editor
                         .move_grapheme(false, event.keystroke.modifiers.shift)
-                        .is_ok();
+                        .is_ok()
+                    {
+                        moved = document.editor.cursor_offset() != before;
+                    }
                     false
                 }
                 "right" => {
-                    moved = document
+                    let before = document.editor.cursor_offset();
+                    if document
                         .editor
                         .move_grapheme(true, event.keystroke.modifiers.shift)
-                        .is_ok();
+                        .is_ok()
+                    {
+                        moved = document.editor.cursor_offset() != before;
+                    }
+                    false
+                }
+                "up" | "down" => {
+                    let before = document.editor.cursor_offset();
+                    if let Ok(column) = document.editor.move_vertical_line(
+                        key == "down",
+                        preferred_vertical,
+                        event.keystroke.modifiers.shift,
+                    ) {
+                        vertical_column = Some(column);
+                        moved = document.editor.cursor_offset() != before;
+                    }
                     false
                 }
                 _ => {
-                    if !event.keystroke.modifiers.platform
-                        && !event.keystroke.modifiers.control
-                        && !event.keystroke.modifiers.alt
-                    {
-                        event.keystroke.key_char.as_deref().is_some_and(|text| {
-                            !text.is_empty() && document.editor.insert(text).is_ok()
-                        })
-                    } else {
-                        false
-                    }
+                    // Printable text is delivered by GPUI's platform `InputHandler` after this
+                    // key event propagates. Keeping a second key_char insertion path here would
+                    // duplicate input and bypass UTF-16/IME composition semantics.
+                    false
                 }
             };
             if edited {
                 document.mark_edited();
             }
-            (edited, moved)
+            (edited, moved, vertical_column)
         };
 
+        self.vertical_caret_column = if matches!(key, "up" | "down") {
+            vertical_column.or(preferred_vertical)
+        } else {
+            self.vertical_caret_x = None;
+            None
+        };
         if edited {
             self.editor.dirty_since.insert(document_id, Instant::now());
             self.app.status_message = None;
@@ -1784,8 +2484,48 @@ impl WorkspaceWindow {
         }
         if edited || moved {
             self.sync_reveal_to_active_cursor();
+            if moved {
+                self.ensure_active_caret_visible();
+            }
             cx.notify();
         }
+        if matches!(key, "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down") {
+            // These editor commands are handled above. Prevent GPUI from subsequently forwarding
+            // their key_char to the platform input handler (ordinary printable keys intentionally
+            // keep propagating and are handled by EntityInputHandler below).
+            cx.stop_propagation();
+        }
+    }
+
+    fn editor_accepts_platform_input(&self) -> bool {
+        self.vault.active_document.is_some()
+            && !self.editor_is_read_only()
+            && self.rename_edit.is_none()
+            && !self.settings_open
+            && !self.vault_switcher_open
+            && self.font_picker.is_none()
+            && !(self.find.open && self.find.input_focused)
+            && self.search.mode != SearchMode::QuickOpen
+            && !(self.search.mode == SearchMode::Global && self.search.input_focused)
+    }
+
+    fn finish_ime_composition(&mut self) {
+        if let Some(document_id) = self.ime_document.take()
+            && let Some(document) = self.vault.documents.get_mut(&document_id)
+        {
+            document.editor.finish_composition();
+        }
+        self.ime_marked_range = None;
+    }
+
+    fn platform_edit_applied(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
+        self.vertical_caret_column = None;
+        self.vertical_caret_x = None;
+        self.editor.dirty_since.insert(document_id, Instant::now());
+        self.app.status_message = None;
+        self.editor.invalidate_projection();
+        self.sync_reveal_to_active_cursor();
+        cx.notify();
     }
 
     fn sync_reveal_to_active_cursor(&mut self) {
@@ -1805,6 +2545,142 @@ impl WorkspaceWindow {
             self.editor.reveal_line = line;
             self.editor.invalidate_projection();
         }
+    }
+
+    /// Keep keyboard-driven caret navigation inside the editor viewport. The paint-ready
+    /// `TextLayout` cache gives us the caret's exact shaped y coordinate, including soft wraps.
+    /// When the target block has not been painted yet, fall back to revealing its virtual-list
+    /// item; the next key event can then use the shaped cache without synchronously laying out the
+    /// document.
+    fn ensure_active_caret_visible(&mut self) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        let cursor = document.editor.cursor_offset();
+        let cursor_byte = cursor.0.min(source.len());
+        let line = source[..cursor_byte]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+
+        let viewport = self.editor_list.viewport_bounds();
+        let viewport_top = f32::from(viewport.top());
+        let viewport_bottom = f32::from(viewport.bottom());
+        let viewport_ready = viewport_bottom - viewport_top > 0.5;
+        let scroll_delta = viewport_ready.then(|| {
+            let layouts = self.editor_block_layouts.borrow();
+            layouts.get(&line).and_then(|current| {
+                let visible = editor_block::source_to_visible_byte(&current.block, cursor)?;
+                if visible < current.visible_offset {
+                    return None;
+                }
+                let local = visible
+                    .saturating_sub(current.visible_offset)
+                    .min(current.layout.len());
+                let position = current.layout.position_for_index(local)?;
+                let line_height = f32::from(current.layout.line_height()).max(1.0);
+                Some(caret_visibility_scroll_delta(
+                    f32::from(position.y),
+                    line_height,
+                    viewport_top,
+                    viewport_bottom,
+                ))
+            })
+        });
+
+        match scroll_delta.flatten() {
+            Some(delta) if delta.abs() > 0.5 => self.editor_list.scroll_by(px(delta)),
+            Some(_) => {}
+            None if line < self.editor_list.item_count() => {
+                self.editor_list.scroll_to_reveal_item(line);
+            }
+            None => {}
+        }
+
+        let top = self.editor_list.logical_scroll_top();
+        self.editor.top_visible_line = top.item_ix;
+        self.editor.scrolled_from_top =
+            top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
+    }
+
+    /// Move the caret by one *shaped visual row*, rather than one source line. The cache is
+    /// populated from the exact GPUI `TextLayout`s used to paint visible editor blocks, so this
+    /// uses the same soft-wrap decisions, proportional glyph advances, list hanging indents and
+    /// font metrics the user sees on screen. Returns `None` when the target is outside the shaped
+    /// viewport cache; callers then fall back to the rope/logical-line mover.
+    fn move_vertical_caret_visual(&mut self, down: bool, extend: bool) -> Option<f32> {
+        let document_id = self.vault.active_document?;
+        let cursor = self
+            .vault
+            .documents
+            .get(&document_id)?
+            .editor
+            .cursor_offset();
+
+        let layouts = self.editor_block_layouts.borrow();
+        let current = layouts.get(&self.editor.reveal_line)?.clone();
+        let visible = editor_block::source_to_visible_byte(&current.block, cursor)?;
+        if visible < current.visible_offset {
+            return None;
+        }
+        let local = visible
+            .saturating_sub(current.visible_offset)
+            .min(current.layout.len());
+        let position = current.layout.position_for_index(local)?;
+        let preferred_x = self.vertical_caret_x.unwrap_or(f32::from(position.x));
+        let line_height = f32::from(current.layout.line_height()).max(1.0);
+        let target_y = f32::from(position.y)
+            + if down {
+                line_height * 1.5
+            } else {
+                -line_height * 0.5
+            };
+        let current_bounds = current.layout.bounds();
+        let current_top = f32::from(current_bounds.top());
+        let current_bottom = f32::from(current_bounds.bottom());
+
+        let (target, y) = if target_y >= current_top && target_y < current_bottom {
+            (current, target_y)
+        } else {
+            let adjacent_line = if down {
+                self.editor.reveal_line.checked_add(1)?
+            } else {
+                self.editor.reveal_line.checked_sub(1)?
+            };
+            let adjacent = layouts.get(&adjacent_line)?.clone();
+            let bounds = adjacent.layout.bounds();
+            let half_line = f32::from(adjacent.layout.line_height()) * 0.5;
+            let y = if down {
+                f32::from(bounds.top()) + half_line
+            } else {
+                f32::from(bounds.bottom()) - half_line
+            };
+            (adjacent, y)
+        };
+
+        let local = target
+            .layout
+            .index_for_position(Point::new(px(preferred_x), px(y)))
+            .unwrap_or_else(|nearest| nearest)
+            .min(target.layout.len());
+        let visible = target
+            .visible_offset
+            .saturating_add(local)
+            .min(target.block.visible_text().len());
+        let source = visible_byte_to_source(&target.block, visible);
+        drop(layouts);
+
+        self.vault
+            .documents
+            .get_mut(&document_id)?
+            .editor
+            .set_cursor(source, extend)
+            .ok()?;
+        Some(preferred_x)
     }
 
     fn begin_rename_selected(&mut self) {
@@ -2726,8 +3602,13 @@ impl WorkspaceWindow {
         self.open_find_in_file(cx);
     }
 
-    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(cx);
+    fn on_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(window, cx);
     }
 
     fn on_open_vault_manager(
@@ -2791,6 +3672,56 @@ impl WorkspaceWindow {
 
     fn editor_is_read_only(&self) -> bool {
         self.editor_is_historical_preview() || self.app.settings.reading_mode
+    }
+
+    fn keystroke_attempts_edit(event: &KeyDownEvent) -> bool {
+        matches!(event.keystroke.key.as_str(), "backspace" | "delete" | "enter" | "tab")
+            || (!event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt
+                && event
+                    .keystroke
+                    .key_char
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty()))
+    }
+
+    fn show_read_only_edit_notice(&mut self) {
+        let message = if self.editor_is_historical_preview() {
+            "Git history preview is read-only. Press Cancel before editing."
+        } else {
+            "Reading mode is read-only. Disable Reading mode before editing."
+        };
+        self.show_notice(message);
+    }
+
+    fn step_git_history_preview(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        if !self.git.history_open || self.git.history_entries.is_empty() {
+            return false;
+        }
+        let current_oid = self
+            .git
+            .preview_loading_oid
+            .as_deref()
+            .or_else(|| self.git.preview.as_ref().map(|preview| preview.commit_oid.as_str()));
+        let current = current_oid.and_then(|oid| {
+            self.git
+                .history_entries
+                .iter()
+                .position(|entry| entry.oid == oid)
+        });
+        let next = match current {
+            Some(index) if down => (index + 1).min(self.git.history_entries.len() - 1),
+            Some(index) => index.saturating_sub(1),
+            None => 0,
+        };
+        self.git_history_list.scroll_to(ListOffset {
+            item_ix: next,
+            offset_in_item: px(0.0),
+        });
+        let oid = self.git.history_entries[next].oid.clone();
+        self.request_git_preview(oid, false, cx);
+        true
     }
 
     fn reset_minimap_for_navigation(&mut self) {
@@ -3232,7 +4163,7 @@ impl WorkspaceWindow {
                         } else {
                             self.schedule_git_status_refresh();
                         }
-                        self.git.history_entries = Arc::from([]);
+                        self.git.history_cache.remove(&path);
                         self.show_notice("Committed active note to Git");
                         if self.git.history_open && self.vault.active_document == Some(document_id)
                         {
@@ -3265,9 +4196,14 @@ impl WorkspaceWindow {
                 match entries {
                     Ok(entries) => {
                         self.git.error = None;
-                        self.git.history_entries = entries.into();
+                        let entries: Arc<[crate::git::GitHistoryEntry]> = entries.into();
+                        self.git.history_cache.insert(path.clone(), entries.clone());
+                        self.git.history_entries = entries;
                         self.git.history_for_document = Some(document_id);
                         self.git.history_for_path = Some(path);
+                        if self.git_history_list.item_count() != self.git.history_entries.len() {
+                            self.git_history_list.reset(self.git.history_entries.len());
+                        }
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
@@ -3473,11 +4409,23 @@ impl WorkspaceWindow {
             limit: GIT_HISTORY_LIMIT,
         };
         if self.git_worker.requests.try_send(request).is_ok() {
+            let same_scope = self.git.history_for_document == Some(document_id)
+                && self.git.history_for_path.as_deref() == Some(path.as_str());
             self.git.history_generation = generation;
             self.git.history_loading = true;
             self.git.history_for_document = Some(document_id);
-            self.git.history_for_path = Some(path);
-            self.git.history_entries = Arc::from([]);
+            self.git.history_for_path = Some(path.clone());
+            if let Some(cached) = self.git.history_cache.get(&path) {
+                self.git.history_entries = cached.clone();
+                if !same_scope
+                    || self.git_history_list.item_count() != self.git.history_entries.len()
+                {
+                    self.git_history_list.reset(self.git.history_entries.len());
+                }
+            } else if !same_scope {
+                self.git.history_entries = Arc::from([]);
+                self.git_history_list.reset(0);
+            }
         } else {
             self.git.history_loading = false;
             self.app.status_message =
@@ -3606,7 +4554,13 @@ impl WorkspaceWindow {
             .editor
             .dirty_since
             .iter()
-            .filter_map(|(id, since)| (now.duration_since(*since) >= AUTOSAVE_DELAY).then_some(*id))
+            .filter_map(|(id, since)| {
+                // Marked IME text is not committed user input yet. Saving it while the candidate
+                // window is still active would make a crash persist an intermediate composition.
+                (self.ime_document != Some(*id)
+                    && now.duration_since(*since) >= AUTOSAVE_DELAY)
+                    .then_some(*id)
+            })
             .collect::<Vec<_>>();
         let mut queued = false;
         for document_id in due {
@@ -4044,11 +4998,27 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.vault_switcher_open = false;
         self.context_menu = None;
         self.font_picker = None;
-        self.settings_open = true;
+        self.settings_open = false;
+        let settings = self.app.settings.clone();
+        let tree_sort = self.vault.tree_sort;
+        let available_fonts = self.available_fonts.clone();
+        let target_workspace = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                bootstrap::open_settings_window(
+                    settings,
+                    tree_sort,
+                    available_fonts,
+                    target_workspace,
+                    cx,
+                );
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -4501,6 +5471,8 @@ impl WorkspaceWindow {
 
     fn cut_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editor_is_read_only() {
+            self.show_read_only_edit_notice();
+            cx.notify();
             return false;
         }
         let Some(id) = self.vault.active_document else {
@@ -4519,6 +5491,8 @@ impl WorkspaceWindow {
             return false;
         }
         document.mark_edited();
+        self.vertical_caret_column = None;
+        self.vertical_caret_x = None;
         self.editor.dirty_since.insert(id, Instant::now());
         self.editor.invalidate_projection();
         self.sync_reveal_to_active_cursor();
@@ -4527,11 +5501,15 @@ impl WorkspaceWindow {
 
     fn paste_editor_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editor_is_read_only() {
+            self.show_read_only_edit_notice();
+            cx.notify();
             return false;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(plain_text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return false;
         };
+        let text = crate::rich_clipboard::markdown_from_rich_clipboard(&plain_text)
+            .unwrap_or(plain_text);
         let Some(id) = self.vault.active_document else {
             return false;
         };
@@ -4542,6 +5520,8 @@ impl WorkspaceWindow {
             return false;
         }
         document.mark_edited();
+        self.vertical_caret_column = None;
+        self.vertical_caret_x = None;
         self.editor.dirty_since.insert(id, Instant::now());
         self.editor.invalidate_projection();
         self.sync_reveal_to_active_cursor();
@@ -5071,8 +6051,26 @@ impl WorkspaceWindow {
                 label = label.child(display_name);
             }
             let left = 4.0 + row.depth as f32 * 18.0;
+            let mut indent_guides = div()
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0));
+            for level in 0..row.depth {
+                indent_guides = indent_guides.child(
+                    div()
+                        .absolute()
+                        .left(rems((13.0 + level as f32 * 18.0) / 16.0))
+                        .top(rems(0.0 / 16.0))
+                        .bottom(rems(0.0 / 16.0))
+                        .w(px(1.0))
+                        .bg(BORDER),
+                );
+            }
             let mut line = div()
                 .id(SharedString::from(format!("tree-{}", id.0)))
+                .relative()
                 .h(rems(TREE_ROW_HEIGHT / 16.0))
                 .flex()
                 .items_center()
@@ -5084,6 +6082,7 @@ impl WorkspaceWindow {
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                .child(indent_guides)
                 .child(disclosure)
                 .child(label);
             if selected {
@@ -5285,7 +6284,7 @@ impl WorkspaceWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
                             .child(icons::icon(icons::SETTINGS, 16.0, TEXT_MUTED)),
                     );
                 let git_callout = self.render_git_sidebar_callout(cx);
@@ -5933,47 +6932,15 @@ impl WorkspaceWindow {
             return controls;
         }
 
-        if self.editor_is_historical_preview() {
-            let preview_label = self
-                .git
-                .preview
-                .as_ref()
-                .and_then(|preview| preview.committed_at.as_deref())
-                .map(git_history_date_label)
-                .map_or_else(|| "PREVIEW".to_owned(), |date| format!("PREVIEW · {date}"));
-            controls = controls
-                .child(
-                    div()
-                        .h(rems(24.0 / 16.0))
-                        .px_2()
-                        .rounded_sm()
-                        .bg(BG_SELECTED)
-                        .flex()
-                        .items_center()
-                        .text_size(ui_text_px(&self.app.settings, 9.5))
-                        .text_color(TEXT_MUTED)
-                        .child(preview_label),
-                )
-                .child(
-                    div()
-                        .id("git-return-current")
-                        .h(rems(28.0 / 16.0))
-                        .px_2()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(BG_HOVER))
-                        .flex()
-                        .items_center()
-                        .text_size(ui_text_px(&self.app.settings, 10.5))
-                        .text_color(TEXT_CHROME)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_git_preview();
-                            cx.notify();
-                        }))
-                        .child("Current"),
-                );
-        }
-
+        let changed = self.active_git_file_changed();
+        let preview = self.editor_is_historical_preview();
+        let history_color = if preview {
+            WARNING
+        } else if changed {
+            LINK
+        } else {
+            TEXT_MUTED
+        };
         let history_active = self.git.history_open;
         controls = controls.child(
             div()
@@ -5987,10 +6954,35 @@ impl WorkspaceWindow {
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_git_history(cx)))
-                .child(icons::icon(icons::GIT_HISTORY, 16.0, LINK)),
+                .child(icons::icon(icons::GIT_HISTORY, 16.0, history_color)),
         );
 
-        let changed = self.git.active_status.as_ref().is_some_and(|active| {
+        if preview {
+            let preview_label = self
+                .git
+                .preview
+                .as_ref()
+                .and_then(|preview| preview.committed_at.as_deref())
+                .map(git_history_date_label)
+                .map_or_else(|| "PREVIEW".to_owned(), |date| format!("PREVIEW · {date}"));
+            controls = controls.child(
+                div()
+                    .h(rems(24.0 / 16.0))
+                    .px_2()
+                    .rounded_sm()
+                    .bg(BG_SELECTED)
+                    .flex()
+                    .items_center()
+                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                    .text_color(WARNING)
+                    .child(preview_label),
+            );
+        }
+        controls
+    }
+
+    fn active_git_file_changed(&self) -> bool {
+        self.git.active_status.as_ref().is_some_and(|active| {
             self.vault.active_document == Some(active.document_id)
                 && self
                     .vault
@@ -6001,33 +6993,7 @@ impl WorkspaceWindow {
                             && document.editor.revision() == active.document_revision
                     })
                 && active.status.changed
-        });
-        if changed && !self.editor_is_historical_preview() {
-            controls = controls.child(
-                div()
-                    .id("git-commit-active-note")
-                    .h(rems(28.0 / 16.0))
-                    .px_3()
-                    .rounded_md()
-                    .bg(BG_ROOT)
-                    .border_1()
-                    .border_color(LINK)
-                    .text_color(LINK)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(ui_text_px(&self.app.settings, 10.5))
-                    .on_click(cx.listener(|this, _, _, cx| this.request_git_commit(cx)))
-                    .child(if self.git.operation_in_flight {
-                        "Committing…"
-                    } else {
-                        "Commit"
-                    }),
-            );
-        }
-        controls
+        })
     }
 
     fn render_reading_mode_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -6055,12 +7021,7 @@ impl WorkspaceWindow {
         if !self.git.history_open || !matches!(self.git.repo_state, GitRepoState::Ready) {
             return div().id("git-history-popup-empty");
         }
-        let mut rows = div()
-            .id("git-history-scroll")
-            .flex_1()
-            .min_h(rems(0.0 / 16.0))
-            .overflow_y_scroll()
-            .py_1();
+
         let active_history_path = self.vault.active_document.and_then(|document_id| {
             self.vault
                 .documents
@@ -6071,119 +7032,156 @@ impl WorkspaceWindow {
             self.git.history_for_document == Some(document_id)
                 && self.git.history_for_path.as_deref() == Some(path)
         });
-        if self.git.history_loading && history_scope_matches {
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_size(ui_text_px(&self.app.settings, 11.5))
-                    .text_color(TEXT_MUTED)
-                    .child("Loading Git history…"),
-            );
-        } else if !history_scope_matches {
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_size(ui_text_px(&self.app.settings, 11.5))
-                    .text_color(TEXT_MUTED)
-                    .child("History scope changed; reopen Git history for this note."),
-            );
+        let max_visible_rows = 5usize;
+        let row_height = 38.0;
+        let visible_rows = self.git.history_entries.len().clamp(1, max_visible_rows);
+        let list_height = row_height * visible_rows as f32;
+
+        let rows = if !history_scope_matches {
+            div()
+                .h(px(list_height))
+                .px_3()
+                .flex()
+                .items_center()
+                .text_size(ui_text_px(&self.app.settings, 11.5))
+                .text_color(TEXT_MUTED)
+                .child("History scope changed; reopen Git history for this note.")
+                .into_any_element()
         } else if self.git.history_entries.is_empty() {
-            rows = rows.child(
-                div()
-                    .px_3()
-                    .py_4()
-                    .text_size(ui_text_px(&self.app.settings, 11.5))
-                    .text_color(TEXT_MUTED)
-                    .child("No commits for this note yet."),
-            );
+            div()
+                .h(px(list_height))
+                .px_3()
+                .flex()
+                .items_center()
+                .text_size(ui_text_px(&self.app.settings, 11.5))
+                .text_color(TEXT_MUTED)
+                .child(if self.git.history_loading {
+                    "Loading Git history…"
+                } else {
+                    "No commits for this note yet."
+                })
+                .into_any_element()
         } else {
-            for (index, entry) in self.git.history_entries.iter().cloned().enumerate() {
+            if self.git_history_list.item_count() != self.git.history_entries.len() {
+                self.git_history_list.reset(self.git.history_entries.len());
+            }
+            let entries = self.git.history_entries.clone();
+            let selected_oid = self.git.preview.as_ref().map(|preview| preview.commit_oid.clone());
+            let loading_oid = self.git.preview_loading_oid.clone();
+            let settings = self.app.settings.clone();
+            let weak = cx.weak_entity();
+            list(self.git_history_list.clone(), move |index, _window, _app| {
+                let entry = entries[index].clone();
                 let oid_for_preview = entry.oid.clone();
                 let oid_for_restore = entry.oid.clone();
-                let selected = self.git.preview.as_ref().is_some_and(|preview| {
-                    preview.commit_oid == entry.oid
-                        && Some(preview.document_id) == self.vault.active_document
-                        && active_history_path.is_some_and(|(_, path)| path == preview.path)
-                });
-                let loading = self.git.preview_loading_oid.as_deref() == Some(entry.oid.as_str());
+                let selected = selected_oid.as_deref() == Some(entry.oid.as_str());
+                let loading = loading_oid.as_deref() == Some(entry.oid.as_str());
+                let active = selected || loading;
                 let stats = if entry.binary {
                     "binary".to_owned()
                 } else {
                     format!("+{}  -{}", entry.added, entry.deleted)
                 };
-                let row = div()
+                let preview_weak = weak.clone();
+                let restore_weak = weak.clone();
+                div()
                     .id(SharedString::from(format!("git-history-row-{index}")))
-                    .min_h(rems(58.0 / 16.0))
+                    .h(px(row_height))
                     .mx_1()
                     .px_2()
-                    .py_1()
                     .rounded_md()
-                    .bg(if selected { BG_SELECTED } else { BG_TAB })
+                    .bg(if active { BG_SELECTED } else { BG_TAB })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
                     .flex()
                     .items_center()
                     .gap_2()
+                    .on_click(move |_, _, app| {
+                        let _ = preview_weak.update(app, |this, cx| {
+                            this.request_git_preview(oid_for_preview.clone(), false, cx);
+                        });
+                    })
                     .child(
                         div()
-                            .id(SharedString::from(format!("git-history-preview-{index}")))
                             .flex_1()
                             .min_w(rems(0.0 / 16.0))
-                            .h_full()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(BG_HOVER))
-                            .rounded_sm()
-                            .px_2()
-                            .py_1()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_git_preview(oid_for_preview.clone(), false, cx);
-                            }))
-                            .child(
-                                div()
-                                    .min_w(rems(0.0 / 16.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(ui_text_px(&self.app.settings, 11.5))
-                                    .text_color(TEXT)
-                                    .child(if loading {
-                                        "Loading revision…".to_owned()
-                                    } else {
-                                        entry.subject.clone()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .text_size(ui_text_px(&self.app.settings, 9.5))
-                                    .text_color(TEXT_MUTED)
-                                    .child(git_history_date_label(&entry.committed_at))
-                                    .child(stats),
-                            ),
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(ui_text_px(&settings, 10.5))
+                            .text_color(if active { TEXT } else { TEXT_CHROME })
+                            .child(if loading {
+                                "Loading…".to_owned()
+                            } else {
+                                git_history_date_label(&entry.committed_at)
+                            }),
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("git-history-restore-{index}")))
-                            .size(rems(28.0 / 16.0))
+                            .ml_auto()
                             .flex_none()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(BG_HOVER))
+                            .min_w(rems(112.0 / 16.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_git_preview(oid_for_restore.clone(), true, cx);
-                            }))
-                            .child(icons::icon(icons::PLAY, 15.0, LINK)),
-                    );
-                rows = rows.child(row);
-            }
-        }
+                            .justify_end()
+                            .gap_2()
+                            .text_size(ui_text_px(&settings, 9.5))
+                            .text_color(TEXT_MUTED)
+                            .child(stats)
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "git-history-restore-{index}"
+                                    )))
+                                    .size(rems(26.0 / 16.0))
+                                    .flex_none()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_SELECTED))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(move |_, _, app| {
+                                        app.stop_propagation();
+                                        let _ = restore_weak.update(app, |this, cx| {
+                                            this.request_git_preview(
+                                                oid_for_restore.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child(icons::icon(icons::PLAY, 14.0, LINK)),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .h(px(list_height))
+            .w_full()
+            .into_any_element()
+        };
 
+        let history_range = if history_scope_matches && !self.git.history_entries.is_empty() {
+            let newest = self
+                .git
+                .history_entries
+                .first()
+                .map(|entry| git_history_day_label(&entry.committed_at));
+            let oldest = self
+                .git
+                .history_entries
+                .last()
+                .map(|entry| git_history_day_label(&entry.committed_at));
+            oldest.zip(newest).map(|(oldest, newest)| {
+                if oldest == newest {
+                    oldest
+                } else {
+                    format!("{oldest} — {newest}")
+                }
+            })
+        } else {
+            None
+        };
+        let read_only = self.editor_is_read_only();
         let editor_left = RAIL_WIDTH
             + if self.app.sidebar_visible {
                 self.app.settings.sidebar_width
@@ -6191,13 +7189,81 @@ impl WorkspaceWindow {
                 0.0
             };
 
+        let mut header_actions = div().flex().items_center().gap_1();
+        if read_only {
+            header_actions = header_actions.child(
+                div()
+                    .id("git-history-cancel-preview")
+                    .h(rems(28.0 / 16.0))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(WARNING)
+                    .text_color(WARNING)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .flex()
+                    .items_center()
+                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.editor_is_historical_preview() {
+                            this.close_git_preview();
+                        }
+                        if this.app.settings.reading_mode {
+                            this.toggle_reading_mode(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }))
+                    .child("Cancel"),
+            );
+        } else if self.active_git_file_changed() {
+            header_actions = header_actions.child(
+                div()
+                    .id("git-history-commit-now")
+                    .h(rems(28.0 / 16.0))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(LINK)
+                    .text_color(LINK)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .flex()
+                    .items_center()
+                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                    .on_click(cx.listener(|this, _, _, cx| this.request_git_commit(cx)))
+                    .child(if self.git.operation_in_flight {
+                        "Committing…"
+                    } else {
+                        "Commit now"
+                    }),
+            );
+        }
+        header_actions = header_actions.child(
+            div()
+                .id("git-history-close")
+                .size(rems(28.0 / 16.0))
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.git.history_open = false;
+                    this.close_git_preview();
+                    cx.notify();
+                }))
+                .child(icons::icon(icons::CLOSE, 13.0, TEXT_MUTED)),
+        );
+
         div()
             .id("git-history-popup")
             .absolute()
             .top(rems(92.0 / 16.0))
-            .left(rems((editor_left + 76.0) / 16.0))
-            .w(rems(410.0 / 16.0))
-            .h(rems(430.0 / 16.0))
+            .left(rems((editor_left + 58.0) / 16.0))
+            .w(rems(390.0 / 16.0))
             .rounded_xl()
             .overflow_hidden()
             .bg(BG_TAB)
@@ -6217,43 +7283,48 @@ impl WorkspaceWindow {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
-                            .text_size(ui_text_px(&self.app.settings, 12.5))
-                            .text_color(TEXT)
-                            .child("Git history"),
-                    )
-                    .child(
-                        div()
-                            .id("git-history-close")
-                            .size(rems(28.0 / 16.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(BG_HOVER))
+                            .min_w(rems(0.0 / 16.0))
+                            .flex_1()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.git.history_open = false;
-                                this.close_git_preview();
-                                cx.notify();
-                            }))
-                            .child(icons::icon(icons::CLOSE, 13.0, TEXT_MUTED)),
-                    ),
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(ui_text_px(&self.app.settings, 12.5))
+                                    .text_color(TEXT)
+                                    .child("Git history"),
+                            )
+                            .when_some(history_range, |title, range| {
+                                title.child(
+                                    div()
+                                        .min_w(rems(0.0 / 16.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(ui_text_px(&self.app.settings, 9.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child(range),
+                                )
+                            }),
+                    )
+                    .child(header_actions),
             )
             .child(rows)
             .child(
                 div()
-                    .h(rems(34.0 / 16.0))
+                    .h(rems(32.0 / 16.0))
                     .flex_none()
                     .px_3()
                     .border_t_1()
                     .border_color(BORDER)
                     .flex()
                     .items_center()
-                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                    .text_size(ui_text_px(&self.app.settings, 9.0))
                     .text_color(TEXT_MUTED)
-                    .child("Click a revision to preview · ▶ restores locally without committing"),
+                    .child("↑/↓ previews revisions · ▶ restores locally"),
             )
     }
 
@@ -6382,6 +7453,7 @@ impl WorkspaceWindow {
             && self.vault.session.upsert_file_view_state(
                 document.relative_path.clone(),
                 document.editor.cursor_offset().0,
+                editor_selection_anchor_offset(document),
                 0,
             )
         {
@@ -6497,6 +7569,8 @@ impl WorkspaceWindow {
         let editor_font_size = self.app.settings.font_size;
         let editor_font_family = self.app.settings.editor_font_family.clone();
         let ui_zoom = self.app.settings.ui_zoom;
+        self.editor_block_layouts.borrow_mut().clear();
+        let editor_block_layouts = self.editor_block_layouts.clone();
         let editor_list = list(self.editor_list.clone(), move |index, _window, _app| {
             let block = map_for_list.blocks[index].clone();
             let line_index = block.line_index;
@@ -6508,8 +7582,9 @@ impl WorkspaceWindow {
             };
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_text = code_block_copy_text(&map_for_list, &source_for_list, index);
-            let (element, text_layout) = render_editor_block(
+            let (mut element, text_layout) = render_editor_block(
                 &block,
+                &source_for_list,
                 index,
                 block_count,
                 &decorations,
@@ -6522,14 +7597,47 @@ impl WorkspaceWindow {
                 readable_width,
                 weak.clone(),
             );
+            if let Some(pending) = text_layout.as_ref() {
+                let ready_layout = pending.layout.clone();
+                let visible_offset = pending.visible_offset;
+                let ready_block = block.clone();
+                let ready_layouts = editor_block_layouts.clone();
+                // `TextLayout` geometry is initialized by GPUI only after request_layout +
+                // prepaint. Publish the cache entry from paint, never during list-row creation.
+                element = element.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, _, _| {
+                            ready_layouts.borrow_mut().insert(
+                                line_index,
+                                EditorBlockLayout {
+                                    block: ready_block.clone(),
+                                    layout: ready_layout.clone(),
+                                    visible_offset,
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+            }
 
+            let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
+            let pointer_visible_offset =
+                text_layout.as_ref().map_or(0, |pending| pending.visible_offset);
             let down_block = block.clone();
             let down_task_marker = block.task_marker.clone();
-            let down_layout = text_layout.clone();
+            let down_layout = pointer_layout.clone();
+            let down_visible_offset = pointer_visible_offset;
             let down_weak = weak.clone();
             let down_focus = focus_handle.clone();
             let move_block = block.clone();
-            let move_layout = text_layout.clone();
+            let move_layout = pointer_layout;
+            let move_visible_offset = pointer_visible_offset;
             let move_weak = weak.clone();
             let up_weak = weak.clone();
             let out_weak = weak.clone();
@@ -6544,6 +7652,7 @@ impl WorkspaceWindow {
                         let offset = source_offset_for_pointer(
                             &down_block,
                             down_layout.as_ref(),
+                            down_visible_offset,
                             event.position,
                         );
                         let open_link = event.click_count == 1
@@ -6584,6 +7693,7 @@ impl WorkspaceWindow {
                     let offset = source_offset_for_pointer(
                         &move_block,
                         move_layout.as_ref(),
+                        move_visible_offset,
                         event.position,
                     );
                     let _ = move_weak.update(app, |this, cx| {
@@ -6649,6 +7759,7 @@ impl WorkspaceWindow {
                 })
         });
         let editor_read_only = self.editor_is_read_only();
+        let editor_accepts_platform_input = self.editor_accepts_platform_input();
         let mut body = div()
             .relative()
             .flex_1()
@@ -6694,6 +7805,27 @@ impl WorkspaceWindow {
                     .when_some(minimap_panel, |row, panel| row.child(panel)),
             )
             .child(editor_scrollbar);
+        if editor_accepts_platform_input {
+            let input_entity = cx.entity();
+            let input_focus = self.focus_handle.clone();
+            body = body.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, app| {
+                        window.handle_input(
+                            &input_focus,
+                            ElementInputHandler::new(bounds, input_entity.clone()),
+                            app,
+                        );
+                    },
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0)),
+            );
+        }
         if self.editor.scrolled_from_top {
             let scroll_top_right = if minimap_visible {
                 self.app.settings.minimap_width + SCROLLBAR_WIDTH + SCROLLBAR_INSET + 12.0
@@ -8460,6 +9592,262 @@ impl Drop for WorkspaceWindow {
     }
 }
 
+impl EntityInputHandler for WorkspaceWindow {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
+        let range = editor_source_range_from_utf16(&document.editor, &range_utf16)?;
+        adjusted_range.replace(editor_utf16_range_from_source(
+            &document.editor,
+            SourceOffset(range.start)..SourceOffset(range.end),
+        )?);
+        let source = document.editor.source();
+        source.get(range).map(str::to_owned)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if !ignore_disabled_input && !self.editor_accepts_platform_input() {
+            return None;
+        }
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
+        let cursor = document.editor.cursor_offset();
+        let (range, reversed) = if let Some((a, b)) = document
+            .editor
+            .selection()
+            .filter(|(start, end)| start != end)
+        {
+            let start = SourceOffset(a.0.min(b.0));
+            let end = SourceOffset(a.0.max(b.0));
+            (start..end, cursor == start)
+        } else {
+            (cursor..cursor, false)
+        };
+        Some(UTF16Selection {
+            range: editor_utf16_range_from_source(&document.editor, range)?,
+            reversed,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let document_id = self.vault.active_document?;
+        if self.ime_document != Some(document_id) {
+            return None;
+        }
+        let document = self.vault.documents.get(&document_id)?;
+        editor_utf16_range_from_source(&document.editor, self.ime_marked_range.clone()?)
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_ime_composition();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor_is_read_only() {
+            self.show_read_only_edit_notice();
+            cx.notify();
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let range = {
+            let Some(document) = self.vault.documents.get(&document_id) else {
+                return;
+            };
+            range_utf16
+                .as_ref()
+                .and_then(|range| editor_source_range_from_utf16(&document.editor, range))
+                .or_else(|| {
+                    (self.ime_document == Some(document_id))
+                        .then(|| self.ime_marked_range.clone())
+                        .flatten()
+                        .map(|range| range.start.0..range.end.0)
+                })
+                .unwrap_or_else(|| editor_current_selection_range(&document.editor))
+        };
+        let composing = self.ime_document == Some(document_id) && self.ime_marked_range.is_some();
+        let edited = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| {
+                let result = if composing {
+                    document
+                        .editor
+                        .replace_and_finish_composition(range, new_text)
+                } else {
+                    document.editor.replace(range, new_text)
+                };
+                if result.is_ok() {
+                    document.mark_edited();
+                    true
+                } else {
+                    false
+                }
+            });
+        self.ime_document = None;
+        self.ime_marked_range = None;
+        if edited {
+            self.platform_edit_applied(document_id, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor_is_read_only() {
+            self.show_read_only_edit_notice();
+            cx.notify();
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let range = {
+            let Some(document) = self.vault.documents.get(&document_id) else {
+                return;
+            };
+            range_utf16
+                .as_ref()
+                .and_then(|range| editor_source_range_from_utf16(&document.editor, range))
+                .or_else(|| {
+                    (self.ime_document == Some(document_id))
+                        .then(|| self.ime_marked_range.clone())
+                        .flatten()
+                        .map(|range| range.start.0..range.end.0)
+                })
+                .unwrap_or_else(|| editor_current_selection_range(&document.editor))
+        };
+
+        let marked_range = {
+            let Some(document) = self.vault.documents.get_mut(&document_id) else {
+                return;
+            };
+            let Ok(outcome) = document.editor.replace_composing(range, new_text) else {
+                return;
+            };
+            let marked = outcome.new_range;
+            if let Some(relative) = new_selected_range_utf16.as_ref() {
+                let start = utf8_offset_for_utf16_in_str(new_text, relative.start, false);
+                let end = utf8_offset_for_utf16_in_str(new_text, relative.end, true);
+                let selection_start = SourceOffset(marked.start.0.saturating_add(start));
+                let selection_end = SourceOffset(marked.start.0.saturating_add(end));
+                let _ = document.editor.select(selection_start, selection_end);
+            }
+            if new_text.is_empty() {
+                document.editor.finish_composition();
+            }
+            document.mark_edited();
+            marked
+        };
+
+        if new_text.is_empty() {
+            self.ime_document = None;
+            self.ime_marked_range = None;
+        } else {
+            self.ime_document = Some(document_id);
+            self.ime_marked_range = Some(marked_range);
+        }
+        self.platform_edit_applied(document_id, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
+        let source = editor_source_offset_from_utf16(&document.editor, range_utf16.start, false)?;
+        let line_index = CoordinateMapper::new(&document.editor)
+            .source_to_point(source)
+            .ok()?
+            .row;
+        let layout = self
+            .editor_block_layouts
+            .borrow()
+            .get(&line_index)
+            .cloned()?;
+        let visible = editor_block::source_to_visible_byte(&layout.block, source)?;
+        if visible < layout.visible_offset {
+            return None;
+        }
+        let local = visible
+            .saturating_sub(layout.visible_offset)
+            .min(layout.layout.len());
+        let position = layout.layout.position_for_index(local)?;
+        Some(Bounds::new(
+            position,
+            size(px(1.0), layout.layout.line_height()),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let document_id = self.vault.active_document?;
+        let layout = self
+            .editor_block_layouts
+            .borrow()
+            .values()
+            .filter(|entry| {
+                let bounds = entry.layout.bounds();
+                f32::from(point.y) >= f32::from(bounds.top())
+                    && f32::from(point.y) < f32::from(bounds.bottom())
+            })
+            .min_by_key(|entry| entry.block.line_index)
+            .cloned()?;
+        let local = layout
+            .layout
+            .index_for_position(point)
+            .unwrap_or_else(|nearest| nearest)
+            .min(layout.layout.len());
+        let visible = layout
+            .visible_offset
+            .saturating_add(local)
+            .min(layout.block.visible_text().len());
+        let source = visible_byte_to_source(&layout.block, visible);
+        let document = self.vault.documents.get(&document_id)?;
+        CoordinateMapper::new(&document.editor)
+            .source_to_utf16(source)
+            .ok()
+            .map(|offset| offset.0)
+    }
+}
+
 impl Focusable for WorkspaceWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -8593,6 +9981,7 @@ impl Render for WorkspaceWindow {
 
 fn render_editor_block(
     block: &VisualBlock,
+    source: &str,
     index: usize,
     block_count: usize,
     decorations: &editor_block::BlockDecorations,
@@ -8604,7 +9993,7 @@ fn render_editor_block(
     ui_zoom: f32,
     readable_width: f32,
     weak: gpui::WeakEntity<WorkspaceWindow>,
-) -> (gpui::Stateful<gpui::Div>, Option<TextLayout>) {
+) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
     let prepared = editor_block::prepare(block, decorations);
     let style = prepared.primary_style;
     let is_code = prepared.is_code;
@@ -8616,12 +10005,25 @@ fn render_editor_block(
     let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
     let mut text_layout = None;
 
-    let inner = if is_hidden_only {
-        div().w_full().h(px(EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom))
-    } else if is_code {
+    // Indentation guides represent source indentation, not presentation wrapping. Derive the
+    // levels from the Markdown source line so hidden markers/replacements cannot invent guides.
+    // The guide itself is clipped to the first shaped row below, so a soft-wrapped continuation
+    // does not look like another source-level indent (matching Obsidian's source hierarchy cue).
+    let source_line = source
+        .get(block.source.start.0..block.source.end.0)
+        .unwrap_or("");
+    let indent_guides = if is_code {
+        0
+    } else {
+        editor_block::indent_guide_count(source_line)
+    };
+    let inner = if is_code {
         let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
         let layout = text.layout().clone();
-        text_layout = Some(layout.clone());
+        text_layout = Some(PendingEditorBlockLayout {
+            layout: layout.clone(),
+            visible_offset: 0,
+        });
         let mut row = div()
             .relative()
             .w_full()
@@ -8732,6 +10134,8 @@ fn render_editor_block(
             );
         }
         row
+    } else if is_hidden_only {
+        div().w_full().h(px(EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom))
     } else if is_rule {
         div()
             .w_full()
@@ -8773,7 +10177,10 @@ fn render_editor_block(
                     clip_highlights(&prepared.highlights, prefix_byte..prepared.text.len()),
                 );
             let layout = body_text.layout().clone();
-            text_layout = Some(layout.clone());
+            text_layout = Some(PendingEditorBlockLayout {
+                layout: layout.clone(),
+                visible_offset: prefix_byte,
+            });
             let mut row = div()
                 .relative()
                 .w_full()
@@ -8822,7 +10229,10 @@ fn render_editor_block(
         } else {
             let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
             let layout = text.layout().clone();
-            text_layout = Some(layout.clone());
+            text_layout = Some(PendingEditorBlockLayout {
+                layout: layout.clone(),
+                visible_offset: 0,
+            });
             let mut row = div()
                 .relative()
                 .w_full()
@@ -8884,10 +10294,35 @@ fn render_editor_block(
         _ => 0.0,
     };
 
+    let guide_step = editor_block::font_px(style)
+        * font_scale
+        * EDITOR_FALLBACK_CH_EM
+        * 4.0;
+    let mut guide_layer = div()
+        .absolute()
+        .top(rems(0.0 / 16.0))
+        .right(rems(0.0 / 16.0))
+        .bottom(rems(0.0 / 16.0))
+        .left(rems(0.0 / 16.0));
+    for level in 0..indent_guides {
+        guide_layer = guide_layer.child(
+            div()
+                .absolute()
+                .left(px(guide_step * (level + 1) as f32 - 1.0))
+                .top(rems(2.0 / 16.0))
+                .h(px(
+                    (editor_block::line_height_px(style) * font_scale - 4.0).max(1.0),
+                ))
+                .w(px(1.0))
+                .bg(BORDER),
+        );
+    }
     let mut content = div()
+        .relative()
         .w_full()
         .max_w(px(readable_width))
         .mx_auto()
+        .child(guide_layer)
         .child(inner);
     if is_code && round_top {
         content = content.mt_1();
@@ -8918,6 +10353,7 @@ fn render_editor_block(
 
     (
         div()
+            .relative()
             .id(SharedString::from(format!(
                 "editor-block-{}",
                 block.line_index
@@ -8932,26 +10368,25 @@ fn render_editor_block(
 fn source_offset_for_pointer(
     block: &VisualBlock,
     layout: Option<&TextLayout>,
+    visible_offset: usize,
     position: Point<Pixels>,
 ) -> SourceOffset {
     let Some(layout) = layout else {
         return block.source.start;
     };
-    let mut visible = layout
+    let local = layout
         .index_for_position(position)
         .unwrap_or_else(|nearest| nearest)
         .min(layout.len());
-    if let Some(prefix) = editor_block::hanging_prefix_byte(block) {
-        let full_visible_len = block.visible_text().len();
-        if prefix > 0 && layout.len().saturating_add(prefix) == full_visible_len {
-            if f32::from(position.x) < f32::from(layout.bounds().origin.x)
-                && let Some(task_marker) = block.task_marker.as_ref()
-            {
-                return task_marker.start;
-            }
-            visible = visible.saturating_add(prefix).min(full_visible_len);
-        }
+    if visible_offset > 0
+        && f32::from(position.x) < f32::from(layout.bounds().origin.x)
+        && let Some(task_marker) = block.task_marker.as_ref()
+    {
+        return task_marker.start;
     }
+    let visible = visible_offset
+        .saturating_add(local)
+        .min(block.visible_text().len());
     visible_byte_to_source(block, visible)
 }
 
@@ -8997,6 +10432,32 @@ fn next_char_boundary(text: &str, cursor: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+fn caret_visibility_scroll_delta(
+    caret_top: f32,
+    caret_height: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+) -> f32 {
+    let viewport_height = (viewport_bottom - viewport_top).max(0.0);
+    if viewport_height <= 0.5 {
+        return 0.0;
+    }
+    let caret_height = caret_height.max(1.0).min(viewport_height);
+    let margin = (caret_height * 0.35)
+        .min(8.0)
+        .min(((viewport_height - caret_height) * 0.5).max(0.0));
+    let safe_top = viewport_top + margin;
+    let safe_bottom = viewport_bottom - margin;
+    let caret_bottom = caret_top + caret_height;
+    if caret_top < safe_top {
+        caret_top - safe_top
+    } else if caret_bottom > safe_bottom {
+        caret_bottom - safe_bottom
+    } else {
+        0.0
+    }
+}
+
 fn code_block_rounding(map: &DisplayMap, index: usize) -> (bool, bool) {
     let Some(block) = map.blocks.get(index) else {
         return (false, false);
@@ -9004,21 +10465,21 @@ fn code_block_rounding(map: &DisplayMap, index: usize) -> (bool, bool) {
     let Some(part) = block.code_block else {
         return (false, false);
     };
-    let visible = block_has_visible_content(block);
     let previous = index.checked_sub(1).and_then(|i| map.blocks.get(i));
     let next = map.blocks.get(index + 1);
+
+    // Fence marker visibility is an editing affordance, not block geometry. Keep the same
+    // connected code surface and outer spacing whether the active code group reveals ```/~~~
+    // source markers or hides them. This avoids the inactive state degenerating into three
+    // detached background strips and keeps focus changes layout-stable.
     let round_top = match part {
-        CodeBlockPart::OpeningFence => visible,
-        CodeBlockPart::Body => previous.is_none_or(|previous| {
-            previous.code_block != Some(CodeBlockPart::Body) && !block_has_visible_content(previous)
-        }),
+        CodeBlockPart::OpeningFence => true,
+        CodeBlockPart::Body => previous.is_none_or(|previous| previous.code_block.is_none()),
         CodeBlockPart::ClosingFence => false,
     };
     let round_bottom = match part {
-        CodeBlockPart::ClosingFence => visible,
-        CodeBlockPart::Body => next.is_none_or(|next| {
-            next.code_block != Some(CodeBlockPart::Body) && !block_has_visible_content(next)
-        }),
+        CodeBlockPart::ClosingFence => true,
+        CodeBlockPart::Body => next.is_none_or(|next| next.code_block.is_none()),
         CodeBlockPart::OpeningFence => false,
     };
     (round_top, round_bottom)
@@ -9073,6 +10534,98 @@ fn git_history_date_label(value: &str) -> String {
     } else {
         format!("{date} {time}")
     }
+}
+
+fn git_history_day_label(value: &str) -> String {
+    value.get(0..10).unwrap_or(value).to_owned()
+}
+
+fn editor_selection_anchor_offset(document: &Document) -> Option<usize> {
+    let cursor = document.editor.cursor_offset();
+    document
+        .editor
+        .selection()
+        .filter(|(start, end)| start != end)
+        .map(|(start, end)| if cursor == start { end.0 } else { start.0 })
+}
+
+fn editor_current_selection_range(editor: &EditorAdapter) -> Range<usize> {
+    editor
+        .selection()
+        .filter(|(start, end)| start != end)
+        .map(|(start, end)| start.0.min(end.0)..start.0.max(end.0))
+        .unwrap_or_else(|| {
+            let cursor = editor.cursor_offset().0;
+            cursor..cursor
+        })
+}
+
+fn editor_source_offset_from_utf16(
+    editor: &EditorAdapter,
+    utf16: usize,
+    prefer_after: bool,
+) -> Option<SourceOffset> {
+    let mapper = CoordinateMapper::new(editor);
+    let total = mapper
+        .source_to_utf16(SourceOffset(editor.len()))
+        .ok()?
+        .0;
+    if utf16 > total {
+        return None;
+    }
+    if let Ok(offset) = mapper.utf16_to_source(Utf16Offset(utf16)) {
+        return Some(offset);
+    }
+    // The only in-range UTF-16 position that is not a valid scalar boundary is the code-unit
+    // split inside a surrogate pair, so boundary affinity must move by at most one code unit.
+    // Never walk arbitrarily across the document: a stale platform range must be rejected rather
+    // than silently retargeted to unrelated text.
+    let probe = if prefer_after {
+        utf16.checked_add(1).filter(|probe| *probe <= total)?
+    } else {
+        utf16.checked_sub(1)?
+    };
+    mapper.utf16_to_source(Utf16Offset(probe)).ok()
+}
+
+fn editor_source_range_from_utf16(
+    editor: &EditorAdapter,
+    range: &Range<usize>,
+) -> Option<Range<usize>> {
+    let start = editor_source_offset_from_utf16(editor, range.start, false)?.0;
+    let end = editor_source_offset_from_utf16(editor, range.end, true)?.0;
+    Some(start.min(end)..start.max(end))
+}
+
+fn editor_utf16_range_from_source(
+    editor: &EditorAdapter,
+    range: Range<SourceOffset>,
+) -> Option<Range<usize>> {
+    let mapper = CoordinateMapper::new(editor);
+    let start = mapper.source_to_utf16(range.start).ok()?.0;
+    let end = mapper.source_to_utf16(range.end).ok()?.0;
+    Some(start.min(end)..start.max(end))
+}
+
+fn utf8_offset_for_utf16_in_str(text: &str, utf16: usize, prefer_after: bool) -> usize {
+    let total = text.encode_utf16().count();
+    let target = utf16.min(total);
+    let mut units = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if units == target {
+            return byte;
+        }
+        let next = units + ch.len_utf16();
+        if target < next {
+            return if prefer_after {
+                byte + ch.len_utf8()
+            } else {
+                byte
+            };
+        }
+        units = next;
+    }
+    text.len()
 }
 
 fn scaled_ui_text_px(ui_font_size: f32, base: f32) -> Pixels {
@@ -9229,4 +10782,57 @@ fn is_markdown_path(path: &inkvault_core::VaultRelativePath) -> bool {
     path.0
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn platform_utf16_boundary_adapter_only_repairs_surrogate_split() {
+        let editor = EditorAdapter::new("a😀b");
+
+        assert_eq!(
+            editor_source_offset_from_utf16(&editor, 2, false),
+            Some(SourceOffset(1))
+        );
+        assert_eq!(
+            editor_source_offset_from_utf16(&editor, 2, true),
+            Some(SourceOffset(5))
+        );
+        assert_eq!(
+            editor_source_offset_from_utf16(&editor, 5, false),
+            None,
+            "out-of-document UTF-16 offsets must not be retargeted to EOF"
+        );
+        assert_eq!(editor_source_range_from_utf16(&editor, &(5..5)), None);
+    }
+
+    #[test]
+    fn caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge() {
+        assert_eq!(caret_visibility_scroll_delta(20.0, 20.0, 0.0, 100.0), 0.0);
+        assert!(caret_visibility_scroll_delta(-2.0, 20.0, 0.0, 100.0) < 0.0);
+        assert!(caret_visibility_scroll_delta(88.0, 20.0, 0.0, 100.0) > 0.0);
+    }
+
+    #[test]
+    fn code_block_rounding_is_stable_when_fence_markers_toggle() {
+        let source = "```shell\ncommand\n```";
+        let inactive = inkvault_core::display_map::build_display_map(
+            source,
+            Revision(1),
+            usize::MAX,
+        );
+        let focused = inkvault_core::display_map::build_display_map(source, Revision(1), 1);
+
+        let inactive_rounding = (0..inactive.blocks.len())
+            .map(|index| code_block_rounding(&inactive, index))
+            .collect::<Vec<_>>();
+        let focused_rounding = (0..focused.blocks.len())
+            .map(|index| code_block_rounding(&focused, index))
+            .collect::<Vec<_>>();
+
+        assert_eq!(inactive_rounding, focused_rounding);
+        assert_eq!(inactive_rounding, vec![(true, false), (false, false), (false, true)]);
+    }
 }
