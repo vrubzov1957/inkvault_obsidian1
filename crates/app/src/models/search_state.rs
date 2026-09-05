@@ -24,6 +24,12 @@ pub struct SearchState {
     /// Logical text-input focus. Global search may remain visible while the editor owns typing.
     pub input_focused: bool,
     pub query: String,
+    /// Platform text-input selection for the one-line Spotlight field, in UTF-16 code units.
+    pub input_selection_utf16: Range<usize>,
+    /// Whether the active caret is at the start of `input_selection_utf16`.
+    pub input_selection_reversed: bool,
+    /// Active IME marked range for Spotlight, in UTF-16 code units.
+    pub input_marked_range_utf16: Option<Range<usize>>,
     pub spotlight_commands: Vec<SpotlightCommandMatch>,
     pub spotlight_paths: Vec<PathItem>,
     pub spotlight_content: Vec<SearchHit>,
@@ -116,6 +122,13 @@ impl SearchState {
         }
     }
 
+    pub fn reset_spotlight_input_caret_to_end(&mut self) {
+        let end = self.query.encode_utf16().count();
+        self.input_selection_utf16 = end..end;
+        self.input_selection_reversed = false;
+        self.input_marked_range_utf16 = None;
+    }
+
     pub fn clear_spotlight_async_results(&mut self) {
         self.spotlight_content.clear();
         self.last_dispatched_query.clear();
@@ -129,6 +142,9 @@ impl Default for SearchState {
             mode: SearchMode::None,
             input_focused: false,
             query: String::new(),
+            input_selection_utf16: 0..0,
+            input_selection_reversed: false,
+            input_marked_range_utf16: None,
             spotlight_commands: Vec::new(),
             spotlight_paths: Vec::new(),
             spotlight_content: Vec::new(),
@@ -157,6 +173,21 @@ impl Default for SearchState {
 mod tests {
     use super::*;
     use inkvault_core::{FileId, VaultRelativePath, quick_open::PathItemKind};
+
+    #[test]
+    fn spotlight_input_caret_uses_utf16_units() {
+        let mut state = SearchState {
+            mode: SearchMode::Spotlight,
+            query: "A😀я".into(),
+            ..SearchState::default()
+        };
+        state.input_selection_utf16 = 0..0;
+        state.input_marked_range_utf16 = Some(0..1);
+        state.reset_spotlight_input_caret_to_end();
+        assert_eq!(state.input_selection_utf16, 4..4);
+        assert!(!state.input_selection_reversed);
+        assert!(state.input_marked_range_utf16.is_none());
+    }
 
     #[test]
     fn late_content_publish_can_restore_selection_by_stable_path_key() {

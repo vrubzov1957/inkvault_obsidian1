@@ -1,5 +1,10 @@
-use super::model::{MinimapRow, MinimapSegmentKind, MinimapSnapshot};
+use super::model::{MinimapSegmentKind, MinimapSnapshot};
 use inkvault_core::{DocumentId, Revision};
+
+/// Source lines keep a stable visual pitch while the whole document fits in the minimap. Only
+/// documents taller than the available bitmap are compressed. This mirrors editor geometry and
+/// prevents short notes from being stretched over the full minimap height.
+const MINIMAP_SOURCE_LINE_PITCH_PX: u32 = 2;
 
 /// Colors are stored in BGRA byte order because GPUI 0.2.2's `RenderImage` contract consumes
 /// cached image bytes in BGRA format.
@@ -44,16 +49,27 @@ pub fn rasterize(
         pixels.extend_from_slice(&palette.background);
     }
 
-    let total_lines = snapshot.source_line_count.max(1) as f32;
-    let mut selected_rows = vec![None::<(usize, u32)>; height as usize];
+    let total_lines = snapshot.source_line_count.max(1);
+    let packed_height = total_lines.saturating_mul(MINIMAP_SOURCE_LINE_PITCH_PX);
+    let compressed = packed_height > height;
+    let mut selected_rows = vec![None::<(usize, f32)>; height as usize];
     for (row_index, row) in snapshot.sampled_rows.iter().enumerate() {
-        let line_mid = (row.source_line_start as f32 + row.source_line_end as f32) * 0.5;
-        let y = ((line_mid / total_lines) * height as f32).floor() as usize;
-        let y = y.min(height.saturating_sub(1) as usize);
-        let score = row_visual_score(row);
+        let (y, distance) = if compressed {
+            let line_mid = (row.source_line_start as f32 + row.source_line_end as f32) * 0.5;
+            let mapped = (line_mid / total_lines as f32) * height as f32;
+            let y = mapped.floor().min(height.saturating_sub(1) as f32) as usize;
+            let distance = (mapped - (y as f32 + 0.5)).abs();
+            (y, distance)
+        } else {
+            let y = row
+                .source_line_start
+                .saturating_mul(MINIMAP_SOURCE_LINE_PITCH_PX)
+                .min(height.saturating_sub(1)) as usize;
+            (y, 0.0)
+        };
         match selected_rows[y] {
-            Some((_, previous_score)) if previous_score >= score => {}
-            _ => selected_rows[y] = Some((row_index, score)),
+            Some((_, previous_distance)) if previous_distance <= distance => {}
+            _ => selected_rows[y] = Some((row_index, distance)),
         }
     }
 
@@ -101,25 +117,6 @@ impl MinimapPalette {
     }
 }
 
-fn row_visual_score(row: &MinimapRow) -> u32 {
-    row.segments.iter().fold(0_u32, |score, segment| {
-        let width = u32::from(segment.end_column.saturating_sub(segment.start_column));
-        score
-            .saturating_add(width)
-            .saturating_add(kind_priority(segment.kind) * 16)
-            .saturating_add(4)
-    })
-}
-
-fn kind_priority(kind: MinimapSegmentKind) -> u32 {
-    match kind {
-        MinimapSegmentKind::Text => 1,
-        MinimapSegmentKind::Accent => 2,
-        MinimapSegmentKind::List => 3,
-        MinimapSegmentKind::Heading | MinimapSegmentKind::Code => 4,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +154,38 @@ mod tests {
             .count();
         assert!(background_pixels > 0);
         assert!(background_pixels < 96);
+    }
+
+    #[test]
+    fn short_documents_pack_rows_at_the_top_without_vertical_stretch() {
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), "one\ntwo\nthree\nfour", 48);
+        let bitmap = rasterize(&snapshot, 48, 40, palette());
+        let background = palette().background;
+        let row_has_ink = |y: usize| {
+            bitmap.pixels[y * 48 * 4..(y + 1) * 48 * 4]
+                .chunks_exact(4)
+                .any(|pixel| pixel != background)
+        };
+        assert!(row_has_ink(0));
+        assert!(row_has_ink(2));
+        assert!(row_has_ink(4));
+        assert!(row_has_ink(6));
+        assert!(!row_has_ink(7));
+        assert!(!row_has_ink(39));
+    }
+
+    #[test]
+    fn tall_documents_use_the_full_bitmap_height_when_compressed() {
+        let source = (0..200)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), &source, 48);
+        let bitmap = rasterize(&snapshot, 48, 40, palette());
+        let background = palette().background;
+        let bottom_has_ink = bitmap.pixels[39 * 48 * 4..40 * 48 * 4]
+            .chunks_exact(4)
+            .any(|pixel| pixel != background);
+        assert!(bottom_has_ink);
     }
 }

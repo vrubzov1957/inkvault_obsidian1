@@ -1,3 +1,78 @@
+# Iteration 13 verification
+
+Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` plus ADR-0004 for Spotlight. Baseline is user-supplied `osb_v12.zip`. Supplied `spotlight-opt(1).md` and `minimap-opt(1).md` remain byte-identical to the in-repo research copies and are supporting references, not alternate baselines. Applied Iteration 13 decisions are recorded in `docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md`.
+
+Iteration 13 remains **PARTIAL** until this artifact is built and exercised on macOS. This sandbox is Linux and has no `cargo`, `rustc`, `rustfmt`, `rustup`, `just`, or `cargo-deny`.
+
+## Baseline verification debt
+
+Before Iteration 13 edits, `osb_v12` source audit returned `PASS=298 FAIL=5`: four checks required Iteration 10 PNG evidence that is not present in the baseline archive, and one Git-history list guard used a stale source-window grep. Iteration 13 changes those guards to validate the retained Iteration 10 report references and the actual bounded-list invariant; it does not invent the missing screenshots.
+
+## Required sandbox checks
+
+```bash
+bash -n scripts/source-audit.sh
+./scripts/source-audit.sh
+
+# Auxiliary lexical/delimiter balance only; this is not a Rust parser/compiler.
+python3 /tmp/rust_delim_scan.py \
+  crates/app/src/minimap/rasterizer.rs \
+  crates/app/src/minimap/worker.rs \
+  crates/app/src/models/search_state.rs \
+  crates/app/src/rich_clipboard.rs \
+  crates/app/src/ui/window.rs
+
+# Foundation/dependency pins must not change in Iteration 13.
+cmp Cargo.toml <osb-v12>/Cargo.toml
+cmp Cargo.lock <osb-v12>/Cargo.lock
+cmp rust-toolchain.toml <osb-v12>/rust-toolchain.toml
+cmp Justfile <osb-v12>/Justfile
+cmp deny.toml <osb-v12>/deny.toml
+cmp crates/app/Cargo.toml <osb-v12>/crates/app/Cargo.toml
+```
+
+The final exact source-audit count is recorded in `docs/iteration_reports/inkvault-iteration-13-report.md`.
+
+## Required native compiler/test run
+
+```bash
+rustup show
+cargo metadata --format-version 1 --locked
+cargo tree -d --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+./scripts/source-audit.sh
+cargo build --workspace --release --locked
+RUST_BACKTRACE=1 cargo run -p inkvault-app --locked -- /absolute/path/to/disposable-vault
+just check
+just package-macos
+```
+
+## Interactive Iteration 13 smoke
+
+1. Open Git History with at least six commits. Hover/select rows across the popup and click near both horizontal edges: the full row width must own hover/selection/click behavior, while the list remains capped at five visible rows.
+2. Open `Cmd+P` with an empty global query. The caret must be at query offset 0 over the start of the placeholder, not after the placeholder. Blink cycles must not move the placeholder. Repeat after `Tab` enters FILE/FOLDER scope and clears the query.
+3. In Spotlight type ASCII, Cyrillic and emoji/ZWJ, move/select with Left/Right/Shift+Left/Right/Home/End, and exercise `Cmd+A/C/X/V`. The note behind the modal must remain unchanged.
+4. On macOS enable Japanese IME in Spotlight. Compose/convert/cancel/finalize text. Marked text must replace the expected query range and the candidate window must anchor to the visible query caret.
+5. Verify `Cmd/Ctrl+1..5`, Up/Down, Enter, Tab, Esc and empty scoped Backspace still preserve Iteration 12 command/path/content/frecency behavior.
+6. Enable minimap Always for a four-line, 20-line and moderately short note. Content rows must form a compact top-aligned group with stable line pitch; they must not be distributed across the entire minimap height. Blank source rows must remain visible as blank vertical spacing.
+7. Use a long note with obvious alternating blank sections, headings, lists and code blocks. The minimap's vertical regions must correspond to the same source regions; headings/code must not displace the geometrically representative bucket line.
+8. Compare scroll frame time on the same long note with minimap Off vs Always and profile an edit burst. Steady-state scrolling must keep using the cached image while the viewport thumb moves separately. Do not add glyph caching or incremental raster diffing without a profile demonstrating the need.
+9. Paste rich content copied from Safari/Chrome into a note: H1-H3, bold, italic, strike, paragraphs, explicit line breaks, nested lists, links and a table should arrive as valid Markdown.
+10. Repeat rich paste from Pages and Word. Exercise both HTML and RTF/textutil routes where the source exposes them. Plain text must remain usable if no rich flavor can be converted.
+11. Paste a plain-text-only clipboard and confirm no markup is invented. Paste malformed/partial HTML and confirm it degrades without crashing or making paste unavailable.
+12. Confirm ordinary editor Japanese IME/caret behavior from Gate 1 still works; Spotlight input must reuse the GPUI platform boundary rather than destabilize the editor's existing composition state.
+
+## Known verification limitations
+
+- Spotlight `character_index_for_point` still returns the current query caret rather than precise mouse x-to-character hit testing. Keyboard/platform replacement behavior is in scope now; click/drag positioning is a follow-up hardening item.
+- The minimap is still word/run texture, not a precomputed per-glyph bitmap atlas. Geometry/source correspondence is the Iteration 13 acceptance target; character-shape parity must be decided from native visual/profile evidence.
+- CSS class-only rich formatting cannot be inferred without resolving stylesheet rules. The converter handles semantic HTML and common inline CSS, with RTF→HTML and plain fallbacks.
+
+---
+
 # Iteration 12 verification
 
 Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`, with ADR-0004 superseding path-only `Cmd/Ctrl+P` behavior. Iteration baseline is the corrected Iteration 11 result. Supplied research is retained verbatim as `docs/architecture/inkvault-minimap-research-v2.md` and `docs/architecture/inkvault-spotlight-research-v1.md`; applied decisions are summarized in `docs/architecture/inkvault-spotlight-minimap-iteration-12.md`.

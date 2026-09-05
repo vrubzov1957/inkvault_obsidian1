@@ -2503,9 +2503,10 @@ impl WorkspaceWindow {
         let search_captures_keyboard = self.search.mode == SearchMode::Spotlight
             || (self.search.mode == SearchMode::Global && self.search.input_focused);
         if search_captures_keyboard {
-            self.handle_search_key(event, window, cx);
-            cx.stop_propagation();
-            cx.notify();
+            if self.handle_search_key(event, window, cx) {
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
 
@@ -3278,11 +3279,14 @@ impl WorkspaceWindow {
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         match self.search.mode {
             SearchMode::Spotlight => self.handle_spotlight_key(event, window, cx),
-            SearchMode::Global => self.handle_global_search_key(event, window, cx),
-            SearchMode::None => {}
+            SearchMode::Global => {
+                self.handle_global_search_key(event, window, cx);
+                true
+            }
+            SearchMode::None => false,
         }
     }
 
@@ -3336,12 +3340,186 @@ impl WorkspaceWindow {
         self.search.changed_at = Some(Instant::now());
     }
 
+    fn spotlight_accepts_platform_input(&self) -> bool {
+        self.search.mode == SearchMode::Spotlight && self.search.input_focused
+    }
+
+    fn normalized_spotlight_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let total = self.search.query.encode_utf16().count();
+        if range.start > total || range.end > total {
+            return None;
+        }
+        Some(range.start.min(range.end)..range.start.max(range.end))
+    }
+
+    fn spotlight_caret_utf16(&self) -> usize {
+        let range = self
+            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.search.query.encode_utf16().count();
+                end..end
+            });
+        if self.search.input_selection_reversed {
+            range.start
+        } else {
+            range.end
+        }
+    }
+
+    fn set_spotlight_selection(&mut self, anchor: usize, caret: usize) {
+        let total = self.search.query.encode_utf16().count();
+        let anchor = anchor.min(total);
+        let caret = caret.min(total);
+        self.search.input_selection_utf16 = anchor.min(caret)..anchor.max(caret);
+        self.search.input_selection_reversed = caret < anchor;
+        self.search.input_marked_range_utf16 = None;
+    }
+
+    fn spotlight_adjacent_caret_utf16(&self, caret: usize, forward: bool) -> usize {
+        let total = self.search.query.encode_utf16().count();
+        let caret = caret.min(total);
+        let byte = utf8_offset_for_utf16_in_str(&self.search.query, caret, false);
+        if forward {
+            self.search.query[byte..]
+                .chars()
+                .next()
+                .map(|ch| caret.saturating_add(ch.len_utf16()).min(total))
+                .unwrap_or(total)
+        } else {
+            self.search.query[..byte]
+                .chars()
+                .next_back()
+                .map(|ch| caret.saturating_sub(ch.len_utf16()))
+                .unwrap_or(0)
+        }
+    }
+
+    fn move_spotlight_caret(&mut self, forward: bool, extend: bool) {
+        let range = self
+            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.search.query.encode_utf16().count();
+                end..end
+            });
+        let caret = if self.search.input_selection_reversed {
+            range.start
+        } else {
+            range.end
+        };
+        if !extend && !range.is_empty() {
+            let collapsed = if forward { range.end } else { range.start };
+            self.set_spotlight_selection(collapsed, collapsed);
+            return;
+        }
+        let anchor = if self.search.input_selection_reversed {
+            range.end
+        } else {
+            range.start
+        };
+        let next = self.spotlight_adjacent_caret_utf16(caret, forward);
+        self.set_spotlight_selection(if extend { anchor } else { next }, next);
+    }
+
+    fn move_spotlight_caret_to_edge(&mut self, end: bool, extend: bool) {
+        let range = self
+            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .unwrap_or(0..0);
+        let anchor = if self.search.input_selection_reversed {
+            range.end
+        } else {
+            range.start
+        };
+        let caret = if end {
+            self.search.query.encode_utf16().count()
+        } else {
+            0
+        };
+        self.set_spotlight_selection(if extend { anchor } else { caret }, caret);
+    }
+
+    fn spotlight_query_mutated(&mut self) {
+        self.invalidate_search_dispatch();
+        self.search.selected = 0;
+        self.search.spotlight_content.clear();
+        self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
+        self.refresh_spotlight_fast();
+    }
+
+    fn replace_spotlight_text(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        marked_selection_utf16: Option<Range<usize>>,
+    ) -> bool {
+        let fallback = self
+            .search
+            .input_marked_range_utf16
+            .clone()
+            .or_else(|| Some(self.search.input_selection_utf16.clone()));
+        let range = match range_utf16 {
+            Some(range) => self.normalized_spotlight_utf16_range(&range),
+            None => fallback.and_then(|range| self.normalized_spotlight_utf16_range(&range)),
+        };
+        let Some(range) = range else {
+            return false;
+        };
+        let byte_start = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
+        let byte_end = utf8_offset_for_utf16_in_str(&self.search.query, range.end, true);
+        self.search
+            .query
+            .replace_range(byte_start..byte_end, new_text);
+
+        let inserted_len = new_text.encode_utf16().count();
+        let inserted = range.start..range.start.saturating_add(inserted_len);
+        if let Some(relative) = marked_selection_utf16 {
+            if new_text.is_empty() {
+                self.search.input_marked_range_utf16 = None;
+                self.set_spotlight_selection(range.start, range.start);
+            } else {
+                self.search.input_marked_range_utf16 = Some(inserted.clone());
+                let relative_start = relative.start.min(inserted_len);
+                let relative_end = relative.end.min(inserted_len);
+                let selection_start = range.start.saturating_add(relative_start);
+                let selection_end = range.start.saturating_add(relative_end);
+                self.search.input_selection_utf16 =
+                    selection_start.min(selection_end)..selection_start.max(selection_end);
+                self.search.input_selection_reversed = selection_end < selection_start;
+            }
+        } else {
+            self.search.input_marked_range_utf16 = None;
+            self.search.input_selection_utf16 = inserted.end..inserted.end;
+            self.search.input_selection_reversed = false;
+        }
+        self.spotlight_query_mutated();
+        true
+    }
+
+    fn delete_spotlight_text(&mut self, backward: bool) -> bool {
+        let range = self
+            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.search.query.encode_utf16().count();
+                end..end
+            });
+        let delete = if !range.is_empty() {
+            range
+        } else {
+            let caret = self.spotlight_caret_utf16();
+            let adjacent = self.spotlight_adjacent_caret_utf16(caret, !backward);
+            if adjacent == caret {
+                return false;
+            }
+            adjacent.min(caret)..adjacent.max(caret)
+        };
+        self.replace_spotlight_text(Some(delete), "", None)
+    }
+
     fn handle_spotlight_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let key = event.keystroke.key.as_str();
         if event.keystroke.modifiers.platform
             && !event.keystroke.modifiers.alt
@@ -3352,7 +3530,7 @@ impl WorkspaceWindow {
             if let Some(command) = self.search.spotlight_commands.get(index).cloned() {
                 self.execute_spotlight_command(command, window, cx);
             }
-            return;
+            return true;
         }
 
         match key {
@@ -3362,11 +3540,11 @@ impl WorkspaceWindow {
                 } else {
                     self.close_spotlight();
                 }
-                return;
+                true
             }
             "up" => {
                 self.search.selected = self.search.selected.saturating_sub(1);
-                return;
+                true
             }
             "down" => {
                 self.search.selected = self
@@ -3374,11 +3552,11 @@ impl WorkspaceWindow {
                     .selected
                     .saturating_add(1)
                     .min(self.search.spotlight_len().saturating_sub(1));
-                return;
+                true
             }
             "enter" => {
                 self.activate_search_selection(window, cx);
-                return;
+                true
             }
             "tab" => {
                 if let Some(SpotlightItem::Path(item)) =
@@ -3386,38 +3564,57 @@ impl WorkspaceWindow {
                 {
                     self.enter_spotlight_scope(item);
                 }
-                return;
+                true
             }
             "backspace"
                 if self.search.spotlight_scope.is_some() && self.search.query.is_empty() =>
             {
                 self.leave_spotlight_scope();
-                return;
+                true
             }
             "backspace" => {
-                self.search.query.pop();
+                self.delete_spotlight_text(true);
+                true
             }
-            _ => {
-                if !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.control
+            "delete" => {
+                self.delete_spotlight_text(false);
+                true
+            }
+            "left" => {
+                self.move_spotlight_caret(false, event.keystroke.modifiers.shift);
+                true
+            }
+            "right" => {
+                self.move_spotlight_caret(true, event.keystroke.modifiers.shift);
+                true
+            }
+            "home" => {
+                self.move_spotlight_caret_to_edge(false, event.keystroke.modifiers.shift);
+                true
+            }
+            "end" => {
+                self.move_spotlight_caret_to_edge(true, event.keystroke.modifiers.shift);
+                true
+            }
+            "a" | "c" | "v" | "x"
+                if event.keystroke.modifiers.platform
                     && !event.keystroke.modifiers.alt
-                {
-                    if let Some(text) = event.keystroke.key_char.as_deref() {
-                        self.search.query.push_str(text);
-                    } else {
-                        return;
-                    }
-                } else {
-                    return;
-                }
+                    && !event.keystroke.modifiers.control =>
+            {
+                // Let the existing GPUI actions dispatch to Spotlight-aware copy/cut/paste/select
+                // handlers instead of accidentally editing the document behind the modal.
+                false
             }
+            _ if !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt =>
+            {
+                // Ordinary text and IME composition are owned by EntityInputHandler. Do not append
+                // `key_char` here: platform text input may differ from the physical key event.
+                false
+            }
+            _ => true,
         }
-
-        self.invalidate_search_dispatch();
-        self.search.selected = 0;
-        self.search.spotlight_content.clear();
-        self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
-        self.refresh_spotlight_fast();
     }
 
     fn current_search_len(&self) -> usize {
@@ -3434,6 +3631,7 @@ impl WorkspaceWindow {
         self.search.input_focused = false;
         self.search.spotlight_scope = None;
         self.search.query.clear();
+        self.search.reset_spotlight_input_caret_to_end();
         self.search.spotlight_commands.clear();
         self.search.spotlight_paths.clear();
         self.search.spotlight_content.clear();
@@ -3583,6 +3781,7 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.spotlight_scope = Some(SpotlightScope::from_path(&item));
         self.search.query.clear();
+        self.search.reset_spotlight_input_caret_to_end();
         self.search.selected = 0;
         self.search.spotlight_content.clear();
         self.refresh_spotlight_fast();
@@ -3592,6 +3791,7 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.spotlight_scope = None;
         self.search.query.clear();
+        self.search.reset_spotlight_input_caret_to_end();
         self.search.selected = 0;
         self.search.spotlight_content.clear();
         self.refresh_spotlight_fast();
@@ -3682,6 +3882,7 @@ impl WorkspaceWindow {
                         }
                         self.invalidate_search_dispatch();
                         self.search.query = query;
+                        self.search.reset_spotlight_input_caret_to_end();
                         self.search.selected = 0;
                         self.search.spotlight_content.clear();
                         self.search.changed_at = Some(Instant::now());
@@ -5862,6 +6063,7 @@ impl WorkspaceWindow {
         self.search.mode = SearchMode::Spotlight;
         self.search.input_focused = true;
         self.search.query.clear();
+        self.search.reset_spotlight_input_caret_to_end();
         self.search.spotlight_scope = None;
         self.search.selected = 0;
         self.search.clear_spotlight_async_results();
@@ -6059,6 +6261,51 @@ impl WorkspaceWindow {
         true
     }
 
+    fn spotlight_selected_text(&self) -> Option<String> {
+        let range = self.normalized_spotlight_utf16_range(&self.search.input_selection_utf16)?;
+        if range.is_empty() {
+            return None;
+        }
+        let start = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
+        let end = utf8_offset_for_utf16_in_str(&self.search.query, range.end, true);
+        self.search.query.get(start..end).map(str::to_owned)
+    }
+
+    fn copy_spotlight_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.spotlight_selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn cut_spotlight_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.spotlight_selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.replace_spotlight_text(Some(self.search.input_selection_utf16.clone()), "", None)
+    }
+
+    fn paste_spotlight_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return false;
+        };
+        let text = text
+            .replace("\r\n", " ")
+            .replace('\r', " ")
+            .replace('\n', " ");
+        self.replace_spotlight_text(None, &text, None)
+    }
+
+    fn select_all_spotlight(&mut self) -> bool {
+        let end = self.search.query.encode_utf16().count();
+        self.search.input_selection_utf16 = 0..end;
+        self.search.input_selection_reversed = false;
+        self.search.input_marked_range_utf16 = None;
+        true
+    }
+
     fn paste_editor_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editor_is_read_only() {
             self.show_read_only_edit_notice();
@@ -6106,22 +6353,42 @@ impl WorkspaceWindow {
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if self.copy_editor_selection(cx) {
+        let changed = if self.search.mode == SearchMode::Spotlight {
+            self.copy_spotlight_selection(cx)
+        } else {
+            self.copy_editor_selection(cx)
+        };
+        if changed {
             cx.notify();
         }
     }
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if self.cut_editor_selection(cx) {
+        let changed = if self.search.mode == SearchMode::Spotlight {
+            self.cut_spotlight_selection(cx)
+        } else {
+            self.cut_editor_selection(cx)
+        };
+        if changed {
             cx.notify();
         }
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        if self.paste_editor_clipboard(cx) {
+        let changed = if self.search.mode == SearchMode::Spotlight {
+            self.paste_spotlight_clipboard(cx)
+        } else {
+            self.paste_editor_clipboard(cx)
+        };
+        if changed {
             cx.notify();
         }
     }
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        if self.select_all_editor() {
+        let changed = if self.search.mode == SearchMode::Spotlight {
+            self.select_all_spotlight()
+        } else {
+            self.select_all_editor()
+        };
+        if changed {
             cx.notify();
         }
     }
@@ -7654,8 +7921,8 @@ impl WorkspaceWindow {
                     let restore_weak = weak.clone();
                     div()
                         .id(SharedString::from(format!("git-history-row-{index}")))
+                        .w_full()
                         .h(px(row_height))
-                        .mx_1()
                         .px_2()
                         .rounded_md()
                         .bg(if active { BG_SELECTED } else { BG_TAB })
@@ -8988,16 +9255,50 @@ impl WorkspaceWindow {
             };
             format!("{kind} {} ›", scope.display_name)
         });
-        let prompt = if query.is_empty() {
-            if scope.is_some() {
-                "Search indexed content…".to_owned()
-            } else {
-                "Search commands, files, folders, and content…".to_owned()
-            }
+        let placeholder = if scope.is_some() {
+            "Search indexed content…"
         } else {
-            query.clone()
+            "Search commands, files, folders, and content…"
         };
+        let caret_utf16 = self.spotlight_caret_utf16();
+        let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
+        let selection = self
+            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .unwrap_or(caret_utf16..caret_utf16);
+        let selection_start_byte = utf8_offset_for_utf16_in_str(&query, selection.start, false);
+        let selection_end_byte = utf8_offset_for_utf16_in_str(&query, selection.end, true);
+        let selection_style = HighlightStyle {
+            color: Some(Hsla::from(TEXT)),
+            background_color: Some(Hsla::from(BG_SELECTED)),
+            ..Default::default()
+        };
+        let before_text = query[..caret_byte].to_owned();
+        let mut before_highlights = Vec::new();
+        if !selection.is_empty() && !self.search.input_selection_reversed {
+            before_highlights.push((
+                selection_start_byte..selection_end_byte,
+                selection_style.clone(),
+            ));
+        }
+        let prompt_before = StyledText::new(before_text).with_highlights(before_highlights);
+        let after_text = if query.is_empty() {
+            // Placeholder is presentation only; it never contributes to query/caret geometry.
+            placeholder.to_owned()
+        } else {
+            query[caret_byte..].to_owned()
+        };
+        let mut after_highlights = Vec::new();
+        if !selection.is_empty() && self.search.input_selection_reversed {
+            after_highlights.push((
+                0..selection_end_byte.saturating_sub(selection_start_byte),
+                selection_style,
+            ));
+        }
+        let prompt_after = StyledText::new(after_text).with_highlights(after_highlights);
         let prompt_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
+        let caret_text = self.caret_visible.then_some("▏").unwrap_or("");
+        let input_entity = cx.entity();
+        let input_focus = self.focus_handle.clone();
 
         div()
             .absolute()
@@ -9047,17 +9348,53 @@ impl WorkspaceWindow {
                             })
                             .child(
                                 div()
+                                    .relative()
                                     .min_w(rems(0.0 / 16.0))
                                     .flex_1()
+                                    .flex()
+                                    .items_center()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .cursor(CursorStyle::IBeam)
                                     .text_size(ui_text_px(&self.app.settings, 14.0))
                                     .text_color(prompt_color)
-                                    .child(format!(
-                                        "{}{}",
-                                        prompt,
-                                        if self.caret_visible { "▏" } else { " " }
-                                    )),
+                                    .child(prompt_before)
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(0.0))
+                                            .h(rems(20.0 / 16.0))
+                                            .flex_none()
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(0.0))
+                                                    .top(px(0.0))
+                                                    .text_color(TEXT)
+                                                    .child(caret_text),
+                                            ),
+                                    )
+                                    .child(prompt_after)
+                                    .child(
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, _, window, app| {
+                                                window.handle_input(
+                                                    &input_focus,
+                                                    ElementInputHandler::new(
+                                                        bounds,
+                                                        input_entity.clone(),
+                                                    ),
+                                                    app,
+                                                );
+                                            },
+                                        )
+                                        .absolute()
+                                        .top(rems(0.0 / 16.0))
+                                        .right(rems(0.0 / 16.0))
+                                        .bottom(rems(0.0 / 16.0))
+                                        .left(rems(0.0 / 16.0)),
+                                    ),
                             ),
                     )
                     .child(results)
@@ -10417,6 +10754,13 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.spotlight_accepts_platform_input() {
+            let range = self.normalized_spotlight_utf16_range(&range_utf16)?;
+            adjusted_range.replace(range.clone());
+            let start = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
+            let end = utf8_offset_for_utf16_in_str(&self.search.query, range.end, true);
+            return self.search.query.get(start..end).map(str::to_owned);
+        }
         let document_id = self.vault.active_document?;
         let document = self.vault.documents.get(&document_id)?;
         let range = editor_source_range_from_utf16(&document.editor, &range_utf16)?;
@@ -10434,6 +10778,14 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.spotlight_accepts_platform_input() {
+            let range =
+                self.normalized_spotlight_utf16_range(&self.search.input_selection_utf16)?;
+            return Some(UTF16Selection {
+                range,
+                reversed: self.search.input_selection_reversed,
+            });
+        }
         if !ignore_disabled_input && !self.editor_accepts_platform_input() {
             return None;
         }
@@ -10462,6 +10814,13 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.spotlight_accepts_platform_input() {
+            return self
+                .search
+                .input_marked_range_utf16
+                .as_ref()
+                .and_then(|range| self.normalized_spotlight_utf16_range(range));
+        }
         let document_id = self.vault.active_document?;
         if self.ime_document != Some(document_id) {
             return None;
@@ -10471,6 +10830,11 @@ impl EntityInputHandler for WorkspaceWindow {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.spotlight_accepts_platform_input() {
+            self.search.input_marked_range_utf16 = None;
+            cx.notify();
+            return;
+        }
         self.finish_ime_composition();
         cx.notify();
     }
@@ -10482,6 +10846,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.spotlight_accepts_platform_input() {
+            if self.replace_spotlight_text(range_utf16, new_text, None) {
+                cx.notify();
+            }
+            return;
+        }
         if self.editor_is_read_only() {
             self.show_read_only_edit_notice();
             cx.notify();
@@ -10540,6 +10910,16 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.spotlight_accepts_platform_input() {
+            let marked_selection = new_selected_range_utf16.or_else(|| {
+                let end = new_text.encode_utf16().count();
+                Some(end..end)
+            });
+            if self.replace_spotlight_text(range_utf16, new_text, marked_selection) {
+                cx.notify();
+            }
+            return;
+        }
         if self.editor_is_read_only() {
             self.show_read_only_edit_notice();
             cx.notify();
@@ -10599,10 +10979,33 @@ impl EntityInputHandler for WorkspaceWindow {
     fn bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
-        _element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        element_bounds: Bounds<Pixels>,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.spotlight_accepts_platform_input() {
+            let range = self.normalized_spotlight_utf16_range(&range_utf16)?;
+            let byte = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
+            let prefix = &self.search.query[..byte];
+            let ui_font = font(self.app.settings.ui_font_family.clone());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            let font_size = ui_text_px(&self.app.settings, 14.0);
+            let prefix_width = prefix.chars().fold(0.0_f32, |width, ch| {
+                width
+                    + window
+                        .text_system()
+                        .advance(font_id, font_size, ch)
+                        .map(|advance| f32::from(advance.width))
+                        .unwrap_or(f32::from(font_size) * 0.5)
+            });
+            return Some(Bounds::new(
+                Point::new(
+                    px(f32::from(element_bounds.origin.x) + prefix_width),
+                    element_bounds.origin.y,
+                ),
+                size(px(1.0), element_bounds.size.height),
+            ));
+        }
         let document_id = self.vault.active_document?;
         let document = self.vault.documents.get(&document_id)?;
         let source = editor_source_offset_from_utf16(&document.editor, range_utf16.start, false)?;
@@ -10635,6 +11038,9 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.spotlight_accepts_platform_input() {
+            return Some(self.spotlight_caret_utf16());
+        }
         let document_id = self.vault.active_document?;
         let layout = self
             .editor_block_layouts

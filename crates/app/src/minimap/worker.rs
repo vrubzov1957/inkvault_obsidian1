@@ -82,7 +82,10 @@ pub fn build_snapshot(
     let mut rows = Vec::with_capacity(source_line_count.min(MAX_MINIMAP_ROWS));
     let mut in_fence = false;
     let mut bucket_start = 0usize;
-    let mut candidate: Option<(Arc<[MinimapSegment]>, usize, usize, u8)> = None;
+    // For bounded sampling the representative line is selected by source geometry, not by
+    // semantic prominence. A heading/code line should not replace the line nearest the bucket
+    // centre; doing so makes the minimap look unrelated to the document on long notes.
+    let mut candidate: Option<(Arc<[MinimapSegment]>, usize)> = None;
 
     for (line_index, line) in source.split('\n').enumerate() {
         let bucket = line_index / bucket_span;
@@ -97,28 +100,26 @@ pub fn build_snapshot(
             bucket_start = line_index;
         }
 
-        let (segments, priority) = classify_line(line, in_fence, max_columns);
+        let (segments, _) = classify_line(line, in_fence, max_columns);
         let trimmed = line.trim_start();
         let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
         if fence {
             in_fence = !in_fence;
         }
-        if !segments.is_empty() {
-            let ink = segments
-                .iter()
-                .map(|segment| usize::from(segment.end_column.saturating_sub(segment.start_column)))
-                .sum::<usize>();
-            let segment_count = segments.len();
-            let replace = candidate.as_ref().is_none_or(
-                |(_, existing_ink, existing_segment_count, existing_priority)| {
-                    priority > *existing_priority
-                        || (priority == *existing_priority
-                            && (ink, segment_count) > (*existing_ink, *existing_segment_count))
-                },
-            );
-            if replace {
-                candidate = Some((segments, ink, segment_count, priority));
-            }
+
+        let bucket_end = bucket_start
+            .saturating_add(bucket_span.saturating_sub(1))
+            .min(source_line_count.saturating_sub(1));
+        let bucket_target = bucket_start
+            .saturating_add(bucket_end.saturating_sub(bucket_start).saturating_add(1) / 2);
+        let distance = line_index.abs_diff(bucket_target);
+        let replace = candidate
+            .as_ref()
+            .is_none_or(|(_, existing_distance)| distance < *existing_distance);
+        if replace {
+            // Empty representative rows are meaningful: preserving blank vertical regions is
+            // part of making the minimap track the actual source rather than only its ink.
+            candidate = Some((segments, distance));
         }
     }
 
@@ -138,13 +139,13 @@ fn push_bucket(
     rows: &mut Vec<MinimapRow>,
     start: usize,
     end: usize,
-    candidate: Option<(Arc<[MinimapSegment]>, usize, usize, u8)>,
+    candidate: Option<(Arc<[MinimapSegment]>, usize)>,
 ) {
     if rows.len() >= MAX_MINIMAP_ROWS {
         return;
     }
     let segments = candidate
-        .map(|(segments, _, _, _)| segments)
+        .map(|(segments, _)| segments)
         .unwrap_or_else(|| Arc::from([]));
     rows.push(MinimapRow {
         source_line_start: start.min(u32::MAX as usize) as u32,
@@ -284,5 +285,27 @@ mod tests {
         let snapshot = build_snapshot(DocumentId(3), Revision(4), &source, 96);
         assert!(snapshot.sampled_rows.len() <= MAX_MINIMAP_ROWS);
         assert!(snapshot.source_line_count >= 20_000);
+    }
+
+    #[test]
+    fn long_document_sampling_uses_geometric_representatives_including_blank_lines() {
+        let source = (0..(MAX_MINIMAP_ROWS * 2))
+            .map(|index| {
+                if index % 2 == 0 {
+                    "# visually loud"
+                } else {
+                    ""
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let snapshot = build_snapshot(DocumentId(5), Revision(6), &source, 96);
+        assert_eq!(snapshot.sampled_rows.len(), MAX_MINIMAP_ROWS);
+        assert!(
+            snapshot
+                .sampled_rows
+                .iter()
+                .all(|row| row.segments.is_empty())
+        );
     }
 }

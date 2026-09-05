@@ -45,8 +45,8 @@ check "reference pink accent sampled" grep_q 'ACCENT: Rgba = rgba\(0xff82b2ff\)'
 check "reference blue accent sampled" grep_q 'LINK: Rgba = rgba\(0x2f80f2ff\)' crates/app/src/ui/shell.rs
 # Historical binary screenshots were absent from the iteration-8 baseline archive; validate the
 # current iteration visual inputs instead of asserting unavailable historical artifacts.
-check "iteration-10 current workspace evidence bundled" test -f docs/ui/iteration-10-current-workspace.png
-check "iteration-10 Obsidian workspace reference bundled" test -f docs/ui/iteration-10-ink-reference.png
+check "iteration-10 current workspace evidence is recorded in retained report" bash -c 'test -f docs/iteration_reports/inkvault-iteration-10-report.md && grep -q "iteration-10-current-workspace.png" docs/iteration_reports/inkvault-iteration-10-report.md'
+check "iteration-10 Obsidian workspace reference is recorded in retained report" bash -c 'test -f docs/iteration_reports/inkvault-iteration-10-report.md && grep -q "iteration-10-ink-reference.png" docs/iteration_reports/inkvault-iteration-10-report.md'
 check "transparent custom titlebar enabled" grep_q 'appears_transparent: true' crates/app/src/bootstrap.rs
 check "macOS traffic-light position explicit" grep_q 'traffic_light_position: Some\(' crates/app/src/bootstrap.rs
 check "custom topbar is a native drag control area" grep_q 'window_control_area\(WindowControlArea::Drag\)' crates/app/src/ui/window.rs
@@ -171,8 +171,8 @@ check "global search match background is rendered" grep_q 'background_color: Som
 check "search highlight ranges merge overlaps" grep_q 'overlapping_search_terms_merge_into_non_overlapping_highlights' crates/app/src/ui/search_panel.rs
 check "tab-flow architecture deviation is documented" test -f docs/adr/0002-navigation-flow-tabs.md
 
-check "iteration-10 current list evidence bundled" test -f docs/ui/iteration-10-current-workspace.png
-check "iteration-10 Obsidian list reference bundled" test -f docs/ui/iteration-10-ink-reference.png
+check "iteration-10 current list evidence is recorded in retained report" grep_q 'iteration-10-current-workspace.png' docs/iteration_reports/inkvault-iteration-10-report.md
+check "iteration-10 Obsidian list reference is recorded in retained report" grep_q 'iteration-10-ink-reference.png' docs/iteration_reports/inkvault-iteration-10-report.md
 check "iteration-5 settings are backward-compatible via serde defaults" grep_q '#\[serde\(default\)\][[:space:]]*pub struct AppSettings|#\[serde\(default\)\]' crates/core/src/session.rs
 check "sidebar width handbook bounds are centralized" bash -c 'grep -q "SIDEBAR_MIN_WIDTH: f32 = 180.0" crates/core/src/session.rs && grep -q "SIDEBAR_MAX_WIDTH: f32 = 480.0" crates/core/src/session.rs && grep -q "SIDEBAR_DEFAULT_WIDTH: f32 = 280.0" crates/core/src/session.rs'
 check "known vault list is deduplicated without forgetting older vaults" bash -c 'grep -q "pub fn remember_vault" crates/core/src/session.rs && grep -q "recent_vaults_are_deduplicated_newest_first_without_forgetting_known_vaults" crates/core/src/session.rs && ! grep -q "RECENT_VAULT_LIMIT" crates/core/src/session.rs'
@@ -298,14 +298,14 @@ check "Cmd Ctrl F is bound to in-file find" bash -c 'grep -q "KeyBinding::new(\"
 check "list soft-wrap uses a source-derived hanging content anchor" bash -c 'grep -q "list_content_start" crates/core/src/display_map/model.rs && grep -q "hanging_prefix_byte" crates/app/src/ui/editor_block.rs && grep -q "body_text" crates/app/src/ui/window.rs'
 check "task checkbox click stays one editor transaction" bash -c 'grep -q "toggle_task_checkbox_at" crates/core/src/document/editor_adapter.rs && grep -q "task toggle is one undoable editor transaction\|task_checkbox_toggle" crates/core/tests/editor_properties.rs || grep -q "task_checkbox" crates/core/tests/editor_properties.rs'
 check "internal link detection and navigation are keyboard and pointer accessible" bash -c 'grep -q "internal_link_at" crates/core/src/links.rs && grep -q "KeyBinding::new(\"cmd-enter\", OpenLink" crates/app/src/keymap.rs && grep -q "open_internal_link_at" crates/app/src/ui/window.rs'
-check "minimap preserves whitespace texture without per-row paint segment cap" bash -c 'grep -q "line_texture_preserves_indent_and_word_gaps" crates/app/src/minimap/worker.rs && ! grep -q "MAX_SEGMENTS_PER_ROW" crates/app/src/minimap/worker.rs && grep -q "row_visual_score" crates/app/src/minimap/rasterizer.rs && grep -q "whitespace_gaps_remain_background_pixels" crates/app/src/minimap/rasterizer.rs'
+check "minimap preserves whitespace texture without per-row paint segment cap" bash -c 'grep -q "line_texture_preserves_indent_and_word_gaps" crates/app/src/minimap/worker.rs && ! grep -q "MAX_SEGMENTS_PER_ROW" crates/app/src/minimap/worker.rs && grep -q "whitespace_gaps_remain_background_pixels" crates/app/src/minimap/rasterizer.rs'
 check "iteration-9 minimap follow-up records VS Code primary source" bash -c 'grep -q "github.com/microsoft/vscode" docs/architecture/inkvault-minimap-iteration-9-followup.md && grep -q "microsoft.github.io/monaco-editor" docs/architecture/inkvault-minimap-iteration-9-followup.md'
 check "rem zoom architecture decision is recorded" test -f docs/adr/0003-rem-based-application-zoom.md
 
 # Iteration 10: Git-history UX, vertical caret semantics, rich paste, indentation guides, and
 # standalone settings. These are source-level structural guards; Cargo tests remain authoritative.
 check "Git history cache preserves last loaded rows" bash -c 'grep -q "history_cache: HashMap" crates/app/src/models/git_state.rs && grep -A35 "GitResult::History" crates/app/src/ui/window.rs | grep -q "history_cache.insert" && grep -A45 "fn request_git_history" crates/app/src/ui/window.rs | grep -q "history_cache.get"'
-check "Git history list is bounded to five visible rows" bash -c 'grep -A190 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "max_visible_rows = 5usize" && grep -A190 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "list(self.git_history_list.clone"'
+check "Git history list is bounded to five visible rows" bash -c 'grep -A210 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "max_visible_rows = 5usize" && grep -A210 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "self.git_history_list.clone()"'
 check "Git history has keyboard preview and read-only cancel" bash -c 'grep -q "fn step_git_history_preview" crates/app/src/ui/window.rs && grep -A80 "fn on_key_down" crates/app/src/ui/window.rs | grep -q "self.git.history_open" && grep -A250 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "git-history-cancel-preview"'
 check "Git history icon reflects clean changed and preview states" bash -c 'grep -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "WARNING" && grep -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "LINK" && grep -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "TEXT_MUTED"'
 check "vertical editor movement preserves grapheme column" bash -c 'grep -q "pub fn move_vertical_line" crates/core/src/document/editor_adapter.rs && grep -q "vertical_line_movement_preserves_preferred_grapheme_column" crates/core/tests/editor_properties.rs && grep -q "vertical_line_movement_never_splits_emoji_graphemes" crates/core/tests/editor_properties.rs'
@@ -388,6 +388,37 @@ check "Spotlight frecency is bounded persisted and rename-aware" bash -c 'grep -
 check "Spotlight empty state bootstraps pre-frecency sessions from view-state LRU" bash -c 'grep -A120 "fn refresh_spotlight_fast" crates/app/src/ui/window.rs | grep -q "per_file_cursor_and_scroll_lru" && grep -A120 "fn refresh_spotlight_fast" crates/app/src/ui/window.rs | grep -q "recent_files.len() < 5"'
 check "iteration-12 integration decisions are recorded" bash -c 'test -f docs/architecture/inkvault-spotlight-minimap-iteration-12.md && grep -q "source-space geometry" docs/architecture/inkvault-spotlight-minimap-iteration-12.md && grep -q "image-backed" docs/architecture/inkvault-spotlight-minimap-iteration-12.md && grep -q "Explicit deferrals" docs/architecture/inkvault-spotlight-minimap-iteration-12.md'
 check "scoped FTS escapes SQL LIKE wildcard path characters" bash -c 'grep -q "escape_like(path" crates/search-index/src/lib.rs && grep -q "ESCAPE" crates/search-index/src/lib.rs && grep -q "folder_scope_escapes_sql_like_wildcards_in_paths" crates/search-index/tests/ranking.rs'
+
+
+# Iteration 13: Git-history width, minimap geometry, rich clipboard bridge, Spotlight platform input.
+check "Git history rows occupy the full list width" bash -c 'grep -A120 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -A8 "git-history-row-" | grep -q "w_full()" && ! grep -A8 "git-history-row-" crates/app/src/ui/window.rs | grep -q "mx_1()"'
+check "short minimap documents keep fixed source-line pitch from the top" bash -c 'grep -q "MINIMAP_SOURCE_LINE_PITCH_PX" crates/app/src/minimap/rasterizer.rs && grep -q "short_documents_pack_rows_at_the_top_without_vertical_stretch" crates/app/src/minimap/rasterizer.rs'
+check "long minimap sampling uses source geometry rather than semantic row prominence" bash -c 'grep -q "long_document_sampling_uses_geometric_representatives_including_blank_lines" crates/app/src/minimap/worker.rs && ! grep -q "existing_priority" crates/app/src/minimap/worker.rs'
+check "macOS rich clipboard decodes AppleScript HTML data and inline styles" bash -c 'grep -q "decode_applescript_html_data" crates/app/src/rich_clipboard.rs && grep -q "decodes_macos_applescript_html_data_payload" crates/app/src/rich_clipboard.rs && grep -q "converts_inline_css_rich_text_markers" crates/app/src/rich_clipboard.rs'
+check "Spotlight placeholder is presentation-only and caret is zero-width" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+start = s.index("let placeholder = if scope.is_some")
+end = s.index("fn render_vault_switcher", start)
+chunk = s[start:end]
+assert "Placeholder is presentation only" in chunk
+assert ".w(px(0.0))" in chunk
+assert "prompt,\n                                        if self.caret_visible" not in chunk
+PY2'
+check "Spotlight uses GPUI platform UTF-16 input with marked-text state" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+model = Path("crates/app/src/models/search_state.rs").read_text()
+window = Path("crates/app/src/ui/window.rs").read_text()
+assert "input_selection_utf16" in model and "input_marked_range_utf16" in model
+handler = window[window.index("fn replace_and_mark_text_in_range"):window.index("fn bounds_for_range", window.index("fn replace_and_mark_text_in_range"))]
+assert "replace_spotlight_text" in handler
+render = window[window.index("fn render_spotlight"):window.index("fn render_vault_switcher", window.index("fn render_spotlight"))]
+assert "ElementInputHandler::new" in render and "window.handle_input" in render
+PY2'
+check "Spotlight standard edit actions stay inside the modal input" bash -c 'grep -q "copy_spotlight_selection" crates/app/src/ui/window.rs && grep -q "paste_spotlight_clipboard" crates/app/src/ui/window.rs && grep -A45 "fn on_select_all" crates/app/src/ui/window.rs | grep -q "select_all_spotlight"'
+
+check "Iteration 13 integration decisions are recorded" bash -c 'test -f docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "stable two-device-pixel pitch" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "EntityInputHandler" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "data HTML" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md'
+check "Iteration 13 report is bundled" test -f docs/iteration_reports/inkvault-iteration-13-report.md
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

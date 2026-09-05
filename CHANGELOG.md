@@ -1,5 +1,15 @@
 # Changelog
 
+## Iteration 13 — Spotlight platform input, minimap geometry and rich clipboard repair — 2026-09-05
+
+- Fixed Git History row geometry so every interactive commit row fills the available list width; hover/selected backgrounds and click targets no longer inherit the old row-local horizontal shrink.
+- Corrected minimap source mapping without undoing the Iteration 12 image-backed renderer: short documents now keep a fixed two-pixel source-line pitch from the top, while only taller documents compress to the bitmap height. Long-document bucket selection is source-geometric and preserves blank representatives instead of preferring headings/code/dense rows.
+- Repaired macOS rich clipboard acquisition by decoding AppleScript `«data HTML…»` payloads before the existing HTML-to-Markdown converter. The RTF/textutil and plain-text fallbacks remain; common inline `font-weight`, `font-style` and line-through CSS now map to Markdown as well.
+- Completed the next deferred Gate 1 Spotlight slice from Iteration 12: the modal query now participates in the existing GPUI `EntityInputHandler`/`ElementInputHandler` contract with UTF-16 selection, marked-text/IME replacement and candidate-bounds plumbing instead of manual `key_char` mutation. Standard select/copy/cut/paste actions stay inside Spotlight.
+- Fixed the Spotlight placeholder/caret regression at the layout boundary: placeholder text is presentation-only and the blinking caret is a zero-width overlay at the real query caret, so empty global/scoped placeholders never push it to their end or jitter layout.
+- Repaired pre-existing stale `source-audit` evidence guards inherited from `osb_v12` without fabricating the missing Iteration 10 PNG files, and added Iteration 13 guards/regressions. Root manifests, lockfile, toolchain pin and crate dependency manifest remain byte-identical to `osb_v12`.
+- Source-level verification is green in the artifact sandbox; native Rust fmt/clippy/test/build and real macOS GPUI/IME/clipboard/minimap profiling remain required because this environment has no Rust toolchain and is not a target GUI runtime.
+
 ## Iteration 12 — image-backed minimap, sectioned Spotlight and field-test layout fixes — 2026-09-05
 
 - Fixed the fenced-code field-test regression where language/COPY chrome could appear on both the structural header and a code body row. The opening fence is now the single chrome owner; body/closing rows never render the controls, while focused/unfocused block geometry remains identical.

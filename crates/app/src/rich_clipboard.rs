@@ -26,7 +26,7 @@ fn platform_html() -> Option<String> {
     let script = [
         "try",
         "set richData to the clipboard as «class HTML»",
-        "return richData as text",
+        "return richData",
         "on error",
         "return \"\"",
         "end try",
@@ -42,7 +42,7 @@ fn platform_html() -> Option<String> {
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
-        .filter(|html| html.contains('<'))
+        .and_then(|raw| decode_applescript_html_data(&raw))
     {
         return Some(html);
     }
@@ -71,6 +71,36 @@ fn platform_html() -> Option<String> {
         .success()
         .then(|| String::from_utf8(output.stdout).ok())
         .flatten()
+        .filter(|html| html.contains('<'))
+}
+
+fn decode_applescript_html_data(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.contains('<') {
+        return Some(trimmed.to_owned());
+    }
+
+    let prefix = "«data HTML";
+    let body = trimmed.strip_prefix(prefix)?.strip_suffix('»')?;
+    let mut hex = String::with_capacity(body.len());
+    for ch in body.chars() {
+        if ch.is_ascii_hexdigit() {
+            hex.push(ch);
+        } else if !ch.is_whitespace() {
+            return None;
+        }
+    }
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    String::from_utf8(bytes)
+        .ok()
         .filter(|html| html.contains('<'))
 }
 
@@ -128,11 +158,45 @@ struct ListState {
     next: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+}
+
+impl InlineStyle {
+    fn open(self, state: &mut HtmlMarkdown) {
+        if self.strike {
+            state.push_raw("~~");
+        }
+        if self.bold {
+            state.push_raw("**");
+        }
+        if self.italic {
+            state.push_raw("*");
+        }
+    }
+
+    fn close(self, state: &mut HtmlMarkdown) {
+        if self.italic {
+            state.push_raw("*");
+        }
+        if self.bold {
+            state.push_raw("**");
+        }
+        if self.strike {
+            state.push_raw("~~");
+        }
+    }
+}
+
 #[derive(Default)]
 struct HtmlMarkdown {
     out: String,
     list_stack: Vec<ListState>,
     links: Vec<Option<String>>,
+    inline_styles: Vec<InlineStyle>,
     quote_depth: usize,
     pre_depth: usize,
     code_depth: usize,
@@ -243,6 +307,14 @@ impl HtmlMarkdown {
                 if !self.sink().trim().is_empty() {
                     self.paragraph_break();
                 }
+                let style = inline_style_from_attrs(attrs);
+                style.open(self);
+                self.inline_styles.push(style);
+            }
+            "span" => {
+                let style = inline_style_from_attrs(attrs);
+                style.open(self);
+                self.inline_styles.push(style);
             }
             "br" => self.newline(),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -343,7 +415,17 @@ impl HtmlMarkdown {
             return;
         }
         match name {
-            "p" | "div" | "section" | "article" | "header" | "footer" => self.paragraph_break(),
+            "p" | "div" | "section" | "article" | "header" | "footer" => {
+                if let Some(style) = self.inline_styles.pop() {
+                    style.close(self);
+                }
+                self.paragraph_break();
+            }
+            "span" => {
+                if let Some(style) = self.inline_styles.pop() {
+                    style.close(self);
+                }
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.paragraph_break(),
             "strong" | "b" => self.push_raw("**"),
             "em" | "i" => self.push_raw("*"),
@@ -548,6 +630,38 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
     None
 }
 
+fn inline_style_from_attrs(attrs: &str) -> InlineStyle {
+    let Some(style) = attr_value(attrs, "style") else {
+        return InlineStyle::default();
+    };
+    let mut result = InlineStyle::default();
+    for declaration in style.split(';') {
+        let Some((property, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let property = property.trim().to_ascii_lowercase();
+        let value = value.trim().to_ascii_lowercase();
+        match property.as_str() {
+            "font-weight" => {
+                result.bold = value == "bold"
+                    || value == "bolder"
+                    || value
+                        .parse::<u16>()
+                        .ok()
+                        .is_some_and(|weight| weight >= 600);
+            }
+            "font-style" => {
+                result.italic = value.contains("italic") || value.contains("oblique");
+            }
+            "text-decoration" | "text-decoration-line" | "-webkit-text-decoration-line" => {
+                result.strike = value.contains("line-through");
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
 fn decode_entities(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
@@ -601,7 +715,7 @@ fn escape_markdown_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::html_to_markdown;
+    use super::{decode_applescript_html_data, html_to_markdown};
 
     #[test]
     fn converts_common_rich_text_to_markdown() {
@@ -636,5 +750,23 @@ mod tests {
         let html =
             "Version:1.0<!--StartFragment--><p>Safe<script>alert(1)</script></p><!--EndFragment-->";
         assert_eq!(html_to_markdown(html), "Safe");
+    }
+
+    #[test]
+    fn decodes_macos_applescript_html_data_payload() {
+        let wrapped = "«data HTML3C703E48656C6C6F20D09CD0B8D1803C2F703E»";
+        assert_eq!(
+            decode_applescript_html_data(wrapped).as_deref(),
+            Some("<p>Hello Мир</p>")
+        );
+    }
+
+    #[test]
+    fn converts_inline_css_rich_text_markers() {
+        let html = concat!(
+            r#"<p><span style="font-weight: 700; font-style: italic">Both</span> "#,
+            r#"<span style="text-decoration: line-through">Gone</span></p>"#,
+        );
+        assert_eq!(html_to_markdown(html), "***Both*** ~~Gone~~");
     }
 }
