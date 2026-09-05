@@ -2,6 +2,7 @@ use inkvault_core::{DocumentId, Revision};
 use std::sync::Arc;
 
 pub const MAX_MINIMAP_ROWS: usize = 4096;
+pub const MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2;
 
 /// Compact color classes that mirror the rendered editor palette rather than Markdown source
 /// syntax. This is deliberate: the minimap is a miniature of the visible projection, not a
@@ -45,64 +46,62 @@ pub struct MinimapSnapshot {
     /// This, not raw source-line count, is the vertical geometry used by minimap content.
     pub visual_row_count: u32,
     pub max_columns: u16,
+    /// Exact per-source-line visual-row prefix map. Entry `n` is the first visual row for source
+    /// line `n`; the final sentinel is `visual_row_count`. Raster cells remain globally sampled,
+    /// but scroll/viewport mapping does not inherit that sampling error.
+    pub source_visual_starts: Arc<[u32]>,
     pub sampled_rows: Arc<[MinimapRow]>,
 }
 
 impl MinimapSnapshot {
     #[must_use]
+    pub fn visual_start_row_for_source_line(&self, source_line: usize) -> f32 {
+        if self.source_visual_starts.len() >= 2 {
+            let line = source_line.min(self.source_visual_starts.len().saturating_sub(2));
+            return self.source_visual_starts[line] as f32;
+        }
+        0.0
+    }
+
+    #[must_use]
+    pub fn visual_end_row_for_source_line(&self, source_line: usize) -> f32 {
+        if self.source_visual_starts.len() >= 2 {
+            let line = source_line.min(self.source_visual_starts.len().saturating_sub(2));
+            return self.source_visual_starts[line + 1] as f32;
+        }
+        self.visual_row_count.max(1) as f32
+    }
+
+    #[must_use]
+    pub fn source_line_for_visual_row(&self, visual_row: f32) -> usize {
+        if self.source_visual_starts.len() < 2 {
+            return 0;
+        }
+        let target = visual_row
+            .clamp(0.0, self.visual_row_count.saturating_sub(1).max(1) as f32)
+            .floor() as u32;
+        self.source_visual_starts
+            .partition_point(|start| *start <= target)
+            .saturating_sub(1)
+            .min(self.source_visual_starts.len().saturating_sub(2))
+    }
+
+    #[must_use]
     pub fn visual_start_ratio_for_source_line(&self, source_line: usize) -> f32 {
-        let total = self.visual_row_count.max(1) as f32;
-        let line = source_line.min(self.source_line_count.saturating_sub(1) as usize) as u32;
-        self.sampled_rows
-            .iter()
-            .find(|row| row.source_line_end >= line)
-            .map_or(0.0, |row| row.visual_row_start as f32 / total)
+        (self.visual_start_row_for_source_line(source_line) / self.visual_row_count.max(1) as f32)
             .clamp(0.0, 1.0)
     }
 
     #[must_use]
     pub fn visual_end_ratio_for_source_line(&self, source_line: usize) -> f32 {
-        let total = self.visual_row_count.max(1) as f32;
-        let line = source_line.min(self.source_line_count.saturating_sub(1) as usize) as u32;
-        self.sampled_rows
-            .iter()
-            .rev()
-            .find(|row| row.source_line_start <= line)
-            .map_or(1.0, |row| {
-                row.visual_row_end.saturating_add(1) as f32 / total
-            })
+        (self.visual_end_row_for_source_line(source_line) / self.visual_row_count.max(1) as f32)
             .clamp(0.0, 1.0)
     }
 
     #[must_use]
     pub fn source_line_for_visual_ratio(&self, ratio: f32) -> usize {
-        if self.sampled_rows.is_empty() || self.source_line_count == 0 {
-            return 0;
-        }
-        let total = self.visual_row_count.max(1);
-        let target = ((total.saturating_sub(1) as f32) * ratio.clamp(0.0, 1.0)).round() as u32;
-        let row = self
-            .sampled_rows
-            .iter()
-            .find(|row| row.visual_row_end >= target)
-            .unwrap_or_else(|| self.sampled_rows.last().expect("checked non-empty"));
-        let visual_span = row
-            .visual_row_end
-            .saturating_sub(row.visual_row_start)
-            .saturating_add(1);
-        let source_span = row
-            .source_line_end
-            .saturating_sub(row.source_line_start)
-            .saturating_add(1);
-        if visual_span <= 1 || source_span <= 1 {
-            return row.source_line_start as usize;
-        }
-        let local = target
-            .saturating_sub(row.visual_row_start)
-            .min(visual_span - 1);
-        let source_offset =
-            ((local as u64) * u64::from(source_span - 1) / u64::from(visual_span - 1)) as u32;
-        row.source_line_start.saturating_add(source_offset) as usize
+        let row = self.visual_row_count.saturating_sub(1) as f32 * ratio.clamp(0.0, 1.0);
+        self.source_line_for_visual_row(row)
     }
 }
 
@@ -117,6 +116,7 @@ mod tests {
             source_line_count: 3,
             visual_row_count: 5,
             max_columns: 83,
+            source_visual_starts: Arc::from([0, 2, 3, 5]),
             sampled_rows: Arc::from([
                 MinimapRow {
                     source_line_start: 0,
@@ -151,5 +151,7 @@ mod tests {
         assert_eq!(snapshot.source_line_for_visual_ratio(0.0), 0);
         assert_eq!(snapshot.source_line_for_visual_ratio(0.5), 1);
         assert_eq!(snapshot.source_line_for_visual_ratio(1.0), 2);
+        assert_eq!(snapshot.visual_start_row_for_source_line(2), 3.0);
+        assert_eq!(snapshot.visual_end_row_for_source_line(2), 5.0);
     }
 }

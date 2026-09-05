@@ -1,4 +1,6 @@
-use super::{CodeBlockPart, DisplayMap, TextStyleId, VisualBlock, VisualRun};
+use super::{
+    CodeBlockPart, DisplayMap, EmbeddedImageContentKey, TextStyleId, VisualBlock, VisualRun,
+};
 use crate::{
     Revision, SourceOffset,
     markdown::{LineStyle, classify_line, projection::markdown_list_prefix},
@@ -21,6 +23,16 @@ struct SourceLine<'a> {
 
 #[must_use]
 pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -> DisplayMap {
+    build_display_map_with_cursor(source, revision, reveal_line, None)
+}
+
+#[must_use]
+pub fn build_display_map_with_cursor(
+    source: &str,
+    revision: Revision,
+    reveal_line: usize,
+    reveal_cursor: Option<SourceOffset>,
+) -> DisplayMap {
     let mut lines = source_lines(source);
     classify_fenced_code(&mut lines);
     let active_code_group = lines
@@ -68,7 +80,7 @@ pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -
                 text: line.raw.to_owned(),
                 style: TextStyleId::Code,
             }],
-            None if raw_reveal => project_line_revealed(line.raw, line.start),
+            None if raw_reveal => project_line_revealed(line.raw, line.start, reveal_cursor),
             None => project_line(line.raw, line.start),
         };
         blocks.push(VisualBlock {
@@ -215,11 +227,45 @@ fn is_closing_fence(line: &str, opening: FenceMarker, candidate: FenceMarker) ->
 }
 
 fn project_line(line: &str, base: usize) -> Vec<VisualRun> {
-    project_line_with_reveal(line, base, false)
+    project_line_with_reveal(line, base, RevealMode::inactive())
 }
 
-fn project_line_revealed(line: &str, base: usize) -> Vec<VisualRun> {
-    project_line_with_reveal(line, base, true)
+fn project_line_revealed(
+    line: &str,
+    base: usize,
+    reveal_cursor: Option<SourceOffset>,
+) -> Vec<VisualRun> {
+    project_line_with_reveal(line, base, RevealMode::active(reveal_cursor))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RevealMode {
+    line_active: bool,
+    cursor: Option<SourceOffset>,
+}
+
+impl RevealMode {
+    const fn inactive() -> Self {
+        Self {
+            line_active: false,
+            cursor: None,
+        }
+    }
+
+    const fn active(cursor: Option<SourceOffset>) -> Self {
+        Self {
+            line_active: true,
+            cursor,
+        }
+    }
+
+    fn reveals(self, start: usize, end: usize) -> bool {
+        if !self.line_active {
+            return false;
+        }
+        self.cursor
+            .map_or(true, |cursor| cursor.0 >= start && cursor.0 < end)
+    }
 }
 
 fn line_text_style(line: &str) -> TextStyleId {
@@ -234,7 +280,7 @@ fn line_text_style(line: &str) -> TextStyleId {
     }
 }
 
-fn project_line_with_reveal(line: &str, base: usize, reveal_markers: bool) -> Vec<VisualRun> {
+fn project_line_with_reveal(line: &str, base: usize, reveal: RevealMode) -> Vec<VisualRun> {
     let style = line_text_style(line);
     let mut prefix_hidden = 0usize;
     let trimmed = line.trim_start();
@@ -249,16 +295,18 @@ fn project_line_with_reveal(line: &str, base: usize, reveal_markers: bool) -> Ve
     }
     if prefix_hidden > 0 {
         let mut runs = Vec::new();
-        push_marker_or_hidden(&mut runs, line, 0, prefix_hidden, base, reveal_markers);
+        push_marker_or_hidden(&mut runs, line, 0, prefix_hidden, base, reveal.line_active);
         runs.extend(project_inline(
             &line[prefix_hidden..],
             base + prefix_hidden,
             style,
-            reveal_markers,
+            reveal,
         ));
         return runs;
     }
-    if !reveal_markers && let Some((marker_start, marker_end)) = unordered_list_marker(line) {
+    if !reveal.line_active
+        && let Some((marker_start, marker_end)) = unordered_list_marker(line)
+    {
         let mut runs = Vec::new();
         if marker_start > 0 {
             push_text(&mut runs, line, 0, marker_start, base, style);
@@ -271,11 +319,11 @@ fn project_line_with_reveal(line: &str, base: usize, reveal_markers: bool) -> Ve
             &line[marker_end..],
             base + marker_end,
             style,
-            false,
+            reveal,
         ));
         return runs;
     }
-    project_inline(line, base, style, reveal_markers)
+    project_inline(line, base, style, reveal)
 }
 
 fn unordered_list_marker(line: &str) -> Option<(usize, usize)> {
@@ -292,17 +340,22 @@ fn project_inline(
     text: &str,
     base: usize,
     default_style: TextStyleId,
-    reveal_markers: bool,
+    reveal: RevealMode,
 ) -> Vec<VisualRun> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < text.len() {
-        if let Some(consumed) = project_wikilink(text, base, cursor, reveal_markers, &mut out) {
+        if let Some(consumed) = project_wikilink(text, base, cursor, reveal, &mut out) {
             cursor = consumed;
             continue;
         }
         if let Some(consumed) =
-            project_markdown_link_or_image(text, base, cursor, reveal_markers, &mut out)
+            project_highlight(text, base, cursor, default_style, reveal, &mut out)
+        {
+            cursor = consumed;
+            continue;
+        }
+        if let Some(consumed) = project_markdown_link_or_image(text, base, cursor, reveal, &mut out)
         {
             cursor = consumed;
             continue;
@@ -313,7 +366,7 @@ fn project_inline(
             cursor,
             "**",
             TextStyleId::Strong,
-            reveal_markers,
+            reveal,
             &mut out,
         )
         .or_else(|| {
@@ -323,21 +376,11 @@ fn project_inline(
                 cursor,
                 "~~",
                 TextStyleId::Strike,
-                reveal_markers,
+                reveal,
                 &mut out,
             )
         })
-        .or_else(|| {
-            project_delimited(
-                text,
-                base,
-                cursor,
-                "`",
-                TextStyleId::Code,
-                reveal_markers,
-                &mut out,
-            )
-        })
+        .or_else(|| project_delimited(text, base, cursor, "`", TextStyleId::Code, reveal, &mut out))
         .or_else(|| {
             project_delimited(
                 text,
@@ -345,7 +388,7 @@ fn project_inline(
                 cursor,
                 "*",
                 TextStyleId::Emphasis,
-                reveal_markers,
+                reveal,
                 &mut out,
             )
         }) {
@@ -376,7 +419,7 @@ fn project_wikilink(
     text: &str,
     base: usize,
     cursor: usize,
-    reveal_markers: bool,
+    reveal: RevealMode,
     out: &mut Vec<VisualRun>,
 ) -> Option<usize> {
     let (embed, open_len) = if text[cursor..].starts_with("![[") {
@@ -394,10 +437,15 @@ fn project_wikilink(
     let (target, alias) = content
         .split_once('|')
         .map_or((content, None), |(target, alias)| (target, Some(alias)));
+    let reveal_markers = reveal.reveals(base + cursor, base + end);
     if embed && !reveal_markers {
-        out.push(VisualRun::Replacement {
+        let target_start = content_start;
+        let target_end = content_start + target.len();
+        out.push(VisualRun::Image {
             source: SourceOffset(base + cursor)..SourceOffset(base + end),
+            target: SourceOffset(base + target_start)..SourceOffset(base + target_end),
             label: format!("IMAGE · {}", alias.unwrap_or(target).trim()),
+            content_key: None,
         });
         return Some(end);
     }
@@ -429,11 +477,34 @@ fn project_wikilink(
     Some(end)
 }
 
+fn embedded_image_content_key(target: &str) -> Option<EmbeddedImageContentKey> {
+    if !target.starts_with("data:image/") {
+        return None;
+    }
+
+    // Two independent deterministic streams are enough for an in-process derived-cache identity.
+    // The target is already being projected here; doing this once per projection prevents a
+    // multi-megabyte base64 payload from being hashed again on every paint frame.
+    let mut hash_a = 0xcbf2_9ce4_8422_2325_u64;
+    let mut hash_b = 0x9e37_79b9_7f4a_7c15_u64;
+    for byte in target.bytes() {
+        hash_a ^= u64::from(byte);
+        hash_a = hash_a.wrapping_mul(0x0000_0100_0000_01b3);
+        hash_b ^= u64::from(byte).wrapping_add(0x517c_c1b7_2722_0a95);
+        hash_b = hash_b.rotate_left(11).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    Some(EmbeddedImageContentKey {
+        hash_a,
+        hash_b,
+        len: target.len(),
+    })
+}
+
 fn project_markdown_link_or_image(
     text: &str,
     base: usize,
     cursor: usize,
-    reveal_markers: bool,
+    reveal: RevealMode,
     out: &mut Vec<VisualRun>,
 ) -> Option<usize> {
     let (image, open) = if text[cursor..].starts_with("![") {
@@ -447,12 +518,28 @@ fn project_markdown_link_or_image(
     let target_start = label_close + 2;
     let target_close = target_start + text[target_start..].find(')')?;
     let end = target_close + 1;
+    let reveal_markers = reveal.reveals(base + cursor, base + end);
     if image && !reveal_markers {
         let label = text[open..label_close].trim();
         let target = text[target_start..target_close].trim();
-        out.push(VisualRun::Replacement {
+        let trimmed_start = text[target_start..target_close]
+            .find(target)
+            .map_or(target_start, |relative| target_start + relative);
+        let display_label = if label.is_empty() {
+            if target.starts_with("data:image/") {
+                "IMAGE".to_owned()
+            } else {
+                format!("IMAGE · {target}")
+            }
+        } else {
+            format!("IMAGE · {label}")
+        };
+        out.push(VisualRun::Image {
             source: SourceOffset(base + cursor)..SourceOffset(base + end),
-            label: format!("IMAGE · {}", if label.is_empty() { target } else { label }),
+            target: SourceOffset(base + trimmed_start)
+                ..SourceOffset(base + trimmed_start + target.len()),
+            label: display_label,
+            content_key: embedded_image_content_key(target),
         });
         return Some(end);
     }
@@ -478,13 +565,51 @@ fn project_markdown_link_or_image(
     Some(end)
 }
 
+fn project_highlight(
+    text: &str,
+    base: usize,
+    cursor: usize,
+    default_style: TextStyleId,
+    reveal: RevealMode,
+    out: &mut Vec<VisualRun>,
+) -> Option<usize> {
+    if !text[cursor..].starts_with("==") {
+        return None;
+    }
+    let content_start = cursor + 2;
+    let close = content_start + text[content_start..].find("==")?;
+    if close == content_start {
+        return None;
+    }
+    let end = close + 2;
+    let reveal_markers = reveal.reveals(base + cursor, base + end);
+    // Keep highlight semantics independent from marker visibility. Zero-width semantic boundaries
+    // let the renderer retain the yellow background even when the exact active construct reveals
+    // its raw `==` markers, without overlapping source ranges in hit-testing/caret mapping.
+    out.push(VisualRun::HiddenHighlight {
+        source: SourceOffset(base + cursor)..SourceOffset(base + cursor),
+    });
+    push_marker_or_hidden(out, text, cursor, content_start, base, reveal_markers);
+    out.extend(project_inline(
+        &text[content_start..close],
+        base + content_start,
+        default_style,
+        reveal,
+    ));
+    push_marker_or_hidden(out, text, close, end, base, reveal_markers);
+    out.push(VisualRun::HiddenHighlight {
+        source: SourceOffset(base + end)..SourceOffset(base + end),
+    });
+    Some(end)
+}
+
 fn project_delimited(
     text: &str,
     base: usize,
     cursor: usize,
     marker: &str,
     style: TextStyleId,
-    reveal_markers: bool,
+    reveal: RevealMode,
     out: &mut Vec<VisualRun>,
 ) -> Option<usize> {
     if !text[cursor..].starts_with(marker) {
@@ -509,6 +634,7 @@ fn project_delimited(
         return None;
     }
     let end = close + marker.len();
+    let reveal_markers = reveal.reveals(base + cursor, base + end);
     push_marker_or_hidden(out, text, cursor, content_start, base, reveal_markers);
     push_text(out, text, content_start, close, base, style);
     push_marker_or_hidden(out, text, close, end, base, reveal_markers);
@@ -525,7 +651,7 @@ fn is_isolated_asterisk(text: &str, offset: usize) -> bool {
 }
 
 fn next_special(text: &str, cursor: usize) -> Option<usize> {
-    ["![[", "[[", "![", "[", "**", "~~", "`", "*"]
+    ["![[", "[[", "![", "[", "==", "**", "~~", "`", "*"]
         .into_iter()
         .filter_map(|needle| {
             text[cursor..]
@@ -533,6 +659,89 @@ fn next_special(text: &str, cursor: usize) -> Option<usize> {
                 .map(|relative| cursor + relative)
         })
         .min()
+}
+
+/// Returns the inline Markdown construct ranges whose projection changes for `cursor`.
+///
+/// The editor uses this tiny current-line scan as a projection-cache key. Moving the caret inside
+/// ordinary text therefore does not trigger O(document) reprojection, while crossing into/out of
+/// a link, image, highlight, emphasis, code or wikilink does.
+#[must_use]
+pub fn inline_reveal_spans_at(
+    source: &str,
+    _reveal_line: usize,
+    cursor: SourceOffset,
+) -> Vec<std::ops::Range<SourceOffset>> {
+    let cursor_byte = cursor.0.min(source.len());
+    let line_start = source[..cursor_byte]
+        .rfind('\n')
+        .map_or(0, |index| index.saturating_add(1));
+    let line_end = source[cursor_byte..]
+        .find('\n')
+        .map_or(source.len(), |offset| cursor_byte + offset);
+    let Some(line) = source.get(line_start..line_end) else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    while offset < line.len() {
+        if let Some(end) = construct_end_at(line, offset) {
+            let start_abs = line_start + offset;
+            let end_abs = line_start + end;
+            if cursor_byte >= start_abs && cursor_byte < end_abs {
+                spans.push(SourceOffset(start_abs)..SourceOffset(end_abs));
+            }
+        }
+        offset += line[offset..].chars().next().map_or(1, char::len_utf8);
+    }
+    spans.sort_by_key(|range| (range.start.0, range.end.0));
+    spans.dedup();
+    spans
+}
+
+fn construct_end_at(text: &str, cursor: usize) -> Option<usize> {
+    if text[cursor..].starts_with("![[") || text[cursor..].starts_with("[[") {
+        let open = if text[cursor..].starts_with("![[") {
+            3
+        } else {
+            2
+        };
+        let content_start = cursor + open;
+        return text[content_start..]
+            .find("]]")
+            .map(|relative| content_start + relative + 2);
+    }
+    if text[cursor..].starts_with("![") || text[cursor..].starts_with('[') {
+        let open = if text[cursor..].starts_with("![") {
+            cursor + 2
+        } else {
+            cursor + 1
+        };
+        let label_close = open + text[open..].find("](")?;
+        let target_start = label_close + 2;
+        return Some(target_start + text[target_start..].find(')')? + 1);
+    }
+    for marker in ["==", "**", "~~", "`", "*"] {
+        if !text[cursor..].starts_with(marker) {
+            continue;
+        }
+        if marker == "*" && !is_isolated_asterisk(text, cursor) {
+            continue;
+        }
+        let content_start = cursor + marker.len();
+        let close = if marker == "*" {
+            text[content_start..]
+                .match_indices('*')
+                .map(|(relative, _)| content_start + relative)
+                .find(|candidate| is_isolated_asterisk(text, *candidate))?
+        } else {
+            content_start + text[content_start..].find(marker)?
+        };
+        if close > content_start {
+            return Some(close + marker.len());
+        }
+    }
+    None
 }
 
 fn push_marker_or_hidden(

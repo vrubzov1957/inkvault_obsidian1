@@ -195,6 +195,7 @@ impl InlineStyle {
 struct HtmlMarkdown {
     out: String,
     list_stack: Vec<ListState>,
+    list_item_content: Vec<bool>,
     links: Vec<Option<String>>,
     inline_styles: Vec<InlineStyle>,
     quote_depth: usize,
@@ -249,6 +250,44 @@ impl HtmlMarkdown {
         }
     }
 
+    fn list_continuation_prefix(&self) -> String {
+        "    ".repeat(self.list_stack.len().max(1))
+    }
+
+    fn list_hard_break(&mut self) {
+        let prefix = self.list_continuation_prefix();
+        let sink = self.sink();
+        while sink.ends_with(' ') {
+            sink.pop();
+        }
+        sink.push_str("  \n");
+        sink.push_str(&prefix);
+    }
+
+    fn list_paragraph_break(&mut self) {
+        let prefix = self.list_continuation_prefix();
+        let sink = self.sink();
+        while sink.ends_with(' ') {
+            sink.pop();
+        }
+        if !sink.ends_with('\n') {
+            sink.push('\n');
+        }
+        sink.push_str(&prefix);
+        sink.push('\n');
+        sink.push_str(&prefix);
+    }
+
+    fn mark_list_item_content(&mut self) {
+        if let Some(has_content) = self.list_item_content.last_mut() {
+            *has_content = true;
+        }
+    }
+
+    fn current_list_item_has_content(&self) -> bool {
+        self.list_item_content.last().copied().unwrap_or(false)
+    }
+
     fn text(&mut self, text: &str) {
         if self.suppressed_depth > 0 || text.is_empty() {
             return;
@@ -274,6 +313,7 @@ impl HtmlMarkdown {
         if collapsed.is_empty() {
             return;
         }
+        self.mark_list_item_content();
         let escaped = if self.code_depth > 0 {
             collapsed.replace('`', "\\`")
         } else {
@@ -304,25 +344,33 @@ impl HtmlMarkdown {
         }
         match name {
             "p" | "div" | "section" | "article" | "header" | "footer" => {
-                if !self.sink().trim().is_empty() {
+                if !self.list_item_content.is_empty() {
+                    if self.current_list_item_has_content() {
+                        self.list_paragraph_break();
+                    }
+                } else if !self.sink().trim().is_empty() {
                     self.paragraph_break();
                 }
-                let style = inline_style_from_attrs(attrs);
-                style.open(self);
-                self.inline_styles.push(style);
             }
             "span" => {
                 let style = inline_style_from_attrs(attrs);
                 style.open(self);
                 self.inline_styles.push(style);
             }
-            "br" => self.newline(),
+            "br" => {
+                if self.list_item_content.is_empty() {
+                    self.newline();
+                } else {
+                    self.list_hard_break();
+                }
+            }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.paragraph_break();
                 let level = name.as_bytes()[1].saturating_sub(b'0') as usize;
                 self.push_raw(&"#".repeat(level.clamp(1, 6)));
                 self.push_raw(" ");
             }
+            "mark" => self.push_raw("=="),
             "strong" | "b" => self.push_raw("**"),
             "em" | "i" => self.push_raw("*"),
             "del" | "s" | "strike" => self.push_raw("~~"),
@@ -372,6 +420,7 @@ impl HtmlMarkdown {
                     "- ".to_owned()
                 };
                 self.push_raw(&marker);
+                self.list_item_content.push(false);
             }
             "a" => {
                 self.push_raw("[");
@@ -381,6 +430,7 @@ impl HtmlMarkdown {
                 let src = attr_value(attrs, "src").unwrap_or_default();
                 let alt = attr_value(attrs, "alt").unwrap_or_default();
                 if !src.is_empty() {
+                    self.mark_list_item_content();
                     self.push_raw(&format!("![{}]({})", escape_markdown_text(&alt), src));
                 }
             }
@@ -416,10 +466,9 @@ impl HtmlMarkdown {
         }
         match name {
             "p" | "div" | "section" | "article" | "header" | "footer" => {
-                if let Some(style) = self.inline_styles.pop() {
-                    style.close(self);
+                if self.list_item_content.is_empty() {
+                    self.paragraph_break();
                 }
-                self.paragraph_break();
             }
             "span" => {
                 if let Some(style) = self.inline_styles.pop() {
@@ -427,6 +476,7 @@ impl HtmlMarkdown {
                 }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.paragraph_break(),
+            "mark" => self.push_raw("=="),
             "strong" | "b" => self.push_raw("**"),
             "em" | "i" => self.push_raw("*"),
             "del" | "s" | "strike" => self.push_raw("~~"),
@@ -451,7 +501,10 @@ impl HtmlMarkdown {
                     self.newline();
                 }
             }
-            "li" => self.newline(),
+            "li" => {
+                self.list_item_content.pop();
+                self.newline();
+            }
             "a" => {
                 let href = self.links.pop().flatten().unwrap_or_default();
                 if href.is_empty() {
@@ -459,6 +512,7 @@ impl HtmlMarkdown {
                 } else {
                     self.push_raw(&format!("]({href})"));
                 }
+                self.mark_list_item_content();
             }
             "th" | "td" => {
                 let cell = self
@@ -491,9 +545,6 @@ impl HtmlMarkdown {
     }
 
     fn finish(mut self) -> String {
-        while self.out.contains(" \n") {
-            self.out = self.out.replace(" \n", "\n");
-        }
         while self.out.contains("\n\n\n") {
             self.out = self.out.replace("\n\n\n", "\n\n");
         }
@@ -703,14 +754,11 @@ fn decode_entities(text: &str) -> String {
 }
 
 fn escape_markdown_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if matches!(ch, '\\' | '*' | '_' | '[' | ']' | '~') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
+    // HTML already tells us which spans are semantic formatting. Escaping every Markdown
+    // punctuation character changes browser text (for example citation brackets and literal `*`)
+    // and is the reason InkVault paste diverged from Obsidian. Preserve text punctuation and only
+    // protect a literal backslash, which would otherwise escape the next source character.
+    text.replace('\\', "\\\\")
 }
 
 #[cfg(test)]
@@ -768,5 +816,55 @@ mod tests {
             r#"<span style="text-decoration: line-through">Gone</span></p>"#,
         );
         assert_eq!(html_to_markdown(html), "***Both*** ~~Gone~~");
+    }
+}
+
+#[cfg(test)]
+mod iteration_15_tests {
+    use super::html_to_markdown;
+
+    #[test]
+    fn preserves_browser_citation_brackets_and_literal_stars() {
+        let html = r#"<p>Text [<a href="https://one.test">1</a>, <a href="https://two.test">2</a>]</p><p>Expected behavior: * Token refresh</p>"#;
+        assert_eq!(
+            html_to_markdown(html),
+            "Text [[1](https://one.test), [2](https://two.test)]\n\nExpected behavior: * Token refresh"
+        );
+    }
+
+    #[test]
+    fn generic_block_css_does_not_invent_semantic_bold_but_span_css_does() {
+        let html = r#"<p style="font-weight:700">Visual heading only</p><p><span style="font-weight:700">Semantic rich span</span></p>"#;
+        assert_eq!(
+            html_to_markdown(html),
+            "Visual heading only\n\n**Semantic rich span**"
+        );
+    }
+
+    #[test]
+    fn list_line_breaks_keep_obsidian_style_continuation_indent() {
+        let html = r#"<ol><li><strong>Sign in:</strong><br>This is the reliable fix.</li></ol>"#;
+        assert_eq!(
+            html_to_markdown(html),
+            "1. **Sign in:**  \n    This is the reliable fix."
+        );
+    }
+
+    #[test]
+    fn block_content_inside_list_stays_under_the_list_item() {
+        let html = r#"<ul><li><p><a href="https://example.test"></a></p><p><img src="data:image/png;base64,AAAA" alt=""></p><p>Card text</p></li></ul>"#;
+        let markdown = html_to_markdown(html);
+        assert!(
+            markdown.starts_with(
+                "- [](https://example.test)\n    \n    ![](data:image/png;base64,AAAA)"
+            )
+        );
+        assert!(markdown.contains("\n    \n    Card text"));
+    }
+
+    #[test]
+    fn mark_tag_maps_to_obsidian_highlight_syntax() {
+        let html = "<p><mark><strong>important</strong> text</mark></p>";
+        assert_eq!(html_to_markdown(html), "==**important** text==");
     }
 }

@@ -308,3 +308,52 @@ Use a disposable Git-backed vault with one clean and one modified note, at least
 - **Gate 5 — PARTIAL.** Existing watcher/search/index paths are unchanged; no new large-vault benchmark evidence is produced here.
 - **Gate 6 — PARTIAL, advanced.** Requested Git-history alignment/conditional action/selection state and source-only indentation guide behavior are implemented at source level; fresh native visual evidence remains open.
 - **Gate 7 — OPEN.** Signed/notarized release artifacts are not produced in this iteration.
+
+---
+
+# Iteration 15 verification — minimap geometry, stable scrollbar, rich paste and embedded images
+
+Baseline: user-supplied `obs_v14.zip`. Architecture authority: foundation handbook plus ADR-0005.
+
+The artifact sandbox does not contain Rust/cargo/rustfmt/clippy/just and is not a macOS/GPUI runtime. Source-audit results are useful structural evidence only; they do not replace the commands below.
+
+## Required native commands
+
+Run from repository root on macOS with the pinned Rust 1.98.0 toolchain:
+
+```bash
+rustup show
+cargo metadata --format-version 1 --locked
+cargo tree -d --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+./scripts/source-audit.sh
+cargo build --workspace --release --locked
+just check
+just package-macos
+```
+
+Launch against a disposable vault:
+
+```bash
+RUST_BACKTRACE=1 cargo run -p inkvault-app --locked -- /absolute/path/to/disposable-vault
+# or the repository-native recipe:
+just dev /absolute/path/to/disposable-vault
+```
+
+## Manual acceptance
+
+1. Paste the same browser content used for the Iteration 15 `ink.md`/`obs.md` comparison. Inspect saved Markdown: `<mark>` content must become `==...==`; citation brackets must not be escaped merely for being brackets; browser block CSS must not invent semantic bold; ordered-list continuations must use a Markdown hard break and four-space continuation indentation; card-like list descendants must stay under their item.
+2. Verify spaces at rich/plain boundaries: `bold + plain`, `italic + plain`, and linked text followed by ordinary text must not concatenate or gain spurious spaces.
+3. Put two links on one logical line. Move the caret through plain text on that line: both remain collapsed. Enter the exact source range of the first link: only that link's raw Markdown/target is revealed. Move into the second and verify the first collapses again.
+4. Open a note containing `![](data:image/png;base64,...)`. With the caret outside that exact image source, a standalone image row renders the image preview. Click/place the caret on the image source and verify only that image expands to raw Markdown/base64. Move away and verify the preview returns.
+5. Repeat the previous step with the supplied small PNG/JPEG examples and one deliberately malformed/oversized data URI. Malformed/unsupported content must fail to a bounded placeholder without a crash, unbounded retry loop, or payload text in logs. An `https://...` image must not trigger network fetch.
+6. While a large embedded image is visible, type repeatedly elsewhere in the same note and scroll. Confirm the UI remains responsive and the same unchanged payload is not repeatedly decoded. Capture a profile/log trace if responsiveness regresses before changing architecture.
+7. Create a short note whose minimap content is shorter than the panel. Scroll editor content where possible: miniature content remains top-packed and the viewport overlay must not travel into blank panel space as though miniature content filled the whole height.
+8. Create a long note with long body lines wrapping near the 83-column readable width. Compare editor viewport and minimap overlay top/middle/bottom: the overlay must cover the corresponding projected visual rows. Drag/click the minimap and verify source navigation stays aligned.
+9. On a long note, scroll slowly. The minimap's own window should remain steady while the editor viewport stays within its comfort region, then follow when the viewport approaches the minimap edge. The content texture and overlay are separate; do not require the minimap window to mirror the editor scrollbar one-for-one.
+10. Without resizing, editing, zooming or changing font size, scroll top → middle → bottom while watching the far-right scrollbar thumb. Thumb height must remain constant; position should move smoothly, including fractional motion inside a tall top item.
+11. Repeat with headings, code blocks and very tall wrapped paragraphs. Record any remaining progress approximation separately from thumb-height oscillation; do not reconnect scrollbar geometry to minimap state.
+12. Exercise a note above 4096 projected minimap rows. Navigation/overlay mapping should remain source-correct, but the miniature texture may be globally sampled; verify this limitation is visually acceptable before raising the raster bound.

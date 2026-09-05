@@ -91,13 +91,23 @@ pub fn build_snapshot(
     // source was the root cause of field-test colors/line lengths that had no visible counterpart.
     // Use a non-revealed projection so caret movement does not invalidate the minimap texture.
     let map = build_display_map(source, revision, usize::MAX);
-    let visual_row_count = map
+    let row_counts = map
         .blocks
         .iter()
-        .map(|block| wrap_block_rows(block, max_columns).len())
+        .map(|block| wrap_block_rows(block, max_columns).len().max(1))
+        .collect::<Vec<_>>();
+    let visual_row_count = row_counts
+        .iter()
+        .copied()
         .sum::<usize>()
         .max(1)
         .min(u32::MAX as usize);
+    let source_visual_starts = source_visual_starts(
+        source_line_count,
+        &map.blocks,
+        &row_counts,
+        visual_row_count,
+    );
     let sample_count = visual_row_count.min(MAX_MINIMAP_ROWS).max(1);
 
     let mut sampled_rows = Vec::with_capacity(sample_count);
@@ -175,8 +185,38 @@ pub fn build_snapshot(
         source_line_count: source_line_count as u32,
         visual_row_count: visual_row_count as u32,
         max_columns,
+        source_visual_starts: source_visual_starts.into(),
         sampled_rows: sampled_rows.into(),
     }
+}
+
+fn source_visual_starts(
+    source_line_count: usize,
+    blocks: &[VisualBlock],
+    row_counts: &[usize],
+    visual_row_count: usize,
+) -> Vec<u32> {
+    let line_count = source_line_count.max(1);
+    let mut starts = vec![0_u32; line_count.saturating_add(1)];
+    let mut visual = 0usize;
+    let mut next_line = 0usize;
+    for (block, row_count) in blocks.iter().zip(row_counts.iter().copied()) {
+        let line = block.line_index.min(line_count.saturating_sub(1));
+        while next_line <= line && next_line < line_count {
+            starts[next_line] = visual.min(u32::MAX as usize) as u32;
+            next_line += 1;
+        }
+        visual = visual.saturating_add(row_count).min(visual_row_count);
+        if line + 1 < starts.len() {
+            starts[line + 1] = visual.min(u32::MAX as usize) as u32;
+        }
+    }
+    while next_line < line_count {
+        starts[next_line] = visual.min(u32::MAX as usize) as u32;
+        next_line += 1;
+    }
+    starts[line_count] = visual_row_count.min(u32::MAX as usize) as u32;
+    starts
 }
 
 fn bucket_for_visual_row(index: usize, visual_row_count: usize, sample_count: usize) -> usize {
@@ -263,8 +303,8 @@ fn visible_styled_chars(block: &VisualBlock) -> Vec<StyledChar> {
                     kind: kind_for_style(*style),
                 }))
             }
-            VisualRun::Hidden { .. } => {}
-            VisualRun::Replacement { label, .. } => {
+            VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => {}
+            VisualRun::Replacement { label, .. } | VisualRun::Image { label, .. } => {
                 output.extend(label.chars().map(|ch| StyledChar {
                     ch,
                     kind: MinimapInkKind::Muted,
@@ -367,12 +407,12 @@ fn visible_columns_until_source(block: &VisualBlock, target: SourceOffset) -> us
                 }
                 columns += text_columns(text);
             }
-            VisualRun::Hidden { source } => {
+            VisualRun::Hidden { source } | VisualRun::HiddenHighlight { source } => {
                 if target.0 <= source.end.0 {
                     return columns;
                 }
             }
-            VisualRun::Replacement { source, label } => {
+            VisualRun::Replacement { source, label } | VisualRun::Image { source, label, .. } => {
                 if target.0 <= source.start.0 {
                     return columns;
                 }
@@ -499,6 +539,31 @@ mod tests {
                 .all(|cell| cell.kind == MinimapInkKind::Code)
         );
         assert!(snapshot.sampled_rows[2].cells.is_empty());
+    }
+
+    #[test]
+    fn source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled() {
+        let source = (0..10_000)
+            .map(|index| {
+                if index == 4321 {
+                    "x".repeat(200)
+                } else {
+                    format!("line {index}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let snapshot = build_snapshot(DocumentId(2), Revision(3), &source, 83);
+        assert_eq!(snapshot.source_visual_starts.len(), 10_001);
+        assert!(
+            snapshot.visual_end_row_for_source_line(4321)
+                - snapshot.visual_start_row_for_source_line(4321)
+                >= 3.0
+        );
+        assert_eq!(
+            snapshot.source_line_for_visual_row(snapshot.visual_start_row_for_source_line(9000)),
+            9000
+        );
     }
 
     #[test]

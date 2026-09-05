@@ -1,3 +1,12 @@
+## Iteration 15 — exact minimap viewport, stable scrollbar and Obsidian-style rich preview — 2026-09-05
+
+- Reworked minimap y geometry around an exact source-line → projected-visual-row prefix and a fixed two-device-pixel minimap row pitch. Short documents stay top-packed; long documents use a sticky, independently scrolling minimap window while the viewport overlay remains a separate layer. The existing 83-column readable-width projection and bounded 4096-row raster snapshot are retained.
+- Stabilized the editor scrollbar thumb by deriving visible extent from a stable logical row estimate and using only the current top row for fractional position; ordinary virtual-row measurement churn no longer changes thumb height.
+- Fixed rich browser paste against the supplied Obsidian result: preserves highlight (`==`) semantics and citation brackets, stops treating block CSS weight as semantic bold, retains inline rich styles, and keeps list hard-break/continuation/card indentation.
+- Added exact source-range Live Preview reveal for inline links/images/wikilinks/strong/emphasis/strike/code/highlight while retaining line/block reveal for structural prefixes. ADR-0005 records the intentional refinement of the handbook's initial line-wide reveal simplification.
+- Added typed collapsed image runs and bounded asynchronous previews for supported base64 data images. Decode is off the GPUI thread with 8192×8192 / 64 MiB decoded limits, duplicate in-flight coalescing, content-keyed 128 MiB LRU caching, stale revision guards and no remote image fetch. Large data-URI cache keys are computed during DisplayMap projection rather than in the paint path.
+- Added focused source regressions and Iteration 15 source-audit guards. Native Rust/macOS/GPUI checks remain not-run in the artifact sandbox because the pinned Rust toolchain and native runtime are unavailable.
+
 # Changelog
 
 ## Iteration 14 — projection-faithful minimap and stable independent scrollbar — 2026-09-05

@@ -371,7 +371,7 @@ check "minimap viewport highlight is not baked into cached pixels" bash -c 'pyth
 from pathlib import Path
 s=Path("crates/app/src/ui/minimap.rs").read_text()
 assert s.index("window.paint_image") < s.index("window.paint_quad")
-assert "viewport highlight is intentionally not baked" in s
+assert "viewport highlight as a" in s and "separate overlay" in s
 PY2'
 check "Spotlight research and ADR are bundled" bash -c 'test -f docs/architecture/inkvault-spotlight-research-v1.md && test -f docs/adr/0004-spotlight-unifies-quick-open-sources.md && grep -q "Spotlight" docs/adr/0004-spotlight-unifies-quick-open-sources.md'
 check "Cmd Ctrl P Spotlight has commands paths content and frecency recents" bash -c 'grep -q "SearchMode::Spotlight" crates/app/src/models/search_state.rs && grep -q "spotlight_commands" crates/app/src/models/search_state.rs && grep -q "spotlight_paths" crates/app/src/models/search_state.rs && grep -q "spotlight_content" crates/app/src/models/search_state.rs && grep -q "spotlight_recent_files" crates/app/src/models/search_state.rs && grep -q "touch_spotlight_file" crates/core/src/session.rs'
@@ -420,8 +420,8 @@ check "minimap represents wrapped visual rows and tiny character-cell patterns" 
 check "minimap viewport highlight and editor scrollbar use separate coordinate models" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
-view = s[s.index("fn minimap_viewport_ratios"):s.index("fn scroll_editor_to_minimap_ratio")]
-assert "visual_start_ratio_for_source_line" in view and "visual_end_ratio_for_source_line" in view
+view = s[s.index("fn minimap_viewport_rows"):s.index("fn scroll_editor_to_minimap_ratio")]
+assert "visual_start_row_for_source_line" in view and "visual_end_row_for_source_line" in view
 drag = s[s.index("fn begin_minimap_drag"):s.index("fn editor_is_historical_preview")]
 assert "scrollbar_drag_started" not in drag and "scrollbar_drag_ended" not in drag
 ui = Path("crates/app/src/ui/minimap.rs").read_text()
@@ -440,6 +440,26 @@ PY2'
 check "reported minimap unused imports are removed" bash -c '! grep -q "pub use model::{MinimapSegmentKind" crates/app/src/minimap/mod.rs && ! grep -q "RenderImage, Rgba, Window" crates/app/src/ui/minimap.rs'
 check "Iteration 14 minimap and scroll ownership decisions are recorded" bash -c 'test -f docs/architecture/inkvault-iteration-14-minimap-scroll-model.md && grep -q "visible projection, not raw Markdown classification" docs/architecture/inkvault-iteration-14-minimap-scroll-model.md && grep -q "separate systems" docs/architecture/inkvault-iteration-14-minimap-scroll-model.md'
 check "Iteration 14 report is bundled" test -f docs/iteration_reports/inkvault-iteration-14-report.md
+
+
+# Iteration 15: exact source-range Live Preview, Obsidian-style rich paste, independent minimap
+# viewport/follow model, stable scrollbar units, and bounded embedded data-image rendering.
+check "inline Live Preview reveal is scoped to exact source ranges" bash -c 'grep -q "build_display_map_with_cursor" crates/core/src/display_map/builder.rs && grep -q "inline_reveal_spans_at" crates/core/src/display_map/builder.rs && grep -q "cursor_reveals_only_the_inline_construct_it_is_inside" crates/core/tests/display_map_golden.rs && grep -q "cursor_reveal_cache_signature_changes_only_at_inline_boundaries" crates/core/tests/display_map_golden.rs'
+check "Markdown highlight survives collapsed delimiters as semantic boundaries" bash -c 'grep -q "HiddenHighlight" crates/core/src/display_map/model.rs && grep -q "project_highlight" crates/core/src/display_map/builder.rs && grep -q "MARKDOWN_HIGHLIGHT_BG" crates/app/src/ui/editor_block.rs && grep -q "highlight_delimiters_hide_without_destroying_nested_strong_projection" crates/core/tests/display_map_golden.rs'
+check "rich clipboard preserves Obsidian-style marks brackets and list continuation" bash -c 'grep -q "preserves_browser_citation_brackets_and_literal_stars" crates/app/src/rich_clipboard.rs && grep -q "generic_block_css_does_not_invent_semantic_bold_but_span_css_does" crates/app/src/rich_clipboard.rs && grep -q "list_line_breaks_keep_obsidian_style_continuation_indent" crates/app/src/rich_clipboard.rs && grep -q "block_content_inside_list_stays_under_the_list_item" crates/app/src/rich_clipboard.rs && grep -q "mark_tag_maps_to_obsidian_highlight_syntax" crates/app/src/rich_clipboard.rs'
+check "embedded image cache identity is computed during DisplayMap projection" bash -c 'grep -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && grep -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && grep -q "let key = image.content_key" crates/app/src/ui/window.rs && ! grep -q "fn inline_image_key" crates/app/src/inline_image.rs'
+check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'grep -q "inkvault-inline-image" crates/app/src/inline_image.rs && grep -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && grep -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && grep -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && grep -q "last_access" crates/app/src/inline_image.rs && grep -q "evict_ready_to_fit" crates/app/src/inline_image.rs && grep -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && grep -q "https://example.com/image.png" crates/app/src/inline_image.rs && grep -q "window.drop_image" crates/app/src/ui/window.rs'
+check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'grep -q "source_visual_starts" crates/app/src/minimap/model.rs && grep -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && grep -q "follow_window_start" crates/app/src/ui/minimap.rs && grep -q "short_minimap_never_scrolls_into_blank_panel_space" crates/app/src/ui/minimap.rs && grep -q "long_minimap_uses_sticky_following_instead_of_whole_document_compression" crates/app/src/ui/minimap.rs && grep -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
+check "scrollbar uses stable thumb extent plus fractional current-item position" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
+assert "total_units = item_count.max(1) as f32" in units
+assert "visible_units" in units and "within_item" in units
+assert "minimap_snapshot" not in units and "visual_row_count" not in units
+PY2'
+check "inline range reveal refinement is recorded by accepted ADR-0005" bash -c 'test -f docs/adr/0005-inline-live-preview-reveals-by-source-range.md && grep -q "Status:\*\* Accepted" docs/adr/0005-inline-live-preview-reveals-by-source-range.md && grep -q "supersedes the handbook" docs/adr/0005-inline-live-preview-reveals-by-source-range.md'
+check "Iteration 15 architecture and report are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-15-minimap-rich-preview.md && test -f docs/iteration_reports/inkvault-iteration-15-report.md'
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

@@ -16,7 +16,9 @@ pub fn visible_byte_to_source(block: &VisualBlock, visible_byte: usize) -> Sourc
                 visual += text.len();
                 last = source.end;
             }
-            VisualRun::Hidden { source } => last = source.end,
+            VisualRun::Hidden { source } | VisualRun::HiddenHighlight { source } => {
+                last = source.end
+            }
             VisualRun::Replacement { source, label } => {
                 if visible_byte <= visual + label.len() {
                     let local = visible_byte.saturating_sub(visual).min(label.len());
@@ -25,6 +27,13 @@ pub fn visible_byte_to_source(block: &VisualBlock, visible_byte: usize) -> Sourc
                     } else {
                         source.end
                     };
+                }
+                visual += label.len();
+                last = source.end;
+            }
+            VisualRun::Image { source, label, .. } => {
+                if visible_byte <= visual + label.len() {
+                    return source.start;
                 }
                 visual += label.len();
                 last = source.end;

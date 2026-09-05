@@ -6,6 +6,7 @@ mod diagnostics;
 mod find_in_file;
 mod font_catalog;
 mod git;
+mod inline_image;
 mod keymap;
 mod minimap;
 mod models;

@@ -24,6 +24,15 @@ pub enum CodeBlockPart {
     ClosingFence,
 }
 
+/// Compact content identity computed while the DisplayMap already scans an embedded image target.
+/// Keeping it in the projection avoids re-hashing multi-megabyte data URIs in the paint path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EmbeddedImageContentKey {
+    pub hash_a: u64,
+    pub hash_b: u64,
+    pub len: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VisualRun {
     Text {
@@ -34,9 +43,24 @@ pub enum VisualRun {
     Hidden {
         source: Range<SourceOffset>,
     },
+    /// Zero-width semantic boundary around `==highlight==` content. Presentation toggles the
+    /// Obsidian-style background at these markers independently from raw delimiter visibility.
+    HiddenHighlight {
+        source: Range<SourceOffset>,
+    },
     Replacement {
         source: Range<SourceOffset>,
         label: String,
+    },
+    /// Collapsed Markdown image. `target` points at the source bytes inside `(...)` / wiki target
+    /// so large `data:image/...;base64,...` payloads are not duplicated in the projection.
+    Image {
+        source: Range<SourceOffset>,
+        target: Range<SourceOffset>,
+        label: String,
+        /// Present for embedded `data:image/...` targets. Generated during projection so render
+        /// frames do not rescan the payload just to address the decoded-image cache.
+        content_key: Option<EmbeddedImageContentKey>,
     },
 }
 
@@ -64,8 +88,9 @@ impl VisualBlock {
         for run in &self.runs {
             match run {
                 VisualRun::Text { text, .. } => out.push_str(text),
-                VisualRun::Hidden { .. } => {}
+                VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => {}
                 VisualRun::Replacement { label, .. } => out.push_str(label),
+                VisualRun::Image { label, .. } => out.push_str(label),
             }
         }
         out

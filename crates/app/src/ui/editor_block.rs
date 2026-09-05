@@ -1,11 +1,14 @@
 use crate::ui::{
-    shell::{ACCENT, BG_CODE, BG_SELECTED, CODE, LINK, SEARCH_MATCH_BG, TEXT, TEXT_MUTED},
+    shell::{
+        ACCENT, BG_CODE, BG_SELECTED, CODE, LINK, MARKDOWN_HIGHLIGHT_BG, SEARCH_MATCH_BG, TEXT,
+        TEXT_MUTED,
+    },
     syntax,
 };
 use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, Rgba};
 use inkvault_core::{
     SourceOffset,
-    display_map::{CodeBlockPart, TextStyleId, VisualBlock, VisualRun},
+    display_map::{CodeBlockPart, EmbeddedImageContentKey, TextStyleId, VisualBlock, VisualRun},
 };
 use std::{ops::Range, sync::Arc};
 
@@ -15,6 +18,14 @@ pub struct BlockDecorations {
     pub caret: Option<SourceOffset>,
     pub caret_visible: bool,
     pub search_matches: Arc<[Range<SourceOffset>]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedImage {
+    pub source: Range<SourceOffset>,
+    pub target: Range<SourceOffset>,
+    pub label: String,
+    pub content_key: Option<EmbeddedImageContentKey>,
 }
 
 pub struct PreparedBlock {
@@ -27,6 +38,9 @@ pub struct PreparedBlock {
     pub is_blank: bool,
     pub is_hidden_only: bool,
     pub is_code: bool,
+    /// Present only when the projected row contains one collapsed image plus whitespace/hidden
+    /// runs. Inline images embedded in prose remain a lightweight text replacement for now.
+    pub image: Option<PreparedImage>,
 }
 
 #[must_use]
@@ -80,22 +94,31 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
     let has_source_content = block.source.start != block.source.end;
     let has_visible_run = block.runs.iter().any(|run| match run {
         VisualRun::Text { text, .. } => !text.is_empty(),
-        VisualRun::Replacement { label, .. } => !label.is_empty(),
-        VisualRun::Hidden { .. } => false,
+        VisualRun::Replacement { label, .. } | VisualRun::Image { label, .. } => !label.is_empty(),
+        VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => false,
     });
+    let standalone_image = standalone_image(block);
 
     let mut text = String::new();
     let mut highlights = Vec::new();
     let mut caret_byte = None;
+    let mut markdown_highlight_active = false;
     for run in &block.runs {
+        if matches!(run, VisualRun::HiddenHighlight { .. }) {
+            markdown_highlight_active = !markdown_highlight_active;
+            continue;
+        }
         let (value, style, source_range, replacement) = match run {
             VisualRun::Text {
                 source,
                 text,
                 style,
             } => (text.as_str(), *style, Some(source.clone()), false),
-            VisualRun::Hidden { .. } => continue,
+            VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => continue,
             VisualRun::Replacement { source, label } => {
+                (label.as_str(), TextStyleId::Dim, Some(source.clone()), true)
+            }
+            VisualRun::Image { source, label, .. } => {
                 (label.as_str(), TextStyleId::Dim, Some(source.clone()), true)
             }
         };
@@ -157,11 +180,15 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
                 .collect::<Vec<_>>()
         });
 
+        let mut base = base_highlight(style, all_visible_text_is_code);
+        if markdown_highlight_active {
+            base.background_color = Some(Hsla::from(MARKDOWN_HIGHLIGHT_BG));
+        }
         push_composed_highlights(
             &mut highlights,
             start,
             value.len(),
-            base_highlight(style, all_visible_text_is_code),
+            base,
             &syntax_spans,
             &visible_search_matches,
             visible_selection.as_ref(),
@@ -206,7 +233,36 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
         caret_byte: decorations.caret_visible.then_some(caret_byte).flatten(),
         hanging_prefix_byte,
         primary_style,
+        image: standalone_image,
     }
+}
+
+fn standalone_image(block: &VisualBlock) -> Option<PreparedImage> {
+    let mut image = None;
+    for run in &block.runs {
+        match run {
+            VisualRun::Image {
+                source,
+                target,
+                label,
+                content_key,
+            } => {
+                if image.is_some() {
+                    return None;
+                }
+                image = Some(PreparedImage {
+                    source: source.clone(),
+                    target: target.clone(),
+                    label: label.clone(),
+                    content_key: *content_key,
+                });
+            }
+            VisualRun::Text { text, .. } if text.chars().all(char::is_whitespace) => {}
+            VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => {}
+            _ => return None,
+        }
+    }
+    image
 }
 
 #[must_use]
@@ -258,12 +314,12 @@ pub fn source_to_visible_byte(block: &VisualBlock, target: SourceOffset) -> Opti
                 }
                 visible += text.len();
             }
-            VisualRun::Hidden { source } => {
+            VisualRun::Hidden { source } | VisualRun::HiddenHighlight { source } => {
                 if target.0 <= source.end.0 {
                     return Some(visible);
                 }
             }
-            VisualRun::Replacement { source, label } => {
+            VisualRun::Replacement { source, label } | VisualRun::Image { source, label, .. } => {
                 if target.0 <= source.start.0 {
                     return Some(visible);
                 }
@@ -603,5 +659,53 @@ mod tests {
     fn indent_guide_step_is_exactly_four_measured_space_cells() {
         assert!((indent_guide_step(8.25) - 33.0).abs() < f32::EPSILON);
         assert!((indent_guide_step(10.0) * 2.0 - 80.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn markdown_highlight_markers_paint_background_without_destroying_nested_bold() {
+        let map = inkvault_core::display_map::build_display_map(
+            "==**important** text==",
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
+        assert_eq!(prepared.text, "important text");
+        assert!(prepared.highlights.iter().any(|(range, style)| {
+            range.start < range.end
+                && style.background_color == Some(Hsla::from(MARKDOWN_HIGHLIGHT_BG))
+        }));
+    }
+
+    #[test]
+    fn standalone_collapsed_image_exposes_source_and_target_ranges() {
+        let source = "    ![](data:image/png;base64,AAAA)";
+        let map = inkvault_core::display_map::build_display_map(
+            source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
+        let image = prepared.image.expect("standalone image");
+        assert_eq!(
+            &source[image.target.start.0..image.target.end.0],
+            "data:image/png;base64,AAAA"
+        );
+        assert_eq!(
+            &source[image.source.start.0..image.source.end.0],
+            "![](data:image/png;base64,AAAA)"
+        );
+    }
+
+    #[test]
+    fn image_inside_prose_stays_textual_replacement() {
+        let source = "before ![alt](data:image/png;base64,AAAA) after";
+        let map = inkvault_core::display_map::build_display_map(
+            source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
+        assert!(prepared.image.is_none());
+        assert!(prepared.text.contains("IMAGE"));
     }
 }

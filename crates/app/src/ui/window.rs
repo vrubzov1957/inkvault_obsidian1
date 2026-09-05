@@ -5,6 +5,10 @@ use crate::{
     find_in_file::{FindRequest, FindResult, FindWorker},
     font_catalog::FontCatalogWorker,
     git::{GitRepoState, GitRequest, GitResult, GitWorker},
+    inline_image::{
+        InlineImageCache, InlineImageOwner, InlineImageRequest, InlineImageState,
+        InlineImageWorker, supported_data_image_target,
+    },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
         ActiveGitFileStatus, AppModel, EditorViewState, FindOptions, FindState, GitUiState,
@@ -53,7 +57,9 @@ use gpui::{
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
-    display_map::{CodeBlockPart, DisplayMap, VisualBlock, visible_byte_to_source},
+    display_map::{
+        CodeBlockPart, DisplayMap, VisualBlock, inline_reveal_spans_at, visible_byte_to_source,
+    },
     document::{CoordinateMapper, Document, EditorAdapter, encode_utf8, load_note_file},
     links::{LinkResolution, internal_link_at, resolve_wikilink},
     quick_open::PathItemKind,
@@ -1446,6 +1452,8 @@ pub struct WorkspaceWindow {
     git_worker: GitWorker,
     git: GitUiState,
     minimap_worker: MinimapWorker,
+    inline_image_worker: InlineImageWorker,
+    inline_image_cache: Rc<RefCell<InlineImageCache>>,
     minimap_generation: u64,
     minimap_observed_signature: Option<(DocumentId, Revision, usize)>,
     minimap_dispatched_signature: Option<(DocumentId, Revision, usize)>,
@@ -1461,6 +1469,7 @@ pub struct WorkspaceWindow {
     editor_list_document: Option<DocumentId>,
     editor_list_revision: Option<Revision>,
     editor_list_reveal_line: usize,
+    editor_list_reveal_spans: Vec<Range<SourceOffset>>,
     vertical_caret_column: Option<usize>,
     vertical_caret_x: Option<f32>,
     editor_block_layouts: Rc<RefCell<HashMap<usize, EditorBlockLayout>>>,
@@ -1540,6 +1549,7 @@ impl WorkspaceWindow {
         let font_catalog = FontCatalogWorker::spawn(available_fonts.clone());
         let git_worker = GitWorker::spawn(init.root.native.clone(), 32);
         let minimap_worker = MinimapWorker::spawn(4);
+        let inline_image_worker = InlineImageWorker::spawn(8);
         let mut git = GitUiState::default();
         let repo_generation = git.next_generation();
         git.repo_generation = repo_generation;
@@ -1562,6 +1572,8 @@ impl WorkspaceWindow {
             git_worker,
             git,
             minimap_worker,
+            inline_image_worker,
+            inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
             minimap_generation: 0,
             minimap_observed_signature: None,
             minimap_dispatched_signature: None,
@@ -1579,6 +1591,7 @@ impl WorkspaceWindow {
             editor_list_document: None,
             editor_list_revision: None,
             editor_list_reveal_line: 0,
+            editor_list_reveal_spans: Vec::new(),
             vertical_caret_column: None,
             vertical_caret_x: None,
             editor_block_layouts: Rc::new(RefCell::new(HashMap::new())),
@@ -1645,6 +1658,24 @@ impl WorkspaceWindow {
         }
         while let Ok(result) = self.minimap_worker.results.try_recv() {
             changed |= self.apply_minimap_result(result);
+        }
+        while let Ok(result) = self.inline_image_worker.results.try_recv() {
+            let waiters = self.inline_image_cache.borrow_mut().apply_result(result);
+            for owner in waiters {
+                if self.vault.active_document == Some(owner.document_id)
+                    && self
+                        .vault
+                        .documents
+                        .get(&owner.document_id)
+                        .is_some_and(|document| document.editor.revision() == owner.revision)
+                    && owner.line_index < self.editor_list.item_count()
+                {
+                    // Image readiness changes row height, so invalidate only waiting current rows.
+                    self.editor_list
+                        .splice(owner.line_index..owner.line_index + 1, 1);
+                }
+            }
+            changed = true;
         }
         if self.font_catalog_loading
             && let Ok(result) = self.font_catalog.results.try_recv()
@@ -4609,16 +4640,60 @@ impl WorkspaceWindow {
         }
     }
 
-    fn minimap_viewport_ratios(&self, map: &DisplayMap) -> (f32, f32) {
-        if map.blocks.is_empty() {
+    fn minimap_viewport_rows(&self, map: &DisplayMap) -> (f32, f32) {
+        let Some(snapshot) = self.minimap_snapshot.as_ref() else {
             return (0.0, 1.0);
+        };
+        if map.blocks.is_empty() {
+            return (0.0, snapshot.visual_row_count.max(1) as f32);
         }
-        let top_index = self
-            .editor_list
-            .logical_scroll_top()
-            .item_ix
-            .min(map.blocks.len().saturating_sub(1));
-        let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
+
+        let top = self.editor_list.logical_scroll_top();
+        let top_index = top.item_ix.min(map.blocks.len().saturating_sub(1));
+        let viewport = self.editor_list.viewport_bounds();
+        let viewport_top = f32::from(viewport.origin.y);
+        let viewport_bottom = viewport_top + f32::from(viewport.size.height);
+        let mut measured_start = None::<f32>;
+        let mut measured_end = None::<f32>;
+
+        // Use the same measured row bounds GPUI uses for the actual virtualized editor. This
+        // keeps the overview highlight aligned when the first/last visible source line is only
+        // partially visible (wrapped paragraph, heading, image, etc.). We never measure all rows.
+        for index in top_index..map.blocks.len().min(top_index.saturating_add(512)) {
+            let Some(bounds) = self.editor_list.bounds_for_item(index) else {
+                if measured_start.is_some() {
+                    break;
+                }
+                continue;
+            };
+            let item_top = f32::from(bounds.origin.y);
+            let item_height = f32::from(bounds.size.height).max(1.0);
+            let item_bottom = item_top + item_height;
+            if item_top >= viewport_bottom {
+                break;
+            }
+            if item_bottom <= viewport_top {
+                continue;
+            }
+            let source_line = map.blocks[index].line_index;
+            let visual_start = snapshot.visual_start_row_for_source_line(source_line);
+            let visual_end = snapshot.visual_end_row_for_source_line(source_line);
+            let visual_span = (visual_end - visual_start).max(1.0);
+            let clipped_start = ((viewport_top - item_top) / item_height).clamp(0.0, 1.0);
+            let clipped_end = ((viewport_bottom - item_top) / item_height).clamp(0.0, 1.0);
+            let row_start = visual_start + visual_span * clipped_start;
+            let row_end = visual_start + visual_span * clipped_end;
+            measured_start.get_or_insert(row_start);
+            measured_end = Some(row_end.max(row_start));
+        }
+        if let (Some(start), Some(end)) = (measured_start, measured_end) {
+            let total = snapshot.visual_row_count.max(1) as f32;
+            return (start.clamp(0.0, total), end.clamp(start, total));
+        }
+
+        // First frame / unmeasured fallback. Include the within-item ListOffset so the highlight
+        // still moves smoothly rather than jumping one source line at a time.
+        let viewport_height = f32::from(viewport.size.height);
         let visible = self
             .editor_scroll_visible_items(viewport_height, top_index, map.blocks.len())
             .max(1);
@@ -4627,26 +4702,18 @@ impl WorkspaceWindow {
             .min(map.blocks.len().saturating_sub(1));
         let top_line = map.blocks[top_index].line_index;
         let bottom_line = map.blocks[bottom_index].line_index;
-
-        // Minimap highlight geometry is expressed in projected visual rows (including 83ch
-        // wraps), not scrollbar-track progress. This deliberately lets the overview highlight
-        // and the independent scrollbar thumb occupy different positions/heights.
-        if let Some(snapshot) = self.minimap_snapshot.as_ref() {
-            return (
-                snapshot.visual_start_ratio_for_source_line(top_line),
-                snapshot.visual_end_ratio_for_source_line(bottom_line),
-            );
-        }
-
-        let total_lines = map
-            .blocks
-            .last()
-            .map_or(1, |block| block.line_index.saturating_add(1))
-            .max(1);
-        (
-            top_line.min(total_lines.saturating_sub(1)) as f32 / total_lines as f32,
-            bottom_line.saturating_add(1).min(total_lines) as f32 / total_lines as f32,
-        )
+        let top_visual = snapshot.visual_start_row_for_source_line(top_line);
+        let top_end = snapshot.visual_end_row_for_source_line(top_line);
+        let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
+        let estimated_row =
+            (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0);
+        let within = (f32::from(top.offset_in_item).abs() / estimated_row).clamp(0.0, 0.999);
+        let start = top_visual + (top_end - top_visual).max(1.0) * within;
+        let end = snapshot
+            .visual_end_row_for_source_line(bottom_line)
+            .max(start);
+        let total = snapshot.visual_row_count.max(1) as f32;
+        (start.clamp(0.0, total), end.clamp(start, total))
     }
 
     fn scroll_editor_to_minimap_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
@@ -4661,22 +4728,37 @@ impl WorkspaceWindow {
         };
         let source = document.editor.source();
         let revision = document.editor.revision();
+        let reveal_cursor =
+            (!self.app.settings.reading_mode).then(|| document.editor.cursor_offset());
         let reveal_line = if self.app.settings.reading_mode {
             usize::MAX
         } else {
             self.editor.reveal_line
         };
-        let map = self
-            .editor
-            .projection_with_reveal(document_id, revision, &source, reveal_line);
+        let reveal_spans = reveal_cursor
+            .map(|cursor| inline_reveal_spans_at(&source, reveal_line, cursor))
+            .unwrap_or_default();
+        let map = self.editor.projection_with_reveal(
+            document_id,
+            revision,
+            &source,
+            reveal_line,
+            reveal_cursor,
+        );
         if map.blocks.is_empty() {
             return;
         }
-        self.sync_editor_list(document_id, revision, map.blocks.len());
+        self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
         let total_lines = source.bytes().filter(|byte| *byte == b'\n').count() + 1;
         let target_line = self.minimap_snapshot.as_ref().map_or_else(
             || ((total_lines.saturating_sub(1) as f32) * ratio.clamp(0.0, 1.0)).round() as usize,
-            |snapshot| snapshot.source_line_for_visual_ratio(ratio),
+            |snapshot| {
+                let visual_row = self
+                    .minimap_texture_cache
+                    .borrow()
+                    .visual_row_for_pointer(ratio, snapshot);
+                snapshot.source_line_for_visual_row(visual_row)
+            },
         );
         let item_ix = map
             .blocks
@@ -5874,11 +5956,16 @@ impl WorkspaceWindow {
             (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0);
         let total_units = item_count.max(1) as f32;
         let visible_units = (viewport_height / estimated_row).max(1.0).min(total_units);
-        let top_units = self
+        let logical_top = self.editor_list.logical_scroll_top();
+        let item_ix = logical_top.item_ix.min(item_count.saturating_sub(1));
+        let measured_height = self
             .editor_list
-            .logical_scroll_top()
-            .item_ix
-            .min(item_count.saturating_sub(1)) as f32;
+            .bounds_for_item(item_ix)
+            .map(|bounds| f32::from(bounds.size.height).max(1.0))
+            .unwrap_or(estimated_row);
+        let within_item =
+            (f32::from(logical_top.offset_in_item).abs() / measured_height).clamp(0.0, 0.999);
+        let top_units = item_ix as f32 + within_item;
         (total_units, visible_units, top_units)
     }
 
@@ -8228,6 +8315,7 @@ impl WorkspaceWindow {
         document_id: DocumentId,
         revision: Revision,
         block_count: usize,
+        reveal_spans: &[Range<SourceOffset>],
     ) {
         let old_count = self.editor_list.item_count();
         let document_changed = self.editor_list_document != Some(document_id);
@@ -8280,17 +8368,25 @@ impl WorkspaceWindow {
                 }
             }
         } else if block_count > 0 {
+            let current = self.editor.reveal_line.min(block_count - 1);
+            let mut current_invalidated = false;
             if self.editor_list_revision != Some(revision) {
-                let index = self.editor.reveal_line.min(block_count - 1);
-                self.editor_list.splice(index..index + 1, 1);
+                self.editor_list.splice(current..current + 1, 1);
+                current_invalidated = true;
             }
             if self.editor_list_reveal_line != self.editor.reveal_line {
                 let old = self.editor_list_reveal_line.min(block_count - 1);
-                let new = self.editor.reveal_line.min(block_count - 1);
-                if old != new {
+                if old != current {
                     self.editor_list.splice(old..old + 1, 1);
-                    self.editor_list.splice(new..new + 1, 1);
+                    self.editor_list.splice(current..current + 1, 1);
+                    current_invalidated = true;
                 }
+            }
+            if self.editor_list_reveal_spans != reveal_spans && !current_invalidated {
+                // Same source line, different inline construct under the caret. Invalidating only
+                // this row is what lets links/images reveal exactly under the caret without an
+                // O(document) list rebuild.
+                self.editor_list.splice(current..current + 1, 1);
             }
         }
 
@@ -8303,6 +8399,7 @@ impl WorkspaceWindow {
         self.editor_list_document = Some(document_id);
         self.editor_list_revision = Some(revision);
         self.editor_list_reveal_line = self.editor.reveal_line;
+        self.editor_list_reveal_spans = reveal_spans.to_vec();
     }
 
     fn scroll_editor_to_top(&mut self) {
@@ -8385,10 +8482,13 @@ impl WorkspaceWindow {
             };
             (source, revision, caret, selection, conflict, reveal_line)
         };
-        let map = self
-            .editor
-            .projection_with_reveal(document_id, revision, &source, reveal_line);
-        self.sync_editor_list(document_id, revision, map.blocks.len());
+        let reveal_spans = caret
+            .map(|cursor| inline_reveal_spans_at(&source, reveal_line, cursor))
+            .unwrap_or_default();
+        let map =
+            self.editor
+                .projection_with_reveal(document_id, revision, &source, reveal_line, caret);
+        self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
         if let Some(line) = self.editor.pending_scroll_line.take() {
             let item_count = self.editor_list.item_count();
             if item_count == 0 {
@@ -8413,8 +8513,10 @@ impl WorkspaceWindow {
             .then(|| self.minimap_snapshot.clone())
             .flatten();
         let minimap_texture_cache = self.minimap_texture_cache.clone();
+        let inline_image_requests = self.inline_image_worker.requests.clone();
+        let inline_image_cache = self.inline_image_cache.clone();
         let (minimap_viewport_start, minimap_viewport_end) = if minimap_visible {
-            self.minimap_viewport_ratios(&map)
+            self.minimap_viewport_rows(&map)
         } else {
             (0.0, 1.0)
         };
@@ -8468,6 +8570,10 @@ impl WorkspaceWindow {
                 ui_zoom,
                 indent_space_advance,
                 readable_width,
+                document_id,
+                revision,
+                inline_image_requests.clone(),
+                inline_image_cache.clone(),
                 weak.clone(),
             );
             if let Some(pending) = text_layout.as_ref() {
@@ -11109,6 +11215,9 @@ impl Focusable for WorkspaceWindow {
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self.inline_image_cache.borrow_mut().take_evicted_images() {
+            let _ = window.drop_image(image);
+        }
         window.set_rem_size(px(BASE_REM_SIZE * self.app.settings.ui_zoom));
         window.set_window_title("InkVault");
         let topbar = self.render_topbar(cx);
@@ -11254,6 +11363,10 @@ fn render_editor_block(
     ui_zoom: f32,
     indent_space_advance: f32,
     readable_width: f32,
+    document_id: DocumentId,
+    revision: Revision,
+    inline_image_requests: Sender<InlineImageRequest>,
+    inline_image_cache: Rc<RefCell<InlineImageCache>>,
     weak: gpui::WeakEntity<WorkspaceWindow>,
 ) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
     let prepared = editor_block::prepare(block, decorations);
@@ -11266,6 +11379,30 @@ fn render_editor_block(
     let hanging_prefix_byte = prepared.hanging_prefix_byte;
     let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
     let mut text_layout = None;
+    let standalone_image = prepared.image.clone();
+    let inline_preview = standalone_image.as_ref().and_then(|image| {
+        let target = source.get(image.target.start.0..image.target.end.0)?;
+        if !supported_data_image_target(target) {
+            return None;
+        }
+        let key = image.content_key?;
+        let owner = InlineImageOwner {
+            document_id,
+            revision,
+            line_index: block.line_index,
+        };
+        if let Some(state) = inline_image_cache.borrow_mut().get(key, owner) {
+            return Some(state);
+        }
+        let request = InlineImageRequest {
+            key,
+            target: target.to_owned(),
+        };
+        if inline_image_requests.try_send(request).is_ok() {
+            inline_image_cache.borrow_mut().mark_pending(key, owner);
+        }
+        Some(InlineImageState::Pending)
+    });
 
     // Indentation guides represent source indentation, not presentation wrapping. Derive the
     // levels from the Markdown source line so hidden markers/replacements cannot invent guides.
@@ -11396,6 +11533,67 @@ fn render_editor_block(
             );
         }
         row
+    } else if let (Some(image_meta), Some(preview)) = (standalone_image.as_ref(), inline_preview) {
+        let indent = editor_block::indent_guide_step(indent_space_advance) * indent_guides as f32;
+        match preview {
+            InlineImageState::Ready {
+                image,
+                width,
+                height,
+            } => {
+                let natural_width = width.max(1) as f32;
+                let natural_height = height.max(1) as f32;
+                let max_width = (readable_width - indent).max(32.0);
+                let max_height = 420.0 * ui_zoom;
+                let image_scale = (max_width / natural_width)
+                    .min(max_height / natural_height)
+                    .min(1.0)
+                    .max(0.01);
+                let display_width = (natural_width * image_scale).max(1.0);
+                let display_height = (natural_height * image_scale).max(1.0);
+                let render_image = image.clone();
+                div()
+                    .relative()
+                    .w_full()
+                    .min_h(px(display_height))
+                    .pl(px(indent))
+                    .cursor(CursorStyle::IBeam)
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let _ = window.paint_image(
+                                    bounds,
+                                    Default::default(),
+                                    render_image.clone(),
+                                    0,
+                                    false,
+                                );
+                            },
+                        )
+                        .w(px(display_width))
+                        .h(px(display_height)),
+                    )
+            }
+            InlineImageState::Pending => div()
+                .w_full()
+                .pl(px(indent))
+                .font_family(editor_font_family.clone())
+                .text_size(px(editor_block::font_px(style) * font_scale))
+                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .text_color(TEXT_MUTED)
+                .cursor(CursorStyle::IBeam)
+                .child(image_meta.label.clone()),
+            InlineImageState::Failed => div()
+                .w_full()
+                .pl(px(indent))
+                .font_family(editor_font_family.clone())
+                .text_size(px(editor_block::font_px(style) * font_scale))
+                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .text_color(TEXT_MUTED)
+                .cursor(CursorStyle::IBeam)
+                .child("IMAGE · preview unavailable"),
+        }
     } else if is_hidden_only {
         div().w_full().h(px(EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom))
     } else if is_rule {
@@ -11634,7 +11832,14 @@ fn source_offset_for_pointer(
     position: Point<Pixels>,
 ) -> SourceOffset {
     let Some(layout) = layout else {
-        return block.source.start;
+        return block
+            .runs
+            .iter()
+            .find_map(|run| match run {
+                inkvault_core::display_map::VisualRun::Image { source, .. } => Some(source.start),
+                _ => None,
+            })
+            .unwrap_or(block.source.start);
     };
     let local = layout
         .index_for_position(position)

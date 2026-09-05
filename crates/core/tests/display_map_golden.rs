@@ -231,3 +231,117 @@ fn strong_delimiters_are_never_reinterpreted_as_single_emphasis() {
         )));
     }
 }
+
+#[test]
+fn cursor_reveals_only_the_inline_construct_it_is_inside() {
+    use inkvault_core::display_map::build_display_map_with_cursor;
+
+    let source = "before **bold** [one](https://one.test) after [two](https://two.test)";
+    let one_cursor = SourceOffset(source.find("https://one").unwrap() + 3);
+    let map = build_display_map_with_cursor(source, Revision(30), 0, Some(one_cursor));
+    let visible = map.blocks[0].visible_text();
+    assert!(visible.contains("[one](https://one.test)"));
+    assert!(visible.contains("bold"));
+    assert!(!visible.contains("**bold**"));
+    assert!(visible.contains("two"));
+    assert!(!visible.contains("https://two.test"));
+}
+
+#[test]
+fn cursor_reveal_cache_signature_changes_only_at_inline_boundaries() {
+    use inkvault_core::display_map::inline_reveal_spans_at;
+
+    let source = "plain [label](https://example.com) tail";
+    let plain_a = inline_reveal_spans_at(source, 0, SourceOffset(1));
+    let plain_b = inline_reveal_spans_at(source, 0, SourceOffset(4));
+    assert_eq!(plain_a, plain_b);
+    assert!(plain_a.is_empty());
+
+    let link_a = inline_reveal_spans_at(source, 0, SourceOffset(source.find("label").unwrap()));
+    let link_b = inline_reveal_spans_at(source, 0, SourceOffset(source.find("example").unwrap()));
+    assert_eq!(link_a, link_b);
+    assert_eq!(link_a.len(), 1);
+}
+
+#[test]
+fn highlight_delimiters_hide_without_destroying_nested_strong_projection() {
+    use inkvault_core::display_map::build_display_map_with_cursor;
+
+    let source = "==**important** text==";
+    let map = build_display_map_with_cursor(source, Revision(31), 99, None);
+    assert_eq!(map.blocks[0].visible_text(), "important text");
+    assert!(map.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text { style: TextStyleId::Strong, text, .. } if text == "important"
+    )));
+}
+
+#[test]
+fn data_image_collapses_until_caret_enters_its_exact_source_range() {
+    use inkvault_core::display_map::build_display_map_with_cursor;
+
+    let source = "    ![](data:image/png;base64,AAAA)";
+    let indent_cursor = SourceOffset(2);
+    let collapsed = build_display_map_with_cursor(source, Revision(32), 0, Some(indent_cursor));
+    let (image_source, target, label) = collapsed.blocks[0]
+        .runs
+        .iter()
+        .find_map(|run| match run {
+            VisualRun::Image {
+                source,
+                target,
+                label,
+                content_key,
+            } => {
+                assert!(
+                    content_key.is_some(),
+                    "data image receives a projection-time content key"
+                );
+                Some((source.clone(), target.clone(), label.as_str()))
+            }
+            _ => None,
+        })
+        .expect("collapsed image run");
+    assert_eq!(
+        &source[image_source.start.0..image_source.end.0],
+        "![](data:image/png;base64,AAAA)"
+    );
+    assert_eq!(
+        &source[target.start.0..target.end.0],
+        "data:image/png;base64,AAAA"
+    );
+    assert_eq!(label, "IMAGE");
+    let first_key = collapsed.blocks[0]
+        .runs
+        .iter()
+        .find_map(|run| match run {
+            VisualRun::Image { content_key, .. } => *content_key,
+            _ => None,
+        })
+        .expect("content key");
+    let changed = build_display_map_with_cursor(
+        "    ![](data:image/png;base64,AAAB)",
+        Revision(33),
+        0,
+        Some(indent_cursor),
+    );
+    let changed_key = changed.blocks[0]
+        .runs
+        .iter()
+        .find_map(|run| match run {
+            VisualRun::Image { content_key, .. } => *content_key,
+            _ => None,
+        })
+        .expect("changed content key");
+    assert_ne!(first_key, changed_key);
+
+    let image_cursor = SourceOffset(source.find("base64").unwrap());
+    let revealed = build_display_map_with_cursor(source, Revision(32), 0, Some(image_cursor));
+    assert!(
+        !revealed.blocks[0]
+            .runs
+            .iter()
+            .any(|run| matches!(run, VisualRun::Image { .. }))
+    );
+    assert_eq!(revealed.blocks[0].visible_text(), source);
+}
