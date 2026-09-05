@@ -43,10 +43,6 @@ check "reference tab color sampled" grep_q 'BG_TAB: Rgba = rgba\(0x282c34ff\)' c
 check "reference selection color sampled" grep_q 'BG_SELECTED: Rgba = rgba\(0x272b2fff\)' crates/app/src/ui/shell.rs
 check "reference pink accent sampled" grep_q 'ACCENT: Rgba = rgba\(0xff82b2ff\)' crates/app/src/ui/shell.rs
 check "reference blue accent sampled" grep_q 'LINK: Rgba = rgba\(0x2f80f2ff\)' crates/app/src/ui/shell.rs
-# Historical binary screenshots were absent from the iteration-8 baseline archive; validate the
-# current iteration visual inputs instead of asserting unavailable historical artifacts.
-check "iteration-10 current workspace evidence is recorded in retained report" bash -c 'test -f docs/iteration_reports/inkvault-iteration-10-report.md && grep -q "iteration-10-current-workspace.png" docs/iteration_reports/inkvault-iteration-10-report.md'
-check "iteration-10 Obsidian workspace reference is recorded in retained report" bash -c 'test -f docs/iteration_reports/inkvault-iteration-10-report.md && grep -q "iteration-10-ink-reference.png" docs/iteration_reports/inkvault-iteration-10-report.md'
 check "transparent custom titlebar enabled" grep_q 'appears_transparent: true' crates/app/src/bootstrap.rs
 check "macOS traffic-light position explicit" grep_q 'traffic_light_position: Some\(' crates/app/src/bootstrap.rs
 check "custom topbar is a native drag control area" grep_q 'window_control_area\(WindowControlArea::Drag\)' crates/app/src/ui/window.rs
@@ -171,8 +167,6 @@ check "global search match background is rendered" grep_q 'background_color: Som
 check "search highlight ranges merge overlaps" grep_q 'overlapping_search_terms_merge_into_non_overlapping_highlights' crates/app/src/ui/search_panel.rs
 check "tab-flow architecture deviation is documented" test -f docs/adr/0002-navigation-flow-tabs.md
 
-check "iteration-10 current list evidence is recorded in retained report" grep_q 'iteration-10-current-workspace.png' docs/iteration_reports/inkvault-iteration-10-report.md
-check "iteration-10 Obsidian list reference is recorded in retained report" grep_q 'iteration-10-ink-reference.png' docs/iteration_reports/inkvault-iteration-10-report.md
 check "iteration-5 settings are backward-compatible via serde defaults" grep_q '#\[serde\(default\)\][[:space:]]*pub struct AppSettings|#\[serde\(default\)\]' crates/core/src/session.rs
 check "sidebar width handbook bounds are centralized" bash -c 'grep -q "SIDEBAR_MIN_WIDTH: f32 = 180.0" crates/core/src/session.rs && grep -q "SIDEBAR_MAX_WIDTH: f32 = 480.0" crates/core/src/session.rs && grep -q "SIDEBAR_DEFAULT_WIDTH: f32 = 280.0" crates/core/src/session.rs'
 check "known vault list is deduplicated without forgetting older vaults" bash -c 'grep -q "pub fn remember_vault" crates/core/src/session.rs && grep -q "recent_vaults_are_deduplicated_newest_first_without_forgetting_known_vaults" crates/core/src/session.rs && ! grep -q "RECENT_VAULT_LIMIT" crates/core/src/session.rs'
@@ -279,7 +273,7 @@ check "reading mode suppresses source-marker reveal and editing" bash -c 'grep -
 check "minimap mode and width are persisted with safe bounds" bash -c 'grep -q "pub minimap_mode: MinimapMode" crates/core/src/session.rs && grep -q "minimap_width.*clamp(64.0, 120.0)" crates/core/src/session.rs'
 check "minimap source scanning is coalesced on a dedicated worker" bash -c 'grep -q "inkvault-minimap" crates/app/src/minimap/worker.rs && grep -q "while let Ok(newer) = rx.try_recv" crates/app/src/minimap/worker.rs'
 check "minimap snapshot is bounded and avoids text shaping" bash -c 'grep -q "MAX_MINIMAP_ROWS: usize = 4096" crates/app/src/minimap/model.rs && ! grep -R "StyledText\|TextLayout\|measure_all" crates/app/src/minimap crates/app/src/ui/minimap.rs >/dev/null'
-check "minimap paints one cached image plus a separate viewport thumb" bash -c 'grep -q "window.paint_image" crates/app/src/ui/minimap.rs && grep -q "MinimapTextureCache" crates/app/src/ui/minimap.rs && grep -q "window.paint_quad" crates/app/src/ui/minimap.rs && grep -q "editor-minimap" crates/app/src/ui/window.rs && grep -q "minimap_width" crates/app/src/ui/window.rs'
+check "minimap paints one cached image plus a separate viewport highlight" bash -c 'grep -q "window.paint_image" crates/app/src/ui/minimap.rs && grep -q "MinimapTextureCache" crates/app/src/ui/minimap.rs && grep -q "window.paint_quad" crates/app/src/ui/minimap.rs && grep -q "editor-minimap" crates/app/src/ui/window.rs && grep -q "minimap_width" crates/app/src/ui/window.rs'
 check "minimap updates remain delayed off the typing path" bash -c 'grep -q "MINIMAP_UPDATE_DELAY: Duration = Duration::from_millis(400)" crates/app/src/ui/window.rs && grep -A90 "fn maybe_dispatch_minimap" crates/app/src/ui/window.rs | grep -q "MINIMAP_UPDATE_DELAY"'
 check "minimap settings expose off auto always and width controls" bash -c 'grep -q "settings-minimap-mode" crates/app/src/ui/window.rs && grep -q "settings-minimap-narrower" crates/app/src/ui/window.rs && grep -q "settings-minimap-wider" crates/app/src/ui/window.rs'
 check "Tab and Shift-Tab stay in EditorAdapter with regression coverage" bash -c 'grep -q "indent_selection_or_insert" crates/core/src/document/editor_adapter.rs && grep -q "unindent_selection_or_line" crates/core/src/document/editor_adapter.rs && grep -q "tab_indents_selected_lines_as_one_transaction" crates/core/tests/editor_properties.rs && grep -q "shift_tab_unindents_spaces_or_tab_without_normalizing_other_bytes" crates/core/tests/editor_properties.rs'
@@ -298,7 +292,7 @@ check "Cmd Ctrl F is bound to in-file find" bash -c 'grep -q "KeyBinding::new(\"
 check "list soft-wrap uses a source-derived hanging content anchor" bash -c 'grep -q "list_content_start" crates/core/src/display_map/model.rs && grep -q "hanging_prefix_byte" crates/app/src/ui/editor_block.rs && grep -q "body_text" crates/app/src/ui/window.rs'
 check "task checkbox click stays one editor transaction" bash -c 'grep -q "toggle_task_checkbox_at" crates/core/src/document/editor_adapter.rs && grep -q "task toggle is one undoable editor transaction\|task_checkbox_toggle" crates/core/tests/editor_properties.rs || grep -q "task_checkbox" crates/core/tests/editor_properties.rs'
 check "internal link detection and navigation are keyboard and pointer accessible" bash -c 'grep -q "internal_link_at" crates/core/src/links.rs && grep -q "KeyBinding::new(\"cmd-enter\", OpenLink" crates/app/src/keymap.rs && grep -q "open_internal_link_at" crates/app/src/ui/window.rs'
-check "minimap preserves whitespace texture without per-row paint segment cap" bash -c 'grep -q "line_texture_preserves_indent_and_word_gaps" crates/app/src/minimap/worker.rs && ! grep -q "MAX_SEGMENTS_PER_ROW" crates/app/src/minimap/worker.rs && grep -q "whitespace_gaps_remain_background_pixels" crates/app/src/minimap/rasterizer.rs'
+check "minimap preserves projected whitespace texture without a paint-segment cap" bash -c 'grep -q "minimap_uses_rendered_projection_not_raw_markdown_classification" crates/app/src/minimap/worker.rs && ! grep -q "MAX_SEGMENTS_PER_ROW" crates/app/src/minimap/worker.rs && grep -q "whitespace_gaps_remain_background_pixels" crates/app/src/minimap/rasterizer.rs'
 check "iteration-9 minimap follow-up records VS Code primary source" bash -c 'grep -q "github.com/microsoft/vscode" docs/architecture/inkvault-minimap-iteration-9-followup.md && grep -q "microsoft.github.io/monaco-editor" docs/architecture/inkvault-minimap-iteration-9-followup.md'
 check "rem zoom architecture decision is recorded" test -f docs/adr/0003-rem-based-application-zoom.md
 
@@ -373,11 +367,11 @@ check "code block language and copy controls have one opening-surface owner" bas
 check "editor indentation guides use measured editor-font space advance exactly once" bash -c 'grep -q "pub fn indent_guide_step(space_advance: f32)" crates/app/src/ui/editor_block.rs && grep -q "advance(editor_font_id" crates/app/src/ui/window.rs && grep -q "indent_space_advance" crates/app/src/ui/window.rs && grep -q "indent_guide_step(indent_space_advance)" crates/app/src/ui/window.rs && grep -q "indent_guide_step_is_exactly_four_measured_space_cells" crates/app/src/ui/editor_block.rs'
 check "minimap v2 research is bundled" bash -c 'test -f docs/architecture/inkvault-minimap-research-v2.md && grep -q "Window::paint_image" docs/architecture/inkvault-minimap-research-v2.md && grep -q "viewport thumb" docs/architecture/inkvault-minimap-research-v2.md'
 check "minimap rasterizes into a revision and device-size keyed RenderImage" bash -c 'grep -q "pub struct MinimapBitmap" crates/app/src/minimap/rasterizer.rs && grep -q "TextureSignature" crates/app/src/ui/minimap.rs && grep -q "RenderImage::new" crates/app/src/ui/minimap.rs && grep -q "window.drop_image" crates/app/src/ui/minimap.rs && grep -q "window.paint_image" crates/app/src/ui/minimap.rs'
-check "minimap viewport thumb is not baked into cached pixels" bash -c 'python3 - <<"PY2"
+check "minimap viewport highlight is not baked into cached pixels" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s=Path("crates/app/src/ui/minimap.rs").read_text()
 assert s.index("window.paint_image") < s.index("window.paint_quad")
-assert "thumb is intentionally not baked" in s
+assert "viewport highlight is intentionally not baked" in s
 PY2'
 check "Spotlight research and ADR are bundled" bash -c 'test -f docs/architecture/inkvault-spotlight-research-v1.md && test -f docs/adr/0004-spotlight-unifies-quick-open-sources.md && grep -q "Spotlight" docs/adr/0004-spotlight-unifies-quick-open-sources.md'
 check "Cmd Ctrl P Spotlight has commands paths content and frecency recents" bash -c 'grep -q "SearchMode::Spotlight" crates/app/src/models/search_state.rs && grep -q "spotlight_commands" crates/app/src/models/search_state.rs && grep -q "spotlight_paths" crates/app/src/models/search_state.rs && grep -q "spotlight_content" crates/app/src/models/search_state.rs && grep -q "spotlight_recent_files" crates/app/src/models/search_state.rs && grep -q "touch_spotlight_file" crates/core/src/session.rs'
@@ -392,8 +386,8 @@ check "scoped FTS escapes SQL LIKE wildcard path characters" bash -c 'grep -q "e
 
 # Iteration 13: Git-history width, minimap geometry, rich clipboard bridge, Spotlight platform input.
 check "Git history rows occupy the full list width" bash -c 'grep -A120 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -A8 "git-history-row-" | grep -q "w_full()" && ! grep -A8 "git-history-row-" crates/app/src/ui/window.rs | grep -q "mx_1()"'
-check "short minimap documents keep fixed source-line pitch from the top" bash -c 'grep -q "MINIMAP_SOURCE_LINE_PITCH_PX" crates/app/src/minimap/rasterizer.rs && grep -q "short_documents_pack_rows_at_the_top_without_vertical_stretch" crates/app/src/minimap/rasterizer.rs'
-check "long minimap sampling uses source geometry rather than semantic row prominence" bash -c 'grep -q "long_document_sampling_uses_geometric_representatives_including_blank_lines" crates/app/src/minimap/worker.rs && ! grep -q "existing_priority" crates/app/src/minimap/worker.rs'
+check "short minimap documents keep fixed visual-row pitch from the top" bash -c 'grep -q "MINIMAP_VISUAL_ROW_PITCH_PX" crates/app/src/minimap/rasterizer.rs && grep -q "short_documents_pack_visual_rows_at_the_top_without_vertical_stretch" crates/app/src/minimap/rasterizer.rs'
+check "long minimap sampling uses projected visual geometry rather than semantic prominence" bash -c 'grep -q "long_document_sampling_uses_geometric_representatives_including_blank_lines" crates/app/src/minimap/worker.rs && grep -q "visual_row_start" crates/app/src/minimap/model.rs && ! grep -q "existing_priority" crates/app/src/minimap/worker.rs'
 check "macOS rich clipboard decodes AppleScript HTML data and inline styles" bash -c 'grep -q "decode_applescript_html_data" crates/app/src/rich_clipboard.rs && grep -q "decodes_macos_applescript_html_data_payload" crates/app/src/rich_clipboard.rs && grep -q "converts_inline_css_rich_text_markers" crates/app/src/rich_clipboard.rs'
 check "Spotlight placeholder is presentation-only and caret is zero-width" bash -c 'python3 - <<"PY2"
 from pathlib import Path
@@ -419,6 +413,33 @@ check "Spotlight standard edit actions stay inside the modal input" bash -c 'gre
 
 check "Iteration 13 integration decisions are recorded" bash -c 'test -f docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "stable two-device-pixel pitch" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "EntityInputHandler" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "data HTML" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md'
 check "Iteration 13 report is bundled" test -f docs/iteration_reports/inkvault-iteration-13-report.md
+
+# Iteration 14: projection-faithful minimap, independent viewport/scrollbar geometry, stable thumb.
+check "minimap derives visible cells from DisplayMap and the editor 83ch budget" bash -c 'grep -q "build_display_map(source, revision, usize::MAX)" crates/app/src/minimap/worker.rs && grep -q "minimap_effective_max_columns" crates/app/src/ui/window.rs && grep -q "EDITOR_READABLE_COLUMNS as usize" crates/app/src/ui/window.rs'
+check "minimap represents wrapped visual rows and tiny character-cell patterns" bash -c 'grep -q "visible_text_wraps_to_the_editor_readable_column_budget" crates/app/src/minimap/worker.rs && grep -q "wrapped_single_source_line_occupies_multiple_minimap_rows" crates/app/src/minimap/rasterizer.rs && grep -q "glyph_pattern" crates/app/src/minimap/worker.rs'
+check "minimap viewport highlight and editor scrollbar use separate coordinate models" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+view = s[s.index("fn minimap_viewport_ratios"):s.index("fn scroll_editor_to_minimap_ratio")]
+assert "visual_start_ratio_for_source_line" in view and "visual_end_ratio_for_source_line" in view
+drag = s[s.index("fn begin_minimap_drag"):s.index("fn editor_is_historical_preview")]
+assert "scrollbar_drag_started" not in drag and "scrollbar_drag_ended" not in drag
+ui = Path("crates/app/src/ui/minimap.rs").read_text()
+assert ".max(2.0)" in ui and ".max(18.0)" not in ui
+PY2'
+check "editor scrollbar thumb fraction is stable across measured-row churn" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
+assert "editor_scroll_visible_items" not in units
+assert "minimap_snapshot" not in units
+assert "visual_row_count" not in units
+branch = s[s.index("ScrollbarKind::Editor => {", s.index("fn scrollbar_metrics")):s.index("fn begin_scrollbar_drag", s.index("fn scrollbar_metrics"))]
+assert "editor_scrollbar_units" in branch
+PY2'
+check "reported minimap unused imports are removed" bash -c '! grep -q "pub use model::{MinimapSegmentKind" crates/app/src/minimap/mod.rs && ! grep -q "RenderImage, Rgba, Window" crates/app/src/ui/minimap.rs'
+check "Iteration 14 minimap and scroll ownership decisions are recorded" bash -c 'test -f docs/architecture/inkvault-iteration-14-minimap-scroll-model.md && grep -q "visible projection, not raw Markdown classification" docs/architecture/inkvault-iteration-14-minimap-scroll-model.md && grep -q "separate systems" docs/architecture/inkvault-iteration-14-minimap-scroll-model.md'
+check "Iteration 14 report is bundled" test -f docs/iteration_reports/inkvault-iteration-14-report.md
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

@@ -1,8 +1,9 @@
-use super::model::{
-    MAX_MINIMAP_ROWS, MinimapRow, MinimapSegment, MinimapSegmentKind, MinimapSnapshot,
-};
+use super::model::{MAX_MINIMAP_ROWS, MinimapCell, MinimapInkKind, MinimapRow, MinimapSnapshot};
 use async_channel::{Receiver, Sender};
-use inkvault_core::{DocumentId, Revision};
+use inkvault_core::{
+    DocumentId, Revision, SourceOffset,
+    display_map::{TextStyleId, VisualBlock, VisualRun, build_display_map},
+};
 use std::{sync::Arc, thread};
 
 #[derive(Clone, Debug)]
@@ -11,6 +12,8 @@ pub struct MinimapRequest {
     pub document_id: DocumentId,
     pub revision: Revision,
     pub source: Arc<str>,
+    /// Effective editor-readable width in logical text columns. The caller already clamps the
+    /// user minimap preference to the editor's 83ch content width.
     pub max_columns: usize,
 }
 
@@ -44,7 +47,7 @@ impl MinimapWorker {
 fn worker_loop(rx: Receiver<MinimapRequest>, tx: Sender<MinimapResult>) {
     while let Ok(mut request) = rx.recv_blocking() {
         // Minimap freshness is deliberately lossy: only the newest pending document revision
-        // matters. This keeps typing/navigation independent from source scanning.
+        // matters. This keeps typing/navigation independent from projection and raster work.
         while let Ok(newer) = rx.try_recv() {
             request = newer;
         }
@@ -61,6 +64,12 @@ fn worker_loop(rx: Receiver<MinimapRequest>, tx: Sender<MinimapResult>) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StyledChar {
+    ch: char,
+    kind: MinimapInkKind,
+}
+
 #[must_use]
 pub fn build_snapshot(
     document_id: DocumentId,
@@ -75,167 +84,341 @@ pub fn build_snapshot(
         .count()
         .saturating_add(1)
         .min(u32::MAX as usize);
-    let max_columns = max_columns.clamp(48, u16::MAX as usize) as u16;
-    let bucket_span =
-        (source_line_count.saturating_add(MAX_MINIMAP_ROWS - 1) / MAX_MINIMAP_ROWS).max(1);
+    let max_columns = max_columns.clamp(16, u16::MAX as usize) as u16;
 
-    let mut rows = Vec::with_capacity(source_line_count.min(MAX_MINIMAP_ROWS));
-    let mut in_fence = false;
-    let mut bucket_start = 0usize;
-    // For bounded sampling the representative line is selected by source geometry, not by
-    // semantic prominence. A heading/code line should not replace the line nearest the bucket
-    // centre; doing so makes the minimap look unrelated to the document on long notes.
-    let mut candidate: Option<(Arc<[MinimapSegment]>, usize)> = None;
+    // The editor's DisplayMap is the projection authority for hidden Markdown markers,
+    // replacement bullets, inline styles and hidden code fences. Building the minimap from raw
+    // source was the root cause of field-test colors/line lengths that had no visible counterpart.
+    // Use a non-revealed projection so caret movement does not invalidate the minimap texture.
+    let map = build_display_map(source, revision, usize::MAX);
+    let visual_row_count = map
+        .blocks
+        .iter()
+        .map(|block| wrap_block_rows(block, max_columns).len())
+        .sum::<usize>()
+        .max(1)
+        .min(u32::MAX as usize);
+    let sample_count = visual_row_count.min(MAX_MINIMAP_ROWS).max(1);
 
-    for (line_index, line) in source.split('\n').enumerate() {
-        let bucket = line_index / bucket_span;
-        let expected_bucket = bucket_start / bucket_span;
-        if bucket != expected_bucket {
-            push_bucket(
-                &mut rows,
-                bucket_start,
-                line_index.saturating_sub(1),
-                candidate.take(),
-            );
-            bucket_start = line_index;
-        }
+    let mut sampled_rows = Vec::with_capacity(sample_count);
+    let mut current_bucket: Option<usize> = None;
+    let mut bucket_source_start = 0usize;
+    let mut bucket_source_end = 0usize;
+    let mut candidate: Option<(Arc<[MinimapCell]>, usize)> = None;
+    let mut visual_index = 0usize;
 
-        let (segments, _) = classify_line(line, in_fence, max_columns);
-        let trimmed = line.trim_start();
-        let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-        if fence {
-            in_fence = !in_fence;
-        }
+    for block in &map.blocks {
+        for cells in wrap_block_rows(block, max_columns) {
+            if visual_index >= visual_row_count {
+                break;
+            }
+            let bucket = bucket_for_visual_row(visual_index, visual_row_count, sample_count);
+            if current_bucket != Some(bucket) {
+                if let Some(previous_bucket) = current_bucket {
+                    push_bucket(
+                        &mut sampled_rows,
+                        previous_bucket,
+                        sample_count,
+                        visual_row_count,
+                        bucket_source_start,
+                        bucket_source_end,
+                        candidate.take(),
+                    );
+                }
+                current_bucket = Some(bucket);
+                bucket_source_start = block.line_index;
+                bucket_source_end = block.line_index;
+            } else {
+                bucket_source_end = block.line_index;
+            }
 
-        let bucket_end = bucket_start
-            .saturating_add(bucket_span.saturating_sub(1))
-            .min(source_line_count.saturating_sub(1));
-        let bucket_target = bucket_start
-            .saturating_add(bucket_end.saturating_sub(bucket_start).saturating_add(1) / 2);
-        let distance = line_index.abs_diff(bucket_target);
-        let replace = candidate
-            .as_ref()
-            .is_none_or(|(_, existing_distance)| distance < *existing_distance);
-        if replace {
-            // Empty representative rows are meaningful: preserving blank vertical regions is
-            // part of making the minimap track the actual source rather than only its ink.
-            candidate = Some((segments, distance));
+            let (bucket_start, bucket_end) =
+                visual_bucket_bounds(bucket, visual_row_count, sample_count);
+            let target = bucket_start
+                .saturating_add(bucket_end.saturating_sub(bucket_start).saturating_add(1) / 2);
+            let distance = visual_index.abs_diff(target);
+            if candidate
+                .as_ref()
+                .is_none_or(|(_, existing_distance)| distance < *existing_distance)
+            {
+                candidate = Some((cells, distance));
+            }
+            visual_index = visual_index.saturating_add(1);
         }
     }
 
-    let last_line = source_line_count.saturating_sub(1);
-    push_bucket(&mut rows, bucket_start, last_line, candidate.take());
+    if let Some(bucket) = current_bucket {
+        push_bucket(
+            &mut sampled_rows,
+            bucket,
+            sample_count,
+            visual_row_count,
+            bucket_source_start,
+            bucket_source_end,
+            candidate.take(),
+        );
+    }
+
+    if sampled_rows.is_empty() {
+        sampled_rows.push(MinimapRow {
+            source_line_start: 0,
+            source_line_end: 0,
+            visual_row_start: 0,
+            visual_row_end: 0,
+            cells: Arc::from([]),
+        });
+    }
 
     MinimapSnapshot {
         document_id,
         revision,
         source_line_count: source_line_count as u32,
+        visual_row_count: visual_row_count as u32,
         max_columns,
-        sampled_rows: rows.into(),
+        sampled_rows: sampled_rows.into(),
     }
+}
+
+fn bucket_for_visual_row(index: usize, visual_row_count: usize, sample_count: usize) -> usize {
+    if visual_row_count <= 1 || sample_count <= 1 {
+        return 0;
+    }
+    (((index as u128) * (sample_count as u128)) / (visual_row_count as u128))
+        .min((sample_count - 1) as u128) as usize
+}
+
+fn visual_bucket_bounds(
+    bucket: usize,
+    visual_row_count: usize,
+    sample_count: usize,
+) -> (usize, usize) {
+    let total = visual_row_count.max(1) as u128;
+    let samples = sample_count.max(1) as u128;
+    let ceil_div = |value: u128| value.saturating_add(samples - 1) / samples;
+    let start = ceil_div((bucket as u128) * total).min(total.saturating_sub(1)) as usize;
+    let next = ceil_div(((bucket as u128) + 1) * total).min(total) as usize;
+    let end = next.saturating_sub(1).max(start);
+    (start, end)
 }
 
 fn push_bucket(
     rows: &mut Vec<MinimapRow>,
-    start: usize,
-    end: usize,
-    candidate: Option<(Arc<[MinimapSegment]>, usize)>,
+    bucket: usize,
+    sample_count: usize,
+    visual_row_count: usize,
+    source_start: usize,
+    source_end: usize,
+    candidate: Option<(Arc<[MinimapCell]>, usize)>,
 ) {
     if rows.len() >= MAX_MINIMAP_ROWS {
         return;
     }
-    let segments = candidate
-        .map(|(segments, _)| segments)
-        .unwrap_or_else(|| Arc::from([]));
+    let (visual_start, visual_end) = visual_bucket_bounds(bucket, visual_row_count, sample_count);
     rows.push(MinimapRow {
-        source_line_start: start.min(u32::MAX as usize) as u32,
-        source_line_end: end.max(start).min(u32::MAX as usize) as u32,
-        segments,
+        source_line_start: source_start.min(u32::MAX as usize) as u32,
+        source_line_end: source_end.max(source_start).min(u32::MAX as usize) as u32,
+        visual_row_start: visual_start.min(u32::MAX as usize) as u32,
+        visual_row_end: visual_end.min(u32::MAX as usize) as u32,
+        cells: candidate
+            .map(|(cells, _)| cells)
+            .unwrap_or_else(|| Arc::from([])),
     });
 }
 
-const TAB_COLUMNS: usize = 4;
-
-fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Arc<[MinimapSegment]>, u8) {
-    let trimmed = line.trim_start_matches(|ch| ch == ' ' || ch == '\t');
-    if trimmed.is_empty() {
-        return (Arc::from([]), 0);
+fn wrap_block_rows(block: &VisualBlock, max_columns: u16) -> Vec<Arc<[MinimapCell]>> {
+    let max_columns = effective_columns(block.block_style, usize::from(max_columns));
+    let styled = visible_styled_chars(block);
+    if styled.is_empty() {
+        return vec![Arc::from([])];
     }
 
-    let fence = trimmed.starts_with("```") || trimmed.starts_with("~~~");
-    let (kind, priority) = if in_fence || fence {
-        (MinimapSegmentKind::Code, 5)
-    } else if trimmed.starts_with('#') {
-        (MinimapSegmentKind::Heading, 5)
-    } else if is_list_line(trimmed) {
-        (MinimapSegmentKind::List, 4)
-    } else if trimmed.contains("[[")
-        || trimmed.contains("](")
-        || trimmed.contains("**")
-        || trimmed.contains("__")
-        || trimmed.contains('`')
-    {
-        (MinimapSegmentKind::Accent, 3)
-    } else {
-        (MinimapSegmentKind::Text, 2)
-    };
-
-    // Preserve every non-whitespace run up to the configured source-column budget. Raster paint
-    // no longer creates a GPUI primitive per segment, so an artificial segment-count cap would
-    // discard real document texture without buying any frame-time savings.
-    let max_columns = usize::from(max_columns);
-    let mut segments = Vec::with_capacity(8);
-    let mut column = 0usize;
-    let mut run_start: Option<usize> = None;
-
-    let flush_run =
-        |segments: &mut Vec<MinimapSegment>, run_start: &mut Option<usize>, end: usize| {
-            let Some(start) = run_start.take() else {
-                return;
-            };
-            if start >= max_columns {
-                return;
-            }
-            let end = end.min(max_columns).max(start.saturating_add(1));
-            segments.push(MinimapSegment {
-                start_column: start as u16,
-                end_column: end as u16,
-                kind,
-            });
-        };
-
-    for ch in line.chars() {
-        if column >= max_columns {
-            break;
-        }
-        if ch == '\t' {
-            flush_run(&mut segments, &mut run_start, column);
-            let width = TAB_COLUMNS - (column % TAB_COLUMNS);
-            column = column.saturating_add(width);
-        } else if ch.is_whitespace() {
-            flush_run(&mut segments, &mut run_start, column);
-            column = column.saturating_add(1);
-        } else {
-            run_start.get_or_insert(column);
-            // The minimap is column based rather than UTF-8-byte based. Wide Unicode glyphs are
-            // intentionally one logical cell here; the goal is stable texture, not terminal width.
-            column = column.saturating_add(1);
-        }
+    // The editor renders horizontal rules as a divider, not as three Markdown characters.
+    let visible = styled.iter().map(|item| item.ch).collect::<String>();
+    if !block.raw_reveal && matches!(visible.trim(), "---" | "***" | "___") {
+        let cells = (0..max_columns)
+            .map(|column| MinimapCell {
+                column: column as u16,
+                kind: MinimapInkKind::Muted,
+                pattern: 0b10,
+            })
+            .collect::<Vec<_>>();
+        return vec![cells.into()];
     }
-    flush_run(&mut segments, &mut run_start, column);
 
-    (segments.into(), priority)
+    let continuation_indent = block
+        .list_content_start
+        .map(|source| visible_columns_until_source(block, source))
+        .unwrap_or(0)
+        .min(max_columns.saturating_sub(1));
+    wrap_styled_chars(&styled, max_columns, continuation_indent)
 }
 
-fn is_list_line(trimmed: &str) -> bool {
-    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-        return true;
+fn visible_styled_chars(block: &VisualBlock) -> Vec<StyledChar> {
+    let mut output = Vec::new();
+    for run in &block.runs {
+        match run {
+            VisualRun::Text { text, style, .. } => {
+                output.extend(text.chars().map(|ch| StyledChar {
+                    ch,
+                    kind: kind_for_style(*style),
+                }))
+            }
+            VisualRun::Hidden { .. } => {}
+            VisualRun::Replacement { label, .. } => {
+                output.extend(label.chars().map(|ch| StyledChar {
+                    ch,
+                    kind: MinimapInkKind::Muted,
+                }));
+            }
+        }
     }
-    let digit_count = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
-    digit_count > 0
-        && trimmed
-            .get(digit_count..)
-            .is_some_and(|rest| rest.starts_with(". ") || rest.starts_with(") "))
+    output
+}
+
+fn wrap_styled_chars(
+    chars: &[StyledChar],
+    max_columns: usize,
+    continuation_indent: usize,
+) -> Vec<Arc<[MinimapCell]>> {
+    let mut rows = Vec::<Arc<[MinimapCell]>>::new();
+    let mut cells = Vec::<MinimapCell>::new();
+    let mut column = 0usize;
+    let mut index = 0usize;
+
+    let flush =
+        |rows: &mut Vec<Arc<[MinimapCell]>>, cells: &mut Vec<MinimapCell>, column: &mut usize| {
+            rows.push(std::mem::take(cells).into());
+            *column = continuation_indent;
+        };
+
+    while index < chars.len() {
+        let item = chars[index];
+        if item.ch == '\t' || item.ch.is_whitespace() {
+            let width = if item.ch == '\t' { 4 - (column % 4) } else { 1 };
+            if column.saturating_add(width) > max_columns && column > continuation_indent {
+                flush(&mut rows, &mut cells, &mut column);
+            }
+            column = column.saturating_add(width).min(max_columns);
+            index += 1;
+            continue;
+        }
+
+        let word_end = chars[index..]
+            .iter()
+            .position(|candidate| candidate.ch == '\t' || candidate.ch.is_whitespace())
+            .map_or(chars.len(), |offset| index + offset);
+        let word_width = word_end.saturating_sub(index);
+        let continuation_capacity = max_columns.saturating_sub(continuation_indent).max(1);
+        if !cells.is_empty()
+            && column.saturating_add(word_width) > max_columns
+            && word_width <= continuation_capacity
+        {
+            flush(&mut rows, &mut cells, &mut column);
+        }
+
+        while index < word_end {
+            if column >= max_columns {
+                flush(&mut rows, &mut cells, &mut column);
+            }
+            let item = chars[index];
+            cells.push(MinimapCell {
+                column: column.min(u16::MAX as usize) as u16,
+                kind: item.kind,
+                pattern: glyph_pattern(item.ch),
+            });
+            column = column.saturating_add(1);
+            index += 1;
+        }
+    }
+
+    if !cells.is_empty() || rows.is_empty() {
+        rows.push(cells.into());
+    }
+    rows
+}
+
+fn effective_columns(style: TextStyleId, max_columns: usize) -> usize {
+    // The editor's container is 83ch wide in its base font, while headings use a larger font.
+    // Reduce their logical minimap budget so wrap points follow the actual rendered width better.
+    let scale = match style {
+        TextStyleId::Heading1 => 17.0 / 28.0,
+        TextStyleId::Heading2 => 17.0 / 22.0,
+        TextStyleId::Heading3 | TextStyleId::Heading => 17.0 / 19.0,
+        _ => 1.0,
+    };
+    ((max_columns as f32 * scale).floor() as usize).clamp(8, max_columns.max(8))
+}
+
+fn visible_columns_until_source(block: &VisualBlock, target: SourceOffset) -> usize {
+    let mut columns = 0usize;
+    for run in &block.runs {
+        match run {
+            VisualRun::Text { source, text, .. } => {
+                if target.0 <= source.start.0 {
+                    return columns;
+                }
+                if target.0 <= source.end.0 {
+                    let source_len = source.end.0.saturating_sub(source.start.0);
+                    if source_len == text.len() {
+                        let local = target.0.saturating_sub(source.start.0).min(text.len());
+                        return columns + text.get(..local).map_or(0, text_columns);
+                    }
+                    return columns + text_columns(text);
+                }
+                columns += text_columns(text);
+            }
+            VisualRun::Hidden { source } => {
+                if target.0 <= source.end.0 {
+                    return columns;
+                }
+            }
+            VisualRun::Replacement { source, label } => {
+                if target.0 <= source.start.0 {
+                    return columns;
+                }
+                columns += text_columns(label);
+                if target.0 <= source.end.0 {
+                    return columns;
+                }
+            }
+        }
+    }
+    columns
+}
+
+fn text_columns(text: &str) -> usize {
+    let mut column = 0usize;
+    for ch in text.chars() {
+        column += if ch == '\t' { 4 - (column % 4) } else { 1 };
+    }
+    column
+}
+
+fn kind_for_style(style: TextStyleId) -> MinimapInkKind {
+    match style {
+        TextStyleId::Code => MinimapInkKind::Code,
+        TextStyleId::Link | TextStyleId::Heading2 | TextStyleId::Heading3 => MinimapInkKind::Link,
+        TextStyleId::Strong | TextStyleId::Emphasis | TextStyleId::Strike => MinimapInkKind::Accent,
+        TextStyleId::Quote | TextStyleId::Dim => MinimapInkKind::Muted,
+        TextStyleId::Heading1 | TextStyleId::Heading | TextStyleId::Body => MinimapInkKind::Text,
+    }
+}
+
+fn glyph_pattern(ch: char) -> u8 {
+    match ch {
+        '_' | '.' | ',' | ';' => 0b10,
+        '\'' | '"' | '`' | '^' => 0b01,
+        '-' | '=' | '~' | ':' => 0b11,
+        _ => {
+            let value = ch as u32;
+            let folded = value ^ value.rotate_left(7) ^ value.rotate_right(5);
+            match folded & 0b11 {
+                0 => 0b01,
+                1 => 0b10,
+                _ => 0b11,
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -243,37 +426,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_is_utf8_column_based_and_classifies_structure() {
-        let source = "# Заголовок\n- пункт\n```rust\nprintln!(\"привет\");\n```\n[[ссылка]]";
-        let snapshot = build_snapshot(DocumentId(1), Revision(2), source, 96);
-        assert_eq!(snapshot.source_line_count, 6);
-        assert_eq!(snapshot.sampled_rows.len(), 6);
-        assert_eq!(
-            snapshot.sampled_rows[0].segments[0].kind,
-            MinimapSegmentKind::Heading
+    fn minimap_uses_rendered_projection_not_raw_markdown_classification() {
+        let source = "# Heading\nplain **bold** and [link](https://example.com)";
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), source, 83);
+        assert_eq!(snapshot.source_line_count, 2);
+        assert_eq!(snapshot.visual_row_count, 2);
+
+        let heading = &snapshot.sampled_rows[0];
+        assert_eq!(heading.cells.first().map(|cell| cell.column), Some(0));
+        assert!(
+            heading
+                .cells
+                .iter()
+                .all(|cell| cell.kind == MinimapInkKind::Text)
         );
-        assert_eq!(
-            snapshot.sampled_rows[1].segments[0].kind,
-            MinimapSegmentKind::List
+        assert_eq!(heading.cells.len(), "Heading".chars().count());
+
+        let body = &snapshot.sampled_rows[1];
+        assert!(
+            body.cells
+                .iter()
+                .any(|cell| cell.kind == MinimapInkKind::Accent)
         );
-        assert_eq!(
-            snapshot.sampled_rows[3].segments[0].kind,
-            MinimapSegmentKind::Code
+        assert!(
+            body.cells
+                .iter()
+                .any(|cell| cell.kind == MinimapInkKind::Link)
         );
-        assert_eq!(
-            snapshot.sampled_rows[5].segments[0].kind,
-            MinimapSegmentKind::Accent
-        );
-        assert!(snapshot.sampled_rows[0].segments[0].end_column < source.len() as u16);
+        assert!(body.cells.iter().all(|cell| cell.column < 83));
     }
 
     #[test]
-    fn line_texture_preserves_indent_and_word_gaps() {
-        let (segments, _) = classify_line("    alpha beta  gamma", false, 96);
-        assert_eq!(segments.len(), 3);
-        assert_eq!(segments[0].start_column, 4);
-        assert!(segments[0].end_column < segments[1].start_column);
-        assert!(segments[1].end_column + 1 < segments[2].start_column);
+    fn visible_text_wraps_to_the_editor_readable_column_budget() {
+        let source = format!("{} {}", "a".repeat(70), "b".repeat(30));
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), &source, 83);
+        assert_eq!(snapshot.visual_row_count, 2);
+        assert_eq!(snapshot.sampled_rows[0].source_line_start, 0);
+        assert_eq!(snapshot.sampled_rows[1].source_line_start, 0);
+        assert!(
+            snapshot.sampled_rows[0]
+                .cells
+                .iter()
+                .all(|cell| cell.column < 83)
+        );
+        assert!(
+            snapshot.sampled_rows[1]
+                .cells
+                .iter()
+                .all(|cell| cell.column < 83)
+        );
+    }
+
+    #[test]
+    fn list_continuations_keep_the_rendered_hanging_indent() {
+        let source = format!("- {} {}", "alpha".repeat(10), "beta".repeat(10));
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), &source, 48);
+        assert!(snapshot.visual_row_count >= 2);
+        let second = &snapshot.sampled_rows[1];
+        assert!(second.cells.first().is_some_and(|cell| cell.column >= 2));
+    }
+
+    #[test]
+    fn hidden_fences_do_not_create_colored_minimap_rows() {
+        let source = "```rust\nlet value = 1;\n```";
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), source, 83);
+        assert_eq!(snapshot.visual_row_count, 3);
+        assert!(snapshot.sampled_rows[0].cells.is_empty());
+        assert!(
+            snapshot.sampled_rows[1]
+                .cells
+                .iter()
+                .all(|cell| cell.kind == MinimapInkKind::Code)
+        );
+        assert!(snapshot.sampled_rows[2].cells.is_empty());
     }
 
     #[test]
@@ -282,30 +507,38 @@ mod tests {
         for index in 0..20_000 {
             source.push_str(&format!("line {index} value\n"));
         }
-        let snapshot = build_snapshot(DocumentId(3), Revision(4), &source, 96);
+        let snapshot = build_snapshot(DocumentId(3), Revision(4), &source, 83);
         assert!(snapshot.sampled_rows.len() <= MAX_MINIMAP_ROWS);
-        assert!(snapshot.source_line_count >= 20_000);
+        assert!(snapshot.visual_row_count >= 20_000);
+        assert_eq!(snapshot.sampled_rows[0].visual_row_start, 0);
+        assert_eq!(
+            snapshot.sampled_rows.last().map(|row| row.visual_row_end),
+            Some(snapshot.visual_row_count - 1)
+        );
     }
 
     #[test]
     fn long_document_sampling_uses_geometric_representatives_including_blank_lines() {
-        let source = (0..(MAX_MINIMAP_ROWS * 2))
+        let source = (0..10_000)
             .map(|index| {
-                if index % 2 == 0 {
-                    "# visually loud"
+                if index % 5 == 2 {
+                    String::new()
+                } else if index % 5 == 0 {
+                    format!("# heading {index}")
                 } else {
-                    ""
+                    format!("plain line {index}")
                 }
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let snapshot = build_snapshot(DocumentId(5), Revision(6), &source, 96);
+        let snapshot = build_snapshot(DocumentId(7), Revision(8), &source, 83);
         assert_eq!(snapshot.sampled_rows.len(), MAX_MINIMAP_ROWS);
+        assert!(snapshot.sampled_rows.iter().any(|row| row.cells.is_empty()));
         assert!(
             snapshot
                 .sampled_rows
-                .iter()
-                .all(|row| row.segments.is_empty())
+                .windows(2)
+                .all(|pair| pair[0].visual_row_start < pair[1].visual_row_start)
         );
     }
 }

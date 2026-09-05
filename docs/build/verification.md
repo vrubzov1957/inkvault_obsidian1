@@ -1,3 +1,73 @@
+# Iteration 14 verification
+
+Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` plus existing minimap/Live Preview decisions. Baseline is the saved current `inkvault-iteration-13-result.zip`; the applied correction is recorded in `docs/architecture/inkvault-iteration-14-minimap-scroll-model.md`. The externally supplied `obs-12.png` is field evidence only and is intentionally not added as a repository acceptance dependency.
+
+Iteration 14 remains **PARTIAL** until this exact artifact is compiled and exercised on macOS. The artifact sandbox has no `cargo`, `rustc`, `rustfmt`, `rustup`, `just`, or `cargo-deny` and is not a GPUI target GUI runtime.
+
+## Required sandbox/source checks
+
+```bash
+bash -n scripts/source-audit.sh
+./scripts/source-audit.sh
+
+# Auxiliary lexical/delimiter balance only; not a Rust parser/compiler.
+python3 /tmp/rust_delim_scan.py \
+  crates/app/src/minimap/mod.rs \
+  crates/app/src/minimap/model.rs \
+  crates/app/src/minimap/rasterizer.rs \
+  crates/app/src/minimap/worker.rs \
+  crates/app/src/ui/minimap.rs \
+  crates/app/src/ui/window.rs
+
+# Dependency/foundation pins must remain identical to Iteration 13 current.
+cmp Cargo.toml <iteration-13>/Cargo.toml
+cmp Cargo.lock <iteration-13>/Cargo.lock
+cmp rust-toolchain.toml <iteration-13>/rust-toolchain.toml
+cmp Justfile <iteration-13>/Justfile
+cmp deny.toml <iteration-13>/deny.toml
+cmp crates/app/Cargo.toml <iteration-13>/crates/app/Cargo.toml
+```
+
+The exact final source-audit count and packaging checks are recorded in `docs/iteration_reports/inkvault-iteration-14-report.md`.
+
+## Required native compiler/test run
+
+```bash
+rustup show
+cargo metadata --format-version 1 --locked
+cargo tree -d --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+./scripts/source-audit.sh
+cargo build --workspace --release --locked
+RUST_BACKTRACE=1 cargo run -p inkvault-app --locked -- /absolute/path/to/disposable-vault
+just check
+just package-macos
+```
+
+## Interactive Iteration 14 smoke
+
+1. Reopen the note represented by supplied `obs-12.png` (or paste the same text). Compare editor and minimap from top to bottom: blank regions, visible colored spans and line-length texture must correspond to Live Preview. A raw Markdown heading/fence marker that is hidden in the editor must not create a colored minimap row.
+2. Use ordinary body text longer than 83 readable columns. One source line must occupy multiple minimap visual rows at the same wrap budget; no minimap row may extend beyond the editor-readable width model.
+3. Exercise H1/H2/H3, inline strong/emphasis/strike/link, lists with wrapped continuation, horizontal rules and fenced code. The minimap must use the visible projection: hidden fences blank, code body code-colored, list continuation indented, visible inline style colors only where the editor has them.
+4. With Minimap Always, scroll a long note using wheel/trackpad. The minimap viewport highlight must move over the overview while the far-right scrollbar remains its own control. Their rendered top/height are allowed to differ; neither should visually merge into the other.
+5. Drag only the minimap. It must navigate by minimap projected position and must not acquire scrollbar drag/cursor state. Then drag only the far-right scrollbar; it must navigate the editor independently.
+6. Observe the far-right editor scrollbar thumb while scrolling top → middle → bottom without resizing/editing/changing zoom. Thumb height must remain constant. It may change after a real document-length, viewport-height, font-size or UI-zoom change.
+7. Repeat the scrollbar test on a note containing very tall wrapped paragraphs/headings/code blocks. GPUI learning/measuring more row bounds must not change thumb height mid-scroll.
+8. Profile the same long note with minimap Off and Always. Steady-state scroll must continue reusing one cached `RenderImage`; collect frame-time plus one edit burst to measure the cost of the richer DisplayMap/cell snapshot.
+9. Run clippy/build with `-D warnings`. The previously reported unused `MinimapSegmentKind` re-export and `Window` import must be absent.
+10. Run `./scripts/source-audit.sh` after deleting/without restoring old Iteration 10 PNGs. The audit must remain green because those intentionally deleted files are no longer requirements.
+
+## Known verification limitations
+
+- The worker now uses the same visible `DisplayMap` and the same 83ch container budget, but it does not shape every off-screen block with GPUI. Proportional glyph advances/kerning can therefore still shift an exact wrap point relative to the native renderer. Full-document synchronous shaping is intentionally not introduced because it would violate the performance/virtualization boundary.
+- Tiny character patterns are deterministic two-pixel samples, not a font-derived/downsampled glyph atlas. If native visual acceptance still finds the texture too synthetic after the projection fix, the next measured spike should build a once-per-font/scale atlas rather than returning to per-frame text shaping.
+- The stable editor scrollbar deliberately uses logical-list extent rather than GPUI's incrementally learned full pixel extent. It prioritizes non-jumping thumb geometry; a later exact stable pixel-height estimator can replace it if native testing demonstrates a material navigation error.
+
+---
+
 # Iteration 13 verification
 
 Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` plus ADR-0004 for Spotlight. Baseline is user-supplied `osb_v12.zip`. Supplied `spotlight-opt(1).md` and `minimap-opt(1).md` remain byte-identical to the in-repo research copies and are supporting references, not alternate baselines. Applied Iteration 13 decisions are recorded in `docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md`.

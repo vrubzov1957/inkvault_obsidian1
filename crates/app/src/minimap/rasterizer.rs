@@ -1,10 +1,10 @@
-use super::model::{MinimapSegmentKind, MinimapSnapshot};
+use super::model::{MinimapInkKind, MinimapSnapshot};
 use inkvault_core::{DocumentId, Revision};
 
-/// Source lines keep a stable visual pitch while the whole document fits in the minimap. Only
-/// documents taller than the available bitmap are compressed. This mirrors editor geometry and
-/// prevents short notes from being stretched over the full minimap height.
-const MINIMAP_SOURCE_LINE_PITCH_PX: u32 = 2;
+/// One editor visual row occupies two device pixels while the whole projected document fits.
+/// This is also the base height of the tiny character pattern (upper/lower sample), close to the
+/// scale-1 model used by VS Code's precomputed minimap character renderer.
+const MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2;
 
 /// Colors are stored in BGRA byte order because GPUI 0.2.2's `RenderImage` contract consumes
 /// cached image bytes in BGRA format.
@@ -12,10 +12,10 @@ const MINIMAP_SOURCE_LINE_PITCH_PX: u32 = 2;
 pub struct MinimapPalette {
     pub background: [u8; 4],
     pub text: [u8; 4],
-    pub heading: [u8; 4],
-    pub list: [u8; 4],
+    pub link: [u8; 4],
     pub code: [u8; 4],
     pub accent: [u8; 4],
+    pub muted: [u8; 4],
 }
 
 #[derive(Clone, Debug)]
@@ -49,21 +49,21 @@ pub fn rasterize(
         pixels.extend_from_slice(&palette.background);
     }
 
-    let total_lines = snapshot.source_line_count.max(1);
-    let packed_height = total_lines.saturating_mul(MINIMAP_SOURCE_LINE_PITCH_PX);
+    let total_rows = snapshot.visual_row_count.max(1);
+    let packed_height = total_rows.saturating_mul(MINIMAP_VISUAL_ROW_PITCH_PX);
     let compressed = packed_height > height;
     let mut selected_rows = vec![None::<(usize, f32)>; height as usize];
     for (row_index, row) in snapshot.sampled_rows.iter().enumerate() {
         let (y, distance) = if compressed {
-            let line_mid = (row.source_line_start as f32 + row.source_line_end as f32) * 0.5;
-            let mapped = (line_mid / total_lines as f32) * height as f32;
+            let row_mid = (row.visual_row_start as f32 + row.visual_row_end as f32) * 0.5;
+            let mapped = (row_mid / total_rows as f32) * height as f32;
             let y = mapped.floor().min(height.saturating_sub(1) as f32) as usize;
             let distance = (mapped - (y as f32 + 0.5)).abs();
             (y, distance)
         } else {
             let y = row
-                .source_line_start
-                .saturating_mul(MINIMAP_SOURCE_LINE_PITCH_PX)
+                .visual_row_start
+                .saturating_mul(MINIMAP_VISUAL_ROW_PITCH_PX)
                 .min(height.saturating_sub(1)) as usize;
             (y, 0.0)
         };
@@ -79,19 +79,27 @@ pub fn rasterize(
             continue;
         };
         let row = &snapshot.sampled_rows[row_index];
-        for segment in row.segments.iter() {
-            let start = u32::from(segment.start_column).min(columns);
-            let end = u32::from(segment.end_column)
-                .min(columns)
-                .max(start.saturating_add(1));
-            let x0 = ((start as f32 / columns as f32) * width as f32).floor() as u32;
-            let x1 = ((end as f32 / columns as f32) * width as f32).ceil() as u32;
+        for cell in row.cells.iter() {
+            let column = u32::from(cell.column).min(columns.saturating_sub(1));
+            let x0 = ((column as f32 / columns as f32) * width as f32).floor() as u32;
+            let x1 =
+                (((column.saturating_add(1)) as f32 / columns as f32) * width as f32).ceil() as u32;
             let x0 = x0.min(width.saturating_sub(1));
             let x1 = x1.clamp(x0.saturating_add(1), width);
-            let color = palette.color(segment.kind);
-            for x in x0..x1 {
-                let offset = (y * width as usize + x as usize) * 4;
-                pixels[offset..offset + 4].copy_from_slice(&color);
+            let color = palette.color(cell.kind);
+
+            if compressed {
+                if cell.pattern != 0 {
+                    paint_horizontal(&mut pixels, width, height, y as u32, x0, x1, color);
+                }
+            } else {
+                if cell.pattern & 0b01 != 0 {
+                    paint_horizontal(&mut pixels, width, height, y as u32, x0, x1, color);
+                }
+                if cell.pattern & 0b10 != 0 {
+                    let lower_y = (y as u32).saturating_add(1);
+                    paint_horizontal(&mut pixels, width, height, lower_y, x0, x1, color);
+                }
             }
         }
     }
@@ -105,14 +113,34 @@ pub fn rasterize(
     }
 }
 
+fn paint_horizontal(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    y: u32,
+    x0: u32,
+    x1: u32,
+    color: [u8; 4],
+) {
+    if y >= height {
+        return;
+    }
+    for x in x0.min(width)..x1.min(width) {
+        let offset = (y as usize * width as usize + x as usize) * 4;
+        if let Some(pixel) = pixels.get_mut(offset..offset.saturating_add(4)) {
+            pixel.copy_from_slice(&color);
+        }
+    }
+}
+
 impl MinimapPalette {
-    fn color(self, kind: MinimapSegmentKind) -> [u8; 4] {
+    fn color(self, kind: MinimapInkKind) -> [u8; 4] {
         match kind {
-            MinimapSegmentKind::Text => self.text,
-            MinimapSegmentKind::Heading => self.heading,
-            MinimapSegmentKind::List => self.list,
-            MinimapSegmentKind::Code => self.code,
-            MinimapSegmentKind::Accent => self.accent,
+            MinimapInkKind::Text => self.text,
+            MinimapInkKind::Link => self.link,
+            MinimapInkKind::Code => self.code,
+            MinimapInkKind::Accent => self.accent,
+            MinimapInkKind::Muted => self.muted,
         }
     }
 }
@@ -126,16 +154,16 @@ mod tests {
         MinimapPalette {
             background: [1, 2, 3, 255],
             text: [10, 11, 12, 255],
-            heading: [20, 21, 22, 255],
-            list: [30, 31, 32, 255],
-            code: [40, 41, 42, 255],
-            accent: [50, 51, 52, 255],
+            link: [20, 21, 22, 255],
+            code: [30, 31, 32, 255],
+            accent: [40, 41, 42, 255],
+            muted: [50, 51, 52, 255],
         }
     }
 
     #[test]
     fn raster_buffer_has_fixed_bgra_size() {
-        let snapshot = build_snapshot(DocumentId(1), Revision(2), "alpha beta", 96);
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), "alpha beta", 83);
         let bitmap = rasterize(&snapshot, 90, 100, palette());
         assert_eq!(bitmap.pixels.len(), 90 * 100 * 4);
         assert_eq!(bitmap.document_id, DocumentId(1));
@@ -145,7 +173,7 @@ mod tests {
     #[test]
     fn whitespace_gaps_remain_background_pixels() {
         let snapshot = build_snapshot(DocumentId(1), Revision(2), "alpha          beta", 48);
-        let bitmap = rasterize(&snapshot, 96, 1, palette());
+        let bitmap = rasterize(&snapshot, 96, 2, palette());
         let background = palette().background;
         let background_pixels = bitmap
             .pixels
@@ -153,11 +181,11 @@ mod tests {
             .filter(|pixel| *pixel == background)
             .count();
         assert!(background_pixels > 0);
-        assert!(background_pixels < 96);
+        assert!(background_pixels < 96 * 2);
     }
 
     #[test]
-    fn short_documents_pack_rows_at_the_top_without_vertical_stretch() {
+    fn short_documents_pack_visual_rows_at_the_top_without_vertical_stretch() {
         let snapshot = build_snapshot(DocumentId(1), Revision(2), "one\ntwo\nthree\nfour", 48);
         let bitmap = rasterize(&snapshot, 48, 40, palette());
         let background = palette().background;
@@ -166,12 +194,28 @@ mod tests {
                 .chunks_exact(4)
                 .any(|pixel| pixel != background)
         };
-        assert!(row_has_ink(0));
-        assert!(row_has_ink(2));
-        assert!(row_has_ink(4));
-        assert!(row_has_ink(6));
-        assert!(!row_has_ink(7));
+        assert!(row_has_ink(0) || row_has_ink(1));
+        assert!(row_has_ink(2) || row_has_ink(3));
+        assert!(row_has_ink(4) || row_has_ink(5));
+        assert!(row_has_ink(6) || row_has_ink(7));
         assert!(!row_has_ink(39));
+    }
+
+    #[test]
+    fn wrapped_single_source_line_occupies_multiple_minimap_rows() {
+        let source = format!("{} {}", "a".repeat(70), "b".repeat(30));
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), &source, 83);
+        assert_eq!(snapshot.source_line_count, 1);
+        assert_eq!(snapshot.visual_row_count, 2);
+        let bitmap = rasterize(&snapshot, 83, 12, palette());
+        let background = palette().background;
+        let row_has_ink = |y: usize| {
+            bitmap.pixels[y * 83 * 4..(y + 1) * 83 * 4]
+                .chunks_exact(4)
+                .any(|pixel| pixel != background)
+        };
+        assert!(row_has_ink(0) || row_has_ink(1));
+        assert!(row_has_ink(2) || row_has_ink(3));
     }
 
     #[test]
@@ -183,9 +227,9 @@ mod tests {
         let snapshot = build_snapshot(DocumentId(1), Revision(2), &source, 48);
         let bitmap = rasterize(&snapshot, 48, 40, palette());
         let background = palette().background;
-        let bottom_has_ink = bitmap.pixels[39 * 48 * 4..40 * 48 * 4]
+        let bottom_region_has_ink = bitmap.pixels[38 * 48 * 4..40 * 48 * 4]
             .chunks_exact(4)
             .any(|pixel| pixel != background);
-        assert!(bottom_has_ink);
+        assert!(bottom_region_has_ink);
     }
 }

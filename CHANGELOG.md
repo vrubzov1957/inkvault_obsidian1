@@ -1,5 +1,16 @@
 # Changelog
 
+## Iteration 14 — projection-faithful minimap and stable independent scrollbar — 2026-09-05
+
+- Replaced the minimap's raw Markdown line classifier with the editor's existing `DisplayMap` visible projection. Hidden markers/fences no longer create ink, replacement labels and inline styles follow the same projection semantics as the editor, and minimap color regions can no longer be invented solely from raw source syntax.
+- Changed minimap geometry from source-line rows to projected visual rows. Dispatch clamps the minimap to the editor's 83ch readable-column budget, long visible lines wrap into multiple minimap rows, heading budgets reflect larger font sizes, and list continuation rows retain hanging indentation. The existing 4096-row bound/coalescing worker is preserved.
+- Kept the Iteration 12 cached `RenderImage` paint boundary while replacing solid word bars with tiny deterministic per-character cell patterns. Short documents remain top-packed at a fixed two-pixel visual-row pitch; compressed documents sample by projected visual geometry.
+- Fully separated minimap viewport-highlight state from the editor scrollbar: minimap drag no longer enters GPUI scrollbar drag state, the highlight has no scrollbar minimum-thumb sizing, and the editor scrollbar no longer reads `MinimapSnapshot`/visual-row counts.
+- Stabilized editor scrollbar thumb height by using a fixed logical viewport estimate against the virtual-list item count instead of currently measured row bounds. This avoids height oscillation as GPUI incrementally measures variable-height rows.
+- Removed obsolete source-audit dependencies on intentionally deleted historical Iteration 10 screenshot files instead of replacing them with proxy/report assertions.
+- Removed the reported unused `MinimapSegmentKind` re-export and unused GPUI `Window` import.
+- Added projection/wrap/hidden-fence/list/sampling/raster regressions and Iteration 14 source-audit guards. Source-level checks are green; native Rust compilation, macOS visual acceptance and frame-time profiling remain required in a toolchain-equipped target environment.
+
 ## Iteration 13 — Spotlight platform input, minimap geometry and rich clipboard repair — 2026-09-05
 
 - Fixed Git History row geometry so every interactive commit row fills the available list width; hover/selected backgrounds and click targets no longer inherit the old row-local horizontal shrink.

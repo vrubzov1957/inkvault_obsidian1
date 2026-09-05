@@ -22,8 +22,8 @@ use crate::{
         conflict_banner::CONFLICT_COPY,
         editor::{
             EDITOR_BLANK_LINE_HEIGHT, EDITOR_BOTTOM_PADDING, EDITOR_FALLBACK_CH_EM,
-            EDITOR_HIDDEN_LINE_HEIGHT, EDITOR_HORIZONTAL_PADDING, EDITOR_TOP_PADDING,
-            readable_content_width,
+            EDITOR_HIDDEN_LINE_HEIGHT, EDITOR_HORIZONTAL_PADDING, EDITOR_READABLE_COLUMNS,
+            EDITOR_TOP_PADDING, readable_content_width,
         },
         editor_block,
         file_tree::visible_rows,
@@ -4507,8 +4507,7 @@ impl WorkspaceWindow {
                 .is_some_and(|document| {
                     self.vault.active_document == Some(snapshot.document_id)
                         && document.editor.revision() == snapshot.revision
-                        && self.app.settings.minimap_max_columns
-                            == usize::from(snapshot.max_columns)
+                        && self.minimap_effective_max_columns() == usize::from(snapshot.max_columns)
                 });
         if !current_matches {
             return false;
@@ -4538,7 +4537,7 @@ impl WorkspaceWindow {
         else {
             return false;
         };
-        let signature = (document_id, revision, self.app.settings.minimap_max_columns);
+        let signature = (document_id, revision, self.minimap_effective_max_columns());
         if self.minimap_observed_signature != Some(signature) {
             let document_changed = self
                 .minimap_observed_signature
@@ -4588,6 +4587,14 @@ impl WorkspaceWindow {
         }
     }
 
+    fn minimap_effective_max_columns(&self) -> usize {
+        self.app
+            .settings
+            .minimap_max_columns
+            .min(EDITOR_READABLE_COLUMNS as usize)
+            .max(16)
+    }
+
     fn minimap_should_reserve(&self) -> bool {
         if self.editor_is_historical_preview() {
             return false;
@@ -4603,14 +4610,6 @@ impl WorkspaceWindow {
     }
 
     fn minimap_viewport_ratios(&self, map: &DisplayMap) -> (f32, f32) {
-        let total_lines = self
-            .minimap_snapshot
-            .as_ref()
-            .map_or_else(
-                || map.blocks.last().map_or(1, |block| block.line_index + 1),
-                |snapshot| snapshot.source_line_count.max(1) as usize,
-            )
-            .max(1);
         if map.blocks.is_empty() {
             return (0.0, 1.0);
         }
@@ -4626,16 +4625,27 @@ impl WorkspaceWindow {
         let bottom_index = top_index
             .saturating_add(visible.saturating_sub(1))
             .min(map.blocks.len().saturating_sub(1));
-        let top_line = map.blocks[top_index]
-            .line_index
-            .min(total_lines.saturating_sub(1));
-        let bottom_line = map.blocks[bottom_index]
-            .line_index
-            .saturating_add(1)
-            .min(total_lines);
+        let top_line = map.blocks[top_index].line_index;
+        let bottom_line = map.blocks[bottom_index].line_index;
+
+        // Minimap highlight geometry is expressed in projected visual rows (including 83ch
+        // wraps), not scrollbar-track progress. This deliberately lets the overview highlight
+        // and the independent scrollbar thumb occupy different positions/heights.
+        if let Some(snapshot) = self.minimap_snapshot.as_ref() {
+            return (
+                snapshot.visual_start_ratio_for_source_line(top_line),
+                snapshot.visual_end_ratio_for_source_line(bottom_line),
+            );
+        }
+
+        let total_lines = map
+            .blocks
+            .last()
+            .map_or(1, |block| block.line_index.saturating_add(1))
+            .max(1);
         (
-            top_line as f32 / total_lines as f32,
-            (bottom_line as f32 / total_lines as f32).clamp(0.0, 1.0),
+            top_line.min(total_lines.saturating_sub(1)) as f32 / total_lines as f32,
+            bottom_line.saturating_add(1).min(total_lines) as f32 / total_lines as f32,
         )
     }
 
@@ -4663,16 +4673,11 @@ impl WorkspaceWindow {
             return;
         }
         self.sync_editor_list(document_id, revision, map.blocks.len());
-        let total_lines = self
-            .minimap_snapshot
-            .as_ref()
-            .map_or_else(
-                || source.bytes().filter(|byte| *byte == b'\n').count() + 1,
-                |snapshot| snapshot.source_line_count.max(1) as usize,
-            )
-            .max(1);
-        let target_line =
-            ((total_lines.saturating_sub(1) as f32) * ratio.clamp(0.0, 1.0)).round() as usize;
+        let total_lines = source.bytes().filter(|byte| *byte == b'\n').count() + 1;
+        let target_line = self.minimap_snapshot.as_ref().map_or_else(
+            || ((total_lines.saturating_sub(1) as f32) * ratio.clamp(0.0, 1.0)).round() as usize,
+            |snapshot| snapshot.source_line_for_visual_ratio(ratio),
+        );
         let item_ix = map
             .blocks
             .partition_point(|block| block.line_index < target_line)
@@ -4691,7 +4696,6 @@ impl WorkspaceWindow {
             return;
         }
         self.minimap_drag_active = true;
-        self.editor_list.scrollbar_drag_started();
         self.update_minimap_pointer(pointer_y, cx);
     }
 
@@ -4719,7 +4723,6 @@ impl WorkspaceWindow {
     fn end_minimap_drag(&mut self, cx: &mut Context<Self>) {
         if self.minimap_drag_active {
             self.minimap_drag_active = false;
-            self.editor_list.scrollbar_drag_ended();
             cx.notify();
         }
     }
@@ -5861,6 +5864,40 @@ impl WorkspaceWindow {
             .min(item_count as f32) as usize
     }
 
+    fn editor_scrollbar_units(&self, viewport_height: f32, item_count: usize) -> (f32, f32, f32) {
+        // Keep scrollbar geometry independent from the minimap projection. The virtual editor
+        // list is the scrollbar's authority; the minimap has its own projected visual-row scale.
+        // A fixed row estimate makes the thumb fraction stable while GPUI incrementally measures
+        // variable-height rows, instead of changing height as new bounds enter the cache.
+        let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
+        let estimated_row =
+            (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0);
+        let total_units = item_count.max(1) as f32;
+        let visible_units = (viewport_height / estimated_row).max(1.0).min(total_units);
+        let top_units = self
+            .editor_list
+            .logical_scroll_top()
+            .item_ix
+            .min(item_count.saturating_sub(1)) as f32;
+        (total_units, visible_units, top_units)
+    }
+
+    fn editor_scrollbar_target_item(
+        &self,
+        target_progress: f32,
+        viewport_height: f32,
+        item_count: usize,
+    ) -> usize {
+        if item_count <= 1 {
+            return 0;
+        }
+        let (total_units, visible_units, _) =
+            self.editor_scrollbar_units(viewport_height, item_count);
+        let max_top_units = (total_units - visible_units).max(0.0);
+        ((max_top_units * target_progress.clamp(0.0, 1.0)).round() as usize)
+            .min(item_count.saturating_sub(1))
+    }
+
     /// Returns `(origin_y, viewport_height, visible_fraction, progress)`.
     ///
     /// GPUI 0.2.2's pixel scrollbar maximum is based on the subset of virtual-list rows
@@ -5894,23 +5931,20 @@ impl WorkspaceWindow {
                 if viewport_height <= 0.5 || item_count <= 1 {
                     return None;
                 }
-                let logical_top = self.editor_list.logical_scroll_top().item_ix;
-                let visible = self
-                    .editor_scroll_visible_items(viewport_height, logical_top, item_count)
-                    .min(item_count);
-                if visible >= item_count {
+                let (total_units, visible_units, top_units) =
+                    self.editor_scrollbar_units(viewport_height, item_count);
+                if visible_units >= total_units {
                     return None;
                 }
-                let max_top = item_count.saturating_sub(visible);
-                if max_top == 0 {
+                let max_top_units = total_units - visible_units;
+                if max_top_units <= f32::EPSILON {
                     return None;
                 }
-                let top = logical_top.min(max_top);
                 Some((
                     origin_y,
                     viewport_height,
-                    (visible as f32 / item_count as f32).clamp(0.0, 1.0),
-                    (top as f32 / max_top as f32).clamp(0.0, 1.0),
+                    (visible_units / total_units).clamp(0.0, 1.0),
+                    (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
                 ))
             }
         }
@@ -5982,14 +6016,10 @@ impl WorkspaceWindow {
             }
             ScrollbarKind::Editor => {
                 let item_count = self.editor_list.item_count();
-                let logical_top = self.editor_list.logical_scroll_top().item_ix;
-                let visible = self
-                    .editor_scroll_visible_items(viewport_height, logical_top, item_count)
-                    .min(item_count);
-                let max_top = item_count.saturating_sub(visible);
-                let item_ix = ((max_top as f32) * target_progress).round() as usize;
+                let item_ix =
+                    self.editor_scrollbar_target_item(target_progress, viewport_height, item_count);
                 self.editor_list.scroll_to(ListOffset {
-                    item_ix: item_ix.min(item_count.saturating_sub(1)),
+                    item_ix,
                     offset_in_item: px(0.0),
                 });
             }

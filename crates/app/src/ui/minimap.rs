@@ -3,9 +3,9 @@ use crate::{
         MinimapSnapshot,
         rasterizer::{MinimapPalette, rasterize},
     },
-    ui::shell::{ACCENT, BG_SELECTED, BG_TAB, CODE, LINK, TEXT_MUTED},
+    ui::shell::{ACCENT, BG_TAB, CODE, LINK, TEXT, TEXT_MUTED},
 };
-use gpui::{RenderImage, Rgba, Window, canvas, fill, prelude::*, px, size};
+use gpui::{RenderImage, Rgba, canvas, fill, prelude::*, px, size};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,9 +23,9 @@ pub struct MinimapTextureCache {
     image: Option<Arc<RenderImage>>,
 }
 
-/// Paint the source snapshot as one cached image and keep the viewport thumb as a separate cheap
-/// overlay. Scrolling therefore never rebuilds the minimap texture; only a document revision,
-/// source-column setting, resize, or DPI change does.
+/// Paint the projected visual snapshot as one cached image and keep the viewport highlight as a
+/// separate cheap overlay. Scrolling therefore never rebuilds the minimap texture; only a document
+/// revision, effective readable-column setting, resize, or DPI change does.
 pub fn render(
     snapshot: Arc<MinimapSnapshot>,
     viewport_start: f32,
@@ -72,12 +72,13 @@ pub fn render(
                 let _ = window.paint_image(bounds, Default::default(), image, 0, false);
             }
 
-            // The thumb is intentionally not baked into the cached bitmap. This is the only
-            // minimap primitive that needs to move on every editor scroll tick.
+            // The viewport highlight is intentionally not baked into the cached bitmap. It is
+            // document-position geometry, not the editor scrollbar thumb, and can occupy a
+            // different y/height from the independent scrollbar at the far right.
             let start = viewport_start.clamp(0.0, 1.0);
             let end = viewport_end.clamp(start, 1.0);
             let top = (start * logical_height).clamp(0.0, logical_height);
-            let mut viewport_height = ((end - start) * logical_height).max(18.0);
+            let mut viewport_height = ((end - start) * logical_height).max(2.0);
             if top + viewport_height > logical_height {
                 viewport_height = (logical_height - top).max(1.0);
             }
@@ -99,11 +100,11 @@ pub fn render(
 fn palette() -> MinimapPalette {
     MinimapPalette {
         background: bgra(BG_TAB),
-        text: bgra(TEXT_MUTED),
-        heading: bgra(ACCENT),
-        list: bgra(LINK),
+        text: bgra(TEXT),
+        link: bgra(LINK),
         code: bgra(CODE),
-        accent: bgra(BG_SELECTED),
+        accent: bgra(ACCENT),
+        muted: bgra(TEXT_MUTED),
     }
 }
 
