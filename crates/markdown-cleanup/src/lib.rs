@@ -154,18 +154,16 @@ fn simplify(source: &str) -> CleanupOutput {
                 if is_protected_end(tag) {
                     protected_depth = protected_depth.saturating_sub(1);
                 }
-                match tag {
-                    TagEnd::Image => {
-                        if let Some(Some((start, is_data_uri))) = image_stack.pop() {
-                            if is_data_uri && start <= range.end && range.end <= source.len() {
-                                edits.push(TextEdit {
-                                    range: start..range.end,
-                                    replacement: String::new(),
-                                });
-                            }
-                        }
-                    }
-                    _ => {}
+                if tag == TagEnd::Image
+                    && let Some(Some((start, is_data_uri))) = image_stack.pop()
+                    && is_data_uri
+                    && start <= range.end
+                    && range.end <= source.len()
+                {
+                    edits.push(TextEdit {
+                        range: start..range.end,
+                        replacement: String::new(),
+                    });
                 }
             }
             Event::InlineHtml(html) => {
@@ -243,10 +241,10 @@ fn update_inline_html_depth(current: usize, fragment: &str) -> usize {
             | "wbr"
     ) {
         current
-    } else if tag_name.is_empty() {
-        current
-    } else {
+    } else if !tag_name.is_empty() {
         current.saturating_add(1)
+    } else {
+        current
     }
 }
 
@@ -509,13 +507,14 @@ mod tests {
 
     #[test]
     fn normalize_preserves_code_html_math_and_hard_breaks() {
-        let source = "text   here  \nnext\n\n```txt\na   b\n```\n\n<div>a   b</div>\n\n$ a   b $\n";
+        let source = "text   here  \nnext\n\n```txt\na   b\n```\n\n<div>a   b</div>\n\n$a   b$ and $$ c   d $$\n";
         let output = transform(source, CleanupMode::Normalize);
         let normalized = apply(source, &output.edits);
         assert!(normalized.starts_with("text here  \nnext"));
         assert!(normalized.contains("```txt\na   b\n```"));
         assert!(normalized.contains("<div>a   b</div>"));
-        assert!(normalized.contains("$ a   b $"));
+        assert!(normalized.contains("$a   b$"));
+        assert!(normalized.contains("$$ c   d $$"));
     }
 
     #[test]

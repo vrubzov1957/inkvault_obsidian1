@@ -50,7 +50,7 @@ pub fn internal_link_at(source: &str, offset: SourceOffset) -> Option<InternalLi
         }
         let raw_target = capture.get(3)?.as_str().trim();
         let target = normalize_markdown_destination(raw_target)?;
-        is_internal_target(&target).then(|| InternalLink {
+        is_internal_target(&target).then_some(InternalLink {
             source_range: SourceOffset(syntax_start)..SourceOffset(syntax_end),
             target,
         })

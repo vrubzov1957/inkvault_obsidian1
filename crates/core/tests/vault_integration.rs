@@ -104,7 +104,13 @@ fn create_note_uses_the_selected_folder_as_parent() {
     let parent = VaultRelativePath(folder.relative_path.0.clone());
 
     let note = create_note(&root, Some(&parent)).expect("create nested note");
-    assert_eq!(note, temp.path().join("New Folder").join("Untitled.md"));
+    let expected = temp
+        .path()
+        .canonicalize()
+        .expect("canonicalize temp")
+        .join("New Folder")
+        .join("Untitled.md");
+    assert_eq!(note, expected);
     assert!(note.is_file());
 }
 

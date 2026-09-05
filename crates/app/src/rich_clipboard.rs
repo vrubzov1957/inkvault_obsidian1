@@ -90,12 +90,12 @@ fn decode_applescript_html_data(raw: &str) -> Option<String> {
             return None;
         }
     }
-    if hex.is_empty() || hex.len() % 2 != 0 {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
         return None;
     }
 
     let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0.iter() {
         let pair = std::str::from_utf8(pair).ok()?;
         bytes.push(u8::from_str_radix(pair, 16).ok()?);
     }
@@ -311,6 +311,15 @@ impl HtmlMarkdown {
             collapsed.push(ch);
         }
         if collapsed.is_empty() {
+            if decoded.chars().any(char::is_whitespace)
+                && self
+                    .sink()
+                    .chars()
+                    .next_back()
+                    .is_some_and(|last| matches!(last, '*' | '~' | '`' | '='))
+            {
+                self.push_raw(" ");
+            }
             return;
         }
         self.mark_list_item_content();
@@ -354,6 +363,19 @@ impl HtmlMarkdown {
             }
             "span" => {
                 let style = inline_style_from_attrs(attrs);
+                // Separate adjacent semantic inline spans. Browsers commonly emit a literal
+                // whitespace node between spans, but rich clipboard sources may collapse it.
+                // Without this guard Markdown markers can merge (`***Bold***~~Strike~~`) and
+                // change the meaning when pasted back.
+                if self.inline_styles.is_empty()
+                    && self
+                        .sink()
+                        .chars()
+                        .next_back()
+                        .is_some_and(|last| matches!(last, '*' | '~' | '`' | '='))
+                {
+                    self.push_raw(" ");
+                }
                 style.open(self);
                 self.inline_styles.push(style);
             }

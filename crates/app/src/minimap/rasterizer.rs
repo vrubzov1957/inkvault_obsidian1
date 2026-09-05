@@ -162,8 +162,10 @@ mod tests {
         let background = palette().background;
         let background_pixels = bitmap
             .pixels
-            .chunks_exact(4)
-            .filter(|pixel| *pixel == background)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| **pixel == background)
             .count();
         assert!(background_pixels > 0);
         assert!(background_pixels < 96 * 2);
@@ -176,8 +178,10 @@ mod tests {
         let background = palette().background;
         let row_has_ink = |y: usize| {
             bitmap.pixels[y * 48 * 4..(y + 1) * 48 * 4]
-                .chunks_exact(4)
-                .any(|pixel| pixel != background)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| *pixel != background)
         };
         assert!(row_has_ink(0) || row_has_ink(1));
         assert!(row_has_ink(2) || row_has_ink(3));
@@ -196,8 +200,10 @@ mod tests {
         let background = palette().background;
         let row_has_ink = |y: usize| {
             bitmap.pixels[y * 83 * 4..(y + 1) * 83 * 4]
-                .chunks_exact(4)
-                .any(|pixel| pixel != background)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| *pixel != background)
         };
         assert!(row_has_ink(0) || row_has_ink(1));
         assert!(row_has_ink(2) || row_has_ink(3));
@@ -214,8 +220,10 @@ mod tests {
         let background = palette().background;
         let any_ink = bitmap
             .pixels
-            .chunks_exact(4)
-            .any(|pixel| pixel != background);
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| *pixel != background);
         assert!(any_ink);
     }
 }

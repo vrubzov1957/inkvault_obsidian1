@@ -264,7 +264,7 @@ impl RevealMode {
             return false;
         }
         self.cursor
-            .map_or(true, |cursor| cursor.0 >= start && cursor.0 < end)
+            .is_none_or(|cursor| cursor.0 >= start && cursor.0 < end)
     }
 }
 

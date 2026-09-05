@@ -398,8 +398,10 @@ pub fn load_vault_session(cache_dir: &Path) -> VaultSession {
             schema = session.schema,
             "vault session schema is newer than this binary; persistence is disabled to avoid overwriting it"
         );
-        let mut fallback = VaultSession::default();
-        fallback.persistence_blocked = true;
+        let fallback = VaultSession {
+            persistence_blocked: true,
+            ..Default::default()
+        };
         return fallback;
     }
     tracing::warn!(

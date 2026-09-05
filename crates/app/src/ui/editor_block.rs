@@ -193,17 +193,16 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
             visible_selection.as_ref(),
         );
 
-        if let Some(source_range) = source_range {
-            if caret_byte.is_none()
-                && !replacement
-                && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
-                && decorations.caret.is_some_and(|caret| {
-                    caret.0 >= source_range.start.0 && caret.0 <= source_range.end.0
-                })
-            {
-                let caret = decorations.caret.expect("checked above");
-                caret_byte = Some(start + caret.0 - source_range.start.0);
-            }
+        if let Some(source_range) = source_range
+            && caret_byte.is_none()
+            && !replacement
+            && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
+            && decorations.caret.is_some_and(|caret| {
+                caret.0 >= source_range.start.0 && caret.0 <= source_range.end.0
+            })
+        {
+            let caret = decorations.caret.expect("checked above");
+            caret_byte = Some(start + caret.0 - source_range.start.0);
         }
     }
 
@@ -393,7 +392,7 @@ fn push_composed_highlights(
         if start >= end {
             continue;
         }
-        let mut highlight = base.clone();
+        let mut highlight = base;
         if let Some(syntax) = syntax_spans
             .iter()
             .find(|syntax| syntax.range.start <= start && end <= syntax.range.end)

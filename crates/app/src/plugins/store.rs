@@ -332,7 +332,7 @@ fn copy_bounded(source: &Path, destination: &Path) -> Result<(), PluginStoreErro
     if metadata.len() > MAX_COMPONENT_BYTES {
         return Err(PluginStoreError::ComponentTooLarge);
     }
-    let mut reader = fs::File::open(source)?;
+    let reader = fs::File::open(source)?;
     let mut writer = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

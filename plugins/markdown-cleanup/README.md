@@ -43,3 +43,6 @@ protected by the cleanup engine.
 
 The reusable engine is in `crates/markdown-cleanup`; the author-facing value types and bounds are in
 `sdk/rust/inkvault-plugin-sdk`; the canonical WIT contract is in `sdk/wit/document-transform.wit`.
+
+
+For external authors, see `docs/plugins/quickstart.md` for the supported authoring model and non-Rust WIT path.

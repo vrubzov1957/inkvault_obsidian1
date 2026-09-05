@@ -26,12 +26,12 @@ pub(crate) fn markdown_list_prefix(line: &str) -> Option<MarkdownListPrefix> {
         .unwrap_or(line.len());
     let rest = &line[indent_len..];
 
-    let (marker, after_marker) = if rest.starts_with("- ") {
-        ("- ".to_owned(), &rest[2..])
-    } else if rest.starts_with("* ") {
-        ("* ".to_owned(), &rest[2..])
-    } else if rest.starts_with("+ ") {
-        ("+ ".to_owned(), &rest[2..])
+    let (marker, after_marker) = if let Some(stripped) = rest.strip_prefix("- ") {
+        ("- ".to_owned(), stripped)
+    } else if let Some(stripped) = rest.strip_prefix("* ") {
+        ("* ".to_owned(), stripped)
+    } else if let Some(stripped) = rest.strip_prefix("+ ") {
+        ("+ ".to_owned(), stripped)
     } else {
         let digits = rest
             .bytes()

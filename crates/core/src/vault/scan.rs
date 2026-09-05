@@ -103,7 +103,7 @@ pub(crate) fn scan_vault_preserving_ids(
                 continue;
             }
             if file_type.is_dir() {
-                if IGNORED_DIRS.iter().any(|ignored| name == *ignored) {
+                if IGNORED_DIRS.contains(&name) {
                     continue;
                 }
                 let Some(relative_path) = relative_or_unsupported(root, &path, &mut unsupported)
@@ -126,7 +126,7 @@ pub(crate) fn scan_vault_preserving_ids(
                 stack.push((path, Some(id)));
                 continue;
             }
-            if IGNORED_FILES.iter().any(|ignored| name == *ignored) {
+            if IGNORED_FILES.contains(&name) {
                 continue;
             }
             let Some(kind) = classify_file(&path) else {

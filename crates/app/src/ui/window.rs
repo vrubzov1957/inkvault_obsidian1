@@ -1038,7 +1038,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .text_size(ui_text_px(settings, 10.5))
-                            .line_height(rems(16.0 / 16.0))
+                            .line_height(rems(1.0))
                             .text_color(TEXT_MUTED)
                             .child(description),
                     ),
@@ -1529,7 +1529,7 @@ impl SettingsWindow {
                                 .child(
                                     div()
                                         .text_size(ui_text_px(&self.settings, 10.5))
-                                        .line_height(rems(16.0 / 16.0))
+                                        .line_height(rems(1.0))
                                         .text_color(TEXT_MUTED)
                                         .child("Select a compiled .wasm component or its package directory. InkVault validates and copies known package files into its own plugin store before execution."),
                                 ),
@@ -2581,7 +2581,7 @@ impl WorkspaceWindow {
             match delta {
                 VaultDelta::Changed(observation) => {
                     let document_id = self.vault.documents.iter().find_map(|(id, doc)| {
-                        (&doc.relative_path == &observation.path).then_some(*id)
+                        (doc.relative_path == observation.path).then_some(*id)
                     });
                     if let Some(document_id) = document_id {
                         let path = self.vault.root.resolve(&observation.path);
@@ -3224,10 +3224,11 @@ impl WorkspaceWindow {
         }
 
         let key = event.keystroke.key.as_str();
-        if self.git.history_open && matches!(key, "up" | "down") {
-            if self.step_git_history_preview(key == "down", cx) {
-                return;
-            }
+        if self.git.history_open
+            && matches!(key, "up" | "down")
+            && self.step_git_history_preview(key == "down", cx)
+        {
+            return;
         }
 
         let Some(document_id) = self.vault.active_document else {
@@ -7091,10 +7092,7 @@ impl WorkspaceWindow {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return false;
         };
-        let text = text
-            .replace("\r\n", " ")
-            .replace('\r', " ")
-            .replace('\n', " ");
+        let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
         self.replace_spotlight_text(None, &text, None)
     }
 
@@ -8492,7 +8490,7 @@ impl WorkspaceWindow {
                 if edit.surface == RenameSurface::Header {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
                     let (before, after) = edit.value.split_at(cursor);
-                    let mut caret = div().w(rems(1.0 / 16.0)).h(rems(16.0 / 16.0)).flex_none();
+                    let mut caret = div().w(rems(1.0 / 16.0)).h(rems(1.0)).flex_none();
                     if self.caret_visible {
                         caret = caret.bg(TEXT);
                     }
@@ -9590,9 +9588,7 @@ impl WorkspaceWindow {
         let total = self.find.ranges.len();
         let count_label = if let Some(error) = self.find.error.as_ref() {
             format!("Regex: {}", single_line_snippet(error))
-        } else if query.is_empty() {
-            "0/0".to_owned()
-        } else if total == 0 {
+        } else if query.is_empty() || total == 0 {
             "0/0".to_owned()
         } else {
             format!("{}/{}", self.find.active_index.min(total - 1) + 1, total)
@@ -10126,10 +10122,7 @@ impl WorkspaceWindow {
         let before_text = query[..caret_byte].to_owned();
         let mut before_highlights = Vec::new();
         if !selection.is_empty() && !self.search.input_selection_reversed {
-            before_highlights.push((
-                selection_start_byte..selection_end_byte,
-                selection_style.clone(),
-            ));
+            before_highlights.push((selection_start_byte..selection_end_byte, selection_style));
         }
         let prompt_before = StyledText::new(before_text).with_highlights(before_highlights);
         let after_text = if query.is_empty() {
@@ -10147,7 +10140,7 @@ impl WorkspaceWindow {
         }
         let prompt_after = StyledText::new(after_text).with_highlights(after_highlights);
         let prompt_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret_text = self.caret_visible.then_some("▏").unwrap_or("");
+        let caret_text = if self.caret_visible { "▏" } else { "" };
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
 
@@ -10298,7 +10291,7 @@ impl WorkspaceWindow {
                 .gap_2()
                 .child(
                     div()
-                        .w(rems(16.0 / 16.0))
+                        .w(rems(1.0))
                         .flex_none()
                         .text_size(ui_text_px(&self.app.settings, 11.0))
                         .text_color(TEXT_MUTED)
@@ -10788,7 +10781,7 @@ impl WorkspaceWindow {
                                 .items_center()
                                 .justify_end()
                                 .px_1()
-                                .child(div().size(rems(16.0 / 16.0)).rounded_full().bg(TEXT_MUTED)),
+                                .child(div().size(rems(1.0)).rounded_full().bg(TEXT_MUTED)),
                         ),
                     )
                     .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
@@ -11416,7 +11409,7 @@ impl WorkspaceWindow {
                                             .bg(BG_CODE)
                                             .p_3()
                                             .text_size(ui_text_px(&self.app.settings, 10.5))
-                                            .line_height(rems(16.0 / 16.0))
+                                            .line_height(rems(1.0))
                                             .font_family(
                                                 self.app.settings.editor_font_family.clone(),
                                             )
@@ -11447,7 +11440,7 @@ impl WorkspaceWindow {
                                             .bg(BG_CODE)
                                             .p_3()
                                             .text_size(ui_text_px(&self.app.settings, 10.5))
-                                            .line_height(rems(16.0 / 16.0))
+                                            .line_height(rems(1.0))
                                             .font_family(
                                                 self.app.settings.editor_font_family.clone(),
                                             )
@@ -11793,19 +11786,17 @@ impl Drop for WorkspaceWindow {
     fn drop(&mut self) {
         self.capture_active_view_state();
         self.sync_session_model();
-        if let Some(handle) = self.session_write_thread.take() {
-            if let Ok((snapshot, Ok(()))) = handle.join() {
-                self.last_persisted_session = snapshot;
-            }
+        if let Some(handle) = self.session_write_thread.take()
+            && let Ok((snapshot, Ok(()))) = handle.join()
+        {
+            self.last_persisted_session = snapshot;
         }
         if self.vault.session.persistence_writable()
             && self.vault.session != self.last_persisted_session
-        {
-            if let Err(error) =
+            && let Err(error) =
                 save_vault_session(&self.vault._instance_lock.cache_dir, &self.vault.session)
-            {
-                tracing::warn!(%error, "failed final vault session flush");
-            }
+        {
+            tracing::warn!(%error, "failed final vault session flush");
         }
     }
 }
@@ -12279,6 +12270,7 @@ impl Render for WorkspaceWindow {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_editor_block(
     block: &VisualBlock,
     source: &str,
@@ -12478,7 +12470,7 @@ fn render_editor_block(
                 let image_scale = (max_width / natural_width)
                     .min(max_height / natural_height)
                     .min(1.0)
-                    .max(0.01);
+                    .clamp(0.01, 1.0);
                 let display_width = (natural_width * image_scale).max(1.0);
                 let display_height = (natural_height * image_scale).max(1.0);
                 let render_image = image.clone();
@@ -12796,7 +12788,7 @@ fn clip_highlights(
         .filter_map(|(range, style)| {
             let start = range.start.max(slice.start);
             let end = range.end.min(slice.end);
-            (start < end).then(|| (start - slice.start..end - slice.start, style.clone()))
+            (start < end).then(|| (start - slice.start..end - slice.start, *style))
         })
         .collect()
 }

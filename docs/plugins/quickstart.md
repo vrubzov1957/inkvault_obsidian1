@@ -1,0 +1,48 @@
+# InkVault Plugin Quickstart (v0.1 DocumentTransform)
+
+This document is for external plugin authors.
+
+## Rust path (recommended)
+
+You do not need to work with low-level Wasm manually.
+
+1. Copy the `plugins/markdown-cleanup` example as a template.
+2. Add your logic inside an implementation of `inkvault_plugin_sdk::DocumentTransform`.
+3. Use the value types from `inkvault_plugin_sdk` (`TransformInput`, `TransformOutput`, `TextEdit`, `Warning`).
+4. Test your transform with normal `cargo test`.
+5. Leave the `mod guest` adapter unchanged. It is the generated WIT/Wasm bridge and packages the SDK implementation as an InkVault component.
+
+The host owns permissions, document selection, revision checks, previews and applying edits.
+
+## Other languages
+
+The stable boundary is the WIT contract:
+
+`sdk/wit/document-transform.wit`
+
+A non-Rust author can:
+
+1. Use the WIT file as the source contract.
+2. Generate bindings for a supported language using the corresponding `wit-bindgen` workflow.
+3. Implement the exported `DocumentTransform` interface:
+   - receive `TransformInput`;
+   - produce `TransformOutput` with bounded UTF-8 byte edits, summary and warnings.
+4. Package the resulting Wasm component with `plugin.toml`.
+
+Language support is intentionally outside InkVault core. The host only depends on the WIT component boundary.
+
+## v0.1 scope
+
+Supported:
+- document transforms;
+- host-rendered preview;
+- bounded edit proposals;
+- commands contributed by plugins;
+- install/enable/disable lifecycle.
+
+Not supported yet:
+- arbitrary GPUI UI;
+- filesystem/network authority;
+- plugin marketplace;
+- generic plugin settings schema;
+- background services.

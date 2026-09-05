@@ -4,7 +4,7 @@ use inkvault_plugin_sdk::{
     Warning, validate_output,
 };
 
-struct MarkdownCleanupPlugin;
+pub struct MarkdownCleanupPlugin;
 
 impl DocumentTransform for MarkdownCleanupPlugin {
     fn run(input: TransformInput) -> Result<TransformOutput, TransformError> {

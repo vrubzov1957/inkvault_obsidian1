@@ -2,7 +2,7 @@ use crate::error::{SearchError, SearchResult};
 use regex::RegexBuilder;
 
 pub fn literal_fts_query(input: &str) -> SearchResult<Option<String>> {
-    if input.as_bytes().len() > 512 {
+    if input.len() > 512 {
         return Err(SearchError::QueryTooLong);
     }
     let terms = terms(input);

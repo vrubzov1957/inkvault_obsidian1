@@ -75,15 +75,15 @@ fn writer_loop(
                     new_name,
                     title,
                 } => {
-                    if let Ok(id) = database.connection_id_for_path(&old_path) {
-                        if let Err(error) = database.rename(
+                    if let Ok(id) = database.connection_id_for_path(&old_path)
+                        && let Err(error) = database.rename(
                             id,
                             &new_path,
                             &new_name,
                             title.as_deref().unwrap_or(&new_name),
-                        ) {
-                            tracing::error!(%error, %old_path, %new_path, "search index rename failed");
-                        }
+                        )
+                    {
+                        tracing::error!(%error, %old_path, %new_path, "search index rename failed");
                     }
                 }
                 IndexCommand::Flush => {}

@@ -20,6 +20,7 @@ impl VaultInstanceLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock_path)
             .map_err(|e| crate::errors::io_error(&lock_path, e))?;
         file.try_lock_exclusive().map_err(|_| {

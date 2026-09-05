@@ -28,16 +28,11 @@ pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_FUEL: u64 = 150_000_000;
 pub const DEFAULT_HOSTCALL_FUEL: usize = 20 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RuntimeEngine {
+    #[default]
     Pulley,
     NativeCranelift,
-}
-
-impl Default for RuntimeEngine {
-    fn default() -> Self {
-        Self::Pulley
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,10 +292,11 @@ impl PluginRuntime {
         }
         let modified = metadata.modified().ok();
         let key = path.to_path_buf();
-        if let Some(cached) = self.components.get(&key) {
-            if cached.len == metadata.len() && cached.modified == modified {
-                return Ok(cached.component.clone());
-            }
+        if let Some(cached) = self.components.get(&key)
+            && cached.len == metadata.len()
+            && cached.modified == modified
+        {
+            return Ok(cached.component.clone());
         }
         let component = Component::from_file(&self.engine, path)
             .map_err(|error| RuntimeError::ComponentLoad(error.to_string()))?;

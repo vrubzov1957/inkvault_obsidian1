@@ -108,7 +108,7 @@ pub fn build_snapshot(
         &row_counts,
         visual_row_count,
     );
-    let sample_count = visual_row_count.min(MAX_MINIMAP_ROWS).max(1);
+    let sample_count = visual_row_count.clamp(1, MAX_MINIMAP_ROWS);
 
     let mut sampled_rows = Vec::with_capacity(sample_count);
     let mut current_bucket: Option<usize> = None;
