@@ -85,24 +85,6 @@ impl MinimapSnapshot {
             .saturating_sub(1)
             .min(self.source_visual_starts.len().saturating_sub(2))
     }
-
-    #[must_use]
-    pub fn visual_start_ratio_for_source_line(&self, source_line: usize) -> f32 {
-        (self.visual_start_row_for_source_line(source_line) / self.visual_row_count.max(1) as f32)
-            .clamp(0.0, 1.0)
-    }
-
-    #[must_use]
-    pub fn visual_end_ratio_for_source_line(&self, source_line: usize) -> f32 {
-        (self.visual_end_row_for_source_line(source_line) / self.visual_row_count.max(1) as f32)
-            .clamp(0.0, 1.0)
-    }
-
-    #[must_use]
-    pub fn source_line_for_visual_ratio(&self, ratio: f32) -> usize {
-        let row = self.visual_row_count.saturating_sub(1) as f32 * ratio.clamp(0.0, 1.0);
-        self.source_line_for_visual_row(row)
-    }
 }
 
 #[cfg(test)]
@@ -146,11 +128,11 @@ mod tests {
     #[test]
     fn source_and_visual_ratios_are_distinct_for_wrapped_rows() {
         let snapshot = snapshot();
-        assert_eq!(snapshot.visual_start_ratio_for_source_line(1), 2.0 / 5.0);
-        assert_eq!(snapshot.visual_end_ratio_for_source_line(1), 3.0 / 5.0);
-        assert_eq!(snapshot.source_line_for_visual_ratio(0.0), 0);
-        assert_eq!(snapshot.source_line_for_visual_ratio(0.5), 1);
-        assert_eq!(snapshot.source_line_for_visual_ratio(1.0), 2);
+        assert_eq!(snapshot.visual_start_row_for_source_line(1), 2.0);
+        assert_eq!(snapshot.visual_end_row_for_source_line(1), 3.0);
+        assert_eq!(snapshot.source_line_for_visual_row(0.0), 0);
+        assert_eq!(snapshot.source_line_for_visual_row(2.5), 1);
+        assert_eq!(snapshot.source_line_for_visual_row(4.0), 2);
         assert_eq!(snapshot.visual_start_row_for_source_line(2), 3.0);
         assert_eq!(snapshot.visual_end_row_for_source_line(2), 5.0);
     }

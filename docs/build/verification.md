@@ -1,3 +1,36 @@
+# Iteration 16 verification
+
+Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`, accepted ADRs through ADR-0006, and `docs/architecture/inkvault-plugins-markdown-cleanup-supplement-v2.md` for the plugin-specific research boundary. Baseline is the saved Iteration 15 current.
+
+Iteration 16 is **PARTIAL** until the exact artifact is compiled and exercised on macOS Apple Silicon. The artifact environment has no `cargo`, `rustc`, `rustfmt`, `rustup` or `just`. The root `Cargo.lock` is still byte-identical to Iteration 15 and is known stale after adding `inkvault-plugin-runtime`, `inkvault-markdown-cleanup`, Wasmtime/WASI and pulldown-cmark. Regenerate/review it before any `--locked` command.
+
+## Required first native pass
+
+```bash
+rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
+rustup default 1.98.0
+cargo generate-lockfile
+cargo fetch --locked
+
+./scripts/source-audit.sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+cargo build -p inkvault-app --release --locked
+
+cargo test --manifest-path sdk/rust/inkvault-plugin-sdk/Cargo.toml
+just --justfile plugins/markdown-cleanup/Justfile setup
+just --justfile plugins/markdown-cleanup/Justfile test
+just --justfile plugins/markdown-cleanup/Justfile build
+```
+
+Then run InkVault against a disposable vault and exercise Settings → Community Plugins through install → disabled state → enable/validation → rail/card run → preview/cancel → preview/apply → one Undo → stale-result rejection → disable/enable → remove. Negative package cases must fail closed. Production activation additionally requires the ADR/supplement signed/notarized/Gatekeeper and Pulley performance/memory/import-graph P0 evidence.
+
+The exact Iteration 16 source checks, manual steps, known limitations and release commands are recorded in `docs/iteration_reports/inkvault-iteration-16-report.md`.
+
+---
+
 # Iteration 14 verification
 
 Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` plus existing minimap/Live Preview decisions. Baseline is the saved current `inkvault-iteration-13-result.zip`; the applied correction is recorded in `docs/architecture/inkvault-iteration-14-minimap-scroll-model.md`. The externally supplied `obs-12.png` is field evidence only and is intentionally not added as a repository acceptance dependency.
@@ -313,7 +346,7 @@ Use a disposable Git-backed vault with one clean and one modified note, at least
 
 # Iteration 15 verification — minimap geometry, stable scrollbar, rich paste and embedded images
 
-Baseline: user-supplied `obs_v14.zip`. Architecture authority: foundation handbook plus ADR-0005.
+Baseline: user-supplied `obs_v14(1).zip`. Architecture authority: foundation handbook plus ADR-0005.
 
 The artifact sandbox does not contain Rust/cargo/rustfmt/clippy/just and is not a macOS/GPUI runtime. Source-audit results are useful structural evidence only; they do not replace the commands below.
 

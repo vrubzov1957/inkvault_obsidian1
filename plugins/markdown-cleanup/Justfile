@@ -1,0 +1,24 @@
+set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
+
+root := justfile_directory()
+
+# Install the one Rust target required to author InkVault WASM components.
+setup:
+    rustup target add wasm32-wasip2
+
+# Exercise the same SDK-level plugin logic on the host, plus the reusable cleanup corpus and SDK.
+test:
+    cargo test --manifest-path "{{root}}/Cargo.toml"
+    cargo test --manifest-path "{{root}}/../../Cargo.toml" -p inkvault-markdown-cleanup
+    cargo test --manifest-path "{{root}}/../../sdk/rust/inkvault-plugin-sdk/Cargo.toml"
+
+# Build the installable component and place its manifest beside it.
+build:
+    cargo build --manifest-path "{{root}}/Cargo.toml" --target wasm32-wasip2 --release
+    mkdir -p "{{root}}/dist"
+    cp "{{root}}/target/wasm32-wasip2/release/inkvault_markdown_cleanup_plugin.wasm" "{{root}}/dist/markdown-cleanup.wasm"
+    cp "{{root}}/plugin.toml" "{{root}}/dist/plugin.toml"
+    printf 'Built %s\n' "{{root}}/dist/markdown-cleanup.wasm"
+
+clean:
+    rm -rf "{{root}}/target" "{{root}}/dist"

@@ -1,0 +1,16 @@
+[package]
+name = "inkvault-markdown-cleanup-plugin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+inkvault-markdown-cleanup = { path = "../../crates/markdown-cleanup" }
+inkvault-plugin-sdk = { path = "../../sdk/rust/inkvault-plugin-sdk" }
+wit-bindgen = "=0.59.0"
+
+[workspace]

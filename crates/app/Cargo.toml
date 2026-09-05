@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 inkvault-core = { path = "../core" }
+inkvault-plugin-runtime = { path = "../plugin-runtime" }
 inkvault-search-index = { path = "../search-index" }
 gpui.workspace = true
 async-channel.workspace = true
@@ -20,6 +21,7 @@ tracing-appender.workspace = true
 directories.workspace = true
 regex.workspace = true
 image.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -19,3 +19,13 @@ pub fn move_prompt_options() -> PathPromptOptions {
         prompt: Some(SharedString::from("Move to folder")),
     }
 }
+
+#[must_use]
+pub fn plugin_prompt_options() -> PathPromptOptions {
+    PathPromptOptions {
+        files: true,
+        directories: true,
+        multiple: false,
+        prompt: Some(SharedString::from("Install InkVault Plugin")),
+    }
+}

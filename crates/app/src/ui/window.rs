@@ -15,7 +15,11 @@ use crate::{
         HistoricalPreview, PendingGitCommit, PendingSearchJump, SearchMode, SearchState, TabId,
         VaultModel,
     },
-    platform::paths::{move_prompt_options, vault_prompt_options},
+    platform::paths::{move_prompt_options, plugin_prompt_options, vault_prompt_options},
+    plugins::{
+        PluginCatalog, PluginRunRequest, PluginRunResult, PluginStore, PluginWorker,
+        TransformInvocation, TransformPlan,
+    },
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
     spotlight::{
         commands::{SpotlightCommandAction, SpotlightCommandMatch},
@@ -685,6 +689,10 @@ pub struct SettingsWindow {
     tree_sort: TreeSortMode,
     available_fonts: Vec<String>,
     target_workspace: AnyWindowHandle,
+    plugin_store: PluginStore,
+    plugin_catalog: PluginCatalog,
+    plugin_operation_in_flight: bool,
+    plugin_status: Option<String>,
 }
 
 impl SettingsWindow {
@@ -702,12 +710,18 @@ impl SettingsWindow {
         }
         available_fonts.sort_by_key(|font| font.to_lowercase());
         available_fonts.dedup();
+        let plugin_store = PluginStore::system();
+        let plugin_catalog = plugin_store.discover();
         Self {
             settings,
             section: SettingsSection::General,
             tree_sort,
             available_fonts,
             target_workspace,
+            plugin_store,
+            plugin_catalog,
+            plugin_operation_in_flight: false,
+            plugin_status: None,
         }
     }
 
@@ -743,6 +757,180 @@ impl SettingsWindow {
                 workspace.persist_app_settings();
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn publish_plugin_catalog(
+        target_workspace: AnyWindowHandle,
+        catalog: PluginCatalog,
+        cx: &mut App,
+    ) {
+        let Some(target) = target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        let _ = target.update(cx, move |workspace, _, cx| {
+            workspace.reload_plugin_catalog(catalog, cx);
+        });
+    }
+
+    fn run_plugin_command_from_settings(
+        &self,
+        plugin_id: String,
+        command_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let _ = target.update(cx, move |workspace, _, cx| {
+                workspace.run_plugin_command(plugin_id, command_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn install_local_plugin(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(plugin_prompt_options());
+        let store = self.plugin_store.clone();
+        let target_workspace = self.target_workspace;
+        self.plugin_operation_in_flight = true;
+        self.plugin_status =
+            Some("Choose a compiled plugin component or package directory…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.plugin_operation_in_flight = false;
+                    settings.plugin_status = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let Some(selected) = paths.into_iter().next() else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.plugin_operation_in_flight = false;
+                    settings.plugin_status = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let background_store = store.clone();
+            let task = gpui::background_executor().spawn(async move {
+                let result = background_store.install(&selected);
+                let catalog = background_store.discover();
+                (result, catalog)
+            });
+            let (result, catalog) = task.await;
+            let workspace_catalog = catalog.clone();
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_catalog = catalog;
+                settings.plugin_status = Some(match result {
+                    Ok(plugin) => format!(
+                        "Installed {} {}. Enable it to expose its commands.",
+                        plugin.manifest.name, plugin.manifest.version
+                    ),
+                    Err(error) => format!("Plugin install failed: {error}"),
+                });
+                cx.notify();
+            });
+            let _ = cx
+                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
+        })
+        .detach();
+    }
+
+    fn set_plugin_enabled(&mut self, plugin_id: String, enabled: bool, cx: &mut Context<Self>) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        self.plugin_operation_in_flight = true;
+        let store = self.plugin_store.clone();
+        let target_workspace = self.target_workspace;
+        cx.spawn(async move |this, cx| {
+            let background_store = store.clone();
+            let id_for_task = plugin_id.clone();
+            let task = gpui::background_executor().spawn(async move {
+                let result: Result<(), String> = if enabled {
+                    let catalog = background_store.discover();
+                    let component = catalog
+                        .plugins
+                        .iter()
+                        .find(|plugin| plugin.manifest.id == id_for_task)
+                        .map(|plugin| plugin.component_path.clone())
+                        .ok_or_else(|| format!("plugin `{id_for_task}` is not installed"));
+                    component
+                        .and_then(|component_path| {
+                            inkvault_plugin_runtime::PluginRuntime::new(
+                                inkvault_plugin_runtime::RuntimeEngine::Pulley,
+                            )
+                            .and_then(|mut runtime| runtime.validate_component(&component_path))
+                            .map_err(|error| format!("component validation failed: {error}"))
+                        })
+                        .and_then(|()| {
+                            background_store
+                                .set_enabled(&id_for_task, true)
+                                .map_err(|error| error.to_string())
+                        })
+                } else {
+                    background_store
+                        .set_enabled(&id_for_task, false)
+                        .map_err(|error| error.to_string())
+                };
+                let catalog = background_store.discover();
+                (result, catalog)
+            });
+            let (result, catalog) = task.await;
+            let workspace_catalog = catalog.clone();
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_catalog = catalog;
+                settings.plugin_status = Some(match result {
+                    Ok(()) if enabled => format!("Enabled {plugin_id}"),
+                    Ok(()) => format!("Disabled {plugin_id}"),
+                    Err(error) => format!("Could not change {plugin_id}: {error}"),
+                });
+                cx.notify();
+            });
+            let _ = cx
+                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
+        })
+        .detach();
+    }
+
+    fn uninstall_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        self.plugin_operation_in_flight = true;
+        let store = self.plugin_store.clone();
+        let target_workspace = self.target_workspace;
+        cx.spawn(async move |this, cx| {
+            let background_store = store.clone();
+            let id_for_task = plugin_id.clone();
+            let task = gpui::background_executor().spawn(async move {
+                let result = background_store.uninstall(&id_for_task);
+                let catalog = background_store.discover();
+                (result, catalog)
+            });
+            let (result, catalog) = task.await;
+            let workspace_catalog = catalog.clone();
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_catalog = catalog;
+                settings.plugin_status = Some(match result {
+                    Ok(()) => format!("Uninstalled {plugin_id}"),
+                    Err(error) => format!("Could not uninstall {plugin_id}: {error}"),
+                });
+                cx.notify();
+            });
+            let _ = cx
+                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
         })
         .detach();
     }
@@ -1264,17 +1452,245 @@ impl SettingsWindow {
                     )),
                 );
             }
-            SettingsSection::Hotkeys
-            | SettingsSection::CorePlugins
-            | SettingsSection::CommunityPlugins => {
+            SettingsSection::Hotkeys => {
                 card = card.child(
                     div()
                         .py_5()
                         .text_size(ui_text_px(&self.settings, 11.5))
                         .line_height(rems(18.0 / 16.0))
                         .text_color(TEXT_MUTED)
-                        .child("This product area is visible for navigation continuity, but its backing subsystem is not part of the current implementation foundation."),
+                        .child("Hotkey customization remains outside this iteration."),
                 );
+            }
+            SettingsSection::CorePlugins => {
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Document Transform host",
+                            "InkVault owns document identity, revision checks, preview, Undo and persistence. Plugins receive only an immutable UTF-8 snapshot and return bounded source edits.",
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(BG_SELECTED)
+                                .text_size(ui_text_px(&self.settings, 10.5))
+                                .text_color(TEXT_MUTED)
+                                .child("Experimental v0.1"),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "WASM runtime",
+                            "Components execute off the GPUI foreground thread through a narrow Wasmtime Component Model boundary. No vault filesystem, network, process, GPUI or core object handles are granted by this profile.",
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(BG_SELECTED)
+                                .text_size(ui_text_px(&self.settings, 10.5))
+                                .text_color(TEXT_MUTED)
+                                .child("Pulley first"),
+                        ),
+                    );
+            }
+            SettingsSection::CommunityPlugins => {
+                let install_label = if self.plugin_operation_in_flight {
+                    "Working…"
+                } else {
+                    "Install local plugin"
+                };
+                card = card.child(
+                    div()
+                        .py_4()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rems(0.0 / 16.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(ui_text_px(&self.settings, 12.5))
+                                        .text_color(TEXT)
+                                        .child("Local plugins"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(ui_text_px(&self.settings, 10.5))
+                                        .line_height(rems(16.0 / 16.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child("Select a compiled .wasm component or its package directory. InkVault validates and copies known package files into its own plugin store before execution."),
+                                ),
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-plugin-install",
+                            install_label,
+                            cx.listener(|this, _, _, cx| this.install_local_plugin(cx)),
+                        )),
+                );
+                if let Some(status) = self.plugin_status.clone() {
+                    card = card.child(div().h(px(1.0)).bg(BORDER)).child(
+                        div()
+                            .py_3()
+                            .text_size(ui_text_px(&self.settings, 10.5))
+                            .text_color(TEXT_MUTED)
+                            .child(status),
+                    );
+                }
+                for warning in self.plugin_catalog.warnings.iter().take(4) {
+                    card = card.child(
+                        div()
+                            .py_2()
+                            .text_size(ui_text_px(&self.settings, 10.0))
+                            .text_color(WARNING)
+                            .child(format!("Plugin package ignored: {warning}")),
+                    );
+                }
+                if self.plugin_catalog.plugins.is_empty() {
+                    card = card.child(div().h(px(1.0)).bg(BORDER)).child(
+                        div()
+                            .py_5()
+                            .text_size(ui_text_px(&self.settings, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child("No local plugins installed. Build the sample in plugins/markdown-cleanup, then use Install local plugin."),
+                    );
+                } else {
+                    for plugin in self.plugin_catalog.plugins.clone() {
+                        let plugin_id_toggle = plugin.manifest.id.clone();
+                        let plugin_id_remove = plugin.manifest.id.clone();
+                        let enabled = plugin.enabled;
+                        let commands = plugin
+                            .manifest
+                            .commands
+                            .iter()
+                            .map(|command| command.title.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let toggle = if enabled { "Disable" } else { "Enable" };
+                        card = card.child(div().h(px(1.0)).bg(BORDER)).child(
+                            div()
+                                .py_4()
+                                .flex()
+                                .items_center()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(rems(0.0 / 16.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_text_px(&self.settings, 12.5))
+                                                        .text_color(TEXT)
+                                                        .child(plugin.manifest.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_text_px(&self.settings, 9.5))
+                                                        .text_color(if enabled {
+                                                            ACCENT
+                                                        } else {
+                                                            TEXT_MUTED
+                                                        })
+                                                        .child(if enabled {
+                                                            "ENABLED"
+                                                        } else {
+                                                            "DISABLED"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(ui_text_px(&self.settings, 10.0))
+                                                .text_color(TEXT_MUTED)
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    plugin.manifest.id, plugin.manifest.version
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(ui_text_px(&self.settings, 10.0))
+                                                .text_color(TEXT_MUTED)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(commands),
+                                        ),
+                                )
+                                .child({
+                                    let mut controls = div().flex().items_center().gap_2();
+                                    if enabled {
+                                        for command in plugin.manifest.commands.iter().take(3) {
+                                            let plugin_id_run = plugin.manifest.id.clone();
+                                            let command_id_run = command.id.clone();
+                                            controls = controls.child(Self::control_button(
+                                                &self.settings,
+                                                SharedString::from(format!(
+                                                    "settings-plugin-run-{}-{}",
+                                                    plugin.manifest.id, command.id
+                                                )),
+                                                command.title.clone(),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.run_plugin_command_from_settings(
+                                                        plugin_id_run.clone(),
+                                                        command_id_run.clone(),
+                                                        cx,
+                                                    )
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                    controls
+                                        .child(Self::control_button(
+                                            &self.settings,
+                                            SharedString::from(format!(
+                                                "settings-plugin-toggle-{}",
+                                                plugin.manifest.id
+                                            )),
+                                            toggle,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_plugin_enabled(
+                                                    plugin_id_toggle.clone(),
+                                                    !enabled,
+                                                    cx,
+                                                )
+                                            }),
+                                        ))
+                                        .child(Self::control_button(
+                                            &self.settings,
+                                            SharedString::from(format!(
+                                                "settings-plugin-remove-{}",
+                                                plugin.manifest.id
+                                            )),
+                                            "Remove",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.uninstall_plugin(plugin_id_remove.clone(), cx)
+                                            }),
+                                        ))
+                                }),
+                        );
+                    }
+                }
             }
         }
         card
@@ -1436,6 +1852,13 @@ struct PendingEditorBlockLayout {
     visible_offset: usize,
 }
 
+#[derive(Clone, Debug)]
+struct PendingTransformPreview {
+    plan: TransformPlan,
+    before: String,
+    after: String,
+}
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -1454,6 +1877,13 @@ pub struct WorkspaceWindow {
     minimap_worker: MinimapWorker,
     inline_image_worker: InlineImageWorker,
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
+    plugin_catalog: PluginCatalog,
+    plugin_worker: PluginWorker,
+    plugin_request_generation: u64,
+    plugin_in_flight: Option<u64>,
+    plugin_fault_counts: HashMap<String, u8>,
+    plugin_session_blocked: HashSet<String>,
+    pending_transform_preview: Option<PendingTransformPreview>,
     minimap_generation: u64,
     minimap_observed_signature: Option<(DocumentId, Revision, usize)>,
     minimap_dispatched_signature: Option<(DocumentId, Revision, usize)>,
@@ -1550,6 +1980,9 @@ impl WorkspaceWindow {
         let git_worker = GitWorker::spawn(init.root.native.clone(), 32);
         let minimap_worker = MinimapWorker::spawn(4);
         let inline_image_worker = InlineImageWorker::spawn(8);
+        let plugin_store = PluginStore::system();
+        let plugin_catalog = plugin_store.discover();
+        let plugin_worker = PluginWorker::spawn(8);
         let mut git = GitUiState::default();
         let repo_generation = git.next_generation();
         git.repo_generation = repo_generation;
@@ -1574,6 +2007,13 @@ impl WorkspaceWindow {
             minimap_worker,
             inline_image_worker,
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
+            plugin_catalog,
+            plugin_worker,
+            plugin_request_generation: 0,
+            plugin_in_flight: None,
+            plugin_fault_counts: HashMap::new(),
+            plugin_session_blocked: HashSet::new(),
+            pending_transform_preview: None,
             minimap_generation: 0,
             minimap_observed_signature: None,
             minimap_dispatched_signature: None,
@@ -1656,6 +2096,10 @@ impl WorkspaceWindow {
             self.apply_git_result(result, cx);
             changed = true;
         }
+        while let Ok(result) = self.plugin_worker.results.try_recv() {
+            self.apply_plugin_result(result, cx);
+            changed = true;
+        }
         while let Ok(result) = self.minimap_worker.results.try_recv() {
             changed |= self.apply_minimap_result(result);
         }
@@ -1731,6 +2175,244 @@ impl WorkspaceWindow {
             message: message.into(),
             expires_at: Instant::now() + Duration::from_millis(2200),
         });
+    }
+
+    fn reload_plugin_catalog(&mut self, catalog: PluginCatalog, cx: &mut Context<Self>) {
+        let installed_ids = catalog
+            .plugins
+            .iter()
+            .map(|plugin| plugin.manifest.id.clone())
+            .collect::<HashSet<_>>();
+        self.plugin_fault_counts
+            .retain(|plugin_id, _| installed_ids.contains(plugin_id));
+        self.plugin_session_blocked
+            .retain(|plugin_id| installed_ids.contains(plugin_id));
+
+        // Explicitly disabling then enabling a plugin is the recovery gesture for a
+        // session circuit breaker. Only that user action clears repeated-fault state.
+        for plugin in &catalog.plugins {
+            let was_enabled = self
+                .plugin_catalog
+                .plugins
+                .iter()
+                .find(|old| old.manifest.id == plugin.manifest.id)
+                .is_some_and(|old| old.enabled);
+            if plugin.enabled && !was_enabled {
+                self.plugin_fault_counts.remove(&plugin.manifest.id);
+                self.plugin_session_blocked.remove(&plugin.manifest.id);
+            }
+        }
+        if self
+            .pending_transform_preview
+            .as_ref()
+            .is_some_and(|preview| {
+                catalog
+                    .enabled_command(
+                        &preview.plan.source.plugin_id,
+                        &preview.plan.source.command_id,
+                    )
+                    .is_none()
+            })
+        {
+            self.pending_transform_preview = None;
+            self.show_notice("Plugin changed while a transform was pending; preview discarded");
+        }
+        self.plugin_catalog = catalog;
+        cx.notify();
+    }
+
+    fn run_plugin_command(
+        &mut self,
+        plugin_id: String,
+        command_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_in_flight.is_some() {
+            self.show_notice("A plugin transform is already running");
+            return;
+        }
+        if self.pending_transform_preview.is_some() {
+            self.show_notice("Apply or cancel the pending plugin preview first");
+            return;
+        }
+        if self.plugin_session_blocked.contains(&plugin_id) {
+            self.show_notice(
+                "Plugin is blocked for this session after repeated failures; disable and enable it to retry",
+            );
+            return;
+        }
+        if self.editor_is_read_only() {
+            self.show_notice("Plugin transforms are unavailable in read-only mode");
+            return;
+        }
+        let Some((plugin, command)) = self.plugin_catalog.enabled_command(&plugin_id, &command_id)
+        else {
+            self.show_notice("Plugin command is disabled or unavailable");
+            return;
+        };
+        let component_path = plugin.component_path.clone();
+        let command_title = command.title.clone();
+        let Some(document_id) = self.vault.active_document else {
+            self.show_notice("Open a note before running a document transform");
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            self.show_notice("The active document is not loaded yet");
+            return;
+        };
+        let snapshot = document.snapshot();
+        let preferred_line_ending = document.disk.line_ending;
+        if snapshot.source.len() > inkvault_plugin_runtime::MAX_INPUT_BYTES {
+            self.show_notice("This note is larger than the 8 MiB plugin transform limit");
+            return;
+        }
+        self.plugin_request_generation = self.plugin_request_generation.wrapping_add(1).max(1);
+        let request_id = self.plugin_request_generation;
+        let invocation = TransformInvocation {
+            request_id,
+            plugin_id,
+            command_id,
+            component_path,
+            document_id: snapshot.document_id,
+            expected_revision: snapshot.revision,
+            source: Arc::<str>::from(snapshot.source),
+            preferred_line_ending,
+        };
+        match self
+            .plugin_worker
+            .requests
+            .try_send(PluginRunRequest { invocation })
+        {
+            Ok(()) => {
+                self.plugin_in_flight = Some(request_id);
+                self.show_notice(format!("Running {command_title}…"));
+            }
+            Err(_) => self.show_notice("Plugin worker queue is busy; try again"),
+        }
+        cx.notify();
+    }
+
+    fn apply_plugin_result(&mut self, result: PluginRunResult, cx: &mut Context<Self>) {
+        let PluginRunResult { invocation, result } = result;
+        if self.plugin_in_flight != Some(invocation.request_id) {
+            return;
+        }
+        self.plugin_in_flight = None;
+        if self
+            .plugin_catalog
+            .enabled_command(&invocation.plugin_id, &invocation.command_id)
+            .is_none()
+        {
+            self.show_notice("Plugin was disabled or removed before it finished; result discarded");
+            cx.notify();
+            return;
+        }
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => {
+                self.record_plugin_fault(&invocation.plugin_id);
+                self.show_notice(format!("Plugin transform failed: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let plan = match crate::plugins::transform::validate_output(&invocation, output) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.record_plugin_fault(&invocation.plugin_id);
+                self.show_notice(format!("Plugin output rejected: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.plugin_fault_counts.remove(&invocation.plugin_id);
+        let is_current = self.vault.active_document == Some(plan.document_id)
+            && self
+                .vault
+                .documents
+                .get(&plan.document_id)
+                .is_some_and(|document| document.editor.revision() == plan.expected_revision);
+        if !is_current {
+            self.show_notice("Document changed while plugin was running; result is stale");
+            cx.notify();
+            return;
+        }
+        if plan.edits.is_empty() {
+            let message = if plan.summary.is_empty() {
+                "Plugin transform found no changes".to_owned()
+            } else {
+                plan.summary.clone()
+            };
+            self.show_notice(message);
+            cx.notify();
+            return;
+        }
+        let before = invocation.source.to_string();
+        let after = crate::plugins::transform::preview_after(&before, &plan.edits);
+        self.pending_transform_preview = Some(PendingTransformPreview {
+            plan,
+            before,
+            after,
+        });
+        cx.notify();
+    }
+
+    fn record_plugin_fault(&mut self, plugin_id: &str) {
+        let count = self
+            .plugin_fault_counts
+            .entry(plugin_id.to_owned())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= 3 {
+            self.plugin_session_blocked.insert(plugin_id.to_owned());
+        }
+    }
+
+    fn cancel_transform_preview(&mut self, cx: &mut Context<Self>) {
+        if self.pending_transform_preview.take().is_some() {
+            self.show_notice("Plugin transform cancelled; note was not changed");
+        }
+        cx.notify();
+    }
+
+    fn apply_transform_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.pending_transform_preview.take() else {
+            return;
+        };
+        if self.vault.active_document != Some(preview.plan.document_id) {
+            self.show_notice("Active note changed; plugin preview is stale");
+            cx.notify();
+            return;
+        }
+        let document_id = preview.plan.document_id;
+        let summary = preview.plan.summary.clone();
+        let result = self.vault.documents.get_mut(&document_id).map(|document| {
+            let result = document
+                .editor
+                .apply_batch_as_transaction(preview.plan.expected_revision, &preview.plan.edits);
+            if matches!(result, Ok(Some(_))) {
+                document.mark_edited();
+            }
+            result
+        });
+        match result {
+            Some(Ok(Some(_))) => {
+                self.platform_edit_applied(document_id, cx);
+                self.reset_minimap_for_navigation();
+                let label = if summary.is_empty() {
+                    "Plugin transform applied".to_owned()
+                } else {
+                    summary
+                };
+                self.show_notice(format!("{label} · one Undo step"));
+            }
+            Some(Ok(None)) => self.show_notice("Plugin transform produced no source change"),
+            Some(Err(error)) => {
+                self.show_notice(format!("Plugin preview could not be applied: {error}"));
+            }
+            None => self.show_notice("Plugin target document is no longer loaded"),
+        }
+        cx.notify();
     }
 
     fn apply_event(&mut self, event: AppEvent) {
@@ -2704,6 +3386,7 @@ impl WorkspaceWindow {
         self.vault.active_document.is_some()
             && !self.editor_is_read_only()
             && self.rename_edit.is_none()
+            && self.pending_transform_preview.is_none()
             && !self.settings_open
             && !self.vault_switcher_open
             && self.font_picker.is_none()
@@ -7129,7 +7812,12 @@ impl WorkspaceWindow {
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let rail = div()
+        let plugin_rail_commands = self
+            .plugin_catalog
+            .rail_commands()
+            .map(|(plugin, command)| (plugin.manifest.id.clone(), command.id.clone()))
+            .collect::<Vec<_>>();
+        let mut rail = div()
             .w(rems(RAIL_WIDTH / 16.0))
             .h_full()
             .flex_none()
@@ -7144,6 +7832,9 @@ impl WorkspaceWindow {
             .child(self.rail_search_button(cx))
             .child(self.rail_new_note_button(cx))
             .child(self.rail_open_vault_button(cx));
+        for (plugin_id, command_id) in plugin_rail_commands {
+            rail = rail.child(self.rail_plugin_button(plugin_id, command_id, cx));
+        }
 
         let content = if !self.app.sidebar_visible {
             div().w(rems(0.0 / 16.0)).h_full()
@@ -7339,6 +8030,30 @@ impl WorkspaceWindow {
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
             .child(icons::icon(icons::FOLDER, 17.0, TEXT_MUTED))
+    }
+
+    fn rail_plugin_button(
+        &self,
+        plugin_id: String,
+        command_id: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let element_id = SharedString::from(format!("rail-plugin-{plugin_id}-{command_id}"));
+        div()
+            .id(element_id)
+            .size(rems(32.0 / 16.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(ui_text_px(&self.app.settings, 15.0))
+            .text_color(TEXT_MUTED)
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.run_plugin_command(plugin_id.clone(), command_id.clone(), cx);
+            }))
+            .child(icons::icon(icons::PLAY, 17.0, TEXT_MUTED))
     }
 
     fn rail_new_note_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -10530,6 +11245,219 @@ impl WorkspaceWindow {
         content
     }
 
+    fn render_transform_preview(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let Some(preview) = self.pending_transform_preview.as_ref() else {
+            return div().id("plugin-transform-preview-empty");
+        };
+        let summary = if preview.plan.summary.is_empty() {
+            "Plugin transform".to_owned()
+        } else {
+            preview.plan.summary.clone()
+        };
+        let before = crate::plugins::transform::compact_preview(&preview.before, 6000);
+        let after = crate::plugins::transform::compact_preview(&preview.after, 6000);
+        let source_label = format!(
+            "{} · {} · {} edit{}",
+            preview.plan.source.plugin_id,
+            preview.plan.source.command_id,
+            preview.plan.edits.len(),
+            if preview.plan.edits.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+        let warnings = preview
+            .plan
+            .warnings
+            .iter()
+            .take(4)
+            .map(|warning| format!("{}: {}", warning.code, warning.message))
+            .collect::<Vec<_>>()
+            .join(" · ");
+
+        div()
+            .id("plugin-transform-preview")
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .bg(gpui::rgba(0x00000088))
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .h_full()
+                    .max_w(rems(1050.0 / 16.0))
+                    .max_h(rems(760.0 / 16.0))
+                    .mx(px(34.0))
+                    .my(px(32.0))
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(BG_ROOT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_5()
+                            .py_4()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .min_w(rems(0.0 / 16.0))
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(ui_text_px(&self.app.settings, 14.0))
+                                            .text_color(TEXT_CHROME)
+                                            .child(summary),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_text_px(&self.app.settings, 10.0))
+                                            .text_color(TEXT_MUTED)
+                                            .child(source_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("plugin-transform-cancel")
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(BORDER)
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(BG_HOVER))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_transform_preview(cx)
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("plugin-transform-apply")
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(ACCENT)
+                                            .text_color(BG_ROOT)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.apply_transform_preview(cx)
+                                            }))
+                                            .child("Apply"),
+                                    ),
+                            ),
+                    )
+                    .when(!warnings.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .flex_none()
+                                .px_5()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(BORDER)
+                                .text_size(ui_text_px(&self.app.settings, 10.0))
+                                .text_color(WARNING)
+                                .child(warnings),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(rems(0.0 / 16.0))
+                            .p_4()
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(rems(0.0 / 16.0))
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(ui_text_px(&self.app.settings, 10.0))
+                                            .text_color(TEXT_MUTED)
+                                            .child("BEFORE"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("plugin-transform-before-scroll")
+                                            .flex_1()
+                                            .min_h(rems(0.0 / 16.0))
+                                            .overflow_y_scroll()
+                                            .rounded_lg()
+                                            .bg(BG_CODE)
+                                            .p_3()
+                                            .text_size(ui_text_px(&self.app.settings, 10.5))
+                                            .line_height(rems(16.0 / 16.0))
+                                            .font_family(
+                                                self.app.settings.editor_font_family.clone(),
+                                            )
+                                            .child(before),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(rems(0.0 / 16.0))
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(ui_text_px(&self.app.settings, 10.0))
+                                            .text_color(TEXT_MUTED)
+                                            .child("AFTER"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("plugin-transform-after-scroll")
+                                            .flex_1()
+                                            .min_h(rems(0.0 / 16.0))
+                                            .overflow_y_scroll()
+                                            .rounded_lg()
+                                            .bg(BG_CODE)
+                                            .p_3()
+                                            .text_size(ui_text_px(&self.app.settings, 10.5))
+                                            .line_height(rems(16.0 / 16.0))
+                                            .font_family(
+                                                self.app.settings.editor_font_family.clone(),
+                                            )
+                                            .child(after),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn render_settings_overlay(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         if !self.settings_open {
             return div().id("settings-overlay-empty");
@@ -11247,6 +12175,7 @@ impl Render for WorkspaceWindow {
         let context_menu = self.render_context_menu(cx);
         let git_history_popup = self.render_git_history_popup(cx);
         let settings_overlay = self.render_settings_overlay(cx);
+        let transform_preview = self.render_transform_preview(cx);
         let ui_font_family = self.app.settings.ui_font_family.clone();
         let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
 
@@ -11346,6 +12275,7 @@ impl Render for WorkspaceWindow {
             .child(git_history_popup)
             .child(context_menu)
             .child(settings_overlay)
+            .child(transform_preview)
     }
 }
 

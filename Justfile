@@ -67,3 +67,13 @@ release-check:
     just check
     just build-release
     just licenses
+
+# Author-facing checks/build for the standalone experimental Rust plugin SDK and example.
+plugin-sdk-test:
+    cargo test --manifest-path sdk/rust/inkvault-plugin-sdk/Cargo.toml
+
+plugin-sample-test:
+    just --justfile plugins/markdown-cleanup/Justfile test
+
+plugin-sample-build:
+    just --justfile plugins/markdown-cleanup/Justfile build

@@ -1,5 +1,7 @@
 use crate::{
-    CoreError, CoreResult, Revision, SourceOffset, markdown::projection::markdown_list_prefix,
+    CoreError, CoreResult, Revision, SourceOffset,
+    document::{BatchEditError, SourceTextEdit},
+    markdown::projection::markdown_list_prefix,
 };
 use floem_editor_core::{
     cursor::Cursor,
@@ -579,6 +581,102 @@ impl EditorAdapter {
         Ok(outcome)
     }
 
+    /// Apply a sorted, non-overlapping source edit plan as exactly one undoable transaction.
+    ///
+    /// This is the generic safety seam used by optional document transforms. Callers must bind
+    /// a proposal to the revision it was computed from; stale proposals never get rebased.
+    pub fn apply_batch_as_transaction(
+        &mut self,
+        expected_revision: Revision,
+        edits: &[SourceTextEdit],
+    ) -> Result<Option<EditOutcome>, BatchEditError> {
+        self.finish_composition();
+        let current = self.revision();
+        if current != expected_revision {
+            return Err(BatchEditError::StaleRevision {
+                expected: expected_revision,
+                current,
+            });
+        }
+        if edits.is_empty() {
+            return Ok(None);
+        }
+
+        let source = self.source();
+        let mut previous_end = 0usize;
+        let mut replacement_len = source.len();
+        for edit in edits {
+            let start = edit.range.start.0;
+            let end = edit.range.end.0;
+            if start > end || end > source.len() {
+                return Err(BatchEditError::InvalidRange {
+                    start,
+                    end,
+                    len: source.len(),
+                });
+            }
+            if !source.is_char_boundary(start) || !source.is_char_boundary(end) {
+                return Err(BatchEditError::InvalidUtf8Boundary { start, end });
+            }
+            if start < previous_end {
+                return Err(BatchEditError::OverlapOrUnsorted { start });
+            }
+            previous_end = end;
+            replacement_len = replacement_len
+                .saturating_sub(end - start)
+                .saturating_add(edit.replacement.len());
+        }
+
+        let map_offset = |offset: usize| -> usize {
+            let mut shift: isize = 0;
+            for edit in edits {
+                let start = edit.range.start.0;
+                let end = edit.range.end.0;
+                if offset < start {
+                    break;
+                }
+                if offset <= end {
+                    let mapped = start.saturating_add(edit.replacement.len());
+                    return mapped.saturating_add_signed(shift);
+                }
+                shift += edit.replacement.len() as isize - (end - start) as isize;
+            }
+            offset.saturating_add_signed(shift)
+        };
+        let old_cursor = self.cursor.offset();
+        let old_selection = self
+            .selection()
+            .filter(|(start, end)| start != end)
+            .map(|(start, end)| (start.0, end.0));
+
+        let mut transformed = String::with_capacity(replacement_len);
+        let mut at = 0usize;
+        for edit in edits {
+            transformed.push_str(&source[at..edit.range.start.0]);
+            transformed.push_str(&edit.replacement);
+            at = edit.range.end.0;
+        }
+        transformed.push_str(&source[at..]);
+        if transformed == source {
+            return Ok(None);
+        }
+
+        let outcome = self
+            .replace_impl(0..source.len(), &transformed, true)
+            .map_err(|error| BatchEditError::Editor(error.to_string()))?;
+        if let Some((start, end)) = old_selection {
+            self.select(
+                SourceOffset(map_offset(start)),
+                SourceOffset(map_offset(end)),
+            )
+            .map_err(|error| BatchEditError::Editor(error.to_string()))?;
+        } else {
+            self.set_cursor(SourceOffset(map_offset(old_cursor)), false)
+                .map_err(|error| BatchEditError::Editor(error.to_string()))?;
+        }
+        Ok(Some(outcome))
+    }
+
     /// Replace the complete document as one undoable editor transaction.
     pub fn replace_all_as_transaction(&mut self, text: &str) -> CoreResult<EditOutcome> {
         let len = self.rope.len();
@@ -760,4 +858,83 @@ fn markdown_heading_prefix_len(line: &str) -> Option<usize> {
         .then_some(())
         .filter(|_| line.as_bytes().get(hashes) == Some(&b' '))
         .map(|_| hashes + 1)
+}
+
+#[cfg(test)]
+mod batch_edit_tests {
+    use super::*;
+
+    #[test]
+    fn batch_edits_apply_once_and_undo_exact_source() {
+        let mut editor = EditorAdapter::new("* alpha  beta\n+ gamma\n");
+        editor.set_cursor(SourceOffset(7), false).unwrap();
+        let edits = vec![
+            SourceTextEdit {
+                range: SourceOffset(0)..SourceOffset(1),
+                replacement: "-".into(),
+            },
+            SourceTextEdit {
+                range: SourceOffset(7)..SourceOffset(9),
+                replacement: " ".into(),
+            },
+            SourceTextEdit {
+                range: SourceOffset(14)..SourceOffset(15),
+                replacement: "-".into(),
+            },
+        ];
+        let revision = editor.revision();
+        let outcome = editor
+            .apply_batch_as_transaction(revision, &edits)
+            .unwrap()
+            .expect("changed");
+        assert_eq!(outcome.revision, Revision(1));
+        assert_eq!(editor.source(), "- alpha beta\n- gamma\n");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "* alpha  beta\n+ gamma\n");
+        assert_eq!(editor.cursor_offset(), SourceOffset(7));
+    }
+
+    #[test]
+    fn stale_or_overlapping_batch_is_inert() {
+        let mut editor = EditorAdapter::new("hello");
+        let stale = [SourceTextEdit {
+            range: SourceOffset(0)..SourceOffset(1),
+            replacement: "H".into(),
+        }];
+        assert!(matches!(
+            editor.apply_batch_as_transaction(Revision(99), &stale),
+            Err(BatchEditError::StaleRevision { .. })
+        ));
+        assert_eq!(editor.source(), "hello");
+
+        let overlap = [
+            SourceTextEdit {
+                range: SourceOffset(0)..SourceOffset(3),
+                replacement: "x".into(),
+            },
+            SourceTextEdit {
+                range: SourceOffset(2)..SourceOffset(4),
+                replacement: "y".into(),
+            },
+        ];
+        assert!(matches!(
+            editor.apply_batch_as_transaction(editor.revision(), &overlap),
+            Err(BatchEditError::OverlapOrUnsorted { .. })
+        ));
+        assert_eq!(editor.source(), "hello");
+    }
+
+    #[test]
+    fn batch_rejects_non_utf8_boundaries() {
+        let mut editor = EditorAdapter::new("aéz");
+        let edits = [SourceTextEdit {
+            range: SourceOffset(2)..SourceOffset(3),
+            replacement: "x".into(),
+        }];
+        assert!(matches!(
+            editor.apply_batch_as_transaction(editor.revision(), &edits),
+            Err(BatchEditError::InvalidUtf8Boundary { .. })
+        ));
+        assert_eq!(editor.source(), "aéz");
+    }
 }

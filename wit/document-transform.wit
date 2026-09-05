@@ -1,0 +1,49 @@
+package inkvault:document-transform@0.1.0;
+
+interface document-transform {
+    enum line-ending {
+        lf,
+        crlf,
+    }
+
+    /// One immutable invocation prepared by the host.
+    /// `command-id` selects one transform declared by the plugin manifest.
+    record transform-input {
+        command-id: string,
+        source: string,
+        preferred-line-ending: line-ending,
+    }
+
+    /// UTF-8 byte range in the original `source` value.
+    record text-edit {
+        start-byte: u64,
+        end-byte: u64,
+        replacement: string,
+    }
+
+    record warning {
+        code: string,
+        message: string,
+    }
+
+    /// Guest proposal only. This is not an editor transaction and carries
+    /// no trusted document identity or revision.
+    record transform-output {
+        edits: list<text-edit>,
+        summary: string,
+        warnings: list<warning>,
+    }
+
+    variant transform-error {
+        unsupported-command(string),
+        unsupported-input(string),
+        policy-limit(string),
+        failed(string),
+    }
+
+    run: func(input: transform-input) -> result<transform-output, transform-error>;
+}
+
+world document-transform-plugin {
+    export document-transform;
+}

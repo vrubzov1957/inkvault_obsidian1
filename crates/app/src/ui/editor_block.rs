@@ -22,7 +22,6 @@ pub struct BlockDecorations {
 
 #[derive(Clone, Debug)]
 pub struct PreparedImage {
-    pub source: Range<SourceOffset>,
     pub target: Range<SourceOffset>,
     pub label: String,
     pub content_key: Option<EmbeddedImageContentKey>,
@@ -242,7 +241,7 @@ fn standalone_image(block: &VisualBlock) -> Option<PreparedImage> {
     for run in &block.runs {
         match run {
             VisualRun::Image {
-                source,
+                source: _,
                 target,
                 label,
                 content_key,
@@ -251,7 +250,6 @@ fn standalone_image(block: &VisualBlock) -> Option<PreparedImage> {
                     return None;
                 }
                 image = Some(PreparedImage {
-                    source: source.clone(),
                     target: target.clone(),
                     label: label.clone(),
                     content_key: *content_key,
@@ -677,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_collapsed_image_exposes_source_and_target_ranges() {
+    fn standalone_collapsed_image_exposes_target_range() {
         let source = "    ![](data:image/png;base64,AAAA)";
         let map = inkvault_core::display_map::build_display_map(
             source,
@@ -689,10 +687,6 @@ mod tests {
         assert_eq!(
             &source[image.target.start.0..image.target.end.0],
             "data:image/png;base64,AAAA"
-        );
-        assert_eq!(
-            &source[image.source.start.0..image.source.end.0],
-            "![](data:image/png;base64,AAAA)"
         );
     }
 

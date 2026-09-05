@@ -6,3 +6,6 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0002: Navigation-flow tabs with per-tab history](0002-navigation-flow-tabs.md)
 - [ADR-0003: Rem-based application zoom](0003-rem-based-application-zoom.md)
 - [ADR-0004: Cmd/Ctrl+P becomes a sectioned Spotlight over commands, paths, and indexed content](0004-spotlight-unifies-quick-open-sources.md)
+
+- [ADR-0005: Inline Live Preview reveals inline constructs by exact source range](0005-inline-live-preview-reveals-by-source-range.md)
+- [ADR-0006: Experimental local DocumentTransform plugin runtime](0006-experimental-document-transform-plugin-runtime.md)

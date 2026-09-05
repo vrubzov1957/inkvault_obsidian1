@@ -2,11 +2,9 @@
 
 InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A vault remains an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative identity metadata only. Search indexes and other derived caches stay outside the vault.
 
-**Iteration 8 status:** this source iteration keeps the pinned Rust/GPUI foundation and hardens the first vault-Git slice while adding two editor-facing modes. Git status/history/preview/restore/commit are now guarded by the active document, relative path and revision; file-only commits preserve unrelated staged work, restore closes history only after success and reports the restored commit date, and the Git controls use quieter outline styling beside Back/Forward. A persisted global reading mode is available from the book icon beside the editor title.
+**Iteration 16 status:** the existing Rust/GPUI editor foundation now includes an experimental local `DocumentTransform` plugin path. Plugins are WebAssembly Components executed off the GPUI foreground thread through an isolated Wasmtime runtime; the guest receives immutable Markdown and can only return bounded source-edit proposals. The host owns document identity/revision, preview and one-transaction apply. Settings now support local install, enable/disable and remove, and enabled commands can contribute a host-rendered activity-rail action.
 
-The Iteration 7 minimap research is now implemented as a deliberately low-priority source-derived overview. A coalescing background worker samples a bounded snapshot, refreshes on a relaxed two-second cadence and paints simple GPUI Canvas quads rather than shaping a second tiny editor. Off/Auto/Always plus minimap width are real persisted settings, and the editor reserves the strip only when the minimap is visible. Handbook §19.6 `Tab`/`Shift+Tab` indentation behavior is also implemented without normalizing existing tab bytes.
-
-The repository is still **not handbook-complete**. Gate 1 still requires the real GPUI `EntityInputHandler`/IME bridge; the live `DisplayMap` is not yet driven by the immutable `MarkdownTree` snapshot; large-document/large-vault performance gates and full release evidence remain open. This artifact-building sandbox still has no Rust toolchain, so Iteration 8 native compile/clippy/tests/runtime remain explicitly not-run here and require a target-Mac rerun.
+The first reference plugin is `plugins/markdown-cleanup`. Its runtime-independent engine, tiny Rust SDK and WIT contract are included in the repository so a community author can build a component, install the compiled package from disk and run it through the same public-shaped path. Production/community release activation is still gated by ADR-0006 and the macOS P0 signing/notarization/performance evidence; this source artifact does not claim that gate has passed.
 
 ## Current vertical slice
 
@@ -28,6 +26,8 @@ The repository is still **not handbook-complete**. Gate 1 still requires the rea
 - versioned settings/session persistence including recent vaults, sidebar width/visibility and status-bar preference;
 - vault-root Git MVP with explicit initialization, async file/path/revision-scoped status, durable-save-gated file-only commit, bounded history popup, dated read-only preview and non-committing restore;
 - persisted global reading mode plus an asynchronous bounded Canvas/quad minimap with Off/Auto/Always and width settings;
+- experimental local WASM Component plugins with Settings install/enable/disable/remove, bounded serial execution, host preview/apply and activity-rail commands;
+- a tiny Rust `DocumentTransform` SDK plus the buildable `plugins/markdown-cleanup` reference plugin;
 - diagnostics, CI and macOS packaging/release recipes.
 
 ## Start
@@ -37,6 +37,18 @@ cargo run -p inkvault-app --locked -- /absolute/path/to/vault
 ```
 
 Or run the application without a vault path and choose a folder. The first open creates `.inkvault/vault.json` inside the chosen vault. This directory is ignored by InkVault's note scanner and never contains the FTS database.
+
+
+## Build and install the example plugin
+
+```bash
+cd plugins/markdown-cleanup
+just setup
+just test
+just build
+```
+
+Then open **Settings → Community Plugins → Install local plugin**, choose the generated `dist` directory (or `dist/markdown-cleanup.wasm`), enable it, open a Markdown note and run **Clean Markdown: Normalize** from the left activity rail. All plugin transforms show a host-rendered preview before Apply. See `plugins/markdown-cleanup/README.md` and `sdk/rust/README.md` for the small authoring contract.
 
 ## Development checks
 

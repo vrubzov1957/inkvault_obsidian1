@@ -1,3 +1,18 @@
+# Changelog
+
+## Iteration 16 — experimental local plugin platform and Markdown Cleanup SDK — 2026-09-05
+
+- Removed the Iteration 15 `dead_code` warnings by deleting the obsolete minimap ratio wrappers and unused `PreparedImage.source` field rather than suppressing warnings.
+- Added the host-owned `SourceTextEdit` / revision-guarded batch transaction seam; plugin proposals are validated and applied as one exact Undo transaction, with stale/invalid ranges rejected before mutation.
+- Added an isolated `crates/plugin-runtime` using Wasmtime 48.0.1 Component Model/WIT, a bounded serial worker, finite memory/fuel/output limits and an empty-authority WASIp2 context. No Wasmtime types or plugin authority enter `core`.
+- Added local plugin package lifecycle in Settings: install from a compiled `.wasm` or package directory into app-owned storage, validate-before-enable, enable/disable, remove, session fault circuit breaker and immediate contribution removal.
+- Added host-rendered plugin commands to Settings plus optional left activity-rail contributions; results are discarded if the plugin is disabled/removed or the document revision changes while execution is in flight.
+- Added the experimental one-shot `inkvault:document-transform@0.1.0` WIT, a tiny standalone Rust SDK and a complete `plugins/markdown-cleanup` reference plugin with its own Justfile/build/install instructions.
+- Added runtime-independent `crates/markdown-cleanup` with conservative Normalize, preview-required Simplify and protected code/frontmatter/table/raw-HTML/math regions, including Markdown-only data-URI handling.
+- Recorded the developer-preview activation boundary in ADR-0006. Production activation still requires the supplement P0 macOS signing/notarization/performance evidence and is not claimed by this iteration.
+- Added the Wasmtime SPDX license expression (`Apache-2.0 WITH LLVM-exception`) to the existing cargo-deny allow-list based on the pinned upstream crate metadata.
+- Native Rust/GPUI/plugin compilation and macOS runtime packaging remain not-run in the artifact environment because Cargo/Rust 1.98/just and the target Apple signing environment are unavailable; `Cargo.lock` therefore requires regeneration in the connected native verification environment before `--locked` checks.
+
 ## Iteration 15 — exact minimap viewport, stable scrollbar and Obsidian-style rich preview — 2026-09-05
 
 - Reworked minimap y geometry around an exact source-line → projected-visual-row prefix and a fixed two-device-pixel minimap row pitch. Short documents stay top-packed; long documents use a sticky, independently scrolling minimap window while the viewport overlay remains a separate layer. The existing 83-column readable-width projection and bounded 4096-row raster snapshot are retained.
@@ -6,8 +21,6 @@
 - Added exact source-range Live Preview reveal for inline links/images/wikilinks/strong/emphasis/strike/code/highlight while retaining line/block reveal for structural prefixes. ADR-0005 records the intentional refinement of the handbook's initial line-wide reveal simplification.
 - Added typed collapsed image runs and bounded asynchronous previews for supported base64 data images. Decode is off the GPUI thread with 8192×8192 / 64 MiB decoded limits, duplicate in-flight coalescing, content-keyed 128 MiB LRU caching, stale revision guards and no remote image fetch. Large data-URI cache keys are computed during DisplayMap projection rather than in the paint path.
 - Added focused source regressions and Iteration 15 source-audit guards. Native Rust/macOS/GPUI checks remain not-run in the artifact sandbox because the pinned Rust toolchain and native runtime are unavailable.
-
-# Changelog
 
 ## Iteration 14 — projection-faithful minimap and stable independent scrollbar — 2026-09-05
 

@@ -11,6 +11,7 @@ mod keymap;
 mod minimap;
 mod models;
 mod platform;
+mod plugins;
 mod rich_clipboard;
 mod search_highlight;
 mod spotlight;
