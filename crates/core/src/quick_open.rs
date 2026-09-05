@@ -5,9 +5,16 @@ use nucleo::{
 };
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathItemKind {
+    Markdown,
+    Folder,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathItem {
     pub file_id: FileId,
+    pub kind: PathItemKind,
     pub relative_path: VaultRelativePath,
     pub file_name: String,
     pub title: Option<String>,

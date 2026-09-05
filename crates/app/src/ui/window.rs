@@ -13,6 +13,11 @@ use crate::{
     },
     platform::paths::{move_prompt_options, vault_prompt_options},
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
+    spotlight::{
+        commands::{SpotlightCommandAction, SpotlightCommandMatch},
+        frecency,
+        model::{SpotlightItem, SpotlightScope, SpotlightScopeKind},
+    },
     ui::{
         conflict_banner::CONFLICT_COPY,
         editor::{
@@ -51,6 +56,7 @@ use inkvault_core::{
     display_map::{CodeBlockPart, DisplayMap, VisualBlock, visible_byte_to_source},
     document::{CoordinateMapper, Document, EditorAdapter, encode_utf8, load_note_file},
     links::{LinkResolution, internal_link_at, resolve_wikilink},
+    quick_open::PathItemKind,
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
         SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
@@ -65,8 +71,8 @@ use inkvault_core::{
     },
 };
 use inkvault_search_index::{
-    IndexCommand, IndexDocument, IndexWriter, SearchRequest, SearchWorker, SearchWorkerResult,
-    query::locate_current_match, title_from_source,
+    IndexCommand, IndexDocument, IndexWriter, SearchRequest, SearchScope, SearchWorker,
+    SearchWorkerResult, query::locate_current_match, title_from_source,
 };
 use std::{
     cell::RefCell,
@@ -81,6 +87,7 @@ use std::{
 const EVENT_PUMP: Duration = Duration::from_millis(32);
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 const SEARCH_DELAY: Duration = Duration::from_millis(75);
+const SPOTLIGHT_CONTENT_DELAY: Duration = Duration::from_millis(110);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const SCROLLBAR_INSET: f32 = 4.0;
@@ -94,6 +101,14 @@ const MINIMAP_RETRY_DELAY: Duration = Duration::from_millis(120);
 const MINIMAP_AUTO_LINE_THRESHOLD: u32 = 200;
 const BASE_REM_SIZE: f32 = 16.0;
 const UI_ZOOM_STEP: f32 = 0.10;
+
+fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(i64::MAX as u128) as i64
+        })
+}
 
 // GPUI 0.2.2 maps `text_ellipsis()` to its truncating text-overflow path. On macOS
 // that path can leave a font run ending in the middle of a multi-byte UTF-8 codepoint
@@ -801,7 +816,11 @@ impl SettingsWindow {
             .child(label)
     }
 
-    fn setting_row(settings: &AppSettings, label: &'static str, description: &'static str) -> gpui::Div {
+    fn setting_row(
+        settings: &AppSettings,
+        label: &'static str,
+        description: &'static str,
+    ) -> gpui::Div {
         div()
             .min_h(rems(74.0 / 16.0))
             .py_3()
@@ -832,10 +851,16 @@ impl SettingsWindow {
             )
     }
 
-    fn nav_item(&self, section: SettingsSection, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn nav_item(
+        &self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let active = self.section == section;
         let mut row = div()
-            .id(SharedString::from(format!("standalone-settings-nav-{section:?}")))
+            .id(SharedString::from(format!(
+                "standalone-settings-nav-{section:?}"
+            )))
             .h(rems(34.0 / 16.0))
             .px_3()
             .rounded_md()
@@ -901,7 +926,11 @@ impl SettingsWindow {
             .px_5();
         match self.section {
             SettingsSection::General => {
-                let label = if self.settings.show_status_bar { "On" } else { "Off" };
+                let label = if self.settings.show_status_bar {
+                    "On"
+                } else {
+                    "Off"
+                };
                 card = card.child(
                     Self::setting_row(
                         &self.settings,
@@ -984,69 +1013,178 @@ impl SettingsWindow {
             SettingsSection::Interface => {
                 let ui_size = format!("{:.0}", self.settings.ui_font_size);
                 let tree_size = format!("{:.0}", self.settings.tree_font_size);
-                let sidebar = if self.settings.sidebar_visible { "Shown" } else { "Hidden" };
+                let sidebar = if self.settings.sidebar_visible {
+                    "Shown"
+                } else {
+                    "Hidden"
+                };
                 let sidebar_width = format!("{:.0}px", self.settings.sidebar_width);
                 card = card
                     .child(
-                        Self::setting_row(&self.settings, "Interface font", "Cycle through fonts reported by the operating system.")
-                            .child(self.font_control(FontSettingTarget::Interface, cx)),
+                        Self::setting_row(
+                            &self.settings,
+                            "Interface font",
+                            "Cycle through fonts reported by the operating system.",
+                        )
+                        .child(self.font_control(FontSettingTarget::Interface, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Interface font size", "Toolbar, tab, status and settings chrome size.")
-                            .child(
-                                div().flex().items_center().gap_2()
-                                    .child(Self::control_button(&self.settings, "settings-window-ui-size-down", "−", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Interface, -1.0, cx))))
-                                    .child(div().w(rems(48.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(ui_size))
-                                    .child(Self::control_button(&self.settings, "settings-window-ui-size-up", "+", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Interface, 1.0, cx)))),
-                            ),
+                        Self::setting_row(
+                            &self.settings,
+                            "Interface font size",
+                            "Toolbar, tab, status and settings chrome size.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-ui-size-down",
+                                    "−",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.adjust_font(FontSettingTarget::Interface, -1.0, cx)
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .w(rems(48.0 / 16.0))
+                                        .text_center()
+                                        .text_size(ui_text_px(&self.settings, 11.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child(ui_size),
+                                )
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-ui-size-up",
+                                    "+",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.adjust_font(FontSettingTarget::Interface, 1.0, cx)
+                                    }),
+                                )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "File tree font", "Cycle the font used by vault tree rows.")
-                            .child(self.font_control(FontSettingTarget::Tree, cx)),
+                        Self::setting_row(
+                            &self.settings,
+                            "File tree font",
+                            "Cycle the font used by vault tree rows.",
+                        )
+                        .child(self.font_control(FontSettingTarget::Tree, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "File tree font size", "Adjust file/folder row text without changing editor text.")
-                            .child(
-                                div().flex().items_center().gap_2()
-                                    .child(Self::control_button(&self.settings, "settings-window-tree-size-down", "−", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Tree, -1.0, cx))))
-                                    .child(div().w(rems(48.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(tree_size))
-                                    .child(Self::control_button(&self.settings, "settings-window-tree-size-up", "+", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Tree, 1.0, cx)))),
-                            ),
+                        Self::setting_row(
+                            &self.settings,
+                            "File tree font size",
+                            "Adjust file/folder row text without changing editor text.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-tree-size-down",
+                                    "−",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.adjust_font(FontSettingTarget::Tree, -1.0, cx)
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .w(rems(48.0 / 16.0))
+                                        .text_center()
+                                        .text_size(ui_text_px(&self.settings, 11.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child(tree_size),
+                                )
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-tree-size-up",
+                                    "+",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.adjust_font(FontSettingTarget::Tree, 1.0, cx)
+                                    }),
+                                )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Sidebar", "Show or hide the vault navigation pane.")
-                            .child(Self::control_button(&self.settings, "settings-window-sidebar-visible", sidebar, cx.listener(|this, _, _, cx| {
+                        Self::setting_row(
+                            &self.settings,
+                            "Sidebar",
+                            "Show or hide the vault navigation pane.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-sidebar-visible",
+                            sidebar,
+                            cx.listener(|this, _, _, cx| {
                                 this.settings.sidebar_visible = !this.settings.sidebar_visible;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
-                            }))),
+                            }),
+                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Sidebar width", "Set the persisted width used when the sidebar is visible.")
-                            .child(
-                                div().flex().items_center().gap_2()
-                                    .child(Self::control_button(&self.settings, "settings-window-sidebar-narrower", "−", cx.listener(|this, _, _, cx| {
-                                        this.settings.sidebar_width = (this.settings.sidebar_width - 16.0).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                        Self::setting_row(
+                            &self.settings,
+                            "Sidebar width",
+                            "Set the persisted width used when the sidebar is visible.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-sidebar-narrower",
+                                    "−",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.sidebar_width = (this.settings.sidebar_width
+                                            - 16.0)
+                                            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
                                         this.apply_to_workspace(cx);
                                         cx.notify();
-                                    })))
-                                    .child(div().w(rems(62.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(sidebar_width))
-                                    .child(Self::control_button(&self.settings, "settings-window-sidebar-wider", "+", cx.listener(|this, _, _, cx| {
-                                        this.settings.sidebar_width = (this.settings.sidebar_width + 16.0).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .w(rems(62.0 / 16.0))
+                                        .text_center()
+                                        .text_size(ui_text_px(&self.settings, 11.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child(sidebar_width),
+                                )
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-sidebar-wider",
+                                    "+",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.sidebar_width = (this.settings.sidebar_width
+                                            + 16.0)
+                                            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
                                         this.apply_to_workspace(cx);
                                         cx.notify();
-                                    }))),
-                            ),
+                                    }),
+                                )),
+                        ),
                     );
             }
             SettingsSection::Editor => {
                 let editor_size = format!("{:.0}", self.settings.font_size);
-                let reading = if self.settings.reading_mode { "On" } else { "Off" };
+                let reading = if self.settings.reading_mode {
+                    "On"
+                } else {
+                    "Off"
+                };
                 let minimap = self.settings.minimap_mode.label();
                 let minimap_width = format!("{:.0}px", self.settings.minimap_width);
                 card = card
@@ -1103,20 +1241,26 @@ impl SettingsWindow {
             }
             SettingsSection::FilesAndLinks => {
                 card = card.child(
-                    Self::setting_row(&self.settings, "File tree sort", "Cycle the persisted per-vault ordering used by the tree.")
-                        .child(Self::control_button(
-                            &self.settings,
-                            "settings-window-tree-sort",
-                            self.tree_sort.label(),
-                            cx.listener(|this, _, _, cx| {
-                                this.tree_sort = this.tree_sort.next();
-                                this.apply_to_workspace(cx);
-                                cx.notify();
-                            }),
-                        )),
+                    Self::setting_row(
+                        &self.settings,
+                        "File tree sort",
+                        "Cycle the persisted per-vault ordering used by the tree.",
+                    )
+                    .child(Self::control_button(
+                        &self.settings,
+                        "settings-window-tree-sort",
+                        self.tree_sort.label(),
+                        cx.listener(|this, _, _, cx| {
+                            this.tree_sort = this.tree_sort.next();
+                            this.apply_to_workspace(cx);
+                            cx.notify();
+                        }),
+                    )),
                 );
             }
-            SettingsSection::Hotkeys | SettingsSection::CorePlugins | SettingsSection::CommunityPlugins => {
+            SettingsSection::Hotkeys
+            | SettingsSection::CorePlugins
+            | SettingsSection::CommunityPlugins => {
                 card = card.child(
                     div()
                         .py_5()
@@ -1307,6 +1451,7 @@ pub struct WorkspaceWindow {
     minimap_dispatched_signature: Option<(DocumentId, Revision, usize)>,
     minimap_dispatch_due: Option<Instant>,
     minimap_snapshot: Option<Arc<MinimapSnapshot>>,
+    minimap_texture_cache: Rc<RefCell<crate::ui::minimap::MinimapTextureCache>>,
     minimap_drag_active: bool,
     font_catalog: FontCatalogWorker,
     font_catalog_loading: bool,
@@ -1422,6 +1567,9 @@ impl WorkspaceWindow {
             minimap_dispatched_signature: None,
             minimap_dispatch_due: Some(Instant::now()),
             minimap_snapshot: None,
+            minimap_texture_cache: Rc::new(RefCell::new(
+                crate::ui::minimap::MinimapTextureCache::default(),
+            )),
             minimap_drag_active: false,
             font_catalog,
             font_catalog_loading: true,
@@ -1903,6 +2051,7 @@ impl WorkspaceWindow {
         if !matches!(&node.kind, VaultNodeKind::Markdown) {
             return;
         }
+        let relative_path = node.relative_path.clone();
         self.capture_active_view_state();
         self.reset_git_view_for_navigation();
         self.reset_minimap_for_navigation();
@@ -1925,6 +2074,10 @@ impl WorkspaceWindow {
         }
         self.reset_caret_blink();
         self.prune_unreferenced_clean_documents();
+        let _ = self
+            .vault
+            .session
+            .touch_spotlight_file(&relative_path, unix_now_ms());
         self.mark_session_dirty();
     }
 
@@ -1952,6 +2105,16 @@ impl WorkspaceWindow {
         }
         self.restore_active_view_state();
         self.reset_caret_blink();
+        if let Some(path) = self
+            .vault
+            .active_file()
+            .and_then(|file_id| self.vault.path_for_file(file_id))
+        {
+            let _ = self
+                .vault
+                .session
+                .touch_spotlight_file(&path, unix_now_ms());
+        }
         self.mark_session_dirty();
     }
 
@@ -1974,6 +2137,12 @@ impl WorkspaceWindow {
         self.ensure_note_loaded(file_id);
         self.restore_active_view_state();
         self.reset_caret_blink();
+        if let Some(path) = self.vault.path_for_file(file_id) {
+            let _ = self
+                .vault
+                .session
+                .touch_spotlight_file(&path, unix_now_ms());
+        }
         self.mark_session_dirty();
     }
 
@@ -1998,8 +2167,7 @@ impl WorkspaceWindow {
         };
         let top_line = top.item_ix;
         self.editor.top_visible_line = top_line;
-        self.editor.scrolled_from_top =
-            top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
+        self.editor.scrolled_from_top = top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
         if self.vault.session.upsert_file_view_state(
             document.relative_path.clone(),
             document.editor.cursor_offset().0,
@@ -2032,8 +2200,7 @@ impl WorkspaceWindow {
             return false;
         };
         self.editor.top_visible_line = top_line;
-        self.editor.scrolled_from_top =
-            top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
+        self.editor.scrolled_from_top = top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
         let changed = self.vault.session.upsert_file_view_state(
             document.relative_path.clone(),
             document.editor.cursor_offset().0,
@@ -2295,7 +2462,7 @@ impl WorkspaceWindow {
         self.mouse_selection_anchor = None;
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
         if event.keystroke.key == "escape" && self.find.open {
             self.close_find_in_file(cx);
@@ -2333,10 +2500,10 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let search_captures_keyboard = self.search.mode == SearchMode::QuickOpen
+        let search_captures_keyboard = self.search.mode == SearchMode::Spotlight
             || (self.search.mode == SearchMode::Global && self.search.input_focused);
         if search_captures_keyboard {
-            self.handle_search_key(event);
+            self.handle_search_key(event, window, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -2360,8 +2527,10 @@ impl WorkspaceWindow {
             return;
         }
 
-        if matches!(key, "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down")
-            && self.ime_document == Some(document_id)
+        if matches!(
+            key,
+            "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down"
+        ) && self.ime_document == Some(document_id)
         {
             // A command key ends the current marked-text transaction before applying an editor
             // command. This keeps the platform marked range from surviving a cursor/delete move.
@@ -2374,10 +2543,9 @@ impl WorkspaceWindow {
                 .documents
                 .get(&document_id)
                 .map(|document| document.editor.cursor_offset());
-            if let Some(preferred_x) = self.move_vertical_caret_visual(
-                key == "down",
-                event.keystroke.modifiers.shift,
-            ) {
+            if let Some(preferred_x) =
+                self.move_vertical_caret_visual(key == "down", event.keystroke.modifiers.shift)
+            {
                 cx.stop_propagation();
                 self.vertical_caret_x = Some(preferred_x);
                 self.vertical_caret_column = None;
@@ -2489,7 +2657,10 @@ impl WorkspaceWindow {
             }
             cx.notify();
         }
-        if matches!(key, "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down") {
+        if matches!(
+            key,
+            "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down"
+        ) {
             // These editor commands are handled above. Prevent GPUI from subsequently forwarding
             // their key_char to the platform input handler (ordinary printable keys intentionally
             // keep propagating and are handled by EntityInputHandler below).
@@ -2505,7 +2676,7 @@ impl WorkspaceWindow {
             && !self.vault_switcher_open
             && self.font_picker.is_none()
             && !(self.find.open && self.find.input_focused)
-            && self.search.mode != SearchMode::QuickOpen
+            && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
     }
 
@@ -3102,15 +3273,28 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn handle_search_key(&mut self, event: &KeyDownEvent) {
+    fn handle_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.search.mode {
+            SearchMode::Spotlight => self.handle_spotlight_key(event, window, cx),
+            SearchMode::Global => self.handle_global_search_key(event, window, cx),
+            SearchMode::None => {}
+        }
+    }
+
+    fn handle_global_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event.keystroke.key.as_str() {
             "escape" => {
-                if self.search.mode == SearchMode::Global {
-                    self.search.input_focused = false;
-                } else {
-                    self.search.mode = SearchMode::None;
-                    self.search.input_focused = false;
-                }
+                self.search.input_focused = false;
                 return;
             }
             "up" => {
@@ -3126,7 +3310,7 @@ impl WorkspaceWindow {
                 return;
             }
             "enter" => {
-                self.activate_search_selection();
+                self.activate_search_selection(window, cx);
                 return;
             }
             "backspace" => {
@@ -3139,35 +3323,371 @@ impl WorkspaceWindow {
                 {
                     if let Some(text) = event.keystroke.key_char.as_deref() {
                         self.search.query.push_str(text);
+                    } else {
+                        return;
                     }
                 } else {
                     return;
                 }
             }
         }
+        self.invalidate_search_dispatch();
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
-        if self.search.mode == SearchMode::QuickOpen {
-            self.search.quick_results = self.vault.quick_open.query(&self.search.query, 100);
+    }
+
+    fn handle_spotlight_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.control
+            && matches!(key, "1" | "2" | "3" | "4" | "5")
+        {
+            let index = key.parse::<usize>().unwrap_or(1).saturating_sub(1);
+            if let Some(command) = self.search.spotlight_commands.get(index).cloned() {
+                self.execute_spotlight_command(command, window, cx);
+            }
+            return;
         }
+
+        match key {
+            "escape" => {
+                if self.search.spotlight_scope.is_some() {
+                    self.leave_spotlight_scope();
+                } else {
+                    self.close_spotlight();
+                }
+                return;
+            }
+            "up" => {
+                self.search.selected = self.search.selected.saturating_sub(1);
+                return;
+            }
+            "down" => {
+                self.search.selected = self
+                    .search
+                    .selected
+                    .saturating_add(1)
+                    .min(self.search.spotlight_len().saturating_sub(1));
+                return;
+            }
+            "enter" => {
+                self.activate_search_selection(window, cx);
+                return;
+            }
+            "tab" => {
+                if let Some(SpotlightItem::Path(item)) =
+                    self.search.spotlight_item_at(self.search.selected)
+                {
+                    self.enter_spotlight_scope(item);
+                }
+                return;
+            }
+            "backspace"
+                if self.search.spotlight_scope.is_some() && self.search.query.is_empty() =>
+            {
+                self.leave_spotlight_scope();
+                return;
+            }
+            "backspace" => {
+                self.search.query.pop();
+            }
+            _ => {
+                if !event.keystroke.modifiers.platform
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                {
+                    if let Some(text) = event.keystroke.key_char.as_deref() {
+                        self.search.query.push_str(text);
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+
+        self.invalidate_search_dispatch();
+        self.search.selected = 0;
+        self.search.spotlight_content.clear();
+        self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
+        self.refresh_spotlight_fast();
     }
 
     fn current_search_len(&self) -> usize {
         match self.search.mode {
-            SearchMode::QuickOpen => self.search.quick_results.len(),
+            SearchMode::Spotlight => self.search.spotlight_len(),
             SearchMode::Global => self.search.global_results.len(),
             SearchMode::None => 0,
         }
     }
 
-    fn activate_search_selection(&mut self) {
-        let file_id = match self.search.mode {
-            SearchMode::QuickOpen => {
-                self.search.pending_jump = None;
-                self.search
-                    .quick_results
-                    .get(self.search.selected)
-                    .map(|item| item.file_id)
+    fn close_spotlight(&mut self) {
+        self.invalidate_search_dispatch();
+        self.search.mode = SearchMode::None;
+        self.search.input_focused = false;
+        self.search.spotlight_scope = None;
+        self.search.query.clear();
+        self.search.spotlight_commands.clear();
+        self.search.spotlight_paths.clear();
+        self.search.spotlight_content.clear();
+        self.search.spotlight_recent_files.clear();
+        self.search.spotlight_recent_queries.clear();
+        self.search.selected = 0;
+    }
+
+    fn invalidate_search_dispatch(&mut self) {
+        self.search_worker.interrupt.interrupt();
+        self.search.generation.0 = self.search.generation.0.wrapping_add(1);
+        self.search.changed_at = None;
+        self.search.last_dispatched_query.clear();
+        self.search.last_dispatched_scope = None;
+    }
+
+    fn refresh_spotlight_fast(&mut self) {
+        if self.search.mode != SearchMode::Spotlight {
+            return;
+        }
+        if self.search.spotlight_scope.is_some() {
+            self.search.spotlight_commands.clear();
+            self.search.spotlight_paths.clear();
+            self.search.spotlight_recent_files.clear();
+            self.search.spotlight_recent_queries.clear();
+            return;
+        }
+
+        let now_ms = unix_now_ms();
+        let query = self.search.query.trim().to_owned();
+        if query.is_empty() {
+            self.search.spotlight_commands.clear();
+            self.search.spotlight_paths.clear();
+            self.search.spotlight_content.clear();
+
+            let mut file_history = self.vault.session.spotlight_files.clone();
+            file_history.sort_by(|left, right| {
+                frecency::score(right, now_ms)
+                    .total_cmp(&frecency::score(left, now_ms))
+                    .then_with(|| right.last_used_ms.cmp(&left.last_used_ms))
+            });
+            let mut recent_files = file_history
+                .into_iter()
+                .filter_map(|entry| {
+                    let path = VaultRelativePath(entry.key.into());
+                    let node = self.vault.tree.by_path(&path)?;
+                    matches!(&node.kind, VaultNodeKind::Markdown).then(|| {
+                        inkvault_core::quick_open::PathItem {
+                            file_id: node.id,
+                            kind: PathItemKind::Markdown,
+                            relative_path: node.relative_path.clone(),
+                            file_name: node.name.clone(),
+                            title: None,
+                        }
+                    })
+                })
+                .take(5)
+                .collect::<Vec<_>>();
+            // Existing schema-1 sessions predate Spotlight frecency. Fill the first launcher open
+            // from the already-persisted per-file view-state LRU, then let real frecency take over.
+            if recent_files.len() < 5 {
+                for state in self
+                    .vault
+                    .session
+                    .per_file_cursor_and_scroll_lru
+                    .iter()
+                    .rev()
+                {
+                    if recent_files
+                        .iter()
+                        .any(|item| item.relative_path == state.path)
+                    {
+                        continue;
+                    }
+                    let Some(node) = self.vault.tree.by_path(&state.path) else {
+                        continue;
+                    };
+                    if !matches!(&node.kind, VaultNodeKind::Markdown) {
+                        continue;
+                    }
+                    recent_files.push(inkvault_core::quick_open::PathItem {
+                        file_id: node.id,
+                        kind: PathItemKind::Markdown,
+                        relative_path: node.relative_path.clone(),
+                        file_name: node.name.clone(),
+                        title: None,
+                    });
+                    if recent_files.len() == 5 {
+                        break;
+                    }
+                }
+            }
+            self.search.spotlight_recent_files = recent_files;
+
+            let mut query_history = self.vault.session.spotlight_queries.clone();
+            query_history.sort_by(|left, right| {
+                frecency::score(right, now_ms)
+                    .total_cmp(&frecency::score(left, now_ms))
+                    .then_with(|| right.last_used_ms.cmp(&left.last_used_ms))
+            });
+            self.search.spotlight_recent_queries = query_history
+                .into_iter()
+                .map(|entry| entry.key)
+                .take(5)
+                .collect();
+            return;
+        }
+
+        self.search.spotlight_recent_files.clear();
+        self.search.spotlight_recent_queries.clear();
+        self.search.spotlight_commands = crate::spotlight::commands::ranked(
+            &query,
+            &self.vault.session.spotlight_commands,
+            now_ms,
+            5,
+        );
+
+        let mut paths = self
+            .vault
+            .quick_open
+            .query(&query, MAX_VISIBLE_RESULTS.saturating_mul(2));
+        let file_history = &self.vault.session.spotlight_files;
+        let mut ranked_paths = paths
+            .drain(..)
+            .enumerate()
+            .map(|(index, item)| {
+                let recent =
+                    frecency::score_for_key(file_history, item.relative_path.0.as_str(), now_ms)
+                        .min(120.0);
+                let composite = index as f32 * 1_000.0 - recent * 10.0;
+                (composite, index, item)
+            })
+            .collect::<Vec<_>>();
+        ranked_paths.sort_by(|left, right| {
+            left.0
+                .total_cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        self.search.spotlight_paths = ranked_paths
+            .into_iter()
+            .map(|(_, _, item)| item)
+            .take(12)
+            .collect();
+    }
+
+    fn enter_spotlight_scope(&mut self, item: inkvault_core::quick_open::PathItem) {
+        self.invalidate_search_dispatch();
+        self.search.spotlight_scope = Some(SpotlightScope::from_path(&item));
+        self.search.query.clear();
+        self.search.selected = 0;
+        self.search.spotlight_content.clear();
+        self.refresh_spotlight_fast();
+    }
+
+    fn leave_spotlight_scope(&mut self) {
+        self.invalidate_search_dispatch();
+        self.search.spotlight_scope = None;
+        self.search.query.clear();
+        self.search.selected = 0;
+        self.search.spotlight_content.clear();
+        self.refresh_spotlight_fast();
+    }
+
+    fn execute_spotlight_command(
+        &mut self,
+        command: SpotlightCommandMatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .vault
+            .session
+            .touch_spotlight_command(command.spec.id, unix_now_ms())
+        {
+            self.mark_session_dirty();
+        }
+        self.close_spotlight();
+        match command.spec.action {
+            SpotlightCommandAction::NewNote => self.on_new_note(&NewNote, window, cx),
+            SpotlightCommandAction::NewFolder => self.on_new_folder(&NewFolder, window, cx),
+            SpotlightCommandAction::SearchAll => self.on_search_all(&SearchAll, window, cx),
+            SpotlightCommandAction::FindInFile => self.on_find_in_file(&FindInFile, window, cx),
+            SpotlightCommandAction::SaveNote => self.on_save_note(&SaveNote, window, cx),
+            SpotlightCommandAction::ToggleSidebar => {
+                self.on_toggle_sidebar(&ToggleSidebar, window, cx)
+            }
+            SpotlightCommandAction::OpenSettings => {
+                self.on_open_settings(&OpenSettings, window, cx)
+            }
+            SpotlightCommandAction::OpenVaultManager => {
+                self.on_open_vault_manager(&OpenVaultManager, window, cx)
+            }
+        }
+    }
+
+    fn activate_search_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.search.mode {
+            SearchMode::Spotlight => {
+                let Some(item) = self.search.spotlight_item_at(self.search.selected) else {
+                    return;
+                };
+                match item {
+                    SpotlightItem::Command(command) => {
+                        self.execute_spotlight_command(command, window, cx);
+                    }
+                    SpotlightItem::Path(path) if path.kind == PathItemKind::Folder => {
+                        self.enter_spotlight_scope(path);
+                    }
+                    SpotlightItem::Path(path) => {
+                        self.search.pending_jump = None;
+                        self.close_spotlight();
+                        self.navigate_to_file(path.file_id, NavigationDisposition::CurrentTab);
+                    }
+                    SpotlightItem::Content(hit) => {
+                        let file_id = self
+                            .vault
+                            .tree
+                            .nodes
+                            .iter()
+                            .find(|node| node.relative_path.0.as_str() == hit.relative_path)
+                            .map(|node| node.id);
+                        let Some(file_id) = file_id else {
+                            return;
+                        };
+                        if self
+                            .vault
+                            .session
+                            .touch_spotlight_query(&self.search.query, unix_now_ms())
+                        {
+                            self.mark_session_dirty();
+                        }
+                        self.search.pending_jump = Some(PendingSearchJump {
+                            relative_path: hit.relative_path,
+                            terms: hit.terms,
+                        });
+                        self.close_spotlight();
+                        self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                    }
+                    SpotlightItem::RecentQuery(query) => {
+                        if self
+                            .vault
+                            .session
+                            .touch_spotlight_query(&query, unix_now_ms())
+                        {
+                            self.mark_session_dirty();
+                        }
+                        self.invalidate_search_dispatch();
+                        self.search.query = query;
+                        self.search.selected = 0;
+                        self.search.spotlight_content.clear();
+                        self.search.changed_at = Some(Instant::now());
+                        self.refresh_spotlight_fast();
+                    }
+                }
             }
             SearchMode::Global => {
                 let hit = self
@@ -3175,33 +3695,34 @@ impl WorkspaceWindow {
                     .global_results
                     .get(self.search.selected)
                     .cloned();
-                if let Some(hit) = hit {
-                    let file_id = self
-                        .vault
-                        .tree
-                        .nodes
-                        .iter()
-                        .find(|node| node.relative_path.0.as_str() == hit.relative_path)
-                        .map(|node| node.id);
-                    self.search.pending_jump = file_id.map(|_| PendingSearchJump {
-                        relative_path: hit.relative_path,
-                        terms: hit.terms,
-                    });
-                    file_id
-                } else {
+                let Some(hit) = hit else {
                     self.search.pending_jump = None;
-                    None
+                    return;
+                };
+                let file_id = self
+                    .vault
+                    .tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.relative_path.0.as_str() == hit.relative_path)
+                    .map(|node| node.id);
+                self.search.pending_jump = file_id.map(|_| PendingSearchJump {
+                    relative_path: hit.relative_path,
+                    terms: hit.terms,
+                });
+                if let Some(file_id) = file_id {
+                    if self
+                        .vault
+                        .session
+                        .touch_spotlight_query(&self.search.query, unix_now_ms())
+                    {
+                        self.mark_session_dirty();
+                    }
+                    self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                    self.search.input_focused = false;
                 }
             }
-            SearchMode::None => None,
-        };
-        if let Some(file_id) = file_id {
-            let keep_global_search = self.search.mode == SearchMode::Global;
-            self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
-            if !keep_global_search {
-                self.search.mode = SearchMode::None;
-            }
-            self.search.input_focused = false;
+            SearchMode::None => {}
         }
     }
 
@@ -3249,25 +3770,50 @@ impl WorkspaceWindow {
     }
 
     fn maybe_dispatch_search(&mut self) -> bool {
-        if self.search.mode != SearchMode::Global {
-            return false;
-        }
+        let (delay, scope) = match self.search.mode {
+            SearchMode::Global => (SEARCH_DELAY, None),
+            SearchMode::Spotlight => {
+                if self.search.query.trim().is_empty() {
+                    if !self.search.spotlight_content.is_empty() {
+                        self.search.spotlight_content.clear();
+                        return true;
+                    }
+                    return false;
+                }
+                let scope = self
+                    .search
+                    .spotlight_scope
+                    .as_ref()
+                    .map(|scope| match scope.kind {
+                        SpotlightScopeKind::File => SearchScope::File(scope.relative_path.clone()),
+                        SpotlightScopeKind::Folder => {
+                            SearchScope::Folder(scope.relative_path.clone())
+                        }
+                    });
+                (SPOTLIGHT_CONTENT_DELAY, scope)
+            }
+            SearchMode::None => return false,
+        };
         let Some(changed_at) = self.search.changed_at else {
             return false;
         };
-        if changed_at.elapsed() < SEARCH_DELAY
-            || self.search.query == self.search.last_dispatched_query
+        if changed_at.elapsed() < delay
+            || (self.search.query == self.search.last_dispatched_query
+                && scope == self.search.last_dispatched_scope)
         {
             return false;
         }
+
         self.search_worker.interrupt.interrupt();
         self.search.generation.0 = self.search.generation.0.wrapping_add(1);
         let request = SearchRequest {
             generation: self.search.generation,
             user_query: self.search.query.clone(),
+            scope: scope.clone(),
         };
         if self.search_worker.requests.try_send(request).is_ok() {
             self.search.last_dispatched_query = self.search.query.clone();
+            self.search.last_dispatched_scope = scope;
             return true;
         }
         false
@@ -3278,7 +3824,15 @@ impl WorkspaceWindow {
             SearchWorkerResult::Results { generation, hits }
                 if generation == self.search.generation =>
             {
-                self.search.global_results = hits
+                match self.search.mode {
+                    SearchMode::Global => self.search.global_results = hits,
+                    SearchMode::Spotlight => {
+                        let selected_key = self.search.spotlight_key_at(self.search.selected);
+                        self.search.spotlight_content = hits;
+                        self.search.restore_spotlight_selection(selected_key);
+                    }
+                    SearchMode::None => {}
+                }
             }
             SearchWorkerResult::InvalidQuery {
                 generation,
@@ -3287,7 +3841,12 @@ impl WorkspaceWindow {
             | SearchWorkerResult::Failed {
                 generation,
                 message,
-            } if generation == self.search.generation => self.app.status_message = Some(message),
+            } if generation == self.search.generation => {
+                if self.search.mode == SearchMode::Spotlight {
+                    self.search.spotlight_content.clear();
+                }
+                self.app.status_message = Some(message);
+            }
             SearchWorkerResult::Cancelled { .. }
             | SearchWorkerResult::Results { .. }
             | SearchWorkerResult::InvalidQuery { .. }
@@ -3602,12 +4161,7 @@ impl WorkspaceWindow {
         self.open_find_in_file(cx);
     }
 
-    fn on_open_settings(
-        &mut self,
-        _: &OpenSettings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
     }
 
@@ -3675,15 +4229,17 @@ impl WorkspaceWindow {
     }
 
     fn keystroke_attempts_edit(event: &KeyDownEvent) -> bool {
-        matches!(event.keystroke.key.as_str(), "backspace" | "delete" | "enter" | "tab")
-            || (!event.keystroke.modifiers.platform
-                && !event.keystroke.modifiers.control
-                && !event.keystroke.modifiers.alt
-                && event
-                    .keystroke
-                    .key_char
-                    .as_deref()
-                    .is_some_and(|text| !text.is_empty()))
+        matches!(
+            event.keystroke.key.as_str(),
+            "backspace" | "delete" | "enter" | "tab"
+        ) || (!event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && event
+                .keystroke
+                .key_char
+                .as_deref()
+                .is_some_and(|text| !text.is_empty()))
     }
 
     fn show_read_only_edit_notice(&mut self) {
@@ -3699,11 +4255,12 @@ impl WorkspaceWindow {
         if !self.git.history_open || self.git.history_entries.is_empty() {
             return false;
         }
-        let current_oid = self
-            .git
-            .preview_loading_oid
-            .as_deref()
-            .or_else(|| self.git.preview.as_ref().map(|preview| preview.commit_oid.as_str()));
+        let current_oid = self.git.preview_loading_oid.as_deref().or_else(|| {
+            self.git
+                .preview
+                .as_ref()
+                .map(|preview| preview.commit_oid.as_str())
+        });
         let current = current_oid.and_then(|oid| {
             self.git
                 .history_entries
@@ -4557,8 +5114,7 @@ impl WorkspaceWindow {
             .filter_map(|(id, since)| {
                 // Marked IME text is not committed user input yet. Saving it while the candidate
                 // window is still active would make a crash persist an intermediate composition.
-                (self.ime_document != Some(*id)
-                    && now.duration_since(*since) >= AUTOSAVE_DELAY)
+                (self.ime_document != Some(*id) && now.duration_since(*since) >= AUTOSAVE_DELAY)
                     .then_some(*id)
             })
             .collect::<Vec<_>>();
@@ -5302,11 +5858,14 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        self.search.mode = SearchMode::QuickOpen;
+        self.invalidate_search_dispatch();
+        self.search.mode = SearchMode::Spotlight;
         self.search.input_focused = true;
         self.search.query.clear();
+        self.search.spotlight_scope = None;
         self.search.selected = 0;
-        self.search.quick_results = self.vault.quick_open.query("", 100);
+        self.search.clear_spotlight_async_results();
+        self.refresh_spotlight_fast();
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -5320,6 +5879,7 @@ impl WorkspaceWindow {
         self.app.sidebar_visible = true;
         self.app.settings.sidebar_visible = true;
         self.persist_app_settings();
+        self.invalidate_search_dispatch();
         self.search.mode = SearchMode::Global;
         self.search.input_focused = true;
         self.search.selected = 0;
@@ -5354,7 +5914,7 @@ impl WorkspaceWindow {
     fn formatting_targets_editor(&self) -> bool {
         self.rename_edit.is_none()
             && !self.settings_open
-            && self.search.mode != SearchMode::QuickOpen
+            && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
             && !self.editor_is_read_only()
     }
@@ -5508,8 +6068,8 @@ impl WorkspaceWindow {
         let Some(plain_text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return false;
         };
-        let text = crate::rich_clipboard::markdown_from_rich_clipboard(&plain_text)
-            .unwrap_or(plain_text);
+        let text =
+            crate::rich_clipboard::markdown_from_rich_clipboard(&plain_text).unwrap_or(plain_text);
         let Some(id) = self.vault.active_document else {
             return false;
         };
@@ -6284,7 +6844,9 @@ impl WorkspaceWindow {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                            )
                             .child(icons::icon(icons::SETTINGS, 16.0, TEXT_MUTED)),
                     );
                 let git_callout = self.render_git_sidebar_callout(cx);
@@ -7066,95 +7628,102 @@ impl WorkspaceWindow {
                 self.git_history_list.reset(self.git.history_entries.len());
             }
             let entries = self.git.history_entries.clone();
-            let selected_oid = self.git.preview.as_ref().map(|preview| preview.commit_oid.clone());
+            let selected_oid = self
+                .git
+                .preview
+                .as_ref()
+                .map(|preview| preview.commit_oid.clone());
             let loading_oid = self.git.preview_loading_oid.clone();
             let settings = self.app.settings.clone();
             let weak = cx.weak_entity();
-            list(self.git_history_list.clone(), move |index, _window, _app| {
-                let entry = entries[index].clone();
-                let oid_for_preview = entry.oid.clone();
-                let oid_for_restore = entry.oid.clone();
-                let selected = selected_oid.as_deref() == Some(entry.oid.as_str());
-                let loading = loading_oid.as_deref() == Some(entry.oid.as_str());
-                let active = selected || loading;
-                let stats = if entry.binary {
-                    "binary".to_owned()
-                } else {
-                    format!("+{}  -{}", entry.added, entry.deleted)
-                };
-                let preview_weak = weak.clone();
-                let restore_weak = weak.clone();
-                div()
-                    .id(SharedString::from(format!("git-history-row-{index}")))
-                    .h(px(row_height))
-                    .mx_1()
-                    .px_2()
-                    .rounded_md()
-                    .bg(if active { BG_SELECTED } else { BG_TAB })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .on_click(move |_, _, app| {
-                        let _ = preview_weak.update(app, |this, cx| {
-                            this.request_git_preview(oid_for_preview.clone(), false, cx);
-                        });
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(rems(0.0 / 16.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(ui_text_px(&settings, 10.5))
-                            .text_color(if active { TEXT } else { TEXT_CHROME })
-                            .child(if loading {
-                                "Loading…".to_owned()
-                            } else {
-                                git_history_date_label(&entry.committed_at)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .ml_auto()
-                            .flex_none()
-                            .min_w(rems(112.0 / 16.0))
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
-                            .text_size(ui_text_px(&settings, 9.5))
-                            .text_color(TEXT_MUTED)
-                            .child(stats)
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "git-history-restore-{index}"
-                                    )))
-                                    .size(rems(26.0 / 16.0))
-                                    .flex_none()
-                                    .rounded_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(BG_SELECTED))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(move |_, _, app| {
-                                        app.stop_propagation();
-                                        let _ = restore_weak.update(app, |this, cx| {
-                                            this.request_git_preview(
-                                                oid_for_restore.clone(),
-                                                true,
-                                                cx,
-                                            );
-                                        });
-                                    })
-                                    .child(icons::icon(icons::PLAY, 14.0, LINK)),
-                            ),
-                    )
-                    .into_any_element()
-            })
+            list(
+                self.git_history_list.clone(),
+                move |index, _window, _app| {
+                    let entry = entries[index].clone();
+                    let oid_for_preview = entry.oid.clone();
+                    let oid_for_restore = entry.oid.clone();
+                    let selected = selected_oid.as_deref() == Some(entry.oid.as_str());
+                    let loading = loading_oid.as_deref() == Some(entry.oid.as_str());
+                    let active = selected || loading;
+                    let stats = if entry.binary {
+                        "binary".to_owned()
+                    } else {
+                        format!("+{}  -{}", entry.added, entry.deleted)
+                    };
+                    let preview_weak = weak.clone();
+                    let restore_weak = weak.clone();
+                    div()
+                        .id(SharedString::from(format!("git-history-row-{index}")))
+                        .h(px(row_height))
+                        .mx_1()
+                        .px_2()
+                        .rounded_md()
+                        .bg(if active { BG_SELECTED } else { BG_TAB })
+                        .cursor_pointer()
+                        .hover(|style| style.bg(BG_HOVER))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .on_click(move |_, _, app| {
+                            let _ = preview_weak.update(app, |this, cx| {
+                                this.request_git_preview(oid_for_preview.clone(), false, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rems(0.0 / 16.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(ui_text_px(&settings, 10.5))
+                                .text_color(if active { TEXT } else { TEXT_CHROME })
+                                .child(if loading {
+                                    "Loading…".to_owned()
+                                } else {
+                                    git_history_date_label(&entry.committed_at)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .ml_auto()
+                                .flex_none()
+                                .min_w(rems(112.0 / 16.0))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .text_size(ui_text_px(&settings, 9.5))
+                                .text_color(TEXT_MUTED)
+                                .child(stats)
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "git-history-restore-{index}"
+                                        )))
+                                        .size(rems(26.0 / 16.0))
+                                        .flex_none()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(BG_SELECTED))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(move |_, _, app| {
+                                            app.stop_propagation();
+                                            let _ = restore_weak.update(app, |this, cx| {
+                                                this.request_git_preview(
+                                                    oid_for_restore.clone(),
+                                                    true,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(icons::icon(icons::PLAY, 14.0, LINK)),
+                                ),
+                        )
+                        .into_any_element()
+                },
+            )
             .h(px(list_height))
             .w_full()
             .into_any_element()
@@ -7461,7 +8030,12 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_editor(&mut self, readable_width: f32, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_editor(
+        &mut self,
+        readable_width: f32,
+        indent_space_advance: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let Some(document_id) = self.vault.active_document else {
             return div()
                 .flex_1()
@@ -7541,6 +8115,7 @@ impl WorkspaceWindow {
         let minimap_snapshot = minimap_visible
             .then(|| self.minimap_snapshot.clone())
             .flatten();
+        let minimap_texture_cache = self.minimap_texture_cache.clone();
         let (minimap_viewport_start, minimap_viewport_end) = if minimap_visible {
             self.minimap_viewport_ratios(&map)
         } else {
@@ -7594,6 +8169,7 @@ impl WorkspaceWindow {
                 editor_font_size,
                 editor_font_family.clone(),
                 ui_zoom,
+                indent_space_advance,
                 readable_width,
                 weak.clone(),
             );
@@ -7627,8 +8203,9 @@ impl WorkspaceWindow {
             }
 
             let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
-            let pointer_visible_offset =
-                text_layout.as_ref().map_or(0, |pending| pending.visible_offset);
+            let pointer_visible_offset = text_layout
+                .as_ref()
+                .map_or(0, |pending| pending.visible_offset);
             let down_block = block.clone();
             let down_task_marker = block.task_marker.clone();
             let down_layout = pointer_layout.clone();
@@ -7755,6 +8332,7 @@ impl WorkspaceWindow {
                         snapshot,
                         minimap_viewport_start,
                         minimap_viewport_end,
+                        minimap_texture_cache.clone(),
                     ))
                 })
         });
@@ -8181,42 +8759,246 @@ impl WorkspaceWindow {
             )
     }
 
-    fn render_quick_open(&self) -> gpui::Div {
-        if self.search.mode != SearchMode::QuickOpen {
+    fn render_spotlight_row(
+        &self,
+        index: usize,
+        title: String,
+        detail: String,
+        trailing: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selected = index == self.search.selected;
+        let mut row = div()
+            .id(("spotlight-row", index))
+            .min_h(rems(46.0 / 16.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .hover(|style| style.bg(BG_HOVER))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.search.selected = index;
+                this.activate_search_selection(window, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .min_w(rems(0.0 / 16.0))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(ui_text_px(&self.app.settings, 12.5))
+                            .text_color(TEXT)
+                            .child(title),
+                    )
+                    .when(!detail.is_empty(), |column| {
+                        column.child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(ui_text_px(&self.app.settings, 10.5))
+                                .text_color(TEXT_MUTED)
+                                .child(detail),
+                        )
+                    }),
+            )
+            .when(!trailing.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(ui_text_px(&self.app.settings, 10.0))
+                        .text_color(TEXT_MUTED)
+                        .child(trailing),
+                )
+            });
+        if selected {
+            row = row.bg(BG_SELECTED);
+        }
+        row
+    }
+
+    fn render_spotlight_section_header(&self, label: String) -> gpui::Div {
+        div()
+            .h(rems(26.0 / 16.0))
+            .px_3()
+            .pt_2()
+            .text_size(ui_text_px(&self.app.settings, 9.5))
+            .text_color(TEXT_MUTED)
+            .child(label)
+    }
+
+    fn render_spotlight(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        if self.search.mode != SearchMode::Spotlight {
             return div();
         }
+
+        let scope = self.search.spotlight_scope.clone();
+        let query = self.search.query.clone();
+        let commands = self.search.spotlight_commands.clone();
+        let paths = self.search.spotlight_paths.clone();
+        let content = self.search.spotlight_content.clone();
+        let recent_files = self.search.spotlight_recent_files.clone();
+        let recent_queries = self.search.spotlight_recent_queries.clone();
+        let mut flat_index = 0usize;
         let mut results = div()
-            .id("quick-open-results")
-            .max_h(rems(480.0 / 16.0))
-            .overflow_y_scroll();
-        for (index, item) in self
-            .search
-            .quick_results
-            .iter()
-            .take(MAX_VISIBLE_RESULTS)
-            .enumerate()
-        {
-            let selected = index == self.search.selected;
-            let mut row = div()
-                .h(rems(38.0 / 16.0))
-                .px_3()
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(ui_text_px(&self.app.settings, 12.5))
-                .text_color(TEXT)
-                .child(item.file_name.clone())
-                .child(
-                    div()
-                        .text_color(TEXT_MUTED)
-                        .text_size(ui_text_px(&self.app.settings, 10.5))
-                        .child(item.relative_path.0.to_string()),
-                );
-            if selected {
-                row = row.bg(BG_SELECTED);
+            .id("spotlight-results")
+            .max_h(rems(520.0 / 16.0))
+            .overflow_y_scroll()
+            .p_2();
+
+        if let Some(scope) = scope.as_ref() {
+            results = results.child(
+                self.render_spotlight_section_header(format!("CONTENT IN {}", scope.display_name)),
+            );
+            for hit in content.iter().take(MAX_VISIBLE_RESULTS) {
+                let detail = single_line_snippet(&hit.snippet);
+                results = results.child(self.render_spotlight_row(
+                    flat_index,
+                    result_file_name(&hit.relative_path).to_owned(),
+                    detail,
+                    hit.relative_path.clone(),
+                    cx,
+                ));
+                flat_index += 1;
             }
-            results = results.child(row);
+            if content.is_empty() && !query.trim().is_empty() {
+                results = results.child(
+                    div()
+                        .px_3()
+                        .py_4()
+                        .text_size(ui_text_px(&self.app.settings, 11.0))
+                        .text_color(TEXT_MUTED)
+                        .child("Searching indexed content…"),
+                );
+            }
+        } else if query.trim().is_empty() {
+            if !recent_files.is_empty() {
+                results =
+                    results.child(self.render_spotlight_section_header("RECENT FILES".into()));
+                for item in recent_files.iter().take(5) {
+                    results = results.child(self.render_spotlight_row(
+                        flat_index,
+                        item.file_name.clone(),
+                        item.relative_path.0.to_string(),
+                        "Tab: search in file".into(),
+                        cx,
+                    ));
+                    flat_index += 1;
+                }
+            }
+            if !recent_queries.is_empty() {
+                results =
+                    results.child(self.render_spotlight_section_header("RECENT SEARCHES".into()));
+                for recent in recent_queries.iter().take(5) {
+                    results = results.child(self.render_spotlight_row(
+                        flat_index,
+                        recent.clone(),
+                        "Repeat indexed search".into(),
+                        String::new(),
+                        cx,
+                    ));
+                    flat_index += 1;
+                }
+            }
+            if recent_files.is_empty() && recent_queries.is_empty() {
+                results = results.child(
+                    div()
+                        .px_3()
+                        .py_5()
+                        .text_size(ui_text_px(&self.app.settings, 11.5))
+                        .text_color(TEXT_MUTED)
+                        .child("Type to search commands, files, folders, and note content"),
+                );
+            }
+        } else {
+            if !commands.is_empty() {
+                results = results.child(self.render_spotlight_section_header("COMMANDS".into()));
+                for (command_index, command) in commands.iter().take(5).enumerate() {
+                    let numeric = format!("Cmd/Ctrl+{}", command_index + 1);
+                    let trailing = if command.spec.shortcut.is_empty() {
+                        numeric
+                    } else {
+                        format!("{}  ·  {}", numeric, command.spec.shortcut)
+                    };
+                    results = results.child(self.render_spotlight_row(
+                        flat_index,
+                        command.spec.title.into(),
+                        command.spec.keywords.into(),
+                        trailing,
+                        cx,
+                    ));
+                    flat_index += 1;
+                }
+            }
+            if !paths.is_empty() {
+                results =
+                    results.child(self.render_spotlight_section_header("FILES & FOLDERS".into()));
+                for item in paths.iter().take(12) {
+                    let scope_hint = match item.kind {
+                        PathItemKind::Markdown => "Tab: search in file",
+                        PathItemKind::Folder => "Tab: search in folder",
+                    };
+                    results = results.child(self.render_spotlight_row(
+                        flat_index,
+                        item.file_name.clone(),
+                        item.relative_path.0.to_string(),
+                        scope_hint.into(),
+                        cx,
+                    ));
+                    flat_index += 1;
+                }
+            }
+            results = results.child(self.render_spotlight_section_header("CONTENT".into()));
+            if content.is_empty() {
+                results = results.child(
+                    div()
+                        .px_3()
+                        .py_3()
+                        .text_size(ui_text_px(&self.app.settings, 10.5))
+                        .text_color(TEXT_MUTED)
+                        .child("Indexed content results stream in after the fast matches"),
+                );
+            } else {
+                for hit in content.iter().take(12) {
+                    results = results.child(self.render_spotlight_row(
+                        flat_index,
+                        result_file_name(&hit.relative_path).to_owned(),
+                        single_line_snippet(&hit.snippet),
+                        hit.relative_path.clone(),
+                        cx,
+                    ));
+                    flat_index += 1;
+                }
+            }
         }
+
+        let scope_badge = scope.as_ref().map(|scope| {
+            let kind = match scope.kind {
+                SpotlightScopeKind::File => "FILE",
+                SpotlightScopeKind::Folder => "FOLDER",
+            };
+            format!("{kind} {} ›", scope.display_name)
+        });
+        let prompt = if query.is_empty() {
+            if scope.is_some() {
+                "Search indexed content…".to_owned()
+            } else {
+                "Search commands, files, folders, and content…".to_owned()
+            }
+        } else {
+            query.clone()
+        };
+        let prompt_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
+
         div()
             .absolute()
             .top(rems(0.0 / 16.0))
@@ -8230,7 +9012,7 @@ impl WorkspaceWindow {
             .flex()
             .justify_center()
             .items_start()
-            .pt(rems(72.0 / 16.0))
+            .pt(rems(58.0 / 16.0))
             .child(
                 div()
                     .w(rems(MODAL_WIDTH / 16.0))
@@ -8243,21 +9025,56 @@ impl WorkspaceWindow {
                     .overflow_hidden()
                     .child(
                         div()
-                            .h(rems(48.0 / 16.0))
+                            .min_h(rems(54.0 / 16.0))
                             .px_4()
                             .flex()
                             .items_center()
+                            .gap_2()
                             .border_b_1()
                             .border_color(BORDER)
-                            .text_size(ui_text_px(&self.app.settings, 14.0))
-                            .text_color(TEXT)
-                            .child(format!(
-                                "› {}{}",
-                                self.search.query,
-                                if self.caret_visible { "▏" } else { " " }
-                            )),
+                            .when_some(scope_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .rounded_md()
+                                        .bg(BG_SELECTED)
+                                        .px_2()
+                                        .py_1()
+                                        .text_size(ui_text_px(&self.app.settings, 9.5))
+                                        .text_color(TEXT_MUTED)
+                                        .child(badge),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w(rems(0.0 / 16.0))
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(ui_text_px(&self.app.settings, 14.0))
+                                    .text_color(prompt_color)
+                                    .child(format!(
+                                        "{}{}",
+                                        prompt,
+                                        if self.caret_visible { "▏" } else { " " }
+                                    )),
+                            ),
                     )
-                    .child(results),
+                    .child(results)
+                    .child(
+                        div()
+                            .h(rems(28.0 / 16.0))
+                            .px_3()
+                            .border_t_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(ui_text_px(&self.app.settings, 9.5))
+                            .text_color(TEXT_MUTED)
+                            .child("↑↓ select   Enter open   Tab narrow")
+                            .child("Esc back / close"),
+                    ),
             )
     }
 
@@ -9869,9 +10686,17 @@ impl Render for WorkspaceWindow {
             .ch_advance(editor_font_id, px(editor_font_size))
             .map(f32::from)
             .unwrap_or(editor_font_size * EDITOR_FALLBACK_CH_EM);
-        let editor = self.render_editor(readable_content_width(ch_advance), cx);
+        // Indentation is defined in literal source spaces, not CSS-style `ch` cells. In a
+        // proportional editor font the advance of `0` (the `ch` metric) can be close to twice the
+        // advance of a space, which made a four-space guide land around the eighth source column.
+        let space_advance = window
+            .text_system()
+            .advance(editor_font_id, px(editor_font_size), ' ')
+            .map(|advance| f32::from(advance.width))
+            .unwrap_or(ch_advance);
+        let editor = self.render_editor(readable_content_width(ch_advance), space_advance, cx);
         let status = self.render_status();
-        let quick_open = self.render_quick_open();
+        let quick_open = self.render_spotlight(cx);
         let notice = self.render_notice();
         let vault_switcher = self.render_vault_switcher(cx);
         let context_menu = self.render_context_menu(cx);
@@ -9991,6 +10816,7 @@ fn render_editor_block(
     editor_font_size: f32,
     editor_font_family: String,
     ui_zoom: f32,
+    indent_space_advance: f32,
     readable_width: f32,
     weak: gpui::WeakEntity<WorkspaceWindow>,
 ) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
@@ -10294,10 +11120,10 @@ fn render_editor_block(
         _ => 0.0,
     };
 
-    let guide_step = editor_block::font_px(style)
-        * font_scale
-        * EDITOR_FALLBACK_CH_EM
-        * 4.0;
+    // Indent markers are source-column geometry: one level is exactly four literal source spaces.
+    // Use GPUI's measured advance for the space glyph from the editor font. `ch` is the advance of
+    // `0`, which is materially wider in proportional fonts and was the actual 2x offset bug.
+    let guide_step = editor_block::indent_guide_step(indent_space_advance);
     let mut guide_layer = div()
         .absolute()
         .top(rems(0.0 / 16.0))
@@ -10311,7 +11137,7 @@ fn render_editor_block(
                 .left(px(guide_step * (level + 1) as f32 - 1.0))
                 .top(rems(2.0 / 16.0))
                 .h(px(
-                    (editor_block::line_height_px(style) * font_scale - 4.0).max(1.0),
+                    (editor_block::line_height_px(style) * font_scale - 4.0).max(1.0)
                 ))
                 .w(px(1.0))
                 .bg(BORDER),
@@ -10485,28 +11311,13 @@ fn code_block_rounding(map: &DisplayMap, index: usize) -> (bool, bool) {
     (round_top, round_bottom)
 }
 
-fn block_has_visible_content(block: &VisualBlock) -> bool {
-    block.runs.iter().any(|run| match run {
-        inkvault_core::display_map::VisualRun::Text { text, .. } => !text.is_empty(),
-        inkvault_core::display_map::VisualRun::Replacement { label, .. } => !label.is_empty(),
-        inkvault_core::display_map::VisualRun::Hidden { .. } => false,
-    })
-}
-
 fn code_block_copy_text(map: &DisplayMap, source: &str, index: usize) -> Option<String> {
     let block = map.blocks.get(index)?;
+    // The opening fence row always owns the code-block chrome, even while the literal fence
+    // markers are hidden. Keeping language/COPY on one structural row prevents duplicate headers
+    // when the first body row is visible underneath the persistent rounded opening surface.
     let opening_index = match block.code_block {
         Some(CodeBlockPart::OpeningFence) => index,
-        Some(CodeBlockPart::Body) if index > 0 => {
-            let previous = map.blocks.get(index - 1)?;
-            if previous.code_block == Some(CodeBlockPart::OpeningFence)
-                && !block_has_visible_content(previous)
-            {
-                index - 1
-            } else {
-                return None;
-            }
-        }
         _ => return None,
     };
     let opening = map.blocks.get(opening_index)?;
@@ -10566,10 +11377,7 @@ fn editor_source_offset_from_utf16(
     prefer_after: bool,
 ) -> Option<SourceOffset> {
     let mapper = CoordinateMapper::new(editor);
-    let total = mapper
-        .source_to_utf16(SourceOffset(editor.len()))
-        .ok()?
-        .0;
+    let total = mapper.source_to_utf16(SourceOffset(editor.len())).ok()?.0;
     if utf16 > total {
         return None;
     }
@@ -10816,13 +11624,23 @@ mod tests {
     }
 
     #[test]
+    fn code_block_header_controls_are_owned_only_by_opening_fence() {
+        let source = "```shell\ncommand\n```";
+        let map = inkvault_core::display_map::build_display_map(source, Revision(1), usize::MAX);
+
+        assert_eq!(
+            code_block_copy_text(&map, source, 0).as_deref(),
+            Some("command")
+        );
+        assert_eq!(code_block_copy_text(&map, source, 1), None);
+        assert_eq!(code_block_copy_text(&map, source, 2), None);
+    }
+
+    #[test]
     fn code_block_rounding_is_stable_when_fence_markers_toggle() {
         let source = "```shell\ncommand\n```";
-        let inactive = inkvault_core::display_map::build_display_map(
-            source,
-            Revision(1),
-            usize::MAX,
-        );
+        let inactive =
+            inkvault_core::display_map::build_display_map(source, Revision(1), usize::MAX);
         let focused = inkvault_core::display_map::build_display_map(source, Revision(1), 1);
 
         let inactive_rounding = (0..inactive.blocks.len())
@@ -10833,6 +11651,9 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(inactive_rounding, focused_rounding);
-        assert_eq!(inactive_rounding, vec![(true, false), (false, false), (false, true)]);
+        assert_eq!(
+            inactive_rounding,
+            vec![(true, false), (false, false), (false, true)]
+        );
     }
 }

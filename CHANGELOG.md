@@ -1,5 +1,16 @@
 # Changelog
 
+## Iteration 12 — image-backed minimap, sectioned Spotlight and field-test layout fixes — 2026-09-05
+
+- Fixed the fenced-code field-test regression where language/COPY chrome could appear on both the structural header and a code body row. The opening fence is now the single chrome owner; body/closing rows never render the controls, while focused/unfocused block geometry remains identical.
+- Corrected editor indentation-guide placement against the actual editor-font **space** glyph advance. GPUI `ch` is based on the `0` glyph, so using it for source indentation in proportional fonts could place a four-space guide near the eighth visual space. Readable width still intentionally uses `ch`; guide geometry now uses `TextSystem::advance(..., ' ') × 4`.
+- Replaced the minimap's per-segment GPUI primitive paint path with a bounded BGRA rasterizer plus one revision/device-size-keyed `RenderImage`. Normal frames issue one `paint_image`; the viewport thumb is a separate one-quad overlay and scrolling does not rebuild/upload minimap content. The old per-row segment cap was removed so whitespace/word texture better reflects the source.
+- Evolved `Cmd/Ctrl+P` from path-only Quick Open into the deterministic Spotlight shell from ADR-0004: sectioned command/path/content results, up to five numeric command shortcuts, files and folders through the existing Nucleo matcher, and late indexed content through the existing generation-guarded SQLite FTS worker.
+- Added stable result identities so late content publication does not move a user's current selection. `Tab` narrows a selected file/folder to exact-file or escaped folder-prefix FTS, with an explicit breadcrumb and `Esc`/empty-Backspace scope exit.
+- Added bounded persisted frecency for files, commands and search queries through the existing one-second coalesced atomic session writer. Empty Spotlight shows frecency-ranked recents; pre-Spotlight sessions bootstrap recent files from the already-persisted file view-state LRU. Rename reconciliation rewrites file-history paths.
+- Bundled the supplied minimap/Spotlight research, added `docs/architecture/inkvault-spotlight-minimap-iteration-12.md`, and recorded the handbook boundary change in ADR-0004. The LLM/OpenRouter agent, warm-summary memory, dedicated Spotlight `InputHandler`, and optional character-pattern minimap atlas are explicitly deferred rather than added as placeholders.
+- Source audit passes 303 checks before final packaging. Native Rust/GPUI fmt/clippy/test/build and macOS frame-time/IME verification remain not-run in this sandbox because the Rust toolchain and target GUI runtime are unavailable.
+
 ## Iteration 11 — shaped caret/IME bridge, Git-history alignment and restorable selection — 2026-09-05
 
 - Field-test follow-up: keyboard caret navigation now keeps the exact shaped caret inside the `ListState` viewport. Up/Down across soft-wrapped visual rows uses the paint-ready `TextLayout` y coordinate and scrolls only the required pixel delta; Left/Right logical-line crossings use the same reveal path, with virtual-item reveal as the off-cache fallback. The scroll-to-top state also recognizes a non-zero intra-item offset instead of assuming `item_ix == 0` means the viewport is at the document top.

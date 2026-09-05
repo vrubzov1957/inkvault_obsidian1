@@ -197,7 +197,10 @@ fn vertical_line_movement_preserves_preferred_grapheme_column() {
     editor
         .move_vertical_line(true, Some(column), false)
         .expect("down to long line");
-    assert_eq!(editor.cursor_offset(), SourceOffset("abcdef\nxy\nuvwxy".len()));
+    assert_eq!(
+        editor.cursor_offset(),
+        SourceOffset("abcdef\nxy\nuvwxy".len())
+    );
 }
 
 #[test]
@@ -230,7 +233,10 @@ fn ime_composition_updates_form_one_undo_transaction() {
     assert_eq!(editor.source(), "Aé");
     assert!(editor.undo());
     assert_eq!(editor.source(), "A");
-    assert!(!editor.undo(), "composition must create exactly one undo group");
+    assert!(
+        !editor.undo(),
+        "composition must create exactly one undo group"
+    );
 }
 
 #[test]
@@ -245,10 +251,7 @@ fn japanese_ime_composition_replaces_marked_text_without_splitting_utf8() {
         .replace_composing(insertion..insertion, "に")
         .expect("kana marked text");
     editor
-        .replace_and_finish_composition(
-            first.new_range.start.0..first.new_range.end.0,
-            "日本",
-        )
+        .replace_and_finish_composition(first.new_range.start.0..first.new_range.end.0, "日本")
         .expect("converted marked text");
 
     assert_eq!(editor.source(), "前日本後");
@@ -266,6 +269,9 @@ fn rejected_ime_range_does_not_consume_redo_or_start_composition() {
     assert_eq!(editor.source(), "a");
 
     assert!(editor.replace_composing(99..99, "x").is_err());
-    assert!(editor.redo(), "invalid IME callbacks must not clear redo state");
+    assert!(
+        editor.redo(),
+        "invalid IME callbacks must not clear redo state"
+    );
     assert_eq!(editor.source(), "ab");
 }

@@ -12,6 +12,7 @@ mod models;
 mod platform;
 mod rich_clipboard;
 mod search_highlight;
+mod spotlight;
 mod ui;
 
 use bootstrap::LaunchOptions;

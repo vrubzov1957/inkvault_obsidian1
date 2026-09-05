@@ -2915,6 +2915,7 @@ dependencies = [
  "async-channel 2.5.0",
  "directories",
  "gpui",
+ "image",
  "inkvault-core",
  "inkvault-search-index",
  "regex",

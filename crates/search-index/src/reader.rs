@@ -63,22 +63,23 @@ fn worker_loop(
             request = newer;
         }
         let generation = request.generation;
-        let result = match database.search(generation, &request.user_query) {
-            Ok(hits) => SearchWorkerResult::Results { generation, hits },
-            Err(SearchError::QueryTooLong) => SearchWorkerResult::InvalidQuery {
-                generation,
-                message: "Search is limited to 512 UTF-8 bytes".into(),
-            },
-            Err(SearchError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
-                if error.code == rusqlite::ErrorCode::OperationInterrupted =>
-            {
-                SearchWorkerResult::Cancelled { generation }
-            }
-            Err(error) => SearchWorkerResult::Failed {
-                generation,
-                message: error.to_string(),
-            },
-        };
+        let result =
+            match database.search_scoped(generation, &request.user_query, request.scope.as_ref()) {
+                Ok(hits) => SearchWorkerResult::Results { generation, hits },
+                Err(SearchError::QueryTooLong) => SearchWorkerResult::InvalidQuery {
+                    generation,
+                    message: "Search is limited to 512 UTF-8 bytes".into(),
+                },
+                Err(SearchError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                    if error.code == rusqlite::ErrorCode::OperationInterrupted =>
+                {
+                    SearchWorkerResult::Cancelled { generation }
+                }
+                Err(error) => SearchWorkerResult::Failed {
+                    generation,
+                    message: error.to_string(),
+                },
+            };
         let _ = tx.send_blocking(result);
     }
 }

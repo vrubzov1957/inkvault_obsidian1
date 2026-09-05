@@ -9,6 +9,7 @@ use std::{
 };
 
 pub const RECENT_FILE_VIEW_LIMIT: usize = 200;
+pub const SPOTLIGHT_FRECENCY_LIMIT: usize = 200;
 pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 280.0;
@@ -178,6 +179,13 @@ pub struct SessionTab {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrecencyEntry {
+    pub key: String,
+    pub hits: u32,
+    pub last_used_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCursorScrollState {
     pub path: VaultRelativePath,
     pub cursor_offset: usize,
@@ -200,6 +208,10 @@ pub struct VaultSession {
     pub active_tab_index: Option<usize>,
     pub tree_sort: TreeSortMode,
     pub per_file_cursor_and_scroll_lru: Vec<FileCursorScrollState>,
+    /// Derived launcher history. These live in the app-support session cache, never in vault Markdown.
+    pub spotlight_files: Vec<FrecencyEntry>,
+    pub spotlight_commands: Vec<FrecencyEntry>,
+    pub spotlight_queries: Vec<FrecencyEntry>,
     #[serde(skip)]
     persistence_blocked: bool,
 }
@@ -215,6 +227,9 @@ impl Default for VaultSession {
             active_tab_index: None,
             tree_sort: TreeSortMode::default(),
             per_file_cursor_and_scroll_lru: Vec::new(),
+            spotlight_files: Vec::new(),
+            spotlight_commands: Vec::new(),
+            spotlight_queries: Vec::new(),
             persistence_blocked: false,
         }
     }
@@ -241,14 +256,11 @@ impl VaultSession {
         selection_anchor_offset: Option<usize>,
         top_line: usize,
     ) -> bool {
-        if self
-            .file_view_state(&path)
-            .is_some_and(|state| {
-                state.cursor_offset == cursor_offset
-                    && state.selection_anchor_offset == selection_anchor_offset
-                    && state.top_line == top_line
-            })
-        {
+        if self.file_view_state(&path).is_some_and(|state| {
+            state.cursor_offset == cursor_offset
+                && state.selection_anchor_offset == selection_anchor_offset
+                && state.top_line == top_line
+        }) {
             return false;
         }
 
@@ -266,6 +278,22 @@ impl VaultSession {
             self.per_file_cursor_and_scroll_lru.drain(0..extra);
         }
         true
+    }
+
+    pub fn touch_spotlight_file(&mut self, path: &VaultRelativePath, now_ms: i64) -> bool {
+        touch_frecency(&mut self.spotlight_files, path.0.as_str(), now_ms)
+    }
+
+    pub fn touch_spotlight_command(&mut self, command_id: &str, now_ms: i64) -> bool {
+        touch_frecency(&mut self.spotlight_commands, command_id, now_ms)
+    }
+
+    pub fn touch_spotlight_query(&mut self, query: &str, now_ms: i64) -> bool {
+        let query = query.trim();
+        if query.is_empty() {
+            return false;
+        }
+        touch_frecency(&mut self.spotlight_queries, query, now_ms)
     }
 
     pub fn rewrite_path_prefix(&mut self, from: &VaultRelativePath, to: &VaultRelativePath) {
@@ -290,7 +318,33 @@ impl VaultSession {
         for state in &mut self.per_file_cursor_and_scroll_lru {
             rewrite_path(&mut state.path, from, to);
         }
+        for entry in &mut self.spotlight_files {
+            let mut path = VaultRelativePath(entry.key.as_str().into());
+            rewrite_path(&mut path, from, to);
+            entry.key = path.0.to_string();
+        }
     }
+}
+
+fn touch_frecency(entries: &mut Vec<FrecencyEntry>, key: &str, now_ms: i64) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let hits = entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .map_or(1, |entry| entry.hits.saturating_add(1));
+    entries.retain(|entry| entry.key != key);
+    entries.push(FrecencyEntry {
+        key: key.to_owned(),
+        hits,
+        last_used_ms: now_ms,
+    });
+    if entries.len() > SPOTLIGHT_FRECENCY_LIMIT {
+        let extra = entries.len() - SPOTLIGHT_FRECENCY_LIMIT;
+        entries.drain(0..extra);
+    }
+    true
 }
 
 fn rewrite_path(path: &mut VaultRelativePath, from: &VaultRelativePath, to: &VaultRelativePath) {
@@ -407,7 +461,9 @@ mod tests {
           ]
         }"#;
         let session: VaultSession = serde_json::from_str(json).expect("legacy session parse");
-        let state = session.file_view_state(&path("note.md")).expect("view state");
+        let state = session
+            .file_view_state(&path("note.md"))
+            .expect("view state");
         assert_eq!(state.cursor_offset, 9);
         assert_eq!(state.selection_anchor_offset, None);
         assert_eq!(state.top_line, 4);
@@ -488,6 +544,36 @@ mod tests {
             fs::read(temp.path().join("session.json")).expect("future session remains"),
             original
         );
+    }
+
+    #[test]
+    fn spotlight_frecency_is_bounded_and_increments_without_duplicate_keys() {
+        let mut session = VaultSession::default();
+        let note = path("note.md");
+        assert!(session.touch_spotlight_file(&note, 10));
+        assert!(session.touch_spotlight_file(&note, 20));
+        assert_eq!(session.spotlight_files.len(), 1);
+        assert_eq!(session.spotlight_files[0].hits, 2);
+        assert_eq!(session.spotlight_files[0].last_used_ms, 20);
+
+        for index in 0..(SPOTLIGHT_FRECENCY_LIMIT + 8) {
+            session.touch_spotlight_query(&format!("query-{index}"), index as i64);
+        }
+        assert_eq!(session.spotlight_queries.len(), SPOTLIGHT_FRECENCY_LIMIT);
+        assert!(
+            session
+                .spotlight_queries
+                .iter()
+                .all(|entry| entry.key != "query-0")
+        );
+    }
+
+    #[test]
+    fn rename_rewrites_spotlight_file_history_with_other_session_paths() {
+        let mut session = VaultSession::default();
+        session.touch_spotlight_file(&path("docs/a.md"), 1);
+        session.rewrite_path_prefix(&path("docs"), &path("archive"));
+        assert_eq!(session.spotlight_files[0].key, "archive/a.md");
     }
 
     #[test]

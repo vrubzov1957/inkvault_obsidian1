@@ -153,7 +153,6 @@ fn push_bucket(
     });
 }
 
-const MAX_SEGMENTS_PER_ROW: usize = 24;
 const TAB_COLUMNS: usize = 4;
 
 fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Arc<[MinimapSegment]>, u8) {
@@ -180,11 +179,9 @@ fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Arc<[MinimapS
         (MinimapSegmentKind::Text, 2)
     };
 
-    // VS Code's character minimap keeps the gaps between tokens. Painting one full bar per
-    // source line (our iteration-8 implementation) erased that texture and made most lines look
-    // identical. Keep a bounded set of non-whitespace runs instead. This remains source-derived,
-    // allocation-bounded and independent of GPUI text shaping while preserving indentation and
-    // word/punctuation gaps closely enough to make document structure recognizable.
+    // Preserve every non-whitespace run up to the configured source-column budget. Raster paint
+    // no longer creates a GPUI primitive per segment, so an artificial segment-count cap would
+    // discard real document texture without buying any frame-time savings.
     let max_columns = usize::from(max_columns);
     let mut segments = Vec::with_capacity(8);
     let mut column = 0usize;
@@ -195,7 +192,7 @@ fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Arc<[MinimapS
             let Some(start) = run_start.take() else {
                 return;
             };
-            if start >= max_columns || segments.len() >= MAX_SEGMENTS_PER_ROW {
+            if start >= max_columns {
                 return;
             }
             let end = end.min(max_columns).max(start.saturating_add(1));
@@ -207,7 +204,7 @@ fn classify_line(line: &str, in_fence: bool, max_columns: u16) -> (Arc<[MinimapS
         };
 
     for ch in line.chars() {
-        if column >= max_columns || segments.len() >= MAX_SEGMENTS_PER_ROW {
+        if column >= max_columns {
             break;
         }
         if ch == '\t' {

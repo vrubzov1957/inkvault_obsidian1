@@ -248,7 +248,8 @@ impl EditorAdapter {
             }
             target = next;
         }
-        self.cursor.set_offset(target.min(target_end), modify, false);
+        self.cursor
+            .set_offset(target.min(target_end), modify, false);
         Ok(column)
     }
 

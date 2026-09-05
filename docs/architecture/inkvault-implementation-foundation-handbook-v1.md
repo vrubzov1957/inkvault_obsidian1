@@ -1911,6 +1911,8 @@ If the buffer changed during save, flush the latest dirty revision before user-i
 
 Quick Open is navigation, not full-text search.
 
+> **Superseded for `Cmd/Ctrl+P` by ADR-0004 (Iteration 12):** the compatibility action `nav.quick_open` now opens a sectioned Spotlight that combines commands, Nucleo path results, and generation-guarded hits from the existing FTS worker. The persistent global-search sidebar remains separate and no second body-search engine is introduced.
+
 ## 14.1. Model
 
 ```rust
@@ -2612,6 +2614,8 @@ There is no separate preview pane.
 `Cmd/Ctrl+Shift+F` focuses a persistent sidebar search mode. Input uses 75 ms debounce. Results show path/title + snippet. Selecting a result opens the note and resolves the match against the current source snapshot. `Esc` returns focus to the editor without destroying the current query.
 
 Quick Open and global FTS remain visibly separate affordances; the product does not create one overloaded search box with hidden modes.
+
+> **ADR-0004 update:** `Cmd/Ctrl+P` is now an explicit sectioned Spotlight surface (commands / paths / indexed content) with a visible breadcrumb when narrowed by `Tab`; `Cmd/Ctrl+Shift+F` remains the persistent global-search sidebar. This paragraph is retained as historical foundation rationale, but its path-only restriction is superseded by ADR-0004.
 
 ## 19.8. Conflict UI
 

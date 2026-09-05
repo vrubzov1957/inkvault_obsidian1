@@ -37,10 +37,17 @@ pub enum IndexCommand {
     Shutdown,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchScope {
+    File(String),
+    Folder(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchRequest {
     pub generation: QueryGeneration,
     pub user_query: String,
+    pub scope: Option<SearchScope>,
 }
 
 #[derive(Clone, Debug)]

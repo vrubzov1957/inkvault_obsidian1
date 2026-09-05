@@ -1,3 +1,64 @@
+# Iteration 12 verification
+
+Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`, with ADR-0004 superseding path-only `Cmd/Ctrl+P` behavior. Iteration baseline is the corrected Iteration 11 result. Supplied research is retained verbatim as `docs/architecture/inkvault-minimap-research-v2.md` and `docs/architecture/inkvault-spotlight-research-v1.md`; applied decisions are summarized in `docs/architecture/inkvault-spotlight-minimap-iteration-12.md`.
+
+Iteration 12 remains **PARTIAL** until the artifact is built and exercised on macOS. This sandbox has no `cargo`, `rustc`, `rustfmt`, `just`, or `cargo-deny`, and is not a GPUI target GUI runtime.
+
+## Required sandbox checks
+
+```bash
+bash -n scripts/source-audit.sh
+./scripts/source-audit.sh
+
+# Compare foundation pins/lock against Iteration 11 baseline.
+cmp Cargo.toml <iteration-11>/Cargo.toml
+cmp Cargo.lock <iteration-11>/Cargo.lock
+cmp rust-toolchain.toml <iteration-11>/rust-toolchain.toml
+cmp Justfile <iteration-11>/Justfile
+cmp deny.toml <iteration-11>/deny.toml
+```
+
+Current result: source audit `PASS=303 FAIL=0`; all five root foundation files above are byte-identical to Iteration 11. `crates/app/Cargo.toml` intentionally adds `image.workspace = true`; `image` was already a workspace dependency and already present in the committed lockfile graph.
+
+## Required native compiler/test run
+
+```bash
+rustup show
+cargo metadata --format-version 1 --locked
+cargo tree -d --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+./scripts/source-audit.sh
+cargo build --workspace --release --locked
+RUST_BACKTRACE=1 cargo run -p inkvault-app --locked -- /absolute/path/to/disposable-vault
+just check
+just package-macos
+```
+
+## Interactive Iteration 12 smoke
+
+1. Open a fenced code block and move focus in/out. The surface/spacing/corners must remain stable and exactly one language/COPY control group must exist, on the opening/header surface.
+2. Use a proportional editor font and source lines indented by 4, 8 and 12 literal spaces. Guides must align to 4/8/12 actual space advances, not `ch`/zero-glyph columns; soft-wrapped continuation rows still must not invent guides.
+3. Enable the minimap on a long note, then continuously scroll/drag the editor viewport without editing. Base minimap pixels must remain stable while only the viewport thumb moves; use Instruments/Metal capture if available to verify no per-scroll texture rebuild/upload.
+4. Edit repeatedly in the long note. The previous minimap remains usable until the coalesced snapshot arrives; accepted revisions update the texture without the old thousands-of-quads frame cost. Resize the window and move between normal/Retina DPI if possible; the texture must refresh to the new device-pixel size.
+5. Verify minimap whitespace/word texture resembles the source structure better than the old solid-run approximation. Character-level bitmap fidelity is intentionally not an acceptance criterion yet.
+6. Press `Cmd+P` with empty input: recent files should appear immediately; on an upgraded Iteration 11 session, recent files should bootstrap from existing per-file view-state history even before Spotlight frecency has accumulated.
+7. Type a query matching commands and paths. Up to five commands appear first, followed by files/folders; indexed content arrives later without resetting an already moved selection.
+8. Use `Cmd+1`…`Cmd+5` on displayed top commands and verify the existing native command handler executes. Plain `1`…`5` without the platform modifier must remain query text.
+9. Select a Markdown file and press `Tab`: breadcrumb changes to FILE scope and content search is limited to that file. Repeat on a folder: only descendants match. `Esc`, or Backspace with an empty scoped query, returns to global Spotlight.
+10. Repeat folder scope with a real folder name containing `_`, `%` or `^`; the SQL scope must treat those path characters literally.
+11. Activate a content hit and verify the note opens and the current-source match resolution selects/reveals the match rather than trusting stale indexed byte offsets.
+12. Reopen `Cmd+P` after using files/commands/queries and after normal quit/relaunch; verify bounded frecency order persists. Rename a note/folder and verify recent-file history follows the reconciled path.
+13. Native limitation check: test non-ASCII/IME input in Spotlight. Any mismatch is an Iteration 13 input-shell issue, not grounds to route edits through a second custom IME path; the planned fix is to reuse the platform `InputHandler` contract.
+
+## Performance evidence to capture
+
+For the minimap, record frame time while scrolling with minimap Off vs Always on the same long note, plus one edit burst. The important distinction is steady-state scroll (same cached `RenderImage`) versus revision refresh. If steady-state still regresses materially, capture a profile before adding the optional character-pattern atlas or incremental raster diffing.
+
+---
+
 # Iteration 11 verification
 
 Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`.

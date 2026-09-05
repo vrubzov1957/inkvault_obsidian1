@@ -78,7 +78,10 @@ fn platform_html() -> Option<String> {
 fn platform_html() -> Option<String> {
     let attempts: [(&str, &[&str]); 2] = [
         ("wl-paste", &["--no-newline", "--type", "text/html"]),
-        ("xclip", &["-selection", "clipboard", "-t", "text/html", "-o"]),
+        (
+            "xclip",
+            &["-selection", "clipboard", "-t", "text/html", "-o"],
+        ),
     ];
     attempts.into_iter().find_map(|(program, args)| {
         Command::new(program)
@@ -340,9 +343,7 @@ impl HtmlMarkdown {
             return;
         }
         match name {
-            "p" | "div" | "section" | "article" | "header" | "footer" => {
-                self.paragraph_break()
-            }
+            "p" | "div" | "section" | "article" | "header" | "footer" => self.paragraph_break(),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.paragraph_break(),
             "strong" | "b" => self.push_raw("**"),
             "em" | "i" => self.push_raw("*"),
@@ -449,9 +450,7 @@ fn html_to_markdown(html: &str) -> String {
         let body = raw.trim_start_matches('/').trim();
         let self_closing = body.ends_with('/');
         let body = body.trim_end_matches('/').trim();
-        let name_end = body
-            .find(char::is_whitespace)
-            .unwrap_or(body.len());
+        let name_end = body.find(char::is_whitespace).unwrap_or(body.len());
         let name = body[..name_end].to_ascii_lowercase();
         let attrs = body[name_end..].trim();
         if closing {
@@ -467,8 +466,10 @@ fn html_to_markdown(html: &str) -> String {
 }
 
 fn html_fragment(html: &str) -> &str {
-    if let (Some(start), Some(end)) = (html.find("<!--StartFragment-->"), html.find("<!--EndFragment-->"))
-        && start < end
+    if let (Some(start), Some(end)) = (
+        html.find("<!--StartFragment-->"),
+        html.find("<!--EndFragment-->"),
+    ) && start < end
     {
         return &html[start + "<!--StartFragment-->".len()..end];
     }
@@ -502,7 +503,8 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
         }
         let key_start = cursor;
         while cursor < bytes.len()
-            && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'-' | b'_' | b':'))
+            && (bytes[cursor].is_ascii_alphanumeric()
+                || matches!(bytes[cursor], b'-' | b'_' | b':'))
         {
             cursor += 1;
         }
@@ -521,23 +523,24 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
-        let (value_start, value_end) = if cursor < bytes.len() && matches!(bytes[cursor], b'\'' | b'"') {
-            let quote = bytes[cursor];
-            cursor += 1;
-            let start = cursor;
-            while cursor < bytes.len() && bytes[cursor] != quote {
+        let (value_start, value_end) =
+            if cursor < bytes.len() && matches!(bytes[cursor], b'\'' | b'"') {
+                let quote = bytes[cursor];
                 cursor += 1;
-            }
-            let end = cursor;
-            cursor = (cursor + 1).min(bytes.len());
-            (start, end)
-        } else {
-            let start = cursor;
-            while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
-                cursor += 1;
-            }
-            (start, cursor)
-        };
+                let start = cursor;
+                while cursor < bytes.len() && bytes[cursor] != quote {
+                    cursor += 1;
+                }
+                let end = cursor;
+                cursor = (cursor + 1).min(bytes.len());
+                (start, end)
+            } else {
+                let start = cursor;
+                while cursor < bytes.len() && !bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                (start, cursor)
+            };
         if key.eq_ignore_ascii_case(name) {
             return Some(decode_entities(&attrs[value_start..value_end]));
         }
@@ -565,9 +568,13 @@ fn decode_entities(text: &str) -> String {
             "apos" | "#39" => Some('\''),
             "nbsp" => Some(' '),
             _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
             }
-            _ if entity.starts_with('#') => entity[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
             _ => None,
         };
         if let Some(ch) = decoded {
@@ -616,7 +623,8 @@ mod tests {
 
     #[test]
     fn converts_header_tables_to_gfm() {
-        let html = "<table><tr><th>Name</th><th>Value</th></tr><tr><td>A</td><td>1</td></tr></table>";
+        let html =
+            "<table><tr><th>Name</th><th>Value</th></tr><tr><td>A</td><td>1</td></tr></table>";
         assert_eq!(
             html_to_markdown(html),
             "| Name | Value |\n| --- | --- |\n| A | 1 |"
@@ -625,7 +633,8 @@ mod tests {
 
     #[test]
     fn ignores_cf_html_prefix_and_script_contents() {
-        let html = "Version:1.0<!--StartFragment--><p>Safe<script>alert(1)</script></p><!--EndFragment-->";
+        let html =
+            "Version:1.0<!--StartFragment--><p>Safe<script>alert(1)</script></p><!--EndFragment-->";
         assert_eq!(html_to_markdown(html), "Safe");
     }
 }

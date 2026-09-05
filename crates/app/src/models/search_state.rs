@@ -1,11 +1,15 @@
+use crate::spotlight::{
+    commands::SpotlightCommandMatch,
+    model::{SpotlightItem, SpotlightItemKey, SpotlightScope},
+};
 use inkvault_core::{DocumentId, QueryGeneration, Revision, SourceOffset, quick_open::PathItem};
-use inkvault_search_index::SearchHit;
+use inkvault_search_index::{SearchHit, SearchScope};
 use std::{ops::Range, sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchMode {
     None,
-    QuickOpen,
+    Spotlight,
     Global,
 }
 
@@ -20,12 +24,18 @@ pub struct SearchState {
     /// Logical text-input focus. Global search may remain visible while the editor owns typing.
     pub input_focused: bool,
     pub query: String,
-    pub quick_results: Vec<PathItem>,
+    pub spotlight_commands: Vec<SpotlightCommandMatch>,
+    pub spotlight_paths: Vec<PathItem>,
+    pub spotlight_content: Vec<SearchHit>,
+    pub spotlight_recent_files: Vec<PathItem>,
+    pub spotlight_recent_queries: Vec<String>,
+    pub spotlight_scope: Option<SpotlightScope>,
     pub global_results: Vec<SearchHit>,
     pub selected: usize,
     pub generation: QueryGeneration,
     pub changed_at: Option<Instant>,
     pub last_dispatched_query: String,
+    pub last_dispatched_scope: Option<SearchScope>,
     pub indexing: Option<(usize, usize)>,
     pub pending_jump: Option<PendingSearchJump>,
     pub highlight_generation: u64,
@@ -36,18 +46,101 @@ pub struct SearchState {
     pub highlight_ranges: Arc<[Range<SourceOffset>]>,
 }
 
+impl SearchState {
+    #[must_use]
+    pub fn spotlight_len(&self) -> usize {
+        if self.spotlight_scope.is_some() {
+            return self.spotlight_content.len();
+        }
+        if self.query.trim().is_empty() {
+            return self
+                .spotlight_recent_files
+                .len()
+                .saturating_add(self.spotlight_recent_queries.len());
+        }
+        self.spotlight_commands
+            .len()
+            .saturating_add(self.spotlight_paths.len())
+            .saturating_add(self.spotlight_content.len())
+    }
+
+    #[must_use]
+    pub fn spotlight_item_at(&self, index: usize) -> Option<SpotlightItem> {
+        if self.spotlight_scope.is_some() {
+            return self
+                .spotlight_content
+                .get(index)
+                .cloned()
+                .map(SpotlightItem::Content);
+        }
+        if self.query.trim().is_empty() {
+            if let Some(item) = self.spotlight_recent_files.get(index) {
+                return Some(SpotlightItem::Path(item.clone()));
+            }
+            return self
+                .spotlight_recent_queries
+                .get(index.saturating_sub(self.spotlight_recent_files.len()))
+                .cloned()
+                .map(SpotlightItem::RecentQuery);
+        }
+
+        if let Some(command) = self.spotlight_commands.get(index) {
+            return Some(SpotlightItem::Command(command.clone()));
+        }
+        let index = index.saturating_sub(self.spotlight_commands.len());
+        if let Some(item) = self.spotlight_paths.get(index) {
+            return Some(SpotlightItem::Path(item.clone()));
+        }
+        self.spotlight_content
+            .get(index.saturating_sub(self.spotlight_paths.len()))
+            .cloned()
+            .map(SpotlightItem::Content)
+    }
+
+    #[must_use]
+    pub fn spotlight_key_at(&self, index: usize) -> Option<SpotlightItemKey> {
+        self.spotlight_item_at(index).map(|item| item.key())
+    }
+
+    pub fn restore_spotlight_selection(&mut self, key: Option<SpotlightItemKey>) {
+        let Some(key) = key else {
+            self.selected = self.selected.min(self.spotlight_len().saturating_sub(1));
+            return;
+        };
+        if let Some(index) = (0..self.spotlight_len())
+            .find(|index| self.spotlight_key_at(*index).as_ref() == Some(&key))
+        {
+            self.selected = index;
+        } else {
+            self.selected = self.selected.min(self.spotlight_len().saturating_sub(1));
+        }
+    }
+
+    pub fn clear_spotlight_async_results(&mut self) {
+        self.spotlight_content.clear();
+        self.last_dispatched_query.clear();
+        self.last_dispatched_scope = None;
+    }
+}
+
 impl Default for SearchState {
     fn default() -> Self {
         Self {
             mode: SearchMode::None,
             input_focused: false,
             query: String::new(),
-            quick_results: Vec::new(),
+            spotlight_commands: Vec::new(),
+            spotlight_paths: Vec::new(),
+            spotlight_content: Vec::new(),
+            spotlight_recent_files: Vec::new(),
+            spotlight_recent_queries: Vec::new(),
+            spotlight_scope: None,
             global_results: Vec::new(),
             selected: 0,
             generation: QueryGeneration(0),
             changed_at: None,
             last_dispatched_query: String::new(),
+            last_dispatched_scope: None,
             indexing: None,
             pending_jump: None,
             highlight_generation: 0,
@@ -57,5 +150,44 @@ impl Default for SearchState {
             highlight_query: String::new(),
             highlight_ranges: Arc::from([]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkvault_core::{FileId, VaultRelativePath, quick_open::PathItemKind};
+
+    #[test]
+    fn late_content_publish_can_restore_selection_by_stable_path_key() {
+        let mut state = SearchState {
+            mode: SearchMode::Spotlight,
+            query: "note".into(),
+            spotlight_paths: vec![PathItem {
+                file_id: FileId(1),
+                kind: PathItemKind::Markdown,
+                relative_path: VaultRelativePath("notes/a.md".into()),
+                file_name: "a.md".into(),
+                title: None,
+            }],
+            ..SearchState::default()
+        };
+        state.selected = 0;
+        let key = state.spotlight_key_at(state.selected);
+        state.spotlight_content.push(SearchHit {
+            generation: QueryGeneration(1),
+            index_file_id: 1,
+            relative_path: "other.md".into(),
+            title: None,
+            snippet: "note".into(),
+            terms: Arc::from(vec!["note".to_owned()]),
+            score: 0.0,
+        });
+        state.restore_spotlight_selection(key);
+        assert_eq!(state.selected, 0);
+        assert!(matches!(
+            state.spotlight_item_at(0),
+            Some(SpotlightItem::Path(_))
+        ));
     }
 }

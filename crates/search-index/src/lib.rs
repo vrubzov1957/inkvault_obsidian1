@@ -7,7 +7,9 @@ pub mod schema;
 pub mod writer;
 
 pub use error::{SearchError, SearchResult as IndexResult};
-pub use model::{IndexCommand, IndexDocument, SearchHit, SearchRequest, SearchWorkerResult};
+pub use model::{
+    IndexCommand, IndexDocument, SearchHit, SearchRequest, SearchScope, SearchWorkerResult,
+};
 pub use reader::SearchWorker;
 pub use writer::IndexWriter;
 
@@ -155,28 +157,84 @@ impl SearchDatabase {
         generation: QueryGeneration,
         user_query: &str,
     ) -> IndexResult<Vec<SearchHit>> {
+        self.search_scoped(generation, user_query, None)
+    }
+
+    pub fn search_scoped(
+        &self,
+        generation: QueryGeneration,
+        user_query: &str,
+        scope: Option<&SearchScope>,
+    ) -> IndexResult<Vec<SearchHit>> {
         let Some(expression) = query::literal_fts_query(user_query)? else {
             return Ok(Vec::new());
         };
         let terms: Arc<[String]> = Arc::from(query::terms(user_query));
-        let mut statement = self.connection.prepare(
-            "SELECT f.id,f.rel_path,f.title,snippet(notes_fts,2,'','', ' … ', 18),bm25(notes_fts,8.0,4.0,1.0) AS score\n\
-             FROM notes_fts JOIN files f ON f.id=notes_fts.rowid\n\
-             WHERE notes_fts MATCH ?1 ORDER BY score LIMIT 50"
-        )?;
-        let rows = statement.query_map([expression], |row| {
-            Ok(SearchHit {
-                generation,
-                index_file_id: row.get(0)?,
-                relative_path: row.get(1)?,
-                title: row.get(2)?,
-                snippet: row.get(3)?,
-                terms: terms.clone(),
-                score: row.get(4)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let select = "SELECT f.id,f.rel_path,f.title,snippet(notes_fts,2,'','', ' … ', 18),bm25(notes_fts,8.0,4.0,1.0) AS score\n\
+                      FROM notes_fts JOIN files f ON f.id=notes_fts.rowid\n\
+                      WHERE notes_fts MATCH ?1";
+        let order = " ORDER BY score LIMIT 50";
+
+        match scope {
+            None => {
+                let mut statement = self.connection.prepare(&format!("{select}{order}"))?;
+                let rows = statement.query_map([expression], |row| {
+                    Ok(SearchHit {
+                        generation,
+                        index_file_id: row.get(0)?,
+                        relative_path: row.get(1)?,
+                        title: row.get(2)?,
+                        snippet: row.get(3)?,
+                        terms: terms.clone(),
+                        score: row.get(4)?,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            }
+            Some(SearchScope::File(path)) => {
+                let mut statement = self
+                    .connection
+                    .prepare(&format!("{select} AND f.rel_path = ?2{order}"))?;
+                let rows = statement.query_map(params![expression, path], |row| {
+                    Ok(SearchHit {
+                        generation,
+                        index_file_id: row.get(0)?,
+                        relative_path: row.get(1)?,
+                        title: row.get(2)?,
+                        snippet: row.get(3)?,
+                        terms: terms.clone(),
+                        score: row.get(4)?,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            }
+            Some(SearchScope::Folder(path)) => {
+                let prefix = format!("{}/%", escape_like(path.trim_end_matches('/')));
+                let mut statement = self.connection.prepare(&format!(
+                    "{select} AND f.rel_path LIKE ?2 ESCAPE '^'{order}"
+                ))?;
+                let rows = statement.query_map(params![expression, prefix], |row| {
+                    Ok(SearchHit {
+                        generation,
+                        index_file_id: row.get(0)?,
+                        relative_path: row.get(1)?,
+                        title: row.get(2)?,
+                        snippet: row.get(3)?,
+                        terms: terms.clone(),
+                        score: row.get(4)?,
+                    })
+                })?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            }
+        }
     }
+}
+
+fn escape_like(value: &str) -> String {
+    value
+        .replace('^', "^^")
+        .replace('%', "^%")
+        .replace('_', "^_")
 }
 
 #[must_use]

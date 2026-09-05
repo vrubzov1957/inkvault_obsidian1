@@ -1,7 +1,7 @@
 use inkvault_core::{
     DocumentId, FileId, VaultRelativePath, VaultRoot,
     document::Document,
-    quick_open::{PathItem, QuickOpenMatcher},
+    quick_open::{PathItem, PathItemKind, QuickOpenMatcher},
     save::SaveState,
     session::{SessionTab, TreeSortMode, VaultSession},
     vault::{VaultInstanceLock, VaultNodeKind, VaultTreeSnapshot},
@@ -386,12 +386,19 @@ fn trim_history(history: &mut Vec<FileId>) {
 fn path_items(tree: &VaultTreeSnapshot) -> Vec<PathItem> {
     tree.nodes
         .iter()
-        .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
-        .map(|node| PathItem {
-            file_id: node.id,
-            relative_path: node.relative_path.clone(),
-            file_name: node.name.clone(),
-            title: None,
+        .filter_map(|node| {
+            let kind = match &node.kind {
+                VaultNodeKind::Markdown => PathItemKind::Markdown,
+                VaultNodeKind::Folder => PathItemKind::Folder,
+                VaultNodeKind::Image(_) => return None,
+            };
+            Some(PathItem {
+                file_id: node.id,
+                kind,
+                relative_path: node.relative_path.clone(),
+                file_name: node.name.clone(),
+                title: None,
+            })
         })
         .collect()
 }

@@ -517,7 +517,10 @@ fn project_delimited(
 
 fn is_isolated_asterisk(text: &str, offset: usize) -> bool {
     text.as_bytes().get(offset) == Some(&b'*')
-        && offset.checked_sub(1).and_then(|previous| text.as_bytes().get(previous)) != Some(&b'*')
+        && offset
+            .checked_sub(1)
+            .and_then(|previous| text.as_bytes().get(previous))
+            != Some(&b'*')
         && text.as_bytes().get(offset + 1) != Some(&b'*')
 }
 

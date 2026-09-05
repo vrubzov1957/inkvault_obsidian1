@@ -209,6 +209,13 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
     }
 }
 
+#[must_use]
+pub fn indent_guide_step(space_advance: f32) -> f32 {
+    // Markdown indentation is source-space geometry. The caller measures the actual space glyph
+    // advance in the configured editor font; using GPUI's `ch` (the width of `0`) is wrong for
+    // proportional fonts and can shift guides by roughly 2x.
+    space_advance.max(1.0) * 4.0
+}
 
 #[must_use]
 pub fn indent_guide_count(text: &str) -> usize {
@@ -592,4 +599,9 @@ mod tests {
         assert_eq!(indent_guide_count("\t    mixed"), 2);
     }
 
+    #[test]
+    fn indent_guide_step_is_exactly_four_measured_space_cells() {
+        assert!((indent_guide_step(8.25) - 33.0).abs() < f32::EPSILON);
+        assert!((indent_guide_step(10.0) * 2.0 - 80.0).abs() < f32::EPSILON);
+    }
 }
