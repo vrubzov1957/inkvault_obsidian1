@@ -27,6 +27,7 @@ impl AssetSource for Assets {
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
             "icons/git-history.svg" => Some(include_bytes!("../assets/icons/git-history.svg")),
             "icons/play.svg" => Some(include_bytes!("../assets/icons/play.svg")),
+            "icons/focus-expand.svg" => Some(include_bytes!("../assets/icons/focus-expand.svg")),
             "icons/InkVault.png" => Some(include_bytes!("../assets/icons/InkVault.png")),
             _ => None,
         };

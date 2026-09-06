@@ -4,7 +4,7 @@ use crate::{
         model::MINIMAP_VISUAL_ROW_PITCH_PX,
         rasterizer::{MinimapPalette, rasterize},
     },
-    ui::shell::{ACCENT, BG_TAB, CODE, LINK, TEXT, TEXT_MUTED},
+    ui::shell::{ACCENT, BG_CODE, BG_ROOT, CODE, LINK, TEXT, TEXT_MUTED},
 };
 use gpui::{RenderImage, Rgba, canvas, fill, prelude::*, px, size};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -165,7 +165,10 @@ fn follow_window_start(
 
 fn palette() -> MinimapPalette {
     MinimapPalette {
-        background: bgra(BG_TAB),
+        // The minimap is a miniature of the editor surface. Using BG_TAB here made fenced-code
+        // BG_CODE literally indistinguishable because both tokens were 0x282c34.
+        background: bgra(BG_ROOT),
+        code_background: bgra(BG_CODE),
         text: bgra(TEXT),
         link: bgra(LINK),
         code: bgra(CODE),
@@ -186,7 +189,13 @@ fn bgra(color: Rgba) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::follow_window_start;
+    use super::{follow_window_start, palette};
+
+    #[test]
+    fn code_surface_is_visually_distinct_from_minimap_background() {
+        let palette = palette();
+        assert_ne!(palette.background, palette.code_background);
+    }
 
     #[test]
     fn short_minimap_never_scrolls_into_blank_panel_space() {

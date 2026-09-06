@@ -5,6 +5,20 @@ use inkvault_core::{
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
 #[derive(Clone)]
+struct SourceSnapshotCache {
+    document_id: DocumentId,
+    revision: Revision,
+    source: Arc<str>,
+}
+
+#[derive(Clone)]
+struct DocumentStatsCache {
+    document_id: DocumentId,
+    revision: Revision,
+    label: String,
+}
+
+#[derive(Clone)]
 struct ProjectionCache {
     document_id: DocumentId,
     revision: Revision,
@@ -21,10 +35,72 @@ pub struct EditorViewState {
     pub pending_scroll_line: Option<usize>,
     pub top_visible_line: usize,
     pub scrolled_from_top: bool,
+    source_snapshot: Option<SourceSnapshotCache>,
+    document_stats: Option<DocumentStatsCache>,
     projection: Option<ProjectionCache>,
 }
 
 impl EditorViewState {
+    /// Return one immutable source snapshot per document revision.
+    ///
+    /// GPUI's virtual `ListState` notifies its owning view while scrolling. `WorkspaceWindow`
+    /// therefore renders repeatedly during a scroll gesture. Converting xi-rope to `String` on
+    /// every one of those renders made scroll cost scale with the *whole document* even though the
+    /// display map and list rows were already virtualized. Keep the snapshot revision-addressed so
+    /// scroll-only frames clone an `Arc`, while edits naturally miss after the revision advances.
+    pub fn source_snapshot<F>(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        load: F,
+    ) -> Arc<str>
+    where
+        F: FnOnce() -> String,
+    {
+        if let Some(cache) = &self.source_snapshot
+            && cache.document_id == document_id
+            && cache.revision == revision
+        {
+            return cache.source.clone();
+        }
+
+        let source = Arc::<str>::from(load());
+        self.source_snapshot = Some(SourceSnapshotCache {
+            document_id,
+            revision,
+            source: source.clone(),
+        });
+        source
+    }
+
+    /// Cache the status-bar word/character scan by source revision. This used to rescan the entire
+    /// note on every scroll-driven root render, which was particularly costly on large notes.
+    pub fn document_stats_label(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        source: &str,
+    ) -> String {
+        if let Some(cache) = &self.document_stats
+            && cache.document_id == document_id
+            && cache.revision == revision
+        {
+            return cache.label.clone();
+        }
+
+        let label = format!(
+            "Words: {}   Characters: {}",
+            source.split_whitespace().count(),
+            source.chars().count()
+        );
+        self.document_stats = Some(DocumentStatsCache {
+            document_id,
+            revision,
+            label: label.clone(),
+        });
+        label
+    }
+
     pub fn projection_with_reveal(
         &mut self,
         document_id: DocumentId,
@@ -66,5 +142,47 @@ impl EditorViewState {
 
     pub fn invalidate_projection(&mut self) {
         self.projection = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn source_snapshot_is_loaded_once_per_revision() {
+        let mut state = EditorViewState::default();
+        let loads = Cell::new(0usize);
+
+        let first = state.source_snapshot(DocumentId(1), Revision(2), || {
+            loads.set(loads.get() + 1);
+            "alpha".to_owned()
+        });
+        let second = state.source_snapshot(DocumentId(1), Revision(2), || {
+            loads.set(loads.get() + 1);
+            "must not load".to_owned()
+        });
+        assert_eq!(loads.get(), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let third = state.source_snapshot(DocumentId(1), Revision(3), || {
+            loads.set(loads.get() + 1);
+            "beta".to_owned()
+        });
+        assert_eq!(loads.get(), 2);
+        assert_eq!(&*third, "beta");
+    }
+
+    #[test]
+    fn document_stats_are_revision_addressed() {
+        let mut state = EditorViewState::default();
+        let first = state.document_stats_label(DocumentId(4), Revision(5), "one two");
+        let cached = state.document_stats_label(DocumentId(4), Revision(5), "ignored");
+        let refreshed = state.document_stats_label(DocumentId(4), Revision(6), "one two three");
+
+        assert_eq!(first, "Words: 2   Characters: 7");
+        assert_eq!(cached, first);
+        assert_eq!(refreshed, "Words: 3   Characters: 13");
     }
 }

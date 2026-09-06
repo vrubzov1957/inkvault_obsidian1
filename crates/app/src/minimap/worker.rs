@@ -1,4 +1,7 @@
-use super::model::{MAX_MINIMAP_ROWS, MinimapCell, MinimapInkKind, MinimapRow, MinimapSnapshot};
+use super::model::{
+    MAX_MINIMAP_ROWS, MinimapCell, MinimapInkKind, MinimapRow, MinimapRowBackground,
+    MinimapSnapshot,
+};
 use async_channel::{Receiver, Sender};
 use inkvault_core::{
     DocumentId, Revision, SourceOffset,
@@ -114,7 +117,7 @@ pub fn build_snapshot(
     let mut current_bucket: Option<usize> = None;
     let mut bucket_source_start = 0usize;
     let mut bucket_source_end = 0usize;
-    let mut candidate: Option<(Arc<[MinimapCell]>, usize)> = None;
+    let mut candidate: Option<(Arc<[MinimapCell]>, MinimapRowBackground, usize)> = None;
     let mut visual_index = 0usize;
 
     for block in &map.blocks {
@@ -149,9 +152,9 @@ pub fn build_snapshot(
             let distance = visual_index.abs_diff(target);
             if candidate
                 .as_ref()
-                .is_none_or(|(_, existing_distance)| distance < *existing_distance)
+                .is_none_or(|(_, _, existing_distance)| distance < *existing_distance)
             {
-                candidate = Some((cells, distance));
+                candidate = Some((cells, minimap_row_background(block), distance));
             }
             visual_index = visual_index.saturating_add(1);
         }
@@ -175,6 +178,7 @@ pub fn build_snapshot(
             source_line_end: 0,
             visual_row_start: 0,
             visual_row_end: 0,
+            background: MinimapRowBackground::Plain,
             cells: Arc::from([]),
         });
     }
@@ -248,7 +252,7 @@ fn push_bucket(
     visual_row_count: usize,
     source_start: usize,
     source_end: usize,
-    candidate: Option<(Arc<[MinimapCell]>, usize)>,
+    candidate: Option<(Arc<[MinimapCell]>, MinimapRowBackground, usize)>,
 ) {
     if rows.len() >= MAX_MINIMAP_ROWS {
         return;
@@ -259,10 +263,21 @@ fn push_bucket(
         source_line_end: source_end.max(source_start).min(u32::MAX as usize) as u32,
         visual_row_start: visual_start.min(u32::MAX as usize) as u32,
         visual_row_end: visual_end.min(u32::MAX as usize) as u32,
+        background: candidate
+            .as_ref()
+            .map_or(MinimapRowBackground::Plain, |(_, background, _)| *background),
         cells: candidate
-            .map(|(cells, _)| cells)
+            .map(|(cells, _, _)| cells)
             .unwrap_or_else(|| Arc::from([])),
     });
+}
+
+fn minimap_row_background(block: &VisualBlock) -> MinimapRowBackground {
+    if block.code_block.is_some() {
+        MinimapRowBackground::Code
+    } else {
+        MinimapRowBackground::Plain
+    }
 }
 
 fn wrap_block_rows(block: &VisualBlock, max_columns: u16) -> Vec<Arc<[MinimapCell]>> {
@@ -532,13 +547,25 @@ mod tests {
         let snapshot = build_snapshot(DocumentId(1), Revision(2), source, 83);
         assert_eq!(snapshot.visual_row_count, 3);
         assert!(snapshot.sampled_rows[0].cells.is_empty());
+        assert_eq!(
+            snapshot.sampled_rows[0].background,
+            MinimapRowBackground::Code
+        );
         assert!(
             snapshot.sampled_rows[1]
                 .cells
                 .iter()
                 .all(|cell| cell.kind == MinimapInkKind::Code)
         );
+        assert_eq!(
+            snapshot.sampled_rows[1].background,
+            MinimapRowBackground::Code
+        );
         assert!(snapshot.sampled_rows[2].cells.is_empty());
+        assert_eq!(
+            snapshot.sampled_rows[2].background,
+            MinimapRowBackground::Code
+        );
     }
 
     #[test]

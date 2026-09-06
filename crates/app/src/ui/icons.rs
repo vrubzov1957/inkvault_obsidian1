@@ -18,6 +18,7 @@ pub const SETTINGS: &str = "icons/settings.svg";
 pub const GIT_HISTORY: &str = "icons/git-history.svg";
 pub const PLAY: &str = "icons/play.svg";
 pub const BOOK_OPEN: &str = "icons/book-open.svg";
+pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
 
 #[must_use]
 pub fn icon(path: &'static str, size: f32, color: Rgba) -> Svg {

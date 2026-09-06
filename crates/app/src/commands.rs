@@ -5,6 +5,7 @@ actions!(
     [
         OpenVault,
         ToggleSidebar,
+        ToggleEditorFocus,
         NewNote,
         NewFolder,
         SaveNote,

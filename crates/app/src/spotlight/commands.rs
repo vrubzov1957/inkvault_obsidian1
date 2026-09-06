@@ -9,6 +9,7 @@ pub enum SpotlightCommandAction {
     FindInFile,
     SaveNote,
     ToggleSidebar,
+    ToggleEditorFocus,
     OpenSettings,
     OpenVaultManager,
 }
@@ -70,6 +71,13 @@ const COMMANDS: &[SpotlightCommandSpec] = &[
         keywords: "hide show file tree navigation",
         shortcut: "Cmd/Ctrl+\\",
         action: SpotlightCommandAction::ToggleSidebar,
+    },
+    SpotlightCommandSpec {
+        id: "editor.toggle_focus",
+        title: "Toggle editor focus mode",
+        keywords: "editor focus zen fullscreen maximize zoom block",
+        shortcut: "Cmd/Ctrl+Shift+Enter",
+        action: SpotlightCommandAction::ToggleEditorFocus,
     },
     SpotlightCommandSpec {
         id: "app.settings",
@@ -169,6 +177,15 @@ mod tests {
     fn exact_command_name_beats_keyword_only_match() {
         let matches = ranked("new note", &[], 0, 5);
         assert_eq!(matches.first().map(|item| item.spec.id), Some("note.new"));
+    }
+
+    #[test]
+    fn editor_focus_mode_is_discoverable() {
+        let matches = ranked("focus editor", &[], 0, 5);
+        assert_eq!(
+            matches.first().map(|item| item.spec.id),
+            Some("editor.toggle_focus")
+        );
     }
 
     #[test]

@@ -16,6 +16,16 @@ pub enum MinimapInkKind {
     Muted,
 }
 
+/// Row-level editor surfaces that remain visible even where a row has no glyph ink.
+/// Every projected row that belongs to a fenced code block keeps the editor's dedicated code
+/// surface, including hidden fence-marker rows, so the minimap shows one continuous code region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MinimapRowBackground {
+    #[default]
+    Plain,
+    Code,
+}
+
 /// One visible character cell in a minimap visual row.
 ///
 /// `pattern` uses bit 0 for the upper minimap pixel and bit 1 for the lower pixel. VS Code uses
@@ -34,6 +44,7 @@ pub struct MinimapRow {
     pub source_line_end: u32,
     pub visual_row_start: u32,
     pub visual_row_end: u32,
+    pub background: MinimapRowBackground,
     pub cells: Arc<[MinimapCell]>,
 }
 
@@ -105,6 +116,7 @@ mod tests {
                     source_line_end: 0,
                     visual_row_start: 0,
                     visual_row_end: 1,
+                    background: MinimapRowBackground::Plain,
                     cells: Arc::from([]),
                 },
                 MinimapRow {
@@ -112,6 +124,7 @@ mod tests {
                     source_line_end: 1,
                     visual_row_start: 2,
                     visual_row_end: 2,
+                    background: MinimapRowBackground::Plain,
                     cells: Arc::from([]),
                 },
                 MinimapRow {
@@ -119,6 +132,7 @@ mod tests {
                     source_line_end: 2,
                     visual_row_start: 3,
                     visual_row_end: 4,
+                    background: MinimapRowBackground::Plain,
                     cells: Arc::from([]),
                 },
             ]),

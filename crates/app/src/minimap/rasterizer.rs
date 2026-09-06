@@ -1,4 +1,6 @@
-use super::model::{MINIMAP_VISUAL_ROW_PITCH_PX, MinimapInkKind, MinimapSnapshot};
+use super::model::{
+    MINIMAP_VISUAL_ROW_PITCH_PX, MinimapInkKind, MinimapRowBackground, MinimapSnapshot,
+};
 use inkvault_core::{DocumentId, Revision};
 
 /// Colors are stored in BGRA byte order because GPUI 0.2.2's `RenderImage` contract consumes
@@ -6,6 +8,7 @@ use inkvault_core::{DocumentId, Revision};
 #[derive(Clone, Copy, Debug)]
 pub struct MinimapPalette {
     pub background: [u8; 4],
+    pub code_background: [u8; 4],
     pub text: [u8; 4],
     pub link: [u8; 4],
     pub code: [u8; 4],
@@ -70,6 +73,32 @@ pub fn rasterize(
             continue;
         };
         let row = &snapshot.sampled_rows[row_index];
+        if row.background == MinimapRowBackground::Code {
+            let lower_y = (y as u32).saturating_add(1);
+            // Keep a narrow editor-background gutter so a fenced block reads as a nested gray
+            // rectangle instead of making the whole minimap row look like a different panel theme.
+            let inset = if width >= 8 { (width / 32).max(1) } else { 0 };
+            let code_x0 = inset.min(width.saturating_sub(1));
+            let code_x1 = width.saturating_sub(inset).max(code_x0.saturating_add(1));
+            paint_horizontal(
+                &mut pixels,
+                width,
+                height,
+                y as u32,
+                code_x0,
+                code_x1,
+                palette.code_background,
+            );
+            paint_horizontal(
+                &mut pixels,
+                width,
+                height,
+                lower_y,
+                code_x0,
+                code_x1,
+                palette.code_background,
+            );
+        }
         for cell in row.cells.iter() {
             let column = u32::from(cell.column).min(columns.saturating_sub(1));
             let x0 = ((column as f32 / columns as f32) * width as f32).floor() as u32;
@@ -138,6 +167,7 @@ mod tests {
     fn palette() -> MinimapPalette {
         MinimapPalette {
             background: [1, 2, 3, 255],
+            code_background: [6, 7, 8, 255],
             text: [10, 11, 12, 255],
             link: [20, 21, 22, 255],
             code: [30, 31, 32, 255],
@@ -207,6 +237,30 @@ mod tests {
         };
         assert!(row_has_ink(0) || row_has_ink(1));
         assert!(row_has_ink(2) || row_has_ink(3));
+    }
+
+    #[test]
+    fn fenced_code_rows_keep_continuous_code_surface_background() {
+        let snapshot = build_snapshot(
+            DocumentId(1),
+            Revision(2),
+            "```rust\nlet value = 1;\n```",
+            83,
+        );
+        let bitmap = rasterize(&snapshot, 83, 6, palette(), 0);
+        let pixel = |x: usize, y: usize| {
+            let offset = (y * 83 + x) * 4;
+            bitmap.pixels[offset..offset + 4].try_into().unwrap()
+        };
+        let inside = 4;
+        assert_eq!(pixel(inside, 0), palette().code_background);
+        assert_eq!(pixel(inside, 1), palette().code_background);
+        assert_eq!(pixel(inside, 2), palette().code_background);
+        assert_eq!(pixel(inside, 3), palette().code_background);
+        assert_eq!(pixel(inside, 4), palette().code_background);
+        assert_eq!(pixel(inside, 5), palette().code_background);
+        assert_eq!(pixel(0, 0), palette().background);
+        assert_eq!(pixel(82, 5), palette().background);
     }
 
     #[test]

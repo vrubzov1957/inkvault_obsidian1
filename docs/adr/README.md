@@ -9,3 +9,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 
 - [ADR-0005: Inline Live Preview reveals inline constructs by exact source range](0005-inline-live-preview-reveals-by-source-range.md)
 - [ADR-0006: Experimental local DocumentTransform plugin runtime](0006-experimental-document-transform-plugin-runtime.md)
+- [ADR-0007: Transient workspace block focus mode](0007-transient-workspace-block-focus-mode.md)

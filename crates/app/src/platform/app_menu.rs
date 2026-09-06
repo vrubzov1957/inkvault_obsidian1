@@ -1,5 +1,6 @@
 use crate::commands::{
-    FindInFile, OpenLink, OpenSettings, OpenVaultManager, ZoomIn, ZoomOut, ZoomReset,
+    FindInFile, OpenLink, OpenSettings, OpenVaultManager, ToggleEditorFocus, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 use gpui::{App, Menu, MenuItem, SystemMenuType};
 
@@ -26,6 +27,8 @@ pub fn install(cx: &mut App) {
         Menu {
             name: "View".into(),
             items: vec![
+                MenuItem::action("Focus Editor", ToggleEditorFocus),
+                MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Actual Size", ZoomReset),

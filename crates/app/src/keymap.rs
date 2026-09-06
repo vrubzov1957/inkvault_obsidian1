@@ -32,6 +32,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("f2", RenameSelected, None),
         KeyBinding::new("cmd-\\", ToggleSidebar, None),
         KeyBinding::new("ctrl-\\", ToggleSidebar, None),
+        KeyBinding::new("cmd-shift-enter", ToggleEditorFocus, None),
+        KeyBinding::new("ctrl-shift-enter", ToggleEditorFocus, None),
         KeyBinding::new("cmd-z", Undo, None),
         KeyBinding::new("ctrl-z", Undo, None),
         KeyBinding::new("cmd-shift-z", Redo, None),

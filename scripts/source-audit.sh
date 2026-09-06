@@ -104,7 +104,7 @@ check "SVG icon asset source exists" grep_q 'impl AssetSource for Assets' crates
 check "top/tab/sidebar controls use SVG icon helper" grep_q 'icons::icon\(' crates/app/src/ui/window.rs
 check "tab labels are clipped with ellipsis" grep_q 'text_ellipsis\(\)' crates/app/src/ui/window.rs
 check "tabs synchronize the tree selection" grep_q 'self\.vault\.selected_node = self\.vault\.active_file\(\)' crates/app/src/ui/window.rs
-check "tree selected style has one source of truth" grep_q 'let selected = self\.vault\.selected_node == Some\(id\)' crates/app/src/ui/window.rs
+check "tree selected style has one cached source of truth" bash -c 'grep -q "let selected_node = self.vault.selected_node;" crates/app/src/ui/window.rs && grep -q "let selected = selected_node == Some(id);" crates/app/src/ui/window.rs'
 check "tree rows have explicit vertical centering" grep_q '\.items_center\(\)' crates/app/src/ui/window.rs
 check "tree chrome matches Obsidian-style disclosure-only rows" bash -c '! grep -q "kind_icon" crates/app/src/ui/window.rs && grep -q "tree-disclosure-placeholder" crates/app/src/ui/window.rs'
 check "tree folder disclosure is independent from row click" grep_q 'tree-disclosure-' crates/app/src/ui/window.rs
@@ -224,9 +224,14 @@ check "settings expose installed-font pickers for all three typography targets" 
 check "tree rows use persisted tree typography" bash -c 'grep -q "font_family(tree_font_family.clone())" crates/app/src/ui/window.rs && grep -q "text_size(rems(tree_font_size / 16.0))" crates/app/src/ui/window.rs'
 check "editor blocks use persisted editor font family" grep_q 'font_family\(editor_font_family.clone\(\)\)' crates/app/src/ui/window.rs
 check "workspace chrome uses persisted interface font size" grep_q 'ui_text_px\(&self\.app\.settings' crates/app/src/ui/window.rs
-check "file tree has a tracked GPUI scroll handle" bash -c 'grep -q "tree_scroll: ScrollHandle" crates/app/src/ui/window.rs && grep -q "track_scroll(&self.tree_scroll)" crates/app/src/ui/window.rs'
-check "tree and editor custom scroll thumbs are conditional on max scroll" bash -c 'grep -q "ScrollbarKind::Tree" crates/app/src/ui/window.rs && grep -q "ScrollbarKind::Editor" crates/app/src/ui/window.rs && grep -q "max_scroll <= 0.5" crates/app/src/ui/window.rs'
+check "file tree uses a virtualized GPUI ListState" bash -c 'grep -q "tree_list: ListState" crates/app/src/ui/window.rs && grep -q "list(self.tree_list.clone()" crates/app/src/ui/window.rs && ! grep -q "tree_scroll: ScrollHandle" crates/app/src/ui/window.rs'
+check "tree and editor custom scroll thumbs use conditional logical metrics" bash -c 'grep -q "ScrollbarKind::Tree" crates/app/src/ui/window.rs && grep -q "ScrollbarKind::Editor" crates/app/src/ui/window.rs && [ "$(grep -c "if visible_units >= total_units" crates/app/src/ui/window.rs)" -ge 2 ]'
 check "editor scrollbar uses stable logical ListState progress" bash -c 'grep -q "logical_scroll_top" crates/app/src/ui/window.rs && grep -q "bounds_for_item" crates/app/src/ui/window.rs && grep -q "editor_scroll_visible_items" crates/app/src/ui/window.rs && grep -q "scrollbar_drag_started" crates/app/src/ui/window.rs && grep -q "scrollbar_drag_ended" crates/app/src/ui/window.rs && ! grep -q "max_offset_for_scrollbar" crates/app/src/ui/window.rs'
+check "tree projection is cached across editor scroll renders" bash -c 'grep -q "struct TreeProjectionCache" crates/app/src/ui/window.rs && grep -q "tree_projection_cache" crates/app/src/ui/window.rs'
+check "plugin transform comparison uses virtualized preview lists" bash -c 'grep -q "transform_before_list: ListState" crates/app/src/ui/window.rs && grep -q "transform_after_list: ListState" crates/app/src/ui/window.rs && grep -q "transform_preview_lines" crates/app/src/ui/window.rs'
+check "minimap code rows preserve code surface background" bash -c 'grep -q "MinimapRowBackground::Code" crates/app/src/minimap/worker.rs && grep -q "code_background" crates/app/src/minimap/rasterizer.rs && grep -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
+check "minimap wheel uses accelerated editor ListState scrolling" bash -c 'grep -q "MINIMAP_WHEEL_SCROLL_MULTIPLIER" crates/app/src/ui/window.rs && grep -q "scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs && grep -q "self.editor_list.scroll_by" crates/app/src/ui/window.rs'
+check "workspace focus mode has an ADR and a transient block target" bash -c 'test -f docs/adr/0007-transient-workspace-block-focus-mode.md && grep -q "WorkspaceBlockTarget::Editor" crates/app/src/ui/window.rs && grep -q "FOCUS_EXPAND" crates/app/src/ui/icons.rs'
 check "custom scrollbar thumb is rounded and vertically draggable" bash -c 'grep -q "tree-scrollbar-thumb" crates/app/src/ui/window.rs && grep -q "editor-scrollbar-thumb" crates/app/src/ui/window.rs && grep -A35 "fn render_scrollbar" crates/app/src/ui/window.rs | grep -q "rounded_full" && grep -q "CursorStyle::ResizeUpDown" crates/app/src/ui/window.rs'
 check "iteration-6 Git integration research is bundled" test -f docs/architecture/inkvault-git-integration-research-v1.md
 check "Git research keeps commands off the GPUI thread and uses porcelain v2" bash -c 'grep -q "serialized background worker" docs/architecture/inkvault-git-integration-research-v1.md && grep -q "porcelain=v2" docs/architecture/inkvault-git-integration-research-v1.md'
@@ -363,7 +368,7 @@ check "code block outer geometry is stable when fence markers toggle" bash -c 'g
 
 
 # Iteration 12: code-block/indent fixes, image-backed minimap, and sectioned Spotlight.
-check "code block language and copy controls have one opening-surface owner" bash -c 'grep -A35 "fn code_block_copy_text" crates/app/src/ui/window.rs | grep -q "CodeBlockPart::OpeningFence" && grep -q "code_block_header_controls_are_owned_only_by_opening_fence" crates/app/src/ui/window.rs'
+check "code block language and copy controls have one opening-surface owner" bash -c 'grep -A35 "fn code_block_copy_range" crates/app/src/ui/window.rs | grep -q "CodeBlockPart::OpeningFence" && grep -q "code_block_header_controls_are_owned_only_by_opening_fence" crates/app/src/ui/window.rs'
 check "editor indentation guides use measured editor-font space advance exactly once" bash -c 'grep -q "pub fn indent_guide_step(space_advance: f32)" crates/app/src/ui/editor_block.rs && grep -q "advance(editor_font_id" crates/app/src/ui/window.rs && grep -q "indent_space_advance" crates/app/src/ui/window.rs && grep -q "indent_guide_step(indent_space_advance)" crates/app/src/ui/window.rs && grep -q "indent_guide_step_is_exactly_four_measured_space_cells" crates/app/src/ui/editor_block.rs'
 check "minimap v2 research is bundled" bash -c 'test -f docs/architecture/inkvault-minimap-research-v2.md && grep -q "Window::paint_image" docs/architecture/inkvault-minimap-research-v2.md && grep -q "viewport thumb" docs/architecture/inkvault-minimap-research-v2.md'
 check "minimap rasterizes into a revision and device-size keyed RenderImage" bash -c 'grep -q "pub struct MinimapBitmap" crates/app/src/minimap/rasterizer.rs && grep -q "TextureSignature" crates/app/src/ui/minimap.rs && grep -q "RenderImage::new" crates/app/src/ui/minimap.rs && grep -q "window.drop_image" crates/app/src/ui/minimap.rs && grep -q "window.paint_image" crates/app/src/ui/minimap.rs'
@@ -474,6 +479,33 @@ check "Rust SDK is dogfooded by the buildable Markdown Cleanup example" bash -c 
 check "Markdown Cleanup keeps conservative protected ranges and explicit lossy data URI behavior" bash -c 'grep -q "normalize_preserves_code_html_math_and_hard_breaks" crates/markdown-cleanup/src/lib.rs && grep -q "data_uri_inside_raw_html_is_never_cleanup_input" crates/markdown-cleanup/src/lib.rs && grep -q "markdown_data_uri_image_is_removed_only_in_simplify" crates/markdown-cleanup/src/lib.rs && grep -q "normalize_is_conservative_and_idempotent" crates/markdown-cleanup/src/lib.rs'
 check "Iteration 16 plugin activation boundary and implementation note are recorded" bash -c 'test -f docs/adr/0006-experimental-document-transform-plugin-runtime.md && grep -q "production/community release activation remains gated" docs/adr/0006-experimental-document-transform-plugin-runtime.md && test -f docs/architecture/inkvault-iteration-16-plugin-platform.md && test -f docs/architecture/inkvault-plugins-markdown-cleanup-supplement-v2.md'
 check "Iteration 16 report is bundled" test -f docs/iteration_reports/inkvault-iteration-16-report.md
+
+
+# Iteration 18 correction pass: measured scroll hot paths, minimap hit ownership/code surfaces,
+# and Editor block-focus discoverability after target-host testing.
+check "Iteration 18 keeps one source snapshot allocation per document revision" bash -c 'grep -q "struct SourceSnapshotCache" crates/app/src/models/editor_view_state.rs && grep -q "source_snapshot(document_id, revision" crates/app/src/ui/window.rs && grep -q "source_snapshot_is_loaded_once_per_revision" crates/app/src/models/editor_view_state.rs'
+check "editor scroll root no longer rescans full document for status or source" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+render = s[s.index("    fn render_editor("):s.index("    fn render_find_in_file(", s.index("    fn render_editor("))]
+status = s[s.index("    fn render_status("):s.index("    fn render_spotlight_row(", s.index("    fn render_status("))]
+assert ".source_snapshot(" in render
+assert ".source_snapshot(" in status
+assert "split_whitespace().count()" not in status
+assert ".chars().count()" not in status
+PY2'
+check "editor and transform preview overdraw are bounded like viewport prefetch" bash -c 'grep -q "EDITOR_LIST_OVERDRAW_PX: f32 = 192.0" crates/app/src/ui/window.rs && grep -q "TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0" crates/app/src/ui/window.rs && ! grep -q "px(720.0)" crates/app/src/ui/window.rs'
+check "32ms session capture does not request a second repaint for every crossed line" bash -c 'grep -A55 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "visual_state_changed" && ! grep -A55 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "return session_changed"'
+check "editor list does not deep-clone VisualBlock for every materialized row" bash -c '! grep -Fq "map_for_list.blocks[index].clone()" crates/app/src/ui/window.rs && grep -q "block_index: usize" crates/app/src/ui/window.rs && grep -q "fn block(&self) -> &VisualBlock" crates/app/src/ui/window.rs'
+check "code-copy payload allocation is deferred until click" bash -c 'grep -q "fn code_block_copy_range" crates/app/src/ui/window.rs && ! grep -q "fn code_block_copy_text" crates/app/src/ui/window.rs && grep -A70 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "on_click" && grep -A70 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "to_owned()"'
+check "transform preview skips the fully occluded workspace and stores pre-split shared lines" bash -c 'grep -q "before_lines: Arc<\[SharedString\]>" crates/app/src/ui/window.rs && grep -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window.rs && grep -A12 "let transform_preview_open" crates/app/src/ui/window.rs | grep -q "if transform_preview_open"'
+check "minimap has foreground wheel ownership and platform input is scoped to editor text surface" bash -c 'grep -q "editor-minimap-interaction" crates/app/src/ui/window.rs && grep -A30 "editor-minimap-interaction" crates/app/src/ui/window.rs | grep -q "stop_propagation" && grep -q "editor-scroll-surface" crates/app/src/ui/window.rs && grep -A35 "editor-scroll-surface" crates/app/src/ui/window.rs | grep -q "window.handle_input"'
+check "minimap code gray differs from editor background and paints fenced surfaces" bash -c 'grep -q "background: bgra(BG_ROOT)" crates/app/src/ui/minimap.rs && grep -q "code_background: bgra(BG_CODE)" crates/app/src/ui/minimap.rs && grep -q "code_surface_is_visually_distinct_from_minimap_background" crates/app/src/ui/minimap.rs && grep -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
+check "Editor focus control is visible beside reading mode and has command/menu fallbacks" bash -c 'grep -A20 "justify_end()" crates/app/src/ui/window.rs | grep -q "render_reading_mode_control" && grep -A20 "justify_end()" crates/app/src/ui/window.rs | grep -q "render_editor_focus_control" && grep -q "ToggleEditorFocus" crates/app/src/commands.rs && grep -q "cmd-shift-enter.*ToggleEditorFocus" crates/app/src/keymap.rs && grep -q "Focus Editor.*ToggleEditorFocus" crates/app/src/platform/app_menu.rs && grep -q "editor.toggle_focus" crates/app/src/spotlight/commands.rs'
+check "Editor focus icon asset is bundled and registered" bash -c 'test -s crates/app/assets/icons/focus-expand.svg && grep -q "focus-expand.svg" crates/app/src/assets.rs && grep -q "FOCUS_EXPAND" crates/app/src/ui/icons.rs'
+check "Iteration 18 performance note records Nexus child-view and shaping findings" bash -c 'grep -q "Entity<PaneView>" docs/architecture/inkvault-render-performance-iteration-18.md && grep -q "ShapedLine" docs/architecture/inkvault-render-performance-iteration-18.md && grep -q "occluded" docs/architecture/inkvault-render-performance-iteration-18.md'
+check "original build verification documentation remains in the result" test -f docs/build/verification.md
+check "Iteration 18 report is bundled" test -f docs/iteration_reports/inkvault-iteration-18-report.md
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

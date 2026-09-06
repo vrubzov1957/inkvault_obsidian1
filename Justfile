@@ -21,7 +21,7 @@ fmt-check:
     cargo fmt --all --check
 
 audit-source:
-    ./scripts/source-audit.sh
+    bash ./scripts/source-audit.sh
 
 clippy:
     cargo clippy --workspace --all-targets --locked -- -D warnings
