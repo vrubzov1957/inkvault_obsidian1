@@ -36,6 +36,12 @@ This ADR authorizes the implementation and local developer-preview path only. Be
 
 The current artifact environment is Linux and has no Apple signing/notarization path, so Iteration 16 cannot close that gate.
 
+## Iteration 21 clarification — host-owned derived diff
+
+Iteration 21 makes the generic preview surface Git-like without changing this ADR's authority boundary. After a guest proposal has passed host validation, the app may derive and cache before/after preview rows and changed byte ranges from the trusted `TransformPlan`. This derived diff is host UI state only. It is computed once per accepted proposal and virtualized for painting; it is not a new guest capability, is not serialized into the WIT ABI, and does not move Apply/Undo or preview policy into the plugin.
+
+The reference Markdown Cleanup plugin therefore remains an ordinary v0.1 document-transform guest: it selects cleanup semantics and returns edits; the app owns how those edits are reviewed.
+
 ## Consequences
 
 - `core` gains a plugin-neutral batch transform transaction seam but no Wasmtime types.

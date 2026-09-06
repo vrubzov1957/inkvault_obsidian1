@@ -18,6 +18,7 @@ struct SourceLine<'a> {
     start: usize,
     end: usize,
     code_block: Option<(usize, CodeBlockPart)>,
+    code_line_number: Option<usize>,
     code_language: Option<String>,
 }
 
@@ -57,6 +58,7 @@ pub fn build_display_map_with_cursor(
             line_index: 0,
             raw_reveal: true,
             code_block: None,
+            code_line_number: None,
             code_language: None,
             list_content_start: None,
             task_marker: None,
@@ -97,6 +99,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                 line_index: 0,
                 raw_reveal: false,
                 code_block: None,
+                code_line_number: None,
                 code_language: None,
                 list_content_start: None,
                 task_marker: None,
@@ -186,6 +189,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
             line_index: first_line_index,
             raw_reveal: false,
             code_block: None,
+            code_line_number: None,
             code_language: None,
             list_content_start,
             task_marker,
@@ -257,6 +261,7 @@ fn build_visual_block(
         line_index,
         raw_reveal,
         code_block,
+        code_line_number: line.code_line_number,
         code_language,
         list_content_start,
         task_marker,
@@ -439,6 +444,7 @@ fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
             start,
             end,
             code_block: None,
+            code_line_number: None,
             code_language: None,
         });
         byte += raw_with_newline.len();
@@ -449,6 +455,7 @@ fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
             start: source.len(),
             end: source.len(),
             code_block: None,
+            code_line_number: None,
             code_language: None,
         });
     }
@@ -456,7 +463,7 @@ fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
 }
 
 fn classify_fenced_code(lines: &mut [SourceLine<'_>]) {
-    let mut open: Option<(usize, FenceMarker, Option<String>)> = None;
+    let mut open: Option<(usize, FenceMarker, Option<String>, usize)> = None;
     let mut next_group = 0usize;
     for line in lines {
         let marker = fence_marker(line.raw);
@@ -467,18 +474,23 @@ fn classify_fenced_code(lines: &mut [SourceLine<'_>]) {
                     next_group += 1;
                     let language = fence_language(line.raw, marker);
                     line.code_block = Some((group, CodeBlockPart::OpeningFence));
+                    line.code_line_number = None;
                     line.code_language = language.clone();
-                    open = Some((group, marker, language));
+                    open = Some((group, marker, language, 0));
                 }
             }
-            Some((group, opening, language)) => {
+            Some((group, opening, language, body_line)) => {
                 if marker.is_some_and(|candidate| is_closing_fence(line.raw, opening, candidate)) {
                     line.code_block = Some((group, CodeBlockPart::ClosingFence));
+                    line.code_line_number = None;
                     line.code_language = language;
                     open = None;
                 } else {
+                    let body_line = body_line.saturating_add(1);
                     line.code_block = Some((group, CodeBlockPart::Body));
-                    line.code_language = language;
+                    line.code_line_number = Some(body_line);
+                    line.code_language = language.clone();
+                    open = Some((group, opening, language, body_line));
                 }
             }
         }

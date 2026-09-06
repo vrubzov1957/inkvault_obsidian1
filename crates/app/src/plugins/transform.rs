@@ -7,7 +7,7 @@ use inkvault_plugin_runtime::{
     MAX_TOTAL_REPLACEMENT_BYTES, MAX_WARNING_CODE_BYTES, MAX_WARNING_MESSAGE_BYTES, MAX_WARNINGS,
     TransformOutput,
 };
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 use thiserror::Error;
 
 #[derive(Clone, Debug)]
@@ -135,6 +135,114 @@ pub fn preview_after(source: &str, edits: &[SourceTextEdit]) -> String {
     output
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransformPreviewLine {
+    pub text: String,
+    pub changed: bool,
+    pub highlights: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransformPreviewDiff {
+    pub before: Arc<[TransformPreviewLine]>,
+    pub after: Arc<[TransformPreviewLine]>,
+}
+
+/// Build the bounded side-by-side diff once when a trusted transform plan arrives. Rendering can
+/// then remain proportional to virtualized visible rows; no frame runs LCS or replays plugin edits.
+#[must_use]
+pub fn build_preview_diff(
+    source: &str,
+    edits: &[SourceTextEdit],
+    max_chars: usize,
+) -> TransformPreviewDiff {
+    let after = preview_after(source, edits);
+    let mut before_ranges = Vec::with_capacity(edits.len());
+    let mut after_ranges = Vec::with_capacity(edits.len());
+    let mut delta: isize = 0;
+    for edit in edits {
+        let start = edit.range.start.0;
+        let end = edit.range.end.0;
+        before_ranges.push(start..end);
+        let shifted_start = start.saturating_add_signed(delta);
+        let shifted_end = shifted_start.saturating_add(edit.replacement.len());
+        after_ranges.push(shifted_start..shifted_end);
+        delta = delta.saturating_add(edit.replacement.len() as isize - (end - start) as isize);
+    }
+    TransformPreviewDiff {
+        before: preview_lines_with_ranges(source, &before_ranges, max_chars).into(),
+        after: preview_lines_with_ranges(&after, &after_ranges, max_chars).into(),
+    }
+}
+
+fn preview_lines_with_ranges(
+    source: &str,
+    ranges: &[Range<usize>],
+    max_chars: usize,
+) -> Vec<TransformPreviewLine> {
+    let cutoff = source
+        .char_indices()
+        .nth(max_chars)
+        .map_or(source.len(), |(index, _)| index);
+    let truncated = cutoff < source.len();
+    let visible = &source[..cutoff];
+    let mut lines = Vec::new();
+    let mut line_start = 0usize;
+    for raw in visible.split_inclusive('\n') {
+        let text = raw.strip_suffix('\n').unwrap_or(raw);
+        let line_end = line_start + text.len();
+        let line_full_end = line_start + raw.len();
+        let mut highlights = Vec::new();
+        let mut changed = false;
+        for range in ranges {
+            if range.start > cutoff {
+                continue;
+            }
+            if range.is_empty() {
+                if range.start >= line_start && range.start <= line_full_end {
+                    changed = true;
+                }
+                continue;
+            }
+            if range.start < line_full_end && range.end > line_start {
+                changed = true;
+                let start = range.start.max(line_start).min(line_end);
+                let end = range.end.min(line_end);
+                if start < end {
+                    highlights.push(start - line_start..end - line_start);
+                }
+            }
+        }
+        lines.push(TransformPreviewLine {
+            text: text.to_owned(),
+            changed,
+            highlights,
+        });
+        line_start = line_full_end;
+    }
+    if visible.is_empty() {
+        lines.push(TransformPreviewLine {
+            text: String::new(),
+            changed: ranges.iter().any(|range| range.start == 0),
+            highlights: Vec::new(),
+        });
+    } else if visible.ends_with('\n') {
+        lines.push(TransformPreviewLine {
+            text: String::new(),
+            changed: ranges.iter().any(|range| range.start == cutoff),
+            highlights: Vec::new(),
+        });
+    }
+    if truncated {
+        lines.push(TransformPreviewLine {
+            text: "…".into(),
+            changed: false,
+            highlights: Vec::new(),
+        });
+    }
+    lines
+}
+
 #[must_use]
 pub fn compact_preview(source: &str, max_chars: usize) -> String {
     let Some((end, _)) = source.char_indices().nth(max_chars) else {
@@ -177,6 +285,41 @@ mod tests {
         assert_eq!(compact_preview("aéz", 3), "aéz");
         assert_eq!(compact_preview("", 0), "");
         assert_eq!(compact_preview("x", 0), "\n…");
+    }
+
+    #[test]
+    fn preview_diff_marks_changed_rows_and_exact_inline_spans_once() {
+        let source = "alpha  beta\nkeep\n";
+        let edits = [SourceTextEdit {
+            range: SourceOffset(5)..SourceOffset(7),
+            replacement: " ".into(),
+        }];
+        let diff = build_preview_diff(source, &edits, 6000);
+        assert!(diff.before[0].changed);
+        assert_eq!(diff.before[0].highlights, vec![5..7]);
+        assert!(diff.after[0].changed);
+        assert_eq!(diff.after[0].highlights, vec![5..6]);
+        assert!(!diff.before[1].changed);
+        assert!(!diff.after[1].changed);
+    }
+
+    #[test]
+    fn preview_diff_marks_zero_width_insertions_and_deletions_by_line() {
+        let source = "a\nb\n";
+        let edits = [
+            SourceTextEdit {
+                range: SourceOffset(1)..SourceOffset(1),
+                replacement: "!".into(),
+            },
+            SourceTextEdit {
+                range: SourceOffset(2)..SourceOffset(3),
+                replacement: String::new(),
+            },
+        ];
+        let diff = build_preview_diff(source, &edits, 6000);
+        assert!(diff.before[0].changed);
+        assert!(diff.after[0].changed);
+        assert!(diff.before[1].changed);
     }
 
     #[test]

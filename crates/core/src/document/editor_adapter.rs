@@ -516,6 +516,76 @@ impl EditorAdapter {
         Ok(outcome)
     }
 
+    /// Toggle a fenced Markdown code block around the current source line or every physical line
+    /// touched by the selection. If the target is already inside a fenced code block, remove that
+    /// block's fences instead. The whole operation is one editor transaction/Undo step.
+    pub fn toggle_markdown_code_block(&mut self) -> CoreResult<EditOutcome> {
+        let source = self.source();
+        let (selection_start, selection_end, had_selection) =
+            self.selection().filter(|(a, b)| a != b).map_or_else(
+                || {
+                    let cursor = self.cursor.offset();
+                    (cursor, cursor, false)
+                },
+                |(a, b)| (a.0.min(b.0), a.0.max(b.0), true),
+            );
+        let line_start = source[..selection_start]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let end_anchor = if selection_end > selection_start
+            && source.as_bytes().get(selection_end.saturating_sub(1)) == Some(&b'\n')
+        {
+            selection_end - 1
+        } else {
+            selection_end
+        };
+        let line_end = source[end_anchor..]
+            .find('\n')
+            .map_or(source.len(), |index| end_anchor + index);
+
+        if let Some(fenced) = fenced_code_container(&source, line_start, line_end) {
+            let body = source[fenced.body_start..fenced.body_end].to_owned();
+            let old_cursor = self.cursor.offset();
+            let outcome = self.replace(fenced.range.clone(), &body)?;
+            if had_selection {
+                let selection_end = fenced.range.start + body.trim_end_matches('\n').len();
+                self.select(
+                    SourceOffset(fenced.range.start),
+                    SourceOffset(selection_end),
+                )?;
+            } else {
+                let mapped = if old_cursor <= fenced.body_start {
+                    fenced.range.start
+                } else if old_cursor >= fenced.body_end {
+                    fenced.range.start + body.trim_end_matches('\n').len()
+                } else {
+                    fenced.range.start + old_cursor.saturating_sub(fenced.body_start)
+                };
+                self.set_cursor(
+                    SourceOffset(mapped.min(fenced.range.start + body.len())),
+                    false,
+                )?;
+            }
+            return Ok(outcome);
+        }
+
+        let original = &source[line_start..line_end];
+        let replacement = format!("```\n{original}\n```");
+        let old_cursor = self.cursor.offset();
+        let outcome = self.replace(line_start..line_end, &replacement)?;
+        let body_start = line_start + 4;
+        if had_selection {
+            self.select(
+                SourceOffset(body_start),
+                SourceOffset(body_start + original.len()),
+            )?;
+        } else {
+            let relative = old_cursor.saturating_sub(line_start).min(original.len());
+            self.set_cursor(SourceOffset(body_start + relative), false)?;
+        }
+        Ok(outcome)
+    }
+
     /// Toggle a Markdown ATX heading on the current line or every line touched by the selection.
     pub fn toggle_markdown_heading(&mut self, level: usize) -> CoreResult<EditOutcome> {
         let level = level.clamp(1, 6);
@@ -832,6 +902,83 @@ impl EditorAdapter {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug)]
+struct FencedCodeContainer {
+    range: Range<usize>,
+    body_start: usize,
+    body_end: usize,
+}
+
+fn fenced_code_container(
+    source: &str,
+    target_start: usize,
+    target_end: usize,
+) -> Option<FencedCodeContainer> {
+    let mut open: Option<(usize, usize, u8, usize)> = None;
+    let mut byte = 0usize;
+    for raw_with_newline in source.split_inclusive('\n') {
+        let raw = raw_with_newline
+            .strip_suffix('\n')
+            .unwrap_or(raw_with_newline);
+        let line_start = byte;
+        let line_end = line_start + raw.len();
+        let line_end_with_newline = byte + raw_with_newline.len();
+        if let Some((open_start, body_start, marker, width)) = open {
+            if markdown_fence_marker(raw).is_some_and(|(candidate, candidate_width)| {
+                candidate == marker
+                    && candidate_width >= width
+                    && markdown_fence_is_closing(raw, candidate, candidate_width)
+            }) {
+                if target_start >= open_start && target_end <= line_end {
+                    return Some(FencedCodeContainer {
+                        range: open_start..line_end_with_newline,
+                        body_start,
+                        body_end: line_start,
+                    });
+                }
+                open = None;
+            }
+        } else if let Some((marker, width)) = markdown_fence_marker(raw)
+            && markdown_fence_is_opening(raw, marker, width)
+        {
+            open = Some((line_start, line_end_with_newline, marker, width));
+        }
+        byte = line_end_with_newline;
+    }
+    None
+}
+
+fn markdown_fence_marker(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches(|ch| matches!(ch, ' ' | '\t'));
+    let marker = *trimmed.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let width = trimmed
+        .as_bytes()
+        .iter()
+        .take_while(|byte| **byte == marker)
+        .count();
+    (width >= 3).then_some((marker, width))
+}
+
+fn markdown_fence_is_opening(line: &str, marker: u8, width: usize) -> bool {
+    let trimmed = line.trim_start_matches(|ch| matches!(ch, ' ' | '\t'));
+    let info = trimmed.get(width..).unwrap_or_default();
+    marker != b'`' || !info.contains('`')
+}
+
+fn markdown_fence_is_closing(line: &str, marker: u8, width: usize) -> bool {
+    let trimmed = line.trim_start_matches(|ch| matches!(ch, ' ' | '\t'));
+    trimmed
+        .as_bytes()
+        .iter()
+        .take_while(|byte| **byte == marker)
+        .count()
+        == width
+        && trimmed.get(width..).unwrap_or_default().trim().is_empty()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -30,6 +30,7 @@ pub const ACCENT: ThemeColorToken = ThemeColorToken(ThemeColorRole::Accent);
 pub const LINK: ThemeColorToken = ThemeColorToken(ThemeColorRole::Link);
 pub const WARNING: ThemeColorToken = ThemeColorToken(ThemeColorRole::Warning);
 pub const ERROR: ThemeColorToken = ThemeColorToken(ThemeColorRole::Error);
+pub const SUCCESS: ThemeColorToken = ThemeColorToken(ThemeColorRole::Success);
 pub const CODE: ThemeColorToken = ThemeColorToken(ThemeColorRole::MarkdownCode);
 pub const MARKDOWN_HEADING: ThemeColorToken = ThemeColorToken(ThemeColorRole::MarkdownHeading);
 pub const MARKDOWN_STRONG: ThemeColorToken = ThemeColorToken(ThemeColorRole::MarkdownStrong);

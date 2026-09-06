@@ -46,7 +46,7 @@ pub struct GitUiState {
     pub history_cache: HashMap<String, Arc<[GitHistoryEntry]>>,
     pub preview_loading_oid: Option<String>,
     pub restore_after_preview: Option<String>,
-    pub live_top_line_before_preview: Option<usize>,
+    pub preview_source_line_anchor: Option<usize>,
     pub preview: Option<HistoricalPreview>,
     pub pending_commit: Option<PendingGitCommit>,
     pub operation_in_flight: bool,
@@ -74,7 +74,7 @@ impl Default for GitUiState {
             history_cache: HashMap::new(),
             preview_loading_oid: None,
             restore_after_preview: None,
-            live_top_line_before_preview: None,
+            preview_source_line_anchor: None,
             preview: None,
             pending_commit: None,
             operation_in_flight: false,
@@ -101,7 +101,7 @@ impl GitUiState {
         self.history_cache.clear();
         self.preview_loading_oid = None;
         self.restore_after_preview = None;
-        self.live_top_line_before_preview = None;
+        self.preview_source_line_anchor = None;
         self.preview = None;
         self.pending_commit = None;
         self.status_generation = 0;

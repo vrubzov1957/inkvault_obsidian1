@@ -3837,6 +3837,20 @@ There are **no intentionally unresolved critical A/B decisions** in handbook v1.
 
 ---
 
+## 35.1. Iteration 21 editor/transform implementation amendment
+
+This narrow amendment records repository reality without reopening the foundation architecture:
+
+- persisted editor typography now has separate `editor_font_family` and `code_font_family`; fenced-code rows use the latter, while prose and inline code keep the editor family;
+- optional line numbers are projection/UI metadata, not source. Global numbers use physical `VisualBlock::line_index`; fenced-code relative ordinals are computed once during `DisplayMap` construction. Both use the existing muted text semantic and remain virtualized;
+- inline rename surfaces are single-line text controls and must preserve UTF-8 boundaries, selection state, standard clipboard/select-all behavior and GPUI shaped-text hit-testing;
+- Git-history navigation preserves a physical top-source-line anchor across current/snapshot transitions and maps/clamps that anchor only after the target projection is available; snapshot-specific visual row numbers are not durable navigation state;
+- ADR-0006 remains authoritative for document transforms. Guests return bounded source edits only. The host may precompute a Git-like diff from a validated plan and virtualize its display, but preview policy, rendering, Apply and Undo remain host-owned and no WIT expansion follows from diff presentation.
+
+These refinements do not authorize a second editor model, arbitrary plugin UI, per-frame whole-document diffing, or theme-specific hard-coded colors.
+
+---
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`

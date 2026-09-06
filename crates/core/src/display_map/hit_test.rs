@@ -54,6 +54,7 @@ mod tests {
             line_index: 0,
             raw_reveal: false,
             code_block: None,
+            code_line_number: None,
             code_language: None,
             list_content_start: None,
             task_marker: None,

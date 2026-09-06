@@ -70,6 +70,8 @@ pub struct VisualBlock {
     pub line_index: usize,
     pub raw_reveal: bool,
     pub code_block: Option<CodeBlockPart>,
+    /// One-based line number inside a fenced code body. Fence rows are unnumbered.
+    pub code_line_number: Option<usize>,
     /// Normalized fenced-code info-string language, propagated to every line in the block.
     pub code_language: Option<String>,
     /// Source byte where list item content begins after indentation, marker, and optional task box.

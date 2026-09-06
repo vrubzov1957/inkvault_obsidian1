@@ -145,9 +145,13 @@ fn fenced_code_keeps_blank_lines_in_one_block_and_propagates_language() {
     let map = build_display_map(source, Revision(13), 99);
     assert_eq!(map.blocks[0].code_language.as_deref(), Some("rust"));
     assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[1].code_line_number, Some(1));
     assert_eq!(map.blocks[2].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[2].code_line_number, Some(2));
     assert_eq!(map.blocks[2].visible_text(), "");
     assert_eq!(map.blocks[2].code_language.as_deref(), Some("rust"));
+    assert_eq!(map.blocks[3].code_line_number, Some(3));
+    assert_eq!(map.blocks[4].code_line_number, Some(4));
     assert_eq!(map.blocks[5].code_block, Some(CodeBlockPart::ClosingFence));
     assert_eq!(map.blocks[5].code_language.as_deref(), Some("rust"));
 }
@@ -170,13 +174,17 @@ fn fenced_code_accepts_indented_fences_but_rejects_backticks_in_info_string() {
     let map = build_display_map(source, Revision(15), 99);
 
     assert_eq!(map.blocks[0].code_block, Some(CodeBlockPart::OpeningFence));
+    assert_eq!(map.blocks[0].code_line_number, None);
     assert_eq!(map.blocks[0].code_language.as_deref(), Some("rust"));
     assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[1].code_line_number, Some(1));
     assert_eq!(map.blocks[2].code_block, Some(CodeBlockPart::ClosingFence));
+    assert_eq!(map.blocks[2].code_line_number, None);
 
     assert_eq!(map.blocks[3].code_block, Some(CodeBlockPart::OpeningFence));
     assert_eq!(map.blocks[3].code_language.as_deref(), Some("yaml"));
     assert_eq!(map.blocks[4].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[4].code_line_number, Some(1));
     assert_eq!(map.blocks[5].code_block, Some(CodeBlockPart::ClosingFence));
 
     assert_eq!(map.blocks[6].code_block, None);
@@ -205,6 +213,9 @@ fn reading_mode_collapses_commonmark_soft_line_breaks_to_spaces() {
     assert_eq!(map.source_line_range_for_block(0), Some(0..3));
     assert_eq!(map.block_index_for_source_line(0), Some(0));
     assert_eq!(map.block_index_for_source_line(2), Some(0));
+    // Git-history and session restoration deliberately ask for the same physical line even when
+    // the target snapshot has fewer source lines; the projection must clamp to its last block.
+    assert_eq!(map.block_index_for_source_line(999), Some(0));
 }
 
 #[test]

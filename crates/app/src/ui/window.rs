@@ -47,8 +47,8 @@ use crate::{
         shell::{
             ACCENT, BG_CODE, BG_EDITOR, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR,
             BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER, CODE, ERROR, ICON,
-            ICON_MUTED, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED,
-            UI_FONT_FAMILY, WARNING,
+            ICON_MUTED, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, SUCCESS, TEXT, TEXT_CHROME,
+            TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -681,6 +681,7 @@ struct RenameEdit {
     original_value: String,
     value: String,
     cursor: usize,
+    selection_anchor: Option<usize>,
     surface: RenameSurface,
 }
 
@@ -734,6 +735,7 @@ enum FontSettingTarget {
     Interface,
     Tree,
     Editor,
+    Code,
 }
 
 impl FontSettingTarget {
@@ -742,6 +744,7 @@ impl FontSettingTarget {
             Self::Interface => "Interface font",
             Self::Tree => "File tree font",
             Self::Editor => "Editor font",
+            Self::Code => "Code block font",
         }
     }
 }
@@ -781,6 +784,7 @@ impl SettingsWindow {
             available_fonts.push(settings.ui_font_family.clone());
             available_fonts.push(settings.tree_font_family.clone());
             available_fonts.push(settings.editor_font_family.clone());
+            available_fonts.push(settings.code_font_family.clone());
         }
         available_fonts.sort_by_key(|font| font.to_lowercase());
         available_fonts.dedup();
@@ -1186,6 +1190,7 @@ impl SettingsWindow {
             FontSettingTarget::Interface => &self.settings.ui_font_family,
             FontSettingTarget::Tree => &self.settings.tree_font_family,
             FontSettingTarget::Editor => &self.settings.editor_font_family,
+            FontSettingTarget::Code => &self.settings.code_font_family,
         };
         let current_index = self
             .available_fonts
@@ -1204,6 +1209,7 @@ impl SettingsWindow {
             FontSettingTarget::Interface => self.settings.ui_font_family = family,
             FontSettingTarget::Tree => self.settings.tree_font_family = family,
             FontSettingTarget::Editor => self.settings.editor_font_family = family,
+            FontSettingTarget::Code => self.settings.code_font_family = family,
         }
         self.apply_to_workspace(cx);
         cx.notify();
@@ -1221,6 +1227,7 @@ impl SettingsWindow {
             FontSettingTarget::Editor => {
                 self.settings.font_size = (self.settings.font_size + delta).clamp(12.0, 28.0)
             }
+            FontSettingTarget::Code => {}
         }
         self.apply_to_workspace(cx);
         cx.notify();
@@ -1322,6 +1329,7 @@ impl SettingsWindow {
             FontSettingTarget::Interface => self.settings.ui_font_family.clone(),
             FontSettingTarget::Tree => self.settings.tree_font_family.clone(),
             FontSettingTarget::Editor => self.settings.editor_font_family.clone(),
+            FontSettingTarget::Code => self.settings.code_font_family.clone(),
         };
         div()
             .flex()
@@ -1889,8 +1897,13 @@ impl SettingsWindow {
                 let minimap_width = format!("{:.0}px", self.settings.minimap_width);
                 card = card
                     .child(
-                        Self::setting_row(&self.settings, "Editor font", "Cycle the font used for rendered Markdown and code.")
+                        Self::setting_row(&self.settings, "Editor font", "Cycle the font used for rendered Markdown outside fenced code blocks.")
                             .child(self.font_control(FontSettingTarget::Editor, cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Code block font", "Choose a separate font family used only inside fenced code blocks.")
+                            .child(self.font_control(FontSettingTarget::Code, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
@@ -1907,6 +1920,15 @@ impl SettingsWindow {
                         Self::setting_row(&self.settings, "Reading mode", "Read-only rendered mode shared with the book control in the workspace toolbar.")
                             .child(Self::control_button(&self.settings, "settings-window-reading", reading, cx.listener(|this, _, _, cx| {
                                 this.settings.reading_mode = !this.settings.reading_mode;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Line numbers", "Show physical source-line numbers and relative numbers inside fenced code blocks. Only visible editor rows are rendered.")
+                            .child(Self::control_button(&self.settings, "settings-window-line-numbers", if self.settings.show_line_numbers { "On" } else { "Off" }, cx.listener(|this, _, _, cx| {
+                                this.settings.show_line_numbers = !this.settings.show_line_numbers;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }))),
@@ -2368,19 +2390,11 @@ struct PendingEditorBlockLayout {
     visible_offset: usize,
 }
 
-fn transform_preview_lines(source: &str) -> Arc<[SharedString]> {
-    crate::plugins::transform::compact_preview(source, 6000)
-        .split('\n')
-        .map(|line| SharedString::from(line.to_owned()))
-        .collect::<Vec<_>>()
-        .into()
-}
-
 #[derive(Clone, Debug)]
 struct PendingTransformPreview {
     plan: TransformPlan,
-    before_lines: Arc<[SharedString]>,
-    after_lines: Arc<[SharedString]>,
+    before_lines: Arc<[crate::plugins::transform::TransformPreviewLine]>,
+    after_lines: Arc<[crate::plugins::transform::TransformPreviewLine]>,
 }
 
 struct TreeProjectionCache {
@@ -2517,6 +2531,7 @@ impl WorkspaceWindow {
             app.settings.ui_font_family.clone(),
             app.settings.tree_font_family.clone(),
             app.settings.editor_font_family.clone(),
+            app.settings.code_font_family.clone(),
             UI_FONT_FAMILY.to_owned(),
         ];
         available_fonts.sort_by_key(|name| name.to_lowercase());
@@ -2925,16 +2940,17 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let before = invocation.source.to_string();
-        let after = crate::plugins::transform::preview_after(&before, &plan.edits);
-        let before_lines = transform_preview_lines(&before);
-        let after_lines = transform_preview_lines(&after);
-        self.transform_before_list.reset(before_lines.len());
-        self.transform_after_list.reset(after_lines.len());
+        let diff = crate::plugins::transform::build_preview_diff(
+            invocation.source.as_ref(),
+            &plan.edits,
+            6000,
+        );
+        self.transform_before_list.reset(diff.before.len());
+        self.transform_after_list.reset(diff.after.len());
         self.pending_transform_preview = Some(PendingTransformPreview {
             plan,
-            before_lines,
-            after_lines,
+            before_lines: diff.before,
+            after_lines: diff.after,
         });
         cx.notify();
     }
@@ -3831,7 +3847,7 @@ impl WorkspaceWindow {
             }
         }
         if self.rename_edit.is_some() {
-            self.handle_rename_key(event);
+            self.handle_rename_key(event, cx);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -4235,13 +4251,38 @@ impl WorkspaceWindow {
             relative_path: node.relative_path,
             original_value: value.clone(),
             cursor: value.len(),
+            selection_anchor: None,
             value,
             surface,
         });
         self.reset_caret_blink();
     }
 
-    fn handle_rename_key(&mut self, event: &KeyDownEvent) {
+    fn handle_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let shortcut = (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+            && !event.keystroke.modifiers.alt;
+        if shortcut {
+            match event.keystroke.key.as_str() {
+                "a" => {
+                    self.select_all_rename();
+                    return;
+                }
+                "c" => {
+                    self.copy_rename_selection(cx);
+                    return;
+                }
+                "x" => {
+                    self.cut_rename_selection(cx);
+                    return;
+                }
+                "v" => {
+                    self.paste_rename_clipboard(cx);
+                    return;
+                }
+                _ => return,
+            }
+        }
+        let extend = event.keystroke.modifiers.shift;
         match event.keystroke.key.as_str() {
             "escape" => {
                 self.rename_edit = None;
@@ -4253,43 +4294,65 @@ impl WorkspaceWindow {
             }
             "left" => {
                 if let Some(edit) = self.rename_edit.as_mut() {
-                    edit.cursor = previous_char_boundary(&edit.value, edit.cursor);
+                    if !extend && let Some(range) = rename_selection_range(edit) {
+                        edit.cursor = range.start;
+                        edit.selection_anchor = None;
+                    } else {
+                        rename_prepare_selection(edit, extend);
+                        edit.cursor = previous_char_boundary(&edit.value, edit.cursor);
+                        rename_finish_selection(edit, extend);
+                    }
                 }
                 return;
             }
             "right" => {
                 if let Some(edit) = self.rename_edit.as_mut() {
-                    edit.cursor = next_char_boundary(&edit.value, edit.cursor);
+                    if !extend && let Some(range) = rename_selection_range(edit) {
+                        edit.cursor = range.end;
+                        edit.selection_anchor = None;
+                    } else {
+                        rename_prepare_selection(edit, extend);
+                        edit.cursor = next_char_boundary(&edit.value, edit.cursor);
+                        rename_finish_selection(edit, extend);
+                    }
                 }
                 return;
             }
             "home" => {
                 if let Some(edit) = self.rename_edit.as_mut() {
+                    rename_prepare_selection(edit, extend);
                     edit.cursor = 0;
+                    rename_finish_selection(edit, extend);
                 }
                 return;
             }
             "end" => {
                 if let Some(edit) = self.rename_edit.as_mut() {
+                    rename_prepare_selection(edit, extend);
                     edit.cursor = edit.value.len();
+                    rename_finish_selection(edit, extend);
                 }
                 return;
             }
             "backspace" => {
                 if let Some(edit) = self.rename_edit.as_mut() {
-                    let previous = previous_char_boundary(&edit.value, edit.cursor);
-                    if previous < edit.cursor {
-                        edit.value.replace_range(previous..edit.cursor, "");
-                        edit.cursor = previous;
+                    if !delete_rename_selection(edit) {
+                        let previous = previous_char_boundary(&edit.value, edit.cursor);
+                        if previous < edit.cursor {
+                            edit.value.replace_range(previous..edit.cursor, "");
+                            edit.cursor = previous;
+                        }
                     }
                 }
                 return;
             }
             "delete" => {
                 if let Some(edit) = self.rename_edit.as_mut() {
-                    let next = next_char_boundary(&edit.value, edit.cursor);
-                    if next > edit.cursor {
-                        edit.value.replace_range(edit.cursor..next, "");
+                    if !delete_rename_selection(edit) {
+                        let next = next_char_boundary(&edit.value, edit.cursor);
+                        if next > edit.cursor {
+                            edit.value.replace_range(edit.cursor..next, "");
+                        }
                     }
                 }
                 return;
@@ -4306,9 +4369,52 @@ impl WorkspaceWindow {
             && !text.is_empty()
             && let Some(edit) = self.rename_edit.as_mut()
         {
-            edit.value.insert_str(edit.cursor, text);
-            edit.cursor += text.len();
+            replace_rename_selection(edit, text);
         }
+    }
+
+    fn copy_rename_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(edit) = self.rename_edit.as_ref() else {
+            return false;
+        };
+        let Some(range) = rename_selection_range(edit) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(edit.value[range].to_owned()));
+        true
+    }
+
+    fn cut_rename_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.rename_edit.as_ref().and_then(|edit| {
+            rename_selection_range(edit).map(|range| edit.value[range].to_owned())
+        }) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.rename_edit
+            .as_mut()
+            .is_some_and(delete_rename_selection)
+    }
+
+    fn paste_rename_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return false;
+        };
+        let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        let Some(edit) = self.rename_edit.as_mut() else {
+            return false;
+        };
+        replace_rename_selection(edit, &text);
+        true
+    }
+
+    fn select_all_rename(&mut self) -> bool {
+        let Some(edit) = self.rename_edit.as_mut() else {
+            return false;
+        };
+        edit.selection_anchor = Some(0);
+        edit.cursor = edit.value.len();
+        true
     }
 
     fn commit_rename(&mut self) -> bool {
@@ -6197,7 +6303,26 @@ impl WorkspaceWindow {
         })
     }
 
+    fn current_editor_top_source_line(&self, document_id: DocumentId) -> usize {
+        // A snapshot switch installs a physical-line scroll anchor that is consumed by the next
+        // editor render. If the user switches snapshots again before that render, preserve the
+        // pending anchor instead of sampling stale ListState geometry from the previous snapshot.
+        if let Some(source_line) = self.editor.pending_scroll_source_line {
+            return source_line;
+        }
+        let top_block = if self.editor_list_document == Some(document_id) {
+            self.editor_list.logical_scroll_top().item_ix
+        } else {
+            self.editor.top_visible_line
+        };
+        self.editor.source_line_for_block_index(top_block)
+    }
+
     fn close_git_preview(&mut self) -> bool {
+        let source_line = self
+            .vault
+            .active_document
+            .map(|document_id| self.current_editor_top_source_line(document_id));
         let changed = self.git.preview.take().is_some()
             || self.git.preview_loading_oid.take().is_some()
             || self.git.restore_after_preview.take().is_some();
@@ -6207,10 +6332,10 @@ impl WorkspaceWindow {
             self.editor.invalidate_projection();
             self.editor_list_document = None;
             self.mouse_selection_anchor = None;
-            if let Some(top_line) = self.git.live_top_line_before_preview.take() {
-                self.editor.pending_scroll_line = Some(top_line);
-            }
+            self.editor.pending_scroll_source_line = source_line;
+            self.editor.pending_scroll_line = None;
         }
+        self.git.preview_source_line_anchor = None;
         changed
     }
 
@@ -6231,7 +6356,7 @@ impl WorkspaceWindow {
         self.git.history_entries = Arc::from([]);
         self.git.preview_loading_oid = None;
         self.git.restore_after_preview = None;
-        self.git.live_top_line_before_preview = None;
+        self.git.preview_source_line_anchor = None;
     }
 
     fn schedule_git_status_refresh(&mut self) {
@@ -6465,9 +6590,13 @@ impl WorkspaceWindow {
                             committed_at,
                             source: Arc::<str>::from(source),
                         });
+                        let source_line_anchor = self.git.preview_source_line_anchor.take();
                         self.editor.invalidate_projection();
                         self.editor_list_document = None;
+                        self.editor.pending_scroll_source_line = source_line_anchor;
+                        self.editor.pending_scroll_line = None;
                         if restore_now {
+                            self.git.preview_source_line_anchor = source_line_anchor;
                             self.git.restore_after_preview = None;
                             self.restore_git_preview(cx);
                         }
@@ -6677,14 +6806,8 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
-        if self.git.preview.is_none() && self.git.preview_loading_oid.is_none() {
-            let top_line = if self.editor_list_document == Some(document_id) {
-                self.editor_list.logical_scroll_top().item_ix
-            } else {
-                self.editor.top_visible_line
-            };
-            self.git.live_top_line_before_preview = Some(top_line);
-        }
+        self.git.preview_source_line_anchor =
+            Some(self.current_editor_top_source_line(document_id));
         if restore_after_load
             && self.git.preview.as_ref().is_some_and(|preview| {
                 preview.document_id == document_id
@@ -6714,6 +6837,11 @@ impl WorkspaceWindow {
     }
 
     fn restore_git_preview(&mut self, cx: &mut Context<Self>) {
+        let source_line_anchor = self.git.preview_source_line_anchor.take().or_else(|| {
+            self.vault
+                .active_document
+                .map(|document_id| self.current_editor_top_source_line(document_id))
+        });
         let Some(preview) = self.git.preview.take() else {
             return;
         };
@@ -6742,9 +6870,8 @@ impl WorkspaceWindow {
                     .insert(preview.document_id, Instant::now());
                 self.editor.invalidate_projection();
                 self.editor_list_document = None;
-                if let Some(top_line) = self.git.live_top_line_before_preview.take() {
-                    self.editor.pending_scroll_line = Some(top_line);
-                }
+                self.editor.pending_scroll_source_line = source_line_anchor;
+                self.editor.pending_scroll_line = None;
                 self.sync_reveal_to_active_cursor();
                 self.git.last_status_signature = None;
                 self.git.active_status = None;
@@ -7792,6 +7919,33 @@ impl WorkspaceWindow {
         }
     }
 
+    fn apply_markdown_code_block(&mut self, cx: &mut Context<Self>) {
+        if !self.formatting_targets_editor() {
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let edited = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| {
+                let edited = document.editor.toggle_markdown_code_block().is_ok();
+                if edited {
+                    document.mark_edited();
+                }
+                edited
+            });
+        if edited {
+            self.editor.dirty_since.insert(document_id, Instant::now());
+            self.app.status_message = None;
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
+            cx.notify();
+        }
+    }
+
     fn on_toggle_bold(&mut self, _: &ToggleBold, _: &mut Window, cx: &mut Context<Self>) {
         self.apply_markdown_wrap("**", cx);
     }
@@ -7816,6 +7970,15 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.apply_markdown_wrap("`", cx);
+    }
+
+    fn on_toggle_code_block(
+        &mut self,
+        _: &ToggleCodeBlock,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_markdown_code_block(cx);
     }
 
     fn on_toggle_heading_1(&mut self, _: &ToggleHeading1, _: &mut Window, cx: &mut Context<Self>) {
@@ -7967,7 +8130,9 @@ impl WorkspaceWindow {
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        let changed = if self.search.mode == SearchMode::Spotlight {
+        let changed = if self.rename_edit.is_some() {
+            self.copy_rename_selection(cx)
+        } else if self.search.mode == SearchMode::Spotlight {
             self.copy_spotlight_selection(cx)
         } else {
             self.copy_editor_selection(cx)
@@ -7977,7 +8142,9 @@ impl WorkspaceWindow {
         }
     }
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        let changed = if self.search.mode == SearchMode::Spotlight {
+        let changed = if self.rename_edit.is_some() {
+            self.cut_rename_selection(cx)
+        } else if self.search.mode == SearchMode::Spotlight {
             self.cut_spotlight_selection(cx)
         } else {
             self.cut_editor_selection(cx)
@@ -7987,7 +8154,9 @@ impl WorkspaceWindow {
         }
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let changed = if self.search.mode == SearchMode::Spotlight {
+        let changed = if self.rename_edit.is_some() {
+            self.paste_rename_clipboard(cx)
+        } else if self.search.mode == SearchMode::Spotlight {
             self.paste_spotlight_clipboard(cx)
         } else {
             self.paste_editor_clipboard(cx)
@@ -7997,7 +8166,9 @@ impl WorkspaceWindow {
         }
     }
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        let changed = if self.search.mode == SearchMode::Spotlight {
+        let changed = if self.rename_edit.is_some() {
+            self.select_all_rename()
+        } else if self.search.mode == SearchMode::Spotlight {
             self.select_all_spotlight()
         } else {
             self.select_all_editor()
@@ -8618,26 +8789,86 @@ impl WorkspaceWindow {
             if let Some(edit) = rename_edit.as_ref().filter(|edit| edit.file_id == id) {
                 if edit.surface == RenameSurface::Tree {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
-                    let (before, after) = edit.value.split_at(cursor);
-                    let mut caret = div().w(rems(1.0 / 16.0)).h(rems(15.0 / 16.0)).flex_none();
-                    if caret_visible {
-                        caret = caret.bg(TEXT);
-                    }
+                    let highlights = rename_selection_range(edit)
+                        .map(|range| {
+                            vec![(
+                                range,
+                                HighlightStyle {
+                                    color: Some(Hsla::from(TEXT)),
+                                    background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
+                                    ..Default::default()
+                                },
+                            )]
+                        })
+                        .unwrap_or_default();
+                    let text = StyledText::new(edit.value.clone()).with_highlights(highlights);
+                    let layout = text.layout().clone();
+                    let caret_layout = layout.clone();
+                    let click_layout = layout;
                     let rename_weak = weak.clone();
+                    let rename_out_weak = weak.clone();
+                    let caret = caret_visible.then(|| {
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                if let Some(position) = caret_layout.position_for_index(cursor) {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            position,
+                                            size(px(1.0), caret_layout.line_height()),
+                                        ),
+                                        TEXT.rgba(),
+                                    ));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .top(rems(0.0 / 16.0))
+                        .right(rems(0.0 / 16.0))
+                        .bottom(rems(0.0 / 16.0))
+                        .left(rems(0.0 / 16.0))
+                    });
                     label = label
+                        .relative()
                         .flex()
                         .items_center()
                         .text_color(TEXT)
-                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |event: &MouseDownEvent, window, app| {
+                                app.stop_propagation();
+                                let cursor = click_layout
+                                    .index_for_position(event.position)
+                                    .unwrap_or_else(|nearest| nearest)
+                                    .min(click_layout.len());
+                                let _ = rename_weak.update(app, |this, cx| {
+                                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                                        edit.file_id == id && edit.surface == RenameSurface::Tree
+                                    }) {
+                                        if event.modifiers.shift && edit.selection_anchor.is_none()
+                                        {
+                                            edit.selection_anchor = Some(edit.cursor);
+                                        } else if !event.modifiers.shift {
+                                            edit.selection_anchor = None;
+                                        }
+                                        edit.cursor = clamp_char_boundary(&edit.value, cursor);
+                                        rename_finish_selection(edit, event.modifiers.shift);
+                                        this.reset_caret_blink();
+                                    }
+                                    window.focus(&this.focus_handle);
+                                    cx.notify();
+                                });
+                            },
+                        )
                         .on_mouse_down_out(move |_, _, app| {
-                            let _ = rename_weak.update(app, |this, cx| {
+                            let _ = rename_out_weak.update(app, |this, cx| {
                                 let _ = this.commit_rename();
                                 cx.notify();
                             });
                         })
-                        .child(before.to_owned())
-                        .child(caret)
-                        .child(after.to_owned());
+                        .child(text)
+                        .when_some(caret, |label, caret| label.child(caret));
                 } else {
                     label = label.child(edit.value.clone());
                 }
@@ -9504,20 +9735,81 @@ impl WorkspaceWindow {
                 title = title.text_color(TEXT);
                 if edit.surface == RenameSurface::Header {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
-                    let (before, after) = edit.value.split_at(cursor);
-                    let mut caret = div().w(rems(1.0 / 16.0)).h(rems(1.0)).flex_none();
-                    if self.caret_visible {
-                        caret = caret.bg(TEXT);
-                    }
+                    let highlights = rename_selection_range(edit)
+                        .map(|range| {
+                            vec![(
+                                range,
+                                HighlightStyle {
+                                    color: Some(Hsla::from(TEXT)),
+                                    background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
+                                    ..Default::default()
+                                },
+                            )]
+                        })
+                        .unwrap_or_default();
+                    let text = StyledText::new(edit.value.clone()).with_highlights(highlights);
+                    let layout = text.layout().clone();
+                    let caret_layout = layout.clone();
+                    let click_layout = layout;
+                    let rename_weak = cx.weak_entity();
+                    let caret = self.caret_visible.then(|| {
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                if let Some(position) = caret_layout.position_for_index(cursor) {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            position,
+                                            size(px(1.0), caret_layout.line_height()),
+                                        ),
+                                        TEXT.rgba(),
+                                    ));
+                                }
+                            },
+                        )
+                        .absolute()
+                        .top(rems(0.0 / 16.0))
+                        .right(rems(0.0 / 16.0))
+                        .bottom(rems(0.0 / 16.0))
+                        .left(rems(0.0 / 16.0))
+                    });
                     title = title
-                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .relative()
+                        .cursor(CursorStyle::IBeam)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            move |event: &MouseDownEvent, window, app| {
+                                app.stop_propagation();
+                                let cursor = click_layout
+                                    .index_for_position(event.position)
+                                    .unwrap_or_else(|nearest| nearest)
+                                    .min(click_layout.len());
+                                let _ = rename_weak.update(app, |this, cx| {
+                                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                                        edit.file_id == file_id
+                                            && edit.surface == RenameSurface::Header
+                                    }) {
+                                        if event.modifiers.shift && edit.selection_anchor.is_none()
+                                        {
+                                            edit.selection_anchor = Some(edit.cursor);
+                                        } else if !event.modifiers.shift {
+                                            edit.selection_anchor = None;
+                                        }
+                                        edit.cursor = clamp_char_boundary(&edit.value, cursor);
+                                        rename_finish_selection(edit, event.modifiers.shift);
+                                        this.reset_caret_blink();
+                                    }
+                                    window.focus(&this.focus_handle);
+                                    cx.notify();
+                                });
+                            },
+                        )
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             let _ = this.commit_rename();
                             cx.notify();
                         }))
-                        .child(before.to_owned())
-                        .child(caret)
-                        .child(after.to_owned());
+                        .child(text)
+                        .when_some(caret, |title, caret| title.child(caret));
                 } else {
                     title = title.child(
                         div()
@@ -10460,6 +10752,11 @@ impl WorkspaceWindow {
         };
         let editor_font_size = self.app.settings.font_size;
         let editor_font_family = self.app.settings.editor_font_family.clone();
+        let code_font_family = self.app.settings.code_font_family.clone();
+        let show_line_numbers = self.app.settings.show_line_numbers;
+        let line_number_digits = map.source_line_count.max(1).to_string().len() as f32;
+        let line_number_gutter_width =
+            (18.0 + line_number_digits * 8.0) * self.app.settings.ui_zoom;
         let ui_zoom = self.app.settings.ui_zoom;
         self.editor_block_layouts.borrow_mut().clear();
         let editor_block_layouts = self.editor_block_layouts.clone();
@@ -10486,6 +10783,9 @@ impl WorkspaceWindow {
                 source_for_list.clone(),
                 editor_font_size,
                 editor_font_family.clone(),
+                code_font_family.clone(),
+                show_line_numbers,
+                line_number_gutter_width,
                 ui_zoom,
                 indent_space_advance,
                 readable_width,
@@ -11594,6 +11894,7 @@ impl WorkspaceWindow {
             FontSettingTarget::Interface => &self.app.settings.ui_font_family,
             FontSettingTarget::Tree => &self.app.settings.tree_font_family,
             FontSettingTarget::Editor => &self.app.settings.editor_font_family,
+            FontSettingTarget::Code => &self.app.settings.code_font_family,
         }
     }
 
@@ -11611,6 +11912,7 @@ impl WorkspaceWindow {
                 self.app.settings.font_size =
                     (self.app.settings.font_size + delta).clamp(12.0, 28.0);
             }
+            FontSettingTarget::Code => {}
         }
         self.persist_app_settings();
         cx.notify();
@@ -11626,6 +11928,7 @@ impl WorkspaceWindow {
             FontSettingTarget::Interface => self.app.settings.ui_font_family = family,
             FontSettingTarget::Tree => self.app.settings.tree_font_family = family,
             FontSettingTarget::Editor => self.app.settings.editor_font_family = family,
+            FontSettingTarget::Code => self.app.settings.code_font_family = family,
         }
         self.font_picker = None;
         self.persist_app_settings();
@@ -12238,7 +12541,13 @@ impl WorkspaceWindow {
                 } else {
                     "Off"
                 };
+                let line_numbers_label = if self.app.settings.show_line_numbers {
+                    "On"
+                } else {
+                    "Off"
+                };
                 let editor_font_button = self.settings_font_button(FontSettingTarget::Editor, cx);
+                let code_font_button = self.settings_font_button(FontSettingTarget::Code, cx);
                 content = content.child(
                     div()
                         .w_full()
@@ -12251,9 +12560,18 @@ impl WorkspaceWindow {
                             Self::settings_row(
                                 &self.app.settings,
                                 "Editor font",
-                                "Choose any font family reported by the operating system text service.",
+                                "Choose the font family used by rendered Markdown outside fenced code blocks.",
                             )
                             .child(editor_font_button),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Code block font",
+                                "Choose a separate font family used only inside fenced code blocks.",
+                            )
+                            .child(code_font_button),
                         )
                         .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
@@ -12305,6 +12623,24 @@ impl WorkspaceWindow {
                                 reading_label,
                                 "settings-reading-mode",
                                 cx.listener(|this, _, _, cx| this.toggle_reading_mode(cx)),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Line numbers",
+                                "Show physical source-line numbers plus relative code-block numbers. Rendering remains virtualized to visible rows.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                line_numbers_label,
+                                "settings-line-numbers",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.show_line_numbers = !this.app.settings.show_line_numbers;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
                             )),
                         )
                         .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
@@ -12438,10 +12774,38 @@ impl WorkspaceWindow {
         let before = list(
             self.transform_before_list.clone(),
             move |index, _window, _cx| {
+                let line = &before_lines[index];
+                let highlights = line
+                    .highlights
+                    .iter()
+                    .cloned()
+                    .map(|range| {
+                        (
+                            range,
+                            HighlightStyle {
+                                color: Some(Hsla::from(TEXT)),
+                                background_color: Some(Hsla::from(ERROR.with_alpha(0.28))),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let text = StyledText::new(line.text.clone()).with_highlights(highlights);
                 div()
                     .w_full()
                     .min_h(rems(17.0 / 16.0))
-                    .child(before_lines[index].clone())
+                    .flex()
+                    .items_start()
+                    .when(line.changed, |row| row.bg(ERROR.with_alpha(0.11)))
+                    .child(
+                        div()
+                            .w(rems(18.0 / 16.0))
+                            .flex_none()
+                            .text_center()
+                            .text_color(ERROR)
+                            .child(if line.changed { "−" } else { "" }),
+                    )
+                    .child(div().flex_1().min_w(rems(0.0 / 16.0)).child(text))
                     .into_any_element()
             },
         )
@@ -12454,10 +12818,38 @@ impl WorkspaceWindow {
         let after = list(
             self.transform_after_list.clone(),
             move |index, _window, _cx| {
+                let line = &after_lines[index];
+                let highlights = line
+                    .highlights
+                    .iter()
+                    .cloned()
+                    .map(|range| {
+                        (
+                            range,
+                            HighlightStyle {
+                                color: Some(Hsla::from(TEXT)),
+                                background_color: Some(Hsla::from(SUCCESS.with_alpha(0.28))),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let text = StyledText::new(line.text.clone()).with_highlights(highlights);
                 div()
                     .w_full()
                     .min_h(rems(17.0 / 16.0))
-                    .child(after_lines[index].clone())
+                    .flex()
+                    .items_start()
+                    .when(line.changed, |row| row.bg(SUCCESS.with_alpha(0.11)))
+                    .child(
+                        div()
+                            .w(rems(18.0 / 16.0))
+                            .flex_none()
+                            .text_center()
+                            .text_color(SUCCESS)
+                            .child(if line.changed { "+" } else { "" }),
+                    )
+                    .child(div().flex_1().min_w(rems(0.0 / 16.0)).child(text))
                     .into_any_element()
             },
         )
@@ -13566,6 +13958,7 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_toggle_italic))
             .on_action(cx.listener(Self::on_toggle_strikethrough))
             .on_action(cx.listener(Self::on_toggle_inline_code))
+            .on_action(cx.listener(Self::on_toggle_code_block))
             .on_action(cx.listener(Self::on_toggle_heading_1))
             .on_action(cx.listener(Self::on_toggle_heading_2))
             .on_action(cx.listener(Self::on_toggle_heading_3))
@@ -13596,6 +13989,9 @@ fn render_editor_block(
     source_owner: Arc<str>,
     editor_font_size: f32,
     editor_font_family: String,
+    code_font_family: String,
+    show_line_numbers: bool,
+    line_number_gutter_width: f32,
     ui_zoom: f32,
     indent_space_advance: f32,
     readable_width: f32,
@@ -13665,16 +14061,40 @@ fn render_editor_block(
             .min_w(rems(0.0 / 16.0))
             .min_h(rems(31.0 / 16.0))
             .bg(BG_CODE)
-            .px(rems(18.0 / 16.0))
+            .pl(px(if show_line_numbers {
+                52.0 * ui_zoom
+            } else {
+                18.0 * ui_zoom
+            }))
+            .pr(rems(18.0 / 16.0))
             .pt(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
             .pb(px((if round_bottom { 10.0 } else { 3.0 }) * ui_zoom))
-            .font_family(editor_font_family.clone())
+            .font_family(code_font_family.clone())
             .text_size(px(editor_block::font_px(style) * font_scale))
             .line_height(px(editor_block::line_height_px(style) * font_scale))
             .text_color(CODE)
             .whitespace_normal()
             .cursor(CursorStyle::IBeam)
             .child(text);
+        if show_line_numbers {
+            let code_number = block
+                .code_line_number
+                .map(|line| line.to_string())
+                .unwrap_or_default();
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(12.0 * ui_zoom))
+                    .top(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
+                    .w(px(26.0 * ui_zoom))
+                    .text_right()
+                    .font_family(code_font_family.clone())
+                    .text_size(px(10.0 * ui_zoom))
+                    .line_height(px(editor_block::line_height_px(style) * font_scale))
+                    .text_color(TEXT_MUTED)
+                    .child(code_number),
+            );
+        }
         if round_top {
             row = row.rounded_t_md();
         }
@@ -13686,7 +14106,11 @@ fn render_editor_block(
                 row = row.child(
                     div()
                         .absolute()
-                        .left(rems(18.0 / 16.0))
+                        .left(px(if show_line_numbers {
+                            52.0 * ui_zoom
+                        } else {
+                            18.0 * ui_zoom
+                        }))
                         .top(px((if round_top { 11.0 } else { 4.0 }) * ui_zoom))
                         .w(rems(1.0 / 16.0))
                         .h(rems(20.0 / 16.0))
@@ -14017,13 +14441,7 @@ fn render_editor_block(
                 .bg(BORDER),
         );
     }
-    let mut content = div()
-        .relative()
-        .w_full()
-        .max_w(px(readable_width))
-        .mx_auto()
-        .child(guide_layer)
-        .child(inner);
+    let mut content = div().relative().w_full().child(guide_layer).child(inner);
     if is_code && round_top {
         content = content.mt_1();
     }
@@ -14050,6 +14468,38 @@ fn render_editor_block(
     if bottom_padding > 0.0 {
         content = content.pb(px(bottom_padding));
     }
+
+    let content = if show_line_numbers {
+        let number_top = top_padding
+            + if is_code {
+                (if round_top { 10.0 } else { 3.0 }) * ui_zoom
+            } else {
+                0.0
+            };
+        div()
+            .w_full()
+            .max_w(px(readable_width + line_number_gutter_width * 2.0))
+            .mx_auto()
+            .flex()
+            .items_start()
+            .child(
+                div()
+                    .w(px(line_number_gutter_width))
+                    .flex_none()
+                    .pr_2()
+                    .pt(px(number_top))
+                    .text_right()
+                    .font_family(code_font_family)
+                    .text_size(px(10.5 * ui_zoom))
+                    .line_height(px(editor_block::line_height_px(style) * font_scale))
+                    .text_color(TEXT_MUTED)
+                    .child((block.line_index + 1).to_string()),
+            )
+            .child(div().w_full().max_w(px(readable_width)).child(content))
+            .child(div().w(px(line_number_gutter_width)).flex_none())
+    } else {
+        content.max_w(px(readable_width)).mx_auto()
+    };
 
     (
         div()
@@ -14120,6 +14570,52 @@ fn clamp_char_boundary(text: &str, cursor: usize) -> usize {
         .take_while(|index| *index <= cursor)
         .last()
         .unwrap_or(0)
+}
+
+fn rename_selection_range(edit: &RenameEdit) -> Option<Range<usize>> {
+    let anchor = clamp_char_boundary(&edit.value, edit.selection_anchor?);
+    let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+    (anchor != cursor).then(|| anchor.min(cursor)..anchor.max(cursor))
+}
+
+fn rename_prepare_selection(edit: &mut RenameEdit, extend: bool) {
+    if extend && edit.selection_anchor.is_none() {
+        edit.selection_anchor = Some(clamp_char_boundary(&edit.value, edit.cursor));
+    } else if !extend {
+        edit.selection_anchor = None;
+    }
+}
+
+fn rename_finish_selection(edit: &mut RenameEdit, extend: bool) {
+    if !extend
+        || edit
+            .selection_anchor
+            .is_some_and(|anchor| anchor == edit.cursor)
+    {
+        edit.selection_anchor = None;
+    }
+}
+
+fn delete_rename_selection(edit: &mut RenameEdit) -> bool {
+    let Some(range) = rename_selection_range(edit) else {
+        return false;
+    };
+    edit.value.replace_range(range.clone(), "");
+    edit.cursor = range.start;
+    edit.selection_anchor = None;
+    true
+}
+
+fn replace_rename_selection(edit: &mut RenameEdit, text: &str) {
+    if let Some(range) = rename_selection_range(edit) {
+        edit.value.replace_range(range.clone(), text);
+        edit.cursor = range.start + text.len();
+    } else {
+        let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+        edit.value.insert_str(cursor, text);
+        edit.cursor = cursor + text.len();
+    }
+    edit.selection_anchor = None;
 }
 
 fn previous_char_boundary(text: &str, cursor: usize) -> usize {
@@ -14485,6 +14981,45 @@ fn is_markdown_path(path: &inkvault_core::VaultRelativePath) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rename_edit(value: &str, cursor: usize) -> RenameEdit {
+        RenameEdit {
+            file_id: FileId(1),
+            relative_path: VaultRelativePath("note.md".into()),
+            original_value: value.to_owned(),
+            value: value.to_owned(),
+            cursor,
+            selection_anchor: None,
+            surface: RenameSurface::Header,
+        }
+    }
+
+    #[test]
+    fn rename_selection_replacement_is_utf8_safe_and_collapses_to_new_caret() {
+        let value = "ab😀cd";
+        let mut edit = rename_edit(value, "ab😀".len());
+        edit.selection_anchor = Some("ab".len());
+        assert_eq!(
+            rename_selection_range(&edit),
+            Some("ab".len().."ab😀".len())
+        );
+
+        replace_rename_selection(&mut edit, "Z");
+
+        assert_eq!(edit.value, "abZcd");
+        assert_eq!(edit.cursor, "abZ".len());
+        assert_eq!(edit.selection_anchor, None);
+    }
+
+    #[test]
+    fn rename_delete_selection_handles_reverse_selection() {
+        let mut edit = rename_edit("alpha", 1);
+        edit.selection_anchor = Some(4);
+        assert!(delete_rename_selection(&mut edit));
+        assert_eq!(edit.value, "aa");
+        assert_eq!(edit.cursor, 1);
+        assert_eq!(edit.selection_anchor, None);
+    }
 
     #[test]
     fn platform_utf16_boundary_adapter_only_repairs_surrogate_split() {

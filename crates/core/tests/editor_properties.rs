@@ -95,6 +95,36 @@ fn markdown_heading_toggle_targets_current_line() {
 }
 
 #[test]
+fn markdown_code_block_toggle_wraps_current_line_and_unwraps_from_body() {
+    let mut editor = EditorAdapter::new("alpha\nbeta\ngamma");
+    editor
+        .set_cursor(SourceOffset("alpha\nbe".len()), false)
+        .expect("cursor");
+    editor.toggle_markdown_code_block().expect("code block");
+    assert_eq!(editor.source(), "alpha\n```\nbeta\n```\ngamma");
+    assert_eq!(editor.cursor_offset(), SourceOffset("alpha\n```\nbe".len()));
+
+    editor
+        .toggle_markdown_code_block()
+        .expect("unwrap code block");
+    assert_eq!(editor.source(), "alpha\nbeta\ngamma");
+    assert_eq!(editor.cursor_offset(), SourceOffset("alpha\nbe".len()));
+}
+
+#[test]
+fn markdown_code_block_toggle_expands_selection_to_physical_lines_as_one_undo() {
+    let original = "one\ntwo\nthree\nfour";
+    let mut editor = EditorAdapter::new(original);
+    editor
+        .select(SourceOffset(5), SourceOffset(11))
+        .expect("selection");
+    editor.toggle_markdown_code_block().expect("code block");
+    assert_eq!(editor.source(), "one\n```\ntwo\nthree\n```\nfour");
+    assert!(editor.undo());
+    assert_eq!(editor.source(), original);
+}
+
+#[test]
 fn double_click_word_selection_is_utf8_safe() {
     let mut editor = EditorAdapter::new("alpha привет_42 omega");
     let inside = "alpha пр".len();

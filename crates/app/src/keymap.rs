@@ -54,6 +54,11 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-x", ToggleStrikethrough, None),
         KeyBinding::new("cmd-shift-c", ToggleInlineCode, None),
         KeyBinding::new("ctrl-shift-c", ToggleInlineCode, None),
+        KeyBinding::new("cmd-§", ToggleCodeBlock, None),
+        KeyBinding::new("ctrl-§", ToggleCodeBlock, None),
+        // Same physical key on common ANSI layouts where the key left of `1` emits a backtick.
+        KeyBinding::new("cmd-`", ToggleCodeBlock, None),
+        KeyBinding::new("ctrl-`", ToggleCodeBlock, None),
         KeyBinding::new("cmd-alt-1", ToggleHeading1, None),
         KeyBinding::new("ctrl-alt-1", ToggleHeading1, None),
         KeyBinding::new("cmd-alt-2", ToggleHeading2, None),

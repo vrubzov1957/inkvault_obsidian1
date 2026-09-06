@@ -1,5 +1,16 @@
 # Changelog
 
+## Iteration 21 — editor code controls, stable Git preview position and host transform diff — 2026-09-06
+
+- Added persistent code-block font selection separate from the prose editor font and optional virtualized physical line numbers, including projection-time relative numbers inside fenced code blocks.
+- Added one-transaction fenced-code toggle on the current/selected physical lines through `Cmd/Ctrl+§` plus the ANSI backtick physical-key alias.
+- Upgraded tree/header rename surfaces with UTF-8-safe selection, standard select/copy/cut/paste shortcuts, Shift navigation, selection replacement and GPUI `TextLayout` mouse caret hit-testing.
+- Git-history current/snapshot and snapshot/snapshot navigation now preserves the physical source line at the top of the editor, including fast repeated switches and shorter-target clamping.
+- Kept ADR-0006 intact: the host precomputes a bounded edit-plan diff once after validation and virtualizes Git-like before/after highlighting; no plugin ABI/rendering authority was added.
+- Expanded the Markdown Cleanup example into Partial and Full cleanup modes with numbered link annotations, base64 removal, prose whitespace/list normalization and additional presentation stripping in Full mode while preserving physical line breaks/code.
+- Rechecked mdformat 1.0 behavior and deliberately kept thematic-break bytes (`---`, `***`, `___`) unchanged rather than adopting its broad canonicalization.
+- Native Rust/GPUI checks remain not-run in the artifact environment because Cargo/Rust 1.98/rustfmt/clippy/just and a desktop GPUI runtime are unavailable; source/static audits are supplementary only.
+
 ## Iteration 20 — native color themes and focus Git anchor
 
 - Added app-owned semantic color theming with versioned Theme Family JSON, bundled Classic/Aurora light+dark variants, live preview/Apply/Cancel, System/Light/Dark selection, local JSON installation/reload, diagnostics and safe built-in fallback.

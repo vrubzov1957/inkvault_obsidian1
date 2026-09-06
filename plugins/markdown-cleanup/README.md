@@ -26,8 +26,8 @@ adjacent `plugin.toml` and copies both validated files into its own plugin store
 2. Click **Install local plugin** and choose `plugins/markdown-cleanup/dist` (or the compiled WASM).
 3. The plugin is installed **disabled**. Click **Enable**; InkVault validates/instantiates the
    component through the plugin runtime before enabling it.
-4. Open a Markdown note. Run **Clean Markdown: Normalize** from the plugin card or use its icon in
-   the left activity rail. **Clean Markdown: Simplify** is available from the plugin card.
+4. Open a Markdown note. Run **Clean Markdown: Partial** from the plugin card or use its icon in
+   the left activity rail. **Clean Markdown: Full** is available from the plugin card.
 5. Inspect the host-rendered before/after preview and click **Apply**. InkVault rechecks the document
    revision and applies all edits as one undo transaction.
 6. Use **Disable** to remove command registrations without deleting the plugin, or **Remove** to
@@ -35,11 +35,7 @@ adjacent `plugin.toml` and copies both validated files into its own plugin store
 
 ## What the example demonstrates
 
-`Normalize` is conservative: it canonicalizes unordered list markers and safe prose whitespace
-without rewriting protected Markdown regions. `Simplify` is explicitly lossy and preview-only; its
-v0.1 operations include selected presentation-marker removal, inline-link simplification and
-Markdown data-URI image removal. Raw HTML, fenced/inline code, frontmatter, tables and math are
-protected by the cleanup engine.
+`Partial` removes base64 image embeddings, rewrites links to numbered annotations, removes leading indentation, collapses horizontal whitespace, and normalizes unordered bullets to `-` while preserving Markdown presentation and code. `Full` performs the same base cleanup and additionally removes headings, emphasis/strong/strikethrough/highlight presentation markers. Fenced/inline code, frontmatter, tables and non-base64 raw HTML stay protected. Both commands are preview-required.
 
 The reusable engine is in `crates/markdown-cleanup`; the author-facing value types and bounds are in
 `sdk/rust/inkvault-plugin-sdk`; the canonical WIT contract is in `sdk/wit/document-transform.wit`.

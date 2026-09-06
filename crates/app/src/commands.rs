@@ -30,6 +30,7 @@ actions!(
         ToggleItalic,
         ToggleStrikethrough,
         ToggleInlineCode,
+        ToggleCodeBlock,
         ToggleHeading1,
         ToggleHeading2,
         ToggleHeading3,

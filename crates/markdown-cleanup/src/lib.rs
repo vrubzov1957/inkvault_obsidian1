@@ -1,5 +1,5 @@
-use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
-use std::ops::Range;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextEdit {
@@ -20,6 +20,8 @@ pub struct CleanupOutput {
     pub warnings: Vec<CleanupWarning>,
 }
 
+/// Stable command-facing names are retained for the experimental v0.1 plugin ABI:
+/// `Normalize` is the partial cleanup and `Simplify` is the full cleanup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CleanupMode {
     Normalize,
@@ -28,10 +30,7 @@ pub enum CleanupMode {
 
 #[must_use]
 pub fn transform(source: &str, mode: CleanupMode) -> CleanupOutput {
-    match mode {
-        CleanupMode::Normalize => normalize(source),
-        CleanupMode::Simplify => simplify(source),
-    }
+    cleanup(source, mode)
 }
 
 fn parser_options() -> Options {
@@ -50,103 +49,99 @@ fn parser_options() -> Options {
     options
 }
 
-fn normalize(source: &str) -> CleanupOutput {
-    let mut edits = Vec::new();
+fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
+    let full = mode == CleanupMode::Simplify;
+    let mut structural_edits = Vec::new();
+    let mut prose_edits = Vec::new();
+    let mut protected_ranges = Vec::new();
     let mut protected_depth = 0usize;
     let mut inline_html_depth = 0usize;
     let mut list_item_anchors = Vec::new();
-
-    for (event, range) in Parser::new_ext(source, parser_options()).into_offset_iter() {
-        match event {
-            Event::Start(tag) => {
-                if matches!(tag, Tag::Item) {
-                    list_item_anchors.push(range.start);
-                }
-                if is_protected_start(&tag) {
-                    protected_depth = protected_depth.saturating_add(1);
-                }
-            }
-            Event::End(tag) => {
-                if is_protected_end(tag) {
-                    protected_depth = protected_depth.saturating_sub(1);
-                }
-            }
-            Event::InlineHtml(html) => {
-                inline_html_depth = update_inline_html_depth(inline_html_depth, html.as_ref());
-            }
-            Event::Text(_) if protected_depth == 0 && inline_html_depth == 0 => {
-                collect_interior_horizontal_space_edits(source, range, &mut edits);
-            }
-            Event::Code(_)
-            | Event::InlineMath(_)
-            | Event::DisplayMath(_)
-            | Event::Html(_)
-            | Event::FootnoteReference(_)
-            | Event::SoftBreak
-            | Event::HardBreak
-            | Event::Rule
-            | Event::TaskListMarker(_)
-            | Event::Text(_) => {}
-        }
-    }
-
-    for anchor in list_item_anchors {
-        if let Some(edit) = canonical_list_marker_edit(source, anchor) {
-            edits.push(edit);
-        }
-    }
-    let edits = canonicalize_edits(edits);
-    CleanupOutput {
-        summary: if edits.is_empty() {
-            "Markdown already matches Normalize rules".into()
-        } else {
-            format!("Normalize Markdown: {} source edit(s)", edits.len())
-        },
-        edits,
-        warnings: Vec::new(),
-    }
-}
-
-fn simplify(source: &str) -> CleanupOutput {
-    let mut edits = Vec::new();
-    let mut protected_depth = 0usize;
-    let mut inline_html_depth = 0usize;
     let mut image_stack: Vec<Option<(usize, bool)>> = Vec::new();
     let mut highlight_markers = Vec::new();
+    let mut annotations = Vec::<String>::new();
+    let mut annotation_numbers = HashMap::<String, usize>::new();
 
     for (event, range) in Parser::new_ext(source, parser_options()).into_offset_iter() {
         match event {
             Event::Start(tag) => {
+                let unprotected = protected_depth == 0 && inline_html_depth == 0;
                 match &tag {
-                    Tag::Heading { .. } if protected_depth == 0 && inline_html_depth == 0 => {
-                        if let Some(edit) = atx_heading_marker_edit(source, range.start) {
-                            edits.push(edit);
+                    Tag::Item if unprotected => list_item_anchors.push(range.start),
+                    Tag::Heading { .. } if full && unprotected => {
+                        structural_edits.extend(heading_marker_edits(source, range.clone()));
+                    }
+                    Tag::Emphasis if full && unprotected => {
+                        push_wrapping_delimiter_deletions(
+                            source,
+                            range.clone(),
+                            b"*",
+                            b"_",
+                            &mut structural_edits,
+                        );
+                    }
+                    Tag::Strong if full && unprotected => {
+                        push_wrapping_delimiter_deletions(
+                            source,
+                            range.clone(),
+                            b"**",
+                            b"__",
+                            &mut structural_edits,
+                        );
+                    }
+                    Tag::Strikethrough if full && unprotected => {
+                        push_wrapping_delimiter_deletions(
+                            source,
+                            range.clone(),
+                            b"~~",
+                            b"~~",
+                            &mut structural_edits,
+                        );
+                    }
+                    Tag::Link { dest_url, .. }
+                        if unprotected && !is_generated_annotation_line(source, range.start) =>
+                    {
+                        let destination = dest_url.to_string();
+                        if is_base64_data_uri(&destination) {
+                            structural_edits.push(TextEdit {
+                                range: range.clone(),
+                                replacement: String::new(),
+                            });
+                        } else if !destination.is_empty()
+                            && let Some(label) = link_label_source(source, range.clone())
+                        {
+                            let number = *annotation_numbers
+                                .entry(destination.clone())
+                                .or_insert_with(|| {
+                                    annotations.push(destination.clone());
+                                    annotations.len()
+                                });
+                            let label = if full {
+                                plain_inline_preserving_code(&label)
+                            } else {
+                                label
+                            };
+                            let replacement =
+                                if label.trim().is_empty() || label.trim() == destination {
+                                    format!("[{number}]")
+                                } else {
+                                    format!("{} [{number}]", label.trim())
+                                };
+                            structural_edits.push(TextEdit {
+                                range: range.clone(),
+                                replacement,
+                            });
                         }
                     }
-                    Tag::Emphasis if protected_depth == 0 && inline_html_depth == 0 => {
-                        push_wrapping_delimiter_deletions(source, range, b"*", b"_", &mut edits);
-                    }
-                    Tag::Strong if protected_depth == 0 && inline_html_depth == 0 => {
-                        push_wrapping_delimiter_deletions(source, range, b"**", b"__", &mut edits);
-                    }
-                    Tag::Strikethrough if protected_depth == 0 && inline_html_depth == 0 => {
-                        push_wrapping_delimiter_deletions(source, range, b"~~", b"~~", &mut edits);
-                    }
-                    Tag::Link { link_type, .. }
-                        if protected_depth == 0 && inline_html_depth == 0 =>
-                    {
-                        push_inline_link_edge_deletions(source, range, *link_type, &mut edits);
-                    }
-                    Tag::Image { dest_url, .. }
-                        if protected_depth == 0 && inline_html_depth == 0 =>
-                    {
+                    Tag::Image { dest_url, .. } if unprotected => {
                         image_stack
-                            .push(Some((range.start, dest_url.as_ref().starts_with("data:"))));
+                            .push(Some((range.start, is_base64_data_uri(dest_url.as_ref()))));
                     }
                     Tag::Image { .. } => image_stack.push(None),
                     _ => {}
                 }
                 if is_protected_start(&tag) {
+                    protected_ranges.push(range.clone());
                     protected_depth = protected_depth.saturating_add(1);
                 }
             }
@@ -160,22 +155,42 @@ fn simplify(source: &str) -> CleanupOutput {
                     && start <= range.end
                     && range.end <= source.len()
                 {
-                    edits.push(TextEdit {
+                    structural_edits.push(TextEdit {
                         range: start..range.end,
                         replacement: String::new(),
                     });
                 }
             }
             Event::InlineHtml(html) => {
+                protected_ranges.push(range.clone());
+                if looks_like_base64_img_html(html.as_ref()) {
+                    structural_edits.push(TextEdit {
+                        range: range.clone(),
+                        replacement: String::new(),
+                    });
+                }
                 inline_html_depth = update_inline_html_depth(inline_html_depth, html.as_ref());
             }
+            Event::Html(html) => {
+                if looks_like_base64_img_html(html.as_ref()) {
+                    structural_edits.push(TextEdit {
+                        range: range.clone(),
+                        replacement: String::new(),
+                    });
+                }
+            }
             Event::Text(_) if protected_depth == 0 && inline_html_depth == 0 => {
-                collect_highlight_markers(source, range, &mut highlight_markers);
+                collect_horizontal_space_edits(source, range.clone(), &mut prose_edits);
+                if full {
+                    collect_highlight_markers(source, range, &mut highlight_markers);
+                }
+            }
+            Event::HardBreak if protected_depth == 0 && inline_html_depth == 0 => {
+                collect_horizontal_space_edits(source, range, &mut prose_edits);
             }
             Event::Code(_)
             | Event::InlineMath(_)
             | Event::DisplayMath(_)
-            | Event::Html(_)
             | Event::FootnoteReference(_)
             | Event::SoftBreak
             | Event::HardBreak
@@ -185,21 +200,79 @@ fn simplify(source: &str) -> CleanupOutput {
         }
     }
 
-    push_paired_highlight_deletions(source, &highlight_markers, &mut edits);
+    for anchor in list_item_anchors {
+        if let Some(edit) = canonical_list_marker_edit(source, anchor) {
+            structural_edits.push(edit);
+        }
+    }
+    if full {
+        push_paired_highlight_deletions(source, &highlight_markers, &mut structural_edits);
+    }
+    collect_reference_definition_deletions(source, &mut structural_edits);
+
+    // Leading indentation is a line-level rule. Keep it out of fenced code, HTML, tables and
+    // metadata and apply it before prose whitespace edits so an identical 0..N run is deleted,
+    // rather than merely collapsed to one space.
+    let mut edits = Vec::new();
+    collect_leading_horizontal_space_edits(source, &protected_ranges, &mut edits);
+    edits.extend(structural_edits);
+    edits.extend(prose_edits);
+
+    if !annotations.is_empty() {
+        let mut appendix = String::new();
+        if !source.is_empty() && !source.ends_with('\n') {
+            appendix.push('\n');
+        }
+        appendix.push('\n');
+        appendix.push_str("Links:\n");
+        for (index, destination) in annotations.iter().enumerate() {
+            appendix.push_str(&format!("[{}] {}\n", index + 1, destination));
+        }
+        edits.push(TextEdit {
+            range: source.len()..source.len(),
+            replacement: appendix,
+        });
+    }
 
     let edits = canonicalize_edits(edits);
+    let (name, no_changes, warning) = if full {
+        (
+            "Full cleanup",
+            "Full cleanup found no supported changes",
+            CleanupWarning {
+                code: "lossy-full-cleanup".into(),
+                message: "Full cleanup removes Markdown presentation syntax, embedded base64 images and inline link destinations; review the host diff before applying.".into(),
+            },
+        )
+    } else {
+        (
+            "Partial cleanup",
+            "Markdown already matches partial cleanup rules",
+            CleanupWarning {
+                code: "lossy-partial-cleanup".into(),
+                message: "Partial cleanup removes embedded base64 images and rewrites links as numbered annotations; review the host diff before applying.".into(),
+            },
+        )
+    };
     CleanupOutput {
         summary: if edits.is_empty() {
-            "Simplify found no supported lossy cleanup".into()
+            no_changes.into()
         } else {
-            format!("Simplify Markdown: {} preview-required edit(s)", edits.len())
+            format!("{name}: {} source edit(s)", edits.len())
         },
+        warnings: (!edits.is_empty()).then_some(warning).into_iter().collect(),
         edits,
-        warnings: vec![CleanupWarning {
-            code: "lossy-preview".into(),
-            message: "Simplify removes selected Markdown presentation syntax and data-URI images; review the preview before applying.".into(),
-        }],
     }
+}
+
+fn is_base64_data_uri(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.starts_with("data:") && lower.contains(";base64,")
+}
+
+fn looks_like_base64_img_html(fragment: &str) -> bool {
+    let lower = fragment.trim().to_ascii_lowercase();
+    lower.starts_with("<img") && lower.contains("data:") && lower.contains(";base64,")
 }
 
 fn update_inline_html_depth(current: usize, fragment: &str) -> usize {
@@ -262,11 +335,7 @@ fn is_protected_end(tag: TagEnd) -> bool {
     )
 }
 
-fn collect_interior_horizontal_space_edits(
-    source: &str,
-    range: Range<usize>,
-    edits: &mut Vec<TextEdit>,
-) {
+fn collect_horizontal_space_edits(source: &str, range: Range<usize>, edits: &mut Vec<TextEdit>) {
     if range.start > range.end || range.end > source.len() {
         return;
     }
@@ -281,20 +350,42 @@ fn collect_interior_horizontal_space_edits(
         while at < range.end && matches!(bytes[at], b' ' | b'\t') {
             at += 1;
         }
-        if at - start <= 1 && bytes[start] == b' ' {
+        if at - start == 1 && bytes[start] == b' ' {
             continue;
         }
-        let previous = start
-            .checked_sub(1)
-            .and_then(|index| bytes.get(index))
-            .copied();
-        let next = bytes.get(at).copied();
-        let interior = previous.is_some_and(|byte| !matches!(byte, b'\r' | b'\n'))
-            && next.is_some_and(|byte| !matches!(byte, b'\r' | b'\n'));
-        if interior {
+        edits.push(TextEdit {
+            range: start..at,
+            replacement: " ".into(),
+        });
+    }
+}
+
+fn collect_leading_horizontal_space_edits(
+    source: &str,
+    protected: &[Range<usize>],
+    edits: &mut Vec<TextEdit>,
+) {
+    let mut byte = 0usize;
+    for raw in source.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line_start = byte;
+        let line_end = line_start + line.len();
+        byte += raw.len();
+        if protected
+            .iter()
+            .any(|range| range.start < byte && range.end > line_start)
+        {
+            continue;
+        }
+        let leading = line
+            .as_bytes()
+            .iter()
+            .take_while(|byte| matches!(**byte, b' ' | b'\t'))
+            .count();
+        if leading > 0 && line_start + leading <= line_end {
             edits.push(TextEdit {
-                range: start..at,
-                replacement: " ".into(),
+                range: line_start..line_start + leading,
+                replacement: String::new(),
             });
         }
     }
@@ -309,7 +400,7 @@ fn canonical_list_marker_edit(source: &str, anchor: usize) -> Option<TextEdit> {
     let line = &source[line_start..line_end];
     let marker_offset = line
         .bytes()
-        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .take_while(|byte| matches!(*byte, b' ' | b'\t'))
         .count();
     let marker = *line.as_bytes().get(marker_offset)?;
     if !matches!(marker, b'*' | b'+')
@@ -326,6 +417,24 @@ fn canonical_list_marker_edit(source: &str, anchor: usize) -> Option<TextEdit> {
     })
 }
 
+fn heading_marker_edits(source: &str, range: Range<usize>) -> Vec<TextEdit> {
+    if let Some(opening) = atx_heading_marker_edit(source, range.start) {
+        let Some(closing) = atx_heading_closing_marker_edit(source, range.start) else {
+            return vec![opening];
+        };
+        if closing.range.start < opening.range.end {
+            return vec![TextEdit {
+                range: opening.range.start..closing.range.end,
+                replacement: String::new(),
+            }];
+        }
+        return vec![opening, closing];
+    }
+    setext_heading_marker_edit(source, range)
+        .into_iter()
+        .collect()
+}
+
 fn atx_heading_marker_edit(source: &str, anchor: usize) -> Option<TextEdit> {
     let anchor = anchor.min(source.len());
     let line_start = source[..anchor].rfind('\n').map_or(0, |index| index + 1);
@@ -340,6 +449,84 @@ fn atx_heading_marker_edit(source: &str, anchor: usize) -> Option<TextEdit> {
     }
     Some(TextEdit {
         range: at..at + hashes + 1,
+        replacement: String::new(),
+    })
+}
+
+fn atx_heading_closing_marker_edit(source: &str, anchor: usize) -> Option<TextEdit> {
+    let anchor = anchor.min(source.len());
+    let line_start = source[..anchor].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = source[anchor..]
+        .find('\n')
+        .map_or(source.len(), |index| anchor + index);
+    let bytes = source.as_bytes();
+
+    let mut opening = line_start;
+    while bytes.get(opening) == Some(&b' ') && opening - line_start < 3 {
+        opening += 1;
+    }
+    let opening_hashes = bytes[opening..]
+        .iter()
+        .take_while(|byte| **byte == b'#')
+        .count();
+    if !(1..=6).contains(&opening_hashes)
+        || !bytes
+            .get(opening + opening_hashes)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    let mut content_end = line_end;
+    if content_end > line_start && bytes[content_end - 1] == b'\r' {
+        content_end -= 1;
+    }
+    let mut trimmed_end = content_end;
+    while trimmed_end > line_start && matches!(bytes[trimmed_end - 1], b' ' | b'\t') {
+        trimmed_end -= 1;
+    }
+    let mut hash_start = trimmed_end;
+    while hash_start > line_start && bytes[hash_start - 1] == b'#' {
+        hash_start -= 1;
+    }
+    if hash_start == trimmed_end
+        || hash_start == line_start
+        || !matches!(bytes[hash_start - 1], b' ' | b'\t')
+    {
+        return None;
+    }
+    let mut marker_start = hash_start;
+    while marker_start > line_start && matches!(bytes[marker_start - 1], b' ' | b'\t') {
+        marker_start -= 1;
+    }
+    Some(TextEdit {
+        range: marker_start..content_end,
+        replacement: String::new(),
+    })
+}
+
+fn setext_heading_marker_edit(source: &str, range: Range<usize>) -> Option<TextEdit> {
+    if range.start >= range.end || range.end > source.len() {
+        return None;
+    }
+    let slice = &source[range.clone()];
+    let marker_start_rel = slice.rfind('\n')?.saturating_add(1);
+    let marker = slice[marker_start_rel..]
+        .trim_end_matches(['\r', '\n'])
+        .trim();
+    if marker.len() < 3
+        || !marker.bytes().all(|byte| byte == b'=' || byte == b'-')
+        || (marker.contains('=') && marker.contains('-'))
+    {
+        return None;
+    }
+    let leading = slice[marker_start_rel..]
+        .bytes()
+        .take_while(|byte| matches!(*byte, b' ' | b'\t'))
+        .count();
+    Some(TextEdit {
+        range: range.start + marker_start_rel + leading
+            ..range.start + marker_start_rel + leading + marker.len(),
         replacement: String::new(),
     })
 }
@@ -375,40 +562,103 @@ fn push_wrapping_delimiter_deletions(
     });
 }
 
-fn push_inline_link_edge_deletions(
-    source: &str,
-    range: Range<usize>,
-    link_type: LinkType,
-    edits: &mut Vec<TextEdit>,
-) {
-    if range.start >= range.end || range.end > source.len() || range.end - range.start > 4096 {
-        return;
+fn link_label_source(source: &str, range: Range<usize>) -> Option<String> {
+    if range.start >= range.end || range.end > source.len() || range.end - range.start > 64 * 1024 {
+        return None;
     }
-    // `OffsetIter` deliberately maps Start/End(Link) to the whole link span,
-    // not to the individual delimiters. V0.1 therefore supports only inline
-    // links whose two source edges can be identified without reparsing a
-    // reference definition or wikilink target.
-    if !matches!(link_type, LinkType::Inline) {
-        return;
+    let slice = &source[range];
+    if let Some(inner) = slice
+        .strip_prefix("[[")
+        .and_then(|value| value.strip_suffix("]]"))
+    {
+        let label = inner.rsplit_once('|').map_or(inner, |(_, alias)| alias);
+        return Some(label.to_owned());
     }
-    let slice = &source[range.clone()];
-    if !slice.starts_with('[') || !slice.ends_with(')') {
-        return;
+    if slice.starts_with('[') {
+        let close = slice.find(']')?;
+        return Some(slice[1..close].to_owned());
     }
-    let Some(close_label) = slice.rfind("](") else {
-        return;
+    if let Some(inner) = slice
+        .strip_prefix('<')
+        .and_then(|value| value.strip_suffix('>'))
+    {
+        return Some(inner.to_owned());
+    }
+    Some(slice.to_owned())
+}
+
+fn plain_inline_preserving_code(source: &str) -> String {
+    let mut out = String::new();
+    for event in Parser::new_ext(source, parser_options()) {
+        match event {
+            Event::Text(text) => out.push_str(text.as_ref()),
+            Event::Code(code) => {
+                out.push('`');
+                out.push_str(code.as_ref());
+                out.push('`');
+            }
+            Event::SoftBreak | Event::HardBreak => out.push(' '),
+            Event::InlineMath(math) => {
+                out.push('$');
+                out.push_str(math.as_ref());
+                out.push('$');
+            }
+            Event::DisplayMath(math) => {
+                out.push_str("$$");
+                out.push_str(math.as_ref());
+                out.push_str("$$");
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        source.to_owned()
+    } else {
+        out
+    }
+}
+
+fn is_generated_annotation_line(source: &str, anchor: usize) -> bool {
+    let anchor = anchor.min(source.len());
+    let line_start = source[..anchor].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = source[anchor..]
+        .find('\n')
+        .map_or(source.len(), |index| anchor + index);
+    let line = source[line_start..line_end].trim_start();
+    let Some(rest) = line.strip_prefix('[') else {
+        return false;
     };
-    if close_label <= 1 {
-        return;
+    let digits = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    digits > 0
+        && rest
+            .get(digits..)
+            .is_some_and(|tail| tail.starts_with("] "))
+}
+
+fn collect_reference_definition_deletions(source: &str, edits: &mut Vec<TextEdit>) {
+    let mut byte = 0usize;
+    for raw in source.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line_start = byte;
+        byte += raw.len();
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        let indent = line.len() - trimmed.len();
+        if indent > 3 || !trimmed.starts_with('[') || trimmed.starts_with("[^") {
+            continue;
+        }
+        let Some(close) = trimmed.find("]: ").or_else(|| trimmed.find("]:")) else {
+            continue;
+        };
+        if close > 1 {
+            edits.push(TextEdit {
+                range: line_start..byte,
+                replacement: String::new(),
+            });
+        }
     }
-    edits.push(TextEdit {
-        range: range.start..range.start + 1,
-        replacement: String::new(),
-    });
-    edits.push(TextEdit {
-        range: range.start + close_label..range.end,
-        replacement: String::new(),
-    });
 }
 
 fn collect_highlight_markers(source: &str, range: Range<usize>, markers: &mut Vec<usize>) {
@@ -438,8 +688,6 @@ fn push_paired_highlight_deletions(source: &str, markers: &[usize], edits: &mut 
                 .any(|byte| matches!(byte, b'\r' | b'\n'))
             || source[open_marker + 2..marker].trim().is_empty()
         {
-            // Do not pair ambiguous markers across lines/empty spans. Treat the
-            // current marker as a possible opener for the next same-line pair.
             open = Some(marker);
             continue;
         }
@@ -493,88 +741,74 @@ mod tests {
     }
 
     #[test]
-    fn normalize_is_conservative_and_idempotent() {
-        let source = "---\ntitle:  keep  spaces\n---\n\n* alpha   beta  \n+ gamma\n\n`x   y` and  prose\n\n| a  | b |\n| -- | -- |\n| x  | y |\n";
-        let first = transform(source, CleanupMode::Normalize);
-        let normalized = apply(source, &first.edits);
-        assert!(normalized.contains("title:  keep  spaces"));
-        assert!(normalized.contains("- alpha beta  \n- gamma"));
-        assert!(normalized.contains("`x   y` and prose"));
-        assert!(normalized.contains("| a  | b |"));
-        let second = transform(&normalized, CleanupMode::Normalize);
-        assert!(second.edits.is_empty(), "second pass: {:?}", second.edits);
-    }
-
-    #[test]
-    fn normalize_preserves_code_html_math_and_hard_breaks() {
-        let source = "text   here  \nnext\n\n```txt\na   b\n```\n\n<div>a   b</div>\n\n$a   b$ and $$ c   d $$\n";
+    fn partial_cleanup_normalizes_whitespace_bullets_links_and_base64_but_keeps_markdown_style() {
+        let source = "---\ntitle:  keep  metadata\n---\n\n   * **alpha**   [site](https://example.com)  \n+ `x   y`\n\n![pixel](data:image/png;base64,AAAA)\n";
         let output = transform(source, CleanupMode::Normalize);
-        let normalized = apply(source, &output.edits);
-        assert!(normalized.starts_with("text here  \nnext"));
-        assert!(normalized.contains("```txt\na   b\n```"));
-        assert!(normalized.contains("<div>a   b</div>"));
-        assert!(normalized.contains("$a   b$"));
-        assert!(normalized.contains("$$ c   d $$"));
+        let cleaned = apply(source, &output.edits);
+        assert!(cleaned.contains("title:  keep  metadata"));
+        assert!(cleaned.contains("- **alpha** site [1]  "));
+        assert!(cleaned.contains("- `x   y`"));
+        assert!(!cleaned.contains("AAAA"));
+        assert!(cleaned.contains("Links:\n[1] https://example.com\n"));
     }
 
     #[test]
-    fn simplify_removes_supported_presentation_syntax_but_not_code() {
-        let source = "# ==**Title**==\n\n[site](https://example.com) and `**code**`\n";
+    fn full_cleanup_removes_headings_emphasis_and_strike_but_keeps_code_quotes() {
+        let source = "# ==**Title**== #\n\nA *small* __strong__ ~~old~~ [site](https://example.com) and `**code**`.\n";
         let output = transform(source, CleanupMode::Simplify);
-        let simplified = apply(source, &output.edits);
-        assert!(!simplified.starts_with('#'));
-        assert!(!simplified.contains("=="));
-        assert!(!simplified.contains("**Title**"));
-        assert!(simplified.contains("Title"));
-        assert!(simplified.contains("site"));
-        assert!(simplified.contains("`**code**`"));
+        let cleaned = apply(source, &output.edits);
+        assert!(cleaned.starts_with("Title\n"));
+        assert!(cleaned.contains("A small strong old site [1] and `**code**`."));
+        assert!(cleaned.contains("[1] https://example.com"));
         assert!(!output.warnings.is_empty());
     }
 
     #[test]
-    fn simplify_uses_container_source_ranges_without_deleting_link_labels() {
-        // pulldown-cmark maps Start/End containers to the full construct span.
-        // This guards against incorrectly treating those ranges as delimiter-only.
-        let source = "A *small* **strong** ~~old~~ [label](https://example.com/path_(x)).\n";
-        let output = transform(source, CleanupMode::Simplify);
-        let simplified = apply(source, &output.edits);
-        assert_eq!(simplified, "A small strong old label.\n");
+    fn both_modes_preserve_fenced_code_and_physical_line_breaks() {
+        let source = "  text   here\n\n```txt\n  * keep   code\n```\nnext\n";
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert!(cleaned.starts_with("text here\n\n"));
+            assert!(cleaned.contains("```txt\n  * keep   code\n```"));
+            assert!(cleaned.ends_with("next\n"));
+        }
     }
 
     #[test]
-    fn simplify_does_not_flatten_reference_or_wikilinks_in_v01() {
-        let source = "[label][ref] and [[target|alias]]\n\n[ref]: https://example.com\n";
-        let simplified = apply(source, &transform(source, CleanupMode::Simplify).edits);
-        assert!(simplified.contains("[label][ref]"));
-        assert!(simplified.contains("[[target|alias]]"));
+    fn raw_html_base64_image_is_removed_but_other_raw_html_is_preserved() {
+        let source = "before <img src=\"data:image/png;base64,AAAA\" alt=\"x\"> <span>raw   text</span> after\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert!(!cleaned.contains("AAAA"));
+        assert!(cleaned.contains("<span>raw   text</span>"));
     }
 
     #[test]
-    fn markdown_data_uri_image_is_removed_only_in_simplify() {
-        let source = "before\n\n![pixel](data:image/png;base64,AAAA)\n\n`![keep](data:image/png;base64,BBBB)`\n";
-        let normalized = transform(source, CleanupMode::Normalize);
-        assert_eq!(apply(source, &normalized.edits), source);
-        let simplified = transform(source, CleanupMode::Simplify);
-        let result = apply(source, &simplified.edits);
-        assert!(!result.contains("AAAA"));
-        assert!(result.contains("BBBB"));
-    }
-    #[test]
-    fn raw_inline_html_content_is_byte_identical() {
-        let source = "before <span>raw   text ==kept==</span> after\n";
-        let normalized = apply(source, &transform(source, CleanupMode::Normalize).edits);
-        assert_eq!(normalized, source);
-
-        let simplified = apply(source, &transform(source, CleanupMode::Simplify).edits);
-        assert!(simplified.contains("<span>raw   text ==kept==</span>"));
+    fn reference_and_wikilinks_become_numbered_annotations() {
+        let source = "[label][ref] and [[target|alias]]\n\n[ref]: https://example.com/path\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert!(cleaned.contains("label [1]"));
+        assert!(cleaned.contains("alias [2]"));
+        assert!(!cleaned.contains("[ref]:"));
+        assert!(cleaned.contains("[1] https://example.com/path"));
     }
 
     #[test]
-    fn data_uri_inside_raw_html_is_never_cleanup_input() {
-        let source = "before <img src=\"data:image/png;base64,AAAA\" alt=\"kept\"> after\n";
-        let normalized = apply(source, &transform(source, CleanupMode::Normalize).edits);
-        assert_eq!(normalized, source);
-        let simplified = apply(source, &transform(source, CleanupMode::Simplify).edits);
-        assert_eq!(simplified, source);
+    fn thematic_breaks_are_left_byte_identical_instead_of_mdformat_style_rewrite() {
+        let source = "alpha\n\n***\n\n___\n\n---\n\nomega\n";
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert!(cleaned.contains("\n***\n"));
+            assert!(cleaned.contains("\n___\n"));
+            assert!(cleaned.contains("\n---\n"));
+        }
+    }
+
+    #[test]
+    fn generated_link_appendix_does_not_reannotate_on_second_pass() {
+        let source = "[site](https://example.com)\n";
+        let first = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        let second = apply(&first, &transform(&first, CleanupMode::Normalize).edits);
+        assert_eq!(second.matches("Links:").count(), 1);
+        assert_eq!(second.matches("https://example.com").count(), 1);
     }
 }

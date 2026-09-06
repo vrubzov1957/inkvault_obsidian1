@@ -131,6 +131,8 @@ pub struct AppSettings {
     pub ui_font_family: String,
     pub tree_font_family: String,
     pub editor_font_family: String,
+    /// Font family used only for fenced code blocks.
+    pub code_font_family: String,
     pub ui_font_size: f32,
     pub tree_font_size: f32,
     /// Application-wide logical zoom. `1.0` is the baseline UI scale.
@@ -141,6 +143,8 @@ pub struct AppSettings {
     /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
     pub reading_mode: bool,
     pub minimap_mode: MinimapMode,
+    /// Show physical source-line numbers in the editor gutter.
+    pub show_line_numbers: bool,
     pub minimap_width: f32,
     pub minimap_max_columns: usize,
     pub last_vault: Option<PathBuf>,
@@ -156,6 +160,7 @@ impl Default for AppSettings {
             ui_font_family: "Menlo".into(),
             tree_font_family: "Menlo".into(),
             editor_font_family: "Menlo".into(),
+            code_font_family: "Menlo".into(),
             ui_font_size: 13.0,
             tree_font_size: 13.5,
             ui_zoom: 1.0,
@@ -164,6 +169,7 @@ impl Default for AppSettings {
             show_status_bar: true,
             reading_mode: false,
             minimap_mode: MinimapMode::Off,
+            show_line_numbers: false,
             minimap_width: MINIMAP_DEFAULT_WIDTH,
             minimap_max_columns: 96,
             last_vault: None,
@@ -198,6 +204,9 @@ impl AppSettings {
         }
         if self.editor_font_family.trim().is_empty() {
             self.editor_font_family = "Menlo".into();
+        }
+        if self.code_font_family.trim().is_empty() {
+            self.code_font_family = "Menlo".into();
         }
 
         if self.theme.light.trim().is_empty() {
@@ -571,11 +580,13 @@ mod tests {
         assert_eq!(settings.ui_font_family, "Menlo");
         assert_eq!(settings.tree_font_family, "Menlo");
         assert_eq!(settings.editor_font_family, "Menlo");
+        assert_eq!(settings.code_font_family, "Menlo");
         assert_eq!(settings.ui_font_size, 13.0);
         assert_eq!(settings.tree_font_size, 13.5);
         assert_eq!(settings.ui_zoom, 1.0);
         assert!(!settings.reading_mode);
         assert_eq!(settings.minimap_mode, MinimapMode::Off);
+        assert!(!settings.show_line_numbers);
         assert_eq!(settings.minimap_width, MINIMAP_DEFAULT_WIDTH);
         assert_eq!(settings.minimap_max_columns, 96);
         assert_eq!(settings.theme.mode, ThemeModePreference::Dark);
@@ -624,6 +635,7 @@ mod tests {
             ui_font_family: "   ".into(),
             tree_font_family: String::new(),
             editor_font_family: " ".into(),
+            code_font_family: "\t".into(),
             ..AppSettings::default()
         };
         settings.normalize();
@@ -637,6 +649,7 @@ mod tests {
         assert_eq!(settings.ui_font_family, "Menlo");
         assert_eq!(settings.tree_font_family, "Menlo");
         assert_eq!(settings.editor_font_family, "Menlo");
+        assert_eq!(settings.code_font_family, "Menlo");
     }
 
     #[test]

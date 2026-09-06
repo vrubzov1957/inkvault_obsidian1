@@ -6,12 +6,12 @@ kind = "wasm-component"
 
 [[commands]]
 id = "markdown.cleanup.normalize"
-title = "Clean Markdown: Normalize"
+title = "Clean Markdown: Partial"
 kind = "document-transform"
 activity-rail = true
 
 [[commands]]
 id = "markdown.cleanup.simplify"
-title = "Clean Markdown: Simplify"
+title = "Clean Markdown: Full"
 kind = "document-transform"
 activity-rail = false
