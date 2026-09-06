@@ -157,6 +157,42 @@ fn fenced_code_keeps_blank_lines_in_one_block_and_propagates_language() {
 }
 
 #[test]
+fn editor_gutter_counts_a_fenced_code_block_once_while_body_keeps_local_numbers() {
+    let source = "before\n```rust\nlet a = 1;\nlet b = 2;\n```\nafter\n";
+    let map = build_display_map(source, Revision(131), 99);
+
+    assert_eq!(map.blocks[0].gutter_line_number, Some(1));
+    assert_eq!(map.blocks[1].gutter_line_number, Some(2));
+    assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::OpeningFence));
+    assert_eq!(map.blocks[2].gutter_line_number, None);
+    assert_eq!(map.blocks[2].code_line_number, Some(1));
+    assert_eq!(map.blocks[3].gutter_line_number, None);
+    assert_eq!(map.blocks[3].code_line_number, Some(2));
+    assert_eq!(map.blocks[4].gutter_line_number, None);
+    assert_eq!(map.blocks[4].code_block, Some(CodeBlockPart::ClosingFence));
+    assert_eq!(map.blocks[5].gutter_line_number, Some(3));
+}
+
+#[test]
+fn reading_gutter_ordinals_follow_visual_blocks_without_code_or_paragraph_gaps() {
+    let source = "alpha\nbeta\n\n```txt\nfirst\nsecond\n```\nomega\n";
+    let map = build_reading_display_map(source, Revision(132));
+    let outer = map
+        .blocks
+        .iter()
+        .filter_map(|block| block.gutter_line_number)
+        .collect::<Vec<_>>();
+    assert_eq!(outer, (1..=outer.len()).collect::<Vec<_>>());
+
+    let code_body = map
+        .blocks
+        .iter()
+        .filter_map(|block| block.code_line_number)
+        .collect::<Vec<_>>();
+    assert_eq!(code_body, vec![1, 2]);
+}
+
+#[test]
 fn fenced_code_only_closes_with_matching_marker_and_sufficient_width() {
     let source = "````python\n```\n~~~\nprint('still code')\n````\n";
     let map = build_display_map(source, Revision(14), 99);

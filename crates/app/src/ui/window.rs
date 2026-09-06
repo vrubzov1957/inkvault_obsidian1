@@ -57,11 +57,12 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
+    AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
     ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
-    Rgba, ScrollWheelEvent, SharedString, StyledText, TextLayout, Timer, UTF16Selection, Window,
-    WindowControlArea, canvas, div, fill, font, img, list, prelude::*, px, rems, size,
+    Rgba, ScrollWheelEvent, ShapedLine, SharedString, StyledText, TextLayout, TextRun, Timer,
+    UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill, font, img, list,
+    prelude::*, px, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -93,7 +94,7 @@ use inkvault_search_index::{
 };
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -118,9 +119,15 @@ const NORMAL_TOPBAR_HEIGHT: f32 = 48.0;
 const FOCUS_TITLEBAR_GUARD_HEIGHT: f32 = 36.0;
 const GIT_HISTORY_POPUP_GAP: f32 = 4.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
-// Eight-ish editor rows of prefetch is enough to absorb fast wheel motion without making every
-// scroll frame shape/layout an extra screenful. Nexus uses the same bounded-overdraw principle.
-const EDITOR_LIST_OVERDRAW_PX: f32 = 192.0;
+// Roughly three editor rows on either side absorb wheel bursts without shaping an extra
+// screenful. Nexus converged on the same small bounded-overdraw rule after profiling its large
+// virtualized terminal timeline.
+const EDITOR_LIST_OVERDRAW_PX: f32 = 96.0;
+// Prepared rows are lightweight projection-derived data. Keeping more than the old 512-row
+// window prevents immediate re-preparation during long back-and-forth note traversal while still
+// bounding memory. The more expensive shaped-line cache below remains smaller.
+const EDITOR_PREPARED_BLOCK_CACHE_LIMIT: usize = 2048;
+const EDITOR_SHAPED_LINE_CACHE_LIMIT: usize = 1024;
 const TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
 const GIT_HISTORY_LIMIT: usize = 100;
@@ -2367,12 +2374,86 @@ struct PendingVaultSwitch {
 }
 
 #[derive(Clone)]
+struct EditorShapedLineLayout {
+    line: Arc<ShapedLine>,
+    bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    line_height: Pixels,
+}
+
+#[derive(Clone)]
+enum EditorTextLayout {
+    Rich(TextLayout),
+    Shaped(EditorShapedLineLayout),
+}
+
+impl EditorTextLayout {
+    fn len(&self) -> usize {
+        match self {
+            Self::Rich(layout) => layout.len(),
+            Self::Shaped(layout) => layout.line.len(),
+        }
+    }
+
+    fn line_height(&self) -> Pixels {
+        match self {
+            Self::Rich(layout) => layout.line_height(),
+            Self::Shaped(layout) => layout.line_height,
+        }
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        match self {
+            Self::Rich(layout) => layout.bounds(),
+            Self::Shaped(layout) => layout.bounds.borrow().as_ref().copied().unwrap_or_else(|| {
+                Bounds::new(Point::new(px(0.0), px(0.0)), size(px(0.0), px(0.0)))
+            }),
+        }
+    }
+
+    fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+        match self {
+            Self::Rich(layout) => layout.position_for_index(index),
+            Self::Shaped(layout) => {
+                let bounds = layout.bounds.borrow().as_ref().copied()?;
+                let index = index.min(layout.line.len());
+                Some(Point::new(
+                    bounds.origin.x + layout.line.x_for_index(index),
+                    bounds.origin.y,
+                ))
+            }
+        }
+    }
+
+    fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
+        match self {
+            Self::Rich(layout) => layout.index_for_position(position),
+            Self::Shaped(layout) => {
+                let Some(bounds) = layout.bounds.borrow().as_ref().copied() else {
+                    return Err(0);
+                };
+                if position.y < bounds.top() {
+                    return Err(0);
+                }
+                if position.y > bounds.bottom() {
+                    return Err(layout.line.len());
+                }
+                let x = position.x - bounds.left();
+                layout
+                    .line
+                    .index_for_x(x)
+                    .ok_or_else(|| layout.line.closest_index_for_x(x))
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct EditorBlockLayout {
     /// Keep the immutable display-map owner instead of cloning a `VisualBlock` (and all of its
     /// run Strings) for every materialized list row on every scroll frame.
     map: Arc<DisplayMap>,
     block_index: usize,
-    layout: TextLayout,
+    layout: EditorTextLayout,
     /// Byte offset in the block's visible text where this shaped layout begins. Hanging-list
     /// prefixes are shaped separately, so their body layout starts after the Markdown marker.
     visible_offset: usize,
@@ -2386,7 +2467,7 @@ impl EditorBlockLayout {
 
 #[derive(Clone)]
 struct PendingEditorBlockLayout {
-    layout: TextLayout,
+    layout: EditorTextLayout,
     visible_offset: usize,
 }
 
@@ -2395,6 +2476,310 @@ struct PendingTransformPreview {
     plan: TransformPlan,
     before_lines: Arc<[crate::plugins::transform::TransformPreviewLine]>,
     after_lines: Arc<[crate::plugins::transform::TransformPreviewLine]>,
+}
+
+#[derive(Clone, Debug)]
+struct PluginCommandChoice {
+    id: String,
+    title: String,
+}
+
+#[derive(Clone, Debug)]
+struct PluginCommandPicker {
+    plugin_id: String,
+    plugin_name: String,
+    commands: Vec<PluginCommandChoice>,
+}
+
+#[derive(Clone, Debug)]
+struct EditorFontMetricsCache {
+    family: String,
+    pixel_size: f32,
+    ch_advance: f32,
+    space_advance: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct EditorPreparedBlockKey {
+    document_id: DocumentId,
+    revision: Revision,
+    projection_generation: u64,
+    block_index: usize,
+    theme_generation: u64,
+}
+
+struct EditorPreparedBlockCacheEntry {
+    prepared: Arc<editor_block::PreparedBlock>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct EditorPreparedBlockCache {
+    entries: HashMap<EditorPreparedBlockKey, EditorPreparedBlockCacheEntry>,
+    lru: VecDeque<(EditorPreparedBlockKey, u64)>,
+    clock: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct EditorShapedLineKey {
+    prepared: EditorPreparedBlockKey,
+    typography_generation: u64,
+}
+
+struct EditorShapedLineCacheEntry {
+    line: Arc<ShapedLine>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct EditorShapedLineCache {
+    entries: HashMap<EditorShapedLineKey, EditorShapedLineCacheEntry>,
+    lru: VecDeque<(EditorShapedLineKey, u64)>,
+    clock: u64,
+}
+
+impl EditorPreparedBlockCache {
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1).max(1);
+        self.clock
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        key: EditorPreparedBlockKey,
+        build: impl FnOnce() -> editor_block::PreparedBlock,
+    ) -> Arc<editor_block::PreparedBlock> {
+        if self.entries.contains_key(&key) {
+            // While the resident set is below its hard limit, a hit is intentionally just a hash
+            // lookup + Arc clone. Do not turn frame rate into LRU-maintenance rate. Once the cache
+            // is full, touches become meaningful for choosing the next eviction candidate.
+            if self.entries.len() < EDITOR_PREPARED_BLOCK_CACHE_LIMIT {
+                return self
+                    .entries
+                    .get(&key)
+                    .expect("entry checked above")
+                    .prepared
+                    .clone();
+            }
+            let stamp = self.next_stamp();
+            let entry = self.entries.get_mut(&key).expect("entry checked above");
+            entry.stamp = stamp;
+            let prepared = entry.prepared.clone();
+            self.lru.push_back((key, stamp));
+            self.compact_lru_if_needed();
+            return prepared;
+        }
+
+        let stamp = self.next_stamp();
+        let prepared = Arc::new(build());
+        self.entries.insert(
+            key,
+            EditorPreparedBlockCacheEntry {
+                prepared: prepared.clone(),
+                stamp,
+            },
+        );
+        self.lru.push_back((key, stamp));
+        self.prune();
+        prepared
+    }
+
+    fn compact_lru_if_needed(&mut self) {
+        if self.lru.len() > EDITOR_PREPARED_BLOCK_CACHE_LIMIT * 4 {
+            let entries = &self.entries;
+            self.lru
+                .retain(|(key, stamp)| entries.get(key).is_some_and(|entry| entry.stamp == *stamp));
+        }
+    }
+
+    fn prune(&mut self) {
+        self.compact_lru_if_needed();
+        while self.entries.len() > EDITOR_PREPARED_BLOCK_CACHE_LIMIT {
+            let Some((key, stamp)) = self.lru.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
+impl EditorShapedLineCache {
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1).max(1);
+        self.clock
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        key: EditorShapedLineKey,
+        build: impl FnOnce() -> ShapedLine,
+    ) -> Arc<ShapedLine> {
+        if self.entries.contains_key(&key) {
+            if self.entries.len() < EDITOR_SHAPED_LINE_CACHE_LIMIT {
+                return self
+                    .entries
+                    .get(&key)
+                    .expect("entry checked above")
+                    .line
+                    .clone();
+            }
+            let stamp = self.next_stamp();
+            let entry = self.entries.get_mut(&key).expect("entry checked above");
+            entry.stamp = stamp;
+            let line = entry.line.clone();
+            self.lru.push_back((key, stamp));
+            self.compact_lru_if_needed();
+            return line;
+        }
+
+        let stamp = self.next_stamp();
+        let line = Arc::new(build());
+        self.entries.insert(
+            key,
+            EditorShapedLineCacheEntry {
+                line: line.clone(),
+                stamp,
+            },
+        );
+        self.lru.push_back((key, stamp));
+        self.prune();
+        line
+    }
+
+    fn compact_lru_if_needed(&mut self) {
+        if self.lru.len() > EDITOR_SHAPED_LINE_CACHE_LIMIT * 4 {
+            let entries = &self.entries;
+            self.lru
+                .retain(|(key, stamp)| entries.get(key).is_some_and(|entry| entry.stamp == *stamp));
+        }
+    }
+
+    fn prune(&mut self) {
+        self.compact_lru_if_needed();
+        while self.entries.len() > EDITOR_SHAPED_LINE_CACHE_LIMIT {
+            let Some((key, stamp)) = self.lru.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditorTypographySignature {
+    editor_font_family: String,
+    code_font_family: String,
+    font_size_bits: u32,
+    ui_zoom_bits: u32,
+}
+
+struct EditorSurface {
+    workspace: WeakEntity<WorkspaceWindow>,
+    font_metrics_cache: Option<EditorFontMetricsCache>,
+    prepared_blocks: Rc<RefCell<EditorPreparedBlockCache>>,
+    shaped_lines: Rc<RefCell<EditorShapedLineCache>>,
+    last_projection: Option<Arc<DisplayMap>>,
+    projection_generation: u64,
+    typography_signature: Option<EditorTypographySignature>,
+    typography_generation: u64,
+}
+
+impl EditorSurface {
+    fn new(workspace: Entity<WorkspaceWindow>, cx: &mut Context<Self>) -> Self {
+        // Parent state changes still invalidate the editor, but ListState scroll notifications are
+        // owned by this child entity and therefore do not rebuild the whole workspace shell.
+        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        Self {
+            workspace: workspace.downgrade(),
+            font_metrics_cache: None,
+            prepared_blocks: Rc::new(RefCell::new(EditorPreparedBlockCache::default())),
+            shaped_lines: Rc::new(RefCell::new(EditorShapedLineCache::default())),
+            last_projection: None,
+            projection_generation: 0,
+            typography_signature: None,
+            typography_generation: 0,
+        }
+    }
+
+    fn projection_generation(&mut self, map: &Arc<DisplayMap>) -> u64 {
+        if !self
+            .last_projection
+            .as_ref()
+            .is_some_and(|previous| Arc::ptr_eq(previous, map))
+        {
+            self.projection_generation = self.projection_generation.wrapping_add(1).max(1);
+            self.last_projection = Some(map.clone());
+        }
+        self.projection_generation
+    }
+
+    fn typography_generation(
+        &mut self,
+        editor_font_family: &str,
+        code_font_family: &str,
+        font_size: f32,
+        ui_zoom: f32,
+    ) -> u64 {
+        let signature = EditorTypographySignature {
+            editor_font_family: editor_font_family.to_owned(),
+            code_font_family: code_font_family.to_owned(),
+            font_size_bits: font_size.to_bits(),
+            ui_zoom_bits: ui_zoom.to_bits(),
+        };
+        if self.typography_signature.as_ref() != Some(&signature) {
+            self.typography_signature = Some(signature);
+            self.typography_generation = self.typography_generation.wrapping_add(1).max(1);
+        }
+        self.typography_generation
+    }
+
+    fn editor_text_metrics(
+        &mut self,
+        workspace: &WorkspaceWindow,
+        window: &mut Window,
+    ) -> (f32, f32) {
+        let family = workspace.app.settings.editor_font_family.clone();
+        let pixel_size = workspace.app.settings.font_size * workspace.app.settings.ui_zoom;
+        if let Some(cache) = self.font_metrics_cache.as_ref()
+            && cache.family == family
+            && cache.pixel_size.to_bits() == pixel_size.to_bits()
+        {
+            return (cache.ch_advance, cache.space_advance);
+        }
+
+        let editor_font_id = window.text_system().resolve_font(&font(family.clone()));
+        let ch_advance = window
+            .text_system()
+            .ch_advance(editor_font_id, px(pixel_size))
+            .map(f32::from)
+            .unwrap_or(pixel_size * EDITOR_FALLBACK_CH_EM);
+        let space_advance = window
+            .text_system()
+            .advance(editor_font_id, px(pixel_size), ' ')
+            .map(|advance| f32::from(advance.width))
+            .unwrap_or(ch_advance);
+        self.font_metrics_cache = Some(EditorFontMetricsCache {
+            family,
+            pixel_size,
+            ch_advance,
+            space_advance,
+        });
+        (ch_advance, space_advance)
+    }
 }
 
 struct TreeProjectionCache {
@@ -2428,9 +2813,9 @@ pub struct WorkspaceWindow {
     plugin_in_flight: Option<u64>,
     plugin_fault_counts: HashMap<String, u8>,
     plugin_session_blocked: HashSet<String>,
+    plugin_command_picker: Option<PluginCommandPicker>,
     pending_transform_preview: Option<PendingTransformPreview>,
-    transform_before_list: ListState,
-    transform_after_list: ListState,
+    transform_diff_list: ListState,
     minimap_generation: u64,
     minimap_observed_signature: Option<(DocumentId, Revision, usize)>,
     minimap_dispatched_signature: Option<(DocumentId, Revision, usize)>,
@@ -2445,6 +2830,7 @@ pub struct WorkspaceWindow {
     tree_list_ids: Vec<FileId>,
     tree_projection_cache: Option<TreeProjectionCache>,
     tree_expanded_epoch: u64,
+    editor_surface: Entity<EditorSurface>,
     editor_list: ListState,
     editor_list_document: Option<DocumentId>,
     editor_list_revision: Option<Revision>,
@@ -2505,6 +2891,9 @@ impl WorkspaceWindow {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
+        let workspace_entity = cx.entity();
+        let editor_surface =
+            cx.new(move |surface_cx| EditorSurface::new(workspace_entity.clone(), surface_cx));
         let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
             theme::on_system_appearance(window.appearance(), cx);
         });
@@ -2542,7 +2931,14 @@ impl WorkspaceWindow {
         let inline_image_worker = InlineImageWorker::spawn(8);
         let plugin_store = PluginStore::system();
         let plugin_catalog = plugin_store.discover();
-        let plugin_worker = PluginWorker::spawn(8);
+        let plugin_worker = PluginWorker::spawn(64);
+        for plugin in plugin_catalog
+            .plugins
+            .iter()
+            .filter(|plugin| plugin.enabled)
+        {
+            plugin_worker.warm_component(plugin.manifest.id.clone(), plugin.component_path.clone());
+        }
         let mut git = GitUiState::default();
         let repo_generation = git.next_generation();
         git.repo_generation = repo_generation;
@@ -2579,13 +2975,9 @@ impl WorkspaceWindow {
             plugin_in_flight: None,
             plugin_fault_counts: HashMap::new(),
             plugin_session_blocked: HashSet::new(),
+            plugin_command_picker: None,
             pending_transform_preview: None,
-            transform_before_list: ListState::new(
-                0,
-                ListAlignment::Top,
-                px(TRANSFORM_PREVIEW_OVERDRAW_PX),
-            ),
-            transform_after_list: ListState::new(
+            transform_diff_list: ListState::new(
                 0,
                 ListAlignment::Top,
                 px(TRANSFORM_PREVIEW_OVERDRAW_PX),
@@ -2606,6 +2998,7 @@ impl WorkspaceWindow {
             tree_list_ids: Vec::new(),
             tree_projection_cache: None,
             tree_expanded_epoch: 0,
+            editor_surface,
             editor_list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
             editor_list_document: None,
             editor_list_revision: None,
@@ -2768,6 +3161,69 @@ impl WorkspaceWindow {
         });
     }
 
+    fn plugin_transform_preflight(&mut self, plugin_id: &str) -> bool {
+        if self.plugin_in_flight.is_some() {
+            self.show_notice("A plugin transform is already running");
+            return false;
+        }
+        if self.pending_transform_preview.is_some() {
+            self.show_notice("Apply or cancel the pending plugin preview first");
+            return false;
+        }
+        if self.plugin_session_blocked.contains(plugin_id) {
+            self.show_notice(
+                "Plugin is blocked for this session after repeated failures; disable and enable it to retry",
+            );
+            return false;
+        }
+        if self.editor_is_read_only() {
+            self.show_notice("Plugin transforms are unavailable in read-only mode");
+            return false;
+        }
+        if self.vault.active_document.is_none() {
+            self.show_notice("Open a note before running a document transform");
+            return false;
+        }
+        true
+    }
+
+    fn open_plugin_command_picker_or_run(
+        &mut self,
+        plugin_id: String,
+        command_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.plugin_transform_preflight(&plugin_id) {
+            cx.notify();
+            return;
+        }
+        let Some((plugin, _)) = self.plugin_catalog.enabled_command(&plugin_id, &command_id) else {
+            self.show_notice("Plugin command is disabled or unavailable");
+            cx.notify();
+            return;
+        };
+        if plugin.manifest.commands.len() <= 1 {
+            self.run_plugin_command(plugin_id, command_id, cx);
+            return;
+        }
+        let plugin_name = plugin.manifest.name.clone();
+        let commands = plugin
+            .manifest
+            .commands
+            .iter()
+            .map(|command| PluginCommandChoice {
+                id: command.id.clone(),
+                title: command.title.clone(),
+            })
+            .collect();
+        self.plugin_command_picker = Some(PluginCommandPicker {
+            plugin_id,
+            plugin_name,
+            commands,
+        });
+        cx.notify();
+    }
+
     fn reload_plugin_catalog(&mut self, catalog: PluginCatalog, cx: &mut Context<Self>) {
         let installed_ids = catalog
             .plugins
@@ -2791,7 +3247,17 @@ impl WorkspaceWindow {
             if plugin.enabled && !was_enabled {
                 self.plugin_fault_counts.remove(&plugin.manifest.id);
                 self.plugin_session_blocked.remove(&plugin.manifest.id);
+                self.plugin_worker
+                    .warm_component(plugin.manifest.id.clone(), plugin.component_path.clone());
             }
+        }
+        if self.plugin_command_picker.as_ref().is_some_and(|picker| {
+            !catalog
+                .plugins
+                .iter()
+                .any(|plugin| plugin.enabled && plugin.manifest.id == picker.plugin_id)
+        }) {
+            self.plugin_command_picker = None;
         }
         if self
             .pending_transform_preview
@@ -2806,8 +3272,7 @@ impl WorkspaceWindow {
             })
         {
             self.pending_transform_preview = None;
-            self.transform_before_list.reset(0);
-            self.transform_after_list.reset(0);
+            self.transform_diff_list.reset(0);
             self.show_notice("Plugin changed while a transform was pending; preview discarded");
         }
         self.plugin_catalog = catalog;
@@ -2820,22 +3285,7 @@ impl WorkspaceWindow {
         command_id: String,
         cx: &mut Context<Self>,
     ) {
-        if self.plugin_in_flight.is_some() {
-            self.show_notice("A plugin transform is already running");
-            return;
-        }
-        if self.pending_transform_preview.is_some() {
-            self.show_notice("Apply or cancel the pending plugin preview first");
-            return;
-        }
-        if self.plugin_session_blocked.contains(&plugin_id) {
-            self.show_notice(
-                "Plugin is blocked for this session after repeated failures; disable and enable it to retry",
-            );
-            return;
-        }
-        if self.editor_is_read_only() {
-            self.show_notice("Plugin transforms are unavailable in read-only mode");
+        if !self.plugin_transform_preflight(&plugin_id) {
             return;
         }
         let Some((plugin, command)) = self.plugin_catalog.enabled_command(&plugin_id, &command_id)
@@ -2846,7 +3296,6 @@ impl WorkspaceWindow {
         let component_path = plugin.component_path.clone();
         let command_title = command.title.clone();
         let Some(document_id) = self.vault.active_document else {
-            self.show_notice("Open a note before running a document transform");
             return;
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
@@ -2871,16 +3320,11 @@ impl WorkspaceWindow {
             source: Arc::<str>::from(snapshot.source),
             preferred_line_ending,
         };
-        match self
-            .plugin_worker
-            .requests
-            .try_send(PluginRunRequest { invocation })
-        {
-            Ok(()) => {
-                self.plugin_in_flight = Some(request_id);
-                self.show_notice(format!("Running {command_title}…"));
-            }
-            Err(_) => self.show_notice("Plugin worker queue is busy; try again"),
+        if self.plugin_worker.try_run(PluginRunRequest { invocation }) {
+            self.plugin_in_flight = Some(request_id);
+            self.show_notice(format!("Running {command_title}…"));
+        } else {
+            self.show_notice("Plugin worker queue is busy; try again");
         }
         cx.notify();
     }
@@ -2945,8 +3389,8 @@ impl WorkspaceWindow {
             &plan.edits,
             6000,
         );
-        self.transform_before_list.reset(diff.before.len());
-        self.transform_after_list.reset(diff.after.len());
+        self.transform_diff_list
+            .reset(diff.before.len().max(diff.after.len()));
         self.pending_transform_preview = Some(PendingTransformPreview {
             plan,
             before_lines: diff.before,
@@ -2968,8 +3412,7 @@ impl WorkspaceWindow {
 
     fn cancel_transform_preview(&mut self, cx: &mut Context<Self>) {
         if self.pending_transform_preview.take().is_some() {
-            self.transform_before_list.reset(0);
-            self.transform_after_list.reset(0);
+            self.transform_diff_list.reset(0);
             self.show_notice("Plugin transform cancelled; note was not changed");
         }
         cx.notify();
@@ -2979,8 +3422,7 @@ impl WorkspaceWindow {
         let Some(preview) = self.pending_transform_preview.take() else {
             return;
         };
-        self.transform_before_list.reset(0);
-        self.transform_after_list.reset(0);
+        self.transform_diff_list.reset(0);
         if self.vault.active_document != Some(preview.plan.document_id) {
             self.show_notice("Active note changed; plugin preview is stale");
             cx.notify();
@@ -3817,6 +4259,11 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        if event.keystroke.key == "escape" && self.plugin_command_picker.take().is_some() {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape" && self.pending_transform_preview.is_some() {
             self.cancel_transform_preview(cx);
             cx.stop_propagation();
@@ -9270,7 +9717,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.run_plugin_command(plugin_id.clone(), command_id.clone(), cx);
+                this.open_plugin_command_picker_or_run(plugin_id.clone(), command_id.clone(), cx);
             }))
             .child(icons::icon(icons::PLAY, 17.0, ICON_MUTED))
     }
@@ -10606,70 +11053,35 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_editor(
-        &mut self,
-        readable_width: f32,
-        indent_space_advance: f32,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn prepare_editor_surface(&mut self) {
         let Some(document_id) = self.vault.active_document else {
-            return div()
-                .flex_1()
-                .h_full()
-                .bg(BG_EDITOR)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(ui_text_px(&self.app.settings, 14.0))
-                .text_color(TEXT_MUTED)
-                .child("Open a Markdown note from the file tree or press Cmd/Ctrl+P");
+            return;
         };
-
         let Some(document) = self.vault.documents.get(&document_id) else {
-            return div().flex_1();
+            return;
         };
-        let historical = self
-            .git
-            .preview
-            .as_ref()
-            .filter(|preview| {
-                preview.document_id == document_id
-                    && document.relative_path.0.as_str() == preview.path
-            })
-            .cloned();
-        let historical_preview = historical.is_some();
-        let (source, revision, caret, selection, conflict, reveal_line): (
+        let historical = self.git.preview.as_ref().filter(|preview| {
+            preview.document_id == document_id && document.relative_path.0.as_str() == preview.path
+        });
+        let (source, revision, caret, reveal_line): (
             Arc<str>,
             Revision,
             Option<SourceOffset>,
-            Option<Range<SourceOffset>>,
-            bool,
             usize,
         ) = if let Some(preview) = historical {
-            (
-                preview.source.clone(),
-                Revision(u64::MAX),
-                None,
-                None,
-                false,
-                usize::MAX,
-            )
+            (preview.source.clone(), Revision(u64::MAX), None, usize::MAX)
         } else {
             let revision = document.editor.revision();
             let source = self
                 .editor
                 .source_snapshot(document_id, revision, || document.editor.source());
             let caret = (!self.app.settings.reading_mode).then(|| document.editor.cursor_offset());
-            let selection = document.editor.selection().and_then(|(a, b)| {
-                (a != b).then_some(SourceOffset(a.0.min(b.0))..SourceOffset(a.0.max(b.0)))
-            });
-            let conflict = matches!(document.disk.save_state, SaveState::Conflict { .. });
             let reveal_line = if self.app.settings.reading_mode {
                 usize::MAX
             } else {
                 self.editor.reveal_line
             };
-            (source, revision, caret, selection, conflict, reveal_line)
+            (source, revision, caret, reveal_line)
         };
         let reveal_spans = caret
             .map(|cursor| inline_reveal_spans_at(&source, reveal_line, cursor))
@@ -10715,297 +11127,31 @@ impl WorkspaceWindow {
                 self.editor.scrolled_from_top = line > 0;
             }
         }
+    }
 
-        let weak = cx.weak_entity();
-        let focus_handle = self.focus_handle.clone();
-        let minimap_visible = self.minimap_should_reserve();
-        let minimap_snapshot = minimap_visible
-            .then(|| self.minimap_snapshot.clone())
-            .flatten();
-        let minimap_texture_cache = self.minimap_texture_cache.clone();
-        let inline_image_requests = self.inline_image_worker.requests.clone();
-        let inline_image_cache = self.inline_image_cache.clone();
-        let (minimap_viewport_start, minimap_viewport_end) = if minimap_visible {
-            self.minimap_viewport_rows(&map)
-        } else {
-            (0.0, 1.0)
-        };
-        let map_for_list = map.clone();
-        let source_for_list = source.clone();
-        let block_count = map.blocks.len();
-        let caret_visible = self.caret_visible && caret.is_some();
-        let search_matches = if self.find.open
-            && self.find.document == Some(document_id)
-            && self.find.revision == Some(revision)
-            && self.find.result_query == self.find.query
-            && self.find.result_options == self.find.options
-        {
-            self.find.ranges.clone()
-        } else if self.search.mode == SearchMode::Global
-            && self.search.highlight_document == Some(document_id)
-            && self.search.highlight_revision == Some(revision)
-            && self.search.highlight_query == self.search.query.trim()
-        {
-            self.search.highlight_ranges.clone()
-        } else {
-            Arc::from([])
-        };
-        let editor_font_size = self.app.settings.font_size;
-        let editor_font_family = self.app.settings.editor_font_family.clone();
-        let code_font_family = self.app.settings.code_font_family.clone();
-        let show_line_numbers = self.app.settings.show_line_numbers;
-        let line_number_digits = map.source_line_count.max(1).to_string().len() as f32;
-        let line_number_gutter_width =
-            (18.0 + line_number_digits * 8.0) * self.app.settings.ui_zoom;
-        let ui_zoom = self.app.settings.ui_zoom;
-        self.editor_block_layouts.borrow_mut().clear();
-        let editor_block_layouts = self.editor_block_layouts.clone();
-        let editor_list = list(self.editor_list.clone(), move |index, _window, _app| {
-            let block = &map_for_list.blocks[index];
-            let line_index = block.line_index;
-            let decorations = editor_block::BlockDecorations {
-                selection: selection.clone(),
-                caret,
-                caret_visible,
-                search_matches: search_matches.clone(),
-            };
-            let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
-            let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
-            let (mut element, text_layout) = render_editor_block(
-                block,
-                &source_for_list,
-                index,
-                block_count,
-                &decorations,
-                round_top,
-                round_bottom,
-                copy_range,
-                source_for_list.clone(),
-                editor_font_size,
-                editor_font_family.clone(),
-                code_font_family.clone(),
-                show_line_numbers,
-                line_number_gutter_width,
-                ui_zoom,
-                indent_space_advance,
-                readable_width,
-                document_id,
-                revision,
-                inline_image_requests.clone(),
-                inline_image_cache.clone(),
-                weak.clone(),
-            );
-            if let Some(pending) = text_layout.as_ref() {
-                let ready_layout = pending.layout.clone();
-                let visible_offset = pending.visible_offset;
-                let ready_map = map_for_list.clone();
-                let ready_layouts = editor_block_layouts.clone();
-                // `TextLayout` geometry is initialized by GPUI only after request_layout +
-                // prepaint. Publish the cache entry from paint, never during list-row creation.
-                element = element.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |_, _, _, _| {
-                            ready_layouts.borrow_mut().insert(
-                                line_index,
-                                EditorBlockLayout {
-                                    map: ready_map.clone(),
-                                    block_index: index,
-                                    layout: ready_layout.clone(),
-                                    visible_offset,
-                                },
-                            );
-                        },
-                    )
-                    .absolute()
-                    .top(rems(0.0 / 16.0))
-                    .right(rems(0.0 / 16.0))
-                    .bottom(rems(0.0 / 16.0))
-                    .left(rems(0.0 / 16.0)),
-                );
-            }
-
-            let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
-            let pointer_visible_offset = text_layout
-                .as_ref()
-                .map_or(0, |pending| pending.visible_offset);
-            let down_map = map_for_list.clone();
-            let down_task_marker = block.task_marker.clone();
-            let down_layout = pointer_layout.clone();
-            let down_visible_offset = pointer_visible_offset;
-            let down_weak = weak.clone();
-            let down_focus = focus_handle.clone();
-            let move_map = map_for_list.clone();
-            let move_layout = pointer_layout;
-            let move_visible_offset = pointer_visible_offset;
-            let move_weak = weak.clone();
-            let up_weak = weak.clone();
-            let out_weak = weak.clone();
-            let context_weak = weak.clone();
-            let context_focus = focus_handle.clone();
-
-            element
-                .on_mouse_down(
-                    MouseButton::Left,
-                    move |event: &MouseDownEvent, window, app| {
-                        window.focus(&down_focus);
-                        let offset = source_offset_for_pointer(
-                            &down_map.blocks[index],
-                            down_layout.as_ref(),
-                            down_visible_offset,
-                            event.position,
-                        );
-                        let open_link = event.click_count == 1
-                            && (event.modifiers.platform || event.modifiers.control);
-                        let _ = down_weak.update(app, |this, cx| {
-                            if historical_preview {
-                                return;
-                            }
-                            if this.rename_edit.is_some() && !this.commit_rename() {
-                                cx.notify();
-                                return;
-                            }
-                            if open_link && this.open_internal_link_at(offset, cx) {
-                                return;
-                            }
-                            let task_click = event.click_count == 1
-                                && !event.modifiers.shift
-                                && down_task_marker.as_ref().is_some_and(|marker| {
-                                    offset.0 >= marker.start.0 && offset.0 < marker.end.0
-                                });
-                            if task_click && this.toggle_task_checkbox_at(offset, cx) {
-                                return;
-                            }
-                            this.begin_editor_click_selection(
-                                line_index,
-                                offset,
-                                event.click_count,
-                                event.modifiers.shift,
-                            );
-                            cx.notify();
-                        });
-                    },
-                )
-                .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        return;
-                    }
-                    let offset = source_offset_for_pointer(
-                        &move_map.blocks[index],
-                        move_layout.as_ref(),
-                        move_visible_offset,
-                        event.position,
-                    );
-                    let _ = move_weak.update(app, |this, cx| {
-                        if historical_preview {
-                            return;
-                        }
-                        this.extend_editor_selection(line_index, offset);
-                        cx.notify();
-                    });
-                })
-                .on_mouse_up(MouseButton::Left, move |_, _, app| {
-                    let _ = up_weak.update(app, |this, _| this.end_editor_selection());
-                })
-                .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
-                    let _ = out_weak.update(app, |this, _| this.end_editor_selection());
-                })
-                .on_mouse_down(
-                    MouseButton::Right,
-                    move |event: &MouseDownEvent, window, app| {
-                        window.focus(&context_focus);
-                        let _ = context_weak.update(app, |this, cx| {
-                            if this.rename_edit.is_some() && !this.commit_rename() {
-                                cx.notify();
-                                return;
-                            }
-                            if this.search.mode == SearchMode::Global {
-                                this.search.input_focused = false;
-                            }
-                            this.open_context_menu(ContextMenuTarget::Editor, event.position);
-                            cx.notify();
-                        });
-                    },
-                )
-                .into_any_element()
-        });
-
-        let editor_scrollbar = self.render_scrollbar(ScrollbarKind::Editor, cx);
-        let minimap_panel = minimap_visible.then(|| {
-            // Keep pointer ownership explicit. The platform text-input canvas used to span the
-            // entire editor body and could sit above this sibling in hit testing; a foreground
-            // interaction layer plus the scoped input canvas below makes wheel/drag deterministic.
-            let interaction = div()
-                .id("editor-minimap-interaction")
-                .absolute()
-                .top(rems(0.0 / 16.0))
-                .right(rems(0.0 / 16.0))
-                .bottom(rems(0.0 / 16.0))
-                .left(rems(0.0 / 16.0))
-                .occlude()
-                .cursor_pointer()
-                .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.scroll_editor_from_minimap_wheel(event, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                        this.begin_minimap_drag(f32::from(event.position.y), cx);
-                    }),
-                );
-            div()
-                .id("editor-minimap")
-                .relative()
-                .w(rems(self.app.settings.minimap_width / 16.0))
+    fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(document_id) = self.vault.active_document else {
+            return div()
+                .flex_1()
                 .h_full()
-                .mr(rems((SCROLLBAR_WIDTH + SCROLLBAR_INSET + 2.0) / 16.0))
-                .flex_none()
-                .overflow_hidden()
                 .bg(BG_EDITOR)
-                .border_l_1()
-                .border_color(BORDER)
-                .when_some(minimap_snapshot, |panel, snapshot| {
-                    panel.child(crate::ui::minimap::render(
-                        snapshot,
-                        minimap_viewport_start,
-                        minimap_viewport_end,
-                        theme::generation(cx),
-                        minimap_texture_cache.clone(),
-                    ))
-                })
-                .child(interaction)
-        });
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(ui_text_px(&self.app.settings, 14.0))
+                .text_color(TEXT_MUTED)
+                .child("Open a Markdown note from the file tree or press Cmd/Ctrl+P");
+        };
+
+        self.prepare_editor_surface();
+        let conflict = self
+            .vault
+            .documents
+            .get(&document_id)
+            .is_some_and(|document| matches!(document.disk.save_state, SaveState::Conflict { .. }));
+        let minimap_visible = self.minimap_should_reserve();
         let editor_read_only = self.editor_is_read_only();
-        let editor_accepts_platform_input = self.editor_accepts_platform_input();
-        let mut editor_scroll_surface = div()
-            .id("editor-scroll-surface")
-            .relative()
-            .flex_1()
-            .min_w(rems(0.0 / 16.0))
-            .h_full()
-            .child(editor_list.w_full().h_full());
-        if editor_accepts_platform_input {
-            let input_entity = cx.entity();
-            let input_focus = self.focus_handle.clone();
-            editor_scroll_surface = editor_scroll_surface.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, app| {
-                        window.handle_input(
-                            &input_focus,
-                            ElementInputHandler::new(bounds, input_entity.clone()),
-                            app,
-                        );
-                    },
-                )
-                .absolute()
-                .top(rems(0.0 / 16.0))
-                .right(rems(0.0 / 16.0))
-                .bottom(rems(0.0 / 16.0))
-                .left(rems(0.0 / 16.0)),
-            );
-        }
+        let editor_surface = self.editor_surface.clone();
         let mut body = div()
             .relative()
             .flex_1()
@@ -11032,15 +11178,7 @@ impl WorkspaceWindow {
                     }
                 }),
             )
-            .child(
-                div()
-                    .id("editor-content-row")
-                    .size_full()
-                    .flex()
-                    .child(editor_scroll_surface)
-                    .when_some(minimap_panel, |row, panel| row.child(panel)),
-            )
-            .child(editor_scrollbar);
+            .child(editor_surface);
         if self.find.open {
             let base_right = if minimap_visible {
                 self.app.settings.minimap_width * self.app.settings.ui_zoom
@@ -12758,6 +12896,139 @@ impl WorkspaceWindow {
         content
     }
 
+    fn render_plugin_command_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(picker) = self.plugin_command_picker.clone() else {
+            return div().id("plugin-command-picker-empty");
+        };
+        let mut commands = div()
+            .id("plugin-command-picker-scroll")
+            .w_full()
+            .max_h(rems(360.0 / 16.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_2();
+        for command in picker.commands {
+            let plugin_id = picker.plugin_id.clone();
+            let command_id = command.id.clone();
+            let element_id = SharedString::from(format!(
+                "plugin-command-picker-{}-{}",
+                picker.plugin_id, command.id
+            ));
+            commands = commands.child(
+                div()
+                    .id(element_id)
+                    .w_full()
+                    .px_3()
+                    .py_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(BORDER)
+                    .bg(BG_CODE)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER).border_color(ACCENT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.plugin_command_picker = None;
+                        this.run_plugin_command(plugin_id.clone(), command_id.clone(), cx);
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 12.0))
+                            .text_color(TEXT_CHROME)
+                            .child(command.title),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 9.5))
+                            .text_color(TEXT_MUTED)
+                            .child(command.id),
+                    ),
+            );
+        }
+
+        div()
+            .id("plugin-command-picker")
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .bg(gpui::rgba(0x00000088))
+            .occlude()
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(rems(560.0 / 16.0))
+                    .mx(px(28.0))
+                    .rounded_xl()
+                    .bg(BG_ROOT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .occlude()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w(rems(0.0 / 16.0))
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(ui_text_px(&self.app.settings, 14.0))
+                                            .text_color(TEXT_CHROME)
+                                            .child(format!("Run {}", picker.plugin_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(ui_text_px(&self.app.settings, 10.0))
+                                            .text_color(TEXT_MUTED)
+                                            .child(
+                                                "Choose a transform mode. The note stays unchanged until you review the diff and press Apply.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("plugin-command-picker-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.plugin_command_picker = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    )
+                    .child(commands),
+            )
+    }
+
     fn render_transform_preview(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let Some(preview) = self.pending_transform_preview.as_ref() else {
             return div().id("plugin-transform-preview-empty");
@@ -12771,14 +13042,15 @@ impl WorkspaceWindow {
         let after_lines = preview.after_lines.clone();
         let preview_font_family = self.app.settings.editor_font_family.clone();
         let preview_font_size = ui_text_px(&self.app.settings, 10.5);
-        let before = list(
-            self.transform_before_list.clone(),
+        let diff = list(
+            self.transform_diff_list.clone(),
             move |index, _window, _cx| {
-                let line = &before_lines[index];
-                let highlights = line
-                    .highlights
-                    .iter()
-                    .cloned()
+                let before = before_lines.get(index);
+                let after = after_lines.get(index);
+
+                let before_highlights = before
+                    .into_iter()
+                    .flat_map(|line| line.highlights.iter().cloned())
                     .map(|range| {
                         (
                             range,
@@ -12790,39 +13062,32 @@ impl WorkspaceWindow {
                         )
                     })
                     .collect::<Vec<_>>();
-                let text = StyledText::new(line.text.clone()).with_highlights(highlights);
-                div()
-                    .w_full()
+                let before_text =
+                    StyledText::new(before.map_or_else(String::new, |line| line.text.clone()))
+                        .with_highlights(before_highlights);
+                let before_changed = before.is_some_and(|line| line.changed);
+                let before_cell = div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
                     .min_h(rems(17.0 / 16.0))
+                    .border_r_1()
+                    .border_color(BORDER)
                     .flex()
                     .items_start()
-                    .when(line.changed, |row| row.bg(ERROR.with_alpha(0.11)))
+                    .when(before_changed, |row| row.bg(ERROR.with_alpha(0.11)))
                     .child(
                         div()
                             .w(rems(18.0 / 16.0))
                             .flex_none()
                             .text_center()
                             .text_color(ERROR)
-                            .child(if line.changed { "−" } else { "" }),
+                            .child(if before_changed { "−" } else { "" }),
                     )
-                    .child(div().flex_1().min_w(rems(0.0 / 16.0)).child(text))
-                    .into_any_element()
-            },
-        )
-        .w_full()
-        .h_full()
-        .p_3()
-        .text_size(preview_font_size)
-        .line_height(rems(1.0))
-        .font_family(preview_font_family.clone());
-        let after = list(
-            self.transform_after_list.clone(),
-            move |index, _window, _cx| {
-                let line = &after_lines[index];
-                let highlights = line
-                    .highlights
-                    .iter()
-                    .cloned()
+                    .child(div().flex_1().min_w(rems(0.0 / 16.0)).child(before_text));
+
+                let after_highlights = after
+                    .into_iter()
+                    .flat_map(|line| line.highlights.iter().cloned())
                     .map(|range| {
                         (
                             range,
@@ -12834,22 +13099,33 @@ impl WorkspaceWindow {
                         )
                     })
                     .collect::<Vec<_>>();
-                let text = StyledText::new(line.text.clone()).with_highlights(highlights);
-                div()
-                    .w_full()
+                let after_text =
+                    StyledText::new(after.map_or_else(String::new, |line| line.text.clone()))
+                        .with_highlights(after_highlights);
+                let after_changed = after.is_some_and(|line| line.changed);
+                let after_cell = div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
                     .min_h(rems(17.0 / 16.0))
                     .flex()
                     .items_start()
-                    .when(line.changed, |row| row.bg(SUCCESS.with_alpha(0.11)))
+                    .when(after_changed, |row| row.bg(SUCCESS.with_alpha(0.11)))
                     .child(
                         div()
                             .w(rems(18.0 / 16.0))
                             .flex_none()
                             .text_center()
                             .text_color(SUCCESS)
-                            .child(if line.changed { "+" } else { "" }),
+                            .child(if after_changed { "+" } else { "" }),
                     )
-                    .child(div().flex_1().min_w(rems(0.0 / 16.0)).child(text))
+                    .child(div().flex_1().min_w(rems(0.0 / 16.0)).child(after_text));
+
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .child(before_cell)
+                    .child(after_cell)
                     .into_any_element()
             },
         )
@@ -12994,56 +13270,40 @@ impl WorkspaceWindow {
                             .min_h(rems(0.0 / 16.0))
                             .p_4()
                             .flex()
-                            .gap_3()
+                            .flex_col()
+                            .gap_2()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w(rems(0.0 / 16.0))
-                                    .h_full()
+                                    .flex_none()
+                                    .w_full()
                                     .flex()
-                                    .flex_col()
-                                    .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w(rems(0.0 / 16.0))
                                             .text_size(ui_text_px(&self.app.settings, 10.0))
                                             .text_color(TEXT_MUTED)
                                             .child("BEFORE"),
                                     )
                                     .child(
                                         div()
-                                            .id("plugin-transform-before-scroll")
                                             .flex_1()
-                                            .min_h(rems(0.0 / 16.0))
-                                            .overflow_hidden()
-                                            .rounded_lg()
-                                            .bg(BG_CODE)
-                                            .child(before),
+                                            .min_w(rems(0.0 / 16.0))
+                                            .pl_3()
+                                            .text_size(ui_text_px(&self.app.settings, 10.0))
+                                            .text_color(TEXT_MUTED)
+                                            .child("AFTER"),
                                     ),
                             )
                             .child(
                                 div()
+                                    .id("plugin-transform-diff-scroll")
                                     .flex_1()
-                                    .min_w(rems(0.0 / 16.0))
-                                    .h_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(ui_text_px(&self.app.settings, 10.0))
-                                            .text_color(TEXT_MUTED)
-                                            .child("AFTER"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("plugin-transform-after-scroll")
-                                            .flex_1()
-                                            .min_h(rems(0.0 / 16.0))
-                                            .overflow_hidden()
-                                            .rounded_lg()
-                                            .bg(BG_CODE)
-                                            .child(after),
-                                    ),
+                                    .min_h(rems(0.0 / 16.0))
+                                    .overflow_hidden()
+                                    .rounded_lg()
+                                    .bg(BG_CODE)
+                                    .child(diff),
                             ),
                     ),
             )
@@ -13812,6 +14072,614 @@ impl Focusable for WorkspaceWindow {
     }
 }
 
+fn editor_block_has_dynamic_decorations(
+    block: &VisualBlock,
+    decorations: &editor_block::BlockDecorations,
+) -> bool {
+    let block_start = block.source.start.0;
+    let block_end = block.source.end.0;
+    decorations
+        .caret
+        .is_some_and(|caret| caret.0 >= block_start && caret.0 <= block_end)
+        || decorations
+            .selection
+            .as_ref()
+            .is_some_and(|range| range.start.0 < block_end && range.end.0 > block_start)
+        || decorations
+            .search_matches
+            .iter()
+            .any(|range| range.start.0 < block_end && range.end.0 > block_start)
+}
+
+fn editor_block_is_shaped_line_eligible(prepared: &editor_block::PreparedBlock) -> bool {
+    !prepared.text.is_empty()
+        && !prepared.text.contains('\n')
+        && !prepared.is_rule
+        && !prepared.is_blank
+        && !prepared.is_hidden_only
+        && prepared.image.is_none()
+        && prepared.hanging_prefix_byte.is_none()
+        && prepared.primary_style != inkvault_core::display_map::TextStyleId::Quote
+        && prepared
+            .highlights
+            .iter()
+            .all(|(_, style)| style.fade_out.is_none())
+}
+
+fn editor_shaped_text_runs(
+    prepared: &editor_block::PreparedBlock,
+    font_family: &str,
+) -> Vec<TextRun> {
+    let base_color = Hsla::from(editor_block::color(prepared.primary_style));
+    let base_font = font(font_family.to_owned());
+    let mut runs = Vec::with_capacity(
+        prepared
+            .highlights
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1),
+    );
+    let mut cursor = 0usize;
+
+    let push_base = |runs: &mut Vec<TextRun>, len: usize| {
+        if len == 0 {
+            return;
+        }
+        runs.push(TextRun {
+            len,
+            font: base_font.clone(),
+            color: base_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    };
+
+    for (range, style) in &prepared.highlights {
+        let start = range.start.min(prepared.text.len());
+        let end = range.end.min(prepared.text.len());
+        if start >= end || end <= cursor {
+            continue;
+        }
+        let start = start.max(cursor);
+        push_base(&mut runs, start.saturating_sub(cursor));
+
+        let mut run_font = base_font.clone();
+        if let Some(weight) = style.font_weight {
+            run_font.weight = weight;
+        }
+        if let Some(font_style) = style.font_style {
+            run_font.style = font_style;
+        }
+        runs.push(TextRun {
+            len: end - start,
+            font: run_font,
+            color: style.color.unwrap_or(base_color),
+            background_color: style.background_color,
+            underline: style.underline,
+            strikethrough: style.strikethrough,
+        });
+        cursor = end;
+    }
+    push_base(&mut runs, prepared.text.len().saturating_sub(cursor));
+    if runs.is_empty() && !prepared.text.is_empty() {
+        push_base(&mut runs, prepared.text.len());
+    }
+    runs
+}
+
+fn shape_editor_static_line(
+    prepared: &editor_block::PreparedBlock,
+    font_family: &str,
+    editor_font_size: f32,
+    ui_zoom: f32,
+    window: &mut Window,
+) -> ShapedLine {
+    let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
+    let text: SharedString = prepared.text.clone().into();
+    let runs = editor_shaped_text_runs(prepared, font_family);
+    window.text_system().shape_line(
+        text,
+        px(editor_block::font_px(prepared.primary_style) * font_scale),
+        &runs,
+        None,
+    )
+}
+
+fn editor_shaped_line_canvas(
+    line: Arc<ShapedLine>,
+    line_height: Pixels,
+) -> (impl IntoElement, EditorTextLayout) {
+    let bounds = Rc::new(RefCell::new(None));
+    let prepaint_bounds = bounds.clone();
+    let paint_line = line.clone();
+    let layout = EditorTextLayout::Shaped(EditorShapedLineLayout {
+        line,
+        bounds,
+        line_height,
+    });
+    let element = canvas(
+        move |canvas_bounds, _, _| {
+            *prepaint_bounds.borrow_mut() = Some(canvas_bounds);
+        },
+        move |canvas_bounds, _, window, cx| {
+            let _ = paint_line.paint_background(canvas_bounds.origin, line_height, window, cx);
+            let _ = paint_line.paint(canvas_bounds.origin, line_height, window, cx);
+        },
+    )
+    .w_full()
+    .h(line_height);
+    (element, layout)
+}
+
+fn render_editor_surface_scrollbar(
+    workspace: &WorkspaceWindow,
+    weak: WeakEntity<WorkspaceWindow>,
+) -> gpui::Stateful<gpui::Div> {
+    let Some((_origin_y, viewport_height, visible_fraction, progress)) =
+        workspace.scrollbar_metrics(ScrollbarKind::Editor)
+    else {
+        return div().id("editor-scrollbar-thumb");
+    };
+    let Some((thumb_top, thumb_height)) = vertical_scrollbar_geometry(
+        viewport_height,
+        visible_fraction,
+        progress,
+        SCROLLBAR_MIN_THUMB * workspace.app.settings.ui_zoom,
+    ) else {
+        return div().id("editor-scrollbar-thumb");
+    };
+    let zoom = workspace.app.settings.ui_zoom;
+    let inset = SCROLLBAR_INSET * zoom;
+    let width = SCROLLBAR_WIDTH * zoom;
+    div()
+        .id("editor-scrollbar-thumb")
+        .absolute()
+        .top(px(thumb_top + inset))
+        .right(px(inset))
+        .w(px(width))
+        .h(px((thumb_height - inset * 2.0).max(width)))
+        .rounded_full()
+        .bg(SCROLLBAR_THUMB)
+        .cursor(CursorStyle::ResizeUpDown)
+        .hover(|style| style.bg(TEXT_MUTED))
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+            app.stop_propagation();
+            let pointer_y = f32::from(event.position.y);
+            let _ = weak.update(app, |workspace, cx| {
+                workspace.begin_scrollbar_drag(ScrollbarKind::Editor, pointer_y, cx);
+            });
+        })
+}
+
+impl Render for EditorSurface {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workspace_entity) = self.workspace.upgrade() else {
+            return div().size_full().bg(BG_EDITOR);
+        };
+        let workspace = workspace_entity.read(cx);
+        let Some(document_id) = workspace.vault.active_document else {
+            return div().size_full().bg(BG_EDITOR);
+        };
+        let Some(document) = workspace.vault.documents.get(&document_id) else {
+            return div().size_full().bg(BG_EDITOR);
+        };
+        let historical = workspace.git.preview.as_ref().filter(|preview| {
+            preview.document_id == document_id && document.relative_path.0.as_str() == preview.path
+        });
+        let historical_preview = historical.is_some();
+        let (source, revision, caret, selection): (
+            Arc<str>,
+            Revision,
+            Option<SourceOffset>,
+            Option<Range<SourceOffset>>,
+        ) = if let Some(preview) = historical {
+            (preview.source.clone(), Revision(u64::MAX), None, None)
+        } else {
+            let revision = document.editor.revision();
+            let source = workspace
+                .editor
+                .current_source_snapshot(document_id, revision)
+                .unwrap_or_else(|| Arc::<str>::from(document.editor.source()));
+            let caret =
+                (!workspace.app.settings.reading_mode).then(|| document.editor.cursor_offset());
+            let selection = document.editor.selection().and_then(|(a, b)| {
+                (a != b).then_some(SourceOffset(a.0.min(b.0))..SourceOffset(a.0.max(b.0)))
+            });
+            (source, revision, caret, selection)
+        };
+        let Some(map) = workspace
+            .editor
+            .current_projection_snapshot(document_id, revision)
+        else {
+            return div().size_full().bg(BG_EDITOR);
+        };
+
+        let workspace_weak = self.workspace.clone();
+        let focus_handle = workspace.focus_handle.clone();
+        let minimap_visible = workspace.minimap_should_reserve();
+        let minimap_snapshot = minimap_visible
+            .then(|| workspace.minimap_snapshot.clone())
+            .flatten();
+        let minimap_texture_cache = workspace.minimap_texture_cache.clone();
+        let inline_image_requests = workspace.inline_image_worker.requests.clone();
+        let inline_image_cache = workspace.inline_image_cache.clone();
+        let (minimap_viewport_start, minimap_viewport_end) = if minimap_visible {
+            workspace.minimap_viewport_rows(&map)
+        } else {
+            (0.0, 1.0)
+        };
+        let map_for_list = map.clone();
+        let source_for_list = source.clone();
+        let block_count = map.blocks.len();
+        let caret_visible = workspace.caret_visible && caret.is_some();
+        let search_matches = if workspace.find.open
+            && workspace.find.document == Some(document_id)
+            && workspace.find.revision == Some(revision)
+            && workspace.find.result_query == workspace.find.query
+            && workspace.find.result_options == workspace.find.options
+        {
+            workspace.find.ranges.clone()
+        } else if workspace.search.mode == SearchMode::Global
+            && workspace.search.highlight_document == Some(document_id)
+            && workspace.search.highlight_revision == Some(revision)
+            && workspace.search.highlight_query == workspace.search.query.trim()
+        {
+            workspace.search.highlight_ranges.clone()
+        } else {
+            Arc::from([])
+        };
+        let editor_font_size = workspace.app.settings.font_size;
+        let editor_font_family = workspace.app.settings.editor_font_family.clone();
+        let code_font_family = workspace.app.settings.code_font_family.clone();
+        let show_line_numbers = workspace.app.settings.show_line_numbers;
+        let ui_zoom = workspace.app.settings.ui_zoom;
+        let line_number_gutter_width = if show_line_numbers {
+            // `source_line_count` is an O(1) upper bound for the outer ordinal's digit count.
+            // Do not scan all projected blocks merely to size an off-layout decoration.
+            let line_number_digits = map.source_line_count.max(1).to_string().len() as f32;
+            let mono_cell = (editor_font_size * 0.58).max(7.0);
+            (12.0 + line_number_digits * mono_cell) * ui_zoom
+        } else {
+            0.0
+        };
+        // Line numbers stay absolutely positioned outside the readable column. On narrow windows
+        // reserve enough *row padding* to keep that decoration out of the tree/rail; the 83-column
+        // max width and wide-window centering remain unchanged.
+        let row_horizontal_padding = if show_line_numbers {
+            EDITOR_HORIZONTAL_PADDING.max(line_number_gutter_width / ui_zoom + 12.0)
+        } else {
+            EDITOR_HORIZONTAL_PADDING
+        };
+        let (ch_advance, indent_space_advance) = self.editor_text_metrics(workspace, window);
+        let readable_width = readable_content_width(ch_advance);
+        let viewport_width = f32::from(workspace.editor_list.viewport_bounds().size.width);
+        let fast_path_width = if viewport_width > 1.0 {
+            (viewport_width - 2.0 * row_horizontal_padding * ui_zoom)
+                .max(1.0)
+                .min(readable_width)
+        } else {
+            0.0
+        };
+        workspace.editor_block_layouts.borrow_mut().clear();
+        let editor_block_layouts = workspace.editor_block_layouts.clone();
+        let prepared_blocks = self.prepared_blocks.clone();
+        let shaped_lines = self.shaped_lines.clone();
+        let projection_generation = self.projection_generation(&map_for_list);
+        let typography_generation = self.typography_generation(
+            &editor_font_family,
+            &code_font_family,
+            editor_font_size,
+            ui_zoom,
+        );
+        let theme_generation = theme::generation(cx);
+        let list_workspace_weak = workspace_weak.clone();
+        let editor_list = list(workspace.editor_list.clone(), move |index, window, _app| {
+            let block = &map_for_list.blocks[index];
+            let line_index = block.line_index;
+            let decorations = editor_block::BlockDecorations {
+                selection: selection.clone(),
+                caret,
+                caret_visible,
+                search_matches: search_matches.clone(),
+            };
+            let (prepared, prepared_key) =
+                if editor_block_has_dynamic_decorations(block, &decorations) {
+                    (Arc::new(editor_block::prepare(block, &decorations)), None)
+                } else {
+                    let key = EditorPreparedBlockKey {
+                        document_id,
+                        revision,
+                        projection_generation,
+                        block_index: index,
+                        theme_generation,
+                    };
+                    let prepared = prepared_blocks.borrow_mut().get_or_insert_with(key, || {
+                        editor_block::prepare(block, &editor_block::BlockDecorations::default())
+                    });
+                    (prepared, Some(key))
+                };
+            let shaped_line = prepared_key
+                .filter(|_| {
+                    fast_path_width > 1.0 && editor_block_is_shaped_line_eligible(&prepared)
+                })
+                .map(|prepared_key| {
+                    let font_family = if prepared.is_code {
+                        code_font_family.as_str()
+                    } else {
+                        editor_font_family.as_str()
+                    };
+                    shaped_lines.borrow_mut().get_or_insert_with(
+                        EditorShapedLineKey {
+                            prepared: prepared_key,
+                            typography_generation,
+                        },
+                        || {
+                            shape_editor_static_line(
+                                &prepared,
+                                font_family,
+                                editor_font_size,
+                                ui_zoom,
+                                window,
+                            )
+                        },
+                    )
+                });
+            let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
+            let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
+            let (mut element, text_layout) = render_editor_block(
+                block,
+                &source_for_list,
+                index,
+                block_count,
+                prepared,
+                round_top,
+                round_bottom,
+                copy_range,
+                source_for_list.clone(),
+                editor_font_size,
+                editor_font_family.clone(),
+                code_font_family.clone(),
+                show_line_numbers,
+                line_number_gutter_width,
+                row_horizontal_padding,
+                shaped_line,
+                fast_path_width,
+                ui_zoom,
+                indent_space_advance,
+                readable_width,
+                document_id,
+                revision,
+                inline_image_requests.clone(),
+                inline_image_cache.clone(),
+                list_workspace_weak.clone(),
+            );
+            if let Some(pending) = text_layout.as_ref() {
+                let ready_layout = pending.layout.clone();
+                let visible_offset = pending.visible_offset;
+                let ready_map = map_for_list.clone();
+                let ready_layouts = editor_block_layouts.clone();
+                element = element.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, _, _| {
+                            ready_layouts.borrow_mut().insert(
+                                line_index,
+                                EditorBlockLayout {
+                                    map: ready_map.clone(),
+                                    block_index: index,
+                                    layout: ready_layout.clone(),
+                                    visible_offset,
+                                },
+                            );
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+            }
+
+            let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
+            let pointer_visible_offset = text_layout
+                .as_ref()
+                .map_or(0, |pending| pending.visible_offset);
+            let down_map = map_for_list.clone();
+            let down_task_marker = block.task_marker.clone();
+            let down_layout = pointer_layout.clone();
+            let down_visible_offset = pointer_visible_offset;
+            let down_weak = list_workspace_weak.clone();
+            let down_focus = focus_handle.clone();
+            let move_map = map_for_list.clone();
+            let move_layout = pointer_layout;
+            let move_visible_offset = pointer_visible_offset;
+            let move_weak = list_workspace_weak.clone();
+            let up_weak = list_workspace_weak.clone();
+            let out_weak = list_workspace_weak.clone();
+            let context_weak = list_workspace_weak.clone();
+            let context_focus = focus_handle.clone();
+
+            element
+                .on_mouse_down(
+                    MouseButton::Left,
+                    move |event: &MouseDownEvent, window, app| {
+                        window.focus(&down_focus);
+                        let offset = source_offset_for_pointer(
+                            &down_map.blocks[index],
+                            down_layout.as_ref(),
+                            down_visible_offset,
+                            event.position,
+                        );
+                        let open_link = event.click_count == 1
+                            && (event.modifiers.platform || event.modifiers.control);
+                        let _ = down_weak.update(app, |workspace, cx| {
+                            if historical_preview {
+                                return;
+                            }
+                            if workspace.rename_edit.is_some() && !workspace.commit_rename() {
+                                cx.notify();
+                                return;
+                            }
+                            if open_link && workspace.open_internal_link_at(offset, cx) {
+                                return;
+                            }
+                            let task_click = event.click_count == 1
+                                && !event.modifiers.shift
+                                && down_task_marker.as_ref().is_some_and(|marker| {
+                                    offset.0 >= marker.start.0 && offset.0 < marker.end.0
+                                });
+                            if task_click && workspace.toggle_task_checkbox_at(offset, cx) {
+                                return;
+                            }
+                            workspace.begin_editor_click_selection(
+                                line_index,
+                                offset,
+                                event.click_count,
+                                event.modifiers.shift,
+                            );
+                            cx.notify();
+                        });
+                    },
+                )
+                .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    let offset = source_offset_for_pointer(
+                        &move_map.blocks[index],
+                        move_layout.as_ref(),
+                        move_visible_offset,
+                        event.position,
+                    );
+                    let _ = move_weak.update(app, |workspace, cx| {
+                        if historical_preview {
+                            return;
+                        }
+                        workspace.extend_editor_selection(line_index, offset);
+                        cx.notify();
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                    let _ = up_weak.update(app, |workspace, _| workspace.end_editor_selection());
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                    let _ = out_weak.update(app, |workspace, _| workspace.end_editor_selection());
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    move |event: &MouseDownEvent, window, app| {
+                        window.focus(&context_focus);
+                        let _ = context_weak.update(app, |workspace, cx| {
+                            if workspace.rename_edit.is_some() && !workspace.commit_rename() {
+                                cx.notify();
+                                return;
+                            }
+                            if workspace.search.mode == SearchMode::Global {
+                                workspace.search.input_focused = false;
+                            }
+                            workspace.open_context_menu(ContextMenuTarget::Editor, event.position);
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element()
+        });
+
+        let editor_scrollbar = render_editor_surface_scrollbar(workspace, workspace_weak.clone());
+        let minimap_panel = minimap_visible.then(|| {
+            let scroll_weak = workspace_weak.clone();
+            let drag_weak = workspace_weak.clone();
+            let interaction = div()
+                .id("editor-minimap-interaction")
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0))
+                .occlude()
+                .cursor_pointer()
+                .on_scroll_wheel(move |event: &ScrollWheelEvent, _, app| {
+                    app.stop_propagation();
+                    let _ = scroll_weak.update(app, |workspace, cx| {
+                        workspace.scroll_editor_from_minimap_wheel(event, cx);
+                    });
+                })
+                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+                    let pointer_y = f32::from(event.position.y);
+                    let _ = drag_weak.update(app, |workspace, cx| {
+                        workspace.begin_minimap_drag(pointer_y, cx);
+                    });
+                });
+            div()
+                .id("editor-minimap")
+                .relative()
+                .w(rems(workspace.app.settings.minimap_width / 16.0))
+                .h_full()
+                .mr(rems((SCROLLBAR_WIDTH + SCROLLBAR_INSET + 2.0) / 16.0))
+                .flex_none()
+                .overflow_hidden()
+                .bg(BG_EDITOR)
+                .border_l_1()
+                .border_color(BORDER)
+                .when_some(minimap_snapshot, |panel, snapshot| {
+                    panel.child(crate::ui::minimap::render(
+                        snapshot,
+                        minimap_viewport_start,
+                        minimap_viewport_end,
+                        theme_generation,
+                        minimap_texture_cache.clone(),
+                    ))
+                })
+                .child(interaction)
+        });
+        let editor_accepts_platform_input = workspace.editor_accepts_platform_input();
+        let mut editor_scroll_surface = div()
+            .id("editor-scroll-surface")
+            .relative()
+            .flex_1()
+            .min_w(rems(0.0 / 16.0))
+            .h_full()
+            .child(editor_list.w_full().h_full());
+        if editor_accepts_platform_input {
+            let input_entity = workspace_entity.clone();
+            let input_focus = workspace.focus_handle.clone();
+            editor_scroll_surface = editor_scroll_surface.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, app| {
+                        window.handle_input(
+                            &input_focus,
+                            ElementInputHandler::new(bounds, input_entity.clone()),
+                            app,
+                        );
+                    },
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0)),
+            );
+        }
+
+        div()
+            .relative()
+            .size_full()
+            .bg(BG_EDITOR)
+            .child(
+                div()
+                    .id("editor-content-row")
+                    .size_full()
+                    .flex()
+                    .child(editor_scroll_surface)
+                    .when_some(minimap_panel, |row, panel| row.child(panel)),
+            )
+            .child(editor_scrollbar)
+    }
+}
+
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync_color_tokens(cx);
@@ -13821,12 +14689,12 @@ impl Render for WorkspaceWindow {
         window.set_rem_size(px(BASE_REM_SIZE * self.app.settings.ui_zoom));
         window.set_window_title("InkVault");
 
-        // A transform preview fully occludes the workspace. Do not build the hidden editor/tree
-        // scene underneath it: both preview lists notify this same view while scrolling, and the
-        // old composition paid the full editor shaping/layout cost for every modal wheel event.
-        // Nexus applies the same rule to full-pane review surfaces.
+        // Full-pane plugin surfaces occlude the workspace. Do not rebuild the hidden editor/tree
+        // underneath them: preview scrolling and mode selection should stay independent from the
+        // editor's shaping/layout cost.
         let transform_preview_open = self.pending_transform_preview.is_some();
-        let shell = if transform_preview_open {
+        let plugin_command_picker_open = self.plugin_command_picker.is_some();
+        let shell = if transform_preview_open || plugin_command_picker_open {
             None
         } else {
             let editor_focus_active = self.editor_focus_mode_active();
@@ -13837,23 +14705,7 @@ impl Render for WorkspaceWindow {
             };
             let sidebar = (!editor_focus_active).then(|| self.render_sidebar(cx));
             let editor_toolbar = self.render_editor_toolbar(cx);
-            let editor_font_size = self.app.settings.font_size * self.app.settings.ui_zoom;
-            let editor_font = font(self.app.settings.editor_font_family.clone());
-            let editor_font_id = window.text_system().resolve_font(&editor_font);
-            let ch_advance = window
-                .text_system()
-                .ch_advance(editor_font_id, px(editor_font_size))
-                .map(f32::from)
-                .unwrap_or(editor_font_size * EDITOR_FALLBACK_CH_EM);
-            // Indentation is defined in literal source spaces, not CSS-style `ch` cells. In a
-            // proportional editor font the advance of `0` (the `ch` metric) can be close to twice the
-            // advance of a space, which made a four-space guide land around the eighth source column.
-            let space_advance = window
-                .text_system()
-                .advance(editor_font_id, px(editor_font_size), ' ')
-                .map(|advance| f32::from(advance.width))
-                .unwrap_or(ch_advance);
-            let editor = self.render_editor(readable_content_width(ch_advance), space_advance, cx);
+            let editor = self.render_editor(cx);
             let status = (!editor_focus_active).then(|| self.render_status());
             let quick_open = self.render_spotlight(cx);
             let notice = self.render_notice();
@@ -13895,6 +14747,7 @@ impl Render for WorkspaceWindow {
                     .child(settings_overlay),
             )
         };
+        let plugin_command_picker = self.render_plugin_command_picker(cx);
         let transform_preview = self.render_transform_preview(cx);
         let ui_font_family = self.app.settings.ui_font_family.clone();
         let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
@@ -13972,6 +14825,7 @@ impl Render for WorkspaceWindow {
             .flex()
             .flex_col()
             .when_some(shell, |root, shell| root.child(shell))
+            .child(plugin_command_picker)
             .child(transform_preview)
     }
 }
@@ -13982,7 +14836,7 @@ fn render_editor_block(
     source: &str,
     index: usize,
     block_count: usize,
-    decorations: &editor_block::BlockDecorations,
+    prepared: Arc<editor_block::PreparedBlock>,
     round_top: bool,
     round_bottom: bool,
     copy_range: Option<Range<usize>>,
@@ -13992,6 +14846,9 @@ fn render_editor_block(
     code_font_family: String,
     show_line_numbers: bool,
     line_number_gutter_width: f32,
+    row_horizontal_padding: f32,
+    shaped_line: Option<Arc<ShapedLine>>,
+    fast_path_width: f32,
     ui_zoom: f32,
     indent_space_advance: f32,
     readable_width: f32,
@@ -14001,7 +14858,7 @@ fn render_editor_block(
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
     weak: gpui::WeakEntity<WorkspaceWindow>,
 ) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
-    let prepared = editor_block::prepare(block, decorations);
+    let prepared = prepared.as_ref();
     let style = prepared.primary_style;
     let is_code = prepared.is_code;
     let is_rule = prepared.is_rule;
@@ -14049,51 +14906,44 @@ fn render_editor_block(
         editor_block::indent_guide_count(source_line)
     };
     let inner = if is_code {
-        let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
-        let layout = text.layout().clone();
-        text_layout = Some(PendingEditorBlockLayout {
-            layout: layout.clone(),
-            visible_offset: 0,
-        });
+        let line_height = px(editor_block::line_height_px(style) * font_scale);
+        let code_available_width = (fast_path_width - 36.0 * ui_zoom).max(1.0);
+        let cached_line = shaped_line
+            .as_ref()
+            .filter(|line| f32::from(line.width) <= code_available_width)
+            .cloned();
         let mut row = div()
             .relative()
             .w_full()
             .min_w(rems(0.0 / 16.0))
             .min_h(rems(31.0 / 16.0))
             .bg(BG_CODE)
-            .pl(px(if show_line_numbers {
-                52.0 * ui_zoom
-            } else {
-                18.0 * ui_zoom
-            }))
+            .pl(px(18.0 * ui_zoom))
             .pr(rems(18.0 / 16.0))
             .pt(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
             .pb(px((if round_bottom { 10.0 } else { 3.0 }) * ui_zoom))
             .font_family(code_font_family.clone())
             .text_size(px(editor_block::font_px(style) * font_scale))
-            .line_height(px(editor_block::line_height_px(style) * font_scale))
+            .line_height(line_height)
             .text_color(CODE)
             .whitespace_normal()
-            .cursor(CursorStyle::IBeam)
-            .child(text);
-        if show_line_numbers {
-            let code_number = block
-                .code_line_number
-                .map(|line| line.to_string())
-                .unwrap_or_default();
-            row = row.child(
-                div()
-                    .absolute()
-                    .left(px(12.0 * ui_zoom))
-                    .top(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
-                    .w(px(26.0 * ui_zoom))
-                    .text_right()
-                    .font_family(code_font_family.clone())
-                    .text_size(px(10.0 * ui_zoom))
-                    .line_height(px(editor_block::line_height_px(style) * font_scale))
-                    .text_color(TEXT_MUTED)
-                    .child(code_number),
-            );
+            .cursor(CursorStyle::IBeam);
+        if let Some(line) = cached_line {
+            let (text, layout) = editor_shaped_line_canvas(line, line_height);
+            text_layout = Some(PendingEditorBlockLayout {
+                layout,
+                visible_offset: 0,
+            });
+            row = row.child(text);
+        } else {
+            let text =
+                StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights.clone());
+            let layout = text.layout().clone();
+            text_layout = Some(PendingEditorBlockLayout {
+                layout: EditorTextLayout::Rich(layout),
+                visible_offset: 0,
+            });
+            row = row.child(text);
         }
         if round_top {
             row = row.rounded_t_md();
@@ -14106,18 +14956,15 @@ fn render_editor_block(
                 row = row.child(
                     div()
                         .absolute()
-                        .left(px(if show_line_numbers {
-                            52.0 * ui_zoom
-                        } else {
-                            18.0 * ui_zoom
-                        }))
+                        .left(px(18.0 * ui_zoom))
                         .top(px((if round_top { 11.0 } else { 4.0 }) * ui_zoom))
                         .w(rems(1.0 / 16.0))
                         .h(rems(20.0 / 16.0))
                         .bg(TEXT),
                 );
-            } else {
-                let caret_layout = layout.clone();
+            } else if let Some(caret_layout) =
+                text_layout.as_ref().map(|pending| pending.layout.clone())
+            {
                 row = row.child(
                     canvas(
                         |_, _, _| (),
@@ -14302,7 +15149,7 @@ fn render_editor_block(
                 );
             let layout = body_text.layout().clone();
             text_layout = Some(PendingEditorBlockLayout {
-                layout: layout.clone(),
+                layout: EditorTextLayout::Rich(layout.clone()),
                 visible_offset: prefix_byte,
             });
             let mut row = div()
@@ -14351,25 +15198,42 @@ fn render_editor_block(
             }
             row
         } else {
-            let text = StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights);
-            let layout = text.layout().clone();
-            text_layout = Some(PendingEditorBlockLayout {
-                layout: layout.clone(),
-                visible_offset: 0,
-            });
+            let line_height = px(editor_block::line_height_px(style) * font_scale);
+            let cached_line = shaped_line
+                .as_ref()
+                .filter(|line| f32::from(line.width) <= fast_path_width)
+                .cloned();
             let mut row = div()
                 .relative()
                 .w_full()
                 .min_w(rems(0.0 / 16.0))
                 .font_family(editor_font_family.clone())
                 .text_size(px(editor_block::font_px(style) * font_scale))
-                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .line_height(line_height)
                 .text_color(editor_block::color(style))
                 .cursor(CursorStyle::IBeam)
-                .whitespace_normal()
-                .child(text);
-            if let Some(caret_byte) = caret_byte {
-                let caret_layout = layout;
+                .whitespace_normal();
+            if let Some(line) = cached_line {
+                let (text, layout) = editor_shaped_line_canvas(line, line_height);
+                text_layout = Some(PendingEditorBlockLayout {
+                    layout,
+                    visible_offset: 0,
+                });
+                row = row.child(text);
+            } else {
+                let text = StyledText::new(prepared.text.clone())
+                    .with_highlights(prepared.highlights.clone());
+                let layout = text.layout().clone();
+                text_layout = Some(PendingEditorBlockLayout {
+                    layout: EditorTextLayout::Rich(layout),
+                    visible_offset: 0,
+                });
+                row = row.child(text);
+            }
+            if let Some(caret_byte) = caret_byte
+                && let Some(caret_layout) =
+                    text_layout.as_ref().map(|pending| pending.layout.clone())
+            {
                 row = row.child(
                     canvas(
                         |_, _, _| (),
@@ -14469,37 +15333,37 @@ fn render_editor_block(
         content = content.pb(px(bottom_padding));
     }
 
-    let content = if show_line_numbers {
+    let mut content = content.max_w(px(readable_width)).mx_auto();
+    if show_line_numbers
+        && let Some(line_number) = block.gutter_line_number.or(block.code_line_number)
+    {
         let number_top = top_padding
             + if is_code {
                 (if round_top { 10.0 } else { 3.0 }) * ui_zoom
             } else {
                 0.0
             };
-        div()
-            .w_full()
-            .max_w(px(readable_width + line_number_gutter_width * 2.0))
-            .mx_auto()
-            .flex()
-            .items_start()
-            .child(
-                div()
-                    .w(px(line_number_gutter_width))
-                    .flex_none()
-                    .pr_2()
-                    .pt(px(number_top))
-                    .text_right()
-                    .font_family(code_font_family)
-                    .text_size(px(10.5 * ui_zoom))
-                    .line_height(px(editor_block::line_height_px(style) * font_scale))
-                    .text_color(TEXT_MUTED)
-                    .child((block.line_index + 1).to_string()),
-            )
-            .child(div().w_full().max_w(px(readable_width)).child(content))
-            .child(div().w(px(line_number_gutter_width)).flex_none())
-    } else {
-        content.max_w(px(readable_width)).mx_auto()
-    };
+        // The outer gutter counts a fenced code block once (on its opening row). Code-body rows
+        // reuse this same off-layout surface for their local 1..N ordinal; the closing fence stays
+        // unnumbered. The number therefore never consumes or shifts the readable editor column.
+        content = content.child(
+            div()
+                .absolute()
+                .left(px(-line_number_gutter_width))
+                .top(px(number_top))
+                .w(px((line_number_gutter_width - 8.0 * ui_zoom).max(1.0)))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_right()
+                .font_family(code_font_family)
+                .text_size(px(editor_block::font_px(
+                    inkvault_core::display_map::TextStyleId::Body,
+                ) * font_scale))
+                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .text_color(TEXT_MUTED)
+                .child(line_number.to_string()),
+        );
+    }
 
     (
         div()
@@ -14509,7 +15373,7 @@ fn render_editor_block(
                 block.line_index
             )))
             .w_full()
-            .px(px(EDITOR_HORIZONTAL_PADDING * ui_zoom))
+            .px(px(row_horizontal_padding * ui_zoom))
             .child(content),
         text_layout,
     )
@@ -14517,7 +15381,7 @@ fn render_editor_block(
 
 fn source_offset_for_pointer(
     block: &VisualBlock,
-    layout: Option<&TextLayout>,
+    layout: Option<&EditorTextLayout>,
     visible_offset: usize,
     position: Point<Pixels>,
 ) -> SourceOffset {

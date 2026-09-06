@@ -2,7 +2,13 @@
 
 ## Iteration 21 — editor code controls, stable Git preview position and host transform diff — 2026-09-06
 
-- Added persistent code-block font selection separate from the prose editor font and optional virtualized physical line numbers, including projection-time relative numbers inside fenced code blocks.
+- Correction pass on the supplied Iteration 21 baseline: removed the obsolete `compact_preview` dead-code warning instead of suppressing it.
+- Reworked line numbers into an absolute left-side overlay: the 83-column readable editor stays authoritative and code/prose geometry no longer changes when line numbers are toggled. Outer numbering is now assigned over final visual blocks, so a fenced-code group consumes one outer ordinal while its body shows only local `1..N`; narrow windows reserve slightly more symmetric row padding so the off-layout gutter cannot collide with the file tree.
+- Replaced the two independently scrolling transform preview lists with one paired virtualized `ListState`, so BEFORE/AFTER rows share exactly one scroll position by construction.
+- Activity-rail launch for multi-command plugins now opens an immediate host-owned command chooser. Enabled components are warmed on the same long-lived worker runtime used for execution, and the WASI linker is reused instead of rebuilt for each invocation.
+- Cached editor `ch`/space font metrics by font + effective pixel size to remove repeated platform text-system queries from the editor scroll render path. Source audit now guards these Iteration 21 correction invariants.
+- CPU correction follow-up: moved editor `ListState` materialization/minimap/scrollbar into child `Entity<EditorSurface>` so wheel scroll no longer invalidates the monolithic workspace root. After target feedback improved from ~200% to ~70–80% CPU but remained above the Nexus ~30–40% peak, the remaining static-row path gained bounded GPUI `ShapedLine` reuse/direct canvas paint, prepared/shaped resident limits of 2048/1024, hit-side LRU suppression below capacity and 96 px editor overdraw. Wrapped and dynamic caret/selection/search rows stay on the existing rich `StyledText` path.
+- Added persistent code-block font selection separate from the prose editor font and optional virtualized editor-gutter numbering, including projection-time local numbers inside fenced code blocks.
 - Added one-transaction fenced-code toggle on the current/selected physical lines through `Cmd/Ctrl+§` plus the ANSI backtick physical-key alias.
 - Upgraded tree/header rename surfaces with UTF-8-safe selection, standard select/copy/cut/paste shortcuts, Shift navigation, selection replacement and GPUI `TextLayout` mouse caret hit-testing.
 - Git-history current/snapshot and snapshot/snapshot navigation now preserves the physical source line at the top of the editor, including fast repeated switches and shorter-target clamping.

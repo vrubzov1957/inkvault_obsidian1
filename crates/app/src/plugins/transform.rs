@@ -243,17 +243,6 @@ fn preview_lines_with_ranges(
     lines
 }
 
-#[must_use]
-pub fn compact_preview(source: &str, max_chars: usize) -> String {
-    let Some((end, _)) = source.char_indices().nth(max_chars) else {
-        return source.to_owned();
-    };
-    let mut output = String::with_capacity(end.saturating_add(4));
-    output.push_str(&source[..end]);
-    output.push_str("\n…");
-    output
-}
-
 fn convert_warning(warning: GuestWarning) -> TransformWarning {
     TransformWarning {
         code: warning.code,
@@ -277,14 +266,6 @@ mod tests {
             source: Arc::from("aéz"),
             preferred_line_ending: LineEnding::Lf,
         }
-    }
-
-    #[test]
-    fn compact_preview_stops_at_unicode_character_boundary_and_marks_truncation() {
-        assert_eq!(compact_preview("aéz", 2), "aé\n…");
-        assert_eq!(compact_preview("aéz", 3), "aéz");
-        assert_eq!(compact_preview("", 0), "");
-        assert_eq!(compact_preview("x", 0), "\n…");
     }
 
     #[test]

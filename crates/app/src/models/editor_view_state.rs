@@ -155,6 +155,30 @@ impl EditorViewState {
     }
 
     #[must_use]
+    pub fn current_source_snapshot(
+        &self,
+        document_id: DocumentId,
+        revision: Revision,
+    ) -> Option<Arc<str>> {
+        self.source_snapshot
+            .as_ref()
+            .filter(|cache| cache.document_id == document_id && cache.revision == revision)
+            .map(|cache| cache.source.clone())
+    }
+
+    #[must_use]
+    pub fn current_projection_snapshot(
+        &self,
+        document_id: DocumentId,
+        revision: Revision,
+    ) -> Option<Arc<DisplayMap>> {
+        self.projection
+            .as_ref()
+            .filter(|cache| cache.document_id == document_id && cache.revision == revision)
+            .map(|cache| cache.map.clone())
+    }
+
+    #[must_use]
     pub fn current_projection(&self) -> Option<&DisplayMap> {
         self.projection.as_ref().map(|cache| cache.map.as_ref())
     }
@@ -210,6 +234,39 @@ mod tests {
         assert_eq!(first, "Words: 2   Characters: 7");
         assert_eq!(cached, first);
         assert_eq!(refreshed, "Words: 3   Characters: 13");
+    }
+
+    #[test]
+    fn current_snapshots_are_revision_and_document_addressed() {
+        let mut state = EditorViewState::default();
+        let source = state.source_snapshot(DocumentId(9), Revision(3), || "alpha\nbeta".into());
+        let map = state.projection_with_reveal(
+            DocumentId(9),
+            Revision(3),
+            &source,
+            usize::MAX,
+            None,
+            false,
+        );
+
+        let current_source = state
+            .current_source_snapshot(DocumentId(9), Revision(3))
+            .expect("matching source snapshot");
+        let current_map = state
+            .current_projection_snapshot(DocumentId(9), Revision(3))
+            .expect("matching projection snapshot");
+        assert!(Arc::ptr_eq(&source, &current_source));
+        assert!(Arc::ptr_eq(&map, &current_map));
+        assert!(
+            state
+                .current_source_snapshot(DocumentId(9), Revision(4))
+                .is_none()
+        );
+        assert!(
+            state
+                .current_projection_snapshot(DocumentId(10), Revision(3))
+                .is_none()
+        );
     }
 
     #[test]

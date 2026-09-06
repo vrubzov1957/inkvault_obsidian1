@@ -48,7 +48,7 @@ just test
 just build
 ```
 
-Then open **Settings → Community Plugins → Install local plugin**, choose the generated `dist` directory (or `dist/markdown-cleanup.wasm`), enable it, open a Markdown note and run **Clean Markdown: Normalize** from the left activity rail. All plugin transforms show a host-rendered preview before Apply. See `plugins/markdown-cleanup/README.md` and `sdk/rust/README.md` for the small authoring contract.
+Then open **Settings → Community Plugins → Install local plugin**, choose the generated `dist` directory (or `dist/markdown-cleanup.wasm`), enable it and open a Markdown note. The left activity-rail icon now opens a host-owned mode chooser; select **Clean Markdown: Partial** or **Clean Markdown: Full**, then review the synchronized before/after preview before Apply. See `plugins/markdown-cleanup/README.md` and `sdk/rust/README.md` for the small authoring contract.
 
 ## Development checks
 

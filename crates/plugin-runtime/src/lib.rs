@@ -126,6 +126,7 @@ struct CachedComponent {
 
 pub struct PluginRuntime {
     engine: Engine,
+    linker: Linker<HostState>,
     components: HashMap<PathBuf, CachedComponent>,
     memory_limit_bytes: usize,
     fuel: u64,
@@ -147,8 +148,12 @@ impl PluginRuntime {
         }
         let engine =
             Engine::new(&config).map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+        let mut linker = Linker::<HostState>::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
+            .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
         Ok(Self {
             engine,
+            linker,
             components: HashMap::new(),
             memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             fuel: DEFAULT_FUEL,
@@ -166,13 +171,19 @@ impl PluginRuntime {
     /// magic bytes can never make an incompatible component appear as an active command.
     pub fn validate_component(&mut self, component_path: &Path) -> Result<(), RuntimeError> {
         let component = self.load_component(component_path)?;
-        let mut linker = Linker::<HostState>::new(&self.engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
-            .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
         let mut store = self.new_store()?;
-        DocumentTransformPlugin::instantiate(&mut store, &component, &linker)
+        DocumentTransformPlugin::instantiate(&mut store, &component, &self.linker)
             .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
         Ok(())
+    }
+
+    /// Compile and cache an installed component on the long-lived execution runtime.
+    ///
+    /// The settings flow validates components before enabling them, but that validation uses a
+    /// short-lived runtime. Warming the worker runtime separately keeps first command execution
+    /// off the component-compilation path without weakening enable-time validation.
+    pub fn preload_component(&mut self, component_path: &Path) -> Result<(), RuntimeError> {
+        self.load_component(component_path).map(|_| ())
     }
 
     pub fn execute(
@@ -182,13 +193,9 @@ impl PluginRuntime {
     ) -> Result<TransformOutput, RuntimeError> {
         validate_input(&input)?;
         let component = self.load_component(component_path)?;
-        let mut linker = Linker::<HostState>::new(&self.engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
-            .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
-
         let mut store = self.new_store()?;
 
-        let bindings = DocumentTransformPlugin::instantiate(&mut store, &component, &linker)
+        let bindings = DocumentTransformPlugin::instantiate(&mut store, &component, &self.linker)
             .map_err(|error| RuntimeError::Instantiate(error.to_string()))?;
         let input = exports::inkvault::document_transform::document_transform::TransformInput {
             command_id: input.command_id,

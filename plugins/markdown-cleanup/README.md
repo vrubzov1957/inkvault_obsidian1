@@ -26,9 +26,10 @@ adjacent `plugin.toml` and copies both validated files into its own plugin store
 2. Click **Install local plugin** and choose `plugins/markdown-cleanup/dist` (or the compiled WASM).
 3. The plugin is installed **disabled**. Click **Enable**; InkVault validates/instantiates the
    component through the plugin runtime before enabling it.
-4. Open a Markdown note. Run **Clean Markdown: Partial** from the plugin card or use its icon in
-   the left activity rail. **Clean Markdown: Full** is available from the plugin card.
-5. Inspect the host-rendered before/after preview and click **Apply**. InkVault rechecks the document
+4. Open a Markdown note. The plugin card still exposes **Clean Markdown: Partial** and
+   **Clean Markdown: Full** directly. Its left activity-rail icon opens a small host-owned chooser
+   first, so the cleanup mode is selected before any WASM transform is executed.
+5. Inspect the host-rendered, synchronously scrolling before/after preview and click **Apply**. InkVault rechecks the document
    revision and applies all edits as one undo transaction.
 6. Use **Disable** to remove command registrations without deleting the plugin, or **Remove** to
    delete the installed app-owned copy.

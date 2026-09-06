@@ -56,6 +56,7 @@ pub fn build_display_map_with_cursor(
         blocks.push(VisualBlock {
             source: SourceOffset(0)..SourceOffset(0),
             line_index: 0,
+            gutter_line_number: Some(1),
             raw_reveal: true,
             code_block: None,
             code_line_number: None,
@@ -66,6 +67,7 @@ pub fn build_display_map_with_cursor(
             runs: Vec::new(),
         });
     }
+    assign_gutter_line_numbers(&mut blocks);
     DisplayMap {
         revision,
         reveal_line,
@@ -97,6 +99,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
             blocks: vec![VisualBlock {
                 source: SourceOffset(0)..SourceOffset(0),
                 line_index: 0,
+                gutter_line_number: Some(1),
                 raw_reveal: false,
                 code_block: None,
                 code_line_number: None,
@@ -187,6 +190,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
         blocks.push(VisualBlock {
             source: SourceOffset(block_start)..SourceOffset(block_end),
             line_index: first_line_index,
+            gutter_line_number: None,
             raw_reveal: false,
             code_block: None,
             code_line_number: None,
@@ -199,6 +203,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
         line_index += 1;
     }
 
+    assign_gutter_line_numbers(&mut blocks);
     DisplayMap {
         revision,
         reveal_line: usize::MAX,
@@ -259,6 +264,7 @@ fn build_visual_block(
     VisualBlock {
         source: SourceOffset(line.start)..SourceOffset(line.end),
         line_index,
+        gutter_line_number: None,
         raw_reveal,
         code_block,
         code_line_number: line.code_line_number,
@@ -460,6 +466,20 @@ fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
         });
     }
     lines
+}
+
+fn assign_gutter_line_numbers(blocks: &mut [VisualBlock]) {
+    let mut next = 1usize;
+    for block in blocks {
+        block.gutter_line_number = match block.code_block {
+            Some(CodeBlockPart::OpeningFence) | None => {
+                let current = next;
+                next = next.saturating_add(1);
+                Some(current)
+            }
+            Some(CodeBlockPart::Body | CodeBlockPart::ClosingFence) => None,
+        };
+    }
 }
 
 fn classify_fenced_code(lines: &mut [SourceLine<'_>]) {

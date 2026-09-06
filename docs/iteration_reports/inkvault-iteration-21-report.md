@@ -1,136 +1,138 @@
-# InkVault Iteration 21 Report
+# InkVault Iteration 21 Report — scroll shaping and gutter correction
 
-**Date:** 2026-09-06  
-**Baseline:** `obs_v20.zip`  
-**Iteration:** 21  
+**Date:** 2026-09-06
+**Iteration:** 21 (second CPU/gutter correction pass, same iteration)
 **Status: PARTIAL**
 
-Реализация запрошенного scope завершена и прошла доступные source/static/contract проверки. Нативные Rust/GPUI проверки в этой среде не запускались: `cargo`, `rustc`, `rustfmt` и `just` отсутствуют, а загрузка toolchain недоступна из-за отсутствия DNS/сети. Поэтому компиляция, тесты Rust, macOS UI и performance-проверка не заявляются как passed.
+## Input roles / baseline
+
+- **Implementation baseline:** latest supplied/generated `inkvault-iteration-21-result.zip` from the preceding Iteration 21 CPU correction. This is the only repository state modified in this pass.
+- **Regression evidence:** `changes21.patch.md`, used to understand what changed since the low-CPU pre-Iteration-21 state. It was not applied or reversed into the repository.
+- **Reference only:** `nexus_v130(1).zip`, inspected for GPUI large-list/render hot-path decisions. No Nexus code was copied or merged.
+- **Architecture authority:** `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`, accepted ADRs, and the existing InkVault render-performance notes.
+
+After the first Iteration 21 CPU correction, target feedback improved ordinary intensive editor scrolling from roughly **200% CPU to 70–80%**, while the Nexus reference reaches roughly **30–40% peaks** on its comparable intensive scrolling fixture. This pass therefore targets the remaining downstream visible-row shaping/layout work rather than reworking the already-corrected root invalidation boundary.
 
 ## Что сделано
 
-1. **Отдельный monospace/code font.** В `AppSettings` добавлен `code_font_family` с backward-compatible default/normalization. В Settings → Editor появился отдельный выбор шрифта для fenced code blocks. Обычный текст и inline-code продолжают использовать основной editor font.
-2. **Cmd/Ctrl+§ → fenced code block.** Добавлен GPUI action и editor transaction, которая оборачивает текущую физическую строку либо полные строки выделения в тройные backticks, а при нахождении внутри существующего fenced block снимает fence. Добавлены `Cmd/Ctrl+\`` как fallback для физической клавиши на ANSI-layout. Операция остаётся одной Undo-транзакцией.
-3. **Нормальное редактирование rename-полей.** Header rename и tree rename получили UTF-8-safe selection, замену выделения при вводе/вставке, `Cmd/Ctrl+A/C/X/V`, cut/delete/backspace, Shift+стрелки/Home/End, collapse-selection semantics и mouse caret hit-testing через GPUI `TextLayout`. Выделение визуализируется.
-4. **Git history сохраняет позицию.** Перед каждым live↔snapshot и snapshot↔snapshot переходом сохраняется physical source-line, находившаяся сверху. После построения нового `DisplayMap` строка восстанавливается через source-line mapping с clamp к ближайшей доступной. Pending anchor имеет приоритет, чтобы быстрые последовательные переключения не брали устаревший scroll offset.
-5. **Host-owned Git-like diff для document transform preview.** WASM ABI не расширялся: plugin по-прежнему возвращает bounded edits, а host валидирует, строит preview и применяет. Host один раз после `TransformPlan` строит changed-row + inline byte-range diff и хранит его как derived state; modal рендерит только видимые строки через virtualized lists. Before подсвечивается error/red, after — success/green. Полный diff/LCS на каждом кадре отсутствует.
-6. **Markdown Cleanup: Partial / Full.** Стабильные command IDs сохранены (`Normalize`/`Simplify`), UI titles уточнены. Оба режима удаляют поддерживаемые base64 image embeddings, превращают links/wiki-links/reference links в `[n]` с полными URL в `Links:` appendix, нормализуют leading/repeated horizontal whitespace вне защищённых Markdown-регионов и приводят unordered `*`/`+` к `-`, сохраняя physical line breaks и code spans/fences. Full дополнительно снимает heading/emphasis/strong/strike/highlight presentation; закрывающие ATX `#` тоже удаляются. Frontmatter/tables/raw HTML/code защищены от опасной blanket-normalization. Thematic breaks `---`, `***`, `___` сознательно не переписываются.
-7. **Опциональная нумерация строк.** Добавлен `show_line_numbers` рядом с Minimap setting. Глобальный gutter рисует только видимые physical line numbers. Внутри fenced blocks показывается относительная нумерация строк блока. Code ordinals вычисляются в `DisplayMap` projection, а не поиском/пересчётом каждый кадр. Новый theme token не добавлялся: используется существующий семантический `text.muted`; для after-diff host теперь экспонирует уже существующий asset token `success`.
-8. **Архитектурная фиксация.** ADR-0006 и implementation handbook дополнены узким Iteration 21 clarification; добавлена отдельная implementation note с performance/ownership решениями. WIT и Rust plugin SDK не менялись.
+1. **Локализован оставшийся scroll hot path.** The first correction cached `PreparedBlock`, but every materialized static row still cloned text/highlights, rebuilt `StyledText`, called `.layout()`, and paid GPUI shaping/layout again. A prepared semantic row was therefore not a prepared paint payload.
+2. **Добавлен bounded `ShapedLine` cache для безопасного fast path.** Eligible static, single-line rows are shaped once with GPUI `WindowTextSystem::shape_line` and reused as `Arc<ShapedLine>`. Cache is bounded to **1024** entries and generation-keyed by the prepared-row identity plus typography generation.
+3. **Cached rows рисуются напрямую через GPUI canvas.** The fast path calls `ShapedLine::paint_background` and `ShapedLine::paint`, avoiding repeated `StyledText` element/layout construction for unchanged visible rows.
+4. **Rich text path сохранён там, где он нужен.** Caret, selection, search highlights, wrapped rows, quotes, hanging-prefix/list geometry, images, rules, blank/hidden rows and any highlight using unsupported `fade_out` bypass the shaped cache and use the existing `StyledText`/`TextLayout` path. This preserves variable-height Markdown behavior and prevents stale interaction geometry.
+5. **Hit-testing/caret geometry remain exact for cached lines.** `EditorTextLayout` now abstracts either the original rich `TextLayout` or a cached shaped-line layout. The shaped variant uses GPUI `LineLayout` index/x methods plus the actual canvas bounds, so pointer-to-source and caret placement do not require a second editor model.
+6. **Prepared-row cache policy aligned with the measured hot path.** The static prepared cache grows from **512 → 2048** entries. Below the hard limit, hits are hash lookup + `Arc` clone without LRU queue maintenance; recency bookkeeping is needed only once the cache is at capacity. Maintenance remains insertion/mutation-driven instead of frame-driven.
+7. **Editor overdraw reduced from 192 px to 96 px.** This lowers rows materialized solely outside the viewport while retaining bounded prefetch for smooth wheel/trackpad scrolling.
+8. **No O(document) sizing scan was introduced.** Gutter sizing uses the already-available `source_line_count` only as a safe digit upper bound; editor scroll prelude does not iterate all `DisplayMap::blocks` per frame.
+9. **Outer line-number semantics corrected.** New `VisualBlock::gutter_line_number` is assigned **after the final projection exists**. An ordinary visual block consumes one outer ordinal; an entire fenced code block consumes one outer ordinal on its opening row. Code-body rows display only their local `1..N`; the closing fence is unnumbered. Thus an outer sequence like `71`, code local `1, 2`, then `72` is preserved instead of jumping to `74`.
+10. **Reading mode numbering no longer develops gaps.** Because gutter ordinals are assigned over final `VisualBlock`s rather than raw physical source lines, collapsed CommonMark reading blocks do not skip external display ordinals.
+11. **Narrow-window gutter clearance fixed without changing the wide editor geometry.** Line numbers remain an absolute decoration outside the readable column. When numbers are enabled, only the row's minimum horizontal padding is raised enough to clear the gutter; the existing 83-column max width remains authoritative. As the window narrows, the text column therefore begins shrinking/wrapping slightly earlier instead of overlapping the file tree/gutter digits.
+12. **Nexus reference was applied selectively.** InkVault adopts the relevant principles demonstrated in Nexus Iterations 50/51/54: bounded resident caches, cheap below-limit hits, event-driven cache maintenance, small viewport overdraw, and a second shaped-text cache with direct paint for eligible rows. Nexus' terminal-specific glyph-atlas/full-scene renderer is intentionally not copied into the Markdown editor.
 
-## Изменённые/новые файлы
+## Изменённые / новые файлы
 
-- `CHANGELOG.md` → запись Iteration 21 и границы доступной верификации.
-- `crates/app/src/commands.rs` → новый `ToggleCodeBlock` action.
-- `crates/app/src/keymap.rs` → `Cmd/Ctrl+§` и backtick physical-key fallback bindings.
-- `crates/app/src/models/git_state.rs` → physical source-line anchor для Git preview navigation.
-- `crates/app/src/plugins/transform.rs` → host-derived cached/virtualized transform diff model и тесты диапазонов.
-- `crates/app/src/theme/mod.rs` → runtime role/token для уже существующего semantic `success`.
-- `crates/app/src/ui/editor_block.rs` → code-font-only fenced rows, global/relative line-number gutters без per-frame document scan.
-- `crates/app/src/ui/shell.rs` → runtime theme token wiring (`SUCCESS`).
-- `crates/app/src/ui/window.rs` → settings UI, rename selection/clipboard/mouse caret, Git anchor restore, transform diff modal, action routing.
-- `crates/core/src/display_map/builder.rs` → projection-time fenced-code relative line ordinal.
-- `crates/core/src/display_map/hit_test.rs` → source-line/block mapping support used for stable history navigation.
-- `crates/core/src/display_map/model.rs` → `VisualBlock.code_line_number` projection metadata.
-- `crates/core/src/document/editor_adapter.rs` → fenced code toggle transaction and selection/cursor remapping.
-- `crates/core/src/session.rs` → persisted `code_font_family` / `show_line_numbers`, defaults/normalization/tests.
-- `crates/core/tests/display_map_golden.rs` → fenced-code line-number and source-line clamp regressions.
-- `crates/core/tests/editor_properties.rs` → code-block toggle / Undo regressions.
-- `crates/markdown-cleanup/src/lib.rs` → Partial/Full cleanup semantics, CommonMark-aware transforms and regression corpus.
-- `docs/adr/0006-experimental-document-transform-plugin-runtime.md` → host owns derived diff; guest ABI remains edits-only.
-- `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` → Iteration 21 amendment.
-- `docs/architecture/inkvault-iteration-21-editor-transform-note.md` → новое узкое implementation decision note.
-- `plugins/markdown-cleanup/README.md` → документированы два режима, preview/apply flow и protected regions.
-- `plugins/markdown-cleanup/plugin.toml` → user-facing command titles Partial / Full без смены command IDs.
-- `scripts/source-audit.sh` → новые Iteration 21 invariants; несколько прежних хрупких grep-проверок переведены на архитектурные инварианты без ослабления проверки.
-- `docs/iteration_reports/inkvault-iteration-21-report.md` → этот отчёт.
+- `crates/app/src/ui/window.rs` → bounded shaped-line cache, direct GPUI canvas paint, rich/shaped layout abstraction, cache policy changes, reduced overdraw, narrow-window gutter padding and corrected display of outer/local numbers.
+- `crates/app/src/ui/editor_block.rs` → test fixtures updated for the new final-projection gutter ordinal metadata.
+- `crates/core/src/display_map/model.rs` → added `VisualBlock::gutter_line_number`, distinct from physical `line_index` and fenced-code-local `code_line_number`.
+- `crates/core/src/display_map/builder.rs` → outer gutter ordinals assigned after final visual projection; fenced code consumes one outer ordinal.
+- `crates/core/src/display_map/hit_test.rs` → fixtures updated for the new gutter metadata.
+- `crates/core/tests/display_map_golden.rs` → regressions for `71 → code 1..N → 72` semantics and Reading-mode gap-free visual ordinals.
+- `scripts/source-audit.sh` → guards shaped cache/direct paint, cache limits/maintenance, 96 px editor overdraw, final-projection numbering, narrow-window padding and absence of a whole-projection sizing scan in the scroll prelude.
+- `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` → clarifies visual-block gutter semantics and the bounded shaped-line fast path while preserving one editor/document/scroll authority.
+- `docs/architecture/inkvault-iteration-21-editor-transform-note.md` → records the second target measurement, Nexus comparison and the shaping-specific correction.
+- `CHANGELOG.md` → records this Iteration 21 correction pass.
+- `docs/iteration_reports/inkvault-iteration-21-report.md` → this updated report; an identical standalone copy is delivered beside the ZIP.
+
+No new dependencies, WIT/SDK ABI changes, settings schema migration, plugin-authority changes, or second editor/scroll model were introduced.
 
 ## Важные архитектурные решения
 
-- **Transform diff остаётся host capability.** Менять WIT/SDK ради визуализации неверно: plugin сообщает семантическое изменение как validated edits, host уже владеет source, preview, Apply/Cancel и theme. Diff строится один раз при получении plan и переиспользуется кадрами.
-- **Нумерация — derived projection metadata.** Relative code line number вычисляется при построении `DisplayMap`; глобальный номер берётся из уже существующего physical `line_index`. Рендер не сканирует весь документ.
-- **Новый цвет для line numbers не нужен.** `text.muted` уже является корректным semantic role для второстепенной editor navigation typography. Отдельный токен только увеличил бы theme contract без новой семантики.
-- **Git scroll anchor — physical source-line, не visual row.** Visual rows нестабильны между snapshot-ами из-за разной Markdown projection/длины. Physical line — дешёвая и предсказуемая единица; при исчезновении строки используется clamp.
-- **Rename использует shaped `TextLayout`.** Mouse caret вычисляется тем же layout, которым рисуется строка, поэтому UTF-8/variable glyph widths не переводятся в ошибочный `x / char_width`.
-- **Cleanup не копирует `mdformat`.** Актуальный `mdformat` канонизирует thematic breaks и шире реформатирует block whitespace; здесь задача lossy-cleanup с сохранением физических переносов. Поэтому `---`, `***`, `___` сохраняются байт-в-байт, а semantic-sensitive regions защищены.
-- **Plugin ABI не изменён.** `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, WIT и standalone Rust plugin SDK остались byte-identical baseline.
+### 1. Prepared model cache is not a shaping cache
+
+The 70–80% target result after isolating `EditorSurface` is useful evidence: root invalidation was real, but not the only cost. The remaining common path was downstream row payload construction and shaping. Therefore the next compatible step is a bounded shaped-payload cache, not another root cache or artificial frame cap.
+
+### 2. Fast path is deliberately narrow
+
+Only static, single-line, already-prepared rows may use cached `ShapedLine`. Interactive or variable-height rows remain on the canonical rich layout path. This keeps `DisplayMap`, document source, source hit-testing, selection and caret authority unchanged.
+
+### 3. Cache maintenance must not scale with frame rate
+
+Following the relevant Nexus evidence, stable scrolling must not scan the entire resident cache or update an LRU queue on every hit. Below capacity a hit is intentionally cheap; bounded eviction work is paid only when insertions exceed the hard limit.
+
+### 4. Do not copy Nexus terminal renderer wholesale
+
+Nexus can use more aggressive fixed-row terminal scene/glyph techniques because its rendering problem differs from Markdown. InkVault needs wrapping, mixed block heights, images, source-offset hit-testing and editing decorations. This pass uses only the reusable GPUI optimization seam: cache shaping for rows whose geometry is safe and directly paint those rows.
+
+### 5. Outer gutter numbering is presentation identity, not physical source identity
+
+`VisualBlock::line_index` remains the physical-source/navigation identity. `gutter_line_number` is presentation metadata assigned only after projection. This avoids conflating navigation anchors with the product requirement that a fenced block visually count as one outer block.
+
+### 6. Narrow-window clearance may affect only the minimum width behavior
+
+Line numbers remain absolute and never consume the normal 83-column readable width. Additional horizontal padding is conditional on the gutter and matters only when the window is narrow enough to need it; on wide windows the existing centered readable column is unchanged.
 
 ## Checks
 
-| Команда / проверка | Статус | Результат / причина |
+| Команда | Статус | Причина / результат |
 |---|---|---|
 | `bash -n scripts/source-audit.sh` | passed | shell syntax корректен |
-| `bash scripts/source-audit.sh` | passed | финальный audit: 390 PASS / 0 FAIL |
-| `find . -type f -name '*.json' ... | xargs jq empty` | passed | все JSON валидны |
-| Python `tomllib` по всем `*.toml` | passed | 12 TOML-файлов распарсены |
-| byte-compare `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `wit/**`, `sdk/rust/inkvault-plugin-sdk/**` с baseline | passed | manifest/toolchain/WIT/SDK contract не изменён |
-| semantic theme check: every bundled theme style has `text.muted` and `success` | passed | Aurora + Classic variants покрыты существующими tokens |
-| scan forbidden output/secrets/logs (`target`, `dist`, `node_modules`, caches, `*.log`, `.env`, `*.pem`, `*.key`) | passed | в рабочем repo перед упаковкой не найдено |
-| `unzip -t inkvault-iteration-21-result.zip` + archive-path scan | passed | ZIP читается без ошибок; generated output/secrets/logs не упакованы; iteration report присутствует |
-| `cargo fmt --all --check` | not-run | `cargo`/`rustfmt` отсутствуют в среде |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | not-run | `cargo`/toolchain отсутствуют |
-| `cargo test --workspace --locked` | not-run | `cargo`/toolchain отсутствуют |
-| `cargo build --workspace --release --locked` | not-run | `cargo`/toolchain отсутствуют |
-| `just --justfile plugins/markdown-cleanup/Justfile test` | not-run | `just` и Rust toolchain отсутствуют |
-| `just --justfile plugins/markdown-cleanup/Justfile build` | not-run | `just`, Rust toolchain и `wasm32-wasip2` toolchain недоступны |
-| macOS GPUI manual UI/performance verification | not-run | текущая среда Linux без desktop target/UI |
+| `bash scripts/source-audit.sh` | passed | **400 PASS / 0 FAIL** on the working repository |
+| parse repo `*.toml` with Python `tomllib` | pending packaging gate | repeated before delivery |
+| parse repo `*.json` with Python `json` | pending packaging gate | repeated before delivery |
+| `bash -n` for repo shell scripts | pending packaging gate | repeated before delivery |
+| `git diff --no-index --check <baseline> <worktree>` | pending packaging gate | whitespace diagnostics checked before delivery |
+| `unzip -t /mnt/data/inkvault-iteration-21-result.zip` | pending packaging gate | final artifact gate |
+| extract result ZIP + `bash scripts/source-audit.sh` | pending packaging gate | final artifact gate |
+| `cargo fmt --all --check` | not-run | `cargo` / `rustfmt` absent in artifact environment |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | not-run | `cargo` / `clippy` absent |
+| `cargo test --workspace --locked` | not-run | `cargo` / `rustc` absent |
+| `just --justfile plugins/markdown-cleanup/Justfile test` | not-run | `just` and Rust toolchain absent |
+| `just --justfile plugins/markdown-cleanup/Justfile build` | not-run | `just` and Rust toolchain absent |
+| `cargo build --workspace --release --locked` | not-run | `cargo` / `rustc` absent |
+| macOS release run + Instruments CPU comparison | not-run | target GPUI/macOS runtime and profiler unavailable here |
 
-Попытка получить отсутствующий Rust toolchain ранее завершилась DNS-ошибкой (`Could not resolve host: static.rust-lang.org`), поэтому скачивание toolchain вместо честного `not-run` невозможно.
+## Точные команды build / run / manual verify
 
-## Точные команды build/run/manual verify
-
-На штатной development machine из корня repo:
+On the target Mac with repo-pinned Rust `1.98.0`:
 
 ```bash
-just fmt-check
-just clippy
-just test
-just build-release
-just plugin-sample-test
-just plugin-sample-build
-just dev
-```
-
-Эквивалентные ключевые Rust-команды:
-
-```bash
+rustup show
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo build --workspace --release --locked
-cargo run -p inkvault-app --locked --
-```
-
-Для первого WASM build на машине без target:
-
-```bash
-just --justfile plugins/markdown-cleanup/Justfile setup
+bash scripts/source-audit.sh
 just --justfile plugins/markdown-cleanup/Justfile test
 just --justfile plugins/markdown-cleanup/Justfile build
+cargo build --workspace --release --locked
+RUST_LOG=inkvault::plugins=debug cargo run -p inkvault-app --release --locked -- /absolute/path/to/test-vault
 ```
 
-Manual verify после `just dev`:
+### Manual line-number verification
 
-1. Settings → Editor: выбрать разные Editor font и Code block font; убедиться, что второй влияет только на fenced code, а prose/inline-code не меняются.
-2. Включить Line numbers и отдельно Minimap; проверить большие заметки, глобальные номера слева и относительные номера внутри fenced block, включая пустые code lines.
-3. На строке и multi-line selection нажать `Cmd+§` (macOS) / `Ctrl+§`; проверить wrap/unwrap и один Undo. На ANSI keyboard проверить fallback `Cmd/Ctrl+\``.
-4. В header rename и tree rename проверить Unicode filename: mouse click переставляет caret, Shift+click/стрелки выделяют, `A/C/X/V`, Backspace/Delete работают как в обычном text field.
-5. В Git history на длинной заметке поставить примерно строку 200 сверху, быстро переключать live → short snapshot → long snapshot → live; верх должен оставаться на той же physical line либо ближайшей доступной при коротком snapshot.
-6. Запустить Markdown Cleanup Partial: увидеть current слева, затем красно/зелёную Git-like подсветку после расчёта; Apply меняет документ, Cancel — нет. Проверить URL appendix/base64/bullets/whitespace/code preservation.
-7. Повторить с Full и проверить removal headings/emphasis/strong/strike/highlight, включая `# Title #`, при сохранении code fences/spans и переносов строк.
-8. На большой заметке и крупном cleanup preview профилировать scroll/idle CPU: не должно быть полного пересчёта diff или line-number scan на каждый frame.
+1. Open a note containing ordinary rows around a fenced block, e.g. outer row 71, a two-line fenced code block, then the next normal row.
+2. With Line numbers enabled, verify the opening/code block consumes one outer number; body rows show only local `1`, `2`; the next normal outer row is `72`, not `74`.
+3. Repeat in Reading mode with a multi-source-line paragraph before the code block. Visible outer ordinals must remain consecutive over visual blocks.
+4. Resize the window from wide to narrow with the file tree visible. The 83-column wide layout must not move; once narrow, the text column should shrink/wrap earlier and leave the gutter digits clear instead of touching/overlapping the tree.
+5. Toggle Line numbers Off/On and confirm the main content max-width/centering is unchanged on a sufficiently wide window.
+
+### Performance A/B
+
+1. Use the same long Markdown fixture, release profile, font/zoom/theme, window size, Reading mode and minimap setting as the 70–80% measurement.
+2. Warm the document by traversing the same region once, then scroll intensively back and forth for 15–30 seconds.
+3. Compare the previous Iteration 21 result with this result in Activity Monitor and Instruments Time Profiler.
+4. In the new build, repeated movement through already visited static single-line rows should be dominated by shaped-cache hits rather than repeated `StyledText::layout` / text shaping.
+5. Repeat with selection/search/caret-heavy and wrapped Markdown; these intentionally use the rich path and must remain visually and interactively correct even if they cost more than static rows.
+6. Verify editor minimap and scrollbar still track the single `editor_list` scroll authority without lag or feedback loops.
 
 ## Известные ограничения
 
-- Нативная компиляция, Rust tests/clippy/rustfmt и реальный GPUI/macOS smoke test не выполнены из-за среды; это основная причина статуса `PARTIAL`.
-- Transform modal намеренно показывает bounded preview (текущий host policy: до 6000 chars), а не пытается отрисовать весь большой документ; Apply всё равно использует исходный validated plan.
-- Git history сохраняет верхнюю **physical line**, но не fractional pixel offset внутри строки.
-- Line numbers используют общий `text.muted`; отдельная кастомизация их цвета в theme schema не добавлялась намеренно.
-- Cleanup не blanket-нормализует whitespace внутри fenced code, frontmatter, tables и raw HTML, чтобы не повреждать семантически чувствительные структуры.
-- Выбор Code block font основан на доступных системных family names; отдельная классификация «только monospace families» не вводилась.
+- **The CPU target is not empirically closed in this artifact environment.** The correction is based on the user's target measurement, the actual InkVault hot path and the supplied Nexus reference, but the new percentage must be measured on the same Mac/release fixture.
+- The shaped fast path intentionally excludes wrapping and interactive rows. A document dominated by long wrapped paragraphs, active selection/search highlights, or other rich rows can therefore spend more time in GPUI layout than a mostly static single-line fixture.
+- The first visit to an uncached static row still performs shaping; the gain is primarily warm/repeated scrolling within the bounded resident window. This matches the observed cold-versus-warm distinction in the Nexus reference.
+- Cache sizes (**2048 prepared / 1024 shaped**) are bounded engineering defaults, not claimed universal optima. They should only be retuned from target telemetry/profile evidence, not by increasing them indefinitely.
+- Native Rust compiler/lint/test gates are not available here; any compiler/API correction discovered on the target host should remain narrow and preserve the same authority boundaries.
 
-## Что важно следующей итерации
+## Что важно следующей итерации / следующего target gate
 
-1. На macOS с pinned toolchain обязательно прогнать `just check`, `just build-release`, `just plugin-sample-test`, `just plugin-sample-build`, затем исправить любой реальный compile/API drift, если он проявится.
-2. Провести ручной regression pass rename/Git history/cleanup на Unicode, очень длинных строках и быстром переключении snapshot-ов.
-3. Снять Instruments/profile на большой заметке с line numbers + minimap и на большом transform preview; подтвердить отсутствие frame-proportional full-document work.
+1. Run `fmt`, `clippy -D warnings`, workspace tests and the release build on the pinned target toolchain before judging performance.
+2. Record the exact same scroll fixture in Instruments. If CPU remains materially above ~40%, distinguish **cold shaping misses** from **rich/wrapped-row layout** and **minimap/scrollbar painting** before changing architecture again.
+3. Do not introduce a full custom Markdown renderer or second layout model unless profiling shows GPUI rich-text layout itself is the dominant irreducible cost and a separate ADR/migration is justified.
