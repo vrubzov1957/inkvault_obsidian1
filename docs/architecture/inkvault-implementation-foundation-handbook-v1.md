@@ -50,6 +50,7 @@ InkVault — desktop-приложение на Rust вокруг обычной 
 |---|---|
 | Язык/toolchain | Rust `1.98.0`, edition `2024`, committed `rust-toolchain.toml` |
 | UI | `gpui = =0.2.2` из crates.io |
+| Theme runtime | app-owned semantic `ThemeRegistry` / `GlobalTheme`; versioned JSON via `serde`/`serde_json`; no CSS runtime |
 | Editor semantics | `floem-editor-core = =0.2.0` за InkVault adapter |
 | Rope | только re-export `floem_editor_core::xi_rope`, фактически `lapce-xi-rope 0.3.2`; direct rope dependency запрещена |
 | Markdown | `tree-sitter = =0.26.13`, `tree-sitter-md = =0.5.3`, feature `parser` |
@@ -154,7 +155,7 @@ Foundation Research v2 оставлял несколько вопросов от
 
 ### Session/settings
 
-- theme system/light/dark;
+- theme selection = `ThemeSelection { mode: system|light|dark, light: ThemeName, dark: ThemeName }`; built-in fallbacks always available;
 - font size;
 - window geometry;
 - recent vault;
@@ -167,7 +168,7 @@ Foundation Research v2 оставлял несколько вопросов от
 Не строить до завершения MVP foundation и отдельного feature decision:
 
 - plugins или Obsidian plugin compatibility;
-- custom CSS/theme ecosystem;
+- arbitrary custom CSS / Obsidian `theme.css` execution (native data-only InkVault JSON themes are allowed by ADR-0009);
 - graph view;
 - backlinks panel;
 - tags browser;
@@ -1292,7 +1293,8 @@ Pixel scroll position alone is not stable across Live Preview reflow.
 - editor width change increments `LayoutMetricsVersion`;
 - font family/size change increments same version;
 - projection syntax does not need rebuild solely for color/theme;
-- shaped text/layout cache does need rebuild for font/width changes;
+- color-only theme switch is paint/style invalidation and MUST NOT rescan vaults, reparse Markdown or replace editor/source identity;
+- caches that materialize colors include `ThemeGeneration`; shaped text/layout cache does need rebuild for font/width changes, not merely for a color switch;
 - offscreen units stay estimated until they approach viewport.
 
 ## 9.6. Images
@@ -2721,14 +2723,18 @@ settings.json
 session.json
 ```
 
-Both are versioned and atomically replaced.
+Both are versioned and atomically replaced. Native user theme files live under `<config_dir>/themes/*.json`; they are application appearance data, never vault metadata and never `.obsidian` content. Invalid external themes MUST fall back safely to bundled defaults.
 
 `settings.json`:
 
 ```json
 {
   "schema": 1,
-  "theme": "system",
+  "theme": {
+    "mode": "system",
+    "light": "InkVault Light",
+    "dark": "InkVault Classic Dark"
+  },
   "font_size": 15.0,
   "sidebar_width": 280.0
 }

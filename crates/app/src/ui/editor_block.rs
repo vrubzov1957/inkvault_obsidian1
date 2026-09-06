@@ -1,7 +1,7 @@
 use crate::ui::{
     shell::{
-        ACCENT, BG_CODE, BG_SELECTED, CODE, LINK, MARKDOWN_HIGHLIGHT_BG, SEARCH_MATCH_BG, TEXT,
-        TEXT_MUTED,
+        BG_CODE, BG_SELECTED, EDITOR_TEXT, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS,
+        MARKDOWN_HEADING, MARKDOWN_HIGHLIGHT_BG, MARKDOWN_LINK, MARKDOWN_STRONG, SEARCH_MATCH_BG,
     },
     syntax,
 };
@@ -45,11 +45,16 @@ pub struct PreparedBlock {
 #[must_use]
 pub fn color(style: TextStyleId) -> Rgba {
     match style {
-        TextStyleId::Code => CODE,
-        TextStyleId::Link | TextStyleId::Heading2 | TextStyleId::Heading3 => LINK,
-        TextStyleId::Dim | TextStyleId::Quote => TEXT_MUTED,
-        TextStyleId::Strong | TextStyleId::Emphasis | TextStyleId::Strike => ACCENT,
-        TextStyleId::Heading1 | TextStyleId::Heading | TextStyleId::Body => TEXT,
+        TextStyleId::Code => crate::ui::shell::CODE.into(),
+        TextStyleId::Link => MARKDOWN_LINK.into(),
+        TextStyleId::Heading1
+        | TextStyleId::Heading2
+        | TextStyleId::Heading3
+        | TextStyleId::Heading => MARKDOWN_HEADING.into(),
+        TextStyleId::Dim | TextStyleId::Quote => MARKDOWN_BLOCKQUOTE.into(),
+        TextStyleId::Strong | TextStyleId::Strike => MARKDOWN_STRONG.into(),
+        TextStyleId::Emphasis => MARKDOWN_EMPHASIS.into(),
+        TextStyleId::Body => EDITOR_TEXT.into(),
     }
 }
 

@@ -1,0 +1,321 @@
+use inkvault_core::session::config_dir;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::{
+    model::{ResolvedTheme, ThemeAppearance, ThemeColors, ThemeFamilySpec, ThemeSource},
+    registry::ThemeRegistry,
+};
+
+const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
+const THEME_SCHEMA: &str = "inkvault://schemas/themes/v1";
+
+pub struct ThemeLoadBundle {
+    pub registry: ThemeRegistry,
+    pub diagnostics: Vec<String>,
+}
+
+pub fn load_registry() -> ThemeLoadBundle {
+    let ThemeLoadBundle {
+        mut registry,
+        mut diagnostics,
+    } = load_builtin_registry();
+
+    if let Some(theme_dir) = theme_dir() {
+        match fs::read_dir(&theme_dir) {
+            Ok(entries) => {
+                let mut paths = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+                    })
+                    .collect::<Vec<_>>();
+                paths.sort();
+                for path in paths {
+                    match read_theme_file(&path) {
+                        Ok(bytes) => load_family_bytes(
+                            &bytes,
+                            ThemeSource::User(path.clone()),
+                            &path.display().to_string(),
+                            &mut registry,
+                            &mut diagnostics,
+                        ),
+                        Err(error) => diagnostics.push(format!("{}: {error}", path.display())),
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => diagnostics.push(format!(
+                "could not read theme directory {}: {error}",
+                theme_dir.display()
+            )),
+        }
+    }
+
+    for diagnostic in &diagnostics {
+        tracing::warn!(message = %diagnostic, "theme load diagnostic");
+    }
+    ThemeLoadBundle {
+        registry,
+        diagnostics,
+    }
+}
+
+fn load_builtin_registry() -> ThemeLoadBundle {
+    let mut registry = ThemeRegistry::with_fallbacks();
+    let mut diagnostics = Vec::new();
+    load_family_bytes(
+        include_bytes!("../../assets/themes/inkvault-classic.json"),
+        ThemeSource::BuiltIn,
+        "built-in:inkvault-classic.json",
+        &mut registry,
+        &mut diagnostics,
+    );
+    load_family_bytes(
+        include_bytes!("../../assets/themes/inkvault-aurora.json"),
+        ThemeSource::BuiltIn,
+        "built-in:inkvault-aurora.json",
+        &mut registry,
+        &mut diagnostics,
+    );
+    ThemeLoadBundle {
+        registry,
+        diagnostics,
+    }
+}
+
+pub fn install_theme_file(source: &Path) -> Result<(PathBuf, ThemeLoadBundle), String> {
+    if !source.is_file() {
+        return Err("selected theme path is not a regular file".to_owned());
+    }
+    if !source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    {
+        return Err("theme file must use the .json extension".to_owned());
+    }
+    let bytes = read_theme_file(source)?;
+    validate_family_bytes(&bytes, &source.display().to_string())?;
+
+    let directory =
+        theme_dir().ok_or_else(|| "application config directory is unavailable".to_owned())?;
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
+    let file_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "theme file name is not valid UTF-8".to_owned())?;
+    let mut destination = directory.join(file_name);
+    if destination.exists() {
+        let stem = source
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("theme");
+        for suffix in 2..=9999 {
+            let candidate = directory.join(format!("{stem}-{suffix}.json"));
+            if !candidate.exists() {
+                destination = candidate;
+                break;
+            }
+        }
+        if destination.exists() {
+            return Err("could not choose a free destination theme file name".to_owned());
+        }
+    }
+    fs::write(&destination, &bytes)
+        .map_err(|error| format!("could not install {}: {error}", destination.display()))?;
+    Ok((destination, load_registry()))
+}
+
+#[must_use]
+pub fn theme_dir() -> Option<PathBuf> {
+    config_dir().map(|path| path.join("themes"))
+}
+
+fn read_theme_file(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata =
+        fs::metadata(path).map_err(|error| format!("could not inspect theme file: {error}"))?;
+    if metadata.len() > MAX_THEME_FILE_BYTES {
+        return Err(format!(
+            "theme file exceeds the {} KiB size limit",
+            MAX_THEME_FILE_BYTES / 1024
+        ));
+    }
+    fs::read(path).map_err(|error| format!("could not read theme file: {error}"))
+}
+
+fn validate_family_bytes(bytes: &[u8], source_label: &str) -> Result<(), String> {
+    let family: ThemeFamilySpec = serde_json::from_slice(bytes)
+        .map_err(|error| format!("{source_label}: invalid theme JSON: {error}"))?;
+    validate_family_header(&family, source_label)?;
+    if family.themes.is_empty() {
+        return Err(format!("{source_label}: theme family contains no variants"));
+    }
+    for spec in &family.themes {
+        if spec.name.trim().is_empty() {
+            return Err(format!("{source_label}: theme variant has an empty name"));
+        }
+        let mut colors = match spec.appearance {
+            ThemeAppearance::Light => ThemeColors::light(),
+            ThemeAppearance::Dark => ThemeColors::classic_dark(),
+        };
+        colors.apply_refinement(&spec.style, &spec.name, &mut Vec::new())?;
+    }
+    Ok(())
+}
+
+fn load_family_bytes(
+    bytes: &[u8],
+    source: ThemeSource,
+    source_label: &str,
+    registry: &mut ThemeRegistry,
+    diagnostics: &mut Vec<String>,
+) {
+    let family: ThemeFamilySpec = match serde_json::from_slice(bytes) {
+        Ok(family) => family,
+        Err(error) => {
+            diagnostics.push(format!("{source_label}: invalid theme JSON: {error}"));
+            return;
+        }
+    };
+    if let Err(error) = validate_family_header(&family, source_label) {
+        diagnostics.push(error);
+        return;
+    }
+    if family.themes.is_empty() {
+        diagnostics.push(format!("{source_label}: theme family contains no variants"));
+        return;
+    }
+
+    for spec in family.themes {
+        if spec.name.trim().is_empty() {
+            diagnostics.push(format!("{source_label}: theme variant has an empty name"));
+            continue;
+        }
+        let mut colors = match spec.appearance {
+            ThemeAppearance::Light => ThemeColors::light(),
+            ThemeAppearance::Dark => ThemeColors::classic_dark(),
+        };
+        if let Err(error) = colors.apply_refinement(&spec.style, &spec.name, diagnostics) {
+            diagnostics.push(format!("{source_label}: {error}"));
+            continue;
+        }
+        diagnostics.extend(
+            colors
+                .contrast_warnings(&spec.name)
+                .into_iter()
+                .map(|warning| format!("{source_label}: {warning}")),
+        );
+        let theme = ResolvedTheme {
+            name: spec.name,
+            family: family.name.clone(),
+            author: family.author.clone(),
+            appearance: spec.appearance,
+            colors,
+            source: source.clone(),
+        };
+        if let Err(error) = registry.register(theme) {
+            diagnostics.push(format!("{source_label}: {error}"));
+        }
+    }
+}
+
+fn validate_family_header(family: &ThemeFamilySpec, source_label: &str) -> Result<(), String> {
+    if family.schema_version != 1 {
+        return Err(format!(
+            "{source_label}: unsupported theme schema version {}",
+            family.schema_version
+        ));
+    }
+    if let Some(schema) = &family.schema
+        && schema != THEME_SCHEMA
+    {
+        return Err(format!(
+            "{source_label}: unsupported theme schema URI {schema:?}"
+        ));
+    }
+    if family.name.trim().is_empty() {
+        return Err(format!("{source_label}: theme family name cannot be empty"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{load_builtin_registry, validate_family_bytes};
+    use crate::theme::model::{ThemeColors, ThemeFamilySpec};
+
+    #[test]
+    fn built_in_theme_families_are_always_available() {
+        let bundle = load_builtin_registry();
+        for name in [
+            "InkVault Classic Dark",
+            "InkVault Light",
+            "Aurora Night",
+            "Aurora Day",
+        ] {
+            assert!(bundle.registry.get(name).is_some(), "missing {name}");
+        }
+        assert!(
+            bundle.diagnostics.is_empty(),
+            "built-in theme diagnostics: {:?}",
+            bundle.diagnostics
+        );
+    }
+
+    #[test]
+    fn portable_classic_dark_matches_emergency_fallback_palette() {
+        let family: ThemeFamilySpec =
+            serde_json::from_slice(include_bytes!("../../assets/themes/inkvault-classic.json"))
+                .expect("classic theme JSON parses");
+        let spec = family
+            .themes
+            .iter()
+            .find(|theme| theme.name == "InkVault Classic Dark")
+            .expect("classic dark variant");
+        let mut colors = ThemeColors::classic_dark();
+        colors
+            .apply_refinement(&spec.style, &spec.name, &mut Vec::new())
+            .expect("classic theme colors");
+        assert_eq!(colors, ThemeColors::classic_dark());
+    }
+
+    #[test]
+    fn partial_theme_refinement_is_valid() {
+        let partial = br##"{
+            "$schema": "inkvault://schemas/themes/v1",
+            "schema_version": 1,
+            "name": "Partial",
+            "themes": [{
+                "name": "Partial Dark",
+                "appearance": "dark",
+                "style": {"accent": "#123456FF"}
+            }]
+        }"##;
+        assert!(validate_family_bytes(partial, "fixture").is_ok());
+    }
+
+    #[test]
+    fn unsupported_schema_and_invalid_color_are_rejected() {
+        let future = br#"{
+            "schema_version": 2,
+            "name": "Future",
+            "themes": [{"name":"Future","appearance":"dark","style":{}}]
+        }"#;
+        assert!(validate_family_bytes(future, "fixture").is_err());
+
+        let bad = br##"{
+            "$schema": "inkvault://schemas/themes/v1",
+            "schema_version": 1,
+            "name": "Bad",
+            "themes": [{"name":"Bad","appearance":"dark","style":{"text":"red"}}]
+        }"##;
+        assert!(validate_family_bytes(bad, "fixture").is_err());
+    }
+}

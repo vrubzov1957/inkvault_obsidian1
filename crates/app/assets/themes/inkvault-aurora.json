@@ -1,0 +1,138 @@
+{
+  "$schema": "inkvault://schemas/themes/v1",
+  "schema_version": 1,
+  "name": "InkVault Aurora",
+  "author": "InkVault",
+  "themes": [
+    {
+      "name": "Aurora Night",
+      "appearance": "dark",
+      "style": {
+        "background": "#151A23FF",
+        "surface.background": "#202735FF",
+        "sidebar.background": "#11161EFF",
+        "tab_bar.background": "#202735FF",
+        "tab.active_background": "#151A23FF",
+        "tab.inactive_background": "#202735FF",
+        "element.hover": "#293243FF",
+        "element.selected": "#313C50FF",
+        "border": "#344156FF",
+        "text": "#DDE5F2FF",
+        "text.chrome": "#B9C5D8FF",
+        "text.muted": "#8593A8FF",
+        "icon": "#B9C5D8FF",
+        "icon.muted": "#8593A8FF",
+        "accent": "#8B80F9FF",
+        "link": "#65B8FFFF",
+        "editor.background": "#151A23FF",
+        "editor.foreground": "#DDE5F2FF",
+        "editor.code_block.background": "#202735FF",
+        "minimap.code_block.background": "#2C3850FF",
+        "scrollbar.thumb": "#73829A99",
+        "search.match_background": "#7D622EAA",
+        "markdown.highlight_background": "#6B5736CC",
+        "warning": "#E6B566FF",
+        "error": "#F07178FF",
+        "success": "#8BD49CFF",
+        "info": "#65B8FFFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#65B8FFFF"
+          },
+          "markdown.strong": {
+            "color": "#C099FFFF"
+          },
+          "markdown.emphasis": {
+            "color": "#FF8BB0FF"
+          },
+          "markdown.link": {
+            "color": "#65B8FFFF"
+          },
+          "markdown.code": {
+            "color": "#A6E3A1FF"
+          },
+          "markdown.blockquote": {
+            "color": "#8593A8FF"
+          },
+          "code.comment": {
+            "color": "#73829AFF"
+          },
+          "code.keyword": {
+            "color": "#C099FFFF"
+          },
+          "code.string": {
+            "color": "#A6E3A1FF"
+          },
+          "code.number": {
+            "color": "#F6C177FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Aurora Day",
+      "appearance": "light",
+      "style": {
+        "background": "#F8FAFDFF",
+        "surface.background": "#EEF2F8FF",
+        "sidebar.background": "#F1F4F9FF",
+        "tab_bar.background": "#E8EDF5FF",
+        "tab.active_background": "#F8FAFDFF",
+        "tab.inactive_background": "#E8EDF5FF",
+        "element.hover": "#E2E8F2FF",
+        "element.selected": "#D9E2EFFF",
+        "border": "#CAD4E2FF",
+        "text": "#263142FF",
+        "text.chrome": "#46566EFF",
+        "text.muted": "#69727CFF",
+        "icon": "#46566EFF",
+        "icon.muted": "#69727CFF",
+        "accent": "#6D5BD0FF",
+        "link": "#1769AAFF",
+        "editor.background": "#F8FAFDFF",
+        "editor.foreground": "#263142FF",
+        "editor.code_block.background": "#EEF2F8FF",
+        "minimap.code_block.background": "#D8E2F0FF",
+        "scrollbar.thumb": "#7B8CA780",
+        "search.match_background": "#F0D36C99",
+        "markdown.highlight_background": "#FFE7A3CC",
+        "warning": "#9A6700FF",
+        "error": "#C43B47FF",
+        "success": "#2F7D4AFF",
+        "info": "#1769AAFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#1769AAFF"
+          },
+          "markdown.strong": {
+            "color": "#6D5BD0FF"
+          },
+          "markdown.emphasis": {
+            "color": "#A43A68FF"
+          },
+          "markdown.link": {
+            "color": "#1769AAFF"
+          },
+          "markdown.code": {
+            "color": "#2F7D4AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#69727CFF"
+          },
+          "code.comment": {
+            "color": "#69727CFF"
+          },
+          "code.keyword": {
+            "color": "#6D5BD0FF"
+          },
+          "code.string": {
+            "color": "#2F7D4AFF"
+          },
+          "code.number": {
+            "color": "#A35300FF"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -3193,6 +3193,8 @@ dependencies = [
  "inkvault-plugin-runtime",
  "inkvault-search-index",
  "regex",
+ "serde",
+ "serde_json",
  "thiserror 2.0.20",
  "tracing",
  "tracing-appender",

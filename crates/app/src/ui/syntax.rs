@@ -90,14 +90,14 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
     };
     if let Some(comment) = comment {
         for found in comment.find_iter(text) {
-            candidates.push((found.start(), found.end(), 0, SYNTAX_COMMENT));
+            candidates.push((found.start(), found.end(), 0, SYNTAX_COMMENT.into()));
         }
     }
     for found in string_re().find_iter(text) {
-        candidates.push((found.start(), found.end(), 1, SYNTAX_STRING));
+        candidates.push((found.start(), found.end(), 1, SYNTAX_STRING.into()));
     }
     for found in number_re().find_iter(text) {
-        candidates.push((found.start(), found.end(), 2, SYNTAX_NUMBER));
+        candidates.push((found.start(), found.end(), 2, SYNTAX_NUMBER.into()));
     }
 
     let keyword = match family {
@@ -109,7 +109,7 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
     };
     if let Some(keyword) = keyword {
         for found in keyword.find_iter(text) {
-            candidates.push((found.start(), found.end(), 3, SYNTAX_KEYWORD));
+            candidates.push((found.start(), found.end(), 3, SYNTAX_KEYWORD.into()));
         }
     }
 

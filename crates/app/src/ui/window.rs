@@ -15,7 +15,9 @@ use crate::{
         HistoricalPreview, PendingGitCommit, PendingSearchJump, SearchMode, SearchState, TabId,
         VaultModel, WorkspaceBlockTarget,
     },
-    platform::paths::{move_prompt_options, plugin_prompt_options, vault_prompt_options},
+    platform::paths::{
+        move_prompt_options, plugin_prompt_options, theme_prompt_options, vault_prompt_options,
+    },
     plugins::{
         PluginCatalog, PluginRunRequest, PluginRunResult, PluginStore, PluginWorker,
         TransformInvocation, TransformPlan,
@@ -26,6 +28,7 @@ use crate::{
         frecency,
         model::{SpotlightItem, SpotlightScope, SpotlightScopeKind},
     },
+    theme,
     ui::{
         conflict_banner::CONFLICT_COPY,
         editor::{
@@ -42,9 +45,10 @@ use crate::{
             snippet_highlights,
         },
         shell::{
-            ACCENT, BG_CODE, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR, BG_TAB,
-            BG_TAB_INACTIVE, BORDER, CODE, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT,
-            TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY, WARNING,
+            ACCENT, BG_CODE, BG_EDITOR, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR,
+            BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER, CODE, ERROR, ICON,
+            ICON_MUTED, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, TEXT, TEXT_CHROME, TEXT_MUTED,
+            UI_FONT_FAMILY, WARNING,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -57,7 +61,7 @@ use gpui::{
     EntityInputHandler, FocusHandle, Focusable, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
     ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
     Rgba, ScrollWheelEvent, SharedString, StyledText, TextLayout, Timer, UTF16Selection, Window,
-    WindowControlArea, canvas, div, fill, font, img, list, point, prelude::*, px, rems, size,
+    WindowControlArea, canvas, div, fill, font, img, list, prelude::*, px, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -73,8 +77,9 @@ use inkvault_core::{
     },
     session::{
         AppSettings, MINIMAP_WIDTH_MAX, MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_STEP, MinimapMode,
-        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TreeSortMode, UI_ZOOM_MAX,
-        UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
+        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, ThemeModePreference,
+        ThemeSelection, TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings,
+        save_vault_session,
     },
     vault::{
         TreeLabelColor, VaultDecorations, VaultDelta, VaultNodeKind, VaultWatcher, create_folder,
@@ -105,6 +110,13 @@ const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const SCROLLBAR_INSET: f32 = 4.0;
 const SCROLLBAR_WIDTH: f32 = 7.0;
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+const EDITOR_TOOLBAR_HEIGHT: f32 = 40.0;
+const EDITOR_TOOLBAR_HORIZONTAL_PADDING: f32 = 12.0;
+const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
+const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
+const NORMAL_TOPBAR_HEIGHT: f32 = 48.0;
+const FOCUS_TITLEBAR_GUARD_HEIGHT: f32 = 36.0;
+const GIT_HISTORY_POPUP_GAP: f32 = 4.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
 // Eight-ish editor rows of prefetch is enough to absorb fast wheel motion without making every
 // scroll frame shape/layout an extra screenful. Nexus uses the same bounded-overdraw principle.
@@ -169,17 +181,22 @@ pub struct LandingWindow {
     error: Option<String>,
     landing_notice: Option<String>,
     target_workspace: Option<AnyWindowHandle>,
+    _theme_appearance_subscription: gpui::Subscription,
 }
 
 impl LandingWindow {
     #[must_use]
-    pub fn new(settings: AppSettings, diagnostics: bool) -> Self {
+    pub fn new(settings: AppSettings, diagnostics: bool, window: &Window) -> Self {
+        let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
+            theme::on_system_appearance(window.appearance(), cx);
+        });
         Self {
             settings,
             diagnostics,
             error: None,
             landing_notice: None,
             target_workspace: None,
+            _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
 
@@ -188,24 +205,38 @@ impl LandingWindow {
         settings: AppSettings,
         diagnostics: bool,
         target_workspace: AnyWindowHandle,
+        window: &Window,
     ) -> Self {
+        let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
+            theme::on_system_appearance(window.appearance(), cx);
+        });
         Self {
             settings,
             diagnostics,
             error: None,
             landing_notice: None,
             target_workspace: Some(target_workspace),
+            _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
 
     #[must_use]
-    pub fn with_error(settings: AppSettings, diagnostics: bool, error: String) -> Self {
+    pub fn with_error(
+        settings: AppSettings,
+        diagnostics: bool,
+        error: String,
+        window: &Window,
+    ) -> Self {
+        let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
+            theme::on_system_appearance(window.appearance(), cx);
+        });
         Self {
             settings,
             diagnostics,
             error: Some(error),
             landing_notice: None,
             target_workspace: None,
+            _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
 
@@ -399,9 +430,7 @@ impl LandingWindow {
             .on_click(listener)
             .child(button_label);
         if primary {
-            button = button
-                .bg(gpui::rgba(0x8b5cf6ff))
-                .border_color(gpui::rgba(0x8b5cf6ff));
+            button = button.bg(ACCENT).border_color(ACCENT);
         } else {
             button = button.bg(BG_SELECTED);
         }
@@ -440,6 +469,7 @@ impl LandingWindow {
 
 impl Render for LandingWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::sync_color_tokens(cx);
         window.set_rem_size(px(BASE_REM_SIZE * self.settings.ui_zoom));
         let recent = self.render_recent_vaults(cx);
         let open = Self::landing_action_row(
@@ -613,8 +643,8 @@ impl Render for LandingWindow {
                                 .max_w(rems(680.0 / 16.0))
                                 .p_3()
                                 .rounded_md()
-                                .bg(gpui::rgba(0x5a2630cc))
-                                .text_color(gpui::rgb(0xffb3c4))
+                                .bg(ERROR.with_alpha(0.26))
+                                .text_color(ERROR)
                                 .child(error),
                         )
                     })
@@ -729,6 +759,10 @@ pub struct SettingsWindow {
     plugin_catalog: PluginCatalog,
     plugin_operation_in_flight: bool,
     plugin_status: Option<String>,
+    theme_preview_original: Option<ThemeSelection>,
+    theme_operation_in_flight: bool,
+    theme_status: Option<String>,
+    _theme_appearance_subscription: gpui::Subscription,
 }
 
 impl SettingsWindow {
@@ -738,7 +772,11 @@ impl SettingsWindow {
         tree_sort: TreeSortMode,
         mut available_fonts: Vec<String>,
         target_workspace: AnyWindowHandle,
+        window: &Window,
     ) -> Self {
+        let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
+            theme::on_system_appearance(window.appearance(), cx);
+        });
         if available_fonts.is_empty() {
             available_fonts.push(settings.ui_font_family.clone());
             available_fonts.push(settings.tree_font_family.clone());
@@ -758,6 +796,10 @@ impl SettingsWindow {
             plugin_catalog,
             plugin_operation_in_flight: false,
             plugin_status: None,
+            theme_preview_original: None,
+            theme_operation_in_flight: false,
+            theme_status: None,
+            _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
 
@@ -795,6 +837,167 @@ impl SettingsWindow {
                 workspace.reset_minimap_for_navigation();
                 workspace.mark_session_dirty();
                 workspace.persist_app_settings();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn begin_theme_preview(&mut self) {
+        if self.theme_preview_original.is_none() {
+            self.theme_preview_original = Some(self.settings.theme.clone());
+        }
+    }
+
+    fn preview_theme_mode(&mut self, mode: ThemeModePreference, cx: &mut Context<Self>) {
+        self.begin_theme_preview();
+        self.settings.theme.mode = mode;
+        theme::preview_selection(cx, self.settings.theme.clone());
+        self.theme_status = Some(format!(
+            "Previewing {} mode — Apply keeps this selection.",
+            match mode {
+                ThemeModePreference::System => "System",
+                ThemeModePreference::Light => "Light",
+                ThemeModePreference::Dark => "Dark",
+            }
+        ));
+        cx.notify();
+    }
+
+    fn preview_theme_variant(
+        &mut self,
+        appearance: theme::ThemeAppearance,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_theme_preview();
+        match appearance {
+            theme::ThemeAppearance::Light => self.settings.theme.light = name.clone(),
+            theme::ThemeAppearance::Dark => self.settings.theme.dark = name.clone(),
+        }
+        theme::preview_selection(cx, self.settings.theme.clone());
+        self.theme_status = Some(format!(
+            "Preview selection changed to {name}. The currently active appearance updates immediately."
+        ));
+        cx.notify();
+    }
+
+    fn preview_default_theme(&mut self, cx: &mut Context<Self>) {
+        self.begin_theme_preview();
+        self.settings.theme = ThemeSelection::default();
+        theme::preview_selection(cx, self.settings.theme.clone());
+        self.theme_status = Some("Previewing InkVault default theme selection.".into());
+        cx.notify();
+    }
+
+    fn commit_theme_preview(&mut self, cx: &mut Context<Self>) {
+        if self.theme_preview_original.is_none() {
+            return;
+        }
+        self.settings.normalize();
+        let selection = self.settings.theme.clone();
+        self.theme_preview_original = None;
+        theme::commit_selection(cx, selection.clone());
+        self.theme_status = Some("Theme selection saved.".into());
+        if let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() {
+            cx.spawn(async move |_, cx| {
+                let _ = target.update(cx, move |workspace, _, cx| {
+                    workspace.app.settings.theme = selection;
+                    // A color-only change is paint state: do not invalidate Markdown projection,
+                    // editor list identity, source maps, or the search/index path.
+                    workspace.persist_app_settings();
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else if let Err(error) = save_settings(&self.settings) {
+            self.theme_status = Some(format!("Theme settings could not be saved: {error}"));
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_theme_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(original) = self.theme_preview_original.take() else {
+            return;
+        };
+        self.settings.theme = original;
+        theme::cancel_preview(cx);
+        self.theme_status = Some("Theme preview cancelled.".into());
+        cx.notify();
+    }
+
+    fn reload_themes(&mut self, cx: &mut Context<Self>) {
+        if self.theme_operation_in_flight {
+            return;
+        }
+        self.theme_operation_in_flight = true;
+        self.theme_status = Some("Reloading local theme files…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task = gpui::background_executor().spawn(async { theme::loader::load_registry() });
+            let bundle = task.await;
+            let diagnostic_count = bundle.diagnostics.len();
+            let _ = this.update(cx, move |settings, cx| {
+                theme::replace_registry(cx, bundle);
+                settings.theme_operation_in_flight = false;
+                settings.theme_status = Some(if diagnostic_count == 0 {
+                    "Themes reloaded.".into()
+                } else {
+                    format!("Themes reloaded with {diagnostic_count} diagnostic(s).")
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_local_theme(&mut self, cx: &mut Context<Self>) {
+        if self.theme_operation_in_flight {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(theme_prompt_options());
+        self.theme_operation_in_flight = true;
+        self.theme_status = Some("Choose an InkVault theme-family JSON file…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.theme_operation_in_flight = false;
+                    settings.theme_status = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let Some(selected) = paths.into_iter().next() else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.theme_operation_in_flight = false;
+                    settings.theme_status = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let task = gpui::background_executor()
+                .spawn(async move { theme::loader::install_theme_file(&selected) });
+            let result = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.theme_operation_in_flight = false;
+                match result {
+                    Ok((destination, bundle)) => {
+                        let diagnostic_count = bundle.diagnostics.len();
+                        theme::replace_registry(cx, bundle);
+                        settings.theme_status = Some(if diagnostic_count == 0 {
+                            format!("Installed {}.", destination.display())
+                        } else {
+                            format!(
+                                "Installed {} with {diagnostic_count} load diagnostic(s).",
+                                destination.display()
+                            )
+                        });
+                    }
+                    Err(error) => {
+                        settings.theme_status = Some(format!("Theme install failed: {error}"));
+                    }
+                }
                 cx.notify();
             });
         })
@@ -1150,6 +1353,281 @@ impl SettingsWindow {
             ))
     }
 
+    fn theme_mode_button(
+        &self,
+        mode: ThemeModePreference,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = self.settings.theme.mode == mode;
+        let mut button = div()
+            .id(SharedString::from(format!("settings-theme-mode-{mode:?}")))
+            .h(rems(32.0 / 16.0))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(if active { ACCENT } else { BORDER })
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .text_size(ui_text_px(&self.settings, 10.5))
+            .text_color(if active { ACCENT } else { TEXT_CHROME })
+            .on_click(cx.listener(move |this, _, _, cx| this.preview_theme_mode(mode, cx)));
+        if active {
+            button = button.bg(BG_SELECTED);
+        }
+        button.child(label)
+    }
+
+    fn theme_variant_card(
+        &self,
+        meta: theme::ThemeMeta,
+        active_name: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selected = match meta.appearance {
+            theme::ThemeAppearance::Light => self.settings.theme.light == meta.name,
+            theme::ThemeAppearance::Dark => self.settings.theme.dark == meta.name,
+        };
+        let active = active_name == meta.name;
+        let source_label = match &meta.source {
+            theme::ThemeSource::User(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or_else(|| "Local".to_owned(), |name| format!("Local · {name}")),
+            theme::ThemeSource::BuiltIn | theme::ThemeSource::Fallback => "Built-in".to_owned(),
+        };
+        let detail = match meta.author.as_deref() {
+            Some(author) => format!("{} · {author} · {source_label}", meta.family),
+            None => format!("{} · {source_label}", meta.family),
+        };
+        let name = meta.name.clone();
+        let appearance = meta.appearance;
+        let background = meta.background;
+        let accent = meta.accent;
+        let foreground = meta.foreground;
+        let mut card = div()
+            .id(SharedString::from(format!("settings-theme-{}", meta.name)))
+            .w_full()
+            .min_h(rems(54.0 / 16.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if selected { ACCENT } else { BORDER })
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .gap_3()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.preview_theme_variant(appearance, name.clone(), cx)
+            }));
+        if selected {
+            card = card.bg(BG_SELECTED);
+        }
+        card.child(
+            div()
+                .w(rems(50.0 / 16.0))
+                .h(rems(30.0 / 16.0))
+                .flex_none()
+                .rounded_sm()
+                .border_1()
+                .border_color(BORDER)
+                .overflow_hidden()
+                .flex()
+                .child(div().flex_1().h_full().bg(background))
+                .child(div().w(rems(10.0 / 16.0)).h_full().bg(accent))
+                .child(div().w(rems(10.0 / 16.0)).h_full().bg(foreground)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(rems(0.0 / 16.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(ui_text_px(&self.settings, 11.5))
+                        .text_color(if active { ACCENT } else { TEXT })
+                        .child(if active {
+                            format!("{} · active", meta.name)
+                        } else {
+                            meta.name
+                        }),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(ui_text_px(&self.settings, 9.5))
+                        .text_color(TEXT_MUTED)
+                        .child(detail),
+                ),
+        )
+    }
+
+    fn theme_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let themes = theme::available_themes(cx);
+        let active_name = theme::active_name(cx);
+        let diagnostics = theme::diagnostics(cx);
+        let theme_dir = theme::loader::theme_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "application config directory unavailable".into());
+
+        let mut light_list = div().w_full().flex().flex_col().gap_2();
+        let mut dark_list = div().w_full().flex().flex_col().gap_2();
+        for meta in themes {
+            let appearance = meta.appearance;
+            let card = self.theme_variant_card(meta, &active_name, cx);
+            match appearance {
+                theme::ThemeAppearance::Light => light_list = light_list.child(card),
+                theme::ThemeAppearance::Dark => dark_list = dark_list.child(card),
+            }
+        }
+
+        let mut actions = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Self::control_button(
+                &self.settings,
+                "settings-theme-install",
+                if self.theme_operation_in_flight {
+                    "Working…"
+                } else {
+                    "Install JSON…"
+                },
+                cx.listener(|this, _, _, cx| this.install_local_theme(cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                "settings-theme-reload",
+                "Reload themes",
+                cx.listener(|this, _, _, cx| this.reload_themes(cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                "settings-theme-reset",
+                "Reset defaults",
+                cx.listener(|this, _, _, cx| this.preview_default_theme(cx)),
+            ));
+        if self.theme_preview_original.is_some() {
+            actions = actions
+                .child(Self::control_button(
+                    &self.settings,
+                    "settings-theme-apply",
+                    "Apply",
+                    cx.listener(|this, _, _, cx| this.commit_theme_preview(cx)),
+                ))
+                .child(Self::control_button(
+                    &self.settings,
+                    "settings-theme-cancel",
+                    "Cancel",
+                    cx.listener(|this, _, _, cx| this.cancel_theme_preview(cx)),
+                ));
+        }
+
+        let mut content = div()
+            .w_full()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.settings, 12.5))
+                                    .text_color(TEXT)
+                                    .child("Color scheme"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.settings, 10.5))
+                                    .text_color(TEXT_MUTED)
+                                    .child(format!("Active now: {active_name}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(self.theme_mode_button(
+                                ThemeModePreference::System,
+                                "System",
+                                cx,
+                            ))
+                            .child(self.theme_mode_button(ThemeModePreference::Light, "Light", cx))
+                            .child(self.theme_mode_button(ThemeModePreference::Dark, "Dark", cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("Light theme"),
+            )
+            .child(light_list)
+            .child(
+                div()
+                    .pt_1()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("Dark theme"),
+            )
+            .child(dark_list)
+            .child(actions)
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 9.5))
+                    .text_color(TEXT_MUTED)
+                    .child(format!("Local themes: {theme_dir}")),
+            );
+        if let Some(status) = &self.theme_status {
+            content = content.child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_CHROME)
+                    .child(status.clone()),
+            );
+        }
+        if !diagnostics.is_empty() {
+            let first = diagnostics.first().cloned().unwrap_or_default();
+            content = content.child(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(WARNING)
+                    .px_3()
+                    .py_2()
+                    .text_size(ui_text_px(&self.settings, 9.5))
+                    .text_color(WARNING)
+                    .child(format!(
+                        "{} theme diagnostic(s). First: {first}",
+                        diagnostics.len()
+                    )),
+            );
+        }
+        content
+    }
+
     fn section_content(&self, cx: &mut Context<Self>) -> gpui::Div {
         let mut card = div()
             .w_full()
@@ -1186,19 +1664,7 @@ impl SettingsWindow {
             SettingsSection::Appearance => {
                 let zoom = format!("{}%", (self.settings.ui_zoom * 100.0).round() as u32);
                 card = card
-                    .child(
-                        Self::setting_row(
-                            &self.settings,
-                            "Theme",
-                            "InkVault currently ships the reference-matched dark theme.",
-                        )
-                        .child(
-                            div()
-                                .text_size(ui_text_px(&self.settings, 11.5))
-                                .text_color(TEXT_MUTED)
-                                .child("Dark"),
-                        ),
-                    )
+                    .child(self.theme_controls(cx))
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::setting_row(
@@ -1739,6 +2205,7 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::sync_color_tokens(cx);
         window.set_rem_size(px(BASE_REM_SIZE * self.settings.ui_zoom));
         window.set_window_title("InkVault Settings");
         let nav = div()
@@ -1998,6 +2465,7 @@ pub struct WorkspaceWindow {
     decorations_dirty_since: Option<Instant>,
     last_persisted_decorations: VaultDecorations,
     decorations_write_thread: Option<thread::JoinHandle<(VaultDecorations, Result<(), String>)>>,
+    _theme_appearance_subscription: gpui::Subscription,
 }
 
 impl WorkspaceWindow {
@@ -2023,6 +2491,9 @@ impl WorkspaceWindow {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
+        let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
+            theme::on_system_appearance(window.appearance(), cx);
+        });
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(EVENT_PUMP).await;
@@ -2154,6 +2625,7 @@ impl WorkspaceWindow {
             decorations_dirty_since: None,
             last_persisted_decorations,
             decorations_write_thread: None,
+            _theme_appearance_subscription: theme_appearance_subscription,
         };
         let restore_files = workspace
             .vault
@@ -8437,7 +8909,7 @@ impl WorkspaceWindow {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
                             )
-                            .child(icons::icon(icons::SETTINGS, 16.0, TEXT_MUTED)),
+                            .child(icons::icon(icons::SETTINGS, 16.0, ICON_MUTED)),
                     );
                 let git_callout = self.render_git_sidebar_callout(cx);
                 div()
@@ -8492,7 +8964,7 @@ impl WorkspaceWindow {
                 this.mark_session_dirty();
                 cx.notify();
             }))
-            .child(icons::icon(icons::SORT, 16.0, TEXT_MUTED))
+            .child(icons::icon(icons::SORT, 16.0, ICON_MUTED))
     }
 
     fn collapse_tree_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -8513,7 +8985,7 @@ impl WorkspaceWindow {
                 }
                 cx.notify();
             }))
-            .child(icons::icon(icons::COLLAPSE, 16.0, TEXT_MUTED))
+            .child(icons::icon(icons::COLLAPSE, 16.0, ICON_MUTED))
     }
 
     fn rail_search_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -8529,7 +9001,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, window, cx| this.activate_global_search(window, cx)))
-            .child(icons::icon(icons::SEARCH, 17.0, TEXT_MUTED))
+            .child(icons::icon(icons::SEARCH, 17.0, ICON_MUTED))
     }
 
     fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -8545,7 +9017,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
-            .child(icons::icon(icons::FOLDER, 17.0, TEXT_MUTED))
+            .child(icons::icon(icons::FOLDER, 17.0, ICON_MUTED))
     }
 
     fn rail_plugin_button(
@@ -8569,7 +9041,7 @@ impl WorkspaceWindow {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.run_plugin_command(plugin_id.clone(), command_id.clone(), cx);
             }))
-            .child(icons::icon(icons::PLAY, 17.0, TEXT_MUTED))
+            .child(icons::icon(icons::PLAY, 17.0, ICON_MUTED))
     }
 
     fn rail_new_note_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -8589,7 +9061,7 @@ impl WorkspaceWindow {
                 this.show_notice("Creating note…");
                 cx.notify();
             }))
-            .child(icons::icon(icons::EDIT, 17.0, TEXT_MUTED))
+            .child(icons::icon(icons::EDIT, 17.0, ICON_MUTED))
     }
 
     fn new_note_button(
@@ -8613,7 +9085,7 @@ impl WorkspaceWindow {
                 this.show_notice("Creating note…");
                 cx.notify();
             }))
-            .child(icons::icon(icons::EDIT, 16.0, TEXT_MUTED))
+            .child(icons::icon(icons::EDIT, 16.0, ICON_MUTED))
     }
 
     fn new_folder_button(
@@ -8637,7 +9109,7 @@ impl WorkspaceWindow {
                 this.show_notice("Creating folder…");
                 cx.notify();
             }))
-            .child(icons::icon(icons::FOLDER_PLUS, 16.0, TEXT_MUTED))
+            .child(icons::icon(icons::FOLDER_PLUS, 16.0, ICON_MUTED))
     }
 
     fn top_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -8653,7 +9125,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
-            .child(icons::icon(icons::FOLDER, 17.0, TEXT_MUTED))
+            .child(icons::icon(icons::FOLDER, 17.0, ICON_MUTED))
     }
 
     fn top_toggle_sidebar_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -8669,7 +9141,7 @@ impl WorkspaceWindow {
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-            .child(icons::icon(icons::PANEL_LEFT, 16.0, TEXT_MUTED))
+            .child(icons::icon(icons::PANEL_LEFT, 16.0, ICON_MUTED))
     }
 
     fn render_global_search(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -8786,7 +9258,7 @@ impl WorkspaceWindow {
                                 window.focus(&this.focus_handle);
                                 cx.notify();
                             }))
-                            .child(icons::icon(icons::ARROW_LEFT, 15.0, TEXT_MUTED)),
+                            .child(icons::icon(icons::ARROW_LEFT, 15.0, ICON_MUTED)),
                     )
                     .child(
                         div()
@@ -8938,7 +9410,7 @@ impl WorkspaceWindow {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.request_close_tab(tab_id, cx);
                     }))
-                    .child(icons::icon(icons::CLOSE, 13.5, TEXT_MUTED));
+                    .child(icons::icon(icons::CLOSE, 13.5, ICON_MUTED));
                 let tab = div()
                     .id(SharedString::from(format!("tab-{}", tab_id.0)))
                     .h_full()
@@ -8952,7 +9424,11 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .text_size(ui_text_px(&self.app.settings, 13.0))
                     .text_color(if active { TEXT } else { TEXT_MUTED })
-                    .bg(if active { BG_ROOT } else { BG_TAB_INACTIVE })
+                    .bg(if active {
+                        BG_TAB_ACTIVE
+                    } else {
+                        BG_TAB_INACTIVE
+                    })
                     .child(select)
                     .child(close);
                 tabs = tabs.child(tab);
@@ -8960,11 +9436,11 @@ impl WorkspaceWindow {
         }
 
         div()
-            .h(rems(48.0 / 16.0))
+            .h(rems(NORMAL_TOPBAR_HEIGHT / 16.0))
             .w_full()
             .flex_none()
             .window_control_area(WindowControlArea::Drag)
-            .bg(BG_TAB)
+            .bg(BG_TAB_BAR)
             .border_b_1()
             .border_color(BORDER)
             .flex()
@@ -8978,11 +9454,11 @@ impl WorkspaceWindow {
         // macOS titlebar still owns the traffic lights at y=16; this drag region prevents editor
         // content from sitting under them without retaining tabs/sidebar chrome.
         div()
-            .h(rems(36.0 / 16.0))
+            .h(rems(FOCUS_TITLEBAR_GUARD_HEIGHT / 16.0))
             .w_full()
             .flex_none()
             .window_control_area(WindowControlArea::Drag)
-            .bg(BG_ROOT)
+            .bg(BG_TAB_BAR)
     }
 
     fn render_editor_toolbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -9076,10 +9552,10 @@ impl WorkspaceWindow {
         // left Git/navigation controls may change width, but they no longer move the title.
         let side_lane = 230.0 * self.app.settings.ui_zoom;
         div()
-            .h(px(40.0 * self.app.settings.ui_zoom))
+            .h(px(EDITOR_TOOLBAR_HEIGHT * self.app.settings.ui_zoom))
             .w_full()
             .flex_none()
-            .bg(BG_ROOT)
+            .bg(BG_EDITOR)
             .border_b_1()
             .border_color(BORDER)
             .px_3()
@@ -9148,7 +9624,7 @@ impl WorkspaceWindow {
         controls = controls.child(
             div()
                 .id("git-history-toggle")
-                .size(rems(28.0 / 16.0))
+                .size(rems(EDITOR_TOOLBAR_CONTROL_SIZE / 16.0))
                 .rounded_sm()
                 .bg(if history_active { BG_SELECTED } else { BG_ROOT })
                 .cursor_pointer()
@@ -9243,7 +9719,7 @@ impl WorkspaceWindow {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.scroll_editor_to_top(cx);
             }))
-            .child(icons::icon(icons::ARROW_UP, 16.0, TEXT_CHROME))
+            .child(icons::icon(icons::ARROW_UP, 16.0, ICON))
     }
 
     fn render_editor_focus_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -9464,12 +9940,29 @@ impl WorkspaceWindow {
             None
         };
         let read_only = self.editor_is_read_only();
-        let editor_left = RAIL_WIDTH
-            + if self.app.sidebar_visible {
-                self.app.settings.sidebar_width
-            } else {
-                0.0
-            };
+        let editor_focus_active = self.editor_focus_mode_active();
+        let editor_left = if editor_focus_active {
+            0.0
+        } else {
+            RAIL_WIDTH
+                + if self.app.sidebar_visible {
+                    self.app.settings.sidebar_width
+                } else {
+                    0.0
+                }
+        };
+        // Keep this anchor derived from the same toolbar geometry as the Git button. In focus
+        // mode the editor starts at the window's left edge; in the normal workspace it starts
+        // after the activity rail and (when visible) the sidebar. The button itself follows the
+        // two 28px history controls inside the toolbar's 12px leading padding.
+        let git_button_left = editor_left
+            + EDITOR_TOOLBAR_HORIZONTAL_PADDING
+            + 2.0 * (EDITOR_TOOLBAR_CONTROL_SIZE + EDITOR_TOOLBAR_CONTROL_GAP);
+        let popup_top = if editor_focus_active {
+            FOCUS_TITLEBAR_GUARD_HEIGHT + EDITOR_TOOLBAR_HEIGHT + GIT_HISTORY_POPUP_GAP
+        } else {
+            NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_HEIGHT + GIT_HISTORY_POPUP_GAP
+        };
 
         let mut header_actions = div().flex().items_center().gap_1();
         if read_only {
@@ -9537,14 +10030,14 @@ impl WorkspaceWindow {
                     this.close_git_preview();
                     cx.notify();
                 }))
-                .child(icons::icon(icons::CLOSE, 13.0, TEXT_MUTED)),
+                .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED)),
         );
 
         div()
             .id("git-history-popup")
             .absolute()
-            .top(rems(92.0 / 16.0))
-            .left(rems((editor_left + 58.0) / 16.0))
+            .top(rems(popup_top / 16.0))
+            .left(rems(git_button_left / 16.0))
             .w(rems(390.0 / 16.0))
             .rounded_xl()
             .overflow_hidden()
@@ -9621,7 +10114,7 @@ impl WorkspaceWindow {
         let color = if enabled { TEXT_CHROME } else { TEXT_MUTED };
         let mut button = div()
             .id(id)
-            .size(rems(28.0 / 16.0))
+            .size(rems(EDITOR_TOOLBAR_CONTROL_SIZE / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
@@ -9831,7 +10324,7 @@ impl WorkspaceWindow {
             return div()
                 .flex_1()
                 .h_full()
-                .bg(BG_ROOT)
+                .bg(BG_EDITOR)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -10169,7 +10662,7 @@ impl WorkspaceWindow {
                 .mr(rems((SCROLLBAR_WIDTH + SCROLLBAR_INSET + 2.0) / 16.0))
                 .flex_none()
                 .overflow_hidden()
-                .bg(BG_ROOT)
+                .bg(BG_EDITOR)
                 .border_l_1()
                 .border_color(BORDER)
                 .when_some(minimap_snapshot, |panel, snapshot| {
@@ -10177,6 +10670,7 @@ impl WorkspaceWindow {
                         snapshot,
                         minimap_viewport_start,
                         minimap_viewport_end,
+                        theme::generation(cx),
                         minimap_texture_cache.clone(),
                     ))
                 })
@@ -10217,7 +10711,7 @@ impl WorkspaceWindow {
             .flex_1()
             .min_h(rems(0.0 / 16.0))
             .w_full()
-            .bg(BG_ROOT)
+            .bg(BG_EDITOR)
             .when(!editor_read_only, |body| body.cursor(CursorStyle::IBeam))
             .on_mouse_down(
                 MouseButton::Left,
@@ -10416,7 +10910,7 @@ impl WorkspaceWindow {
                         this.navigate_find_match(false);
                         cx.notify();
                     }))
-                    .child(icons::icon(icons::CHEVRON_UP, 14.0, TEXT_MUTED)),
+                    .child(icons::icon(icons::CHEVRON_UP, 14.0, ICON_MUTED)),
             )
             .child(
                 div()
@@ -10432,7 +10926,7 @@ impl WorkspaceWindow {
                         this.navigate_find_match(true);
                         cx.notify();
                     }))
-                    .child(icons::icon(icons::CHEVRON_DOWN, 14.0, TEXT_MUTED)),
+                    .child(icons::icon(icons::CHEVRON_DOWN, 14.0, ICON_MUTED)),
             )
             .child(
                 div()
@@ -10445,7 +10939,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .hover(|style| style.bg(BG_HOVER))
                     .on_click(cx.listener(|this, _, _, cx| this.close_find_in_file(cx)))
-                    .child(icons::icon(icons::CLOSE, 13.0, TEXT_MUTED)),
+                    .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED)),
             )
     }
 
@@ -10455,14 +10949,14 @@ impl WorkspaceWindow {
             .min_h(rems(62.0 / 16.0))
             .px_4()
             .py_2()
-            .bg(gpui::rgba(0x5a2630dd))
+            .bg(ERROR.with_alpha(0.26))
             .border_b_1()
-            .border_color(gpui::rgb(0x8f3a50))
+            .border_color(ERROR)
             .flex()
             .items_center()
             .gap_3()
             .text_size(ui_text_px(&self.app.settings, 13.0))
-            .text_color(gpui::rgb(0xffd5df))
+            .text_color(ERROR)
             .child(div().flex_1().child(CONFLICT_COPY))
             .child(
                 div()
@@ -11090,7 +11584,7 @@ impl WorkspaceWindow {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_vault_manager(window, cx)),
                     )
-                    .child(icons::icon(icons::FOLDER, 15.0, TEXT_MUTED))
+                    .child(icons::icon(icons::FOLDER, 15.0, ICON_MUTED))
                     .child("Управление хранилищем…"),
             )
     }
@@ -11300,7 +11794,7 @@ impl WorkspaceWindow {
                                         this.font_picker = None;
                                         cx.notify();
                                     }))
-                                    .child(icons::icon(icons::CLOSE, 14.0, TEXT_MUTED)),
+                                    .child(icons::icon(icons::CLOSE, 14.0, ICON_MUTED)),
                             ),
                     )
                     .child(rows)
@@ -11545,7 +12039,7 @@ impl WorkspaceWindow {
                             Self::settings_row(
                                 &self.app.settings,
                                 "Color scheme",
-                                "The current native dark theme is active. Light/system themes remain planned.",
+                                "Theme selection, live preview, local JSON install and reload are available in the standalone Settings window.",
                             )
                             .child(
                                 div()
@@ -11557,7 +12051,7 @@ impl WorkspaceWindow {
                                     .border_color(BORDER)
                                     .flex()
                                     .items_center()
-                                    .child("Dark"),
+                                    .child(theme::active_name(cx)),
                             ),
                         ),
                 );
@@ -12195,7 +12689,7 @@ impl WorkspaceWindow {
                     .gap_2()
                     .text_size(ui_text_px(&self.app.settings, 11.5))
                     .text_color(TEXT_MUTED)
-                    .child(icons::icon(icons::SEARCH, 15.0, TEXT_MUTED))
+                    .child(icons::icon(icons::SEARCH, 15.0, ICON_MUTED))
                     .child("Search settings…"),
             )
             .child(
@@ -12281,7 +12775,7 @@ impl WorkspaceWindow {
                                     .items_center()
                                     .justify_center()
                                     .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx)))
-                                    .child(icons::icon(icons::CLOSE, 15.0, TEXT_MUTED)),
+                                    .child(icons::icon(icons::CLOSE, 15.0, ICON_MUTED)),
                             ),
                     )
                     .child(
@@ -12928,6 +13422,7 @@ impl Focusable for WorkspaceWindow {
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::sync_color_tokens(cx);
         for image in self.inline_image_cache.borrow_mut().take_evicted_images() {
             let _ = window.drop_image(image);
         }
@@ -13209,7 +13704,7 @@ fn render_editor_block(
                                         position,
                                         size(px(1.0), caret_layout.line_height()),
                                     ),
-                                    TEXT,
+                                    TEXT.rgba(),
                                 ));
                             }
                         },
@@ -13418,7 +13913,7 @@ fn render_editor_block(
                                         position,
                                         size(px(1.0), caret_layout.line_height()),
                                     ),
-                                    TEXT,
+                                    TEXT.rgba(),
                                 ));
                             }
                         },
@@ -13461,7 +13956,7 @@ fn render_editor_block(
                                         position,
                                         size(px(1.0), caret_layout.line_height()),
                                     ),
-                                    TEXT,
+                                    TEXT.rgba(),
                                 ));
                             }
                         },

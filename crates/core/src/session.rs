@@ -30,6 +30,77 @@ pub enum MinimapMode {
     Always,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeModePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ThemeSelection {
+    pub mode: ThemeModePreference,
+    pub light: String,
+    pub dark: String,
+}
+
+impl Default for ThemeSelection {
+    fn default() -> Self {
+        Self {
+            mode: ThemeModePreference::System,
+            light: "InkVault Light".into(),
+            dark: "InkVault Classic Dark".into(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ThemeSelection {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Compat {
+            Legacy(String),
+            Current {
+                #[serde(default)]
+                mode: ThemeModePreference,
+                #[serde(default = "default_light_theme_name")]
+                light: String,
+                #[serde(default = "default_dark_theme_name")]
+                dark: String,
+            },
+        }
+
+        let selection = match Compat::deserialize(deserializer)? {
+            Compat::Legacy(value) => {
+                let mode = match value.trim().to_ascii_lowercase().as_str() {
+                    "light" => ThemeModePreference::Light,
+                    "dark" => ThemeModePreference::Dark,
+                    _ => ThemeModePreference::System,
+                };
+                Self {
+                    mode,
+                    ..Self::default()
+                }
+            }
+            Compat::Current { mode, light, dark } => Self { mode, light, dark },
+        };
+        Ok(selection)
+    }
+}
+
+fn default_light_theme_name() -> String {
+    ThemeSelection::default().light
+}
+
+fn default_dark_theme_name() -> String {
+    ThemeSelection::default().dark
+}
+
 impl MinimapMode {
     #[must_use]
     pub const fn next(self) -> Self {
@@ -54,7 +125,7 @@ impl MinimapMode {
 #[serde(default)]
 pub struct AppSettings {
     pub schema: u32,
-    pub theme: String,
+    pub theme: ThemeSelection,
     /// Editor font size. The serialized field name is retained for schema-1 compatibility.
     pub font_size: f32,
     pub ui_font_family: String,
@@ -80,7 +151,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             schema: 1,
-            theme: "dark".into(),
+            theme: ThemeSelection::default(),
             font_size: 16.0,
             ui_font_family: "Menlo".into(),
             tree_font_family: "Menlo".into(),
@@ -127,6 +198,13 @@ impl AppSettings {
         }
         if self.editor_font_family.trim().is_empty() {
             self.editor_font_family = "Menlo".into();
+        }
+
+        if self.theme.light.trim().is_empty() {
+            self.theme.light = ThemeSelection::default().light;
+        }
+        if self.theme.dark.trim().is_empty() {
+            self.theme.dark = ThemeSelection::default().dark;
         }
 
         let mut deduplicated = Vec::with_capacity(self.recent_vaults.len());
@@ -500,6 +578,24 @@ mod tests {
         assert_eq!(settings.minimap_mode, MinimapMode::Off);
         assert_eq!(settings.minimap_width, MINIMAP_DEFAULT_WIDTH);
         assert_eq!(settings.minimap_max_columns, 96);
+        assert_eq!(settings.theme.mode, ThemeModePreference::Dark);
+        assert_eq!(settings.theme.light, "InkVault Light");
+        assert_eq!(settings.theme.dark, "InkVault Classic Dark");
+    }
+
+    #[test]
+    fn current_theme_selection_round_trips_as_mode_plus_light_and_dark_names() {
+        let selection = ThemeSelection {
+            mode: ThemeModePreference::System,
+            light: "Aurora Day".into(),
+            dark: "Aurora Night".into(),
+        };
+        let json = serde_json::to_string(&selection).expect("serialize theme selection");
+        let decoded: ThemeSelection =
+            serde_json::from_str(&json).expect("deserialize theme selection");
+        assert_eq!(decoded, selection);
+        assert!(json.contains("Aurora Day"));
+        assert!(json.contains("Aurora Night"));
     }
 
     #[test]

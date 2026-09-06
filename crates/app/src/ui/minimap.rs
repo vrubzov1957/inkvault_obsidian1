@@ -4,7 +4,7 @@ use crate::{
         model::MINIMAP_VISUAL_ROW_PITCH_PX,
         rasterizer::{MinimapPalette, rasterize},
     },
-    ui::shell::{ACCENT, BG_ROOT, CODE, LINK, MINIMAP_CODE_BG, TEXT, TEXT_MUTED},
+    ui::shell::{ACCENT, BG_EDITOR, CODE, EDITOR_TEXT, LINK, MINIMAP_CODE_BG, TEXT_MUTED},
 };
 use gpui::{RenderImage, Rgba, canvas, fill, prelude::*, px, size};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -19,6 +19,7 @@ struct TextureSignature {
     height: u32,
     max_columns: u16,
     window_start_visual_row: u32,
+    theme_generation: u64,
 }
 
 #[derive(Default)]
@@ -48,6 +49,7 @@ pub fn render(
     snapshot: Arc<MinimapSnapshot>,
     viewport_start_row: f32,
     viewport_end_row: f32,
+    theme_generation: u64,
     texture_cache: Rc<RefCell<MinimapTextureCache>>,
 ) -> impl IntoElement {
     canvas(
@@ -78,6 +80,7 @@ pub fn render(
                 height,
                 max_columns: snapshot.max_columns,
                 window_start_visual_row,
+                theme_generation,
             };
 
             let image = {
@@ -123,7 +126,7 @@ pub fn render(
                         gpui::Point::new(bounds.origin.x, bounds.origin.y + px(top)),
                         size(bounds.size.width, px(viewport_height)),
                     ),
-                    gpui::rgba(0x49515d66),
+                    TEXT_MUTED.with_alpha(0.40),
                 )
                 .corner_radii(px(3.0)),
             );
@@ -167,9 +170,9 @@ fn palette() -> MinimapPalette {
     MinimapPalette {
         // The minimap is a miniature of the editor surface. Using BG_TAB here made fenced-code
         // BG_CODE literally indistinguishable because both tokens were 0x282c34.
-        background: bgra(BG_ROOT),
+        background: bgra(BG_EDITOR),
         code_background: bgra(MINIMAP_CODE_BG),
-        text: bgra(TEXT),
+        text: bgra(EDITOR_TEXT),
         link: bgra(LINK),
         code: bgra(CODE),
         accent: bgra(ACCENT),
@@ -177,7 +180,8 @@ fn palette() -> MinimapPalette {
     }
 }
 
-fn bgra(color: Rgba) -> [u8; 4] {
+fn bgra(color: impl Into<Rgba>) -> [u8; 4] {
+    let color = color.into();
     let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
     [
         channel(color.b),

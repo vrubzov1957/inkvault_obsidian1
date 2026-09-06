@@ -15,6 +15,7 @@ mod plugins;
 mod rich_clipboard;
 mod search_highlight;
 mod spotlight;
+mod theme;
 mod ui;
 
 use bootstrap::LaunchOptions;

@@ -29,3 +29,13 @@ pub fn plugin_prompt_options() -> PathPromptOptions {
         prompt: Some(SharedString::from("Install InkVault Plugin")),
     }
 }
+
+#[must_use]
+pub fn theme_prompt_options() -> PathPromptOptions {
+    PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(SharedString::from("Install InkVault Theme")),
+    }
+}

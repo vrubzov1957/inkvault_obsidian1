@@ -1,0 +1,437 @@
+use gpui::Rgba;
+use serde::Deserialize;
+use std::{collections::BTreeMap, path::PathBuf};
+
+use super::color::parse_hex_color;
+
+pub const DEFAULT_DARK_THEME: &str = "InkVault Classic Dark";
+pub const DEFAULT_LIGHT_THEME: &str = "InkVault Light";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeAppearance {
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ThemeFamilySpec {
+    #[serde(rename = "$schema", default)]
+    pub schema: Option<String>,
+    pub schema_version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub themes: Vec<ThemeSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ThemeSpec {
+    pub name: String,
+    pub appearance: ThemeAppearance,
+    #[serde(default)]
+    pub style: ThemeStyleRefinement,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(transparent)]
+pub struct ColorSpec(pub String);
+
+impl ColorSpec {
+    pub fn parse(&self) -> Result<Rgba, String> {
+        parse_hex_color(&self.0)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SyntaxStyleSpec {
+    pub color: Option<ColorSpec>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ThemeStyleRefinement {
+    #[serde(rename = "background")]
+    pub background: Option<ColorSpec>,
+    #[serde(rename = "surface.background")]
+    pub surface_background: Option<ColorSpec>,
+    #[serde(rename = "sidebar.background")]
+    pub sidebar_background: Option<ColorSpec>,
+    #[serde(rename = "tab_bar.background")]
+    pub tab_bar_background: Option<ColorSpec>,
+    #[serde(rename = "tab.active_background")]
+    pub tab_active_background: Option<ColorSpec>,
+    #[serde(rename = "tab.inactive_background")]
+    pub tab_inactive_background: Option<ColorSpec>,
+    #[serde(rename = "element.hover")]
+    pub element_hover: Option<ColorSpec>,
+    #[serde(rename = "element.selected")]
+    pub element_selected: Option<ColorSpec>,
+    #[serde(rename = "border")]
+    pub border: Option<ColorSpec>,
+    #[serde(rename = "text")]
+    pub text: Option<ColorSpec>,
+    #[serde(rename = "text.chrome")]
+    pub text_chrome: Option<ColorSpec>,
+    #[serde(rename = "text.muted")]
+    pub text_muted: Option<ColorSpec>,
+    #[serde(rename = "icon")]
+    pub icon: Option<ColorSpec>,
+    #[serde(rename = "icon.muted")]
+    pub icon_muted: Option<ColorSpec>,
+    #[serde(rename = "accent")]
+    pub accent: Option<ColorSpec>,
+    #[serde(rename = "link")]
+    pub link: Option<ColorSpec>,
+    #[serde(rename = "editor.background")]
+    pub editor_background: Option<ColorSpec>,
+    #[serde(rename = "editor.foreground")]
+    pub editor_foreground: Option<ColorSpec>,
+    #[serde(rename = "editor.code_block.background")]
+    pub editor_code_block_background: Option<ColorSpec>,
+    #[serde(rename = "minimap.code_block.background")]
+    pub minimap_code_block_background: Option<ColorSpec>,
+    #[serde(rename = "scrollbar.thumb")]
+    pub scrollbar_thumb: Option<ColorSpec>,
+    #[serde(rename = "search.match_background")]
+    pub search_match_background: Option<ColorSpec>,
+    #[serde(rename = "markdown.highlight_background")]
+    pub markdown_highlight_background: Option<ColorSpec>,
+    #[serde(rename = "warning")]
+    pub warning: Option<ColorSpec>,
+    #[serde(rename = "error")]
+    pub error: Option<ColorSpec>,
+    #[serde(rename = "success")]
+    pub success: Option<ColorSpec>,
+    #[serde(rename = "info")]
+    pub info: Option<ColorSpec>,
+    #[serde(default)]
+    pub syntax: BTreeMap<String, SyntaxStyleSpec>,
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+const fn rgba(hex: u32) -> Rgba {
+    Rgba {
+        r: ((hex >> 24) & 0xff) as f32 / 255.0,
+        g: ((hex >> 16) & 0xff) as f32 / 255.0,
+        b: ((hex >> 8) & 0xff) as f32 / 255.0,
+        a: (hex & 0xff) as f32 / 255.0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThemeColors {
+    pub background: Rgba,
+    pub surface_background: Rgba,
+    pub sidebar_background: Rgba,
+    pub tab_bar_background: Rgba,
+    pub tab_active_background: Rgba,
+    pub tab_inactive_background: Rgba,
+    pub element_hover: Rgba,
+    pub element_selected: Rgba,
+    pub editor_code_block_background: Rgba,
+    pub minimap_code_block_background: Rgba,
+    pub search_match_background: Rgba,
+    pub markdown_highlight_background: Rgba,
+    pub border: Rgba,
+    pub scrollbar_thumb: Rgba,
+    pub text: Rgba,
+    pub text_chrome: Rgba,
+    pub text_muted: Rgba,
+    pub icon: Rgba,
+    pub icon_muted: Rgba,
+    pub accent: Rgba,
+    pub link: Rgba,
+    pub warning: Rgba,
+    pub error: Rgba,
+    pub success: Rgba,
+    pub info: Rgba,
+    pub editor_background: Rgba,
+    pub editor_foreground: Rgba,
+    pub markdown_heading: Rgba,
+    pub markdown_strong: Rgba,
+    pub markdown_emphasis: Rgba,
+    pub markdown_link: Rgba,
+    pub markdown_code: Rgba,
+    pub markdown_blockquote: Rgba,
+    pub syntax_comment: Rgba,
+    pub syntax_keyword: Rgba,
+    pub syntax_string: Rgba,
+    pub syntax_number: Rgba,
+}
+
+impl ThemeColors {
+    #[must_use]
+    pub const fn classic_dark() -> Self {
+        Self {
+            background: rgba(0x1c2127ff),
+            surface_background: rgba(0x282c34ff),
+            sidebar_background: rgba(0x181c20ff),
+            tab_bar_background: rgba(0x282c34ff),
+            tab_active_background: rgba(0x1c2127ff),
+            tab_inactive_background: rgba(0x282c34ff),
+            element_hover: rgba(0x252a31ff),
+            element_selected: rgba(0x272b2fff),
+            editor_code_block_background: rgba(0x282c34ff),
+            minimap_code_block_background: rgba(0x343a44ff),
+            search_match_background: rgba(0x6f5d24ff),
+            markdown_highlight_background: rgba(0x5f5224cc),
+            border: rgba(0x35393fff),
+            scrollbar_thumb: rgba(0x70778099),
+            text: rgba(0xdadadaff),
+            text_chrome: rgba(0xbfc6cfff),
+            text_muted: rgba(0x9aa1aaff),
+            icon: rgba(0xbfc6cfff),
+            icon_muted: rgba(0x9aa1aaff),
+            accent: rgba(0xff82b2ff),
+            link: rgba(0x2f80f2ff),
+            warning: rgba(0xe5b567ff),
+            error: rgba(0xe06c75ff),
+            success: rgba(0x98c379ff),
+            info: rgba(0x61afefff),
+            editor_background: rgba(0x1c2127ff),
+            editor_foreground: rgba(0xdadadaff),
+            markdown_heading: rgba(0x2f80f2ff),
+            markdown_strong: rgba(0xff82b2ff),
+            markdown_emphasis: rgba(0xff82b2ff),
+            markdown_link: rgba(0x2f80f2ff),
+            markdown_code: rgba(0xd7dae0ff),
+            markdown_blockquote: rgba(0x9aa1aaff),
+            syntax_comment: rgba(0x7f8790ff),
+            syntax_keyword: rgba(0xc678ddff),
+            syntax_string: rgba(0x98c379ff),
+            syntax_number: rgba(0xd19a66ff),
+        }
+    }
+
+    #[must_use]
+    pub const fn light() -> Self {
+        Self {
+            background: rgba(0xfcfcfdff),
+            surface_background: rgba(0xf1f3f5ff),
+            sidebar_background: rgba(0xf4f5f7ff),
+            tab_bar_background: rgba(0xeceff2ff),
+            tab_active_background: rgba(0xfcfcfdff),
+            tab_inactive_background: rgba(0xeceff2ff),
+            element_hover: rgba(0xe9edf2ff),
+            element_selected: rgba(0xe1e6ecff),
+            editor_code_block_background: rgba(0xf1f3f5ff),
+            minimap_code_block_background: rgba(0xdde3eaff),
+            search_match_background: rgba(0xf2d96b99),
+            markdown_highlight_background: rgba(0xffe98acc),
+            border: rgba(0xd0d5ddff),
+            scrollbar_thumb: rgba(0x7b849080),
+            text: rgba(0x24292fff),
+            text_chrome: rgba(0x4c5561ff),
+            text_muted: rgba(0x69727cff),
+            icon: rgba(0x4c5561ff),
+            icon_muted: rgba(0x69727cff),
+            accent: rgba(0xb72c6dff),
+            link: rgba(0x0969daff),
+            warning: rgba(0x9a6700ff),
+            error: rgba(0xcf222eff),
+            success: rgba(0x1a7f37ff),
+            info: rgba(0x0969daff),
+            editor_background: rgba(0xfcfcfdff),
+            editor_foreground: rgba(0x24292fff),
+            markdown_heading: rgba(0x0969daff),
+            markdown_strong: rgba(0xb72c6dff),
+            markdown_emphasis: rgba(0x8250dfff),
+            markdown_link: rgba(0x0969daff),
+            markdown_code: rgba(0x3a4653ff),
+            markdown_blockquote: rgba(0x69727cff),
+            syntax_comment: rgba(0x69727cff),
+            syntax_keyword: rgba(0x8250dfff),
+            syntax_string: rgba(0x116329ff),
+            syntax_number: rgba(0x953800ff),
+        }
+    }
+
+    #[must_use]
+    pub fn contrast_warnings(self, theme_name: &str) -> Vec<String> {
+        let pairs = [
+            ("text/background", self.text, self.background),
+            ("text.muted/background", self.text_muted, self.background),
+            (
+                "editor.foreground/editor.background",
+                self.editor_foreground,
+                self.editor_background,
+            ),
+        ];
+        pairs
+            .into_iter()
+            .filter_map(|(label, foreground, background)| {
+                let ratio = contrast_ratio(foreground, background);
+                (ratio < 4.5).then(|| {
+                    format!(
+                        "theme {theme_name:?}: {label} contrast is {ratio:.2}:1 (recommended >= 4.5:1)"
+                    )
+                })
+            })
+            .collect()
+    }
+
+    pub fn apply_refinement(
+        &mut self,
+        style: &ThemeStyleRefinement,
+        theme_name: &str,
+        diagnostics: &mut Vec<String>,
+    ) -> Result<(), String> {
+        macro_rules! apply {
+            ($field:ident, $token:literal) => {
+                if let Some(spec) = &style.$field {
+                    self.$field = spec.parse().map_err(|error| {
+                        format!("theme {theme_name:?} token {}: {error}", $token)
+                    })?;
+                }
+            };
+        }
+
+        apply!(background, "background");
+        apply!(surface_background, "surface.background");
+        apply!(sidebar_background, "sidebar.background");
+        apply!(tab_bar_background, "tab_bar.background");
+        apply!(tab_active_background, "tab.active_background");
+        apply!(tab_inactive_background, "tab.inactive_background");
+        apply!(element_hover, "element.hover");
+        apply!(element_selected, "element.selected");
+        apply!(border, "border");
+        apply!(text, "text");
+        apply!(text_chrome, "text.chrome");
+        apply!(text_muted, "text.muted");
+        apply!(icon, "icon");
+        apply!(icon_muted, "icon.muted");
+        apply!(accent, "accent");
+        apply!(link, "link");
+        apply!(editor_background, "editor.background");
+        apply!(editor_foreground, "editor.foreground");
+        apply!(editor_code_block_background, "editor.code_block.background");
+        apply!(
+            minimap_code_block_background,
+            "minimap.code_block.background"
+        );
+        apply!(scrollbar_thumb, "scrollbar.thumb");
+        apply!(search_match_background, "search.match_background");
+        apply!(
+            markdown_highlight_background,
+            "markdown.highlight_background"
+        );
+        apply!(warning, "warning");
+        apply!(error, "error");
+        apply!(success, "success");
+        apply!(info, "info");
+
+        for key in style.unknown.keys() {
+            diagnostics.push(format!(
+                "theme {theme_name:?}: unknown color token {key:?} ignored"
+            ));
+        }
+
+        for (key, value) in &style.syntax {
+            if !value.unknown.is_empty() {
+                diagnostics.push(format!(
+                    "theme {theme_name:?} syntax {key:?}: unsupported style properties ignored"
+                ));
+            }
+            let Some(color) = &value.color else {
+                continue;
+            };
+            let color = color
+                .parse()
+                .map_err(|error| format!("theme {theme_name:?} syntax {key:?}: {error}"))?;
+            match key.as_str() {
+                "markdown.heading" => self.markdown_heading = color,
+                "markdown.strong" => self.markdown_strong = color,
+                "markdown.emphasis" => self.markdown_emphasis = color,
+                "markdown.link" | "markdown.link_url" => self.markdown_link = color,
+                "markdown.code" | "markdown.code_block" => self.markdown_code = color,
+                "markdown.blockquote" => self.markdown_blockquote = color,
+                "code.comment" => self.syntax_comment = color,
+                "code.keyword" => self.syntax_keyword = color,
+                "code.string" => self.syntax_string = color,
+                "code.number" => self.syntax_number = color,
+                _ => diagnostics.push(format!(
+                    "theme {theme_name:?}: unknown syntax token {key:?} ignored"
+                )),
+            }
+        }
+
+        // A theme may override the generic text role without separately spelling editor text.
+        if style.text.is_some() && style.editor_foreground.is_none() {
+            self.editor_foreground = self.text;
+        }
+        if style.text_chrome.is_some() && style.icon.is_none() {
+            self.icon = self.text_chrome;
+        }
+        if style.text_muted.is_some() && style.icon_muted.is_none() {
+            self.icon_muted = self.text_muted;
+        }
+        Ok(())
+    }
+}
+
+fn contrast_ratio(foreground: Rgba, background: Rgba) -> f32 {
+    let foreground = relative_luminance(foreground);
+    let background = relative_luminance(background);
+    let lighter = foreground.max(background);
+    let darker = foreground.min(background);
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+fn relative_luminance(color: Rgba) -> f32 {
+    fn linear(channel: f32) -> f32 {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThemeSource {
+    Fallback,
+    BuiltIn,
+    User(PathBuf),
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedTheme {
+    pub name: String,
+    pub family: String,
+    pub author: Option<String>,
+    pub appearance: ThemeAppearance,
+    pub colors: ThemeColors,
+    pub source: ThemeSource,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThemeMeta {
+    pub name: String,
+    pub family: String,
+    pub author: Option<String>,
+    pub appearance: ThemeAppearance,
+    pub source: ThemeSource,
+    pub background: Rgba,
+    pub accent: Rgba,
+    pub foreground: Rgba,
+}
+
+impl From<&ResolvedTheme> for ThemeMeta {
+    fn from(theme: &ResolvedTheme) -> Self {
+        Self {
+            name: theme.name.clone(),
+            family: theme.family.clone(),
+            author: theme.author.clone(),
+            appearance: theme.appearance,
+            source: theme.source.clone(),
+            background: theme.colors.background,
+            accent: theme.colors.accent,
+            foreground: theme.colors.text,
+        }
+    }
+}

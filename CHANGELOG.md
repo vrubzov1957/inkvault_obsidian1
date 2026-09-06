@@ -1,5 +1,14 @@
 # Changelog
 
+## Iteration 20 — native color themes and focus Git anchor
+
+- Added app-owned semantic color theming with versioned Theme Family JSON, bundled Classic/Aurora light+dark variants, live preview/Apply/Cancel, System/Light/Dark selection, local JSON installation/reload, diagnostics and safe built-in fallback.
+- Preserved the previous dark palette as both the emergency fallback and portable `InkVault Classic Dark` JSON variant; color-only switching leaves Markdown/source/index identity untouched and invalidates the minimap texture through theme generation.
+- Fixed Git-history popup anchoring in editor-focus mode by deriving the popup from the visible editor/toolbar geometry instead of hidden sidebar state.
+- Removed the stale lowercase `point` import warning in `ui/window.rs`.
+- Recorded ADR-0009 and synchronized the foundation handbook theme-setting contract.
+- Native compile follow-up: removed the unused public re-export of `DEFAULT_LIGHT_THEME` and made the three canvas caret `fill(...)` calls resolve the semantic `TEXT` token to `Rgba`, matching GPUI 0.2.2's `Into<Background>` contract.
+
 ## Iteration 19 — focus shell, minimap/scrollbar fidelity, labels and code syntax — 2026-09-06
 
 - Fixed the Iteration 18 test-only type inference regression in minimap rasterizer and consumed `WorkspaceBlockFocus::active()` so the reported dead-code warning is removed without an allow.

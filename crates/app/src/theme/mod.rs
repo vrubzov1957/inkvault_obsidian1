@@ -1,0 +1,372 @@
+mod color;
+pub mod loader;
+mod model;
+mod registry;
+
+use gpui::{App, Fill, Global, Hsla, Rgba, WindowAppearance};
+use inkvault_core::session::{AppSettings, ThemeModePreference, ThemeSelection};
+use std::{cell::Cell, sync::Arc};
+
+pub use model::{
+    DEFAULT_DARK_THEME, ResolvedTheme, ThemeAppearance, ThemeColors, ThemeMeta, ThemeSource,
+};
+use registry::ThemeRegistry;
+
+pub struct GlobalTheme {
+    registry: Arc<ThemeRegistry>,
+    selection: ThemeSelection,
+    preview_selection: Option<ThemeSelection>,
+    active: Arc<ResolvedTheme>,
+    system_appearance: ThemeAppearance,
+    generation: u64,
+    diagnostics: Arc<[String]>,
+}
+
+impl Global for GlobalTheme {}
+
+thread_local! {
+    static ACTIVE_COLORS: Cell<ThemeColors> = const { Cell::new(ThemeColors::classic_dark()) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeColorRole {
+    Background,
+    SidebarBackground,
+    RailBackground,
+    SurfaceBackground,
+    TabBarBackground,
+    TabActiveBackground,
+    TabInactiveBackground,
+    EditorBackground,
+    EditorForeground,
+    ElementSelected,
+    ElementHover,
+    CodeBlockBackground,
+    MinimapCodeBlockBackground,
+    SearchMatchBackground,
+    MarkdownHighlightBackground,
+    Border,
+    ScrollbarThumb,
+    Text,
+    TextChrome,
+    TextMuted,
+    Icon,
+    IconMuted,
+    Accent,
+    Link,
+    Warning,
+    Error,
+    MarkdownHeading,
+    MarkdownStrong,
+    MarkdownEmphasis,
+    MarkdownLink,
+    MarkdownCode,
+    MarkdownBlockquote,
+    SyntaxComment,
+    SyntaxKeyword,
+    SyntaxString,
+    SyntaxNumber,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeColorToken(pub ThemeColorRole);
+
+impl ThemeColorToken {
+    #[must_use]
+    pub fn rgba(self) -> Rgba {
+        current_colors().color(self.0)
+    }
+
+    #[must_use]
+    pub fn with_alpha(self, alpha: f32) -> Rgba {
+        let mut color = self.rgba();
+        color.a = alpha.clamp(0.0, 1.0);
+        color
+    }
+}
+
+impl From<ThemeColorToken> for Rgba {
+    fn from(value: ThemeColorToken) -> Self {
+        value.rgba()
+    }
+}
+
+impl From<ThemeColorToken> for Hsla {
+    fn from(value: ThemeColorToken) -> Self {
+        Hsla::from(value.rgba())
+    }
+}
+
+impl From<ThemeColorToken> for Fill {
+    fn from(value: ThemeColorToken) -> Self {
+        Hsla::from(value.rgba()).into()
+    }
+}
+
+impl ThemeColors {
+    #[must_use]
+    pub const fn color(self, role: ThemeColorRole) -> Rgba {
+        match role {
+            ThemeColorRole::Background => self.background,
+            ThemeColorRole::SidebarBackground | ThemeColorRole::RailBackground => {
+                self.sidebar_background
+            }
+            ThemeColorRole::SurfaceBackground => self.surface_background,
+            ThemeColorRole::TabBarBackground => self.tab_bar_background,
+            ThemeColorRole::TabActiveBackground => self.tab_active_background,
+            ThemeColorRole::TabInactiveBackground => self.tab_inactive_background,
+            ThemeColorRole::EditorBackground => self.editor_background,
+            ThemeColorRole::EditorForeground => self.editor_foreground,
+            ThemeColorRole::ElementSelected => self.element_selected,
+            ThemeColorRole::ElementHover => self.element_hover,
+            ThemeColorRole::CodeBlockBackground => self.editor_code_block_background,
+            ThemeColorRole::MinimapCodeBlockBackground => self.minimap_code_block_background,
+            ThemeColorRole::SearchMatchBackground => self.search_match_background,
+            ThemeColorRole::MarkdownHighlightBackground => self.markdown_highlight_background,
+            ThemeColorRole::Border => self.border,
+            ThemeColorRole::ScrollbarThumb => self.scrollbar_thumb,
+            ThemeColorRole::Text => self.text,
+            ThemeColorRole::TextChrome => self.text_chrome,
+            ThemeColorRole::TextMuted => self.text_muted,
+            ThemeColorRole::Icon => self.icon,
+            ThemeColorRole::IconMuted => self.icon_muted,
+            ThemeColorRole::Accent => self.accent,
+            ThemeColorRole::Link => self.link,
+            ThemeColorRole::Warning => self.warning,
+            ThemeColorRole::Error => self.error,
+            ThemeColorRole::MarkdownHeading => self.markdown_heading,
+            ThemeColorRole::MarkdownStrong => self.markdown_strong,
+            ThemeColorRole::MarkdownEmphasis => self.markdown_emphasis,
+            ThemeColorRole::MarkdownLink => self.markdown_link,
+            ThemeColorRole::MarkdownCode => self.markdown_code,
+            ThemeColorRole::MarkdownBlockquote => self.markdown_blockquote,
+            ThemeColorRole::SyntaxComment => self.syntax_comment,
+            ThemeColorRole::SyntaxKeyword => self.syntax_keyword,
+            ThemeColorRole::SyntaxString => self.syntax_string,
+            ThemeColorRole::SyntaxNumber => self.syntax_number,
+        }
+    }
+}
+
+pub fn initialize(cx: &mut App, settings: &AppSettings) {
+    let bundle = loader::load_registry();
+    let registry = Arc::new(bundle.registry);
+    let system_appearance = appearance_from_window(cx.window_appearance());
+    let active = registry.resolve_selection(&settings.theme, system_appearance);
+    let colors = active.colors;
+    cx.set_global(GlobalTheme {
+        registry,
+        selection: settings.theme.clone(),
+        preview_selection: None,
+        active,
+        system_appearance,
+        generation: 1,
+        diagnostics: bundle.diagnostics.into(),
+    });
+    set_current_colors(colors);
+}
+
+pub fn sync_color_tokens(cx: &App) {
+    if let Some(theme) = cx.try_global::<GlobalTheme>() {
+        set_current_colors(theme.active.colors);
+    }
+}
+
+#[must_use]
+pub fn generation(cx: &App) -> u64 {
+    cx.try_global::<GlobalTheme>()
+        .map_or(0, |theme| theme.generation)
+}
+
+#[must_use]
+pub fn active_name(cx: &App) -> String {
+    cx.try_global::<GlobalTheme>()
+        .map(|theme| theme.active.name.clone())
+        .unwrap_or_else(|| DEFAULT_DARK_THEME.to_owned())
+}
+
+#[must_use]
+pub fn available_themes(cx: &App) -> Vec<ThemeMeta> {
+    cx.try_global::<GlobalTheme>()
+        .map_or_else(Vec::new, |theme| theme.registry.list())
+}
+
+#[must_use]
+pub fn diagnostics(cx: &App) -> Arc<[String]> {
+    cx.try_global::<GlobalTheme>().map_or_else(
+        || Arc::<[String]>::from(Vec::<String>::new()),
+        |theme| theme.diagnostics.clone(),
+    )
+}
+
+pub fn preview_selection(cx: &mut App, selection: ThemeSelection) {
+    let colors = {
+        let global = cx.global_mut::<GlobalTheme>();
+        let active = global
+            .registry
+            .resolve_selection(&selection, global.system_appearance);
+        global.preview_selection = Some(selection);
+        update_active(global, active)
+    };
+    if let Some(colors) = colors {
+        set_current_colors(colors);
+        cx.refresh_windows();
+    }
+}
+
+pub fn commit_selection(cx: &mut App, selection: ThemeSelection) {
+    let colors = {
+        let global = cx.global_mut::<GlobalTheme>();
+        let active = global
+            .registry
+            .resolve_selection(&selection, global.system_appearance);
+        global.selection = selection;
+        global.preview_selection = None;
+        update_active(global, active)
+    };
+    if let Some(colors) = colors {
+        set_current_colors(colors);
+        cx.refresh_windows();
+    }
+}
+
+pub fn cancel_preview(cx: &mut App) {
+    let colors = {
+        let global = cx.global_mut::<GlobalTheme>();
+        global.preview_selection = None;
+        let active = global
+            .registry
+            .resolve_selection(&global.selection, global.system_appearance);
+        update_active(global, active)
+    };
+    if let Some(colors) = colors {
+        set_current_colors(colors);
+        cx.refresh_windows();
+    }
+}
+
+pub fn replace_registry(cx: &mut App, bundle: loader::ThemeLoadBundle) {
+    let colors = {
+        let global = cx.global_mut::<GlobalTheme>();
+        global.registry = Arc::new(bundle.registry);
+        global.diagnostics = bundle.diagnostics.into();
+        let effective = global
+            .preview_selection
+            .as_ref()
+            .unwrap_or(&global.selection)
+            .clone();
+        let active = global
+            .registry
+            .resolve_selection(&effective, global.system_appearance);
+        update_active(global, active)
+    };
+    if let Some(colors) = colors {
+        set_current_colors(colors);
+    }
+    cx.refresh_windows();
+}
+
+pub fn on_system_appearance(appearance: WindowAppearance, cx: &mut App) {
+    let appearance = appearance_from_window(appearance);
+    if cx.try_global::<GlobalTheme>().is_none() {
+        return;
+    }
+    let colors = {
+        let global = cx.global_mut::<GlobalTheme>();
+        if global.system_appearance == appearance {
+            return;
+        }
+        global.system_appearance = appearance;
+        let effective = global
+            .preview_selection
+            .as_ref()
+            .unwrap_or(&global.selection)
+            .clone();
+        if effective.mode != ThemeModePreference::System {
+            return;
+        }
+        let active = global.registry.resolve_selection(&effective, appearance);
+        update_active(global, active)
+    };
+    if let Some(colors) = colors {
+        set_current_colors(colors);
+        cx.refresh_windows();
+    }
+}
+
+fn update_active(global: &mut GlobalTheme, active: Arc<ResolvedTheme>) -> Option<ThemeColors> {
+    if global.active.name == active.name && global.active.colors == active.colors {
+        return None;
+    }
+    global.active = active;
+    global.generation = global.generation.wrapping_add(1).max(1);
+    Some(global.active.colors)
+}
+
+#[must_use]
+pub const fn appearance_from_window(appearance: WindowAppearance) -> ThemeAppearance {
+    match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeAppearance::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeAppearance::Dark,
+    }
+}
+
+fn current_colors() -> ThemeColors {
+    ACTIVE_COLORS.with(Cell::get)
+}
+
+fn set_current_colors(colors: ThemeColors) {
+    ACTIVE_COLORS.with(|current| current.set(colors));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ThemeColorRole, ThemeColors};
+
+    #[test]
+    fn semantic_roles_have_built_in_light_and_dark_values() {
+        let roles = [
+            ThemeColorRole::Background,
+            ThemeColorRole::SidebarBackground,
+            ThemeColorRole::SurfaceBackground,
+            ThemeColorRole::TabBarBackground,
+            ThemeColorRole::TabActiveBackground,
+            ThemeColorRole::TabInactiveBackground,
+            ThemeColorRole::EditorBackground,
+            ThemeColorRole::EditorForeground,
+            ThemeColorRole::ElementSelected,
+            ThemeColorRole::ElementHover,
+            ThemeColorRole::CodeBlockBackground,
+            ThemeColorRole::MinimapCodeBlockBackground,
+            ThemeColorRole::SearchMatchBackground,
+            ThemeColorRole::MarkdownHighlightBackground,
+            ThemeColorRole::Border,
+            ThemeColorRole::ScrollbarThumb,
+            ThemeColorRole::Text,
+            ThemeColorRole::TextChrome,
+            ThemeColorRole::TextMuted,
+            ThemeColorRole::Icon,
+            ThemeColorRole::IconMuted,
+            ThemeColorRole::Accent,
+            ThemeColorRole::Link,
+            ThemeColorRole::Warning,
+            ThemeColorRole::Error,
+            ThemeColorRole::MarkdownHeading,
+            ThemeColorRole::MarkdownStrong,
+            ThemeColorRole::MarkdownEmphasis,
+            ThemeColorRole::MarkdownLink,
+            ThemeColorRole::MarkdownCode,
+            ThemeColorRole::MarkdownBlockquote,
+            ThemeColorRole::SyntaxComment,
+            ThemeColorRole::SyntaxKeyword,
+            ThemeColorRole::SyntaxString,
+            ThemeColorRole::SyntaxNumber,
+        ];
+        for role in roles {
+            let dark = ThemeColors::classic_dark().color(role);
+            let light = ThemeColors::light().color(role);
+            assert!(dark.a > 0.0);
+            assert!(light.a > 0.0);
+        }
+    }
+}

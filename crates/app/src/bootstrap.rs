@@ -1,5 +1,6 @@
 use crate::{
     models::AppModel,
+    theme,
     ui::{LandingWindow, SettingsWindow, WorkspaceWindow},
 };
 use gpui::{
@@ -51,6 +52,7 @@ pub struct WorkspaceInit {
 
 pub fn launch(cx: &mut App, options: LaunchOptions) {
     let settings = load_settings();
+    theme::initialize(cx, &settings);
     let path = options
         .vault_path
         .clone()
@@ -72,7 +74,7 @@ pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
     let _ = cx.open_window(
         window_options(bounds, size(px(900.0), px(580.0))),
-        move |_, cx| cx.new(|_| LandingWindow::new(settings, diagnostics)),
+        move |window, cx| cx.new(|_| LandingWindow::new(settings, diagnostics, window)),
     );
 }
 
@@ -85,8 +87,10 @@ pub fn open_vault_manager(
     let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
     let _ = cx.open_window(
         window_options(bounds, size(px(900.0), px(580.0))),
-        move |_, cx| {
-            cx.new(|_| LandingWindow::for_vault_manager(settings, diagnostics, target_workspace))
+        move |window, cx| {
+            cx.new(|_| {
+                LandingWindow::for_vault_manager(settings, diagnostics, target_workspace, window)
+            })
         },
     );
 }
@@ -106,7 +110,25 @@ pub fn open_settings_window(
     let zoom = settings.ui_zoom;
     let _ = cx.open_window(options, move |window, cx| {
         window.set_rem_size(px(16.0 * zoom));
-        cx.new(|_| SettingsWindow::new(settings, tree_sort, available_fonts, target_workspace))
+        let settings_view = cx.new(|_| {
+            SettingsWindow::new(
+                settings,
+                tree_sort,
+                available_fonts,
+                target_workspace,
+                window,
+            )
+        });
+        let weak_settings = settings_view.downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            weak_settings
+                .update(cx, |settings, cx| {
+                    settings.cancel_theme_preview(cx);
+                    true
+                })
+                .unwrap_or(true)
+        });
+        settings_view
     });
 }
 
@@ -179,6 +201,8 @@ fn open_landing_with_error(settings: AppSettings, diagnostics: bool, error: Stri
     let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
     let _ = cx.open_window(
         window_options(bounds, size(px(900.0), px(580.0))),
-        move |_, cx| cx.new(|_| LandingWindow::with_error(settings, diagnostics, error)),
+        move |window, cx| {
+            cx.new(|_| LandingWindow::with_error(settings, diagnostics, error, window))
+        },
     );
 }

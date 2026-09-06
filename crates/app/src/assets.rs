@@ -29,12 +29,24 @@ impl AssetSource for Assets {
             "icons/play.svg" => Some(include_bytes!("../assets/icons/play.svg")),
             "icons/focus-expand.svg" => Some(include_bytes!("../assets/icons/focus-expand.svg")),
             "icons/InkVault.png" => Some(include_bytes!("../assets/icons/InkVault.png")),
+            "themes/inkvault-classic.json" => {
+                Some(include_bytes!("../assets/themes/inkvault-classic.json"))
+            }
+            "themes/inkvault-aurora.json" => {
+                Some(include_bytes!("../assets/themes/inkvault-aurora.json"))
+            }
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
     }
 
-    fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        if matches!(path, "themes" | "themes/") {
+            return Ok(vec![
+                "themes/inkvault-classic.json".into(),
+                "themes/inkvault-aurora.json".into(),
+            ]);
+        }
         Ok(Vec::new())
     }
 }

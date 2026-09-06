@@ -1,4 +1,4 @@
-use gpui::{Rgba, Svg, prelude::*, rems, svg};
+use gpui::{Hsla, Svg, prelude::*, rems, svg};
 
 pub const SEARCH: &str = "icons/search.svg";
 pub const FOLDER: &str = "icons/folder.svg";
@@ -21,6 +21,6 @@ pub const BOOK_OPEN: &str = "icons/book-open.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
 
 #[must_use]
-pub fn icon(path: &'static str, size: f32, color: Rgba) -> Svg {
+pub fn icon(path: &'static str, size: f32, color: impl Into<Hsla>) -> Svg {
     svg().size(rems(size / 16.0)).path(path).text_color(color)
 }

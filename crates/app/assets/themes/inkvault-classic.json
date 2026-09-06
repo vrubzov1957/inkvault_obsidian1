@@ -1,0 +1,138 @@
+{
+  "$schema": "inkvault://schemas/themes/v1",
+  "schema_version": 1,
+  "name": "InkVault Classic",
+  "author": "InkVault",
+  "themes": [
+    {
+      "name": "InkVault Classic Dark",
+      "appearance": "dark",
+      "style": {
+        "background": "#1C2127FF",
+        "surface.background": "#282C34FF",
+        "sidebar.background": "#181C20FF",
+        "tab_bar.background": "#282C34FF",
+        "tab.active_background": "#1C2127FF",
+        "tab.inactive_background": "#282C34FF",
+        "element.hover": "#252A31FF",
+        "element.selected": "#272B2FFF",
+        "border": "#35393FFF",
+        "text": "#DADADAFF",
+        "text.chrome": "#BFC6CFFF",
+        "text.muted": "#9AA1AAFF",
+        "icon": "#BFC6CFFF",
+        "icon.muted": "#9AA1AAFF",
+        "accent": "#FF82B2FF",
+        "link": "#2F80F2FF",
+        "editor.background": "#1C2127FF",
+        "editor.foreground": "#DADADAFF",
+        "editor.code_block.background": "#282C34FF",
+        "minimap.code_block.background": "#343A44FF",
+        "scrollbar.thumb": "#70778099",
+        "search.match_background": "#6F5D24FF",
+        "markdown.highlight_background": "#5F5224CC",
+        "warning": "#E5B567FF",
+        "error": "#E06C75FF",
+        "success": "#98C379FF",
+        "info": "#61AFEFFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#2F80F2FF"
+          },
+          "markdown.strong": {
+            "color": "#FF82B2FF"
+          },
+          "markdown.emphasis": {
+            "color": "#FF82B2FF"
+          },
+          "markdown.link": {
+            "color": "#2F80F2FF"
+          },
+          "markdown.code": {
+            "color": "#D7DAE0FF"
+          },
+          "markdown.blockquote": {
+            "color": "#9AA1AAFF"
+          },
+          "code.comment": {
+            "color": "#7F8790FF"
+          },
+          "code.keyword": {
+            "color": "#C678DDFF"
+          },
+          "code.string": {
+            "color": "#98C379FF"
+          },
+          "code.number": {
+            "color": "#D19A66FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "InkVault Light",
+      "appearance": "light",
+      "style": {
+        "background": "#FCFCFDFF",
+        "surface.background": "#F1F3F5FF",
+        "sidebar.background": "#F4F5F7FF",
+        "tab_bar.background": "#ECEFF2FF",
+        "tab.active_background": "#FCFCFDFF",
+        "tab.inactive_background": "#ECEFF2FF",
+        "element.hover": "#E9EDF2FF",
+        "element.selected": "#E1E6ECFF",
+        "border": "#D0D5DDFF",
+        "text": "#24292FFF",
+        "text.chrome": "#4C5561FF",
+        "text.muted": "#69727CFF",
+        "icon": "#4C5561FF",
+        "icon.muted": "#69727CFF",
+        "accent": "#B72C6DFF",
+        "link": "#0969DAFF",
+        "editor.background": "#FCFCFDFF",
+        "editor.foreground": "#24292FFF",
+        "editor.code_block.background": "#F1F3F5FF",
+        "minimap.code_block.background": "#DDE3EAFF",
+        "scrollbar.thumb": "#7B849080",
+        "search.match_background": "#F2D96B99",
+        "markdown.highlight_background": "#FFE98ACC",
+        "warning": "#9A6700FF",
+        "error": "#CF222EFF",
+        "success": "#1A7F37FF",
+        "info": "#0969DAFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#0969DAFF"
+          },
+          "markdown.strong": {
+            "color": "#B72C6DFF"
+          },
+          "markdown.emphasis": {
+            "color": "#8250DFFF"
+          },
+          "markdown.link": {
+            "color": "#0969DAFF"
+          },
+          "markdown.code": {
+            "color": "#3A4653FF"
+          },
+          "markdown.blockquote": {
+            "color": "#69727CFF"
+          },
+          "code.comment": {
+            "color": "#69727CFF"
+          },
+          "code.keyword": {
+            "color": "#8250DFFF"
+          },
+          "code.string": {
+            "color": "#116329FF"
+          },
+          "code.number": {
+            "color": "#953800FF"
+          }
+        }
+      }
+    }
+  ]
+}
