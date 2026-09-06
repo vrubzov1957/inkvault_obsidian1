@@ -11,3 +11,5 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0006: Experimental local DocumentTransform plugin runtime](0006-experimental-document-transform-plugin-runtime.md)
 - [ADR-0007: Transient workspace block focus mode](0007-transient-workspace-block-focus-mode.md)
 - [ADR-0008: Vault UI decorations live outside the vault](0008-vault-ui-decorations-live-outside-the-vault.md)
+- [ADR-0009: App-owned native JSON color theme registry](0009-native-json-color-theme-registry.md)
+- [ADR-0010: Managed external-file workspace for system-opened text files](0010-managed-external-file-workspace.md)

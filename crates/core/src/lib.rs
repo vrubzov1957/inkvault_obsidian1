@@ -1,6 +1,7 @@
 pub mod display_map;
 pub mod document;
 pub mod errors;
+pub mod external_workspace;
 pub mod ids;
 pub mod links;
 pub mod markdown;

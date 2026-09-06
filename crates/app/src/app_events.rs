@@ -1,6 +1,7 @@
 use inkvault_core::{
     DocumentId, FileId, VaultRelativePath,
     document::DecodedText,
+    external_workspace::ExternalEntry,
     save::ContentFingerprint,
     vault::{VaultDelta, VaultTreeSnapshot},
 };
@@ -28,6 +29,9 @@ pub enum AppEvent {
         relative_path: VaultRelativePath,
         open_note: bool,
         display_name: String,
+    },
+    ExternalWorkspaceEntryCreated {
+        entry: ExternalEntry,
     },
     ExternalObserved {
         document_id: DocumentId,
@@ -57,6 +61,11 @@ pub enum AppEvent {
     },
     OperationSucceeded {
         message: String,
+    },
+    ExternalExportFinished {
+        relative_path: VaultRelativePath,
+        original_path: PathBuf,
+        result: Result<ExternalEntry, String>,
     },
     ItemsTrashed {
         file_ids: Vec<FileId>,

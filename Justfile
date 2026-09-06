@@ -61,7 +61,23 @@ fixture:
     cargo run -p inkvault-core --release --locked --example generate_benchmark -- fixtures/benchmark-vault
 
 package-macos:
-    MACOSX_DEPLOYMENT_TARGET=15.0 cargo packager --release
+    test "$(uname -s)" = "Darwin" || { echo "package-macos must run on macOS" >&2; exit 1; }
+    MACOSX_DEPLOYMENT_TARGET=15.0 cargo packager --config packager.json --release
+    app="$(find target/packages -maxdepth 2 -type d -name '*.app' -print -quit)"; test -n "$app"; bash ./scripts/run-python.sh ./scripts/package_portable.py --platform macos --app "$app"
+    for dmg in target/packages/*.dmg; do test -f "$dmg" || continue; shasum -a 256 "$dmg" > "$dmg.sha256"; done
+
+package-linux:
+    test "$(uname -s)" = "Linux" || { echo "package-linux must run on Linux" >&2; exit 1; }
+    cargo build -p inkvault-app --release --locked
+    bash ./scripts/run-python.sh ./scripts/package_portable.py --platform linux --binary target/release/inkvault
+
+package-windows:
+    cargo build -p inkvault-app --release --locked
+    test -f target/release/inkvault.exe || { echo "package-windows requires a Windows host/target producing inkvault.exe" >&2; exit 1; }
+    bash ./scripts/run-python.sh ./scripts/package_portable.py --platform windows --binary target/release/inkvault.exe
+
+package-current:
+    case "$(uname -s)" in Darwin) just package-macos ;; Linux) just package-linux ;; MINGW*|MSYS*|CYGWIN*) just package-windows ;; *) echo "Unsupported host: $(uname -s)" >&2; exit 1 ;; esac
 
 release-check:
     just check
@@ -74,6 +90,12 @@ plugin-sdk-test:
 
 plugin-sample-test:
     just --justfile plugins/markdown-cleanup/Justfile test
+
+plugin-sample-preflight:
+    just --justfile plugins/markdown-cleanup/Justfile preflight
+
+plugin-sample-setup:
+    just --justfile plugins/markdown-cleanup/Justfile setup
 
 plugin-sample-build:
     just --justfile plugins/markdown-cleanup/Justfile build

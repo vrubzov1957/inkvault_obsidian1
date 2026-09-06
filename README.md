@@ -15,6 +15,7 @@ The first reference plugin is `plugins/markdown-cleanup`. Its runtime-independen
 - navigation-flow tabs with per-flow Back/Forward stacks and explicit context-menu **Open in New Tab**;
 - tree context operations for New Note/New Folder/Rename/Move/Move to Trash/Reveal;
 - source-preserving Markdown Live Preview with semantic active-line styling, caret/selection, fenced-code treatment and inactive typographic unordered-list bullets;
+- Obsidian-style virtual filename title above the Markdown source; new notes focus the title immediately and header renames are capped at 32 Unicode characters with a visible truncation notice;
 - smart Markdown list Enter handling, Tab/Shift+Tab indentation, plus Cmd/Ctrl formatting actions for bold, italic, strikethrough, inline code and heading levels 1–3;
 - 500 ms autosave with expected-base fingerprint checks, durable tab-close flush and explicit conflict states;
 - identity-preserving app-known rename/move reconcile for files and folder descendants;
@@ -23,12 +24,14 @@ The first reference plugin is `plugins/markdown-cleanup`. Its runtime-independen
 - filesystem watcher/reconcile model;
 - Nucleo filename Quick Open;
 - SQLite FTS5 `unicode61` + BM25 background indexing, two-line global-search results/current-source jump, and coalesced active-note yellow match highlighting;
+- Spotlight **Search current file** scope entered with Tab/Enter: typing only highlights matches in the current note and never navigates between them;
 - versioned settings/session persistence including recent vaults, sidebar width/visibility, status-bar preference and the last visited Settings category;
 - vault-root Git MVP with explicit initialization, async file/path/revision-scoped status, durable-save-gated file-only commit, bounded history popup, dated read-only preview and non-committing restore;
 - persisted global reading mode plus an asynchronous bounded Canvas/quad minimap with Off/Auto/Always and width settings;
 - experimental local WASM Component plugins with Settings install/enable/disable/remove, bounded serial execution, host preview/apply and activity-rail commands;
 - a tiny Rust `DocumentTransform` SDK plus the buildable `plugins/markdown-cleanup` reference plugin;
-- diagnostics, CI and macOS packaging/release recipes.
+- system-opened UTF-8 text files through a selectable app-managed **Temporary files** workspace with 64 MiB/binary guards, opaque durable Markdown mirrors, move-safe external-path metadata, unsourced debounced autosave/Save As and outward-save fingerprint conflicts; package-level `.md`/`.markdown` association is intentionally deferred until repeated native open events are routed safely;
+- diagnostics, manual-only cross-platform CI/package workflows, portable archives, and macOS `.app`/DMG packaging/release recipes.
 
 ## Start
 
@@ -73,6 +76,8 @@ cargo build -p inkvault-app --locked
 `source-audit.sh` is deliberately only a source/package consistency check. It does not prove that Rust compiles or that GUI/runtime gates pass.
 
 See `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` for architectural authority, `docs/architecture/inkvault-foundation-research-v2.md` for supporting research, `docs/architecture/inkvault-git-integration-research-v1.md` for the Git integration design and safety contract, `docs/architecture/inkvault-minimap-research-v1.md` for the VS Code-like minimap research/implementation plan, and `docs/build/verification.md` for the current gate/check status.
+
+For packaging and checksum-verified portable GitHub installation, see `docs/release/cross-platform-packaging.md`. Opening one or more regular file paths on the command line uses the managed external-file workspace from ADR-0010; opening a directory keeps the ordinary vault flow.
 
 ## Safety model
 

@@ -6,6 +6,7 @@ use inkvault_search_index::SearchHit;
 pub enum SpotlightScopeKind {
     File,
     Folder,
+    CurrentFile,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +26,15 @@ impl SpotlightScope {
                 PathItemKind::Markdown => SpotlightScopeKind::File,
                 PathItemKind::Folder => SpotlightScopeKind::Folder,
             },
+        }
+    }
+
+    #[must_use]
+    pub fn current_file(relative_path: String, display_name: String) -> Self {
+        Self {
+            relative_path,
+            display_name,
+            kind: SpotlightScopeKind::CurrentFile,
         }
     }
 }

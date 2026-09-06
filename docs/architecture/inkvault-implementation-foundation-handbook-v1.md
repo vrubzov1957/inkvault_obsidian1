@@ -3868,6 +3868,21 @@ Bundled font bytes are application resources only: they never become vault data 
 
 ---
 
+## 35.3. Iteration 23 inline-title, focused search, packaging and external-file amendment
+
+This amendment records four bounded extensions without changing the ordinary-vault authority model:
+
+- the editor may render an editable filename title above Markdown content, but that title is UI-only. It must not enter source bytes, `DisplayMap`, Markdown line identity, undo history, plugin input or search offsets. Header edits reuse the same collision-safe file-operation path as tree rename;
+- Spotlight may own a `CurrentFile` scope whose only effect is revision-guarded yellow match highlighting in the active document. It reuses the existing highlight worker and exposes no selectable match rows, so Enter cannot become a hidden navigation command;
+- package/release automation may produce portable per-platform archives and `.md`/`.markdown` editor associations. During the current validation phase every repository workflow remains manual-only. Cargo Packager configuration must be selected explicitly rather than relying on working-directory autodetection;
+- ADR-0010 is authoritative for files opened by the operating system outside a normal vault. Such files use one app-managed **Temporary files** workspace with opaque durable Markdown mirrors plus a small schema-2 relationship manifest. The workspace is directly available from Vault selection but is never `last_vault`/`recent_vaults`. Mirror identity is a stable `entry_id`/opaque filename independent of its current folder, so mirrors may be moved into nested folders while reconcile updates the mutable cache path and startup can repair it by unique mirror filename. New unsourced mirrors autosave locally and derive their visible name from content; Cmd+S opens Save As to attach the first external source. Autosave may update only the mirror; writing an attached external source requires explicit Save plus a current-external fingerprint check. Ordinary mirror rename/trash remains identity-managed, and history removal without an explicit discard flow is safe only for synchronized entries. The safe slice accepts only regular UTF-8 text without NUL bytes and applies a 64 MiB per-file guard on both import and outward export.
+
+The external-file workspace is a compatibility shell around the existing document/save architecture, not a second editor or a relaxation of ordinary-vault data ownership.
+
+Editing presentation is source-oriented: all textual rows, including Markdown headings and fenced code, use one editor font size, line height and per-row vertical spacing. Heading color/weight may still differ. Heading/code presentation sizes and larger vertical spacing belong only to Reading mode. The physical source-line gutter is viewport-anchored at the editor's visible left edge (adjacent to the file tree when present, window edge in focus mode) and uses a thin horizontal row separator; it must not move back beside the centered readable text column.
+
+---
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`

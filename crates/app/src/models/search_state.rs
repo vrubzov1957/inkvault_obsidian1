@@ -55,13 +55,19 @@ pub struct SearchState {
 impl SearchState {
     #[must_use]
     pub fn spotlight_len(&self) -> usize {
+        if self.spotlight_scope.as_ref().is_some_and(|scope| {
+            scope.kind == crate::spotlight::model::SpotlightScopeKind::CurrentFile
+        }) {
+            return 0;
+        }
         if self.spotlight_scope.is_some() {
             return self.spotlight_content.len();
         }
         if self.query.trim().is_empty() {
             return self
-                .spotlight_recent_files
+                .spotlight_commands
                 .len()
+                .saturating_add(self.spotlight_recent_files.len())
                 .saturating_add(self.spotlight_recent_queries.len());
         }
         self.spotlight_commands
@@ -72,6 +78,11 @@ impl SearchState {
 
     #[must_use]
     pub fn spotlight_item_at(&self, index: usize) -> Option<SpotlightItem> {
+        if self.spotlight_scope.as_ref().is_some_and(|scope| {
+            scope.kind == crate::spotlight::model::SpotlightScopeKind::CurrentFile
+        }) {
+            return None;
+        }
         if self.spotlight_scope.is_some() {
             return self
                 .spotlight_content
@@ -80,6 +91,10 @@ impl SearchState {
                 .map(SpotlightItem::Content);
         }
         if self.query.trim().is_empty() {
+            if let Some(command) = self.spotlight_commands.get(index) {
+                return Some(SpotlightItem::Command(command.clone()));
+            }
+            let index = index.saturating_sub(self.spotlight_commands.len());
             if let Some(item) = self.spotlight_recent_files.get(index) {
                 return Some(SpotlightItem::Path(item.clone()));
             }
@@ -187,6 +202,30 @@ mod tests {
         assert_eq!(state.input_selection_utf16, 4..4);
         assert!(!state.input_selection_reversed);
         assert!(state.input_marked_range_utf16.is_none());
+    }
+
+    #[test]
+    fn current_file_spotlight_scope_is_highlight_only_and_has_no_selectable_rows() {
+        let state = SearchState {
+            mode: SearchMode::Spotlight,
+            query: "needle".into(),
+            spotlight_scope: Some(SpotlightScope::current_file(
+                "note.md".into(),
+                "note.md".into(),
+            )),
+            spotlight_content: vec![SearchHit {
+                generation: QueryGeneration(1),
+                index_file_id: 1,
+                relative_path: "other.md".into(),
+                title: None,
+                snippet: "needle".into(),
+                terms: Arc::from(vec!["needle".to_owned()]),
+                score: 0.0,
+            }],
+            ..SearchState::default()
+        };
+        assert_eq!(state.spotlight_len(), 0);
+        assert!(state.spotlight_item_at(0).is_none());
     }
 
     #[test]

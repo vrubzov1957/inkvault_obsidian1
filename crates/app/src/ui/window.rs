@@ -70,6 +70,11 @@ use inkvault_core::{
         CodeBlockPart, DisplayMap, VisualBlock, inline_reveal_spans_at, visible_byte_to_source,
     },
     document::{CoordinateMapper, Document, EditorAdapter, encode_utf8, load_note_file},
+    external_workspace::{
+        ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession, create_unsourced_mirror_entry,
+        export_external_entry, export_external_entry_to, external_workspace_root,
+        save_external_session,
+    },
     links::{LinkResolution, internal_link_at, resolve_wikilink},
     quick_open::PathItemKind,
     save::{
@@ -115,6 +120,8 @@ const SCROLLBAR_INSET: f32 = 4.0;
 const SCROLLBAR_WIDTH: f32 = 7.0;
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 const EDITOR_TOOLBAR_HEIGHT: f32 = 40.0;
+const INLINE_TITLE_MAX_CHARS: usize = 32;
+const INLINE_TITLE_FONT_SIZE: f32 = 36.0;
 const EDITOR_TOOLBAR_HORIZONTAL_PADDING: f32 = 12.0;
 const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
 const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
@@ -325,6 +332,21 @@ impl LandingWindow {
         .detach();
     }
 
+    fn open_system_external_vault(
+        &mut self,
+        _: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match external_workspace_root() {
+            Ok(path) => self.open_path(path, window.window_handle(), cx),
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
     fn show_sync_mock(&mut self, cx: &mut Context<Self>) {
         self.landing_notice =
             Some("InkVault Sync is planned; local vaults are available now.".into());
@@ -501,6 +523,15 @@ impl Render for LandingWindow {
             true,
             cx.listener(Self::open_vault),
         );
+        let temporary = Self::landing_action_row(
+            &self.settings,
+            "Temporary files",
+            "Open InkVault's managed system Vault for external files and durable unsaved mirrors.",
+            "Open",
+            "landing-open-temporary-vault",
+            false,
+            cx.listener(Self::open_system_external_vault),
+        );
         let sync = Self::landing_action_row(
             &self.settings,
             "Connect InkVault Sync",
@@ -604,6 +635,8 @@ impl Render for LandingWindow {
                             .child(create)
                             .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
                             .child(open)
+                            .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
+                            .child(temporary)
                             .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
                             .child(sync)
                             .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
@@ -3067,6 +3100,7 @@ struct EditorTypographySignature {
     code_font_family: String,
     font_size_bits: u32,
     ui_zoom_bits: u32,
+    reading_mode: bool,
 }
 
 struct EditorSurface {
@@ -3117,12 +3151,14 @@ impl EditorSurface {
         code_font_family: &str,
         font_size: f32,
         ui_zoom: f32,
+        reading_mode: bool,
     ) -> u64 {
         let signature = EditorTypographySignature {
             editor_font_family: editor_font_family.to_owned(),
             code_font_family: code_font_family.to_owned(),
             font_size_bits: font_size.to_bits(),
             ui_zoom_bits: ui_zoom.to_bits(),
+            reading_mode,
         };
         if self.typography_signature.as_ref() != Some(&signature) {
             self.typography_signature = Some(signature);
@@ -3245,6 +3281,9 @@ pub struct WorkspaceWindow {
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
     pending_file_operation: Option<PendingFileOperation>,
     pending_vault_switch: Option<PendingVaultSwitch>,
+    external_workspace: Option<ExternalWorkspaceSession>,
+    pending_external_exports: HashSet<DocumentId>,
+    pending_external_save_targets: HashMap<DocumentId, std::path::PathBuf>,
     session_dirty_since: Option<Instant>,
     last_live_view_state_capture: Option<Instant>,
     last_persisted_session: VaultSession,
@@ -3262,10 +3301,14 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        app.settings.remember_vault(init.root.native.clone());
+        let external_workspace = init.external_session.clone();
+        let initial_relative_path = init.initial_relative_path.clone();
+        if external_workspace.is_none() {
+            app.settings.remember_vault(init.root.native.clone());
+        }
         app.sidebar_visible = app.settings.sidebar_visible;
         if let Err(error) = save_settings(&app.settings) {
-            tracing::warn!(%error, "failed to persist last vault");
+            tracing::warn!(%error, "failed to persist app settings");
         }
         let (events_tx, events_rx) = async_channel::bounded::<AppEvent>(4096);
         start_watcher_service(init.root.clone(), init.tree.clone(), events_tx.clone());
@@ -3415,6 +3458,9 @@ impl WorkspaceWindow {
             pending_tab_close: HashMap::new(),
             pending_file_operation: None,
             pending_vault_switch: None,
+            external_workspace,
+            pending_external_exports: HashSet::new(),
+            pending_external_save_targets: HashMap::new(),
             session_dirty_since: None,
             last_live_view_state_capture: None,
             last_persisted_session,
@@ -3432,6 +3478,15 @@ impl WorkspaceWindow {
             .collect::<HashSet<_>>();
         for file_id in restore_files {
             workspace.ensure_note_loaded(file_id);
+        }
+        if let Some(relative_path) = initial_relative_path
+            && let Some(file_id) = workspace
+                .vault
+                .tree
+                .by_path(&relative_path)
+                .map(|node| node.id)
+        {
+            workspace.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
         }
         // Legacy session tabs are migrated to flow tabs on the first coalesced session flush.
         workspace.mark_session_dirty();
@@ -3962,8 +4017,50 @@ impl WorkspaceWindow {
                 if open_note && let Some(file_id) = created_id {
                     self.search.pending_jump = None;
                     self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                    let is_unsourced_mirror = self
+                        .external_workspace
+                        .as_ref()
+                        .and_then(|session| session.entry_for_cache(&relative_path))
+                        .is_some_and(|entry| entry.original_path.is_none());
+                    if !is_unsourced_mirror {
+                        // Normal Obsidian-style notes enter the filename editor. Managed
+                        // unsourced mirrors instead keep their opaque UUID filename hidden and
+                        // derive their visible title from content, so focus stays in the editor.
+                        self.begin_rename_on(file_id, RenameSurface::Header);
+                        let _ = self.select_all_rename();
+                    }
                 }
                 self.mark_session_dirty();
+            }
+            AppEvent::ExternalWorkspaceEntryCreated { entry } => {
+                let persist_error = if let Some(session) = self.external_workspace.as_mut() {
+                    if session.entries.iter().any(|candidate| {
+                        candidate.entry_id == entry.entry_id
+                            || candidate.mirror_file_name == entry.mirror_file_name
+                    }) {
+                        Some(
+                            "Managed mirror identity collision; new mirror was not registered"
+                                .to_owned(),
+                        )
+                    } else {
+                        session.entries.push(entry);
+                        save_external_session(&self.vault.root.native, session)
+                            .err()
+                            .map(|error| {
+                                tracing::warn!(
+                                    %error,
+                                    "failed to persist new external mirror metadata"
+                                );
+                                "Mirror exists on disk, but its metadata could not be persisted"
+                                    .to_owned()
+                            })
+                    }
+                } else {
+                    Some("Managed mirror was created outside an external workspace".to_owned())
+                };
+                if let Some(message) = persist_error {
+                    self.show_notice(message);
+                }
             }
             AppEvent::ExternalObserved {
                 document_id,
@@ -4035,6 +4132,42 @@ impl WorkspaceWindow {
                 self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
+            AppEvent::ExternalExportFinished {
+                relative_path,
+                original_path,
+                result,
+            } => match result {
+                Ok(updated) => {
+                    if let Some(session) = self.external_workspace.as_mut() {
+                        if let Some(entry) = session.entry_for_cache_mut(&relative_path) {
+                            *entry = updated.clone();
+                        } else if let Some(entry) = session
+                            .entries
+                            .iter_mut()
+                            .find(|entry| entry.entry_id == updated.entry_id)
+                        {
+                            *entry = updated;
+                        }
+                    }
+                    if let Some(session) = self.external_workspace.as_ref()
+                        && let Err(error) = save_external_session(&self.vault.root.native, session)
+                    {
+                        tracing::warn!(%error, "failed to persist external workspace session");
+                        self.show_notice(
+                            "Original file was saved, but external workspace metadata could not be persisted",
+                        );
+                    } else {
+                        self.show_notice(format!(
+                            "Saved original file: {}",
+                            original_path.display()
+                        ));
+                    }
+                }
+                Err(message) => {
+                    self.app.status_message = Some(message.clone());
+                    self.show_notice(format!("Original file was not overwritten: {message}"));
+                }
+            },
             AppEvent::ItemsTrashed { file_ids, message } => {
                 let trashed_paths = file_ids
                     .iter()
@@ -4120,6 +4253,21 @@ impl WorkspaceWindow {
                     }
                 }
                 VaultDelta::Renamed { file_id, from, to } => {
+                    let external_metadata_error = {
+                        let vault_root = self.vault.root.native.clone();
+                        self.external_workspace.as_mut().and_then(|session| {
+                            session
+                                .rewrite_cache_path_prefix(from, to)
+                                .then(|| save_external_session(&vault_root, session).err())
+                                .flatten()
+                        })
+                    };
+                    if let Some(error) = external_metadata_error {
+                        tracing::warn!(%error, "failed to persist moved external mirror metadata");
+                        self.show_notice(
+                            "Mirror moved, but its external-link metadata could not be persisted",
+                        );
+                    }
                     if self.vault.decorations.rewrite_path_prefix(from, to) {
                         self.mark_decorations_dirty();
                     }
@@ -5129,6 +5277,17 @@ impl WorkspaceWindow {
         let Some(node) = self.vault.tree.node(file_id).cloned() else {
             return;
         };
+        if self
+            .external_workspace
+            .as_ref()
+            .and_then(|session| session.entry_for_cache(&node.relative_path))
+            .is_some()
+        {
+            self.show_notice(
+                "External-file names are owned by the original path; rename the original outside InkVault",
+            );
+            return;
+        }
         let value = match node.kind {
             VaultNodeKind::Folder => node.name.clone(),
             VaultNodeKind::Markdown | VaultNodeKind::Image(_) => node
@@ -5310,6 +5469,25 @@ impl WorkspaceWindow {
     }
 
     fn commit_rename(&mut self) -> bool {
+        let mut title_was_truncated = false;
+        if let Some(edit) = self.rename_edit.as_mut()
+            && edit.surface == RenameSurface::Header
+        {
+            let truncated = truncate_filename_title(&edit.value, INLINE_TITLE_MAX_CHARS);
+            if truncated != edit.value {
+                edit.value = truncated;
+                edit.cursor = edit.value.len();
+                edit.selection_anchor = None;
+                title_was_truncated = true;
+            }
+        }
+        if title_was_truncated {
+            let message = format!(
+                "Filename was truncated to {INLINE_TITLE_MAX_CHARS} characters before rename"
+            );
+            self.app.status_message = Some(message.clone());
+            self.show_notice(message);
+        }
         let Some(edit) = self.rename_edit.as_ref() else {
             return true;
         };
@@ -5332,6 +5510,12 @@ impl WorkspaceWindow {
     }
 
     fn begin_file_operation(&mut self, kind: FileOperationKind) {
+        if self.external_workspace.is_some() && !matches!(&kind, FileOperationKind::Move { .. }) {
+            self.show_notice(
+                "Mirror filenames are identity-managed; move mirrors/folders instead of renaming or trashing them",
+            );
+            return;
+        }
         if self.pending_file_operation.is_some() || self.pending_vault_switch.is_some() {
             self.show_notice("Another file operation is waiting for save completion");
             return;
@@ -5601,7 +5785,16 @@ impl WorkspaceWindow {
         let Some(node) = self.vault.tree.node(file_id) else {
             return;
         };
-        cx.reveal_path(&self.vault.root.resolve(&node.relative_path));
+        if let Some(original_path) = self
+            .external_workspace
+            .as_ref()
+            .and_then(|session| session.entry_for_cache(&node.relative_path))
+            .and_then(|entry| entry.original_path.clone())
+        {
+            cx.reveal_path(&original_path);
+        } else {
+            cx.reveal_path(&self.vault.root.resolve(&node.relative_path));
+        }
         self.context_menu = None;
     }
 
@@ -5901,10 +6094,14 @@ impl WorkspaceWindow {
                 true
             }
             "tab" => {
-                if let Some(SpotlightItem::Path(item)) =
-                    self.search.spotlight_item_at(self.search.selected)
-                {
-                    self.enter_spotlight_scope(item);
+                match self.search.spotlight_item_at(self.search.selected) {
+                    Some(SpotlightItem::Path(item)) => self.enter_spotlight_scope(item),
+                    Some(SpotlightItem::Command(command))
+                        if command.spec.action == SpotlightCommandAction::SearchCurrentFile =>
+                    {
+                        self.enter_current_file_spotlight_scope();
+                    }
+                    _ => {}
                 }
                 true
             }
@@ -6005,7 +6202,11 @@ impl WorkspaceWindow {
         let now_ms = unix_now_ms();
         let query = self.search.query.trim().to_owned();
         if query.is_empty() {
-            self.search.spotlight_commands.clear();
+            self.search.spotlight_commands = if self.vault.active_document.is_some() {
+                vec![crate::spotlight::commands::current_file_search()]
+            } else {
+                Vec::new()
+            };
             self.search.spotlight_paths.clear();
             self.search.spotlight_content.clear();
 
@@ -6129,6 +6330,35 @@ impl WorkspaceWindow {
         self.refresh_spotlight_fast();
     }
 
+    fn enter_current_file_spotlight_scope(&mut self) {
+        let Some(file_id) = self.vault.active_file() else {
+            self.show_notice("Open a note before searching the current file");
+            return;
+        };
+        let Some(path) = self.vault.path_for_file(file_id) else {
+            self.show_notice("The current note path is unavailable");
+            return;
+        };
+        let display_name = self
+            .vault
+            .tree
+            .node(file_id)
+            .map(|node| node.name.clone())
+            .unwrap_or_else(|| path.file_name().to_owned());
+        self.invalidate_search_dispatch();
+        self.search.spotlight_scope = Some(SpotlightScope::current_file(
+            path.0.to_string(),
+            display_name,
+        ));
+        self.search.query.clear();
+        self.search.reset_spotlight_input_caret_to_end();
+        self.search.selected = 0;
+        self.search.spotlight_commands.clear();
+        self.search.spotlight_paths.clear();
+        self.search.spotlight_content.clear();
+        let _ = self.clear_search_highlights();
+    }
+
     fn leave_spotlight_scope(&mut self) {
         self.invalidate_search_dispatch();
         self.search.spotlight_scope = None;
@@ -6136,6 +6366,7 @@ impl WorkspaceWindow {
         self.search.reset_spotlight_input_caret_to_end();
         self.search.selected = 0;
         self.search.spotlight_content.clear();
+        let _ = self.clear_search_highlights();
         self.refresh_spotlight_fast();
     }
 
@@ -6152,12 +6383,17 @@ impl WorkspaceWindow {
         {
             self.mark_session_dirty();
         }
+        if command.spec.action == SpotlightCommandAction::SearchCurrentFile {
+            self.enter_current_file_spotlight_scope();
+            cx.notify();
+            return;
+        }
         self.close_spotlight();
         match command.spec.action {
             SpotlightCommandAction::NewNote => self.on_new_note(&NewNote, window, cx),
             SpotlightCommandAction::NewFolder => self.on_new_folder(&NewFolder, window, cx),
             SpotlightCommandAction::SearchAll => self.on_search_all(&SearchAll, window, cx),
-            SpotlightCommandAction::FindInFile => self.on_find_in_file(&FindInFile, window, cx),
+            SpotlightCommandAction::SearchCurrentFile => unreachable!("handled before close"),
             SpotlightCommandAction::SaveNote => self.on_save_note(&SaveNote, window, cx),
             SpotlightCommandAction::ToggleSidebar => {
                 self.on_toggle_sidebar(&ToggleSidebar, window, cx)
@@ -6320,6 +6556,18 @@ impl WorkspaceWindow {
         let (delay, scope) = match self.search.mode {
             SearchMode::Global => (SEARCH_DELAY, None),
             SearchMode::Spotlight => {
+                if self
+                    .search
+                    .spotlight_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.kind == SpotlightScopeKind::CurrentFile)
+                {
+                    if !self.search.spotlight_content.is_empty() {
+                        self.search.spotlight_content.clear();
+                        return true;
+                    }
+                    return false;
+                }
                 if self.search.query.trim().is_empty() {
                     if !self.search.spotlight_content.is_empty() {
                         self.search.spotlight_content.clear();
@@ -6336,6 +6584,9 @@ impl WorkspaceWindow {
                         SpotlightScopeKind::Folder => {
                             SearchScope::Folder(scope.relative_path.clone())
                         }
+                        SpotlightScopeKind::CurrentFile => unreachable!(
+                            "current-file highlight scope does not dispatch indexed search"
+                        ),
                     });
                 (SPOTLIGHT_CONTENT_DELAY, scope)
             }
@@ -6405,7 +6656,14 @@ impl WorkspaceWindow {
         let Some(document_id) = self.vault.active_document else {
             return self.clear_search_highlights();
         };
-        if self.search.mode != SearchMode::Global || self.search.query.trim().is_empty() {
+        let highlight_mode = self.search.mode == SearchMode::Global
+            || (self.search.mode == SearchMode::Spotlight
+                && self
+                    .search
+                    .spotlight_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.kind == SpotlightScopeKind::CurrentFile));
+        if !highlight_mode || self.search.query.trim().is_empty() {
             return self.clear_search_highlights();
         }
         let Some(document) = self.vault.documents.get(&document_id) else {
@@ -6440,8 +6698,15 @@ impl WorkspaceWindow {
     }
 
     fn apply_search_highlight_result(&mut self, result: SearchHighlightResult) -> bool {
+        let highlight_mode = self.search.mode == SearchMode::Global
+            || (self.search.mode == SearchMode::Spotlight
+                && self
+                    .search
+                    .spotlight_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.kind == SpotlightScopeKind::CurrentFile));
         if result.generation != self.search.highlight_generation
-            || self.search.mode != SearchMode::Global
+            || !highlight_mode
             || self.search.query.trim() != result.query
             || self.vault.active_document != Some(result.document_id)
         {
@@ -7871,7 +8136,11 @@ impl WorkspaceWindow {
                 self.editor.save_in_flight.remove(&document_id);
                 let mut clean = false;
                 let mut flush_latest = false;
+                let mut committed_relative_path = None;
+                let mut committed_source = None;
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
+                    committed_relative_path = Some(document.relative_path.clone());
+                    committed_source = Some(document.editor.source());
                     document.disk.base_fingerprint = Some(fingerprint);
                     document.last_saved_revision = revision;
                     if document.editor.revision() == revision {
@@ -7893,10 +8162,35 @@ impl WorkspaceWindow {
                             })
                             || self.pending_vault_switch.as_ref().is_some_and(|pending| {
                                 pending.waiting_for_save.contains(&document_id)
-                            });
+                            })
+                            || self.pending_external_exports.contains(&document_id);
                     }
                 }
+                let external_metadata_error = {
+                    let vault_root = self.vault.root.native.clone();
+                    if let (Some(relative_path), Some(source), Some(session)) = (
+                        committed_relative_path.as_ref(),
+                        committed_source.as_deref(),
+                        self.external_workspace.as_mut(),
+                    ) {
+                        session
+                            .mark_cache_saved(relative_path, fingerprint, source)
+                            .then(|| save_external_session(&vault_root, session).err())
+                            .flatten()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(error) = external_metadata_error {
+                    tracing::warn!(%error, "failed to persist external mirror save metadata");
+                    self.show_notice("Mirror was saved, but its metadata could not be persisted");
+                }
                 if clean {
+                    if self.pending_external_exports.remove(&document_id)
+                        && let Some(relative_path) = committed_relative_path
+                    {
+                        self.spawn_external_export(document_id, relative_path);
+                    }
                     self.schedule_git_status_refresh();
                     self.close_pending_tabs_for_document(document_id);
                     self.advance_pending_file_operation(document_id);
@@ -7912,10 +8206,22 @@ impl WorkspaceWindow {
                     self.git.pending_commit = None;
                     self.show_notice("New edits arrived while saving; press Commit again");
                 } else if flush_latest && !self.editor.save_in_flight.contains_key(&document_id) {
-                    if self.queue_save(document_id, SaveIntent::CloseFlush, None) {
-                        self.app.status_message =
-                            Some("Waiting for the latest edits to reach disk".into());
+                    let retry_intent = if self.pending_external_exports.contains(&document_id) {
+                        SaveIntent::Explicit
                     } else {
+                        SaveIntent::CloseFlush
+                    };
+                    if self.queue_save(document_id, retry_intent, None) {
+                        self.app.status_message =
+                            Some(if self.pending_external_exports.contains(&document_id) {
+                                "Waiting for the latest edits before saving the original file"
+                                    .into()
+                            } else {
+                                "Waiting for the latest edits to reach disk".into()
+                            });
+                    } else {
+                        self.pending_external_exports.remove(&document_id);
+                        self.pending_external_save_targets.remove(&document_id);
                         self.pending_tab_close.remove(&document_id);
                         self.cancel_pending_file_operation_for(
                             document_id,
@@ -7936,6 +8242,8 @@ impl WorkspaceWindow {
                 observed,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
+                self.pending_external_exports.remove(&document_id);
+                self.pending_external_save_targets.remove(&document_id);
                 if self
                     .git
                     .pending_commit
@@ -7969,6 +8277,8 @@ impl WorkspaceWindow {
                 message,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
+                self.pending_external_exports.remove(&document_id);
+                self.pending_external_save_targets.remove(&document_id);
                 if self
                     .git
                     .pending_commit
@@ -8729,17 +9039,92 @@ impl WorkspaceWindow {
     fn on_search_all(&mut self, _: &SearchAll, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_global_search(window, cx);
     }
+    fn spawn_external_export(&mut self, document_id: DocumentId, relative_path: VaultRelativePath) {
+        let Some(entry) = self
+            .external_workspace
+            .as_ref()
+            .and_then(|session| session.entry_for_cache(&relative_path))
+            .cloned()
+        else {
+            self.pending_external_save_targets.remove(&document_id);
+            return;
+        };
+        let root = self.vault.root.native.clone();
+        let tx = self.events_tx.clone();
+        let save_as_target = self.pending_external_save_targets.remove(&document_id);
+        let original_path = save_as_target
+            .clone()
+            .or_else(|| entry.original_path.clone())
+            .unwrap_or_else(|| root.join(entry.cache_relative_path.0.as_std_path()));
+        thread::spawn(move || {
+            let result = if let Some(target) = save_as_target.as_deref() {
+                export_external_entry_to(&root, &entry, target)
+            } else {
+                export_external_entry(&root, &entry)
+            }
+            .map_err(|error| error.to_string());
+            let _ = tx.send_blocking(AppEvent::ExternalExportFinished {
+                relative_path,
+                original_path,
+                result,
+            });
+        });
+    }
+
     fn on_save_note(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
         if self.editor_is_historical_preview() {
             self.show_notice("Historical preview is read-only");
             cx.notify();
             return;
         }
-        if let Some(id) = self.vault.active_document {
-            self.queue_save(id, SaveIntent::Explicit, None);
-            cx.notify();
+        let Some(id) = self.vault.active_document else {
+            return;
+        };
+        let external_entry = self.vault.documents.get(&id).and_then(|document| {
+            self.external_workspace
+                .as_ref()
+                .and_then(|session| session.entry_for_cache(&document.relative_path))
+                .cloned()
+        });
+
+        if let Some(entry) = external_entry.as_ref() {
+            if entry.original_path.is_none() {
+                // Mirrors are already durably autosaved in the managed vault. Explicit Save on an
+                // unsourced mirror only attaches an external source of truth through the native
+                // Save dialog; cancelling it cannot discard the mirror.
+                let suggested = format!("{}.md", sanitize_save_suggestion(&entry.display_name));
+                let base =
+                    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let receiver = cx.prompt_for_new_path(&base, Some(&suggested));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(path))) = receiver.await {
+                        let _ = this.update(cx, |workspace, cx| {
+                            workspace.pending_external_save_targets.insert(id, path);
+                            workspace.pending_external_exports.insert(id);
+                            if !workspace.queue_save(id, SaveIntent::Explicit, None) {
+                                workspace.pending_external_exports.remove(&id);
+                                workspace.pending_external_save_targets.remove(&id);
+                                workspace.show_notice("Could not queue external-file save");
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+            self.pending_external_exports.insert(id);
         }
+
+        let export_original = external_entry.is_some();
+        if !self.queue_save(id, SaveIntent::Explicit, None) && export_original {
+            self.pending_external_exports.remove(&id);
+            self.pending_external_save_targets.remove(&id);
+            self.show_notice("Could not queue external-file save");
+        }
+        cx.notify();
     }
+
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
         self.edit_history(true);
         cx.notify();
@@ -9179,26 +9564,54 @@ impl WorkspaceWindow {
         cx.notify();
     }
     fn spawn_create(&self, folder: bool) {
+        let tx = self.events_tx.clone();
         let root = self.vault.root.clone();
         let baseline = self.vault.tree.clone();
         let parent = self.vault.create_parent();
-        let tx = self.events_tx.clone();
+        let external_session = self.external_workspace.clone();
         thread::spawn(move || {
-            let result = if folder {
-                create_folder(&root, parent.as_ref())
-            } else {
-                create_note(&root, parent.as_ref())
-            };
+            let result: Result<(std::path::PathBuf, Option<ExternalEntry>), String> =
+                if let Some(session) = external_session {
+                    if folder {
+                        create_folder(&root, parent.as_ref())
+                            .map(|path| (path, None))
+                            .map_err(|error| error.to_string())
+                    } else {
+                        create_unsourced_mirror_entry(&root.native, &session, parent.as_ref())
+                            .map(|entry| {
+                                let path = root.resolve(&entry.cache_relative_path);
+                                (path, Some(entry))
+                            })
+                            .map_err(|error| error.to_string())
+                    }
+                } else if folder {
+                    create_folder(&root, parent.as_ref())
+                        .map(|path| (path, None))
+                        .map_err(|error| error.to_string())
+                } else {
+                    create_note(&root, parent.as_ref())
+                        .map(|path| (path, None))
+                        .map_err(|error| error.to_string())
+                };
+
             match result {
-                Ok(path) => {
-                    let display_name = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("item")
-                        .to_owned();
+                Ok((path, created_external_entry)) => {
+                    let display_name = if created_external_entry.is_some() {
+                        "Untitled".to_owned()
+                    } else {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("item")
+                            .to_owned()
+                    };
                     match (root.relative_utf8(&path), full_reconcile(&root, &baseline)) {
                         (Ok(relative_path), Ok((tree, deltas))) => {
                             let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                            if let Some(entry) = created_external_entry {
+                                let _ = tx.send_blocking(AppEvent::ExternalWorkspaceEntryCreated {
+                                    entry,
+                                });
+                            }
                             let _ = tx.send_blocking(AppEvent::ItemCreated {
                                 relative_path,
                                 open_note: !folder,
@@ -9214,10 +9627,8 @@ impl WorkspaceWindow {
                         }
                     }
                 }
-                Err(error) => {
-                    let _ = tx.send_blocking(AppEvent::OperationFailed {
-                        message: error.to_string(),
-                    });
+                Err(message) => {
+                    let _ = tx.send_blocking(AppEvent::OperationFailed { message });
                 }
             }
         });
@@ -9351,6 +9762,8 @@ impl WorkspaceWindow {
         for document_id in self.vault.prune_unreferenced_clean_documents() {
             self.editor.dirty_since.remove(&document_id);
             self.editor.save_in_flight.remove(&document_id);
+            self.pending_external_exports.remove(&document_id);
+            self.pending_external_save_targets.remove(&document_id);
             self.pending_tab_close.remove(&document_id);
         }
     }
@@ -9612,6 +10025,22 @@ impl WorkspaceWindow {
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
         let decorations = self.vault.decorations.clone();
+        let external_entries = self
+            .external_workspace
+            .as_ref()
+            .map(|session| {
+                session
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.cache_relative_path.clone(),
+                            (entry.status(), entry.display_name.clone()),
+                        )
+                    })
+                    .collect::<HashMap<_, _>>()
+            })
+            .unwrap_or_default();
         let rows_for_list = rows.clone();
         let tree = list(self.tree_list.clone(), move |index, _window, _app| {
             let row = &rows_for_list[index];
@@ -9619,18 +10048,22 @@ impl WorkspaceWindow {
             let selected = selected_node == Some(id);
             let is_folder = matches!(&row.node.kind, VaultNodeKind::Folder);
             let expanded = row.expanded;
-            let display_name = match &row.node.kind {
-                VaultNodeKind::Markdown => row
-                    .node
-                    .relative_path
-                    .0
-                    .file_stem()
-                    .unwrap_or(row.node.name.as_str())
-                    .to_owned(),
-                _ => row.node.name.clone(),
-            };
+            let external_entry = external_entries.get(&row.node.relative_path);
+            let display_name = external_entry
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| match &row.node.kind {
+                    VaultNodeKind::Markdown => row
+                        .node
+                        .relative_path
+                        .0
+                        .file_stem()
+                        .unwrap_or(row.node.name.as_str())
+                        .to_owned(),
+                    _ => row.node.name.clone(),
+                });
 
             let tree_label = decorations.tree_label(&row.node.relative_path);
+            let external_status = external_entry.map(|(status, _)| *status);
 
             let disclosure = if is_folder {
                 let disclosure_weak = weak.clone();
@@ -9814,6 +10247,24 @@ impl WorkspaceWindow {
                             .flex_none()
                             .rounded_full()
                             .bg(tree_label_color(color)),
+                    )
+                })
+                .when_some(external_status, |line, status| {
+                    let color = match status {
+                        ExternalFileStatus::Synced => ICON_MUTED,
+                        ExternalFileStatus::Dirty | ExternalFileStatus::Unsourced => SUCCESS,
+                        ExternalFileStatus::MissingOriginal
+                        | ExternalFileStatus::MissingCache
+                        | ExternalFileStatus::Conflict => ERROR,
+                    };
+                    line.child(
+                        div()
+                            .id(SharedString::from(format!("external-status-dot-{}", id.0)))
+                            .size(rems(8.0 / 16.0))
+                            .ml_1()
+                            .flex_none()
+                            .rounded_full()
+                            .bg(color),
                     )
                 });
             if selected {
@@ -10488,7 +10939,22 @@ impl WorkspaceWindow {
                     .file_to_document
                     .get(&file_id)
                     .and_then(|document_id| self.vault.documents.get(document_id))
-                    .map(tab_label)
+                    .map(|document| {
+                        if let Some(entry) = self
+                            .external_workspace
+                            .as_ref()
+                            .and_then(|session| session.entry_for_cache(&document.relative_path))
+                        {
+                            let mark = match document.disk.save_state {
+                                SaveState::Dirty { .. } | SaveState::Saving { .. } => " •",
+                                SaveState::Conflict { .. } | SaveState::Error { .. } => " !",
+                                _ => "",
+                            };
+                            format!("{}{mark}", entry.display_name)
+                        } else {
+                            tab_label(document)
+                        }
+                    })
                     .or_else(|| {
                         self.vault.tree.node(file_id).map(|node| {
                             node.relative_path
@@ -10602,152 +11068,32 @@ impl WorkspaceWindow {
     }
 
     fn render_editor_toolbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let active = self.vault.active_file().and_then(|file_id| {
-            self.vault
-                .path_for_file(file_id)
-                .map(|path| (file_id, path.0.to_string()))
-        });
-        let breadcrumb = active
-            .as_ref()
-            .map(|(_, path)| path.clone())
+        let breadcrumb = self
+            .vault
+            .active_file()
+            .and_then(|file_id| self.vault.path_for_file(file_id))
+            .map(|path| path.0.to_string())
             .unwrap_or_else(|| "No note selected".to_owned());
 
-        let mut title = div()
+        let title = div()
             .id("editor-title")
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .h(rems(30.0 / 16.0))
             .px_3()
-            .rounded_sm()
             .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
             .text_size(ui_text_px(&self.app.settings, 12.5))
-            .text_color(TEXT_CHROME);
-
-        let historical_preview = self.editor_is_historical_preview();
-        if let Some((file_id, _)) = active {
-            if historical_preview {
-                title = title.child(
-                    div()
-                        .min_w(rems(0.0 / 16.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(breadcrumb.clone()),
-                );
-            } else if let Some(edit) = self
-                .rename_edit
-                .as_ref()
-                .filter(|edit| edit.file_id == file_id)
-            {
-                title = title.text_color(TEXT);
-                if edit.surface == RenameSurface::Header {
-                    let cursor = clamp_char_boundary(&edit.value, edit.cursor);
-                    let highlights = rename_selection_range(edit)
-                        .map(|range| {
-                            vec![(
-                                range,
-                                HighlightStyle {
-                                    color: Some(Hsla::from(TEXT)),
-                                    background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
-                                    ..Default::default()
-                                },
-                            )]
-                        })
-                        .unwrap_or_default();
-                    let text = StyledText::new(edit.value.clone()).with_highlights(highlights);
-                    let layout = text.layout().clone();
-                    let caret_layout = layout.clone();
-                    let click_layout = layout;
-                    let rename_weak = cx.weak_entity();
-                    let caret = self.caret_visible.then(|| {
-                        canvas(
-                            |_, _, _| (),
-                            move |_, _, window, _| {
-                                if let Some(position) = caret_layout.position_for_index(cursor) {
-                                    window.paint_quad(fill(
-                                        Bounds::new(
-                                            position,
-                                            size(px(1.0), caret_layout.line_height()),
-                                        ),
-                                        TEXT.rgba(),
-                                    ));
-                                }
-                            },
-                        )
-                        .absolute()
-                        .top(rems(0.0 / 16.0))
-                        .right(rems(0.0 / 16.0))
-                        .bottom(rems(0.0 / 16.0))
-                        .left(rems(0.0 / 16.0))
-                    });
-                    title = title
-                        .relative()
-                        .cursor(CursorStyle::IBeam)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            move |event: &MouseDownEvent, window, app| {
-                                app.stop_propagation();
-                                let cursor = click_layout
-                                    .index_for_position(event.position)
-                                    .unwrap_or_else(|nearest| nearest)
-                                    .min(click_layout.len());
-                                let _ = rename_weak.update(app, |this, cx| {
-                                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
-                                        edit.file_id == file_id
-                                            && edit.surface == RenameSurface::Header
-                                    }) {
-                                        if event.modifiers.shift && edit.selection_anchor.is_none()
-                                        {
-                                            edit.selection_anchor = Some(edit.cursor);
-                                        } else if !event.modifiers.shift {
-                                            edit.selection_anchor = None;
-                                        }
-                                        edit.cursor = clamp_char_boundary(&edit.value, cursor);
-                                        rename_finish_selection(edit, event.modifiers.shift);
-                                        this.reset_caret_blink();
-                                    }
-                                    window.focus(&this.focus_handle);
-                                    cx.notify();
-                                });
-                            },
-                        )
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            let _ = this.commit_rename();
-                            cx.notify();
-                        }))
-                        .child(text)
-                        .when_some(caret, |title, caret| title.child(caret));
-                } else {
-                    title = title.child(
-                        div()
-                            .min_w(rems(0.0 / 16.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(edit.value.clone()),
-                    );
-                }
-            } else {
-                title = title
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.begin_rename_on(file_id, RenameSurface::Header);
-                        window.focus(&this.focus_handle);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .min_w(rems(0.0 / 16.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(breadcrumb),
-                    );
-            }
-        } else {
-            title = title.child(breadcrumb);
-        }
+            .text_color(TEXT_CHROME)
+            .child(
+                div()
+                    .min_w(rems(0.0 / 16.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(breadcrumb),
+            );
 
         // Symmetric side lanes keep the title centered in the editor viewport itself. The
         // left Git/navigation controls may change width, but they no longer move the title.
@@ -11591,6 +11937,135 @@ impl WorkspaceWindow {
         }
     }
 
+    fn render_inline_title(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let Some(file_id) = self.vault.active_file() else {
+            return div().id("editor-inline-title");
+        };
+        let Some(path) = self.vault.path_for_file(file_id) else {
+            return div().id("editor-inline-title");
+        };
+        let external_entry = self
+            .external_workspace
+            .as_ref()
+            .and_then(|session| session.entry_for_cache(&path));
+        let filename = external_entry
+            .map(|entry| entry.display_name.clone())
+            .unwrap_or_else(|| {
+                path.0
+                    .file_stem()
+                    .unwrap_or_else(|| path.file_name())
+                    .to_owned()
+            });
+        let zoom = self.app.settings.ui_zoom;
+        let font_size = INLINE_TITLE_FONT_SIZE.max(self.app.settings.font_size * 1.8) * zoom;
+        let mut title = div()
+            .id("editor-inline-title")
+            .w_full()
+            .flex_none()
+            .min_h(px(58.0 * zoom))
+            .px(px(EDITOR_HORIZONTAL_PADDING * zoom))
+            .pt(px(14.0 * zoom))
+            .pb(px(6.0 * zoom))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(px(font_size))
+            .text_color(TEXT)
+            .font_family(self.app.settings.editor_font_family.clone());
+
+        if self.editor_is_historical_preview() || external_entry.is_some() {
+            return title.child(filename);
+        }
+
+        if let Some(edit) = self
+            .rename_edit
+            .as_ref()
+            .filter(|edit| edit.file_id == file_id && edit.surface == RenameSurface::Header)
+        {
+            let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+            let highlights = rename_selection_range(edit)
+                .map(|range| {
+                    vec![(
+                        range,
+                        HighlightStyle {
+                            color: Some(Hsla::from(TEXT)),
+                            background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
+                            ..Default::default()
+                        },
+                    )]
+                })
+                .unwrap_or_default();
+            let text = StyledText::new(edit.value.clone()).with_highlights(highlights);
+            let layout = text.layout().clone();
+            let caret_layout = layout.clone();
+            let click_layout = layout;
+            let rename_weak = cx.weak_entity();
+            let caret = self.caret_visible.then(|| {
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        if let Some(position) = caret_layout.position_for_index(cursor) {
+                            window.paint_quad(fill(
+                                Bounds::new(position, size(px(1.0), caret_layout.line_height())),
+                                TEXT.rgba(),
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0))
+            });
+            title = title
+                .relative()
+                .cursor(CursorStyle::IBeam)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    move |event: &MouseDownEvent, window, app| {
+                        app.stop_propagation();
+                        let cursor = click_layout
+                            .index_for_position(event.position)
+                            .unwrap_or_else(|nearest| nearest)
+                            .min(click_layout.len());
+                        let _ = rename_weak.update(app, |this, cx| {
+                            if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                                edit.file_id == file_id && edit.surface == RenameSurface::Header
+                            }) {
+                                if event.modifiers.shift && edit.selection_anchor.is_none() {
+                                    edit.selection_anchor = Some(edit.cursor);
+                                } else if !event.modifiers.shift {
+                                    edit.selection_anchor = None;
+                                }
+                                edit.cursor = clamp_char_boundary(&edit.value, cursor);
+                                rename_finish_selection(edit, event.modifiers.shift);
+                                this.reset_caret_blink();
+                            }
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        });
+                    },
+                )
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    let _ = this.commit_rename();
+                    cx.notify();
+                }))
+                .child(text)
+                .when_some(caret, |title, caret| title.child(caret));
+        } else {
+            title = title
+                .cursor(CursorStyle::IBeam)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.begin_rename_on(file_id, RenameSurface::Header);
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                }))
+                .child(filename);
+        }
+
+        title
+    }
+
     fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let Some(document_id) = self.vault.active_document else {
             return div()
@@ -11650,6 +12125,7 @@ impl WorkspaceWindow {
             };
             body = body.child(self.render_find_in_file(base_right, cx));
         }
+        let inline_title = self.render_inline_title(cx);
         let mut root = div()
             .flex_1()
             .h_full()
@@ -11659,7 +12135,7 @@ impl WorkspaceWindow {
         if conflict {
             root = root.child(self.render_conflict_banner(cx));
         }
-        root.child(body)
+        root.child(inline_title).child(body)
     }
 
     fn render_find_in_file(
@@ -12054,31 +12530,70 @@ impl WorkspaceWindow {
             .p_2();
 
         if let Some(scope) = scope.as_ref() {
-            results = results.child(
-                self.render_spotlight_section_header(format!("CONTENT IN {}", scope.display_name)),
-            );
-            for hit in content.iter().take(MAX_VISIBLE_RESULTS) {
-                let detail = single_line_snippet(&hit.snippet);
-                results = results.child(self.render_spotlight_row(
-                    flat_index,
-                    result_file_name(&hit.relative_path).to_owned(),
-                    detail,
-                    hit.relative_path.clone(),
-                    cx,
-                ));
-                flat_index += 1;
-            }
-            if content.is_empty() && !query.trim().is_empty() {
+            if scope.kind == SpotlightScopeKind::CurrentFile {
+                results = results.child(self.render_spotlight_section_header(format!(
+                    "HIGHLIGHT IN {}",
+                    scope.display_name
+                )));
+                let match_count = self.search.highlight_ranges.len();
+                let message = if query.trim().is_empty() {
+                    "Type text to highlight matches in yellow. Enter does not navigate.".to_owned()
+                } else if match_count == 1 {
+                    "1 match highlighted in the current file".to_owned()
+                } else {
+                    format!("{match_count} matches highlighted in the current file")
+                };
                 results = results.child(
                     div()
                         .px_3()
                         .py_4()
                         .text_size(ui_text_px(&self.app.settings, 11.0))
                         .text_color(TEXT_MUTED)
-                        .child("Searching indexed content…"),
+                        .child(message),
                 );
+            } else {
+                results =
+                    results.child(self.render_spotlight_section_header(format!(
+                        "CONTENT IN {}",
+                        scope.display_name
+                    )));
+                for hit in content.iter().take(MAX_VISIBLE_RESULTS) {
+                    let detail = single_line_snippet(&hit.snippet);
+                    results = results.child(self.render_spotlight_row(
+                        flat_index,
+                        result_file_name(&hit.relative_path).to_owned(),
+                        detail,
+                        hit.relative_path.clone(),
+                        cx,
+                    ));
+                    flat_index += 1;
+                }
+                if content.is_empty() && !query.trim().is_empty() {
+                    results = results.child(
+                        div()
+                            .px_3()
+                            .py_4()
+                            .text_size(ui_text_px(&self.app.settings, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child("Searching indexed content…"),
+                    );
+                }
             }
         } else if query.trim().is_empty() {
+            if !commands.is_empty() {
+                results =
+                    results.child(self.render_spotlight_section_header("CURRENT FILE".into()));
+                for command in commands.iter() {
+                    results = results.child(self.render_spotlight_row(
+                        flat_index,
+                        command.spec.title.into(),
+                        "Tab or Enter: highlight matches without navigation".into(),
+                        command.spec.shortcut.into(),
+                        cx,
+                    ));
+                    flat_index += 1;
+                }
+            }
             if !recent_files.is_empty() {
                 results =
                     results.child(self.render_spotlight_section_header("RECENT FILES".into()));
@@ -12107,7 +12622,7 @@ impl WorkspaceWindow {
                     flat_index += 1;
                 }
             }
-            if recent_files.is_empty() && recent_queries.is_empty() {
+            if commands.is_empty() && recent_files.is_empty() && recent_queries.is_empty() {
                 results = results.child(
                     div()
                         .px_3()
@@ -12183,13 +12698,14 @@ impl WorkspaceWindow {
             let kind = match scope.kind {
                 SpotlightScopeKind::File => "FILE",
                 SpotlightScopeKind::Folder => "FOLDER",
+                SpotlightScopeKind::CurrentFile => "CURRENT FILE",
             };
             format!("{kind} {} ›", scope.display_name)
         });
-        let placeholder = if scope.is_some() {
-            "Search indexed content…"
-        } else {
-            "Search commands, files, folders, and content…"
+        let placeholder = match scope.as_ref().map(|scope| scope.kind) {
+            Some(SpotlightScopeKind::CurrentFile) => "Highlight text in current file…",
+            Some(_) => "Search indexed content…",
+            None => "Search commands, files, folders, and content…",
         };
         let caret_utf16 = self.spotlight_caret_utf16();
         let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
@@ -12354,6 +12870,59 @@ impl WorkspaceWindow {
             .sidebar_width
             .clamp(240.0, SIDEBAR_MAX_WIDTH);
         let mut entries = div().flex().flex_col().gap_1();
+        if let Ok(path) = external_workspace_root() {
+            let active = path == current;
+            let path_text = path.to_string_lossy().to_string();
+            let mut row = div()
+                .id("vault-switcher-system-temporary")
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(rems(1.0))
+                        .flex_none()
+                        .text_size(ui_text_px(&self.app.settings, 11.0))
+                        .text_color(TEXT_MUTED)
+                        .child(if active { "✓" } else { "" }),
+                )
+                .child(
+                    div()
+                        .min_w(rems(0.0 / 16.0))
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(ui_text_px(&self.app.settings, 12.5))
+                                .text_color(if active { TEXT } else { TEXT_CHROME })
+                                .child("Temporary files"),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(ui_text_px(&self.app.settings, 9.5))
+                                .text_color(TEXT_MUTED)
+                                .child(path_text),
+                        ),
+                );
+            if !active {
+                row = row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_known_vault(path.clone(), window, cx)
+                }));
+            }
+            entries = entries.child(row);
+        }
         for (index, path) in self.app.settings.recent_vaults.iter().cloned().enumerate() {
             let name = path
                 .file_name()
@@ -12423,7 +12992,7 @@ impl WorkspaceWindow {
                     .py_3()
                     .text_size(ui_text_px(&self.app.settings, 11.0))
                     .text_color(TEXT_MUTED)
-                    .child("No recent vaults yet"),
+                    .child("No regular recent vaults yet"),
             );
         }
 
@@ -14641,6 +15210,7 @@ fn shape_editor_static_line(
     font_family: &str,
     editor_font_size: f32,
     ui_zoom: f32,
+    reading_mode: bool,
     window: &mut Window,
 ) -> ShapedLine {
     let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
@@ -14648,7 +15218,7 @@ fn shape_editor_static_line(
     let runs = editor_shaped_text_runs(prepared, font_family);
     window.text_system().shape_line(
         text,
-        px(editor_block::font_px(prepared.primary_style) * font_scale),
+        px(editor_block::font_px_for_mode(prepared.primary_style, reading_mode) * font_scale),
         &runs,
         None,
     )
@@ -14836,7 +15406,13 @@ impl Render for EditorSurface {
             && workspace.find.result_options == workspace.find.options
         {
             workspace.find.ranges.clone()
-        } else if workspace.search.mode == SearchMode::Global
+        } else if (workspace.search.mode == SearchMode::Global
+            || (workspace.search.mode == SearchMode::Spotlight
+                && workspace
+                    .search
+                    .spotlight_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.kind == SpotlightScopeKind::CurrentFile)))
             && workspace.search.highlight_document == Some(document_id)
             && workspace.search.highlight_revision == Some(revision)
             && workspace.search.highlight_query == workspace.search.query.trim()
@@ -14849,6 +15425,7 @@ impl Render for EditorSurface {
         let editor_font_family = workspace.app.settings.editor_font_family.clone();
         let code_font_family = workspace.app.settings.code_font_family.clone();
         let show_line_numbers = workspace.app.settings.show_line_numbers;
+        let reading_mode = workspace.app.settings.reading_mode;
         let ui_zoom = workspace.app.settings.ui_zoom;
         let line_number_gutter_width = if show_line_numbers {
             // `source_line_count` is an O(1) upper bound for the outer ordinal's digit count.
@@ -14890,6 +15467,7 @@ impl Render for EditorSurface {
             &code_font_family,
             editor_font_size,
             ui_zoom,
+            reading_mode,
         );
         let theme_generation = theme::generation(cx);
         let row_workspace_weak = workspace_weak.clone();
@@ -14939,6 +15517,7 @@ impl Render for EditorSurface {
                                 font_family,
                                 editor_font_size,
                                 ui_zoom,
+                                reading_mode,
                                 window,
                             )
                         },
@@ -15000,6 +15579,7 @@ impl Render for EditorSurface {
                 editor_font_size,
                 editor_font_family.clone(),
                 code_font_family.clone(),
+                reading_mode,
                 show_line_numbers,
                 line_number_gutter_width,
                 outer_number_line,
@@ -15433,6 +16013,7 @@ fn render_editor_block(
     editor_font_size: f32,
     editor_font_family: String,
     code_font_family: String,
+    reading_mode: bool,
     show_line_numbers: bool,
     line_number_gutter_width: f32,
     outer_number_line: Option<Arc<ShapedLine>>,
@@ -15502,7 +16083,8 @@ fn render_editor_block(
         editor_block::indent_guide_count(source_line)
     };
     let inner = if is_code {
-        let line_height = px(editor_block::line_height_px(style) * font_scale);
+        let line_height =
+            px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
         let code_available_width =
             (fast_path_width - (36.0 + code_local_gutter) * ui_zoom).max(1.0);
         let cached_line = shaped_line
@@ -15513,14 +16095,28 @@ fn render_editor_block(
             .relative()
             .w_full()
             .min_w(rems(0.0 / 16.0))
-            .min_h(rems(31.0 / 16.0))
+            .min_h(px(if reading_mode {
+                31.0 * ui_zoom
+            } else {
+                editor_block::line_height_px_for_mode(style, false) * font_scale
+            }))
             .bg(BG_CODE)
             .pl(px((18.0 + code_local_gutter) * ui_zoom))
             .pr(rems(18.0 / 16.0))
-            .pt(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
-            .pb(px((if round_bottom { 10.0 } else { 3.0 }) * ui_zoom))
+            .pt(px(if reading_mode {
+                (if round_top { 10.0 } else { 3.0 }) * ui_zoom
+            } else {
+                0.0
+            }))
+            .pb(px(if reading_mode {
+                (if round_bottom { 10.0 } else { 3.0 }) * ui_zoom
+            } else {
+                0.0
+            }))
             .font_family(code_font_family.clone())
-            .text_size(px(editor_block::font_px(style) * font_scale))
+            .text_size(px(
+                editor_block::font_px_for_mode(style, reading_mode) * font_scale
+            ))
             .line_height(line_height)
             .text_color(CODE)
             .whitespace_normal()
@@ -15547,7 +16143,11 @@ fn render_editor_block(
                 div()
                     .absolute()
                     .left(px(8.0 * ui_zoom))
-                    .top(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
+                    .top(px(if reading_mode {
+                        (if round_top { 10.0 } else { 3.0 }) * ui_zoom
+                    } else {
+                        0.0
+                    }))
                     .w(px(code_local_gutter * ui_zoom))
                     .h(line_height)
                     .overflow_hidden()
@@ -15703,8 +16303,13 @@ fn render_editor_block(
                 .w_full()
                 .pl(px(indent))
                 .font_family(editor_font_family.clone())
-                .text_size(px(editor_block::font_px(style) * font_scale))
-                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    style,
+                    reading_mode,
+                ) * font_scale))
                 .text_color(TEXT_MUTED)
                 .cursor(CursorStyle::IBeam)
                 .child(image_meta.label.clone()),
@@ -15712,18 +16317,37 @@ fn render_editor_block(
                 .w_full()
                 .pl(px(indent))
                 .font_family(editor_font_family.clone())
-                .text_size(px(editor_block::font_px(style) * font_scale))
-                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    style,
+                    reading_mode,
+                ) * font_scale))
                 .text_color(TEXT_MUTED)
                 .cursor(CursorStyle::IBeam)
                 .child("IMAGE · preview unavailable"),
         }
     } else if is_hidden_only {
-        div().w_full().h(px(EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom))
+        div().w_full().h(px(if reading_mode {
+            EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom
+        } else {
+            editor_block::line_height_px_for_mode(
+                inkvault_core::display_map::TextStyleId::Body,
+                false,
+            ) * font_scale
+        }))
     } else if is_rule {
         div()
             .w_full()
-            .h(rems(38.0 / 16.0))
+            .h(px(if reading_mode {
+                38.0 * ui_zoom
+            } else {
+                editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    false,
+                ) * font_scale
+            }))
             .flex()
             .items_center()
             .child(div().w_full().border_t_1().border_color(BORDER))
@@ -15731,7 +16355,14 @@ fn render_editor_block(
         let mut blank = div()
             .relative()
             .w_full()
-            .h(px(EDITOR_BLANK_LINE_HEIGHT * ui_zoom))
+            .h(px(if reading_mode {
+                EDITOR_BLANK_LINE_HEIGHT * ui_zoom
+            } else {
+                editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    false,
+                ) * font_scale
+            }))
             .cursor(CursorStyle::IBeam);
         if caret_byte == Some(0) {
             blank = blank.child(
@@ -15770,8 +16401,13 @@ fn render_editor_block(
                 .flex()
                 .items_start()
                 .font_family(editor_font_family.clone())
-                .text_size(px(editor_block::font_px(style) * font_scale))
-                .line_height(px(editor_block::line_height_px(style) * font_scale))
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    style,
+                    reading_mode,
+                ) * font_scale))
                 .text_color(editor_block::color(style))
                 .cursor(CursorStyle::IBeam)
                 .child(div().flex_none().whitespace_nowrap().child(prefix))
@@ -15812,7 +16448,8 @@ fn render_editor_block(
             }
             row
         } else {
-            let line_height = px(editor_block::line_height_px(style) * font_scale);
+            let line_height =
+                px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
             let cached_line = shaped_line
                 .as_ref()
                 .filter(|line| f32::from(line.width) <= fast_path_width)
@@ -15822,7 +16459,9 @@ fn render_editor_block(
                 .w_full()
                 .min_w(rems(0.0 / 16.0))
                 .font_family(editor_font_family.clone())
-                .text_size(px(editor_block::font_px(style) * font_scale))
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
                 .line_height(line_height)
                 .text_color(editor_block::color(style))
                 .cursor(CursorStyle::IBeam)
@@ -15881,19 +16520,27 @@ fn render_editor_block(
         }
     };
 
-    let heading_top = match style {
-        inkvault_core::display_map::TextStyleId::Heading1 => 18.0 * ui_zoom,
-        inkvault_core::display_map::TextStyleId::Heading2 => 14.0 * ui_zoom,
-        inkvault_core::display_map::TextStyleId::Heading3
-        | inkvault_core::display_map::TextStyleId::Heading => 10.0 * ui_zoom,
-        _ => 0.0,
+    let heading_top = if reading_mode {
+        match style {
+            inkvault_core::display_map::TextStyleId::Heading1 => 18.0 * ui_zoom,
+            inkvault_core::display_map::TextStyleId::Heading2 => 14.0 * ui_zoom,
+            inkvault_core::display_map::TextStyleId::Heading3
+            | inkvault_core::display_map::TextStyleId::Heading => 10.0 * ui_zoom,
+            _ => 0.0,
+        }
+    } else {
+        0.0
     };
-    let heading_bottom = match style {
-        inkvault_core::display_map::TextStyleId::Heading1 => 8.0 * ui_zoom,
-        inkvault_core::display_map::TextStyleId::Heading2 => 6.0 * ui_zoom,
-        inkvault_core::display_map::TextStyleId::Heading3
-        | inkvault_core::display_map::TextStyleId::Heading => 4.0 * ui_zoom,
-        _ => 0.0,
+    let heading_bottom = if reading_mode {
+        match style {
+            inkvault_core::display_map::TextStyleId::Heading1 => 8.0 * ui_zoom,
+            inkvault_core::display_map::TextStyleId::Heading2 => 6.0 * ui_zoom,
+            inkvault_core::display_map::TextStyleId::Heading3
+            | inkvault_core::display_map::TextStyleId::Heading => 4.0 * ui_zoom,
+            _ => 0.0,
+        }
+    } else {
+        0.0
     };
 
     // Indent markers are source-column geometry: one level is exactly four literal source spaces.
@@ -15914,9 +16561,12 @@ fn render_editor_block(
                     .absolute()
                     .left(px(guide_step * (level + 1) as f32 - 1.0))
                     .top(rems(2.0 / 16.0))
-                    .h(px(
-                        (editor_block::line_height_px(style) * font_scale - 4.0).max(1.0)
-                    ))
+                    .h(px((editor_block::line_height_px_for_mode(
+                        style,
+                        reading_mode,
+                    ) * font_scale
+                        - 4.0)
+                        .max(1.0)))
                     .w(px(1.0))
                     .bg(BORDER),
             );
@@ -15924,10 +16574,10 @@ fn render_editor_block(
         content = content.child(guide_layer);
     }
     let mut content = content.child(inner);
-    if is_code && round_top {
+    if reading_mode && is_code && round_top {
         content = content.mt_1();
     }
-    if is_code && round_bottom {
+    if reading_mode && is_code && round_bottom {
         content = content.mb_1();
     }
     let top_padding = if index == 0 {
@@ -15951,26 +16601,39 @@ fn render_editor_block(
         content = content.pb(px(bottom_padding));
     }
 
-    let mut content = content.max_w(px(readable_width)).mx_auto();
+    let content = content.max_w(px(readable_width)).mx_auto();
+    let mut row = div()
+        .relative()
+        .id(SharedString::from(format!(
+            "editor-block-{}",
+            block.line_index
+        )))
+        .w_full()
+        .px(px(row_horizontal_padding * ui_zoom))
+        .child(content);
     if let Some(number_line) = outer_number_line {
         let number_top = top_padding
-            + if is_code {
+            + if reading_mode && is_code {
                 (if round_top { 10.0 } else { 3.0 }) * ui_zoom
             } else {
                 0.0
             };
-        let number_line_height = px(editor_block::line_height_px(style) * font_scale);
-        // The outer gutter always shows the physical source-line identity, including fenced-code
-        // rows. Code-local 1..N numbering is a separate decoration inside the code surface. Both
-        // use cached shaped glyphs, avoiding one GPUI text-layout element per visible number.
-        content = content.child(
+        let number_line_height =
+            px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
+        // This gutter is anchored to the editor viewport itself, not to the centered readable
+        // column. With the tree visible it sits directly beside the tree; in editor-focus mode it
+        // reaches the window's visible left edge. The thin bottom border separates source rows.
+        row = row.child(
             div()
                 .absolute()
-                .left(px(-line_number_gutter_width))
+                .left(px(0.0))
                 .top(px(number_top))
-                .w(px((line_number_gutter_width - 8.0 * ui_zoom).max(1.0)))
+                .w(px(line_number_gutter_width.max(1.0)))
                 .h(number_line_height)
+                .pr(px(8.0 * ui_zoom))
                 .overflow_hidden()
+                .border_b_1()
+                .border_color(BORDER)
                 .child(editor_shaped_number_canvas(
                     number_line,
                     number_line_height,
@@ -15979,18 +16642,7 @@ fn render_editor_block(
         );
     }
 
-    (
-        div()
-            .relative()
-            .id(SharedString::from(format!(
-                "editor-block-{}",
-                block.line_index
-            )))
-            .w_full()
-            .px(px(row_horizontal_padding * ui_zoom))
-            .child(content),
-        text_layout,
-    )
+    (row, text_layout)
 }
 
 fn editor_pointer_row_for_point(
@@ -16107,6 +16759,34 @@ fn replace_rename_selection(edit: &mut RenameEdit, text: &str) {
         edit.cursor = cursor + text.len();
     }
     edit.selection_anchor = None;
+}
+
+fn truncate_filename_title(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_owned();
+    }
+    value.chars().take(max_chars).collect()
+}
+
+fn sanitize_save_suggestion(value: &str) -> String {
+    let sanitized = value
+        .chars()
+        .filter_map(|ch| {
+            if ch.is_control() {
+                None
+            } else if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                Some('_')
+            } else {
+                Some(ch)
+            }
+        })
+        .collect::<String>();
+    let sanitized = sanitized.trim().trim_matches('.');
+    if sanitized.is_empty() {
+        "Untitled".into()
+    } else {
+        sanitized.chars().take(64).collect()
+    }
 }
 
 fn previous_char_boundary(text: &str, cursor: usize) -> usize {
@@ -16500,6 +17180,24 @@ mod tests {
         assert_eq!(edit.value, "abZcd");
         assert_eq!(edit.cursor, "abZ".len());
         assert_eq!(edit.selection_anchor, None);
+    }
+
+    #[test]
+    fn inline_filename_title_truncates_by_unicode_scalar_count() {
+        let long = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяXYZ";
+        let truncated = truncate_filename_title(long, INLINE_TITLE_MAX_CHARS);
+        assert_eq!(truncated.chars().count(), INLINE_TITLE_MAX_CHARS);
+        assert!(long.starts_with(&truncated));
+        assert_eq!(
+            truncate_filename_title("коротко", INLINE_TITLE_MAX_CHARS),
+            "коротко"
+        );
+    }
+
+    #[test]
+    fn external_save_suggestion_is_cross_platform_safe() {
+        assert_eq!(sanitize_save_suggestion("draft: one/two"), "draft_ one_two");
+        assert_eq!(sanitize_save_suggestion("..."), "Untitled");
     }
 
     #[test]

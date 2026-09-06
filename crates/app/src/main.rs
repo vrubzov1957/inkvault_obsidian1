@@ -25,7 +25,7 @@ use std::path::PathBuf;
 fn main() {
     let mut diagnostics_enabled = false;
     let mut clear_derived_cache = false;
-    let mut vault_path: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--diagnostics" => diagnostics_enabled = true,
@@ -34,7 +34,7 @@ fn main() {
                 eprintln!("Unknown option: {value}");
                 std::process::exit(2);
             }
-            value => vault_path = Some(PathBuf::from(value)),
+            value => paths.push(PathBuf::from(value)),
         }
     }
     let _diagnostics_guard = diagnostics::init(diagnostics_enabled);
@@ -48,7 +48,7 @@ fn main() {
             bootstrap::launch(
                 cx,
                 LaunchOptions {
-                    vault_path: vault_path.clone(),
+                    paths: paths.clone(),
                     diagnostics: diagnostics_enabled,
                     clear_derived_cache,
                 },

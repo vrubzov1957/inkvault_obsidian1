@@ -46,3 +46,35 @@ Not supported yet:
 - plugin marketplace;
 - generic plugin settings schema;
 - background services.
+
+## Pinned Rust/WASI preflight
+
+The sample plugin is intentionally built with the repository toolchain **Rust 1.98.0** and the
+**`wasm32-wasip2`** target. Do not rely on whichever `cargo` happens to be first in `PATH`.
+
+Before a test/build, run the cheap prerequisite check:
+
+```bash
+just plugin-sample-preflight
+```
+
+If it reports a missing toolchain/target, the opt-in repair is:
+
+```bash
+just plugin-sample-setup
+```
+
+Equivalent exact commands are:
+
+```bash
+rustup toolchain install 1.98.0 --profile minimal
+rustup target add wasm32-wasip2 --toolchain 1.98.0
+rustup run 1.98.0 cargo build \
+  --manifest-path plugins/markdown-cleanup/Cargo.toml \
+  --target wasm32-wasip2 --release --locked
+```
+
+Windows PowerShell can use `./scripts/plugin-preflight.ps1` (or `-Fix`). If `rustup` itself is
+missing, install Rustup first (`winget install --id Rustlang.Rustup -e` on Windows, or the official
+rustup installer on macOS/Linux). The sample uses `wit-bindgen` for its checked-in WIT boundary;
+`cargo-component` is therefore not an undeclared requirement of this build path.

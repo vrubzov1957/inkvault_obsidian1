@@ -1,5 +1,9 @@
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, Ipv6Addr},
+    ops::Range,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextEdit {
@@ -110,6 +114,13 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
                         } else if !destination.is_empty()
                             && let Some(label) = link_label_source(source, range.clone())
                         {
+                            if is_local_or_non_routable_url(&destination) {
+                                structural_edits.push(TextEdit {
+                                    range: range.clone(),
+                                    replacement: local_link_replacement(&label, &destination, full),
+                                });
+                                continue;
+                            }
                             let number = *annotation_numbers
                                 .entry(destination.clone())
                                 .or_insert_with(|| {
@@ -269,6 +280,112 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
 fn is_base64_data_uri(value: &str) -> bool {
     let lower = value.trim().to_ascii_lowercase();
     lower.starts_with("data:") && lower.contains(";base64,")
+}
+
+fn local_link_replacement(label: &str, destination: &str, full: bool) -> String {
+    let label = if full {
+        plain_inline_preserving_code(label)
+    } else {
+        label.to_owned()
+    };
+    let label = label.trim();
+    let destination_code = markdown_inline_code(destination);
+    if label.is_empty()
+        || label == destination
+        || label.trim_matches(|ch| matches!(ch, '<' | '>')) == destination
+    {
+        destination_code
+    } else {
+        format!("{label} ({destination_code})")
+    }
+}
+
+fn markdown_inline_code(value: &str) -> String {
+    if value.contains('`') {
+        format!("`` {value} ``")
+    } else {
+        format!("`{value}`")
+    }
+}
+
+/// Local/private/special-purpose HTTP(S) destinations are intentionally kept near the prose.
+/// Moving these targets into a document-wide Links appendix makes local operational notes harder
+/// to read and can accidentally present a non-routable endpoint as a public citation.
+fn is_local_or_non_routable_url(value: &str) -> bool {
+    let value = value.trim().trim_matches(|ch| matches!(ch, '<' | '>'));
+    let Some(scheme_end) = value.find("://") else {
+        return false;
+    };
+    if !matches!(
+        value[..scheme_end].to_ascii_lowercase().as_str(),
+        "http" | "https"
+    ) {
+        return false;
+    }
+    let rest = &value[scheme_end + 3..];
+    let authority_end = rest
+        .find(|ch| matches!(ch, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return false;
+        };
+        &bracketed[..end]
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || host.to_ascii_lowercase().ends_with(".local")
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return ipv4_is_non_routable(ip);
+    }
+    host.parse::<Ipv6Addr>().is_ok_and(ipv6_is_non_routable)
+}
+
+fn ipv4_is_non_routable(ip: Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
+    a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && c == 0 && !matches!(d, 9 | 10))
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 88 && c == 99 && d == 2)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+}
+
+fn ipv6_is_non_routable(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return true;
+    }
+    let octets = ip.octets();
+    let segments = ip.segments();
+    let ipv4_mapped =
+        octets[..10].iter().all(|byte| *byte == 0) && octets[10] == 0xff && octets[11] == 0xff;
+    ipv4_mapped // ::ffff:0:0/96 IPv4-mapped
+        || (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001) // 64:ff9b:1::/48 local-use translation
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0) // 100::/64 discard-only
+        || (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 1) // 100:0:0:1::/64 dummy
+        || (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0) // 2001:2::/48 benchmarking
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8) // 2001:db8::/32 documentation
+        || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0) // 3fff::/20 documentation
+        || segments[0] == 0x5f00 // 5f00::/16 SRv6 SIDs, not globally reachable
+        || (octets[0] & 0xfe) == 0xfc // fc00::/7 unique local
+        || (octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80) // fe80::/10 link-local
+        || octets[0] == 0xff // multicast
 }
 
 fn looks_like_base64_img_html(fragment: &str) -> bool {
@@ -866,6 +983,57 @@ mod tests {
         assert!(cleaned.contains("alias [2]"));
         assert!(!cleaned.contains("[ref]:"));
         assert!(cleaned.contains("[1] https://example.com/path"));
+    }
+
+    #[test]
+    fn localhost_and_private_links_stay_inline_as_code_instead_of_annotations() {
+        let source = concat!(
+            "[dev](http://localhost:3000/a)\n",
+            "[router](http://192.168.1.1)\n",
+            "[service](https://10.2.3.4:8443/x)\n",
+            "[ula](http://[fd12::5]/status)\n",
+        );
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert!(cleaned.contains("dev (`http://localhost:3000/a`)"));
+        assert!(cleaned.contains("router (`http://192.168.1.1`)"));
+        assert!(cleaned.contains("service (`https://10.2.3.4:8443/x`)"));
+        assert!(cleaned.contains("ula (`http://[fd12::5]/status`)"));
+        assert!(!cleaned.contains("Links:"));
+    }
+
+    #[test]
+    fn special_non_routable_ranges_are_not_moved_to_links_appendix() {
+        for destination in [
+            "http://127.0.0.1/x",
+            "http://100.64.1.2/x",
+            "http://169.254.1.2/x",
+            "http://172.31.255.1/x",
+            "http://198.18.0.1/x",
+            "http://203.0.113.1/x",
+            "http://[::1]/x",
+            "http://[fe80::1]/x",
+            "http://host.local/x",
+        ] {
+            let source = format!("[endpoint]({destination})");
+            let cleaned = apply(&source, &transform(&source, CleanupMode::Normalize).edits);
+            assert_eq!(cleaned, format!("endpoint (`{destination}`)"));
+        }
+    }
+
+    #[test]
+    fn public_links_keep_existing_numbered_annotation_behavior() {
+        let source = "[docs](https://example.com/guide)";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert!(cleaned.contains("docs [1]"));
+        assert!(cleaned.contains("Links:\n[1] https://example.com/guide"));
+    }
+
+    #[test]
+    fn globally_reachable_iana_anycast_exception_stays_a_public_link() {
+        let source = "[pcp](https://192.0.0.9/status)";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert!(cleaned.contains("pcp [1]"));
+        assert!(cleaned.contains("Links:\n[1] https://192.0.0.9/status"));
     }
 
     #[test]

@@ -8,7 +8,11 @@ use gpui::{
     px, size,
 };
 use inkvault_core::{
-    VaultRoot,
+    VaultRelativePath, VaultRoot,
+    external_workspace::{
+        ExternalWorkspaceSession, ensure_external_workspace_root, external_workspace_root,
+        is_external_workspace_root, open_external_workspace, prepare_external_workspace,
+    },
     session::{AppSettings, TreeSortMode, load_settings, load_vault_session},
     vault::{
         VaultDecorations, VaultInstanceLock, ensure_metadata, load_vault_decorations, scan_vault,
@@ -18,7 +22,7 @@ use inkvault_search_index::{IndexWriter, SearchWorker};
 use std::path::PathBuf;
 
 pub struct LaunchOptions {
-    pub vault_path: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
     pub diagnostics: bool,
     pub clear_derived_cache: bool,
 }
@@ -48,16 +52,45 @@ pub struct WorkspaceInit {
     pub decorations: VaultDecorations,
     pub index_writer: IndexWriter,
     pub search_worker: SearchWorker,
+    pub external_session: Option<ExternalWorkspaceSession>,
+    pub initial_relative_path: Option<VaultRelativePath>,
 }
 
 pub fn launch(cx: &mut App, options: LaunchOptions) {
     let settings = load_settings();
     theme::initialize(cx, &settings);
-    let path = options
-        .vault_path
-        .clone()
-        .or_else(|| settings.last_vault.clone());
-    if let Some(path) = path {
+
+    if !options.paths.is_empty() {
+        if options.paths.iter().all(|path| path.is_file()) {
+            prepare_external_and_open(
+                options.paths,
+                settings,
+                options.diagnostics,
+                options.clear_derived_cache,
+                cx,
+            );
+            return;
+        }
+        if options.paths.len() == 1 && options.paths[0].is_dir() {
+            prepare_and_open(
+                options.paths[0].clone(),
+                settings,
+                options.diagnostics,
+                options.clear_derived_cache,
+                cx,
+            );
+            return;
+        }
+        open_landing_with_error(
+            settings,
+            options.diagnostics,
+            "Open either one vault directory or one or more existing text files".into(),
+            cx,
+        );
+        return;
+    }
+
+    if let Some(path) = settings.last_vault.clone() {
         prepare_and_open(
             path,
             settings,
@@ -133,6 +166,42 @@ pub fn open_settings_window(
     });
 }
 
+pub fn prepare_external_and_open(
+    paths: Vec<PathBuf>,
+    settings: AppSettings,
+    diagnostics: bool,
+    clear_cache: bool,
+    cx: &mut App,
+) {
+    let task = cx.background_executor().spawn(async move {
+        let root_path = ensure_external_workspace_root().map_err(|error| error.to_string())?;
+        let root = VaultRoot::open(&root_path).map_err(|error| error.to_string())?;
+        let _metadata = ensure_metadata(&root.native, env!("CARGO_PKG_VERSION"))
+            .map_err(|error| error.to_string())?;
+        let lock = VaultInstanceLock::acquire(&root).map_err(|error| error.to_string())?;
+
+        // The managed session/cache is mutable user state. Acquire the vault lock before import so
+        // a concurrent process fails closed instead of updating the shared cache and only then
+        // discovering the lock conflict. Scan/index happen after import below.
+        let prepared = prepare_external_workspace(&paths).map_err(|error| error.to_string())?;
+        debug_assert_eq!(prepared.root, root.native);
+        let mut init = prepare_workspace_from_locked_root(root, lock, clear_cache)?;
+        init.external_session = Some(prepared.session);
+        init.initial_relative_path = prepared.active_relative_path;
+        Ok::<WorkspaceInit, String>(init)
+    });
+    cx.spawn(async move |cx| match task.await {
+        Ok(init) => {
+            let _ = cx.update(|cx| open_workspace(init, settings, diagnostics, cx));
+        }
+        Err(message) => {
+            tracing::error!(error = %message, "external-file bootstrap failed");
+            let _ = cx.update(|cx| open_landing_with_error(settings, diagnostics, message, cx));
+        }
+    })
+    .detach();
+}
+
 pub fn prepare_and_open(
     path: PathBuf,
     settings: AppSettings,
@@ -156,10 +225,54 @@ pub fn prepare_and_open(
 }
 
 pub(crate) fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<WorkspaceInit, String> {
+    prepare_workspace_internal(path, clear_cache)
+}
+
+fn prepare_workspace_internal(path: PathBuf, clear_cache: bool) -> Result<WorkspaceInit, String> {
+    let path = if !path.is_dir()
+        && external_workspace_root()
+            .ok()
+            .as_ref()
+            .is_some_and(|managed| managed == &path)
+    {
+        ensure_external_workspace_root().map_err(|error| error.to_string())?
+    } else {
+        path
+    };
     let root = VaultRoot::open(&path).map_err(|e| e.to_string())?;
+    let managed_external = is_external_workspace_root(&root.native);
     let _metadata =
         ensure_metadata(&root.native, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
     let lock = VaultInstanceLock::acquire(&root).map_err(|e| e.to_string())?;
+
+    if managed_external {
+        // Opening the system workspace from the Vault chooser is a first-class operation, but it
+        // remains a managed mode rather than a normal recent/last vault. Take the lock before
+        // session repair so a second process cannot mutate mirror metadata concurrently.
+        let prepared = open_external_workspace().map_err(|error| error.to_string())?;
+        let prepared_root = prepared
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| prepared.root.clone());
+        if prepared_root != root.native {
+            return Err(
+                "Managed external workspace path does not match InkVault system data".into(),
+            );
+        }
+        let mut init = prepare_workspace_from_locked_root(root, lock, clear_cache)?;
+        init.external_session = Some(prepared.session);
+        init.initial_relative_path = prepared.active_relative_path;
+        return Ok(init);
+    }
+
+    prepare_workspace_from_locked_root(root, lock, clear_cache)
+}
+
+fn prepare_workspace_from_locked_root(
+    root: VaultRoot,
+    lock: VaultInstanceLock,
+    clear_cache: bool,
+) -> Result<WorkspaceInit, String> {
     if clear_cache {
         for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
             let file = lock.cache_dir.join(name);
@@ -182,6 +295,8 @@ pub(crate) fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<Work
         decorations,
         index_writer,
         search_worker,
+        external_session: None,
+        initial_relative_path: None,
     })
 }
 

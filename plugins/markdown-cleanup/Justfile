@@ -1,20 +1,26 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
 root := justfile_directory()
+toolchain := "1.98.0"
 
-# Install the one Rust target required to author InkVault WASM components.
+# Fast, read-only prerequisite check. It fails before Cargo starts resolving/compiling.
+preflight:
+    bash "{{root}}/../../scripts/plugin-preflight.sh"
+
+# Explicit opt-in repair: installs the pinned Rust toolchain/target through the active rustup.
 setup:
-    rustup target add wasm32-wasip2
+    bash "{{root}}/../../scripts/plugin-preflight.sh" --fix
 
-# Exercise the same SDK-level plugin logic on the host, plus the reusable cleanup corpus and SDK.
-test:
-    cargo test --manifest-path "{{root}}/Cargo.toml"
-    cargo test --manifest-path "{{root}}/../../Cargo.toml" -p inkvault-markdown-cleanup
-    cargo test --manifest-path "{{root}}/../../sdk/rust/inkvault-plugin-sdk/Cargo.toml"
+# Exercise SDK-level plugin logic on the pinned toolchain, plus the reusable cleanup corpus and SDK.
+test: preflight
+    rustup run {{toolchain}} cargo test --manifest-path "{{root}}/Cargo.toml" --locked
+    rustup run {{toolchain}} cargo test --manifest-path "{{root}}/../../Cargo.toml" -p inkvault-markdown-cleanup --locked
+    rustup run {{toolchain}} cargo test --manifest-path "{{root}}/../../sdk/rust/inkvault-plugin-sdk/Cargo.toml" --locked
 
-# Build the installable component and place its manifest beside it.
-build:
-    cargo build --manifest-path "{{root}}/Cargo.toml" --target wasm32-wasip2 --release
+# wasm32-wasip2 is Rust's WASI Preview 2 component-model target. WIT bindings are compiled by
+# wit-bindgen in this crate; cargo-component is not an implicit prerequisite for this sample.
+build: preflight
+    rustup run {{toolchain}} cargo build --manifest-path "{{root}}/Cargo.toml" --target wasm32-wasip2 --release --locked
     mkdir -p "{{root}}/dist"
     cp "{{root}}/target/wasm32-wasip2/release/inkvault_markdown_cleanup_plugin.wasm" "{{root}}/dist/markdown-cleanup.wasm"
     cp "{{root}}/plugin.toml" "{{root}}/dist/plugin.toml"

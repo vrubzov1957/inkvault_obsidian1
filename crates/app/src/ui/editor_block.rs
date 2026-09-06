@@ -80,6 +80,26 @@ pub fn line_height_px(style: TextStyleId) -> f32 {
     }
 }
 
+/// Editing is a source-oriented surface: every textual source row uses body metrics so Markdown
+/// structure cannot make caret rows jump vertically. Reading mode keeps presentation typography.
+#[must_use]
+pub fn font_px_for_mode(style: TextStyleId, reading_mode: bool) -> f32 {
+    if reading_mode {
+        font_px(style)
+    } else {
+        font_px(TextStyleId::Body)
+    }
+}
+
+#[must_use]
+pub fn line_height_px_for_mode(style: TextStyleId, reading_mode: bool) -> f32 {
+    if reading_mode {
+        line_height_px(style)
+    } else {
+        line_height_px(TextStyleId::Body)
+    }
+}
+
 #[must_use]
 pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedBlock {
     let mut visible_text_runs = block.runs.iter().filter_map(|run| match run {
@@ -701,6 +721,28 @@ mod tests {
     fn indent_guide_step_is_exactly_four_measured_space_cells() {
         assert!((indent_guide_step(8.25) - 33.0).abs() < f32::EPSILON);
         assert!((indent_guide_step(10.0) * 2.0 - 80.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn edit_mode_uses_one_text_metric_for_headings_code_and_body() {
+        let body_font = font_px_for_mode(TextStyleId::Body, false);
+        let body_line = line_height_px_for_mode(TextStyleId::Body, false);
+        for style in [
+            TextStyleId::Heading1,
+            TextStyleId::Heading2,
+            TextStyleId::Heading3,
+            TextStyleId::Heading,
+            TextStyleId::Code,
+            TextStyleId::Body,
+        ] {
+            assert_eq!(font_px_for_mode(style, false), body_font);
+            assert_eq!(line_height_px_for_mode(style, false), body_line);
+        }
+        assert_ne!(font_px_for_mode(TextStyleId::Heading1, true), body_font);
+        assert_ne!(
+            line_height_px_for_mode(TextStyleId::Heading1, true),
+            body_line
+        );
     }
 
     #[test]

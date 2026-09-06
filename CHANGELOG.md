@@ -1,5 +1,17 @@
 # Changelog
 
+## Iteration 23 — inline filename title, focused Spotlight, robust packaging/plugins and managed external files — 2026-09-06
+
+- Added an Obsidian-style virtual editable filename title above Markdown source; new notes focus/select it immediately, header edits are capped at 32 Unicode characters with a notice, and existing save-first/collision-safe rename remains authoritative.
+- Added Spotlight **Search current file** as a non-navigating scope that reuses the existing revision-guarded yellow highlight worker.
+- Fixed macOS Cargo Packager invocation with explicit `--config packager.json`; added manual-only cross-platform CI/package workflows, portable Linux/Windows/macOS archives, SHA-256 sidecars and GitHub release installers. `.md`/`.markdown` system association remains deliberately gated on native repeated-open routing verification.
+- Added pinned Rust 1.98.0 / `wasm32-wasip2` plugin preflight/setup scripts and made the sample plugin run all Cargo work through the selected rustup toolchain.
+- Markdown Cleanup now keeps localhost/private/special-purpose HTTP(S) endpoints inline as code text instead of moving them into the numbered Links appendix.
+- Added ADR-0010 managed external-file workspace and its schema-2 follow-up: UTF-8 text files opened outside a vault use persistent opaque Markdown mirrors, a 64 MiB/binary guard, stable mirror identity independent of folder, optional external-path fingerprints and explicit conflict-checked outward Save. **Temporary files** is selectable from the Vault chooser without becoming a recent/last user vault; unsourced notes autosave locally, derive their display title from content and use native Save As on Cmd+S. Mirror/folder moves preserve external associations and startup repairs moved paths by unique stable mirror filename.
+- Moved physical source-line numbers to the editor viewport's visible left edge with thin row separators. Editing mode now gives heading/code/body text identical font-size, line-height and per-row vertical spacing while preserving heading weight/color; varied heading typography stays in Reading mode.
+- Hardened Temporary-files metadata against stale background session overwrites and fail-closed duplicate mirror repair; unsourced mirrors can no longer be deleted through the synchronized-history removal path because they may be the only durable copy.
+
+
 ## Iteration 22 — scroll hot path, complete transforms and Settings ergonomics — 2026-09-06
 
 - UX correction pass: soft-wrapped list paragraphs and ordinary leading-tab/space paragraphs now keep a stable hanging indent; the Markdown Cleanup two-command picker sizes to both complete cards without a needless scroll viewport; file-tree hover rows span the sidebar width; transparent-titlebar native drag ownership is restricted to explicit blank regions instead of wrapping interactive tabs/buttons.

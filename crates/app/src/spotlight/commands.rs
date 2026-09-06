@@ -6,7 +6,7 @@ pub enum SpotlightCommandAction {
     NewNote,
     NewFolder,
     SearchAll,
-    FindInFile,
+    SearchCurrentFile,
     SaveNote,
     ToggleSidebar,
     ToggleEditorFocus,
@@ -52,11 +52,11 @@ const COMMANDS: &[SpotlightCommandSpec] = &[
         action: SpotlightCommandAction::SearchAll,
     },
     SpotlightCommandSpec {
-        id: "edit.find_in_file",
-        title: "Find in current note",
-        keywords: "find current file note",
-        shortcut: "Cmd/Ctrl+F",
-        action: SpotlightCommandAction::FindInFile,
+        id: "nav.search_current_file",
+        title: "Search current file",
+        keywords: "find highlight current file note without navigation",
+        shortcut: "",
+        action: SpotlightCommandAction::SearchCurrentFile,
     },
     SpotlightCommandSpec {
         id: "note.save",
@@ -94,6 +94,16 @@ const COMMANDS: &[SpotlightCommandSpec] = &[
         action: SpotlightCommandAction::OpenVaultManager,
     },
 ];
+
+#[must_use]
+pub fn current_file_search() -> SpotlightCommandMatch {
+    let spec = COMMANDS
+        .iter()
+        .find(|spec| spec.action == SpotlightCommandAction::SearchCurrentFile)
+        .copied()
+        .expect("current-file search command is part of the static command table");
+    SpotlightCommandMatch { spec, score: 0 }
+}
 
 #[must_use]
 pub fn ranked(
@@ -185,6 +195,17 @@ mod tests {
         assert_eq!(
             matches.first().map(|item| item.spec.id),
             Some("editor.toggle_focus")
+        );
+    }
+
+    #[test]
+    fn current_file_search_is_available_as_a_pinned_spotlight_command() {
+        let command = current_file_search();
+        assert_eq!(command.spec.id, "nav.search_current_file");
+        assert_eq!(command.spec.title, "Search current file");
+        assert_eq!(
+            command.spec.action,
+            SpotlightCommandAction::SearchCurrentFile
         );
     }
 
