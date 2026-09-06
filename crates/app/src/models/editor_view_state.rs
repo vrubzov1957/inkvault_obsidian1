@@ -1,6 +1,9 @@
 use inkvault_core::{
     DocumentId, Revision, SourceOffset,
-    display_map::{DisplayMap, build_display_map_with_cursor, inline_reveal_spans_at},
+    display_map::{
+        DisplayMap, build_display_map_with_cursor, build_reading_display_map,
+        inline_reveal_spans_at,
+    },
 };
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
@@ -23,6 +26,7 @@ struct ProjectionCache {
     document_id: DocumentId,
     revision: Revision,
     reveal_line: usize,
+    reading_mode: bool,
     reveal_spans: Vec<Range<SourceOffset>>,
     map: Arc<DisplayMap>,
 }
@@ -33,6 +37,9 @@ pub struct EditorViewState {
     pub dirty_since: HashMap<DocumentId, Instant>,
     pub save_in_flight: HashMap<DocumentId, u64>,
     pub pending_scroll_line: Option<usize>,
+    /// Physical source-line anchor used when switching between editing and Reading mode, where
+    /// several source lines can collapse into one visual paragraph block.
+    pub pending_scroll_source_line: Option<usize>,
     pub top_visible_line: usize,
     pub scrolled_from_top: bool,
     source_snapshot: Option<SourceSnapshotCache>,
@@ -108,6 +115,7 @@ impl EditorViewState {
         source: &str,
         reveal_line: usize,
         reveal_cursor: Option<SourceOffset>,
+        reading_mode: bool,
     ) -> Arc<DisplayMap> {
         // The precise-inline reveal model must not turn normal caret motion into an O(document)
         // reprojection. Cache by the *set of syntax ranges* containing the caret, not by its raw
@@ -119,25 +127,43 @@ impl EditorViewState {
             && cache.document_id == document_id
             && cache.revision == revision
             && cache.reveal_line == reveal_line
+            && cache.reading_mode == reading_mode
             && cache.reveal_spans == reveal_spans
         {
             return cache.map.clone();
         }
 
-        let map = Arc::new(build_display_map_with_cursor(
-            source,
-            revision,
-            reveal_line,
-            reveal_cursor,
-        ));
+        let map = if reading_mode {
+            Arc::new(build_reading_display_map(source, revision))
+        } else {
+            Arc::new(build_display_map_with_cursor(
+                source,
+                revision,
+                reveal_line,
+                reveal_cursor,
+            ))
+        };
         self.projection = Some(ProjectionCache {
             document_id,
             revision,
             reveal_line,
+            reading_mode,
             reveal_spans,
             map: map.clone(),
         });
         map
+    }
+
+    #[must_use]
+    pub fn current_projection(&self) -> Option<&DisplayMap> {
+        self.projection.as_ref().map(|cache| cache.map.as_ref())
+    }
+
+    #[must_use]
+    pub fn source_line_for_block_index(&self, block_index: usize) -> usize {
+        self.current_projection()
+            .and_then(|map| map.blocks.get(block_index))
+            .map_or(block_index, |block| block.line_index)
     }
 
     pub fn invalidate_projection(&mut self) {
@@ -184,5 +210,31 @@ mod tests {
         assert_eq!(first, "Words: 2   Characters: 7");
         assert_eq!(cached, first);
         assert_eq!(refreshed, "Words: 3   Characters: 13");
+    }
+
+    #[test]
+    fn projection_cache_distinguishes_reading_mode() {
+        let mut state = EditorViewState::default();
+        let source = "alpha\nbeta";
+        let editing = state.projection_with_reveal(
+            DocumentId(7),
+            Revision(1),
+            source,
+            usize::MAX,
+            None,
+            false,
+        );
+        assert_eq!(editing.blocks.len(), 2);
+
+        let reading = state.projection_with_reveal(
+            DocumentId(7),
+            Revision(1),
+            source,
+            usize::MAX,
+            None,
+            true,
+        );
+        assert_eq!(reading.blocks.len(), 1);
+        assert_eq!(reading.blocks[0].visible_text(), "alpha beta");
     }
 }

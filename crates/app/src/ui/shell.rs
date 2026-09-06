@@ -19,6 +19,7 @@ pub const BG_TAB_INACTIVE: Rgba = BG_TAB;
 pub const BG_SELECTED: Rgba = rgba(0x272b2fff); // selected tree row
 pub const BG_HOVER: Rgba = rgba(0x252a31ff);
 pub const BG_CODE: Rgba = rgba(0x282c34ff); // fenced code surface
+pub const MINIMAP_CODE_BG: Rgba = rgba(0x343a44ff); // elevated overview block surface
 pub const SEARCH_MATCH_BG: Rgba = rgba(0x6f5d24ff); // muted yellow global-search term highlight
 pub const MARKDOWN_HIGHLIGHT_BG: Rgba = rgba(0x5f5224cc); // Obsidian-like ==highlight== fill
 pub const BORDER: Rgba = rgba(0x35393fff);

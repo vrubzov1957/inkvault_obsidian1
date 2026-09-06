@@ -1,6 +1,8 @@
 use inkvault_core::{
     Revision, SourceOffset,
-    display_map::{CodeBlockPart, TextStyleId, VisualRun, build_display_map},
+    display_map::{
+        CodeBlockPart, TextStyleId, VisualRun, build_display_map, build_reading_display_map,
+    },
 };
 
 #[test]
@@ -192,6 +194,62 @@ fn inactive_unordered_list_marker_is_typographic_bullet_but_source_addressable()
                 && source.end == SourceOffset(4)
                 && label == "• "
     )));
+}
+
+#[test]
+fn reading_mode_collapses_commonmark_soft_line_breaks_to_spaces() {
+    let map = build_reading_display_map("alpha\nbeta\ngamma", Revision(30));
+    assert_eq!(map.source_line_count, 3);
+    assert_eq!(map.blocks.len(), 1);
+    assert_eq!(map.blocks[0].visible_text(), "alpha beta gamma");
+    assert_eq!(map.source_line_range_for_block(0), Some(0..3));
+    assert_eq!(map.block_index_for_source_line(0), Some(0));
+    assert_eq!(map.block_index_for_source_line(2), Some(0));
+}
+
+#[test]
+fn reading_mode_preserves_commonmark_hard_line_breaks_without_markers() {
+    let spaces = build_reading_display_map("alpha  \nbeta", Revision(31));
+    assert_eq!(spaces.blocks.len(), 2);
+    assert_eq!(spaces.blocks[0].visible_text(), "alpha");
+    assert_eq!(spaces.blocks[1].visible_text(), "beta");
+
+    let backslash = build_reading_display_map("alpha\\\n  beta", Revision(32));
+    assert_eq!(backslash.blocks.len(), 2);
+    assert_eq!(backslash.blocks[0].visible_text(), "alpha");
+    assert_eq!(backslash.blocks[1].visible_text(), "beta");
+}
+
+#[test]
+fn reading_mode_keeps_blank_and_block_starts_as_visual_boundaries() {
+    let source = "alpha\n\nbeta\n- item\ncontinuation\n# heading\n> quote\n> continued\nlazy quote continuation";
+    let map = build_reading_display_map(source, Revision(33));
+    let visible = map
+        .blocks
+        .iter()
+        .map(|block| block.visible_text())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        visible,
+        vec![
+            "alpha",
+            "",
+            "beta",
+            "• item continuation",
+            "heading",
+            "quote continued lazy quote continuation"
+        ]
+    );
+}
+
+#[test]
+fn reading_mode_keeps_fenced_code_on_physical_rows() {
+    let source = "```rust\nlet x = 1;\n```";
+    let map = build_reading_display_map(source, Revision(34));
+    assert_eq!(map.blocks.len(), 3);
+    assert_eq!(map.blocks[0].code_block, Some(CodeBlockPart::OpeningFence));
+    assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::Body));
+    assert_eq!(map.blocks[2].code_block, Some(CodeBlockPart::ClosingFence));
 }
 
 #[test]

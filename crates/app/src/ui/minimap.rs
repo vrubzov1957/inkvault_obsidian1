@@ -4,7 +4,7 @@ use crate::{
         model::MINIMAP_VISUAL_ROW_PITCH_PX,
         rasterizer::{MinimapPalette, rasterize},
     },
-    ui::shell::{ACCENT, BG_CODE, BG_ROOT, CODE, LINK, TEXT, TEXT_MUTED},
+    ui::shell::{ACCENT, BG_ROOT, CODE, LINK, MINIMAP_CODE_BG, TEXT, TEXT_MUTED},
 };
 use gpui::{RenderImage, Rgba, canvas, fill, prelude::*, px, size};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -168,7 +168,7 @@ fn palette() -> MinimapPalette {
         // The minimap is a miniature of the editor surface. Using BG_TAB here made fenced-code
         // BG_CODE literally indistinguishable because both tokens were 0x282c34.
         background: bgra(BG_ROOT),
-        code_background: bgra(BG_CODE),
+        code_background: bgra(MINIMAP_CODE_BG),
         text: bgra(TEXT),
         link: bgra(LINK),
         code: bgra(CODE),

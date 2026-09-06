@@ -1,3 +1,4 @@
+pub mod decorations;
 pub mod lock;
 pub mod metadata;
 pub mod model;
@@ -6,6 +7,10 @@ pub mod reconcile;
 pub mod scan;
 pub mod watcher;
 
+pub use decorations::{
+    TreeLabelColor, VaultDecorations, decorations_dir_for_vault, load_vault_decorations,
+    save_vault_decorations,
+};
 pub use lock::{VaultInstanceLock, cache_dir_for_vault, vault_key};
 pub use metadata::{VaultMetadata, ensure_metadata};
 pub use model::{

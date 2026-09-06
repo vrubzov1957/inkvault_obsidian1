@@ -1,5 +1,17 @@
 # Changelog
 
+## Iteration 19 — focus shell, minimap/scrollbar fidelity, labels and code syntax — 2026-09-06
+
+- Fixed the Iteration 18 test-only type inference regression in minimap rasterizer and consumed `WorkspaceBlockFocus::active()` so the reported dead-code warning is removed without an allow.
+- Refined Editor focus mode: editor toolbar remains at the same position, the minimap/sidebar/tabs/status are not rendered, and a compact native drag/traffic-light guard preserves macOS window controls. The transient scroll-to-top action moved from a floating editor overlay into the toolbar.
+- Corrected the first Iteration 19 scrollbar approach after target-host feedback: editor thumb position/drag now use stable physical source-document units plus only currently materialized viewport geometry, independent from minimap drift and GPUI's changing cold-row pixel maximum. Reading-mode visual paragraphs map back to the same source-line authority.
+- Reading mode now applies CommonMark-style line-break presentation: ordinary paragraph line endings collapse to a space, two trailing spaces or a trailing backslash keep a hard visual break, blank/true block starts remain boundaries, and blockquote paragraphs support repeated `>` lines plus lazy continuation. Editing/Live Preview keeps its source-line projection unchanged.
+- Simplified the focus control to two compact diagonal arrows with the same borderless muted/accent behavior as Reading Mode, and changed toolbar scroll-to-top from an immediate jump to a short cancellable ease-out animation.
+- Narrowed the minimap default from 88 px to 48 px with legacy-default migration, added centered text gutters, and strengthened fenced-code overview surfaces.
+- Expanded the zero-new-dependency fenced-code highlighter to Java/C/C++/C#/Go/Kotlin/Swift/PHP/Ruby/SQL/Lua in addition to the existing Rust/JS/TS/Python/shell/data/markup families; grammar-quality Tree-sitter/syntect options are documented but deliberately not added to the hot path.
+- Added Finder-style seven-color file/folder labels from the tree context menu. Sparse label state is atomically/coalesced in OS application-support `decorations.json`, follows rename/move prefixes, is pruned on delete/trash, and never writes metadata into the vault (ADR-0008).
+- Native Rust/GPUI fmt/clippy/test/build remains not-run in the artifact environment because the pinned toolchain is unavailable; source-level audit and archive integrity are used only as supplementary checks.
+
 ## Iteration 16 — experimental local plugin platform and Markdown Cleanup SDK — 2026-09-05
 
 - Removed the Iteration 15 `dead_code` warnings by deleting the obsolete minimap ratio wrappers and unused `PreparedImage.source` field rather than suppressing warnings.

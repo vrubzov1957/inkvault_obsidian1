@@ -15,6 +15,11 @@ pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 280.0;
 pub const UI_ZOOM_MIN: f32 = 0.75;
 pub const UI_ZOOM_MAX: f32 = 1.50;
+pub const MINIMAP_DEFAULT_WIDTH: f32 = 48.0;
+pub const MINIMAP_WIDTH_MIN: f32 = 40.0;
+pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
+pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
+const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,7 +93,7 @@ impl Default for AppSettings {
             show_status_bar: true,
             reading_mode: false,
             minimap_mode: MinimapMode::Off,
-            minimap_width: 88.0,
+            minimap_width: MINIMAP_DEFAULT_WIDTH,
             minimap_max_columns: 96,
             last_vault: None,
             recent_vaults: Vec::new(),
@@ -105,7 +110,14 @@ impl AppSettings {
         self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
         self.tree_font_size = self.tree_font_size.clamp(10.0, 22.0);
         self.ui_zoom = self.ui_zoom.clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
-        self.minimap_width = self.minimap_width.clamp(64.0, 120.0);
+        // Iteration 19 narrows the overview substantially. Migrate only the exact legacy default;
+        // explicit custom widths keep their value (subject to the new safe bounds).
+        if (self.minimap_width - LEGACY_MINIMAP_DEFAULT_WIDTH).abs() < f32::EPSILON {
+            self.minimap_width = MINIMAP_DEFAULT_WIDTH;
+        }
+        self.minimap_width = self
+            .minimap_width
+            .clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
         self.minimap_max_columns = self.minimap_max_columns.clamp(48, 160);
         if self.ui_font_family.trim().is_empty() {
             self.ui_font_family = "Menlo".into();
@@ -486,7 +498,7 @@ mod tests {
         assert_eq!(settings.ui_zoom, 1.0);
         assert!(!settings.reading_mode);
         assert_eq!(settings.minimap_mode, MinimapMode::Off);
-        assert_eq!(settings.minimap_width, 88.0);
+        assert_eq!(settings.minimap_width, MINIMAP_DEFAULT_WIDTH);
         assert_eq!(settings.minimap_max_columns, 96);
     }
 
@@ -524,7 +536,7 @@ mod tests {
         assert_eq!(settings.ui_font_size, 22.0);
         assert_eq!(settings.tree_font_size, 10.0);
         assert_eq!(settings.ui_zoom, UI_ZOOM_MAX);
-        assert_eq!(settings.minimap_width, 120.0);
+        assert_eq!(settings.minimap_width, MINIMAP_WIDTH_MAX);
         assert_eq!(settings.minimap_max_columns, 160);
         assert_eq!(settings.ui_font_family, "Menlo");
         assert_eq!(settings.tree_font_family, "Menlo");

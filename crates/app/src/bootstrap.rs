@@ -9,7 +9,9 @@ use gpui::{
 use inkvault_core::{
     VaultRoot,
     session::{AppSettings, TreeSortMode, load_settings, load_vault_session},
-    vault::{VaultInstanceLock, ensure_metadata, scan_vault},
+    vault::{
+        VaultDecorations, VaultInstanceLock, ensure_metadata, load_vault_decorations, scan_vault,
+    },
 };
 use inkvault_search_index::{IndexWriter, SearchWorker};
 use std::path::PathBuf;
@@ -42,6 +44,7 @@ pub struct WorkspaceInit {
     pub tree: inkvault_core::vault::VaultTreeSnapshot,
     pub lock: VaultInstanceLock,
     pub session: inkvault_core::session::VaultSession,
+    pub decorations: VaultDecorations,
     pub index_writer: IndexWriter,
     pub search_worker: SearchWorker,
 }
@@ -144,6 +147,7 @@ pub(crate) fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<Work
     }
     let tree = scan_vault(&root, 1).map_err(|e| e.to_string())?;
     let session = load_vault_session(&lock.cache_dir);
+    let decorations = load_vault_decorations(&root.native);
     let index_path = lock.cache_dir.join("index.sqlite");
     let index_writer = IndexWriter::spawn(index_path.clone(), 4096).map_err(|e| e.to_string())?;
     let search_worker = SearchWorker::spawn(index_path, 32).map_err(|e| e.to_string())?;
@@ -152,6 +156,7 @@ pub(crate) fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<Work
         tree,
         lock,
         session,
+        decorations,
         index_writer,
         search_worker,
     })

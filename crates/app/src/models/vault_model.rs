@@ -4,7 +4,7 @@ use inkvault_core::{
     quick_open::{PathItem, PathItemKind, QuickOpenMatcher},
     save::SaveState,
     session::{SessionTab, TreeSortMode, VaultSession},
-    vault::{VaultInstanceLock, VaultNodeKind, VaultTreeSnapshot},
+    vault::{VaultDecorations, VaultInstanceLock, VaultNodeKind, VaultTreeSnapshot},
 };
 use std::collections::{HashMap, HashSet};
 
@@ -26,6 +26,7 @@ pub struct VaultModel {
     pub tree: VaultTreeSnapshot,
     pub _instance_lock: VaultInstanceLock,
     pub session: VaultSession,
+    pub decorations: VaultDecorations,
     pub documents: HashMap<DocumentId, Document>,
     pub file_to_document: HashMap<FileId, DocumentId>,
     pub loading_files: HashSet<FileId>,
@@ -45,6 +46,7 @@ impl VaultModel {
         tree: VaultTreeSnapshot,
         lock: VaultInstanceLock,
         session: VaultSession,
+        decorations: VaultDecorations,
     ) -> Self {
         let items = path_items(&tree);
         let expanded = session
@@ -59,6 +61,7 @@ impl VaultModel {
             _instance_lock: lock,
             tree_sort: session.tree_sort,
             session,
+            decorations,
             documents: HashMap::new(),
             file_to_document: HashMap::new(),
             loading_files: HashSet::new(),

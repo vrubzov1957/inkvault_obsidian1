@@ -68,6 +68,12 @@ pub fn rasterize(
     }
 
     let columns = u32::from(snapshot.max_columns.max(1));
+    let text_gutter = if width >= 24 { (width / 8).max(2) } else { 1 };
+    let text_x0 = text_gutter.min(width.saturating_sub(1));
+    let text_x1 = width
+        .saturating_sub(text_gutter)
+        .max(text_x0.saturating_add(1));
+    let text_width = text_x1.saturating_sub(text_x0).max(1);
     for (y, selected) in selected_rows.into_iter().enumerate() {
         let Some(row_index) = selected else {
             continue;
@@ -101,11 +107,15 @@ pub fn rasterize(
         }
         for cell in row.cells.iter() {
             let column = u32::from(cell.column).min(columns.saturating_sub(1));
-            let x0 = ((column as f32 / columns as f32) * width as f32).floor() as u32;
-            let x1 =
-                (((column.saturating_add(1)) as f32 / columns as f32) * width as f32).ceil() as u32;
-            let x0 = x0.min(width.saturating_sub(1));
-            let x1 = x1.clamp(x0.saturating_add(1), width);
+            // The editor's readable column does not occupy the whole content surface. Keep the
+            // same visual proportion in the overview instead of stretching 83 columns edge-to-edge.
+            let x0 =
+                text_x0 + ((column as f32 / columns as f32) * text_width as f32).floor() as u32;
+            let x1 = text_x0
+                + (((column.saturating_add(1)) as f32 / columns as f32) * text_width as f32).ceil()
+                    as u32;
+            let x0 = x0.min(text_x1.saturating_sub(1));
+            let x1 = x1.clamp(x0.saturating_add(1), text_x1);
             let color = palette.color(cell.kind);
 
             if cell.pattern & 0b01 != 0 {
@@ -240,6 +250,23 @@ mod tests {
     }
 
     #[test]
+    fn text_texture_keeps_readable_column_gutters_instead_of_stretching_edge_to_edge() {
+        let snapshot = build_snapshot(DocumentId(1), Revision(2), &"x".repeat(83), 83);
+        let bitmap = rasterize(&snapshot, 48, 2, palette(), 0);
+        let background = palette().background;
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
+            let offset = (y * 48 + x) * 4;
+            bitmap.pixels[offset..offset + 4].try_into().unwrap()
+        };
+        assert_eq!(pixel(0, 0), background);
+        assert_eq!(pixel(47, 0), background);
+        assert!(
+            (4..44).any(|x| pixel(x, 0) != background || pixel(x, 1) != background),
+            "text should still paint inside the gutters"
+        );
+    }
+
+    #[test]
     fn fenced_code_rows_keep_continuous_code_surface_background() {
         let snapshot = build_snapshot(
             DocumentId(1),
@@ -248,7 +275,7 @@ mod tests {
             83,
         );
         let bitmap = rasterize(&snapshot, 83, 6, palette(), 0);
-        let pixel = |x: usize, y: usize| {
+        let pixel = |x: usize, y: usize| -> [u8; 4] {
             let offset = (y * 83 + x) * 4;
             bitmap.pixels[offset..offset + 4].try_into().unwrap()
         };

@@ -390,3 +390,19 @@ just dev /absolute/path/to/disposable-vault
 10. Without resizing, editing, zooming or changing font size, scroll top → middle → bottom while watching the far-right scrollbar thumb. Thumb height must remain constant; position should move smoothly, including fractional motion inside a tall top item.
 11. Repeat with headings, code blocks and very tall wrapped paragraphs. Record any remaining progress approximation separately from thumb-height oscillation; do not reconnect scrollbar geometry to minimap state.
 12. Exercise a note above 4096 projected minimap rows. Navigation/overlay mapping should remain source-correct, but the miniature texture may be globally sampled; verify this limitation is visually acceptable before raising the raster bound.
+
+---
+
+# Iteration 19 follow-up verification — document scrollbar, focus icon, animated top, Reading breaks
+
+Run the normal native command set, then verify these target-host regressions explicitly:
+
+1. On a long variable-height Markdown note, scroll top → middle → bottom and back. The far-right editor scrollbar must track the **whole source document** and must not reach top/bottom while editor content can still move. Minimap follow-window drift must not move or clamp the scrollbar thumb.
+2. Repeat with the minimap disabled, `Auto`, and `Always`; editor scrollbar position must be the same for the same editor viewport.
+3. Drag the editor thumb over a long mixed-height note. It must navigate proportionally through source-document position without using the minimap or a cold-row pixel maximum.
+4. The focus/fullscreen control beside Reading Mode must show only two diagonal arrows (down-left/up-right), have no persistent border/fill, and change only the icon to the accent color when active.
+5. Scroll down until the toolbar up-arrow appears and click it. Return-to-top should complete quickly with a short ease-out animation, not a single-frame jump. Repeated clicks must not leave competing animations.
+6. Reading Mode: `alpha\nbeta` in one paragraph must render as `alpha beta`; `alpha  \nbeta` and `alpha\\\nbeta` must retain a hard visual line break while hiding the marker. Blank lines, new list items, headings, quotes, rules and fenced code must remain structural boundaries. Toggle Reading Mode at mid-document and verify the viewport stays on the same physical source area.
+7. Repeat session save/restart while Reading Mode is active. The restored viewport anchor must resolve through physical source lines, not a Reading-mode visual-block index.
+
+CommonMark reference for line-break acceptance: <https://spec.commonmark.org/0.31.2/#hard-line-breaks> and <https://spec.commonmark.org/0.31.2/#soft-line-breaks>.

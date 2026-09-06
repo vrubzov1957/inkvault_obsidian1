@@ -56,8 +56,8 @@ use gpui::{
     AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
     EntityInputHandler, FocusHandle, Focusable, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
     ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
-    ScrollWheelEvent, SharedString, StyledText, TextLayout, Timer, UTF16Selection, Window,
-    WindowControlArea, canvas, div, fill, font, img, list, prelude::*, px, rems, size,
+    Rgba, ScrollWheelEvent, SharedString, StyledText, TextLayout, Timer, UTF16Selection, Window,
+    WindowControlArea, canvas, div, fill, font, img, list, point, prelude::*, px, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -72,12 +72,14 @@ use inkvault_core::{
         SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
     },
     session::{
-        AppSettings, MinimapMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
-        TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
+        AppSettings, MINIMAP_WIDTH_MAX, MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_STEP, MinimapMode,
+        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TreeSortMode, UI_ZOOM_MAX,
+        UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
     },
     vault::{
-        VaultDelta, VaultNodeKind, VaultWatcher, create_folder, create_note, full_reconcile,
-        full_reconcile_after_rename, move_to, move_to_trash, rename, validate_rename_stem,
+        TreeLabelColor, VaultDecorations, VaultDelta, VaultNodeKind, VaultWatcher, create_folder,
+        create_note, full_reconcile, full_reconcile_after_rename, move_to, move_to_trash, rename,
+        save_vault_decorations, validate_rename_stem,
     },
 };
 use inkvault_search_index::{
@@ -115,11 +117,35 @@ const MINIMAP_RETRY_DELAY: Duration = Duration::from_millis(120);
 const MINIMAP_AUTO_LINE_THRESHOLD: u32 = 200;
 const MINIMAP_WHEEL_LINE_PX: f32 = 20.0;
 const MINIMAP_WHEEL_SCROLL_MULTIPLIER: f32 = 4.0;
+const SCROLL_TO_TOP_FRAMES: u8 = 9;
+const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
 const BASE_REM_SIZE: f32 = 16.0;
 const UI_ZOOM_STEP: f32 = 0.10;
 
 fn minimap_wheel_scroll_distance(delta_y: f32) -> f32 {
     -delta_y * MINIMAP_WHEEL_SCROLL_MULTIPLIER
+}
+
+const TREE_LABEL_OPTIONS: [TreeLabelColor; 7] = [
+    TreeLabelColor::Red,
+    TreeLabelColor::Orange,
+    TreeLabelColor::Yellow,
+    TreeLabelColor::Green,
+    TreeLabelColor::Blue,
+    TreeLabelColor::Purple,
+    TreeLabelColor::Gray,
+];
+
+fn tree_label_color(color: TreeLabelColor) -> Rgba {
+    match color {
+        TreeLabelColor::Red => gpui::rgba(0xff5f57ff),
+        TreeLabelColor::Orange => gpui::rgba(0xff9f0aff),
+        TreeLabelColor::Yellow => gpui::rgba(0xffd60aff),
+        TreeLabelColor::Green => gpui::rgba(0x30d158ff),
+        TreeLabelColor::Blue => gpui::rgba(0x0a84ffff),
+        TreeLabelColor::Purple => gpui::rgba(0xbf5af2ff),
+        TreeLabelColor::Gray => gpui::rgba(0x8e8e93ff),
+    }
 }
 
 fn unix_now_ms() -> i64 {
@@ -749,6 +775,7 @@ impl SettingsWindow {
                 let zoom_changed =
                     (workspace.app.settings.ui_zoom - settings.ui_zoom).abs() >= f32::EPSILON;
                 let top_line = workspace.editor_list.logical_scroll_top().item_ix;
+                let top_source_line = workspace.editor.source_line_for_block_index(top_line);
                 workspace.app.settings = settings.clone();
                 workspace.app.sidebar_visible = settings.sidebar_visible;
                 workspace.vault.tree_sort = tree_sort;
@@ -759,7 +786,10 @@ impl SettingsWindow {
                 workspace.editor.invalidate_projection();
                 workspace.editor_list_document = None;
                 workspace.editor_list_revision = None;
-                if reading_changed || zoom_changed {
+                if reading_changed {
+                    workspace.editor.pending_scroll_source_line = Some(top_source_line);
+                    workspace.editor.pending_scroll_line = None;
+                } else if zoom_changed {
                     workspace.editor.pending_scroll_line = Some(top_line);
                 }
                 workspace.reset_minimap_for_navigation();
@@ -1430,13 +1460,13 @@ impl SettingsWindow {
                             .child(
                                 div().flex().items_center().gap_2()
                                     .child(Self::control_button(&self.settings, "settings-window-minimap-narrower", "−", cx.listener(|this, _, _, cx| {
-                                        this.settings.minimap_width = (this.settings.minimap_width - 8.0).clamp(64.0, 120.0);
+                                        this.settings.minimap_width = (this.settings.minimap_width - MINIMAP_WIDTH_STEP).clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
                                         this.apply_to_workspace(cx);
                                         cx.notify();
                                     })))
                                     .child(div().w(rems(62.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(minimap_width))
                                     .child(Self::control_button(&self.settings, "settings-window-minimap-wider", "+", cx.listener(|this, _, _, cx| {
-                                        this.settings.minimap_width = (this.settings.minimap_width + 8.0).clamp(64.0, 120.0);
+                                        this.settings.minimap_width = (this.settings.minimap_width + MINIMAP_WIDTH_STEP).clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
                                         this.apply_to_workspace(cx);
                                         cx.notify();
                                     }))),
@@ -1958,12 +1988,16 @@ pub struct WorkspaceWindow {
     font_picker_list: ListState,
     sidebar_resize_active: bool,
     scrollbar_drag: Option<ScrollbarDrag>,
+    scroll_to_top_generation: u64,
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
     pending_file_operation: Option<PendingFileOperation>,
     pending_vault_switch: Option<PendingVaultSwitch>,
     session_dirty_since: Option<Instant>,
     last_persisted_session: VaultSession,
     session_write_thread: Option<thread::JoinHandle<(VaultSession, Result<(), String>)>>,
+    decorations_dirty_since: Option<Instant>,
+    last_persisted_decorations: VaultDecorations,
+    decorations_write_thread: Option<thread::JoinHandle<(VaultDecorations, Result<(), String>)>>,
 }
 
 impl WorkspaceWindow {
@@ -2007,6 +2041,7 @@ impl WorkspaceWindow {
         .detach();
 
         let last_persisted_session = init.session.clone();
+        let last_persisted_decorations = init.decorations.clone();
         let mut available_fonts = vec![
             app.settings.ui_font_family.clone(),
             app.settings.tree_font_family.clone(),
@@ -2029,7 +2064,13 @@ impl WorkspaceWindow {
             generation: repo_generation,
         });
         let mut workspace = Self {
-            vault: VaultModel::new(init.root, init.tree, init.lock, init.session),
+            vault: VaultModel::new(
+                init.root,
+                init.tree,
+                init.lock,
+                init.session,
+                init.decorations,
+            ),
             app,
             editor: EditorViewState::default(),
             search: SearchState::default(),
@@ -2103,12 +2144,16 @@ impl WorkspaceWindow {
             font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(220.0)),
             sidebar_resize_active: false,
             scrollbar_drag: None,
+            scroll_to_top_generation: 0,
             pending_tab_close: HashMap::new(),
             pending_file_operation: None,
             pending_vault_switch: None,
             session_dirty_since: None,
             last_persisted_session,
             session_write_thread: None,
+            decorations_dirty_since: None,
+            last_persisted_decorations,
+            decorations_write_thread: None,
         };
         let restore_files = workspace
             .vault
@@ -2202,6 +2247,7 @@ impl WorkspaceWindow {
         changed |= self.maybe_dispatch_minimap();
         changed |= self.capture_live_view_state_if_changed();
         changed |= self.maybe_persist_session();
+        changed |= self.maybe_persist_decorations();
         if (self.vault.active_document.is_some()
             || self.search.mode != SearchMode::None
             || self.rename_edit.is_some())
@@ -2628,6 +2674,22 @@ impl WorkspaceWindow {
                 self.show_notice(message);
             }
             AppEvent::ItemsTrashed { file_ids, message } => {
+                let trashed_paths = file_ids
+                    .iter()
+                    .filter_map(|file_id| {
+                        self.vault
+                            .tree
+                            .node(*file_id)
+                            .map(|node| node.relative_path.clone())
+                    })
+                    .collect::<Vec<_>>();
+                let mut decorations_changed = false;
+                for path in &trashed_paths {
+                    decorations_changed |= self.vault.decorations.remove_path_prefix(path);
+                }
+                if decorations_changed {
+                    self.mark_decorations_dirty();
+                }
                 let removed = file_ids.iter().copied().collect::<HashSet<_>>();
                 self.vault.remove_files_from_navigation(&removed);
                 for file_id in file_ids {
@@ -2670,6 +2732,9 @@ impl WorkspaceWindow {
                     }
                 }
                 VaultDelta::Deleted { path, .. } => {
+                    if self.vault.decorations.remove_path_prefix(path) {
+                        self.mark_decorations_dirty();
+                    }
                     let document_id = self
                         .vault
                         .documents
@@ -2693,6 +2758,9 @@ impl WorkspaceWindow {
                     }
                 }
                 VaultDelta::Renamed { file_id, from, to } => {
+                    if self.vault.decorations.rewrite_path_prefix(from, to) {
+                        self.mark_decorations_dirty();
+                    }
                     self.vault.expanded = std::mem::take(&mut self.vault.expanded)
                         .into_iter()
                         .map(|value| {
@@ -2952,13 +3020,14 @@ impl WorkspaceWindow {
             }
         };
         let top_line = top.item_ix;
+        let top_source_line = self.editor.source_line_for_block_index(top_line);
         self.editor.top_visible_line = top_line;
         self.editor.scrolled_from_top = top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
         if self.vault.session.upsert_file_view_state(
             document.relative_path.clone(),
             document.editor.cursor_offset().0,
             editor_selection_anchor_offset(document),
-            top_line,
+            top_source_line,
         ) {
             self.schedule_session_write();
         }
@@ -2982,6 +3051,7 @@ impl WorkspaceWindow {
         }
         let top = self.editor_list.logical_scroll_top();
         let top_line = top.item_ix;
+        let top_source_line = self.editor.source_line_for_block_index(top_line);
         let Some(document) = self.vault.documents.get(&document_id) else {
             return false;
         };
@@ -2993,7 +3063,7 @@ impl WorkspaceWindow {
             document.relative_path.clone(),
             document.editor.cursor_offset().0,
             editor_selection_anchor_offset(document),
-            top_line,
+            top_source_line,
         );
         if session_changed {
             self.schedule_session_write();
@@ -3010,6 +3080,7 @@ impl WorkspaceWindow {
             self.editor.top_visible_line = 0;
             self.editor.scrolled_from_top = false;
             self.editor.pending_scroll_line = None;
+            self.editor.pending_scroll_source_line = None;
             return;
         };
         let Some(document) = self.vault.documents.get_mut(&document_id) else {
@@ -3049,7 +3120,8 @@ impl WorkspaceWindow {
             .count();
         self.editor.top_visible_line = top_line;
         self.editor.scrolled_from_top = top_line > 0;
-        self.editor.pending_scroll_line = Some(top_line);
+        self.editor.pending_scroll_source_line = Some(top_line);
+        self.editor.pending_scroll_line = None;
         self.editor.invalidate_projection();
     }
 
@@ -4759,7 +4831,8 @@ impl WorkspaceWindow {
         };
         let line = match_line.unwrap_or(0);
         self.editor.reveal_line = line;
-        self.editor.pending_scroll_line = Some(line);
+        self.editor.pending_scroll_source_line = Some(line);
+        self.editor.pending_scroll_line = None;
         self.editor.invalidate_projection();
         self.reset_caret_blink();
         self.app.status_message = Some(if match_line.is_some() {
@@ -5106,7 +5179,8 @@ impl WorkspaceWindow {
             .bytes()
             .filter(|byte| *byte == b'\n')
             .count();
-        self.editor.pending_scroll_line = Some(line);
+        self.editor.pending_scroll_source_line = Some(line);
+        self.editor.pending_scroll_line = None;
     }
 
     fn open_internal_link_at(&mut self, offset: SourceOffset, cx: &mut Context<Self>) -> bool {
@@ -5215,14 +5289,17 @@ impl WorkspaceWindow {
     }
 
     fn toggle_reading_mode(&mut self, cx: &mut Context<Self>) {
-        // A reading/editing projection switch must not teleport the document. The display map
-        // keeps one block per source line, so retaining the logical top block is a stable anchor.
+        // Reading mode can collapse several physical source lines into one visual paragraph.
+        // Preserve a physical source-line anchor, not the current visual item index, so toggling
+        // presentation cannot teleport the document.
         let top_line = self.editor_list.logical_scroll_top().item_ix;
+        let top_source_line = self.editor.source_line_for_block_index(top_line);
         self.app.settings.reading_mode = !self.app.settings.reading_mode;
         self.mouse_selection_anchor = None;
         self.editor.invalidate_projection();
         self.editor_list_document = None;
-        self.editor.pending_scroll_line = Some(top_line);
+        self.editor.pending_scroll_source_line = Some(top_source_line);
+        self.editor.pending_scroll_line = None;
         self.persist_app_settings();
         self.show_notice(if self.app.settings.reading_mode {
             "Reading mode enabled"
@@ -5324,6 +5401,12 @@ impl WorkspaceWindow {
     }
 
     fn maybe_dispatch_minimap(&mut self) -> bool {
+        // Focus mode intentionally owns the full editor width. Do not keep rasterizing a hidden
+        // minimap in the background; when focus exits, the observed document signature below
+        // will naturally schedule a refresh if the document changed while the overview was hidden.
+        if self.editor_focus_mode_active() {
+            return false;
+        }
         if matches!(self.app.settings.minimap_mode, MinimapMode::Off)
             || self.editor_is_historical_preview()
         {
@@ -5376,9 +5459,9 @@ impl WorkspaceWindow {
             self.minimap_dispatch_due = Some(Instant::now() + MINIMAP_RETRY_DELAY);
             return false;
         }
-        let source = self.editor.source_snapshot(document_id, signature.1, || {
-            document.editor.source()
-        });
+        let source = self
+            .editor
+            .source_snapshot(document_id, signature.1, || document.editor.source());
         let generation = self.minimap_generation.wrapping_add(1).max(1);
         let request = MinimapRequest {
             generation,
@@ -5407,7 +5490,7 @@ impl WorkspaceWindow {
     }
 
     fn minimap_should_reserve(&self) -> bool {
-        if self.editor_is_historical_preview() {
+        if self.editor_focus_mode_active() || self.editor_is_historical_preview() {
             return false;
         }
         match self.app.settings.minimap_mode {
@@ -5455,9 +5538,14 @@ impl WorkspaceWindow {
             if item_bottom <= viewport_top {
                 continue;
             }
-            let source_line = map.blocks[index].line_index;
-            let visual_start = snapshot.visual_start_row_for_source_line(source_line);
-            let visual_end = snapshot.visual_end_row_for_source_line(source_line);
+            let source_range = map.source_line_range_for_block(index).unwrap_or_else(|| {
+                let source_line = map.blocks[index].line_index;
+                source_line..source_line.saturating_add(1)
+            });
+            let visual_start = snapshot.visual_start_row_for_source_line(source_range.start);
+            let visual_end = snapshot.visual_end_row_for_source_line(
+                source_range.end.saturating_sub(1).max(source_range.start),
+            );
             let visual_span = (visual_end - visual_start).max(1.0);
             let clipped_start = ((viewport_top - item_top) / item_height).clamp(0.0, 1.0);
             let clipped_end = ((viewport_bottom - item_top) / item_height).clamp(0.0, 1.0);
@@ -5480,17 +5568,30 @@ impl WorkspaceWindow {
         let bottom_index = top_index
             .saturating_add(visible.saturating_sub(1))
             .min(map.blocks.len().saturating_sub(1));
-        let top_line = map.blocks[top_index].line_index;
-        let bottom_line = map.blocks[bottom_index].line_index;
-        let top_visual = snapshot.visual_start_row_for_source_line(top_line);
-        let top_end = snapshot.visual_end_row_for_source_line(top_line);
+        let top_range = map
+            .source_line_range_for_block(top_index)
+            .unwrap_or_else(|| {
+                let line = map.blocks[top_index].line_index;
+                line..line.saturating_add(1)
+            });
+        let bottom_range = map
+            .source_line_range_for_block(bottom_index)
+            .unwrap_or_else(|| {
+                let line = map.blocks[bottom_index].line_index;
+                line..line.saturating_add(1)
+            });
+        let top_visual = snapshot.visual_start_row_for_source_line(top_range.start);
+        let top_end = snapshot
+            .visual_end_row_for_source_line(top_range.end.saturating_sub(1).max(top_range.start));
         let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
         let estimated_row =
             (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0);
         let within = (f32::from(top.offset_in_item).abs() / estimated_row).clamp(0.0, 0.999);
         let start = top_visual + (top_end - top_visual).max(1.0) * within;
         let end = snapshot
-            .visual_end_row_for_source_line(bottom_line)
+            .visual_end_row_for_source_line(
+                bottom_range.end.saturating_sub(1).max(bottom_range.start),
+            )
             .max(start);
         let total = snapshot.visual_row_count.max(1) as f32;
         (start.clamp(0.0, total), end.clamp(start, total))
@@ -5526,6 +5627,7 @@ impl WorkspaceWindow {
             &source,
             reveal_line,
             reveal_cursor,
+            self.app.settings.reading_mode,
         );
         if map.blocks.is_empty() {
             return;
@@ -5543,8 +5645,8 @@ impl WorkspaceWindow {
             },
         );
         let item_ix = map
-            .blocks
-            .partition_point(|block| block.line_index < target_line)
+            .block_index_for_source_line(target_line)
+            .unwrap_or(0)
             .min(map.blocks.len().saturating_sub(1));
         self.editor_list.scroll_to(ListOffset {
             item_ix,
@@ -6759,15 +6861,19 @@ impl WorkspaceWindow {
     }
 
     fn editor_scrollbar_units(&self, viewport_height: f32, item_count: usize) -> (f32, f32, f32) {
-        // Keep scrollbar geometry independent from the minimap projection. The virtual editor
-        // list is the scrollbar's authority; the minimap has its own projected visual-row scale.
-        // A fixed row estimate makes the thumb fraction stable while GPUI incrementally measures
-        // variable-height rows, instead of changing height as new bounds enter the cache.
+        // The editor scrollbar is a *document* position indicator. Do not derive either its
+        // extent or position from the minimap, and do not use GPUI's incrementally measured
+        // `max_offset_for_scrollbar`: for variable-height Markdown rows that max changes as cold
+        // rows are discovered and can make the thumb reach an edge while the document still
+        // scrolls. Source-line coordinates are stable for the entire document revision.
         let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
         let estimated_row =
             (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0);
-        let total_units = item_count.max(1) as f32;
-        let visible_units = (viewport_height / estimated_row).max(1.0).min(total_units);
+        let map = self
+            .editor
+            .current_projection()
+            .filter(|map| map.blocks.len() == item_count);
+        let total_units = map.map_or(item_count.max(1), |map| map.source_line_count.max(1)) as f32;
         let logical_top = self.editor_list.logical_scroll_top();
         let item_ix = logical_top.item_ix.min(item_count.saturating_sub(1));
         let measured_height = self
@@ -6777,33 +6883,120 @@ impl WorkspaceWindow {
             .unwrap_or(estimated_row);
         let within_item =
             (f32::from(logical_top.offset_in_item).abs() / measured_height).clamp(0.0, 0.999);
-        let top_units = item_ix as f32 + within_item;
-        (total_units, visible_units, top_units)
+        let fallback_top_units = if let Some(map) = map {
+            map.source_line_range_for_block(item_ix).map_or_else(
+                || item_ix as f32 + within_item,
+                |range| {
+                    let span = range.end.saturating_sub(range.start).max(1) as f32;
+                    range.start as f32 + within_item * span
+                },
+            )
+        } else {
+            item_ix as f32 + within_item
+        };
+
+        if let Some(map) = map {
+            let viewport = self.editor_list.viewport_bounds();
+            let viewport_top = f32::from(viewport.origin.y);
+            let viewport_bottom = viewport_top + f32::from(viewport.size.height);
+            let mut measured_top = None::<f32>;
+            let mut measured_bottom = None::<f32>;
+
+            // Only inspect materialized rows intersecting the viewport. This is O(visible rows),
+            // never a full-document measurement, and converts their exact clipped geometry into
+            // stable physical source-line units.
+            for index in item_ix..map.blocks.len().min(item_ix.saturating_add(512)) {
+                let Some(bounds) = self.editor_list.bounds_for_item(index) else {
+                    if measured_top.is_some() {
+                        break;
+                    }
+                    continue;
+                };
+                let item_top = f32::from(bounds.origin.y);
+                let item_height = f32::from(bounds.size.height).max(1.0);
+                let item_bottom = item_top + item_height;
+                if item_top >= viewport_bottom {
+                    break;
+                }
+                if item_bottom <= viewport_top {
+                    continue;
+                }
+                let Some(range) = map.source_line_range_for_block(index) else {
+                    continue;
+                };
+                let span = range.end.saturating_sub(range.start).max(1) as f32;
+                let clipped_start = ((viewport_top - item_top) / item_height).clamp(0.0, 1.0);
+                let clipped_end = ((viewport_bottom - item_top) / item_height).clamp(0.0, 1.0);
+                let source_start = range.start as f32 + span * clipped_start;
+                let source_end = range.start as f32 + span * clipped_end;
+                measured_top.get_or_insert(source_start);
+                measured_bottom = Some(source_end.max(source_start));
+            }
+
+            if let (Some(top_units), Some(bottom_units)) = (measured_top, measured_bottom) {
+                let visible_units = (bottom_units - top_units).max(0.05).min(total_units);
+                return (
+                    total_units,
+                    visible_units,
+                    top_units.clamp(0.0, total_units),
+                );
+            }
+        }
+
+        let visible_units = (viewport_height / estimated_row).max(1.0).min(total_units);
+        (total_units, visible_units, fallback_top_units)
     }
 
-    fn editor_scrollbar_target_item(
+    fn editor_scrollbar_target_offset(
         &self,
         target_progress: f32,
         viewport_height: f32,
         item_count: usize,
-    ) -> usize {
-        if item_count <= 1 {
-            return 0;
+    ) -> ListOffset {
+        if item_count == 0 {
+            return ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            };
         }
         let (total_units, visible_units, _) =
             self.editor_scrollbar_units(viewport_height, item_count);
         let max_top_units = (total_units - visible_units).max(0.0);
-        ((max_top_units * target_progress.clamp(0.0, 1.0)).round() as usize)
-            .min(item_count.saturating_sub(1))
+        let target_units = max_top_units * target_progress.clamp(0.0, 1.0);
+        if let Some(map) = self
+            .editor
+            .current_projection()
+            .filter(|map| map.blocks.len() == item_count)
+        {
+            let item_ix = map
+                .block_index_for_source_line(target_units.floor() as usize)
+                .unwrap_or(0)
+                .min(item_count.saturating_sub(1));
+            let offset_in_item = map
+                .source_line_range_for_block(item_ix)
+                .and_then(|range| {
+                    let span = range.end.saturating_sub(range.start).max(1) as f32;
+                    let fraction = ((target_units - range.start as f32) / span).clamp(0.0, 0.999);
+                    self.editor_list
+                        .bounds_for_item(item_ix)
+                        .map(|bounds| px(-f32::from(bounds.size.height).max(1.0) * fraction))
+                })
+                .unwrap_or(px(0.0));
+            return ListOffset {
+                item_ix,
+                offset_in_item,
+            };
+        }
+        ListOffset {
+            item_ix: (target_units.round() as usize).min(item_count.saturating_sub(1)),
+            offset_in_item: px(0.0),
+        }
     }
 
     /// Returns `(origin_y, viewport_height, visible_fraction, progress)`.
     ///
-    /// GPUI 0.2.2's pixel scrollbar maximum is based on the subset of virtual-list rows
-    /// measured so far. For a long Markdown note that makes the thumb shrink/grow and report a
-    /// false position while more rows are measured. The editor scrollbar therefore uses stable
-    /// logical item progress. The tree scrollbar uses the same ListState authority, but its fixed
-    /// row height lets us map logical item progress back to exact row-sized distances.
+    /// Editor progress is expressed in stable source-document units. The minimap is a separate
+    /// overview projection and GPUI's cold-row pixel maximum is deliberately not authoritative.
     fn scrollbar_metrics(&self, kind: ScrollbarKind) -> Option<(f32, f32, f32, f32)> {
         match kind {
             ScrollbarKind::Tree => {
@@ -6811,7 +7004,7 @@ impl WorkspaceWindow {
                 let origin_y = f32::from(bounds.origin.y);
                 let viewport_height = f32::from(bounds.size.height);
                 let item_count = self.tree_list.item_count();
-                if viewport_height <= 0.5 || item_count <= 1 {
+                if viewport_height <= 0.5 || item_count == 0 {
                     return None;
                 }
                 let row_height = (TREE_ROW_HEIGHT * self.app.settings.ui_zoom).max(1.0);
@@ -6822,8 +7015,7 @@ impl WorkspaceWindow {
                 }
                 let top = self.tree_list.logical_scroll_top();
                 let item_ix = top.item_ix.min(item_count.saturating_sub(1));
-                let within =
-                    (f32::from(top.offset_in_item).abs() / row_height).clamp(0.0, 0.999);
+                let within = (f32::from(top.offset_in_item).abs() / row_height).clamp(0.0, 0.999);
                 let top_units = item_ix as f32 + within;
                 let max_top_units = total_units - visible_units;
                 Some((
@@ -6838,7 +7030,7 @@ impl WorkspaceWindow {
                 let origin_y = f32::from(bounds.origin.y);
                 let viewport_height = f32::from(bounds.size.height);
                 let item_count = self.editor_list.item_count();
-                if viewport_height <= 0.5 || item_count <= 1 {
+                if viewport_height <= 0.5 || item_count == 0 {
                     return None;
                 }
                 let (total_units, visible_units, top_units) =
@@ -6850,11 +7042,12 @@ impl WorkspaceWindow {
                 if max_top_units <= f32::EPSILON {
                     return None;
                 }
+                let progress = scrollbar_progress_from_units(top_units, total_units, visible_units);
                 Some((
                     origin_y,
                     viewport_height,
                     (visible_units / total_units).clamp(0.0, 1.0),
-                    (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
+                    progress,
                 ))
             }
         }
@@ -6937,12 +7130,12 @@ impl WorkspaceWindow {
             }
             ScrollbarKind::Editor => {
                 let item_count = self.editor_list.item_count();
-                let item_ix =
-                    self.editor_scrollbar_target_item(target_progress, viewport_height, item_count);
-                self.editor_list.scroll_to(ListOffset {
-                    item_ix,
-                    offset_in_item: px(0.0),
-                });
+                let target = self.editor_scrollbar_target_offset(
+                    target_progress,
+                    viewport_height,
+                    item_count,
+                );
+                self.editor_list.scroll_to(target);
             }
         }
         cx.notify();
@@ -7723,6 +7916,96 @@ impl WorkspaceWindow {
         changed
     }
 
+    fn schedule_decorations_write(&mut self) {
+        if !self.vault.decorations.persistence_writable() {
+            return;
+        }
+        if self.vault.decorations != self.last_persisted_decorations
+            && self.decorations_dirty_since.is_none()
+        {
+            self.decorations_dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn mark_decorations_dirty(&mut self) {
+        self.schedule_decorations_write();
+    }
+
+    fn maybe_persist_decorations(&mut self) -> bool {
+        let mut changed = false;
+        if self
+            .decorations_write_thread
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+        {
+            let handle = self
+                .decorations_write_thread
+                .take()
+                .expect("finished decorations writer checked above");
+            match handle.join() {
+                Ok((snapshot, Ok(()))) => {
+                    self.last_persisted_decorations = snapshot;
+                    if self.vault.decorations == self.last_persisted_decorations {
+                        self.decorations_dirty_since = None;
+                    } else if self.decorations_dirty_since.is_none() {
+                        self.decorations_dirty_since = Some(Instant::now());
+                    }
+                }
+                Ok((_snapshot, Err(message))) => {
+                    tracing::warn!(%message, "failed to persist vault decorations");
+                    self.app.status_message =
+                        Some(format!("File/folder labels could not be saved: {message}"));
+                    if self.decorations_dirty_since.is_none() {
+                        self.decorations_dirty_since = Some(Instant::now());
+                    }
+                    changed = true;
+                }
+                Err(_) => {
+                    tracing::warn!("vault decorations writer panicked");
+                    self.app.status_message = Some("File/folder label writer failed".into());
+                    if self.decorations_dirty_since.is_none() {
+                        self.decorations_dirty_since = Some(Instant::now());
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        let due = self
+            .decorations_dirty_since
+            .is_some_and(|since| since.elapsed() >= SESSION_WRITE_DELAY);
+        if due && self.decorations_write_thread.is_none() {
+            if self.vault.decorations == self.last_persisted_decorations {
+                self.decorations_dirty_since = None;
+                return changed;
+            }
+            let root = self.vault.root.native.clone();
+            let snapshot = self.vault.decorations.clone();
+            self.decorations_dirty_since = None;
+            self.decorations_write_thread = Some(thread::spawn(move || {
+                let result =
+                    save_vault_decorations(&root, &snapshot).map_err(|error| error.to_string());
+                (snapshot, result)
+            }));
+        }
+        changed
+    }
+
+    fn set_tree_label(&mut self, file_id: FileId, color: Option<TreeLabelColor>) {
+        let Some(path) = self
+            .vault
+            .tree
+            .node(file_id)
+            .map(|node| node.relative_path.clone())
+        else {
+            return;
+        };
+        if self.vault.decorations.set_tree_label(&path, color) {
+            self.mark_decorations_dirty();
+        }
+        self.context_menu = None;
+    }
+
     fn sync_tree_list_rows(&mut self, rows: &[VisibleTreeRow]) {
         let next_ids = rows.iter().map(|row| row.node.id).collect::<Vec<_>>();
         if self.tree_list_ids == next_ids {
@@ -7793,6 +8076,7 @@ impl WorkspaceWindow {
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
+        let decorations = self.vault.decorations.clone();
         let rows_for_list = rows.clone();
         let tree = list(self.tree_list.clone(), move |index, _window, _app| {
             let row = &rows_for_list[index];
@@ -7810,6 +8094,8 @@ impl WorkspaceWindow {
                     .to_owned(),
                 _ => row.node.name.clone(),
             };
+
+            let tree_label = decorations.tree_label(&row.node.relative_path);
 
             let disclosure = if is_folder {
                 let disclosure_weak = weak.clone();
@@ -7852,7 +8138,8 @@ impl WorkspaceWindow {
 
             let mut label = div()
                 .id(SharedString::from(format!("tree-label-{}", id.0)))
-                .flex_1()
+                // Keep the Finder-style dot immediately after a short name. The default flex
+                // shrink still clips an overlong name before the fixed-size dot reaches the edge.
                 .min_w(rems(0.0 / 16.0))
                 .overflow_hidden()
                 .whitespace_nowrap();
@@ -7921,7 +8208,18 @@ impl WorkspaceWindow {
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
                 .child(indent_guides)
                 .child(disclosure)
-                .child(label);
+                .child(label)
+                .when_some(tree_label, |line, color| {
+                    line.child(
+                        div()
+                            .id(SharedString::from(format!("tree-label-dot-{}", id.0)))
+                            .size(rems(9.0 / 16.0))
+                            .ml_1()
+                            .flex_none()
+                            .rounded_full()
+                            .bg(tree_label_color(color)),
+                    )
+                });
             if selected {
                 line = line.bg(BG_SELECTED);
             }
@@ -8675,6 +8973,18 @@ impl WorkspaceWindow {
             .child(tabs)
     }
 
+    fn render_focus_titlebar_guard(&self) -> gpui::Div {
+        // Keep only the native-titlebar safety strip in focused-editor mode. The transparent
+        // macOS titlebar still owns the traffic lights at y=16; this drag region prevents editor
+        // content from sitting under them without retaining tabs/sidebar chrome.
+        div()
+            .h(rems(36.0 / 16.0))
+            .w_full()
+            .flex_none()
+            .window_control_area(WindowControlArea::Drag)
+            .bg(BG_ROOT)
+    }
+
     fn render_editor_toolbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let active = self.vault.active_file().and_then(|file_id| {
             self.vault
@@ -8809,6 +9119,9 @@ impl WorkspaceWindow {
                     .justify_end()
                     .items_center()
                     .gap_1()
+                    .when(self.editor.scrolled_from_top, |controls| {
+                        controls.child(self.render_scroll_to_top_control(cx))
+                    })
                     .child(self.render_reading_mode_control(cx))
                     .child(self.render_editor_focus_control(cx)),
             )
@@ -8887,9 +9200,7 @@ impl WorkspaceWindow {
     }
 
     fn editor_focus_mode_active(&self) -> bool {
-        self.app
-            .workspace_block_focus
-            .is_active(WorkspaceBlockTarget::Editor)
+        self.app.workspace_block_focus.active() == Some(WorkspaceBlockTarget::Editor)
     }
 
     fn toggle_editor_focus_mode(&mut self, cx: &mut Context<Self>) {
@@ -8917,6 +9228,24 @@ impl WorkspaceWindow {
         }
     }
 
+    fn render_scroll_to_top_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("editor-scroll-top")
+            .w(rems(36.0 / 16.0))
+            .h(rems(30.0 / 16.0))
+            .flex_none()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.scroll_editor_to_top(cx);
+            }))
+            .child(icons::icon(icons::ARROW_UP, 16.0, TEXT_CHROME))
+    }
+
     fn render_editor_focus_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let active = self.editor_focus_mode_active();
         let enabled = active || self.vault.active_file().is_some();
@@ -8926,9 +9255,6 @@ impl WorkspaceWindow {
             .h(rems(30.0 / 16.0))
             .flex_none()
             .rounded_sm()
-            .bg(if active { BG_SELECTED } else { BG_TAB })
-            .border_1()
-            .border_color(if active { ACCENT } else { BORDER })
             .flex()
             .items_center()
             .justify_center()
@@ -8940,8 +9266,8 @@ impl WorkspaceWindow {
             })
             .child(icons::icon(
                 icons::FOCUS_EXPAND,
-                18.0,
-                if active { ACCENT } else { TEXT_CHROME },
+                16.0,
+                if active { ACCENT } else { TEXT_MUTED },
             ))
     }
 
@@ -9322,7 +9648,9 @@ impl WorkspaceWindow {
     ) {
         let old_count = self.editor_list.item_count();
         let document_changed = self.editor_list_document != Some(document_id);
-        let preserve_scroll = !document_changed && self.editor.pending_scroll_line.is_none();
+        let preserve_scroll = !document_changed
+            && self.editor.pending_scroll_line.is_none()
+            && self.editor.pending_scroll_source_line.is_none();
         let mut anchor = preserve_scroll.then(|| self.editor_list.logical_scroll_top());
 
         if document_changed {
@@ -9405,7 +9733,73 @@ impl WorkspaceWindow {
         self.editor_list_reveal_spans = reveal_spans.to_vec();
     }
 
-    fn scroll_editor_to_top(&mut self) {
+    fn scroll_editor_to_top(&mut self, cx: &mut Context<Self>) {
+        if self.editor_list.item_count() == 0 {
+            self.finish_scroll_editor_to_top();
+            cx.notify();
+            return;
+        }
+
+        let start = self.editor_list.logical_scroll_top();
+        if start.item_ix == 0 && f32::from(start.offset_in_item).abs() <= 0.5 {
+            self.finish_scroll_editor_to_top();
+            cx.notify();
+            return;
+        }
+
+        self.scroll_to_top_generation = self.scroll_to_top_generation.wrapping_add(1);
+        let generation = self.scroll_to_top_generation;
+        let start_item_ix = start.item_ix;
+        let start_source_line = self.editor.source_line_for_block_index(start_item_ix);
+        let start_offset_px = f32::from(start.offset_in_item).abs();
+        cx.spawn(async move |this, cx| {
+            for step in 1..=SCROLL_TO_TOP_FRAMES {
+                Timer::after(SCROLL_TO_TOP_FRAME).await;
+                let _ = this.update(cx, move |workspace, cx| {
+                    if workspace.scroll_to_top_generation != generation {
+                        return;
+                    }
+                    let t = f32::from(step) / f32::from(SCROLL_TO_TOP_FRAMES);
+                    let remaining_factor = (1.0 - t).powi(3);
+                    let source_line =
+                        (start_source_line as f32 * remaining_factor).round() as usize;
+                    let item_count = workspace.editor_list.item_count();
+                    if item_count == 0 || step == SCROLL_TO_TOP_FRAMES {
+                        workspace.finish_scroll_editor_to_top();
+                        cx.notify();
+                        return;
+                    }
+                    if start_source_line == 0 && start_item_ix == 0 {
+                        workspace.editor_list.scroll_to(ListOffset {
+                            item_ix: 0,
+                            offset_in_item: px(-start_offset_px * remaining_factor),
+                        });
+                        workspace.editor.top_visible_line = 0;
+                        workspace.editor.scrolled_from_top = true;
+                        cx.notify();
+                        return;
+                    }
+                    let item_ix = workspace
+                        .editor
+                        .current_projection()
+                        .filter(|map| map.blocks.len() == item_count)
+                        .and_then(|map| map.block_index_for_source_line(source_line))
+                        .unwrap_or(source_line)
+                        .min(item_count - 1);
+                    workspace.editor_list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.0),
+                    });
+                    workspace.editor.top_visible_line = item_ix;
+                    workspace.editor.scrolled_from_top = item_ix > 0;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn finish_scroll_editor_to_top(&mut self) {
         if self.editor_list.item_count() > 0 {
             self.editor_list.scroll_to(ListOffset {
                 item_ix: 0,
@@ -9495,11 +9889,33 @@ impl WorkspaceWindow {
         let reveal_spans = caret
             .map(|cursor| inline_reveal_spans_at(&source, reveal_line, cursor))
             .unwrap_or_default();
-        let map =
-            self.editor
-                .projection_with_reveal(document_id, revision, &source, reveal_line, caret);
+        let map = self.editor.projection_with_reveal(
+            document_id,
+            revision,
+            &source,
+            reveal_line,
+            caret,
+            self.app.settings.reading_mode,
+        );
         self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
-        if let Some(line) = self.editor.pending_scroll_line.take() {
+        if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
+            let item_count = self.editor_list.item_count();
+            if item_count == 0 {
+                self.editor.top_visible_line = 0;
+                self.editor.scrolled_from_top = false;
+            } else {
+                let item_ix = map
+                    .block_index_for_source_line(source_line)
+                    .unwrap_or(0)
+                    .min(item_count - 1);
+                self.editor_list.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.0),
+                });
+                self.editor.top_visible_line = item_ix;
+                self.editor.scrolled_from_top = source_line > 0;
+            }
+        } else if let Some(line) = self.editor.pending_scroll_line.take() {
             let item_count = self.editor_list.item_count();
             if item_count == 0 {
                 self.editor.top_visible_line = 0;
@@ -9517,7 +9933,6 @@ impl WorkspaceWindow {
 
         let weak = cx.weak_entity();
         let focus_handle = self.focus_handle.clone();
-        let editor_focus_active = self.editor_focus_mode_active();
         let minimap_visible = self.minimap_should_reserve();
         let minimap_snapshot = minimap_visible
             .then(|| self.minimap_snapshot.clone())
@@ -9832,51 +10247,6 @@ impl WorkspaceWindow {
                     .when_some(minimap_panel, |row, panel| row.child(panel)),
             )
             .child(editor_scrollbar);
-        if editor_focus_active {
-            let focus_right = if minimap_visible {
-                self.app.settings.minimap_width + SCROLLBAR_WIDTH + SCROLLBAR_INSET + 12.0
-            } else {
-                16.0
-            };
-            body = body.child(
-                div()
-                    .absolute()
-                    .top(rems(14.0 / 16.0))
-                    .right(rems(focus_right / 16.0))
-                    .shadow_lg()
-                    .child(self.render_editor_focus_control(cx)),
-            );
-        }
-        if self.editor.scrolled_from_top {
-            let scroll_top_right = if minimap_visible {
-                self.app.settings.minimap_width + SCROLLBAR_WIDTH + SCROLLBAR_INSET + 12.0
-            } else {
-                16.0
-            };
-            body = body.child(
-                div()
-                    .id("editor-scroll-top")
-                    .absolute()
-                    .top(rems(if editor_focus_active { 54.0 } else { 14.0 } / 16.0))
-                    .right(rems(scroll_top_right / 16.0))
-                    .size(rems(34.0 / 16.0))
-                    .rounded_md()
-                    .bg(BG_TAB)
-                    .border_1()
-                    .border_color(BORDER)
-                    .shadow_lg()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.scroll_editor_to_top();
-                        cx.notify();
-                    }))
-                    .child(icons::icon(icons::ARROW_UP, 17.0, TEXT_CHROME)),
-            );
-        }
         if self.find.open {
             let base_right = if minimap_visible {
                 self.app.settings.minimap_width * self.app.settings.ui_zoom
@@ -9884,18 +10254,7 @@ impl WorkspaceWindow {
             } else {
                 16.0 * self.app.settings.ui_zoom
             };
-            let find_right = base_right
-                + if self.editor.scrolled_from_top {
-                    48.0 * self.app.settings.ui_zoom
-                } else {
-                    0.0
-                }
-                + if editor_focus_active {
-                    48.0 * self.app.settings.ui_zoom
-                } else {
-                    0.0
-                };
-            body = body.child(self.render_find_in_file(find_right, cx));
+            body = body.child(self.render_find_in_file(base_right, cx));
         }
         let mut root = div()
             .flex_1()
@@ -11491,7 +11850,7 @@ impl WorkspaceWindow {
                                         "settings-minimap-narrower",
                                         cx.listener(|this, _, _, cx| {
                                             this.app.settings.minimap_width =
-                                                (this.app.settings.minimap_width - 8.0).clamp(64.0, 120.0);
+                                                (this.app.settings.minimap_width - MINIMAP_WIDTH_STEP).clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
                                             this.persist_app_settings();
                                             cx.notify();
                                         }),
@@ -11510,7 +11869,7 @@ impl WorkspaceWindow {
                                         "settings-minimap-wider",
                                         cx.listener(|this, _, _, cx| {
                                             this.app.settings.minimap_width =
-                                                (this.app.settings.minimap_width + 8.0).clamp(64.0, 120.0);
+                                                (this.app.settings.minimap_width + MINIMAP_WIDTH_STEP).clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
                                             this.persist_app_settings();
                                             cx.notify();
                                         }),
@@ -11973,7 +12332,7 @@ impl WorkspaceWindow {
             .absolute()
             .left(menu.position.x)
             .top(menu.position.y)
-            .w(rems(190.0 / 16.0))
+            .w(rems(232.0 / 16.0))
             .p_1()
             .rounded_md()
             .bg(BG_TAB)
@@ -12027,6 +12386,76 @@ impl WorkspaceWindow {
                     );
             }
             ContextMenuTarget::Tree(file_id) => {
+                let current_label = self
+                    .vault
+                    .tree
+                    .node(file_id)
+                    .and_then(|node| self.vault.decorations.tree_label(&node.relative_path));
+                let mut label_picker = div()
+                    .id("context-tree-label-picker")
+                    .h(rems(32.0 / 16.0))
+                    .w_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(rems(42.0 / 16.0))
+                            .flex_none()
+                            .text_size(scaled_ui_text_px(ui_font_size, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child("Label"),
+                    )
+                    .child(
+                        div()
+                            .id("context-tree-label-clear")
+                            .size(rems(18.0 / 16.0))
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if current_label.is_none() {
+                                ACCENT
+                            } else {
+                                BORDER
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_tree_label(file_id, None);
+                                cx.notify();
+                            }))
+                            .child(div().w(rems(8.0 / 16.0)).h(rems(1.0 / 16.0)).bg(TEXT_MUTED)),
+                    );
+                for color in TREE_LABEL_OPTIONS {
+                    let selected = current_label == Some(color);
+                    label_picker = label_picker.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "context-tree-label-{}-{color:?}",
+                                file_id.0
+                            )))
+                            .size(rems(18.0 / 16.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(tree_label_color(color))
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(TEXT))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_tree_label(file_id, Some(color));
+                                cx.notify();
+                            })),
+                    );
+                }
+                panel = panel
+                    .child(label_picker)
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+
                 let is_markdown = self
                     .vault
                     .tree
@@ -12150,6 +12579,18 @@ impl Drop for WorkspaceWindow {
                 save_vault_session(&self.vault._instance_lock.cache_dir, &self.vault.session)
         {
             tracing::warn!(%error, "failed final vault session flush");
+        }
+        if let Some(handle) = self.decorations_write_thread.take()
+            && let Ok((snapshot, Ok(()))) = handle.join()
+        {
+            self.last_persisted_decorations = snapshot;
+        }
+        if self.vault.decorations.persistence_writable()
+            && self.vault.decorations != self.last_persisted_decorations
+            && let Err(error) =
+                save_vault_decorations(&self.vault.root.native, &self.vault.decorations)
+        {
+            tracing::warn!(%error, "failed final vault decorations flush");
         }
     }
 }
@@ -12502,9 +12943,13 @@ impl Render for WorkspaceWindow {
             None
         } else {
             let editor_focus_active = self.editor_focus_mode_active();
-            let topbar = self.render_topbar(cx);
+            let topbar = if editor_focus_active {
+                self.render_focus_titlebar_guard()
+            } else {
+                self.render_topbar(cx)
+            };
             let sidebar = (!editor_focus_active).then(|| self.render_sidebar(cx));
-            let editor_toolbar = (!editor_focus_active).then(|| self.render_editor_toolbar(cx));
+            let editor_toolbar = self.render_editor_toolbar(cx);
             let editor_font_size = self.app.settings.font_size * self.app.settings.ui_zoom;
             let editor_font = font(self.app.settings.editor_font_family.clone());
             let editor_font_id = window.text_system().resolve_font(&editor_font);
@@ -12521,8 +12966,7 @@ impl Render for WorkspaceWindow {
                 .advance(editor_font_id, px(editor_font_size), ' ')
                 .map(|advance| f32::from(advance.width))
                 .unwrap_or(ch_advance);
-            let editor =
-                self.render_editor(readable_content_width(ch_advance), space_advance, cx);
+            let editor = self.render_editor(readable_content_width(ch_advance), space_advance, cx);
             let status = (!editor_focus_active).then(|| self.render_status());
             let quick_open = self.render_spotlight(cx);
             let notice = self.render_notice();
@@ -12551,9 +12995,7 @@ impl Render for WorkspaceWindow {
                                     .h_full()
                                     .flex()
                                     .flex_col()
-                                    .when_some(editor_toolbar, |column, toolbar| {
-                                        column.child(toolbar)
-                                    })
+                                    .child(editor_toolbar)
                                     .child(editor)
                                     .when_some(status, |column, status| column.child(status)),
                             ),
@@ -13255,11 +13697,7 @@ fn code_block_rounding(map: &DisplayMap, index: usize) -> (bool, bool) {
     (round_top, round_bottom)
 }
 
-fn code_block_copy_range(
-    map: &DisplayMap,
-    source: &str,
-    index: usize,
-) -> Option<Range<usize>> {
+fn code_block_copy_range(map: &DisplayMap, source: &str, index: usize) -> Option<Range<usize>> {
     let block = map.blocks.get(index)?;
     // The opening fence row always owns the code-block chrome, even while the literal fence
     // markers are hidden. Keeping language/COPY on one structural row prevents duplicate headers
@@ -13393,6 +13831,14 @@ fn scaled_ui_text_px(ui_font_size: f32, base: f32) -> Pixels {
 fn ui_text_px(settings: &AppSettings, base: f32) -> Pixels {
     let scaled = scaled_ui_text_px(settings.ui_font_size, base);
     px(f32::from(scaled) * settings.ui_zoom)
+}
+
+fn scrollbar_progress_from_units(top_units: f32, total_units: f32, visible_units: f32) -> f32 {
+    let max_top_units = (total_units - visible_units).max(0.0);
+    if max_top_units <= f32::EPSILON {
+        return 0.0;
+    }
+    (top_units / max_top_units).clamp(0.0, 1.0)
 }
 
 fn vertical_scrollbar_geometry(
@@ -13573,6 +14019,14 @@ mod tests {
     }
 
     #[test]
+    fn document_scrollbar_progress_uses_stable_whole_document_units() {
+        assert_eq!(scrollbar_progress_from_units(970.0, 1_000.0, 30.0), 1.0);
+        assert!((scrollbar_progress_from_units(485.0, 1_000.0, 30.0) - 0.5).abs() < 0.0001);
+        assert_eq!(scrollbar_progress_from_units(0.0, 1_000.0, 30.0), 0.0);
+        assert_eq!(scrollbar_progress_from_units(0.0, 12.0, 12.0), 0.0);
+    }
+
+    #[test]
     fn caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge() {
         assert_eq!(caret_visibility_scroll_delta(20.0, 20.0, 0.0, 100.0), 0.0);
         assert!(caret_visibility_scroll_delta(-2.0, 20.0, 0.0, 100.0) < 0.0);
@@ -13589,7 +14043,6 @@ mod tests {
         assert_eq!(code_block_copy_range(&map, source, 1), None);
         assert_eq!(code_block_copy_range(&map, source, 2), None);
     }
-
 
     #[test]
     fn code_block_copy_range_does_not_skip_source_without_opening_newline() {

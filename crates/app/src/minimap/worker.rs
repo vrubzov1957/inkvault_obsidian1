@@ -265,7 +265,9 @@ fn push_bucket(
         visual_row_end: visual_end.min(u32::MAX as usize) as u32,
         background: candidate
             .as_ref()
-            .map_or(MinimapRowBackground::Plain, |(_, background, _)| *background),
+            .map_or(MinimapRowBackground::Plain, |(_, background, _)| {
+                *background
+            }),
         cells: candidate
             .map(|(cells, _, _)| cells)
             .unwrap_or_else(|| Arc::from([])),

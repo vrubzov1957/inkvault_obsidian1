@@ -35,65 +35,20 @@ pub fn build_display_map_with_cursor(
 ) -> DisplayMap {
     let mut lines = source_lines(source);
     classify_fenced_code(&mut lines);
+    let source_line_count = lines.len().max(1);
     let active_code_group = lines
         .get(reveal_line)
         .and_then(|line| line.code_block.map(|(group, _)| group));
 
     let mut blocks = Vec::with_capacity(lines.len().max(1));
     for (line_index, line) in lines.iter().enumerate() {
-        let raw_reveal = line_index == reveal_line;
-        let code_block = line.code_block.map(|(_, part)| part);
-        let code_language = line.code_language.clone();
-        let list_prefix = code_block
-            .is_none()
-            .then(|| markdown_list_prefix(line.raw))
-            .flatten();
-        let list_content_start = list_prefix
-            .as_ref()
-            .map(|prefix| SourceOffset(line.start + prefix.content_start));
-        let task_marker = list_prefix.as_ref().and_then(|prefix| {
-            prefix.task_marker.as_ref().map(|range| {
-                SourceOffset(line.start + range.start)..SourceOffset(line.start + range.end)
-            })
-        });
-        let block_style = if code_block.is_some() {
-            TextStyleId::Code
-        } else {
-            line_text_style(line.raw)
-        };
-        let runs = match line.code_block {
-            Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
-                if active_code_group == Some(group) {
-                    vec![VisualRun::Text {
-                        source: SourceOffset(line.start)..SourceOffset(line.end),
-                        text: line.raw.to_owned(),
-                        style: TextStyleId::Code,
-                    }]
-                } else {
-                    vec![VisualRun::Hidden {
-                        source: SourceOffset(line.start)..SourceOffset(line.end),
-                    }]
-                }
-            }
-            Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
-                source: SourceOffset(line.start)..SourceOffset(line.end),
-                text: line.raw.to_owned(),
-                style: TextStyleId::Code,
-            }],
-            None if raw_reveal => project_line_revealed(line.raw, line.start, reveal_cursor),
-            None => project_line(line.raw, line.start),
-        };
-        blocks.push(VisualBlock {
-            source: SourceOffset(line.start)..SourceOffset(line.end),
+        blocks.push(build_visual_block(
             line_index,
-            raw_reveal,
-            code_block,
-            code_language,
-            list_content_start,
-            task_marker,
-            block_style,
-            runs,
-        });
+            line,
+            reveal_line,
+            reveal_cursor,
+            active_code_group,
+        ));
     }
 
     if source.is_empty() {
@@ -112,8 +67,362 @@ pub fn build_display_map_with_cursor(
     DisplayMap {
         revision,
         reveal_line,
+        source_line_count,
         blocks,
     }
+}
+
+/// Build the read-only Markdown projection used by Reading mode.
+///
+/// Editing/Live Preview deliberately remains source-line-addressable, while Reading mode follows
+/// CommonMark paragraph semantics: an ordinary line ending inside a paragraph is a soft break and
+/// is rendered as a single space; two trailing spaces or an unescaped trailing backslash are a
+/// hard break. Blank lines and true block starts stay as visual boundaries. Quote paragraphs may
+/// continue across repeated `>` markers or a CommonMark lazy continuation line. This keeps the
+/// editor's mutation model untouched while making the read-only presentation behave like rendered
+/// Markdown.
+#[must_use]
+pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap {
+    let mut lines = source_lines(source);
+    classify_fenced_code(&mut lines);
+    let source_line_count = lines.len().max(1);
+
+    if source.is_empty() {
+        return DisplayMap {
+            revision,
+            reveal_line: usize::MAX,
+            source_line_count,
+            blocks: vec![VisualBlock {
+                source: SourceOffset(0)..SourceOffset(0),
+                line_index: 0,
+                raw_reveal: false,
+                code_block: None,
+                code_language: None,
+                list_content_start: None,
+                task_marker: None,
+                block_style: TextStyleId::Body,
+                runs: Vec::new(),
+            }],
+        };
+    }
+
+    let mut blocks = Vec::with_capacity(lines.len());
+    let mut line_index = 0usize;
+    let mut strip_leading_from_hard_break = false;
+
+    while line_index < lines.len() {
+        let line = &lines[line_index];
+
+        // Fenced code keeps exact physical rows. Soft/hard Markdown break rules do not apply
+        // inside code blocks, and preserving per-row blocks keeps syntax highlighting/code chrome
+        // identical between editing and Reading mode.
+        if line.code_block.is_some() {
+            blocks.push(build_visual_block(line_index, line, usize::MAX, None, None));
+            line_index += 1;
+            strip_leading_from_hard_break = false;
+            continue;
+        }
+
+        let first_prefix = markdown_list_prefix(line.raw);
+        let list_content_start = first_prefix
+            .as_ref()
+            .map(|prefix| SourceOffset(line.start + prefix.content_start));
+        let task_marker = first_prefix.as_ref().and_then(|prefix| {
+            prefix.task_marker.as_ref().map(|range| {
+                SourceOffset(line.start + range.start)..SourceOffset(line.start + range.end)
+            })
+        });
+        let block_style = line_text_style(line.raw);
+        let block_start = line.start;
+        let first_line_index = line_index;
+        let mut block_end = line.end;
+        let first_break = lines
+            .get(line_index + 1)
+            .map(|next| reading_line_break(line, next))
+            .unwrap_or(ReadingLineBreak::None);
+        let mut runs = reading_line_runs(line, strip_leading_from_hard_break, first_break);
+        strip_leading_from_hard_break = false;
+
+        loop {
+            let current = &lines[line_index];
+            let Some(next) = lines.get(line_index + 1) else {
+                break;
+            };
+            match reading_line_break(current, next) {
+                ReadingLineBreak::None => break,
+                ReadingLineBreak::Hard => {
+                    // A hard break consumes its Markdown marker, but remains a physical visual
+                    // row. The following source line becomes its own row with indentation
+                    // stripped as required by CommonMark's hard-break rule.
+                    strip_leading_from_hard_break = true;
+                    break;
+                }
+                ReadingLineBreak::Soft => {}
+            }
+
+            // Soft break: collapse the source newline plus surrounding horizontal whitespace to
+            // one display space, then append the next line's projected inline content. The source
+            // range remains explicit so find/highlight/source mapping still has an addressable
+            // boundary even though Reading mode itself is read-only.
+            let separator_start = current.end;
+            let separator_end = next.start;
+            if separator_end > separator_start {
+                runs.push(VisualRun::Replacement {
+                    source: SourceOffset(separator_start)..SourceOffset(separator_end),
+                    label: " ".to_owned(),
+                });
+            }
+            let next_break = lines
+                .get(line_index + 2)
+                .map(|after| reading_line_break(next, after))
+                .unwrap_or(ReadingLineBreak::None);
+            runs.extend(reading_line_runs(next, true, next_break));
+            block_end = next.end;
+            line_index += 1;
+        }
+
+        blocks.push(VisualBlock {
+            source: SourceOffset(block_start)..SourceOffset(block_end),
+            line_index: first_line_index,
+            raw_reveal: false,
+            code_block: None,
+            code_language: None,
+            list_content_start,
+            task_marker,
+            block_style,
+            runs,
+        });
+        line_index += 1;
+    }
+
+    DisplayMap {
+        revision,
+        reveal_line: usize::MAX,
+        source_line_count,
+        blocks,
+    }
+}
+
+fn build_visual_block(
+    line_index: usize,
+    line: &SourceLine<'_>,
+    reveal_line: usize,
+    reveal_cursor: Option<SourceOffset>,
+    active_code_group: Option<usize>,
+) -> VisualBlock {
+    let raw_reveal = line_index == reveal_line;
+    let code_block = line.code_block.map(|(_, part)| part);
+    let code_language = line.code_language.clone();
+    let list_prefix = code_block
+        .is_none()
+        .then(|| markdown_list_prefix(line.raw))
+        .flatten();
+    let list_content_start = list_prefix
+        .as_ref()
+        .map(|prefix| SourceOffset(line.start + prefix.content_start));
+    let task_marker = list_prefix.as_ref().and_then(|prefix| {
+        prefix.task_marker.as_ref().map(|range| {
+            SourceOffset(line.start + range.start)..SourceOffset(line.start + range.end)
+        })
+    });
+    let block_style = if code_block.is_some() {
+        TextStyleId::Code
+    } else {
+        line_text_style(line.raw)
+    };
+    let runs = match line.code_block {
+        Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
+            if active_code_group == Some(group) {
+                vec![VisualRun::Text {
+                    source: SourceOffset(line.start)..SourceOffset(line.end),
+                    text: line.raw.to_owned(),
+                    style: TextStyleId::Code,
+                }]
+            } else {
+                vec![VisualRun::Hidden {
+                    source: SourceOffset(line.start)..SourceOffset(line.end),
+                }]
+            }
+        }
+        Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
+            source: SourceOffset(line.start)..SourceOffset(line.end),
+            text: line.raw.to_owned(),
+            style: TextStyleId::Code,
+        }],
+        None if raw_reveal => project_line_revealed(line.raw, line.start, reveal_cursor),
+        None => project_line(line.raw, line.start),
+    };
+    VisualBlock {
+        source: SourceOffset(line.start)..SourceOffset(line.end),
+        line_index,
+        raw_reveal,
+        code_block,
+        code_language,
+        list_content_start,
+        task_marker,
+        block_style,
+        runs,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadingLineBreak {
+    None,
+    Soft,
+    Hard,
+}
+
+fn reading_line_break(current: &SourceLine<'_>, next: &SourceLine<'_>) -> ReadingLineBreak {
+    if !reading_paragraph_continues(current, next) {
+        return ReadingLineBreak::None;
+    }
+    if reading_hard_break_marker(current.raw).is_some() {
+        ReadingLineBreak::Hard
+    } else {
+        ReadingLineBreak::Soft
+    }
+}
+
+fn reading_line_runs(
+    line: &SourceLine<'_>,
+    strip_leading: bool,
+    line_break: ReadingLineBreak,
+) -> Vec<VisualRun> {
+    let raw = line.raw;
+    let mut start = 0usize;
+    if strip_leading {
+        start = raw
+            .char_indices()
+            .find_map(|(index, ch)| (!matches!(ch, ' ' | '\t')).then_some(index))
+            .unwrap_or(raw.len());
+    }
+
+    let mut end = raw
+        .strip_suffix('\r')
+        .map_or(raw.len(), |trimmed| trimmed.len());
+    match line_break {
+        ReadingLineBreak::Hard => {
+            if let Some(marker) = reading_hard_break_marker(&raw[..end]) {
+                end = marker.start;
+            }
+        }
+        ReadingLineBreak::Soft => {
+            end = raw[..end]
+                .trim_end_matches(|ch| matches!(ch, ' ' | '\t'))
+                .len();
+        }
+        ReadingLineBreak::None => {}
+    }
+    end = end.max(start).min(raw.len());
+
+    let mut runs = Vec::new();
+    if start > 0 {
+        runs.push(VisualRun::Hidden {
+            source: SourceOffset(line.start)..SourceOffset(line.start + start),
+        });
+    }
+    runs.extend(project_line(&raw[start..end], line.start + start));
+    if end < raw.len() {
+        runs.push(VisualRun::Hidden {
+            source: SourceOffset(line.start + end)..SourceOffset(line.end),
+        });
+    }
+    runs
+}
+
+fn reading_hard_break_marker(line: &str) -> Option<std::ops::Range<usize>> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let trailing_spaces = line.bytes().rev().take_while(|byte| *byte == b' ').count();
+    if trailing_spaces >= 2 {
+        return Some(line.len() - trailing_spaces..line.len());
+    }
+
+    let trailing_backslashes = line.bytes().rev().take_while(|byte| *byte == b'\\').count();
+    if trailing_backslashes % 2 == 1 {
+        Some(line.len() - 1..line.len())
+    } else {
+        None
+    }
+}
+
+fn reading_paragraph_continues(current: &SourceLine<'_>, next: &SourceLine<'_>) -> bool {
+    if current.code_block.is_some()
+        || next.code_block.is_some()
+        || current.raw.trim().is_empty()
+        || next.raw.trim().is_empty()
+    {
+        return false;
+    }
+
+    let current_style = classify_line(current.raw);
+    let next_style = classify_line(next.raw);
+    if matches!(
+        current_style,
+        LineStyle::Heading1
+            | LineStyle::Heading2
+            | LineStyle::Heading3
+            | LineStyle::Heading
+            | LineStyle::CodeFence
+    ) || matches!(
+        next_style,
+        LineStyle::Heading1
+            | LineStyle::Heading2
+            | LineStyle::Heading3
+            | LineStyle::Heading
+            | LineStyle::List
+            | LineStyle::CodeFence
+    ) {
+        return false;
+    }
+
+    // A new `>` marker cannot be absorbed by an ordinary/list paragraph, but consecutive quote
+    // lines are the same open block quote paragraph. CommonMark also permits the immediately
+    // following unmarked body line as a lazy continuation of that quote paragraph.
+    if matches!(next_style, LineStyle::Quote) && !matches!(current_style, LineStyle::Quote) {
+        return false;
+    }
+
+    if reading_thematic_break(current.raw)
+        || reading_thematic_break(next.raw)
+        || reading_indented_code(next.raw)
+    {
+        return false;
+    }
+
+    matches!(
+        (current_style, next_style),
+        (LineStyle::Body, LineStyle::Body)
+            | (LineStyle::List, LineStyle::Body)
+            | (LineStyle::Quote, LineStyle::Quote)
+            | (LineStyle::Quote, LineStyle::Body)
+    )
+}
+
+fn reading_indented_code(line: &str) -> bool {
+    if line.starts_with('\t') {
+        return true;
+    }
+    line.bytes().take_while(|byte| *byte == b' ').count() >= 4
+}
+
+fn reading_thematic_break(line: &str) -> bool {
+    let mut marker = None::<char>;
+    let mut count = 0usize;
+    for ch in line.trim().chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(expected) if expected != ch => return false,
+            Some(_) => {}
+        }
+        count += 1;
+    }
+    count >= 3
 }
 
 fn source_lines(source: &str) -> Vec<SourceLine<'_>> {

@@ -101,5 +101,41 @@ impl VisualBlock {
 pub struct DisplayMap {
     pub revision: Revision,
     pub reveal_line: usize,
+    /// Number of physical source lines represented by this projection.
+    ///
+    /// Editing mode normally has one visual block per physical source line. Reading mode may
+    /// collapse CommonMark soft line breaks so several source lines share one visual block. Keep
+    /// the source-line cardinality explicit so navigation chrome (scrollbar/minimap/session
+    /// anchors) can stay tied to the document instead of whichever presentation happens to be
+    /// active.
+    pub source_line_count: usize,
     pub blocks: Vec<VisualBlock>,
+}
+
+impl DisplayMap {
+    /// Resolve a physical source line to the visual block that presents it.
+    #[must_use]
+    pub fn block_index_for_source_line(&self, source_line: usize) -> Option<usize> {
+        if self.blocks.is_empty() {
+            return None;
+        }
+        let upper = self
+            .blocks
+            .partition_point(|block| block.line_index <= source_line);
+        Some(upper.saturating_sub(1).min(self.blocks.len() - 1))
+    }
+
+    /// Return the physical source-line interval covered by one visual block.
+    #[must_use]
+    pub fn source_line_range_for_block(&self, block_index: usize) -> Option<Range<usize>> {
+        let block = self.blocks.get(block_index)?;
+        let source_line_count = self.source_line_count.max(1);
+        let start = block.line_index.min(source_line_count - 1);
+        let next_start = self
+            .blocks
+            .get(block_index + 1)
+            .map_or(source_line_count, |next| next.line_index);
+        let end = next_start.max(start + 1).min(source_line_count);
+        Some(start..end)
+    }
 }

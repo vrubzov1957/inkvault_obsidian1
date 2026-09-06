@@ -11,28 +11,46 @@ pub struct SyntaxHighlight {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
-    RustLike,
+    CStyle,
     Python,
     Shell,
-    Data,
+    HashData,
+    Json,
+    DashComment,
     Markup,
     Plain,
 }
 
+/// Canonicalize the fenced-code aliases we can highlight without loading a language runtime.
+///
+/// This intentionally stays dependency-free: it runs only on visible code rows and uses cached
+/// regexes. Grammar-quality highlighting remains a future opt-in tier rather than making every
+/// InkVault build carry a broad syntax bundle.
 #[must_use]
 pub fn normalize_language(language: Option<&str>) -> Option<&'static str> {
     match language?.trim().to_ascii_lowercase().as_str() {
         "rs" | "rust" => Some("rust"),
         "js" | "javascript" | "jsx" => Some("javascript"),
         "ts" | "typescript" | "tsx" => Some("typescript"),
+        "java" => Some("java"),
+        "c" | "h" => Some("c"),
+        "cpp" | "c++" | "cc" | "cxx" | "hpp" | "hxx" => Some("cpp"),
+        "cs" | "csharp" | "c#" => Some("csharp"),
+        "go" | "golang" => Some("go"),
+        "kt" | "kts" | "kotlin" => Some("kotlin"),
+        "swift" => Some("swift"),
+        "php" => Some("php"),
         "py" | "python" => Some("python"),
+        "rb" | "ruby" => Some("ruby"),
         "sh" | "bash" | "zsh" | "shell" => Some("shell"),
         "json" | "jsonc" => Some("json"),
         "yaml" | "yml" => Some("yaml"),
         "toml" => Some("toml"),
+        "sql" | "postgres" | "postgresql" | "sqlite" => Some("sql"),
+        "lua" => Some("lua"),
         "html" | "htm" => Some("html"),
         "xml" => Some("xml"),
-        "css" => Some("css"),
+        "css" | "scss" | "sass" => Some("css"),
         "md" | "markdown" => Some("markdown"),
         _ => None,
     }
@@ -40,10 +58,15 @@ pub fn normalize_language(language: Option<&str>) -> Option<&'static str> {
 
 fn family(language: Option<&str>) -> Family {
     match normalize_language(language) {
-        Some("rust" | "javascript" | "typescript") => Family::RustLike,
-        Some("python") => Family::Python,
+        Some(
+            "rust" | "javascript" | "typescript" | "java" | "c" | "cpp" | "csharp" | "go"
+            | "kotlin" | "swift" | "php",
+        ) => Family::CStyle,
+        Some("python" | "ruby") => Family::Python,
         Some("shell") => Family::Shell,
-        Some("json" | "yaml" | "toml") => Family::Data,
+        Some("yaml" | "toml") => Family::HashData,
+        Some("json") => Family::Json,
+        Some("sql" | "lua") => Family::DashComment,
         Some("html" | "xml" | "css" | "markdown") => Family::Markup,
         _ => Family::Plain,
     }
@@ -58,13 +81,17 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
     let mut candidates = Vec::<(usize, usize, u8, Rgba)>::new();
 
     let comment = match family {
-        Family::Python | Family::Shell | Family::Data => hash_comment_re(),
-        Family::RustLike => slash_comment_re(),
-        Family::Markup => markup_comment_re(),
+        Family::CStyle => Some(c_style_comment_re()),
+        Family::Python | Family::Shell | Family::HashData => Some(hash_comment_re()),
+        Family::DashComment => Some(dash_comment_re()),
+        Family::Markup => Some(markup_comment_re()),
+        Family::Json => None,
         Family::Plain => unreachable!(),
     };
-    for found in comment.find_iter(text) {
-        candidates.push((found.start(), found.end(), 0, SYNTAX_COMMENT));
+    if let Some(comment) = comment {
+        for found in comment.find_iter(text) {
+            candidates.push((found.start(), found.end(), 0, SYNTAX_COMMENT));
+        }
     }
     for found in string_re().find_iter(text) {
         candidates.push((found.start(), found.end(), 1, SYNTAX_STRING));
@@ -74,10 +101,11 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
     }
 
     let keyword = match family {
-        Family::RustLike => Some(rust_like_keyword_re()),
-        Family::Python => Some(python_keyword_re()),
+        Family::CStyle => Some(c_style_keyword_re()),
+        Family::Python => Some(python_ruby_keyword_re()),
         Family::Shell => Some(shell_keyword_re()),
-        Family::Data | Family::Markup | Family::Plain => None,
+        Family::DashComment => Some(sql_lua_keyword_re()),
+        Family::HashData | Family::Json | Family::Markup | Family::Plain => None,
     };
     if let Some(keyword) = keyword {
         for found in keyword.find_iter(text) {
@@ -85,6 +113,8 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
         }
     }
 
+    // Earlier spans own overlapping text. This prevents comment/string contents from receiving
+    // nested keyword colors while retaining a single cheap pass over each visible code line.
     candidates.sort_by_key(|(start, end, priority, _)| (*start, *priority, usize::MAX - *end));
     let mut out = Vec::new();
     let mut occupied_until = 0usize;
@@ -111,13 +141,13 @@ fn string_re() -> &'static Regex {
 fn number_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b(?:0x[0-9A-Fa-f]+|\d+(?:\.\d+)?)\b").expect("valid number regex")
+        Regex::new(r"\b(?:0x[0-9A-Fa-f]+|0b[01]+|\d+(?:\.\d+)?)\b").expect("valid number regex")
     })
 }
 
-fn slash_comment_re() -> &'static Regex {
+fn c_style_comment_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"//.*$").expect("valid slash comment regex"))
+    RE.get_or_init(|| Regex::new(r"//.*$|/\*.*?\*/").expect("valid C-style comment regex"))
 }
 
 fn hash_comment_re() -> &'static Regex {
@@ -125,24 +155,45 @@ fn hash_comment_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"#.*$").expect("valid hash comment regex"))
 }
 
+fn dash_comment_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"--.*$").expect("valid dash comment regex"))
+}
+
 fn markup_comment_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"<!--.*?-->|/\*.*?\*/").expect("valid markup comment regex"))
 }
 
-fn rust_like_keyword_re() -> &'static Regex {
+fn c_style_keyword_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:as|async|await|break|const|continue|crate|else|enum|export|extern|false|fn|for|from|function|if|impl|import|in|let|loop|match|mod|move|mut|new|null|pub|ref|return|self|Self|static|struct|super|trait|true|type|undefined|unsafe|use|var|where|while|yield)\b").expect("valid rust-like keyword regex"))
+    RE.get_or_init(|| {
+        Regex::new(
+            r"\b(?:abstract|as|async|await|auto|break|case|catch|class|const|continue|crate|default|defer|delete|do|dynamic|else|enum|export|extends|extern|false|final|finally|fn|for|foreach|from|func|function|go|goto|if|impl|implements|import|in|interface|internal|is|let|loop|match|mod|move|mut|namespace|native|new|nil|null|operator|override|package|private|protected|protocol|pub|public|ref|return|self|Self|sizeof|static|struct|super|switch|synchronized|template|this|throw|throws|trait|true|try|type|typedef|typeof|undefined|union|unsafe|use|using|var|virtual|void|volatile|where|while|yield)\b",
+        )
+        .expect("valid C-style keyword regex")
+    })
 }
 
-fn python_keyword_re() -> &'static Regex {
+fn python_ruby_keyword_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:and|as|assert|async|await|break|class|continue|def|del|elif|else|except|False|finally|for|from|global|if|import|in|is|lambda|None|nonlocal|not|or|pass|raise|return|True|try|while|with|yield)\b").expect("valid python keyword regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:and|as|assert|async|await|begin|break|case|class|continue|def|defined|del|do|elif|else|elsif|end|ensure|except|False|false|finally|for|from|global|if|import|in|is|lambda|module|next|nil|None|nonlocal|not|or|pass|raise|redo|rescue|retry|return|self|super|then|True|true|try|unless|until|when|while|with|yield)\b")
+            .expect("valid Python/Ruby keyword regex")
+    })
 }
 
 fn shell_keyword_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:case|do|done|elif|else|esac|export|fi|for|function|if|in|local|readonly|then|while)\b").expect("valid shell keyword regex"))
+    RE.get_or_init(|| Regex::new(r"\b(?:case|do|done|elif|else|esac|export|fi|for|function|if|in|local|readonly|select|then|time|until|while)\b").expect("valid shell keyword regex"))
+}
+
+fn sql_lua_keyword_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:and|as|begin|break|by|case|create|delete|do|else|elseif|end|false|for|from|function|group|having|if|in|insert|into|join|local|nil|not|null|on|or|order|repeat|return|select|then|true|until|update|values|when|where|while)\b")
+            .expect("valid SQL/Lua keyword regex")
+    })
 }
 
 #[cfg(test)]
@@ -153,6 +204,8 @@ mod tests {
     fn language_aliases_are_normalized() {
         assert_eq!(normalize_language(Some("RS")), Some("rust"));
         assert_eq!(normalize_language(Some("yml")), Some("yaml"));
+        assert_eq!(normalize_language(Some("c++")), Some("cpp"));
+        assert_eq!(normalize_language(Some("C#")), Some("csharp"));
         assert_eq!(normalize_language(Some("unknown")), None);
     }
 
@@ -163,5 +216,20 @@ mod tests {
         for pair in spans.windows(2) {
             assert!(pair[0].range.end <= pair[1].range.start);
         }
+    }
+
+    #[test]
+    fn java_python_and_sql_fences_receive_language_specific_spans() {
+        let java = highlights(Some("java"), "public class Demo { // note");
+        let python = highlights(Some("python"), "def value(): # note");
+        let sql = highlights(Some("sql"), "SELECT value FROM items -- note");
+        assert!(java.len() >= 3);
+        assert!(python.len() >= 2);
+        assert!(sql.len() >= 3);
+    }
+
+    #[test]
+    fn unknown_fence_stays_plain_instead_of_guessing_a_language() {
+        assert!(highlights(Some("brainfuck"), "+[-->-[>>+>-----<<]<--<---]>").is_empty());
     }
 }
