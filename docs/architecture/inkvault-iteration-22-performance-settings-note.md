@@ -99,6 +99,21 @@ The app registers these bytes once at startup through GPUI 0.2.2 `TextSystem::ad
 
 `AppSettings` now persists `last_settings_section` as a small serde-defaulted enum. Legacy schema-1 settings default to General. Both Settings surfaces update the preference when navigation changes; opening the standalone Settings window restores that section instead of forcing General. Updating this preference does not invalidate the editor projection.
 
+## 7. Iteration 22 UX correction — hanging wraps, command chooser and macOS titlebar ownership
+
+The final Iteration 22 correction keeps these small presentation behaviors inside existing authorities rather than adding new subsystems.
+
+- Soft-wrapped continuations use one hanging-prefix contract. Markdown list rows continue at projected content start after the marker/task checkbox; ordinary rows with leading spaces/tabs continue after that visible indentation. The layout stays split into a non-wrapping prefix plus wrapping body, and a caret inside the prefix is painted from the prefix `TextLayout` so editing a marker does not temporarily collapse continuation indentation. This matches the established editor convention represented by Sublime's `indent_subsequent_lines` and CodeMirror's indented-wrap pattern. The minimap uses the same leading-indent continuation budget.
+- A plugin with a short command catalog does not create an artificial scroll viewport. Markdown Cleanup's two host-owned mode cards therefore determine their natural container height. Scrolling is enabled only when the command catalog exceeds four entries. This is host presentation; the guest manifest/WIT ABI is unchanged.
+- The transparent macOS topbar no longer marks the entire parent containing tabs and buttons as `WindowControlArea::Drag`. Native window movement is offered only on explicit blank titlebar regions (plus the already blank focus-mode guard), avoiding ambiguous ownership where AppKit and a clickable child could consume the same gesture. No `objc2` bridge is required because InkVault does not implement draggable tabs.
+- File-tree rows are full-width list rows, so hover/selection background spans the complete available sidebar width while indentation continues to affect only the row contents.
+
+Reference cross-checks for this correction:
+
+- Sublime Text documents `indentSubsequentLines` / `indent_subsequent_lines` as keeping word-wrapped lines at the same indentation level (default enabled in the documented preference set): <https://www.sublimetext.com/docs/1/file-type-preferences>.
+- CodeMirror's official indented-wrap demo explicitly aligns wrapped text with the base indentation of the line: <https://codemirror.net/5/demo/indentwrap.html>.
+- GPUI 0.2.2 defines `WindowControlArea::Drag` as an area that allows dragging the platform window; InkVault now limits that area to intentional blank chrome: <https://docs.rs/gpui/0.2.2/gpui/enum.WindowControlArea.html>.
+
 ## Architecture impact
 
 No new dependency, editor model, scroll authority, WIT capability or plugin rendering authority is introduced. ADR-0006 remains in force. Handbook §35.2 records the corrected line-number identity, viewport-level interaction ownership, complete background preview rule and Settings preference/default behavior.

@@ -2,10 +2,12 @@
 
 **Date:** 2026-09-06
 **Baseline:** last supplied `inkvault-iteration-21-result.zip`
+**Current correction baseline:** previous `inkvault-iteration-22-result.zip`
 **Reference:** `nexus_v130(1).zip` — architecture/performance reference only
 **Additional inputs:** `cur-21-lines.png`, supplied Inter/PT Sans/PT Mono/JetBrains Mono packages
 **Compile-correction input:** target-host `cargo run -p inkvault-app --locked --` diagnostics `E0382` and `E0599`
 **Font-resource correction:** supplied PT Sans/PT Mono/Inter/JetBrains Mono TTF packages promoted from reference-only to bundled runtime assets
+**UX correction input:** wrapped list/leading-tab alignment, Markdown Cleanup picker height, intermittent macOS window-move warning, full-width file-tree hover
 **Iteration:** 22
 **Status: PARTIAL**
 
@@ -26,10 +28,14 @@ Iteration 22 implements the requested editor-performance, line-number, transform
 11. **Settings запоминают последний раздел.** В `AppSettings` добавлен serde-defaulted `last_settings_section`; legacy schema получает `General`. Обе Settings navigation surfaces обновляют preference, standalone Settings открывается сразу на последнем разделе без editor projection invalidation.
 12. **Базовые шрифты теперь действительно bundled.** Из supplied архивов включены 9 TTF faces (~3.22 MiB source payload): PT Sans Regular/Bold/Italic/BoldItalic, PT Mono Regular, variable roman/italic Inter и JetBrains Mono. Все четыре OFL 1.1 notices сохранены рядом, exact size/SHA-256 записаны в manifest. На старте app регистрирует payloads через native GPUI `TextSystem::add_fonts`; системная установка не требуется.
 13. **Target-host compile correction.** `WeakEntity<WorkspaceWindow>` больше не переносится целиком в editor-row `move` closure: для materialized rows создаётся отдельный `row_workspace_weak`, а исходный handle остаётся доступен scrollbar/minimap wiring. В plugin command picker восстановлен стабильный `.id("plugin-command-picker-scroll")` перед `.overflow_y_scroll()`, как требуют уже рабочие GPUI 0.2.2 scroll surfaces в этом же файле. Поведение UI не менялось.
+14. **Soft-wrap теперь сохраняет paragraph indentation.** Markdown list rows продолжаются точно от начала содержимого после marker/task checkbox; обычные строки с leading spaces/tabs получают тот же hanging-prefix contract. Hanging layout больше не отключается, когда caret находится внутри marker/prefix: prefix caret рисуется по отдельному shaped `TextLayout`, поэтому перенос не прыгает к левому краю во время редактирования. Minimap использует ту же continuation indentation.
+15. **Markdown Cleanup mode chooser больше не требует прокрутки для двух действий.** Проблема была в host layout, не в WASM plugin: host всегда превращал command container в scroll viewport. Теперь short catalog (до 4 commands) имеет natural height, а scroll включается только для более длинных plugin command lists. Две большие карточки Partial/Full помещаются целиком.
+16. **Сужено ownership macOS transparent titlebar.** Весь parent topbar больше не `WindowControlArea::Drag`, потому что он содержит clickable tabs/buttons. Drag остаётся только у явно пустого промежутка в left chrome, отдельного trailing gap и пустого focus-mode guard. Это устраняет найденный конфликт класса AppKit `Window move completed without beginning` без добавления platform bridge/dependency; живое подтверждение warning остаётся target-host gate.
+17. **Tree hover занимает всю ширину sidebar row.** Виртуализированная строка дерева теперь `w_full()`: hover/selected background растягивается на всю доступную ширину, а depth padding продолжает сдвигать только содержимое.
 
 ## Изменённые/новые файлы
 
-- `crates/app/src/ui/window.rs` → viewport-owned editor pointer routing; direct-shaped number cache; continuous physical + internal code numbering; narrow-window clearance; 250 ms durable view-state coalescing; complete background transform preview; standalone font selector/reset/default behavior; last Settings section persistence wiring; compile correction for moved `workspace_weak` and stateful plugin-picker scrolling.
+- `crates/app/src/ui/window.rs` → viewport-owned editor pointer routing; direct-shaped number cache; continuous physical + internal code numbering; narrow-window clearance; 250 ms durable view-state coalescing; complete background transform preview; standalone font selector/reset/default behavior; last Settings section persistence wiring; compile correction; stable hanging-prefix caret layout; natural short plugin chooser; blank-only titlebar drag zones; full-width tree rows.
 - `crates/app/src/plugins/transform.rs` → complete untruncated preview, linear transformed-text construction and range sweep, no newline-count prepass, large-document regression test.
 - `crates/app/src/assets.rs` → 9 embedded font faces, payload sanity guard and one-time GPUI `TextSystem::add_fonts` registration.
 - `crates/app/src/main.rs` → registers bundled fonts before opening any window.
@@ -37,7 +43,8 @@ Iteration 22 implements the requested editor-performance, line-number, transform
 - `crates/app/src/font_catalog.rs` → stable recommended family seed/canonicalization plus background installed-font discovery support and test.
 - `crates/app/src/bootstrap.rs` → standalone `SettingsWindow` construction receives its own GPUI context for async font discovery.
 - `crates/app/src/ui/shell.rs` → native UI fallback token aligned with `PT Sans` default.
-- `crates/app/src/ui/editor_block.rs` → fixtures updated after removal of presentation gutter ordinal.
+- `crates/app/src/ui/editor_block.rs` → hanging-prefix preparation now covers ordinary leading spaces/tabs in addition to list content; regression tests for tab/space continuation alignment.
+- `crates/app/src/minimap/worker.rs` → minimap soft-wrap continuation uses the same leading indentation when the row is not a list; regression test added.
 - `crates/core/src/display_map/model.rs` → removed conflated `gutter_line_number`; retained physical `line_index` and code-local ordinal as separate facts.
 - `crates/core/src/display_map/builder.rs` → removed presentation-ordinal assignment; code-local fenced numbering remains projection-derived.
 - `crates/core/src/display_map/hit_test.rs` → fixtures updated to the corrected projection model.
@@ -50,7 +57,7 @@ Iteration 22 implements the requested editor-performance, line-number, transform
 - `plugins/markdown-cleanup/README.md` → complete-file preview and large-document batching behavior.
 - `README.md` → Settings/font defaults/selector/persistence and complete transform flow.
 - `CHANGELOG.md` → Iteration 22 entry.
-- `scripts/source-audit.sh` → updated old invariants and added Iteration 22 performance/line/transform/font/settings gates plus regression checks for the two target-host compiler failures.
+- `scripts/source-audit.sh` → updated old invariants and added Iteration 22 performance/line/transform/font/settings gates plus regression checks for compiler, hanging-wrap, plugin-picker, titlebar-drag and tree-hover corrections.
 - `docs/iteration_reports/inkvault-iteration-22-report.md` → this report.
 
 ## Важные архитектурные решения
@@ -63,22 +70,29 @@ Iteration 22 implements the requested editor-performance, line-number, transform
 - **Batching выполняется в guest до crossing WIT boundary.** Это снижает serialization/validation overhead without extending ABI.
 - **Pulley/Cranelift boundary не маскируется.** Алгоритмические проблемы исправлены, но engine switch требует accepted ADR gate and target packaging evidence.
 - **Bundled fonts используют существующий GPUI text subsystem.** TTF bytes являются application resources и регистрируются один раз через `TextSystem::add_fonts`; web-font engine/второй rasterizer не вводятся, OS font discovery остаётся additive.
+- **Soft-wrap indentation является presentation geometry, не source mutation.** Один hanging-prefix path обслуживает list content и обычный leading whitespace; source bytes/tab semantics не переписываются.
+- **Native titlebar gesture ownership должно быть однозначным.** `WindowControlArea::Drag` применяется только к blank chrome. Интерактивные tabs/buttons не наследуют native drag от общего parent.
+- **Short plugin chooser не обязан быть scroll surface.** Manifest определяет команды, host определяет presentation; natural height для короткого списка не меняет plugin ABI.
 
 ## Checks
 
 | Команда | Статус | Результат / причина |
 |---|---|---|
 | `bash -n scripts/source-audit.sh` | passed | audit script syntax valid |
-| `bash scripts/source-audit.sh` | passed | `413 PASS / 0 FAIL` after compile/font-resource correction gates |
+| `bash scripts/source-audit.sh` | passed | `417 PASS / 0 FAIL` after final Iteration 22 UX correction gates |
+| wrapped-indent/static contract | passed | list content + plain leading tab/space use hanging prefix; prefix caret layout retained; minimap continuation mirrors indentation |
+| plugin chooser host-layout contract | passed | scroll viewport only when command count > 4; Markdown Cleanup 2-card chooser uses natural height |
+| titlebar gesture ownership contract | passed | interactive topbar parent has no Drag area; explicit blank drag zones remain |
+| file-tree full-width hover contract | passed | virtualized tree row is `w_full()` before hover/selection chrome |
 | parse repo `*.toml` via Python `tomllib` | passed | 13 TOML files parsed |
 | parse repo `*.json` via Python `json` | passed | 4 JSON files parsed |
 | shell-syntax check for repository shell scripts | passed | 1 shell script checked with `bash -n` |
-| `git diff --no-index --check /mnt/data/iter22_fonts_baseline /mnt/data/iter22_fonts_work` | passed | no whitespace diagnostics after cleanup; `--no-index` returns non-zero because trees differ, not because diagnostics exist |
+| `git diff --no-index --check /mnt/data/iter22_fix2_base /mnt/data/iter22_fix2` | passed | no whitespace diagnostics after cleanup; `--no-index` returns non-zero because trees differ, not because diagnostics exist |
 | bundled-font manifest/hash validation | passed | 9 TTF payloads, 4 OFL notices; exact byte sizes/SHA-256 match manifest |
 | bundled-font SFNT/name validation (`fontTools.ttLib`) | passed | all 9 TTFs parse; families resolve as PT Sans, PT Mono, Inter, JetBrains Mono; Inter/JetBrains variable faces detected |
-| staging `bash scripts/source-audit.sh` | passed | packaged staging tree: `413 PASS / 0 FAIL` |
+| final worktree `bash scripts/source-audit.sh` | passed | packaged staging tree: `417 PASS / 0 FAIL` |
 | `unzip -t /mnt/data/inkvault-iteration-22-result.zip` | passed | compressed data integrity OK |
-| extract result ZIP + `bash scripts/source-audit.sh` | passed | extracted artifact: `413 PASS / 0 FAIL` |
+| extract result ZIP + `bash scripts/source-audit.sh` | passed | extracted artifact: `417 PASS / 0 FAIL` |
 | extracted artifact structured/forbidden scan | passed | 13 TOML, 4 JSON; 0 generated dirs; bundled 9 TTF payloads present; 0 secret/log-like files |
 | target-host `cargo run -p inkvault-app --locked --` supplied by user, pre-correction | failed | `E0382` moved `workspace_weak`; `E0599` `overflow_y_scroll` called on plain `Div` |
 | target-host `cargo run -p inkvault-app --locked --` after this correction | not-run | target Rust/macOS environment unavailable here; exact two reported source causes are corrected |
@@ -114,12 +128,17 @@ Manual/performance verification:
 3. С Line numbers On проверить обычный текст и fenced code: outer gutter должен идти физически непрерывно (`52,53,54...`), а code body внутри блока показывать локальные `1,2,3...`. Opening/closing fences не получают локальный номер. При узком окне gutter не должен перекрывать file tree; основной 83-column max на широком окне остаётся тем же.
 4. Открыть Settings → typography. Стрелки должны работать как раньше; клик по имени открывает быстрый virtualized selector с полным installed catalog после background refresh. Ряды selector не должны каждый рендериться своим family. Проверить `↺` для family/sizes и defaults PT Sans/PT Mono.
 5. Перейти в любой Settings section, закрыть окно, открыть снова — должен восстановиться тот же section.
-6. На Markdown Cleanup использовать файл минимум 20,000 строк с изменениями и изменения в самом конце. Выбрать Partial/Full, дождаться preview. Последняя строка должна присутствовать в обеих колонках; скролл preview остаётся синхронным. В debug log сравнить `plugin transform invocation finished` и `complete transform preview prepared`, чтобы разделить guest/Pulley cost и host-preview cost.
-7. Apply/Undo large cleanup: весь batch применяется одной host transaction; Cancel не меняет source.
+6. На длинном bullet/task item и на обычной строке, начинающейся с tab/4 spaces, сузить окно до soft-wrap: каждая continuation row должна начинаться точно на content/indent column, а не у левого края. Поставить caret внутрь `- ` / task marker и убедиться, что при мигании caret wrap geometry не прыгает.
+7. Нажать rail icon Markdown Cleanup: две карточки Partial/Full должны быть видны целиком без внутренней вертикальной прокрутки. Для plugin с >4 commands scroll viewport остаётся допустим.
+8. Кликать/перетаскивать окно только за пустые участки topbar, затем активно кликать tabs/buttons. Проверить отсутствие повторяющегося `Warning: Window move completed without beginning`; если warning останется, сохранить surrounding log + точный gesture.
+9. В file tree провести hover по короткому имени: background должен доходить до правого края sidebar, не обрываться по ширине label/content.
+10. На Markdown Cleanup использовать файл минимум 20,000 строк с изменениями и изменения в самом конце. Выбрать Partial/Full, дождаться preview. Последняя строка должна присутствовать в обеих колонках; скролл preview остаётся синхронным. В debug log сравнить `plugin transform invocation finished` и `complete transform preview prepared`, чтобы разделить guest/Pulley cost и host-preview cost.
+11. Apply/Undo large cleanup: весь batch применяется одной host transaction; Cancel не меняет source.
 
 ## Известные ограничения
 
 - **CPU target ещё не доказан измерением.** В этой correction устранены дополнительные concrete hot-path costs (row listener allocation, line-number shaping, empty guide nodes, 31 Hz session-LRU mutation), но конкретные 30–40% можно подтвердить только тем же target-Mac fixture/release build.
+- **AppKit warning исправляется по ownership root cause, но не воспроизведён в artifact environment.** Если `Window move completed without beginning` останется после blank-only drag zones, нужен точный gesture/stack; platform `NSWindow.setMovable` bridge не добавлен без необходимости.
 - **Cold first-seen shaping остаётся foreground GPUI work.** Static shaped-row cache делает повторное движение дешёвым; если Instruments после этой версии всё ещё покажет dominant `shape_line` on cold traversal, следующий шаг должен опираться на telemetry, а не на unbounded prefetch.
 - **Pulley остаётся interpreter engine.** Batching/linear host code устраняют нашу лишнюю работу, но compute-heavy guest всё ещё может быть заметно медленнее native/Cranelift. Cranelift нельзя объявить production default до ADR-0006 packaging/security gate.
 - **Transform input policy остаётся 8 MiB.** Десятки тысяч обычных Markdown строк входят в этот диапазон, но файл >8 MiB будет отклонён текущей policy.

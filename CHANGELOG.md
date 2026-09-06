@@ -2,6 +2,7 @@
 
 ## Iteration 22 — scroll hot path, complete transforms and Settings ergonomics — 2026-09-06
 
+- UX correction pass: soft-wrapped list paragraphs and ordinary leading-tab/space paragraphs now keep a stable hanging indent; the Markdown Cleanup two-command picker sizes to both complete cards without a needless scroll viewport; file-tree hover rows span the sidebar width; transparent-titlebar native drag ownership is restricted to explicit blank regions instead of wrapping interactive tabs/buttons.
 - Target-host compile correction: keep a dedicated clone of `WeakEntity<WorkspaceWindow>` for editor-row closures so the original remains available to the scrollbar, and restore the picker scroll container id required by GPUI 0.2.2 before calling `overflow_y_scroll()`.
 - Consolidated editor pointer interaction on the viewport instead of allocating equivalent mouse handlers for every materialized row; empty indent-guide layers are skipped and line-number glyphs use a bounded direct-painted `ShapedLine` cache. Per-file session scroll anchors are now coalesced to 250 ms instead of rewriting the 200-entry LRU from the 32 ms event pump.
 - Corrected line-number semantics: the outer gutter is continuous physical file numbering through fenced code, while local code `1..N` lives inside the code surface. Narrow windows reserve more minimum clearance without widening the 83-column readable maximum.

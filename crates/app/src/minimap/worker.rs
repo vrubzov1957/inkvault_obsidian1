@@ -305,7 +305,7 @@ fn wrap_block_rows(block: &VisualBlock, max_columns: u16) -> Vec<Arc<[MinimapCel
     let continuation_indent = block
         .list_content_start
         .map(|source| visible_columns_until_source(block, source))
-        .unwrap_or(0)
+        .unwrap_or_else(|| visible_leading_indent_columns(&styled))
         .min(max_columns.saturating_sub(1));
     wrap_styled_chars(&styled, max_columns, continuation_indent)
 }
@@ -330,6 +330,18 @@ fn visible_styled_chars(block: &VisualBlock) -> Vec<StyledChar> {
         }
     }
     output
+}
+
+fn visible_leading_indent_columns(chars: &[StyledChar]) -> usize {
+    let mut columns = 0usize;
+    for item in chars {
+        match item.ch {
+            ' ' => columns = columns.saturating_add(1),
+            '\t' => columns = columns.saturating_add(4 - (columns % 4)),
+            _ => break,
+        }
+    }
+    columns
 }
 
 fn wrap_styled_chars(
@@ -541,6 +553,15 @@ mod tests {
         assert!(snapshot.visual_row_count >= 2);
         let second = &snapshot.sampled_rows[1];
         assert!(second.cells.first().is_some_and(|cell| cell.column >= 2));
+    }
+
+    #[test]
+    fn plain_indented_continuations_keep_the_rendered_indent() {
+        let source = format!("\t{} {}", "alpha".repeat(10), "beta".repeat(10));
+        let snapshot = build_snapshot(DocumentId(1), Revision(3), &source, 48);
+        assert!(snapshot.visual_row_count >= 2);
+        let second = &snapshot.sampled_rows[1];
+        assert!(second.cells.first().is_some_and(|cell| cell.column >= 4));
     }
 
     #[test]

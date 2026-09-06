@@ -222,8 +222,13 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
         caret_byte = Some(0);
     }
 
-    let hanging_prefix_byte =
-        hanging_prefix_byte(block).filter(|prefix| *prefix > 0 && *prefix < text.len());
+    // Word-wrapped continuations keep the semantic indentation of their source row. Lists use
+    // the projected content start (after marker/task checkbox); ordinary indented rows use their
+    // visible leading spaces/tabs. This mirrors editor behavior such as Sublime's
+    // `indent_subsequent_lines`: soft wrapping must not visually escape its paragraph scope.
+    let hanging_prefix_byte = hanging_prefix_byte(block)
+        .or_else(|| leading_indent_prefix_byte(&text))
+        .filter(|prefix| *prefix > 0 && *prefix < text.len());
 
     let trimmed = text.trim();
     PreparedBlock {
@@ -293,6 +298,15 @@ pub fn hanging_prefix_byte(block: &VisualBlock) -> Option<usize> {
     block
         .list_content_start
         .and_then(|content_start| source_to_visible_byte(block, content_start))
+}
+
+#[must_use]
+fn leading_indent_prefix_byte(text: &str) -> Option<usize> {
+    let prefix = text
+        .char_indices()
+        .find_map(|(index, ch)| (!matches!(ch, ' ' | '\t')).then_some(index))
+        .unwrap_or(text.len());
+    (prefix > 0 && prefix < text.len()).then_some(prefix)
 }
 
 #[must_use]
@@ -662,6 +676,25 @@ mod tests {
         assert_eq!(indent_guide_count("    child"), 1);
         assert_eq!(indent_guide_count("        grandchild"), 2);
         assert_eq!(indent_guide_count("\t    mixed"), 2);
+    }
+
+    #[test]
+    fn plain_leading_tabs_and_spaces_form_a_hanging_wrap_prefix() {
+        for source in ["\tindented paragraph", "    indented paragraph"] {
+            let map = inkvault_core::display_map::build_display_map(
+                source,
+                inkvault_core::Revision(2),
+                usize::MAX,
+            );
+            let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
+            let prefix = prepared.hanging_prefix_byte.expect("leading indent prefix");
+            assert!(
+                prepared.text[..prefix]
+                    .chars()
+                    .all(|ch| matches!(ch, ' ' | '\t'))
+            );
+            assert_eq!(&prepared.text[prefix..], "indented paragraph");
+        }
     }
 
     #[test]

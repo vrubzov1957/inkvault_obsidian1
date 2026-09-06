@@ -621,5 +621,20 @@ PY2
  grep -q "pub fn register_bundled_fonts" crates/app/src/assets.rs && grep -q "text_system().add_fonts(fonts)" crates/app/src/assets.rs && grep -q "assets::register_bundled_fonts(cx);" crates/app/src/main.rs'
 check "Iteration 22 bundled font families match defaults and selector seed" bash -c 'grep -Fq '"'"'BUNDLED_FONT_FAMILIES: &[&str] = &["PT Sans", "PT Mono", "Inter", "JetBrains Mono"]'"'"' crates/app/src/assets.rs && grep -q "crate::assets::BUNDLED_FONT_FAMILIES" crates/app/src/font_catalog.rs && grep -Fq '"'"'DEFAULT_UI_FONT_FAMILY: &str = "PT Sans"'"'"' crates/core/src/session.rs && grep -Fq '"'"'DEFAULT_CODE_FONT_FAMILY: &str = "PT Mono"'"'"' crates/core/src/session.rs'
 
+check "Iteration 22 wrapped continuations preserve list and leading-indent paragraph alignment" bash -c 'grep -q "leading_indent_prefix_byte" crates/app/src/ui/editor_block.rs && grep -q "plain_leading_tabs_and_spaces_form_a_hanging_wrap_prefix" crates/app/src/ui/editor_block.rs && grep -q "or_else(|| leading_indent_prefix_byte(&text))" crates/app/src/ui/editor_block.rs && grep -q "let prefix_layout = prefix.layout().clone()" crates/app/src/ui/window.rs && grep -q "plain_indented_continuations_keep_the_rendered_indent" crates/app/src/minimap/worker.rs'
+check "Iteration 22 small plugin command pickers fit complete cards without scrolling" bash -c 'grep -q "let command_count = picker.commands.len()" crates/app/src/ui/window.rs && grep -q "when(command_count > 4" crates/app/src/ui/window.rs && grep -A16 "let command_count = picker.commands.len()" crates/app/src/ui/window.rs | grep -q "overflow_y_scroll"'
+check "Iteration 22 titlebar drag ownership excludes interactive tabs and buttons" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s=Path("crates/app/src/ui/window.rs").read_text()
+a=s.index("fn render_topbar")
+b=s.index("fn render_focus_titlebar_guard", a)
+chunk=s[a:b]
+root=chunk[chunk.rfind("        div()"):]
+assert "window_control_area(WindowControlArea::Drag)" not in root
+assert "topbar-window-drag-gap" in chunk
+assert chunk.count("window_control_area(WindowControlArea::Drag)") >= 2
+PY2'
+check "Iteration 22 tree row hover spans full sidebar width" bash -c 'grep -A12 "format!(\"tree-{}\", id.0)" crates/app/src/ui/window.rs | grep -q "\.w_full()" && grep -A30 "format!(\"tree-{}\", id.0)" crates/app/src/ui/window.rs | grep -q "hover(|style| style.bg(BG_HOVER)"'
+
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

@@ -9790,6 +9790,7 @@ impl WorkspaceWindow {
             let mut line = div()
                 .id(SharedString::from(format!("tree-{}", id.0)))
                 .relative()
+                .w_full()
                 .h(rems(TREE_ROW_HEIGHT / 16.0))
                 .flex()
                 .items_center()
@@ -10440,7 +10441,15 @@ impl WorkspaceWindow {
             .items_center()
             .gap_1()
             .child(self.top_open_vault_button(cx))
-            .child(div().flex_1())
+            // Native drag ownership belongs only to blank titlebar pixels. Keeping interactive
+            // buttons/tabs out of the Drag control area avoids AppKit seeing an unmatched move
+            // completion when a child consumes the same mouse gesture.
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(self.top_toggle_sidebar_button(cx));
 
         let mut tabs = div()
@@ -10558,11 +10567,19 @@ impl WorkspaceWindow {
             }
         }
 
+        tabs = tabs.child(
+            div()
+                .id("topbar-window-drag-gap")
+                .w(rems(28.0 / 16.0))
+                .h_full()
+                .flex_none()
+                .window_control_area(WindowControlArea::Drag),
+        );
+
         div()
             .h(rems(NORMAL_TOPBAR_HEIGHT / 16.0))
             .w_full()
             .flex_none()
-            .window_control_area(WindowControlArea::Drag)
             .bg(BG_TAB_BAR)
             .border_b_1()
             .border_color(BORDER)
@@ -13350,14 +13367,18 @@ impl WorkspaceWindow {
         let Some(picker) = self.plugin_command_picker.clone() else {
             return div().id("plugin-command-picker-empty");
         };
+        let command_count = picker.commands.len();
         let mut commands = div()
             .id("plugin-command-picker-scroll")
             .w_full()
-            .max_h(rems(360.0 / 16.0))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_2();
+            .gap_2()
+            // A two-command plugin such as Markdown Cleanup must size to its two complete cards.
+            // Only genuinely long command catalogs become a scroll viewport.
+            .when(command_count > 4, |commands| {
+                commands.max_h(rems(360.0 / 16.0)).overflow_y_scroll()
+            });
         for command in picker.commands {
             let plugin_id = picker.plugin_id.clone();
             let command_id = command.id.clone();
@@ -15727,14 +15748,12 @@ fn render_editor_block(
     } else {
         let split_prefix = hanging_prefix_byte
             .map(|prefix| clamp_char_boundary(&prepared.text, prefix))
-            .filter(|prefix| *prefix > 0 && *prefix < prepared.text.len())
-            // Keep the raw marker editable when the caret itself is inside it. As soon as the
-            // caret is in list content (the common case), the hanging layout is safe to use.
-            .filter(|prefix| caret_byte.is_none_or(|caret| caret >= *prefix));
+            .filter(|prefix| *prefix > 0 && *prefix < prepared.text.len());
 
         if let Some(prefix_byte) = split_prefix {
             let prefix = StyledText::new(prepared.text[..prefix_byte].to_owned())
                 .with_highlights(clip_highlights(&prepared.highlights, 0..prefix_byte));
+            let prefix_layout = prefix.layout().clone();
             let body_text =
                 StyledText::new(prepared.text[prefix_byte..].to_owned()).with_highlights(
                     clip_highlights(&prepared.highlights, prefix_byte..prepared.text.len()),
@@ -15764,13 +15783,16 @@ fn render_editor_block(
                         .child(body_text),
                 );
             if let Some(caret_byte) = caret_byte {
-                let body_caret = caret_byte.saturating_sub(prefix_byte);
-                let caret_layout = layout;
+                let (caret_layout, caret_index) = if caret_byte < prefix_byte {
+                    (prefix_layout, caret_byte)
+                } else {
+                    (layout, caret_byte.saturating_sub(prefix_byte))
+                };
                 row = row.child(
                     canvas(
                         |_, _, _| (),
                         move |_, _, window, _| {
-                            if let Some(position) = caret_layout.position_for_index(body_caret) {
+                            if let Some(position) = caret_layout.position_for_index(caret_index) {
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
                                         position,
