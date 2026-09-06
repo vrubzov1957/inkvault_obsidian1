@@ -21,6 +21,14 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
+pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
+pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
+pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
+pub const DEFAULT_CODE_FONT_FAMILY: &str = "PT Mono";
+pub const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
+pub const DEFAULT_TREE_FONT_SIZE: f32 = 13.5;
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 16.0;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MinimapMode {
@@ -37,6 +45,20 @@ pub enum ThemeModePreference {
     System,
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSectionPreference {
+    #[default]
+    General,
+    Appearance,
+    Interface,
+    Editor,
+    FilesAndLinks,
+    Hotkeys,
+    CorePlugins,
+    CommunityPlugins,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -147,6 +169,8 @@ pub struct AppSettings {
     pub show_line_numbers: bool,
     pub minimap_width: f32,
     pub minimap_max_columns: usize,
+    /// Last settings category visited in either settings surface.
+    pub last_settings_section: SettingsSectionPreference,
     pub last_vault: Option<PathBuf>,
     pub recent_vaults: Vec<PathBuf>,
 }
@@ -156,13 +180,13 @@ impl Default for AppSettings {
         Self {
             schema: 1,
             theme: ThemeSelection::default(),
-            font_size: 16.0,
-            ui_font_family: "Menlo".into(),
-            tree_font_family: "Menlo".into(),
-            editor_font_family: "Menlo".into(),
-            code_font_family: "Menlo".into(),
-            ui_font_size: 13.0,
-            tree_font_size: 13.5,
+            font_size: DEFAULT_EDITOR_FONT_SIZE,
+            ui_font_family: DEFAULT_UI_FONT_FAMILY.into(),
+            tree_font_family: DEFAULT_TREE_FONT_FAMILY.into(),
+            editor_font_family: DEFAULT_EDITOR_FONT_FAMILY.into(),
+            code_font_family: DEFAULT_CODE_FONT_FAMILY.into(),
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
+            tree_font_size: DEFAULT_TREE_FONT_SIZE,
             ui_zoom: 1.0,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_visible: true,
@@ -172,6 +196,7 @@ impl Default for AppSettings {
             show_line_numbers: false,
             minimap_width: MINIMAP_DEFAULT_WIDTH,
             minimap_max_columns: 96,
+            last_settings_section: SettingsSectionPreference::General,
             last_vault: None,
             recent_vaults: Vec::new(),
         }
@@ -197,16 +222,16 @@ impl AppSettings {
             .clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
         self.minimap_max_columns = self.minimap_max_columns.clamp(48, 160);
         if self.ui_font_family.trim().is_empty() {
-            self.ui_font_family = "Menlo".into();
+            self.ui_font_family = DEFAULT_UI_FONT_FAMILY.into();
         }
         if self.tree_font_family.trim().is_empty() {
-            self.tree_font_family = "Menlo".into();
+            self.tree_font_family = DEFAULT_TREE_FONT_FAMILY.into();
         }
         if self.editor_font_family.trim().is_empty() {
-            self.editor_font_family = "Menlo".into();
+            self.editor_font_family = DEFAULT_EDITOR_FONT_FAMILY.into();
         }
         if self.code_font_family.trim().is_empty() {
-            self.code_font_family = "Menlo".into();
+            self.code_font_family = DEFAULT_CODE_FONT_FAMILY.into();
         }
 
         if self.theme.light.trim().is_empty() {
@@ -577,10 +602,10 @@ mod tests {
         assert!(settings.sidebar_visible);
         assert!(settings.show_status_bar);
         assert!(settings.recent_vaults.is_empty());
-        assert_eq!(settings.ui_font_family, "Menlo");
-        assert_eq!(settings.tree_font_family, "Menlo");
-        assert_eq!(settings.editor_font_family, "Menlo");
-        assert_eq!(settings.code_font_family, "Menlo");
+        assert_eq!(settings.ui_font_family, DEFAULT_UI_FONT_FAMILY);
+        assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
+        assert_eq!(settings.editor_font_family, DEFAULT_EDITOR_FONT_FAMILY);
+        assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
         assert_eq!(settings.ui_font_size, 13.0);
         assert_eq!(settings.tree_font_size, 13.5);
         assert_eq!(settings.ui_zoom, 1.0);
@@ -592,6 +617,10 @@ mod tests {
         assert_eq!(settings.theme.mode, ThemeModePreference::Dark);
         assert_eq!(settings.theme.light, "InkVault Light");
         assert_eq!(settings.theme.dark, "InkVault Classic Dark");
+        assert_eq!(
+            settings.last_settings_section,
+            SettingsSectionPreference::General
+        );
     }
 
     #[test]
@@ -607,6 +636,23 @@ mod tests {
         assert_eq!(decoded, selection);
         assert!(json.contains("Aurora Day"));
         assert!(json.contains("Aurora Night"));
+    }
+
+    #[test]
+    fn settings_section_preference_round_trips_and_defaults_for_legacy_settings() {
+        let encoded = serde_json::to_string(&SettingsSectionPreference::Editor)
+            .expect("serialize settings section");
+        assert_eq!(encoded, "\"editor\"");
+        let decoded: SettingsSectionPreference =
+            serde_json::from_str(&encoded).expect("deserialize settings section");
+        assert_eq!(decoded, SettingsSectionPreference::Editor);
+
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"schema":1}"#).expect("legacy settings parse");
+        assert_eq!(
+            legacy.last_settings_section,
+            SettingsSectionPreference::General
+        );
     }
 
     #[test]
@@ -646,10 +692,10 @@ mod tests {
         assert_eq!(settings.ui_zoom, UI_ZOOM_MAX);
         assert_eq!(settings.minimap_width, MINIMAP_WIDTH_MAX);
         assert_eq!(settings.minimap_max_columns, 160);
-        assert_eq!(settings.ui_font_family, "Menlo");
-        assert_eq!(settings.tree_font_family, "Menlo");
-        assert_eq!(settings.editor_font_family, "Menlo");
-        assert_eq!(settings.code_font_family, "Menlo");
+        assert_eq!(settings.ui_font_family, DEFAULT_UI_FONT_FAMILY);
+        assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
+        assert_eq!(settings.editor_font_family, DEFAULT_EDITOR_FONT_FAMILY);
+        assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
     }
 
     #[test]

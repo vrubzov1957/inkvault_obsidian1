@@ -52,7 +52,6 @@ mod tests {
         VisualBlock {
             source: SourceOffset(0)..SourceOffset(20),
             line_index: 0,
-            gutter_line_number: Some(1),
             raw_reveal: false,
             code_block: None,
             code_line_number: None,

@@ -1,12 +1,35 @@
 use async_channel::{Receiver, bounded};
 use std::{collections::BTreeSet, process::Command, thread};
 
+pub const RECOMMENDED_FONT_FAMILIES: &[&str] =
+    &["PT Sans", "PT Mono", "Inter", "JetBrains Mono", "Menlo"];
+
+pub fn with_recommended_fonts(mut seed: Vec<String>) -> Vec<String> {
+    for family in &mut seed {
+        if let Some(canonical) = RECOMMENDED_FONT_FAMILIES
+            .iter()
+            .find(|candidate| family.eq_ignore_ascii_case(candidate))
+        {
+            *family = (*canonical).to_owned();
+        }
+    }
+    seed.extend(
+        RECOMMENDED_FONT_FAMILIES
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
+    seed.sort_by_key(|name| name.to_lowercase());
+    seed.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+    seed
+}
+
 pub struct FontCatalogWorker {
     pub results: Receiver<Result<Vec<String>, String>>,
 }
 
 impl FontCatalogWorker {
     pub fn spawn(seed: Vec<String>) -> Self {
+        let seed = with_recommended_fonts(seed);
         let (tx, rx) = bounded(1);
         thread::Builder::new()
             .name("inkvault-font-catalog".into())
@@ -94,4 +117,27 @@ fn discover_installed_fonts(seed: Vec<String>) -> Result<Vec<String>, String> {
     names.sort_by_key(|name| name.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommended_families_are_available_before_platform_discovery() {
+        let fonts = with_recommended_fonts(vec!["pt sans".into(), "Custom".into()]);
+        for expected in crate::assets::BUNDLED_FONT_FAMILIES {
+            assert!(
+                fonts.iter().any(|font| font.eq_ignore_ascii_case(expected)),
+                "missing {expected}: {fonts:?}"
+            );
+        }
+        assert_eq!(
+            fonts
+                .iter()
+                .filter(|font| font.eq_ignore_ascii_case("PT Sans"))
+                .count(),
+            1
+        );
+    }
 }

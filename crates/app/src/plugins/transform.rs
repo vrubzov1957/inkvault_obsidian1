@@ -128,10 +128,32 @@ pub fn validate_output(
 
 #[must_use]
 pub fn preview_after(source: &str, edits: &[SourceTextEdit]) -> String {
-    let mut output = source.to_owned();
-    for edit in edits.iter().rev() {
-        output.replace_range(edit.range.start.0..edit.range.end.0, &edit.replacement);
+    let replacement_bytes = edits
+        .iter()
+        .map(|edit| edit.replacement.len())
+        .sum::<usize>();
+    let removed_bytes = edits
+        .iter()
+        .map(|edit| edit.range.end.0.saturating_sub(edit.range.start.0))
+        .sum::<usize>();
+    let mut output = String::with_capacity(
+        source
+            .len()
+            .saturating_sub(removed_bytes)
+            .saturating_add(replacement_bytes),
+    );
+    let mut cursor = 0usize;
+    for edit in edits {
+        let start = edit.range.start.0;
+        let end = edit.range.end.0;
+        if start < cursor || end < start || end > source.len() {
+            continue;
+        }
+        output.push_str(&source[cursor..start]);
+        output.push_str(&edit.replacement);
+        cursor = end;
     }
+    output.push_str(&source[cursor..]);
     output
 }
 
@@ -148,14 +170,12 @@ pub struct TransformPreviewDiff {
     pub after: Arc<[TransformPreviewLine]>,
 }
 
-/// Build the bounded side-by-side diff once when a trusted transform plan arrives. Rendering can
-/// then remain proportional to virtualized visible rows; no frame runs LCS or replays plugin edits.
+/// Build a complete side-by-side diff once after output validation. The trusted edit plan is
+/// already sorted/non-overlapping, so both transformed text construction and line/range marking
+/// are linear in source + edits + actual line/edit intersections. No frame replays edits or scans
+/// every edit for every line.
 #[must_use]
-pub fn build_preview_diff(
-    source: &str,
-    edits: &[SourceTextEdit],
-    max_chars: usize,
-) -> TransformPreviewDiff {
+pub fn build_preview_diff(source: &str, edits: &[SourceTextEdit]) -> TransformPreviewDiff {
     let after = preview_after(source, edits);
     let mut before_ranges = Vec::with_capacity(edits.len());
     let mut after_ranges = Vec::with_capacity(edits.len());
@@ -170,41 +190,40 @@ pub fn build_preview_diff(
         delta = delta.saturating_add(edit.replacement.len() as isize - (end - start) as isize);
     }
     TransformPreviewDiff {
-        before: preview_lines_with_ranges(source, &before_ranges, max_chars).into(),
-        after: preview_lines_with_ranges(&after, &after_ranges, max_chars).into(),
+        before: preview_lines_with_ranges(source, &before_ranges).into(),
+        after: preview_lines_with_ranges(&after, &after_ranges).into(),
     }
 }
 
-fn preview_lines_with_ranges(
-    source: &str,
-    ranges: &[Range<usize>],
-    max_chars: usize,
-) -> Vec<TransformPreviewLine> {
-    let cutoff = source
-        .char_indices()
-        .nth(max_chars)
-        .map_or(source.len(), |(index, _)| index);
-    let truncated = cutoff < source.len();
-    let visible = &source[..cutoff];
+fn preview_lines_with_ranges(source: &str, ranges: &[Range<usize>]) -> Vec<TransformPreviewLine> {
+    // Avoid a newline-count prepass on large notes. Vec growth is amortized and the actual line
+    // scan below remains the only full traversal of this backing string.
     let mut lines = Vec::new();
     let mut line_start = 0usize;
-    for raw in visible.split_inclusive('\n') {
+    let mut first_candidate = 0usize;
+    for raw in source.split_inclusive('\n') {
         let text = raw.strip_suffix('\n').unwrap_or(raw);
         let line_end = line_start + text.len();
         let line_full_end = line_start + raw.len();
+
+        while first_candidate < ranges.len()
+            && range_before_line(&ranges[first_candidate], line_start)
+        {
+            first_candidate += 1;
+        }
+
         let mut highlights = Vec::new();
         let mut changed = false;
-        for range in ranges {
-            if range.start > cutoff {
-                continue;
+        let mut candidate = first_candidate;
+        while let Some(range) = ranges.get(candidate) {
+            if range_after_line(range, line_full_end) {
+                break;
             }
             if range.is_empty() {
                 if range.start >= line_start && range.start <= line_full_end {
                     changed = true;
                 }
-                continue;
-            }
-            if range.start < line_full_end && range.end > line_start {
+            } else if range.start < line_full_end && range.end > line_start {
                 changed = true;
                 let start = range.start.max(line_start).min(line_end);
                 let end = range.end.min(line_end);
@@ -212,7 +231,9 @@ fn preview_lines_with_ranges(
                     highlights.push(start - line_start..end - line_start);
                 }
             }
+            candidate += 1;
         }
+
         lines.push(TransformPreviewLine {
             text: text.to_owned(),
             changed,
@@ -220,27 +241,39 @@ fn preview_lines_with_ranges(
         });
         line_start = line_full_end;
     }
-    if visible.is_empty() {
+
+    if source.is_empty() {
         lines.push(TransformPreviewLine {
             text: String::new(),
             changed: ranges.iter().any(|range| range.start == 0),
             highlights: Vec::new(),
         });
-    } else if visible.ends_with('\n') {
+    } else if source.ends_with('\n') {
         lines.push(TransformPreviewLine {
             text: String::new(),
-            changed: ranges.iter().any(|range| range.start == cutoff),
-            highlights: Vec::new(),
-        });
-    }
-    if truncated {
-        lines.push(TransformPreviewLine {
-            text: "…".into(),
-            changed: false,
+            changed: ranges
+                .iter()
+                .any(|range| range.is_empty() && range.start == source.len()),
             highlights: Vec::new(),
         });
     }
     lines
+}
+
+fn range_before_line(range: &Range<usize>, line_start: usize) -> bool {
+    if range.is_empty() {
+        range.start < line_start
+    } else {
+        range.end <= line_start
+    }
+}
+
+fn range_after_line(range: &Range<usize>, line_full_end: usize) -> bool {
+    if range.is_empty() {
+        range.start > line_full_end
+    } else {
+        range.start >= line_full_end
+    }
 }
 
 fn convert_warning(warning: GuestWarning) -> TransformWarning {
@@ -275,7 +308,7 @@ mod tests {
             range: SourceOffset(5)..SourceOffset(7),
             replacement: " ".into(),
         }];
-        let diff = build_preview_diff(source, &edits, 6000);
+        let diff = build_preview_diff(source, &edits);
         assert!(diff.before[0].changed);
         assert_eq!(diff.before[0].highlights, vec![5..7]);
         assert!(diff.after[0].changed);
@@ -297,7 +330,7 @@ mod tests {
                 replacement: String::new(),
             },
         ];
-        let diff = build_preview_diff(source, &edits, 6000);
+        let diff = build_preview_diff(source, &edits);
         assert!(diff.before[0].changed);
         assert!(diff.after[0].changed);
         assert!(diff.before[1].changed);
@@ -318,5 +351,25 @@ mod tests {
             validate_output(&invocation(), output).unwrap_err(),
             TransformValidationError::InvalidUtf8Boundary
         );
+    }
+
+    #[test]
+    fn preview_diff_keeps_complete_large_documents_without_character_cutoff() {
+        let source = (0..12_000)
+            .map(|index| format!("line {index}\n"))
+            .collect::<String>();
+        let needle = "line 11999";
+        let start = source.rfind(needle).expect("last line");
+        let edits = [SourceTextEdit {
+            range: SourceOffset(start)..SourceOffset(start + needle.len()),
+            replacement: "last line".into(),
+        }];
+        let diff = build_preview_diff(&source, &edits);
+        assert!(diff.before.len() > 10_000);
+        assert!(diff.after.len() > 10_000);
+        assert_eq!(diff.before[11_999].text, needle);
+        assert_eq!(diff.after[11_999].text, "last line");
+        assert!(diff.before[11_999].changed);
+        assert!(diff.after[11_999].changed);
     }
 }

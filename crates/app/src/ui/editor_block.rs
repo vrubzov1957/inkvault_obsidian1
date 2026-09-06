@@ -444,7 +444,6 @@ mod tests {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(12),
             line_index: 0,
-            gutter_line_number: Some(1),
             raw_reveal: false,
             code_block: None,
             code_line_number: None,
@@ -481,7 +480,6 @@ mod tests {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(9),
             line_index: 1,
-            gutter_line_number: None,
             raw_reveal: true,
             code_block: Some(CodeBlockPart::Body),
             code_line_number: Some(1),
@@ -506,7 +504,6 @@ mod tests {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(7),
             line_index: 0,
-            gutter_line_number: Some(1),
             raw_reveal: true,
             code_block: None,
             code_line_number: None,
@@ -537,7 +534,6 @@ mod tests {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(5),
             line_index: 0,
-            gutter_line_number: Some(1),
             raw_reveal: true,
             code_block: None,
             code_line_number: None,
@@ -573,7 +569,6 @@ mod tests {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(11),
             line_index: 1,
-            gutter_line_number: None,
             raw_reveal: false,
             code_block: Some(CodeBlockPart::Body),
             code_line_number: Some(1),
@@ -596,7 +591,6 @@ mod tests {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(19),
             line_index: 1,
-            gutter_line_number: None,
             raw_reveal: false,
             code_block: Some(CodeBlockPart::Body),
             code_line_number: Some(1),
@@ -632,7 +626,6 @@ mod tests {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(11),
             line_index: 0,
-            gutter_line_number: Some(1),
             raw_reveal: true,
             code_block: None,
             code_line_number: None,

@@ -213,6 +213,7 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
     // Leading indentation is a line-level rule. Keep it out of fenced code, HTML, tables and
     // metadata and apply it before prose whitespace edits so an identical 0..N run is deleted,
     // rather than merely collapsed to one space.
+    let protected_ranges = merge_ranges(protected_ranges);
     let mut edits = Vec::new();
     collect_leading_horizontal_space_edits(source, &protected_ranges, &mut edits);
     edits.extend(structural_edits);
@@ -234,7 +235,7 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
         });
     }
 
-    let edits = canonicalize_edits(edits);
+    let edits = coalesce_edit_batches(source, canonicalize_edits(edits));
     let (name, no_changes, warning) = if full {
         (
             "Full cleanup",
@@ -360,23 +361,45 @@ fn collect_horizontal_space_edits(source: &str, range: Range<usize>, edits: &mut
     }
 }
 
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.retain(|range| range.start <= range.end);
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(previous) = merged.last_mut()
+            && range.start <= previous.end
+        {
+            previous.end = previous.end.max(range.end);
+            continue;
+        }
+        merged.push(range);
+    }
+    merged
+}
+
 fn collect_leading_horizontal_space_edits(
     source: &str,
     protected: &[Range<usize>],
     edits: &mut Vec<TextEdit>,
 ) {
     let mut byte = 0usize;
+    let mut protected_index = 0usize;
     for raw in source.split_inclusive('\n') {
         let line = raw.strip_suffix('\n').unwrap_or(raw);
         let line_start = byte;
         let line_end = line_start + line.len();
         byte += raw.len();
+
+        while protected_index < protected.len() && protected[protected_index].end <= line_start {
+            protected_index += 1;
+        }
         if protected
-            .iter()
-            .any(|range| range.start < byte && range.end > line_start)
+            .get(protected_index)
+            .is_some_and(|range| range.start < byte && range.end > line_start)
         {
             continue;
         }
+
         let leading = line
             .as_bytes()
             .iter()
@@ -728,6 +751,59 @@ fn canonicalize_edits(mut edits: Vec<TextEdit>) -> Vec<TextEdit> {
     result
 }
 
+const CLEANUP_BATCH_MAX_REPLACEMENT_BYTES: usize = 256 * 1024;
+const CLEANUP_BATCH_MAX_GAP_BYTES: usize = 128;
+
+/// Collapse nearby micro-edits into transport-sized source batches. The guest is already invoked
+/// once for the whole document; this step also keeps the WIT result compact, avoiding tens of
+/// thousands of tiny strings/ranges when every prose line needs the same cleanup. Unchanged bytes
+/// between nearby edits are copied verbatim into the batch replacement, so applying the batch is
+/// byte-for-byte equivalent to applying the original non-overlapping edit sequence.
+fn coalesce_edit_batches(source: &str, edits: Vec<TextEdit>) -> Vec<TextEdit> {
+    let mut output = Vec::with_capacity(edits.len().min(256));
+    let mut iter = edits.into_iter();
+    let Some(first) = iter.next() else {
+        return output;
+    };
+
+    let mut group_start = first.range.start;
+    let mut group_end = first.range.end;
+    let mut replacement = first.replacement;
+
+    for edit in iter {
+        let gap = edit.range.start.saturating_sub(group_end);
+        let projected_len = replacement
+            .len()
+            .saturating_add(gap)
+            .saturating_add(edit.replacement.len());
+        let can_merge = edit.range.start >= group_end
+            && edit.range.end <= source.len()
+            && gap <= CLEANUP_BATCH_MAX_GAP_BYTES
+            && projected_len <= CLEANUP_BATCH_MAX_REPLACEMENT_BYTES;
+
+        if can_merge {
+            replacement.push_str(&source[group_end..edit.range.start]);
+            replacement.push_str(&edit.replacement);
+            group_end = edit.range.end;
+            continue;
+        }
+
+        output.push(TextEdit {
+            range: group_start..group_end,
+            replacement,
+        });
+        group_start = edit.range.start;
+        group_end = edit.range.end;
+        replacement = edit.replacement;
+    }
+
+    output.push(TextEdit {
+        range: group_start..group_end,
+        replacement,
+    });
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -810,5 +886,17 @@ mod tests {
         let second = apply(&first, &transform(&first, CleanupMode::Normalize).edits);
         assert_eq!(second.matches("Links:").count(), 1);
         assert_eq!(second.matches("https://example.com").count(), 1);
+    }
+
+    #[test]
+    fn large_cleanup_batches_many_tiny_edits_for_component_transport() {
+        let source = (0..20_000)
+            .map(|index| format!("  * item {index}   value\n"))
+            .collect::<String>();
+        let output = transform(&source, CleanupMode::Normalize);
+        assert!(output.edits.len() < 100, "{} edits", output.edits.len());
+        let cleaned = apply(&source, &output.edits);
+        assert!(cleaned.starts_with("- item 0 value\n"));
+        assert!(cleaned.contains("- item 19999 value\n"));
     }
 }

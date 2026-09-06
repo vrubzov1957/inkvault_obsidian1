@@ -42,6 +42,12 @@ Iteration 21 makes the generic preview surface Git-like without changing this AD
 
 The reference Markdown Cleanup plugin therefore remains an ordinary v0.1 document-transform guest: it selects cleanup semantics and returns edits; the app owns how those edits are reviewed.
 
+## Iteration 22 clarification — complete preview and transport batching
+
+Iteration 22 removes the old preview character cutoff and moves complete trusted-plan diff construction to the background executor. This does not enlarge guest authority: the WIT request is still one immutable whole-document value and the guest still returns only bounded source edits. Host preview construction uses a linear source/edit sweep and the UI virtualizes the resulting rows. The reference Cleanup guest may merge nearby equivalent micro-edits into bounded replacement batches to reduce WIT allocation/serialization and host validation overhead on large notes.
+
+The runtime engine decision is unchanged. Pulley remains the default developer-preview engine; this performance correction is not evidence that the production macOS gate has passed and does not silently opt the application into Cranelift/JIT entitlements.
+
 ## Consequences
 
 - `core` gains a plugin-neutral batch transform transaction seam but no Wasmtime types.

@@ -110,13 +110,14 @@ pub fn open_settings_window(
     let zoom = settings.ui_zoom;
     let _ = cx.open_window(options, move |window, cx| {
         window.set_rem_size(px(16.0 * zoom));
-        let settings_view = cx.new(|_| {
+        let settings_view = cx.new(|settings_cx| {
             SettingsWindow::new(
                 settings,
                 tree_sort,
                 available_fonts,
                 target_workspace,
                 window,
+                settings_cx,
             )
         });
         let weak_settings = settings_view.downgrade();

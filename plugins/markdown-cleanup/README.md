@@ -29,7 +29,7 @@ adjacent `plugin.toml` and copies both validated files into its own plugin store
 4. Open a Markdown note. The plugin card still exposes **Clean Markdown: Partial** and
    **Clean Markdown: Full** directly. Its left activity-rail icon opens a small host-owned chooser
    first, so the cleanup mode is selected before any WASM transform is executed.
-5. Inspect the host-rendered, synchronously scrolling before/after preview and click **Apply**. InkVault rechecks the document
+5. Inspect the host-rendered, synchronously scrolling complete-file before/after preview and click **Apply**. InkVault rechecks the document
    revision and applies all edits as one undo transaction.
 6. Use **Disable** to remove command registrations without deleting the plugin, or **Remove** to
    delete the installed app-owned copy.
@@ -43,3 +43,7 @@ The reusable engine is in `crates/markdown-cleanup`; the author-facing value typ
 
 
 For external authors, see `docs/plugins/quickstart.md` for the supported authoring model and non-Rust WIT path.
+
+## Large documents
+
+Cleanup remains one whole-document `DocumentTransform` invocation. The engine merges protected ranges once and coalesces nearby micro-edits into bounded transport batches before returning through WIT, while the host derives the complete preview on a background executor and virtualizes only visible rows. The current developer-preview runtime still uses Pulley per ADR-0006; engine-level Cranelift activation remains a separate macOS packaging/security gate.

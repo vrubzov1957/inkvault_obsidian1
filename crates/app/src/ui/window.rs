@@ -3,7 +3,7 @@ use crate::{
     bootstrap::{self, WorkspaceInit},
     commands::*,
     find_in_file::{FindRequest, FindResult, FindWorker},
-    font_catalog::FontCatalogWorker,
+    font_catalog::{FontCatalogWorker, with_recommended_fonts},
     git::{GitRepoState, GitRequest, GitResult, GitWorker},
     inline_image::{
         InlineImageCache, InlineImageOwner, InlineImageRequest, InlineImageState,
@@ -77,10 +77,12 @@ use inkvault_core::{
         SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
     },
     session::{
-        AppSettings, MINIMAP_WIDTH_MAX, MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_STEP, MinimapMode,
-        SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, ThemeModePreference,
-        ThemeSelection, TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings,
-        save_vault_session,
+        AppSettings, DEFAULT_CODE_FONT_FAMILY, DEFAULT_EDITOR_FONT_FAMILY,
+        DEFAULT_EDITOR_FONT_SIZE, DEFAULT_TREE_FONT_FAMILY, DEFAULT_TREE_FONT_SIZE,
+        DEFAULT_UI_FONT_FAMILY, DEFAULT_UI_FONT_SIZE, MINIMAP_WIDTH_MAX, MINIMAP_WIDTH_MIN,
+        MINIMAP_WIDTH_STEP, MinimapMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
+        SIDEBAR_MIN_WIDTH, SettingsSectionPreference, ThemeModePreference, ThemeSelection,
+        TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
     },
     vault::{
         TreeLabelColor, VaultDecorations, VaultDelta, VaultNodeKind, VaultWatcher, create_folder,
@@ -108,6 +110,7 @@ const SEARCH_DELAY: Duration = Duration::from_millis(75);
 const SPOTLIGHT_CONTENT_DELAY: Duration = Duration::from_millis(110);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
+const LIVE_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const SCROLLBAR_INSET: f32 = 4.0;
 const SCROLLBAR_WIDTH: f32 = 7.0;
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
@@ -128,6 +131,7 @@ const EDITOR_LIST_OVERDRAW_PX: f32 = 96.0;
 // bounding memory. The more expensive shaped-line cache below remains smaller.
 const EDITOR_PREPARED_BLOCK_CACHE_LIMIT: usize = 2048;
 const EDITOR_SHAPED_LINE_CACHE_LIMIT: usize = 1024;
+const EDITOR_NUMBER_SHAPE_CACHE_LIMIT: usize = 8192;
 const TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
 const GIT_HISTORY_LIMIT: usize = 100;
@@ -735,6 +739,32 @@ impl SettingsSection {
             Self::CommunityPlugins => "Community Plugins",
         }
     }
+
+    const fn preference(self) -> SettingsSectionPreference {
+        match self {
+            Self::General => SettingsSectionPreference::General,
+            Self::Appearance => SettingsSectionPreference::Appearance,
+            Self::Interface => SettingsSectionPreference::Interface,
+            Self::Editor => SettingsSectionPreference::Editor,
+            Self::FilesAndLinks => SettingsSectionPreference::FilesAndLinks,
+            Self::Hotkeys => SettingsSectionPreference::Hotkeys,
+            Self::CorePlugins => SettingsSectionPreference::CorePlugins,
+            Self::CommunityPlugins => SettingsSectionPreference::CommunityPlugins,
+        }
+    }
+
+    const fn from_preference(preference: SettingsSectionPreference) -> Self {
+        match preference {
+            SettingsSectionPreference::General => Self::General,
+            SettingsSectionPreference::Appearance => Self::Appearance,
+            SettingsSectionPreference::Interface => Self::Interface,
+            SettingsSectionPreference::Editor => Self::Editor,
+            SettingsSectionPreference::FilesAndLinks => Self::FilesAndLinks,
+            SettingsSectionPreference::Hotkeys => Self::Hotkeys,
+            SettingsSectionPreference::CorePlugins => Self::CorePlugins,
+            SettingsSectionPreference::CommunityPlugins => Self::CommunityPlugins,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -764,6 +794,9 @@ pub struct SettingsWindow {
     section: SettingsSection,
     tree_sort: TreeSortMode,
     available_fonts: Vec<String>,
+    font_picker: Option<FontSettingTarget>,
+    font_picker_list: ListState,
+    font_catalog_loading: bool,
     target_workspace: AnyWindowHandle,
     plugin_store: PluginStore,
     plugin_catalog: PluginCatalog,
@@ -783,25 +816,55 @@ impl SettingsWindow {
         mut available_fonts: Vec<String>,
         target_workspace: AnyWindowHandle,
         window: &Window,
+        cx: &mut Context<Self>,
     ) -> Self {
         let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
             theme::on_system_appearance(window.appearance(), cx);
         });
-        if available_fonts.is_empty() {
-            available_fonts.push(settings.ui_font_family.clone());
-            available_fonts.push(settings.tree_font_family.clone());
-            available_fonts.push(settings.editor_font_family.clone());
-            available_fonts.push(settings.code_font_family.clone());
-        }
-        available_fonts.sort_by_key(|font| font.to_lowercase());
-        available_fonts.dedup();
+        available_fonts.extend([
+            settings.ui_font_family.clone(),
+            settings.tree_font_family.clone(),
+            settings.editor_font_family.clone(),
+            settings.code_font_family.clone(),
+        ]);
+        available_fonts = with_recommended_fonts(available_fonts);
+        let font_catalog = FontCatalogWorker::spawn(available_fonts.clone());
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = font_catalog.results.recv().await else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.font_catalog_loading = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = this.update(cx, move |settings, cx| {
+                settings.font_catalog_loading = false;
+                match result {
+                    Ok(fonts) => {
+                        settings.available_fonts = with_recommended_fonts(fonts);
+                        settings
+                            .font_picker_list
+                            .reset(settings.available_fonts.len());
+                    }
+                    Err(message) => {
+                        tracing::warn!(%message, "installed font catalog failed in Settings");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         let plugin_store = PluginStore::system();
         let plugin_catalog = plugin_store.discover();
+        let section = SettingsSection::from_preference(settings.last_settings_section);
         Self {
             settings,
-            section: SettingsSection::General,
+            section,
             tree_sort,
+            font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(48.0)),
             available_fonts,
+            font_picker: None,
+            font_catalog_loading: true,
             target_workspace,
             plugin_store,
             plugin_catalog,
@@ -1240,6 +1303,222 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    fn font_family_for_target(&self, target: FontSettingTarget) -> &str {
+        match target {
+            FontSettingTarget::Interface => &self.settings.ui_font_family,
+            FontSettingTarget::Tree => &self.settings.tree_font_family,
+            FontSettingTarget::Editor => &self.settings.editor_font_family,
+            FontSettingTarget::Code => &self.settings.code_font_family,
+        }
+    }
+
+    fn set_font_family(
+        &mut self,
+        target: FontSettingTarget,
+        family: String,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            FontSettingTarget::Interface => self.settings.ui_font_family = family,
+            FontSettingTarget::Tree => self.settings.tree_font_family = family,
+            FontSettingTarget::Editor => self.settings.editor_font_family = family,
+            FontSettingTarget::Code => self.settings.code_font_family = family,
+        }
+        self.font_picker = None;
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    const fn default_font_family(target: FontSettingTarget) -> &'static str {
+        match target {
+            FontSettingTarget::Interface => DEFAULT_UI_FONT_FAMILY,
+            FontSettingTarget::Tree => DEFAULT_TREE_FONT_FAMILY,
+            FontSettingTarget::Editor => DEFAULT_EDITOR_FONT_FAMILY,
+            FontSettingTarget::Code => DEFAULT_CODE_FONT_FAMILY,
+        }
+    }
+
+    fn reset_font_family(&mut self, target: FontSettingTarget, cx: &mut Context<Self>) {
+        self.set_font_family(target, Self::default_font_family(target).to_owned(), cx);
+    }
+
+    fn reset_font_size(&mut self, target: FontSettingTarget, cx: &mut Context<Self>) {
+        match target {
+            FontSettingTarget::Interface => self.settings.ui_font_size = DEFAULT_UI_FONT_SIZE,
+            FontSettingTarget::Tree => self.settings.tree_font_size = DEFAULT_TREE_FONT_SIZE,
+            FontSettingTarget::Editor => self.settings.font_size = DEFAULT_EDITOR_FONT_SIZE,
+            FontSettingTarget::Code => return,
+        }
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn remember_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.section = section;
+        self.font_picker = None;
+        self.settings.last_settings_section = section.preference();
+        let preference = self.settings.last_settings_section;
+        if let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() {
+            cx.spawn(async move |_, cx| {
+                let _ = target.update(cx, move |workspace, _, cx| {
+                    workspace.app.settings.last_settings_section = preference;
+                    workspace.settings_section = SettingsSection::from_preference(preference);
+                    workspace.persist_app_settings();
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else if let Err(error) = save_settings(&self.settings) {
+            tracing::warn!(%error, "could not persist last Settings section");
+        }
+        cx.notify();
+    }
+
+    fn render_standalone_font_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(target) = self.font_picker else {
+            return div().id("settings-window-font-picker-empty");
+        };
+        let selected = self.font_family_for_target(target).to_owned();
+        if self.font_picker_list.item_count() != self.available_fonts.len() {
+            self.font_picker_list.reset(self.available_fonts.len());
+        }
+        let fonts = Arc::new(self.available_fonts.clone());
+        let weak = cx.weak_entity();
+        let row_text_size = ui_text_px(&self.settings, 12.0);
+        let rows = list(
+            self.font_picker_list.clone(),
+            move |index, _window, _app| {
+                let family = fonts[index].clone();
+                let active = family == selected;
+                let choice = family.clone();
+                let row_weak = weak.clone();
+                let mut row = div()
+                    .id(SharedString::from(format!(
+                        "settings-window-font-choice-{index}"
+                    )))
+                    .h(rems(36.0 / 16.0))
+                    .mx_1()
+                    .px_3()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(move |_, _, app| {
+                        let _ = row_weak.update(app, |this, cx| {
+                            this.set_font_family(target, choice.clone(), cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .w(rems(18.0 / 16.0))
+                            .flex_none()
+                            .text_size(row_text_size)
+                            .text_color(TEXT_MUTED)
+                            .child(if active { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(rems(0.0 / 16.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            // Catalog rows deliberately inherit the already loaded UI family.
+                            // Only the selected setting control previews the candidate font.
+                            .text_size(row_text_size)
+                            .text_color(TEXT_CHROME)
+                            .child(family),
+                    );
+                if active {
+                    row = row.bg(BG_SELECTED);
+                }
+                row.into_any_element()
+            },
+        )
+        .h(rems(440.0 / 16.0))
+        .w_full();
+
+        div()
+            .id("settings-window-font-picker")
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .left_0()
+            .bg(gpui::rgba(0x00000066))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(rems(430.0 / 16.0))
+                    .max_h(rems(540.0 / 16.0))
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(rems(48.0 / 16.0))
+                            .flex_none()
+                            .px_4()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.settings, 13.0))
+                                    .text_color(TEXT)
+                                    .child(target.title()),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-window-font-picker-close")
+                                    .size(rems(28.0 / 16.0))
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.font_picker = None;
+                                        cx.notify();
+                                    }))
+                                    .child(icons::icon(icons::CLOSE, 14.0, ICON_MUTED)),
+                            ),
+                    )
+                    .child(rows)
+                    .when(self.font_catalog_loading, |panel| {
+                        panel.child(
+                            div()
+                                .h(rems(32.0 / 16.0))
+                                .flex_none()
+                                .px_3()
+                                .border_t_1()
+                                .border_color(BORDER)
+                                .flex()
+                                .items_center()
+                                .text_size(ui_text_px(&self.settings, 11.0))
+                                .text_color(TEXT_MUTED)
+                                .child("Loading installed fonts in the background…"),
+                        )
+                    }),
+            )
+    }
+
     fn control_button(
         settings: &AppSettings,
         id: impl Into<SharedString>,
@@ -1322,8 +1601,7 @@ impl SettingsWindow {
             .text_size(ui_text_px(&self.settings, 12.0))
             .text_color(if active { TEXT } else { TEXT_CHROME })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.section = section;
-                cx.notify();
+                this.remember_section(section, cx);
             }));
         if active {
             row = row.bg(BG_SELECTED);
@@ -1332,12 +1610,7 @@ impl SettingsWindow {
     }
 
     fn font_control(&self, target: FontSettingTarget, cx: &mut Context<Self>) -> gpui::Div {
-        let family = match target {
-            FontSettingTarget::Interface => self.settings.ui_font_family.clone(),
-            FontSettingTarget::Tree => self.settings.tree_font_family.clone(),
-            FontSettingTarget::Editor => self.settings.editor_font_family.clone(),
-            FontSettingTarget::Code => self.settings.code_font_family.clone(),
-        };
+        let family = self.font_family_for_target(target).to_owned();
         div()
             .flex()
             .items_center()
@@ -1350,14 +1623,30 @@ impl SettingsWindow {
             ))
             .child(
                 div()
+                    .id(SharedString::from(format!("settings-font-open-{target:?}")))
+                    .h(rems(34.0 / 16.0))
                     .w(rems(180.0 / 16.0))
                     .min_w(rems(0.0 / 16.0))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(BORDER)
+                    .bg(BG_SELECTED)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_center()
                     .font_family(family.clone())
                     .text_size(ui_text_px(&self.settings, 11.0))
                     .text_color(TEXT_CHROME)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.font_picker = Some(target);
+                        cx.notify();
+                    }))
                     .child(family),
             )
             .child(Self::control_button(
@@ -1365,6 +1654,50 @@ impl SettingsWindow {
                 SharedString::from(format!("settings-font-next-{target:?}")),
                 "›",
                 cx.listener(move |this, _, _, cx| this.cycle_font(target, true, cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-font-reset-{target:?}")),
+                "↺",
+                cx.listener(move |this, _, _, cx| this.reset_font_family(target, cx)),
+            ))
+    }
+
+    fn font_size_control(
+        &self,
+        target: FontSettingTarget,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-size-down-{target:?}")),
+                "−",
+                cx.listener(move |this, _, _, cx| this.adjust_font(target, -1.0, cx)),
+            ))
+            .child(
+                div()
+                    .w(rems(48.0 / 16.0))
+                    .text_center()
+                    .text_size(ui_text_px(&self.settings, 11.0))
+                    .text_color(TEXT_MUTED)
+                    .child(value),
+            )
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-size-up-{target:?}")),
+                "+",
+                cx.listener(move |this, _, _, cx| this.adjust_font(target, 1.0, cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-size-reset-{target:?}")),
+                "↺",
+                cx.listener(move |this, _, _, cx| this.reset_font_size(target, cx)),
             ))
     }
 
@@ -1739,7 +2072,7 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             "Interface font",
-                            "Cycle through fonts reported by the operating system.",
+                            "Use the arrows for quick changes, or click the font name to choose from the catalog.",
                         )
                         .child(self.font_control(FontSettingTarget::Interface, cx)),
                     )
@@ -1750,43 +2083,18 @@ impl SettingsWindow {
                             "Interface font size",
                             "Toolbar, tab, status and settings chrome size.",
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Self::control_button(
-                                    &self.settings,
-                                    "settings-window-ui-size-down",
-                                    "−",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.adjust_font(FontSettingTarget::Interface, -1.0, cx)
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .w(rems(48.0 / 16.0))
-                                        .text_center()
-                                        .text_size(ui_text_px(&self.settings, 11.0))
-                                        .text_color(TEXT_MUTED)
-                                        .child(ui_size),
-                                )
-                                .child(Self::control_button(
-                                    &self.settings,
-                                    "settings-window-ui-size-up",
-                                    "+",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.adjust_font(FontSettingTarget::Interface, 1.0, cx)
-                                    }),
-                                )),
-                        ),
+                        .child(self.font_size_control(
+                            FontSettingTarget::Interface,
+                            ui_size,
+                            cx,
+                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::setting_row(
                             &self.settings,
                             "File tree font",
-                            "Cycle the font used by vault tree rows.",
+                            "Use the arrows for quick changes, or click the font name to choose from the catalog.",
                         )
                         .child(self.font_control(FontSettingTarget::Tree, cx)),
                     )
@@ -1797,36 +2105,11 @@ impl SettingsWindow {
                             "File tree font size",
                             "Adjust file/folder row text without changing editor text.",
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Self::control_button(
-                                    &self.settings,
-                                    "settings-window-tree-size-down",
-                                    "−",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.adjust_font(FontSettingTarget::Tree, -1.0, cx)
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .w(rems(48.0 / 16.0))
-                                        .text_center()
-                                        .text_size(ui_text_px(&self.settings, 11.0))
-                                        .text_color(TEXT_MUTED)
-                                        .child(tree_size),
-                                )
-                                .child(Self::control_button(
-                                    &self.settings,
-                                    "settings-window-tree-size-up",
-                                    "+",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.adjust_font(FontSettingTarget::Tree, 1.0, cx)
-                                    }),
-                                )),
-                        ),
+                        .child(self.font_size_control(
+                            FontSettingTarget::Tree,
+                            tree_size,
+                            cx,
+                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
@@ -1904,23 +2187,22 @@ impl SettingsWindow {
                 let minimap_width = format!("{:.0}px", self.settings.minimap_width);
                 card = card
                     .child(
-                        Self::setting_row(&self.settings, "Editor font", "Cycle the font used for rendered Markdown outside fenced code blocks.")
+                        Self::setting_row(&self.settings, "Editor font", "Use the arrows for quick changes, or click the font name to choose from the catalog.")
                             .child(self.font_control(FontSettingTarget::Editor, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Code block font", "Choose a separate font family used only inside fenced code blocks.")
+                        Self::setting_row(&self.settings, "Code block font", "Use the arrows or click the name; this family is used only inside fenced code blocks.")
                             .child(self.font_control(FontSettingTarget::Code, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::setting_row(&self.settings, "Editor font size", "Adjust document text while retaining the selected UI scale.")
-                            .child(
-                                div().flex().items_center().gap_2()
-                                    .child(Self::control_button(&self.settings, "settings-window-editor-size-down", "−", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Editor, -1.0, cx))))
-                                    .child(div().w(rems(48.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(editor_size))
-                                    .child(Self::control_button(&self.settings, "settings-window-editor-size-up", "+", cx.listener(|this, _, _, cx| this.adjust_font(FontSettingTarget::Editor, 1.0, cx)))),
-                            ),
+                            .child(self.font_size_control(
+                                FontSettingTarget::Editor,
+                                editor_size,
+                                cx,
+                            )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
@@ -1933,7 +2215,7 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Line numbers", "Show physical source-line numbers and relative numbers inside fenced code blocks. Only visible editor rows are rendered.")
+                        Self::setting_row(&self.settings, "Line numbers", "Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface.")
                             .child(Self::control_button(&self.settings, "settings-window-line-numbers", if self.settings.show_line_numbers { "On" } else { "Off" }, cx.listener(|this, _, _, cx| {
                                 this.settings.show_line_numbers = !this.settings.show_line_numbers;
                                 this.apply_to_workspace(cx);
@@ -2276,7 +2558,9 @@ impl Render for SettingsWindow {
             .child(self.nav_item(SettingsSection::CorePlugins, cx))
             .child(self.nav_item(SettingsSection::CommunityPlugins, cx));
         let content = self.section_content(cx);
+        let font_picker = self.render_standalone_font_picker(cx);
         div()
+            .relative()
             .size_full()
             .bg(BG_ROOT)
             .font_family(self.settings.ui_font_family.clone())
@@ -2314,6 +2598,7 @@ impl Render for SettingsWindow {
                             .child(content),
                     ),
             )
+            .child(font_picker)
     }
 }
 
@@ -2466,6 +2751,15 @@ impl EditorBlockLayout {
 }
 
 #[derive(Clone)]
+struct EditorPointerRowLayout {
+    bounds: Bounds<Pixels>,
+    block_index: usize,
+    line_index: usize,
+    layout: Option<EditorTextLayout>,
+    visible_offset: usize,
+}
+
+#[derive(Clone)]
 struct PendingEditorBlockLayout {
     layout: EditorTextLayout,
     visible_offset: usize,
@@ -2535,6 +2829,25 @@ struct EditorShapedLineCacheEntry {
 struct EditorShapedLineCache {
     entries: HashMap<EditorShapedLineKey, EditorShapedLineCacheEntry>,
     lru: VecDeque<(EditorShapedLineKey, u64)>,
+    clock: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct EditorNumberShapeKey {
+    value: usize,
+    typography_generation: u64,
+    theme_generation: u64,
+}
+
+struct EditorNumberShapeCacheEntry {
+    line: Arc<ShapedLine>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct EditorNumberShapeCache {
+    entries: HashMap<EditorNumberShapeKey, EditorNumberShapeCacheEntry>,
+    lru: VecDeque<(EditorNumberShapeKey, u64)>,
     clock: u64,
 }
 
@@ -2679,6 +2992,75 @@ impl EditorShapedLineCache {
     }
 }
 
+impl EditorNumberShapeCache {
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1).max(1);
+        self.clock
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        key: EditorNumberShapeKey,
+        build: impl FnOnce() -> ShapedLine,
+    ) -> Arc<ShapedLine> {
+        if self.entries.contains_key(&key) {
+            if self.entries.len() < EDITOR_NUMBER_SHAPE_CACHE_LIMIT {
+                return self
+                    .entries
+                    .get(&key)
+                    .expect("entry checked above")
+                    .line
+                    .clone();
+            }
+            let stamp = self.next_stamp();
+            let entry = self.entries.get_mut(&key).expect("entry checked above");
+            entry.stamp = stamp;
+            let line = entry.line.clone();
+            self.lru.push_back((key, stamp));
+            self.compact_lru_if_needed();
+            return line;
+        }
+
+        let stamp = self.next_stamp();
+        let line = Arc::new(build());
+        self.entries.insert(
+            key,
+            EditorNumberShapeCacheEntry {
+                line: line.clone(),
+                stamp,
+            },
+        );
+        self.lru.push_back((key, stamp));
+        self.prune();
+        line
+    }
+
+    fn compact_lru_if_needed(&mut self) {
+        if self.lru.len() > EDITOR_NUMBER_SHAPE_CACHE_LIMIT * 4 {
+            let entries = &self.entries;
+            self.lru
+                .retain(|(key, stamp)| entries.get(key).is_some_and(|entry| entry.stamp == *stamp));
+        }
+    }
+
+    fn prune(&mut self) {
+        self.compact_lru_if_needed();
+        while self.entries.len() > EDITOR_NUMBER_SHAPE_CACHE_LIMIT {
+            let Some((key, stamp)) = self.lru.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct EditorTypographySignature {
     editor_font_family: String,
@@ -2692,6 +3074,7 @@ struct EditorSurface {
     font_metrics_cache: Option<EditorFontMetricsCache>,
     prepared_blocks: Rc<RefCell<EditorPreparedBlockCache>>,
     shaped_lines: Rc<RefCell<EditorShapedLineCache>>,
+    number_lines: Rc<RefCell<EditorNumberShapeCache>>,
     last_projection: Option<Arc<DisplayMap>>,
     projection_generation: u64,
     typography_signature: Option<EditorTypographySignature>,
@@ -2708,6 +3091,7 @@ impl EditorSurface {
             font_metrics_cache: None,
             prepared_blocks: Rc::new(RefCell::new(EditorPreparedBlockCache::default())),
             shaped_lines: Rc::new(RefCell::new(EditorShapedLineCache::default())),
+            number_lines: Rc::new(RefCell::new(EditorNumberShapeCache::default())),
             last_projection: None,
             projection_generation: 0,
             typography_signature: None,
@@ -2811,6 +3195,7 @@ pub struct WorkspaceWindow {
     plugin_worker: PluginWorker,
     plugin_request_generation: u64,
     plugin_in_flight: Option<u64>,
+    plugin_preview_build_in_flight: Option<u64>,
     plugin_fault_counts: HashMap<String, u8>,
     plugin_session_blocked: HashSet<String>,
     plugin_command_picker: Option<PluginCommandPicker>,
@@ -2839,6 +3224,7 @@ pub struct WorkspaceWindow {
     vertical_caret_column: Option<usize>,
     vertical_caret_x: Option<f32>,
     editor_block_layouts: Rc<RefCell<HashMap<usize, EditorBlockLayout>>>,
+    editor_pointer_rows: Rc<RefCell<HashMap<usize, EditorPointerRowLayout>>>,
     ime_document: Option<DocumentId>,
     ime_marked_range: Option<Range<SourceOffset>>,
     git_history_list: ListState,
@@ -2860,6 +3246,7 @@ pub struct WorkspaceWindow {
     pending_file_operation: Option<PendingFileOperation>,
     pending_vault_switch: Option<PendingVaultSwitch>,
     session_dirty_since: Option<Instant>,
+    last_live_view_state_capture: Option<Instant>,
     last_persisted_session: VaultSession,
     session_write_thread: Option<thread::JoinHandle<(VaultSession, Result<(), String>)>>,
     decorations_dirty_since: Option<Instant>,
@@ -2916,15 +3303,14 @@ impl WorkspaceWindow {
 
         let last_persisted_session = init.session.clone();
         let last_persisted_decorations = init.decorations.clone();
-        let mut available_fonts = vec![
+        let available_fonts = with_recommended_fonts(vec![
             app.settings.ui_font_family.clone(),
             app.settings.tree_font_family.clone(),
             app.settings.editor_font_family.clone(),
             app.settings.code_font_family.clone(),
             UI_FONT_FAMILY.to_owned(),
-        ];
-        available_fonts.sort_by_key(|name| name.to_lowercase());
-        available_fonts.dedup();
+        ]);
+        let settings_section = SettingsSection::from_preference(app.settings.last_settings_section);
         let font_catalog = FontCatalogWorker::spawn(available_fonts.clone());
         let git_worker = GitWorker::spawn(init.root.native.clone(), 32);
         let minimap_worker = MinimapWorker::spawn(4);
@@ -2973,6 +3359,7 @@ impl WorkspaceWindow {
             plugin_worker,
             plugin_request_generation: 0,
             plugin_in_flight: None,
+            plugin_preview_build_in_flight: None,
             plugin_fault_counts: HashMap::new(),
             plugin_session_blocked: HashSet::new(),
             plugin_command_picker: None,
@@ -3007,6 +3394,7 @@ impl WorkspaceWindow {
             vertical_caret_column: None,
             vertical_caret_x: None,
             editor_block_layouts: Rc::new(RefCell::new(HashMap::new())),
+            editor_pointer_rows: Rc::new(RefCell::new(HashMap::new())),
             ime_document: None,
             ime_marked_range: None,
             git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
@@ -3017,7 +3405,7 @@ impl WorkspaceWindow {
             context_menu: None,
             vault_switcher_open: false,
             settings_open: false,
-            settings_section: SettingsSection::General,
+            settings_section,
             font_picker: None,
             available_fonts: available_fonts.clone(),
             font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(220.0)),
@@ -3028,6 +3416,7 @@ impl WorkspaceWindow {
             pending_file_operation: None,
             pending_vault_switch: None,
             session_dirty_since: None,
+            last_live_view_state_capture: None,
             last_persisted_session,
             session_write_thread: None,
             decorations_dirty_since: None,
@@ -3162,8 +3551,8 @@ impl WorkspaceWindow {
     }
 
     fn plugin_transform_preflight(&mut self, plugin_id: &str) -> bool {
-        if self.plugin_in_flight.is_some() {
-            self.show_notice("A plugin transform is already running");
+        if self.plugin_in_flight.is_some() || self.plugin_preview_build_in_flight.is_some() {
+            self.show_notice("A plugin transform or preview build is already running");
             return false;
         }
         if self.pending_transform_preview.is_some() {
@@ -3384,19 +3773,62 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let diff = crate::plugins::transform::build_preview_diff(
-            invocation.source.as_ref(),
-            &plan.edits,
-            6000,
-        );
-        self.transform_diff_list
-            .reset(diff.before.len().max(diff.after.len()));
-        self.pending_transform_preview = Some(PendingTransformPreview {
-            plan,
-            before_lines: diff.before,
-            after_lines: diff.after,
-        });
+        let request_id = invocation.request_id;
+        let source = invocation.source.clone();
+        let edits = plan.edits.clone();
+        self.plugin_preview_build_in_flight = Some(request_id);
+        self.show_notice("Preparing complete transform preview…");
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task = gpui::background_executor().spawn(async move {
+                let started = Instant::now();
+                let diff = crate::plugins::transform::build_preview_diff(source.as_ref(), &edits);
+                (diff, started.elapsed())
+            });
+            let (diff, elapsed) = task.await;
+            let _ = this.update(cx, move |workspace, cx| {
+                if workspace.plugin_preview_build_in_flight != Some(request_id) {
+                    return;
+                }
+                workspace.plugin_preview_build_in_flight = None;
+                let still_enabled = workspace
+                    .plugin_catalog
+                    .enabled_command(&plan.source.plugin_id, &plan.source.command_id)
+                    .is_some();
+                let is_current = workspace.vault.active_document == Some(plan.document_id)
+                    && workspace
+                        .vault
+                        .documents
+                        .get(&plan.document_id)
+                        .is_some_and(|document| document.editor.revision() == plan.expected_revision);
+                if !still_enabled || !is_current {
+                    workspace.show_notice(
+                        "Document or plugin changed while the preview was being prepared; result discarded",
+                    );
+                    cx.notify();
+                    return;
+                }
+                tracing::debug!(
+                    target: "inkvault::plugins",
+                    request_id,
+                    before_rows = diff.before.len(),
+                    after_rows = diff.after.len(),
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    "complete transform preview prepared"
+                );
+                workspace
+                    .transform_diff_list
+                    .reset(diff.before.len().max(diff.after.len()));
+                workspace.pending_transform_preview = Some(PendingTransformPreview {
+                    plan,
+                    before_lines: diff.before,
+                    after_lines: diff.after,
+                });
+                workspace.show_notice("Transform preview ready");
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn record_plugin_fault(&mut self, plugin_id: &str) {
@@ -3981,14 +4413,29 @@ impl WorkspaceWindow {
         }
         let top = self.editor_list.logical_scroll_top();
         let top_line = top.item_ix;
-        let top_source_line = self.editor.source_line_for_block_index(top_line);
-        let Some(document) = self.vault.documents.get(&document_id) else {
-            return false;
-        };
         let scrolled_from_top = top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
         let visual_state_changed = self.editor.scrolled_from_top != scrolled_from_top;
         self.editor.top_visible_line = top_line;
         self.editor.scrolled_from_top = scrolled_from_top;
+
+        // Scroll position persistence is session bookkeeping, not frame state. The 32 ms event
+        // pump used to rewrite the per-file LRU on almost every crossed line (up to ~31 times/s),
+        // scanning/retaining as many as 200 entries while GPUI was already doing the real scroll
+        // repaint. Coalesce that durable anchor to 4 Hz. Explicit navigation/close paths still
+        // call `capture_active_view_state` immediately, so switching away never loses the final
+        // position.
+        let capture_due = self
+            .last_live_view_state_capture
+            .is_none_or(|captured| captured.elapsed() >= LIVE_VIEW_STATE_CAPTURE_INTERVAL);
+        if !capture_due {
+            return visual_state_changed;
+        }
+        self.last_live_view_state_capture = Some(Instant::now());
+
+        let top_source_line = self.editor.source_line_for_block_index(top_line);
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return visual_state_changed;
+        };
         let session_changed = self.vault.session.upsert_file_view_state(
             document.relative_path.clone(),
             document.editor.cursor_offset().0,
@@ -3998,10 +4445,8 @@ impl WorkspaceWindow {
         if session_changed {
             self.schedule_session_write();
         }
-        // Persisting a new top-line anchor is not itself visible UI state. Returning `true` for
-        // every line crossed scheduled a second root repaint from the 32 ms event pump on top of
-        // GPUI ListState's own scroll repaint. Only the one-time scrolled/top visual transition
-        // needs an additional notification.
+        // Persisting a new top-line anchor is not itself visible UI state. Only the one-time
+        // scrolled/top visual transition needs an additional root notification.
         visual_state_changed
     }
 
@@ -12302,6 +12747,8 @@ impl WorkspaceWindow {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.font_picker = None;
                 this.settings_section = section;
+                this.app.settings.last_settings_section = section.preference();
+                this.persist_app_settings();
                 cx.notify();
             }));
         if active {
@@ -12768,7 +13215,7 @@ impl WorkspaceWindow {
                             Self::settings_row(
                                 &self.app.settings,
                                 "Line numbers",
-                                "Show physical source-line numbers plus relative code-block numbers. Rendering remains virtualized to visible rows.",
+                                "Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface.",
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -14186,6 +14633,54 @@ fn shape_editor_static_line(
     )
 }
 
+fn shape_editor_number(
+    value: usize,
+    font_family: &str,
+    editor_font_size: f32,
+    ui_zoom: f32,
+    window: &mut Window,
+) -> ShapedLine {
+    let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
+    let text = value.to_string();
+    let shared: SharedString = text.clone().into();
+    let runs = [TextRun {
+        len: text.len(),
+        font: font(font_family.to_owned()),
+        color: Hsla::from(TEXT_MUTED),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    window.text_system().shape_line(
+        shared,
+        px(editor_block::font_px(inkvault_core::display_map::TextStyleId::Body) * font_scale),
+        &runs,
+        None,
+    )
+}
+
+fn editor_shaped_number_canvas(
+    line: Arc<ShapedLine>,
+    line_height: Pixels,
+    right_padding: Pixels,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let origin = Point::new(
+                px(
+                    (f32::from(bounds.right()) - f32::from(right_padding) - f32::from(line.width))
+                        .max(f32::from(bounds.left())),
+                ),
+                bounds.origin.y,
+            );
+            let _ = line.paint_background(origin, line_height, window, cx);
+            let _ = line.paint(origin, line_height, window, cx);
+        },
+    )
+    .size_full()
+}
+
 fn editor_shaped_line_canvas(
     line: Arc<ShapedLine>,
     line_height: Pixels,
@@ -14347,7 +14842,7 @@ impl Render for EditorSurface {
         // reserve enough *row padding* to keep that decoration out of the tree/rail; the 83-column
         // max width and wide-window centering remain unchanged.
         let row_horizontal_padding = if show_line_numbers {
-            EDITOR_HORIZONTAL_PADDING.max(line_number_gutter_width / ui_zoom + 12.0)
+            EDITOR_HORIZONTAL_PADDING.max(line_number_gutter_width / ui_zoom + 24.0)
         } else {
             EDITOR_HORIZONTAL_PADDING
         };
@@ -14362,9 +14857,12 @@ impl Render for EditorSurface {
             0.0
         };
         workspace.editor_block_layouts.borrow_mut().clear();
+        workspace.editor_pointer_rows.borrow_mut().clear();
         let editor_block_layouts = workspace.editor_block_layouts.clone();
+        let editor_pointer_rows = workspace.editor_pointer_rows.clone();
         let prepared_blocks = self.prepared_blocks.clone();
         let shaped_lines = self.shaped_lines.clone();
+        let number_lines = self.number_lines.clone();
         let projection_generation = self.projection_generation(&map_for_list);
         let typography_generation = self.typography_generation(
             &editor_font_family,
@@ -14373,7 +14871,7 @@ impl Render for EditorSurface {
             ui_zoom,
         );
         let theme_generation = theme::generation(cx);
-        let list_workspace_weak = workspace_weak.clone();
+        let row_workspace_weak = workspace_weak.clone();
         let editor_list = list(workspace.editor_list.clone(), move |index, window, _app| {
             let block = &map_for_list.blocks[index];
             let line_index = block.line_index;
@@ -14425,6 +14923,47 @@ impl Render for EditorSurface {
                         },
                     )
                 });
+            let outer_number_line = show_line_numbers.then(|| {
+                let value = block.line_index.saturating_add(1);
+                number_lines.borrow_mut().get_or_insert_with(
+                    EditorNumberShapeKey {
+                        value,
+                        typography_generation,
+                        theme_generation,
+                    },
+                    || {
+                        shape_editor_number(
+                            value,
+                            &code_font_family,
+                            editor_font_size,
+                            ui_zoom,
+                            window,
+                        )
+                    },
+                )
+            });
+            let code_number_line = if show_line_numbers {
+                block.code_line_number.map(|value| {
+                    number_lines.borrow_mut().get_or_insert_with(
+                        EditorNumberShapeKey {
+                            value,
+                            typography_generation,
+                            theme_generation,
+                        },
+                        || {
+                            shape_editor_number(
+                                value,
+                                &code_font_family,
+                                editor_font_size,
+                                ui_zoom,
+                                window,
+                            )
+                        },
+                    )
+                })
+            } else {
+                None
+            };
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
             let (mut element, text_layout) = render_editor_block(
@@ -14442,6 +14981,8 @@ impl Render for EditorSurface {
                 code_font_family.clone(),
                 show_line_numbers,
                 line_number_gutter_width,
+                outer_number_line,
+                code_number_line,
                 row_horizontal_padding,
                 shaped_line,
                 fast_path_width,
@@ -14452,139 +14993,53 @@ impl Render for EditorSurface {
                 revision,
                 inline_image_requests.clone(),
                 inline_image_cache.clone(),
-                list_workspace_weak.clone(),
+                row_workspace_weak.clone(),
             );
-            if let Some(pending) = text_layout.as_ref() {
-                let ready_layout = pending.layout.clone();
-                let visible_offset = pending.visible_offset;
-                let ready_map = map_for_list.clone();
-                let ready_layouts = editor_block_layouts.clone();
-                element = element.child(
-                    canvas(
-                        |_, _, _| (),
-                        move |_, _, _, _| {
-                            ready_layouts.borrow_mut().insert(
-                                line_index,
-                                EditorBlockLayout {
-                                    map: ready_map.clone(),
-                                    block_index: index,
-                                    layout: ready_layout.clone(),
-                                    visible_offset,
-                                },
-                            );
-                        },
-                    )
-                    .absolute()
-                    .top(rems(0.0 / 16.0))
-                    .right(rems(0.0 / 16.0))
-                    .bottom(rems(0.0 / 16.0))
-                    .left(rems(0.0 / 16.0)),
-                );
-            }
-
             let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
             let pointer_visible_offset = text_layout
                 .as_ref()
                 .map_or(0, |pending| pending.visible_offset);
-            let down_map = map_for_list.clone();
-            let down_task_marker = block.task_marker.clone();
-            let down_layout = pointer_layout.clone();
-            let down_visible_offset = pointer_visible_offset;
-            let down_weak = list_workspace_weak.clone();
-            let down_focus = focus_handle.clone();
-            let move_map = map_for_list.clone();
-            let move_layout = pointer_layout;
-            let move_visible_offset = pointer_visible_offset;
-            let move_weak = list_workspace_weak.clone();
-            let up_weak = list_workspace_weak.clone();
-            let out_weak = list_workspace_weak.clone();
-            let context_weak = list_workspace_weak.clone();
-            let context_focus = focus_handle.clone();
-
-            element
-                .on_mouse_down(
-                    MouseButton::Left,
-                    move |event: &MouseDownEvent, window, app| {
-                        window.focus(&down_focus);
-                        let offset = source_offset_for_pointer(
-                            &down_map.blocks[index],
-                            down_layout.as_ref(),
-                            down_visible_offset,
-                            event.position,
-                        );
-                        let open_link = event.click_count == 1
-                            && (event.modifiers.platform || event.modifiers.control);
-                        let _ = down_weak.update(app, |workspace, cx| {
-                            if historical_preview {
-                                return;
-                            }
-                            if workspace.rename_edit.is_some() && !workspace.commit_rename() {
-                                cx.notify();
-                                return;
-                            }
-                            if open_link && workspace.open_internal_link_at(offset, cx) {
-                                return;
-                            }
-                            let task_click = event.click_count == 1
-                                && !event.modifiers.shift
-                                && down_task_marker.as_ref().is_some_and(|marker| {
-                                    offset.0 >= marker.start.0 && offset.0 < marker.end.0
-                                });
-                            if task_click && workspace.toggle_task_checkbox_at(offset, cx) {
-                                return;
-                            }
-                            workspace.begin_editor_click_selection(
+            let pointer_capture_layout = pointer_layout.clone();
+            let ready_layout = pointer_layout;
+            let capture_map = map_for_list.clone();
+            let capture_layouts = editor_block_layouts.clone();
+            let capture_pointer_rows = editor_pointer_rows.clone();
+            element = element.child(
+                canvas(
+                    move |bounds, _, _| {
+                        capture_pointer_rows.borrow_mut().insert(
+                            index,
+                            EditorPointerRowLayout {
+                                bounds,
+                                block_index: index,
                                 line_index,
-                                offset,
-                                event.click_count,
-                                event.modifiers.shift,
+                                layout: pointer_capture_layout.clone(),
+                                visible_offset: pointer_visible_offset,
+                            },
+                        );
+                    },
+                    move |_, _, _, _| {
+                        if let Some(layout) = ready_layout.as_ref() {
+                            capture_layouts.borrow_mut().insert(
+                                line_index,
+                                EditorBlockLayout {
+                                    map: capture_map.clone(),
+                                    block_index: index,
+                                    layout: layout.clone(),
+                                    visible_offset: pointer_visible_offset,
+                                },
                             );
-                            cx.notify();
-                        });
-                    },
-                )
-                .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        return;
-                    }
-                    let offset = source_offset_for_pointer(
-                        &move_map.blocks[index],
-                        move_layout.as_ref(),
-                        move_visible_offset,
-                        event.position,
-                    );
-                    let _ = move_weak.update(app, |workspace, cx| {
-                        if historical_preview {
-                            return;
                         }
-                        workspace.extend_editor_selection(line_index, offset);
-                        cx.notify();
-                    });
-                })
-                .on_mouse_up(MouseButton::Left, move |_, _, app| {
-                    let _ = up_weak.update(app, |workspace, _| workspace.end_editor_selection());
-                })
-                .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
-                    let _ = out_weak.update(app, |workspace, _| workspace.end_editor_selection());
-                })
-                .on_mouse_down(
-                    MouseButton::Right,
-                    move |event: &MouseDownEvent, window, app| {
-                        window.focus(&context_focus);
-                        let _ = context_weak.update(app, |workspace, cx| {
-                            if workspace.rename_edit.is_some() && !workspace.commit_rename() {
-                                cx.notify();
-                                return;
-                            }
-                            if workspace.search.mode == SearchMode::Global {
-                                workspace.search.input_focused = false;
-                            }
-                            workspace.open_context_menu(ContextMenuTarget::Editor, event.position);
-                            cx.notify();
-                        });
                     },
                 )
-                .into_any_element()
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0)),
+            );
+
+            element.into_any_element()
         });
 
         let editor_scrollbar = render_editor_surface_scrollbar(workspace, workspace_weak.clone());
@@ -14635,12 +15090,125 @@ impl Render for EditorSurface {
                 .child(interaction)
         });
         let editor_accepts_platform_input = workspace.editor_accepts_platform_input();
+        let down_rows = workspace.editor_pointer_rows.clone();
+        let down_map = map.clone();
+        let down_weak = workspace_weak.clone();
+        let down_focus = focus_handle.clone();
+        let move_rows = workspace.editor_pointer_rows.clone();
+        let move_map = map.clone();
+        let move_weak = workspace_weak.clone();
+        let up_weak = workspace_weak.clone();
+        let out_weak = workspace_weak.clone();
+        let context_weak = workspace_weak.clone();
+        let context_focus = focus_handle.clone();
         let mut editor_scroll_surface = div()
             .id("editor-scroll-surface")
             .relative()
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .h_full()
+            // One viewport interaction surface replaces five mouse handlers allocated for every
+            // materialized row. Visible row geometry is captured separately during prepaint.
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, app| {
+                    window.focus(&down_focus);
+                    let Some(row) =
+                        editor_pointer_row_for_point(&down_rows.borrow(), event.position)
+                    else {
+                        return;
+                    };
+                    let Some(block) = down_map.blocks.get(row.block_index) else {
+                        return;
+                    };
+                    let offset = source_offset_for_pointer(
+                        block,
+                        row.layout.as_ref(),
+                        row.visible_offset,
+                        event.position,
+                    );
+                    let open_link = event.click_count == 1
+                        && (event.modifiers.platform || event.modifiers.control);
+                    let task_marker = block.task_marker.clone();
+                    let line_index = row.line_index;
+                    let _ = down_weak.update(app, |workspace, cx| {
+                        if historical_preview {
+                            return;
+                        }
+                        if workspace.rename_edit.is_some() && !workspace.commit_rename() {
+                            cx.notify();
+                            return;
+                        }
+                        if open_link && workspace.open_internal_link_at(offset, cx) {
+                            return;
+                        }
+                        let task_click = event.click_count == 1
+                            && !event.modifiers.shift
+                            && task_marker.as_ref().is_some_and(|marker| {
+                                offset.0 >= marker.start.0 && offset.0 < marker.end.0
+                            });
+                        if task_click && workspace.toggle_task_checkbox_at(offset, cx) {
+                            return;
+                        }
+                        workspace.begin_editor_click_selection(
+                            line_index,
+                            offset,
+                            event.click_count,
+                            event.modifiers.shift,
+                        );
+                        cx.notify();
+                    });
+                },
+            )
+            .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let Some(row) = editor_pointer_row_for_point(&move_rows.borrow(), event.position)
+                else {
+                    return;
+                };
+                let Some(block) = move_map.blocks.get(row.block_index) else {
+                    return;
+                };
+                let offset = source_offset_for_pointer(
+                    block,
+                    row.layout.as_ref(),
+                    row.visible_offset,
+                    event.position,
+                );
+                let line_index = row.line_index;
+                let _ = move_weak.update(app, |workspace, cx| {
+                    if historical_preview {
+                        return;
+                    }
+                    workspace.extend_editor_selection(line_index, offset);
+                    cx.notify();
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                let _ = up_weak.update(app, |workspace, _| workspace.end_editor_selection());
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                let _ = out_weak.update(app, |workspace, _| workspace.end_editor_selection());
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, window, app| {
+                    window.focus(&context_focus);
+                    let _ = context_weak.update(app, |workspace, cx| {
+                        if workspace.rename_edit.is_some() && !workspace.commit_rename() {
+                            cx.notify();
+                            return;
+                        }
+                        if workspace.search.mode == SearchMode::Global {
+                            workspace.search.input_focused = false;
+                        }
+                        workspace.open_context_menu(ContextMenuTarget::Editor, event.position);
+                        cx.notify();
+                    });
+                },
+            )
             .child(editor_list.w_full().h_full());
         if editor_accepts_platform_input {
             let input_entity = workspace_entity.clone();
@@ -14846,6 +15414,8 @@ fn render_editor_block(
     code_font_family: String,
     show_line_numbers: bool,
     line_number_gutter_width: f32,
+    outer_number_line: Option<Arc<ShapedLine>>,
+    code_number_line: Option<Arc<ShapedLine>>,
     row_horizontal_padding: f32,
     shaped_line: Option<Arc<ShapedLine>>,
     fast_path_width: f32,
@@ -14861,6 +15431,11 @@ fn render_editor_block(
     let prepared = prepared.as_ref();
     let style = prepared.primary_style;
     let is_code = prepared.is_code;
+    let code_local_gutter = if show_line_numbers && block.code_block.is_some() {
+        28.0
+    } else {
+        0.0
+    };
     let is_rule = prepared.is_rule;
     let is_blank = prepared.is_blank;
     let is_hidden_only = prepared.is_hidden_only;
@@ -14907,7 +15482,8 @@ fn render_editor_block(
     };
     let inner = if is_code {
         let line_height = px(editor_block::line_height_px(style) * font_scale);
-        let code_available_width = (fast_path_width - 36.0 * ui_zoom).max(1.0);
+        let code_available_width =
+            (fast_path_width - (36.0 + code_local_gutter) * ui_zoom).max(1.0);
         let cached_line = shaped_line
             .as_ref()
             .filter(|line| f32::from(line.width) <= code_available_width)
@@ -14918,7 +15494,7 @@ fn render_editor_block(
             .min_w(rems(0.0 / 16.0))
             .min_h(rems(31.0 / 16.0))
             .bg(BG_CODE)
-            .pl(px(18.0 * ui_zoom))
+            .pl(px((18.0 + code_local_gutter) * ui_zoom))
             .pr(rems(18.0 / 16.0))
             .pt(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
             .pb(px((if round_bottom { 10.0 } else { 3.0 }) * ui_zoom))
@@ -14945,6 +15521,22 @@ fn render_editor_block(
             });
             row = row.child(text);
         }
+        if let Some(number_line) = code_number_line {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(8.0 * ui_zoom))
+                    .top(px((if round_top { 10.0 } else { 3.0 }) * ui_zoom))
+                    .w(px(code_local_gutter * ui_zoom))
+                    .h(line_height)
+                    .overflow_hidden()
+                    .child(editor_shaped_number_canvas(
+                        number_line,
+                        line_height,
+                        px(6.0 * ui_zoom),
+                    )),
+            );
+        }
         if round_top {
             row = row.rounded_t_md();
         }
@@ -14956,7 +15548,7 @@ fn render_editor_block(
                 row = row.child(
                     div()
                         .absolute()
-                        .left(px(18.0 * ui_zoom))
+                        .left(px((18.0 + code_local_gutter) * ui_zoom))
                         .top(px((if round_top { 11.0 } else { 4.0 }) * ui_zoom))
                         .w(rems(1.0 / 16.0))
                         .h(rems(20.0 / 16.0))
@@ -15285,27 +15877,31 @@ fn render_editor_block(
     // Indent markers are source-column geometry: one level is exactly four literal source spaces.
     // Use GPUI's measured advance for the space glyph from the editor font. `ch` is the advance of
     // `0`, which is materially wider in proportional fonts and was the actual 2x offset bug.
-    let guide_step = editor_block::indent_guide_step(indent_space_advance);
-    let mut guide_layer = div()
-        .absolute()
-        .top(rems(0.0 / 16.0))
-        .right(rems(0.0 / 16.0))
-        .bottom(rems(0.0 / 16.0))
-        .left(rems(0.0 / 16.0));
-    for level in 0..indent_guides {
-        guide_layer = guide_layer.child(
-            div()
-                .absolute()
-                .left(px(guide_step * (level + 1) as f32 - 1.0))
-                .top(rems(2.0 / 16.0))
-                .h(px(
-                    (editor_block::line_height_px(style) * font_scale - 4.0).max(1.0)
-                ))
-                .w(px(1.0))
-                .bg(BORDER),
-        );
+    let mut content = div().relative().w_full();
+    if indent_guides > 0 {
+        let guide_step = editor_block::indent_guide_step(indent_space_advance);
+        let mut guide_layer = div()
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0));
+        for level in 0..indent_guides {
+            guide_layer = guide_layer.child(
+                div()
+                    .absolute()
+                    .left(px(guide_step * (level + 1) as f32 - 1.0))
+                    .top(rems(2.0 / 16.0))
+                    .h(px(
+                        (editor_block::line_height_px(style) * font_scale - 4.0).max(1.0)
+                    ))
+                    .w(px(1.0))
+                    .bg(BORDER),
+            );
+        }
+        content = content.child(guide_layer);
     }
-    let mut content = div().relative().w_full().child(guide_layer).child(inner);
+    let mut content = content.child(inner);
     if is_code && round_top {
         content = content.mt_1();
     }
@@ -15334,34 +15930,30 @@ fn render_editor_block(
     }
 
     let mut content = content.max_w(px(readable_width)).mx_auto();
-    if show_line_numbers
-        && let Some(line_number) = block.gutter_line_number.or(block.code_line_number)
-    {
+    if let Some(number_line) = outer_number_line {
         let number_top = top_padding
             + if is_code {
                 (if round_top { 10.0 } else { 3.0 }) * ui_zoom
             } else {
                 0.0
             };
-        // The outer gutter counts a fenced code block once (on its opening row). Code-body rows
-        // reuse this same off-layout surface for their local 1..N ordinal; the closing fence stays
-        // unnumbered. The number therefore never consumes or shifts the readable editor column.
+        let number_line_height = px(editor_block::line_height_px(style) * font_scale);
+        // The outer gutter always shows the physical source-line identity, including fenced-code
+        // rows. Code-local 1..N numbering is a separate decoration inside the code surface. Both
+        // use cached shaped glyphs, avoiding one GPUI text-layout element per visible number.
         content = content.child(
             div()
                 .absolute()
                 .left(px(-line_number_gutter_width))
                 .top(px(number_top))
                 .w(px((line_number_gutter_width - 8.0 * ui_zoom).max(1.0)))
+                .h(number_line_height)
                 .overflow_hidden()
-                .whitespace_nowrap()
-                .text_right()
-                .font_family(code_font_family)
-                .text_size(px(editor_block::font_px(
-                    inkvault_core::display_map::TextStyleId::Body,
-                ) * font_scale))
-                .line_height(px(editor_block::line_height_px(style) * font_scale))
-                .text_color(TEXT_MUTED)
-                .child(line_number.to_string()),
+                .child(editor_shaped_number_canvas(
+                    number_line,
+                    number_line_height,
+                    px(0.0),
+                )),
         );
     }
 
@@ -15377,6 +15969,19 @@ fn render_editor_block(
             .child(content),
         text_layout,
     )
+}
+
+fn editor_pointer_row_for_point(
+    rows: &HashMap<usize, EditorPointerRowLayout>,
+    point: Point<Pixels>,
+) -> Option<EditorPointerRowLayout> {
+    rows.values()
+        .filter(|row| {
+            f32::from(point.y) >= f32::from(row.bounds.top())
+                && f32::from(point.y) < f32::from(row.bounds.bottom())
+        })
+        .min_by_key(|row| row.block_index)
+        .cloned()
 }
 
 fn source_offset_for_pointer(

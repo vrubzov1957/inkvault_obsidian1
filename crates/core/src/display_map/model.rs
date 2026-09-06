@@ -68,10 +68,6 @@ pub enum VisualRun {
 pub struct VisualBlock {
     pub source: Range<SourceOffset>,
     pub line_index: usize,
-    /// One-based editor-gutter ordinal. Fenced code is one outer editor block: the opening
-    /// fence owns the ordinal while its body/closing rows leave this field empty and use
-    /// `code_line_number` for their local code-row number instead.
-    pub gutter_line_number: Option<usize>,
     pub raw_reveal: bool,
     pub code_block: Option<CodeBlockPart>,
     /// One-based line number inside a fenced code body. Fence rows are unnumbered.

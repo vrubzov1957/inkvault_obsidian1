@@ -392,7 +392,7 @@ inkvault/
 │  │  ├─ Cargo.toml
 │  │  ├─ assets/
 │  │  │  ├─ icons/
-│  │  │  └─ fonts/               # only if we ship fonts later; empty initially
+│  │  │  └─ fonts/               # bundled native TTF pack + license/hash manifests
 │  │  └─ src/
 │  │     ├─ main.rs
 │  │     ├─ bootstrap.rs
@@ -3842,13 +3842,28 @@ There are **no intentionally unresolved critical A/B decisions** in handbook v1.
 This narrow amendment records repository reality without reopening the foundation architecture:
 
 - persisted editor typography now has separate `editor_font_family` and `code_font_family`; fenced-code rows use the latter, while prose and inline code keep the editor family;
-- optional line numbers are projection/UI metadata, not source. `VisualBlock::gutter_line_number` is assigned after the final projection so each visible non-code block consumes one outer ordinal and an entire fenced-code group consumes one outer ordinal on its opening row; fenced-code body rows use the separately projection-computed `code_line_number` for local `1..N` numbering. Physical `line_index` remains source/navigation identity and is not presentation numbering. Both number classes use the existing muted semantic and remain virtualized/off-layout;
+- optional line numbers are UI decoration, not source. The outer gutter always derives the physical file line from `VisualBlock::line_index + 1`, including every opening/body/closing fenced-code row; fenced-code body rows additionally carry projection-computed `code_line_number` for local `1..N` numbering rendered inside the code surface. Physical source identity therefore stays continuous and is never replaced by code-local numbering. Both number classes use the existing muted semantic and remain virtualized; the outer gutter stays off-layout;
 - editor viewport invalidation is isolated behind a child `Entity<EditorSurface>` while `WorkspaceWindow` retains the sole document/projection/input authority and the same `ListState` remains the sole scroll authority. Parent semantic notifications flow down to the child; wheel-only list notifications do not rebuild unrelated workspace chrome. Static row preparation may use bounded revision/theme caches, and static single-line rows that fit the current viewport may additionally reuse a bounded GPUI `ShapedLine` and paint it directly. Caret/selection/search rows, wrapping-sensitive rows, hanging lists, quotes and other rich rows stay on the normal `StyledText` path; no second editor model or custom scroll authority is authorized;
 - inline rename surfaces are single-line text controls and must preserve UTF-8 boundaries, selection state, standard clipboard/select-all behavior and GPUI shaped-text hit-testing;
 - Git-history navigation preserves a physical top-source-line anchor across current/snapshot transitions and maps/clamps that anchor only after the target projection is available; snapshot-specific visual row numbers are not durable navigation state;
 - ADR-0006 remains authoritative for document transforms. Guests return bounded source edits only. The host may precompute a Git-like diff from a validated plan and virtualize its display, but preview policy, rendering, Apply and Undo remain host-owned and no WIT expansion follows from diff presentation.
 
 These refinements do not authorize a second editor model, arbitrary plugin UI, per-frame whole-document diffing, or theme-specific hard-coded colors.
+
+---
+
+## 35.2. Iteration 22 performance, transform and Settings amendment
+
+Target-host evidence after Iteration 21 showed editor scroll peaks still around 70–80% CPU, materially above the ~30–40% reference range. This is sufficient evidence for the next previously deferred hot-path reduction without replacing the editor architecture:
+
+- GPUI `ListState` remains the sole viewport/height/scroll authority. Materialized rows expose only the geometry required for hit testing; left/right/down/move/up ownership is consolidated on the editor viewport instead of allocating equivalent handler closures on every visible row. This is an invalidation/element-budget optimization, not a second input model.
+- Static one-line text may reuse bounded `ShapedLine` objects and direct canvas paint. Physical and code-local line numbers use a separate bounded shaped-number cache so enabling the gutter does not add a fresh text-layout primitive per visible number on every scroll frame. Empty indentation-guide layers are not built. Dynamic selection/caret/search/wrapping and other rich rows stay on the established renderer. Durable per-file scroll/session anchors are coalesced independently from the 32 ms event pump; visual scroll state stays live and explicit navigation captures immediately.
+- The physical file-line gutter is continuous through fenced code. Code-local `1..N` belongs inside the code surface. Narrow windows reserve a larger minimum row clearance for the absolute outer gutter; the 83-column readable maximum remains authoritative and is never widened by chrome.
+- `DocumentTransform` remains one whole-document guest invocation returning bounded batch edits. Host preview generation must not truncate the source: the trusted edit-plan diff is built completely off the GPUI foreground thread with source/range sweeps linear in document size plus edit intersections, then virtualized for display. Guests should coalesce nearby micro-edits into bounded transport batches when semantics permit.
+- ADR-0006 remains authoritative: Pulley is still the default developer-preview engine. Algorithmic/host costs are optimized here, but Cranelift is not enabled silently; its exact signed/notarized macOS packaging/JIT gate remains open.
+- Settings persist the last visited section. Standalone Settings performs its own background installed-font refresh, and a virtualized selector opens by clicking the current font name while arrow cycling remains available. Reset controls restore repository defaults. New defaults are `PT Sans` for UI/tree/editor and `PT Mono` for fenced code; `Inter` and `JetBrains Mono` remain built-in alternatives. A compact OFL-licensed TTF pack for those four families is embedded and registered once through GPUI `TextSystem` before the first window, while system font discovery stays additive.
+
+Bundled font bytes are application resources only: they never become vault data and do not authorize a second rasterizer, web-font stack or alternate text-layout authority.
 
 ---
 

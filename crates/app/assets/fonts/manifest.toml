@@ -1,0 +1,66 @@
+version = 1
+
+# Embedded native font payloads. All families are registered into GPUI TextSystem at startup.
+
+[[font]]
+family = "Inter"
+path = "inter/Inter-Italic-VariableFont_opsz,wght.ttf"
+bytes = 904532
+sha256 = "6136f73372fedc37b80fd1a8ec3e21734073ff17376f3672718f186779672e7a"
+license = "SIL-OFL-1.1"
+
+[[font]]
+family = "Inter"
+path = "inter/Inter-VariableFont_opsz,wght.ttf"
+bytes = 874708
+sha256 = "0be2399ea925f1f83ff974764761da9860ec50742ed29a5d4c1ffd0c5c7ac3a8"
+license = "SIL-OFL-1.1"
+
+[[font]]
+family = "JetBrains Mono"
+path = "jetbrains-mono/JetBrainsMono-Italic-VariableFont_wght.ttf"
+bytes = 193160
+sha256 = "2d8ac6a590c2df8f63ae44807c40cac63bc481d197c4cb91d48f1a0f587fb32e"
+license = "SIL-OFL-1.1"
+
+[[font]]
+family = "JetBrains Mono"
+path = "jetbrains-mono/JetBrainsMono-VariableFont_wght.ttf"
+bytes = 189028
+sha256 = "192a3158a926768d1fa520164f0fb0f40a6ad085435aa854e43eb14cb40d1aab"
+license = "SIL-OFL-1.1"
+
+[[font]]
+family = "PT Mono"
+path = "pt-mono/PTMono-Regular.ttf"
+bytes = 169480
+sha256 = "51b98478119b183da968d15ed172f9d0ce491e1f89f0d62b1aa230bac35dcb46"
+license = "SIL-OFL-1.1"
+
+[[font]]
+family = "PT Sans"
+path = "pt-sans/PTSans-Bold.ttf"
+bytes = 288340
+sha256 = "6233f84e139f226690649b3105c077b0f87ec24a23ca4a18ada298c962a06f4f"
+license = "SIL-OFL-1.1"
+
+[[font]]
+family = "PT Sans"
+path = "pt-sans/PTSans-BoldItalic.ttf"
+bytes = 210224
+sha256 = "18c002cfa215bac056c4de4399bc9bae6bd009ae1b240738c45ffa39e3dbeb71"
+license = "SIL-OFL-1.1"
+
+[[font]]
+family = "PT Sans"
+path = "pt-sans/PTSans-Italic.ttf"
+bytes = 270920
+sha256 = "72a98ad8f3c30a29c37aeddfa25baad0983ed9f39137a164262453944d8f05bb"
+license = "SIL-OFL-1.1"
+
+[[font]]
+family = "PT Sans"
+path = "pt-sans/PTSans-Regular.ttf"
+bytes = 278612
+sha256 = "23b91352992c21de231c39dd77441f7c5c3f3e684f4a06e31b65c63d33427560"
+license = "SIL-OFL-1.1"

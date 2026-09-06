@@ -11,7 +11,7 @@ The first reference plugin is `plugins/markdown-cleanup`. Its runtime-independen
 - launcher and native Open Vault flow;
 - Obsidian-like activity rail and collapsible/sortable Markdown/image tree with persistent 180–480 px resize;
 - recent-vault switcher plus a reference-shaped vault manager; successful switching replaces the current workspace only after durable-save gating;
-- reference-shaped settings overlay with real sidebar/status/tree-sort controls plus asynchronously discovered installed-font selectors and independent interface/tree/editor font sizes;
+- reference-shaped Settings with remembered section, virtualized installed-font selector, bundled PT Sans/PT Mono defaults plus Inter/JetBrains Mono, reset controls, sidebar/status/tree-sort controls and independent interface/tree/editor font sizes;
 - navigation-flow tabs with per-flow Back/Forward stacks and explicit context-menu **Open in New Tab**;
 - tree context operations for New Note/New Folder/Rename/Move/Move to Trash/Reveal;
 - source-preserving Markdown Live Preview with semantic active-line styling, caret/selection, fenced-code treatment and inactive typographic unordered-list bullets;
@@ -23,7 +23,7 @@ The first reference plugin is `plugins/markdown-cleanup`. Its runtime-independen
 - filesystem watcher/reconcile model;
 - Nucleo filename Quick Open;
 - SQLite FTS5 `unicode61` + BM25 background indexing, two-line global-search results/current-source jump, and coalesced active-note yellow match highlighting;
-- versioned settings/session persistence including recent vaults, sidebar width/visibility and status-bar preference;
+- versioned settings/session persistence including recent vaults, sidebar width/visibility, status-bar preference and the last visited Settings category;
 - vault-root Git MVP with explicit initialization, async file/path/revision-scoped status, durable-save-gated file-only commit, bounded history popup, dated read-only preview and non-committing restore;
 - persisted global reading mode plus an asynchronous bounded Canvas/quad minimap with Off/Auto/Always and width settings;
 - experimental local WASM Component plugins with Settings install/enable/disable/remove, bounded serial execution, host preview/apply and activity-rail commands;
@@ -48,7 +48,15 @@ just test
 just build
 ```
 
-Then open **Settings → Community Plugins → Install local plugin**, choose the generated `dist` directory (or `dist/markdown-cleanup.wasm`), enable it and open a Markdown note. The left activity-rail icon now opens a host-owned mode chooser; select **Clean Markdown: Partial** or **Clean Markdown: Full**, then review the synchronized before/after preview before Apply. See `plugins/markdown-cleanup/README.md` and `sdk/rust/README.md` for the small authoring contract.
+Then open **Settings → Community Plugins → Install local plugin**, choose the generated `dist` directory (or `dist/markdown-cleanup.wasm`), enable it and open a Markdown note. The left activity-rail icon now opens a host-owned mode chooser; select **Clean Markdown: Partial** or **Clean Markdown: Full**, then review the synchronized complete-file before/after preview before Apply. Large cleanup outputs are coalesced into bounded edit batches before crossing the component boundary. See `plugins/markdown-cleanup/README.md` and `sdk/rust/README.md` for the small authoring contract.
+
+## Bundled fonts
+
+InkVault ships a small native font pack so a clean machine gets the intended typography without
+installing system fonts first: PT Sans (UI/tree/editor default), PT Mono (fenced-code default), plus
+Inter and JetBrains Mono in the selector. The TTF payloads are embedded into the binary and
+registered through GPUI's own `TextSystem`; SIL OFL 1.1 notices and exact payload hashes live under
+`crates/app/assets/fonts/`. System fonts are still discovered and appended to the selector.
 
 ## Development checks
 

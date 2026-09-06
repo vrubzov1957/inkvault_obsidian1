@@ -41,6 +41,7 @@ fn main() {
     Application::new()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            assets::register_bundled_fonts(cx);
             keymap::bind(cx);
             platform::app_menu::install(cx);
             cx.activate(true);

@@ -1,5 +1,17 @@
 # Changelog
 
+## Iteration 22 — scroll hot path, complete transforms and Settings ergonomics — 2026-09-06
+
+- Target-host compile correction: keep a dedicated clone of `WeakEntity<WorkspaceWindow>` for editor-row closures so the original remains available to the scrollbar, and restore the picker scroll container id required by GPUI 0.2.2 before calling `overflow_y_scroll()`.
+- Consolidated editor pointer interaction on the viewport instead of allocating equivalent mouse handlers for every materialized row; empty indent-guide layers are skipped and line-number glyphs use a bounded direct-painted `ShapedLine` cache. Per-file session scroll anchors are now coalesced to 250 ms instead of rewriting the 200-entry LRU from the 32 ms event pump.
+- Corrected line-number semantics: the outer gutter is continuous physical file numbering through fenced code, while local code `1..N` lives inside the code surface. Narrow windows reserve more minimum clearance without widening the 83-column readable maximum.
+- Removed the 6,000-character transform-preview cutoff. Complete before/after rows are derived off the GPUI foreground thread with linear source/edit sweeps and remain virtualized for display.
+- Made Markdown Cleanup large-file transport genuinely batched: merged protected-range sweeps plus bounded nearby-edit coalescing reduce a 20,000-line normalization fixture to fewer than 100 WIT edits. Pulley remains the ADR-approved developer-preview engine; Cranelift is not silently enabled.
+- Added a virtualized click-to-open font selector to standalone Settings while retaining previous/next arrows. Settings now refreshes installed fonts itself, seeds PT Sans/PT Mono/Inter/JetBrains Mono, provides reset controls for font families/sizes, and defaults new/reset typography to PT Sans + PT Mono.
+- Persisted the last visited Settings category with serde-defaulted schema compatibility so reopening Settings returns to the user's previous section.
+- Bundled the supplied PT Sans, PT Mono, Inter and JetBrains Mono TTFs (9 compact faces, ~3.22 MiB source payload) with their SIL OFL 1.1 notices; GPUI registers them into its native TextSystem before the first window so PT defaults work on a clean machine.
+- Native Rust/GPUI checks remain target-host gates when the toolchain/runtime is unavailable in the artifact environment.
+
 ## Iteration 21 — editor code controls, stable Git preview position and host transform diff — 2026-09-06
 
 - Correction pass on the supplied Iteration 21 baseline: removed the obsolete `compact_preview` dead-code warning instead of suppressing it.
