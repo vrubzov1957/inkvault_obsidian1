@@ -83,6 +83,22 @@ impl VaultModel {
         self.sync_active_document();
     }
 
+    /// Rebuild quick-open labels/search keys with workspace-owned virtual names while preserving
+    /// opaque vault-relative paths as navigation identity. Used by the managed Temporary vault.
+    pub fn apply_quick_open_display_names(
+        &mut self,
+        display_names: &HashMap<VaultRelativePath, String>,
+    ) {
+        let mut items = path_items(&self.tree);
+        for item in &mut items {
+            if let Some(display_name) = display_names.get(&item.relative_path) {
+                item.file_name = display_name.clone();
+                item.title = Some(display_name.clone());
+            }
+        }
+        self.quick_open.replace_items(items);
+    }
+
     pub fn attach_document(&mut self, document: Document) {
         let id = document.id;
         self.loading_files.remove(&document.file_id);

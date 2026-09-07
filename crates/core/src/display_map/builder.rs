@@ -34,6 +34,24 @@ pub fn build_display_map_with_cursor(
     reveal_line: usize,
     reveal_cursor: Option<SourceOffset>,
 ) -> DisplayMap {
+    build_editing_display_map(source, revision, reveal_line, reveal_cursor, false)
+}
+
+/// Build Live Preview while preserving every Markdown source marker. This keeps the normal style
+/// runs/source mapping, but disables presentation hiding so `#`, emphasis/link delimiters and
+/// fenced-code markers remain visible even when the caret is elsewhere.
+#[must_use]
+pub fn build_source_display_map(source: &str, revision: Revision) -> DisplayMap {
+    build_editing_display_map(source, revision, usize::MAX, None, true)
+}
+
+fn build_editing_display_map(
+    source: &str,
+    revision: Revision,
+    reveal_line: usize,
+    reveal_cursor: Option<SourceOffset>,
+    show_source: bool,
+) -> DisplayMap {
     let mut lines = source_lines(source);
     classify_fenced_code(&mut lines);
     let source_line_count = lines.len().max(1);
@@ -49,6 +67,7 @@ pub fn build_display_map_with_cursor(
             reveal_line,
             reveal_cursor,
             active_code_group,
+            show_source,
         ));
     }
 
@@ -120,7 +139,14 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
         // inside code blocks, and preserving per-row blocks keeps syntax highlighting/code chrome
         // identical between editing and Reading mode.
         if line.code_block.is_some() {
-            blocks.push(build_visual_block(line_index, line, usize::MAX, None, None));
+            blocks.push(build_visual_block(
+                line_index,
+                line,
+                usize::MAX,
+                None,
+                None,
+                false,
+            ));
             line_index += 1;
             strip_leading_from_hard_break = false;
             continue;
@@ -213,8 +239,9 @@ fn build_visual_block(
     reveal_line: usize,
     reveal_cursor: Option<SourceOffset>,
     active_code_group: Option<usize>,
+    show_source: bool,
 ) -> VisualBlock {
-    let raw_reveal = line_index == reveal_line;
+    let raw_reveal = show_source || line_index == reveal_line;
     let code_block = line.code_block.map(|(_, part)| part);
     let code_language = line.code_language.clone();
     let list_prefix = code_block
@@ -236,7 +263,7 @@ fn build_visual_block(
     };
     let runs = match line.code_block {
         Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
-            if active_code_group == Some(group) {
+            if show_source || active_code_group == Some(group) {
                 vec![VisualRun::Text {
                     source: SourceOffset(line.start)..SourceOffset(line.end),
                     text: line.raw.to_owned(),
@@ -253,6 +280,7 @@ fn build_visual_block(
             text: line.raw.to_owned(),
             style: TextStyleId::Code,
         }],
+        None if show_source => project_line_revealed(line.raw, line.start, None),
         None if raw_reveal => project_line_revealed(line.raw, line.start, reveal_cursor),
         None => project_line(line.raw, line.start),
     };

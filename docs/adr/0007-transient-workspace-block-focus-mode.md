@@ -77,3 +77,13 @@ entry points are unchanged; only the Editor target's shell visibility profile ch
 This amendment still is not OS fullscreen and does not mutate persisted minimap/sidebar/status
 preferences.
 
+## Iteration 24 unified-command-row amendment
+
+Iteration 24 removes the separate editor-toolbar/titlebar split. The shell always renders one top
+command row containing Back/Forward, Git history, reading mode, the management menu and the focus
+exit control. In normal mode an optional tab strip may appear directly below it; in Editor focus
+mode that tab strip, sidebar/activity rail, minimap and status bar remain absent. A compact 76 px
+native drag/traffic-light region is retained at the macOS leading edge. This is a composition
+change only: `WorkspaceBlockFocus` remains transient and no persisted visibility preference is
+mutated.
+

@@ -73,3 +73,23 @@ Files opened outside normal vaults use one app-managed persistent **Temporary fi
 - Changed external source causes a conflict and is never overwritten; a deleted attached source can be atomically recreated only by explicit Save.
 - NUL/binary, non-UTF-8 and >64 MiB inputs are rejected before import/export.
 - Native Rust tests/clippy must pass on target hosts. Before enabling system file associations, repeated Finder/Explorer/desktop open events must also pass a target-host callback/lock smoke test.
+
+## Iteration 24 presentation/search/discard amendment
+
+Temporary-files presentation must not leak the opaque mirror filename. Quick Open uses the metadata
+`display_name` as its match key, initial/incremental FTS indexing writes that display name into the
+indexed file-name/title fields, and search/recent result chrome maps the internal relative path back
+to the metadata name. `VaultRelativePath` remains the internal identity and is still stored in the
+index solely as the navigation key.
+
+The tree status control moves to the leading edge of each managed file name. Gray/green/red retain
+the status meanings above; hover turns the colored dot into a same-colored X. Clicking it invokes a
+new **explicit discard** transaction: the managed Markdown mirror and its metadata entry are
+removed, while an attached external original is never touched. This destructive action is
+deliberately separate from `remove_external_entry_if_safe`, which keeps the synchronized-only
+history-cleanup rule. The core discard stages the mirror under `.inkvault` before committing
+metadata so an ordinary metadata-write failure can roll back without losing the only durable copy.
+
+Temporary workspaces also start each session with the combined activity-rail/file-tree sidebar
+hidden without changing the user's persisted normal-vault sidebar preference. Ordinary vaults keep
+the persisted preference and default to visible.

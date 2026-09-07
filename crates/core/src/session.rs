@@ -20,11 +20,12 @@ pub const MINIMAP_WIDTH_MIN: f32 = 40.0;
 pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
+const APP_SETTINGS_SCHEMA: u32 = 2;
 
-pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
-pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
-pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
-pub const DEFAULT_CODE_FONT_FAMILY: &str = "PT Mono";
+pub const DEFAULT_UI_FONT_FAMILY: &str = "Inter";
+pub const DEFAULT_TREE_FONT_FAMILY: &str = "Inter";
+pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "Inter";
+pub const DEFAULT_CODE_FONT_FAMILY: &str = "JetBrains Mono";
 pub const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
 pub const DEFAULT_TREE_FONT_SIZE: f32 = 13.5;
 pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 16.0;
@@ -162,8 +163,17 @@ pub struct AppSettings {
     pub sidebar_width: f32,
     pub sidebar_visible: bool,
     pub show_status_bar: bool,
+    /// Keep browser-like navigation tabs visible. Disabled by default for the simpler note-first
+    /// workspace; navigation history remains available through Back/Forward either way.
+    pub show_tabs: bool,
     /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
     pub reading_mode: bool,
+    /// Always expose Markdown source markers (`#`, `*`, fences, and inline delimiters) in Live
+    /// Preview instead of revealing them only around the caret.
+    pub show_markdown_source: bool,
+    /// Constrain editor content to the handbook's 83-column readable measure. When disabled the
+    /// editor fills the available viewport after gutter/minimap/sidebar geometry is reserved.
+    pub limit_editor_width: bool,
     pub minimap_mode: MinimapMode,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
@@ -178,7 +188,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            schema: 1,
+            schema: APP_SETTINGS_SCHEMA,
             theme: ThemeSelection::default(),
             font_size: DEFAULT_EDITOR_FONT_SIZE,
             ui_font_family: DEFAULT_UI_FONT_FAMILY.into(),
@@ -191,7 +201,10 @@ impl Default for AppSettings {
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_visible: true,
             show_status_bar: true,
+            show_tabs: false,
             reading_mode: false,
+            show_markdown_source: false,
+            limit_editor_width: true,
             minimap_mode: MinimapMode::Off,
             show_line_numbers: false,
             minimap_width: MINIMAP_DEFAULT_WIDTH,
@@ -205,6 +218,24 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn normalize(&mut self) {
+        // Schema 1 serialized the old PT family defaults explicitly, so changing `Default` alone
+        // would strand existing installs on those values. Migrate the exact old-default tuple once
+        // while advancing the settings schema. Schema-2 users may deliberately choose the same PT
+        // tuple later; normalize must preserve that choice so system-installed PT Mono/PT Sans
+        // remain valid selectable families.
+        if self.schema < APP_SETTINGS_SCHEMA {
+            if self.ui_font_family.eq_ignore_ascii_case("PT Sans")
+                && self.tree_font_family.eq_ignore_ascii_case("PT Sans")
+                && self.editor_font_family.eq_ignore_ascii_case("PT Sans")
+                && self.code_font_family.eq_ignore_ascii_case("PT Mono")
+            {
+                self.ui_font_family = DEFAULT_UI_FONT_FAMILY.into();
+                self.tree_font_family = DEFAULT_TREE_FONT_FAMILY.into();
+                self.editor_font_family = DEFAULT_EDITOR_FONT_FAMILY.into();
+                self.code_font_family = DEFAULT_CODE_FONT_FAMILY.into();
+            }
+            self.schema = APP_SETTINGS_SCHEMA;
+        }
         self.sidebar_width = self
             .sidebar_width
             .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
@@ -490,7 +521,7 @@ pub fn load_settings() -> AppSettings {
     let mut settings = config_dir()
         .and_then(|dir| fs::read(dir.join("settings.json")).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(|settings: &AppSettings| settings.schema == 1)
+        .filter(|settings: &AppSettings| (1..=APP_SETTINGS_SCHEMA).contains(&settings.schema))
         .unwrap_or_default();
     settings.normalize();
     settings
@@ -601,6 +632,7 @@ mod tests {
         let settings: AppSettings = serde_json::from_slice(legacy).expect("legacy settings parse");
         assert!(settings.sidebar_visible);
         assert!(settings.show_status_bar);
+        assert!(!settings.show_tabs);
         assert!(settings.recent_vaults.is_empty());
         assert_eq!(settings.ui_font_family, DEFAULT_UI_FONT_FAMILY);
         assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
@@ -610,6 +642,8 @@ mod tests {
         assert_eq!(settings.tree_font_size, 13.5);
         assert_eq!(settings.ui_zoom, 1.0);
         assert!(!settings.reading_mode);
+        assert!(!settings.show_markdown_source);
+        assert!(settings.limit_editor_width);
         assert_eq!(settings.minimap_mode, MinimapMode::Off);
         assert!(!settings.show_line_numbers);
         assert_eq!(settings.minimap_width, MINIMAP_DEFAULT_WIDTH);
@@ -696,6 +730,41 @@ mod tests {
         assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
         assert_eq!(settings.editor_font_family, DEFAULT_EDITOR_FONT_FAMILY);
         assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
+    }
+
+    #[test]
+    fn exact_legacy_pt_font_defaults_migrate_once_to_the_bundled_inter_pack() {
+        let mut settings = AppSettings {
+            schema: 1,
+            ui_font_family: "PT Sans".into(),
+            tree_font_family: "PT Sans".into(),
+            editor_font_family: "PT Sans".into(),
+            code_font_family: "PT Mono".into(),
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.schema, APP_SETTINGS_SCHEMA);
+        assert_eq!(settings.ui_font_family, "Inter");
+        assert_eq!(settings.tree_font_family, "Inter");
+        assert_eq!(settings.editor_font_family, "Inter");
+        assert_eq!(settings.code_font_family, "JetBrains Mono");
+    }
+
+    #[test]
+    fn current_schema_preserves_an_explicit_pt_family_choice() {
+        let mut settings = AppSettings {
+            ui_font_family: "PT Sans".into(),
+            tree_font_family: "PT Sans".into(),
+            editor_font_family: "PT Sans".into(),
+            code_font_family: "PT Mono".into(),
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.schema, APP_SETTINGS_SCHEMA);
+        assert_eq!(settings.ui_font_family, "PT Sans");
+        assert_eq!(settings.tree_font_family, "PT Sans");
+        assert_eq!(settings.editor_font_family, "PT Sans");
+        assert_eq!(settings.code_font_family, "PT Mono");
     }
 
     #[test]

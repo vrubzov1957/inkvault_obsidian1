@@ -1,8 +1,10 @@
 use async_channel::{Receiver, bounded};
 use std::{collections::BTreeSet, process::Command, thread};
 
-pub const RECOMMENDED_FONT_FAMILIES: &[&str] =
-    &["PT Sans", "PT Mono", "Inter", "JetBrains Mono", "Menlo"];
+/// Families that InkVault can guarantee before asynchronous platform discovery finishes.
+/// PT Mono is intentionally not injected here: after iteration 24 it is system-only and appears
+/// in the picker only when the platform catalog reports it (or an existing legacy setting uses it).
+pub const RECOMMENDED_FONT_FAMILIES: &[&str] = &["PT Sans", "Inter", "JetBrains Mono"];
 
 pub fn with_recommended_fonts(mut seed: Vec<String>) -> Vec<String> {
     for family in &mut seed {
@@ -138,6 +140,11 @@ mod tests {
                 .filter(|font| font.eq_ignore_ascii_case("PT Sans"))
                 .count(),
             1
+        );
+        assert!(
+            !fonts
+                .iter()
+                .any(|font| font.eq_ignore_ascii_case("PT Mono"))
         );
     }
 }

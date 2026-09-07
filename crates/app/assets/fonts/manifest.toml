@@ -31,13 +31,6 @@ sha256 = "192a3158a926768d1fa520164f0fb0f40a6ad085435aa854e43eb14cb40d1aab"
 license = "SIL-OFL-1.1"
 
 [[font]]
-family = "PT Mono"
-path = "pt-mono/PTMono-Regular.ttf"
-bytes = 169480
-sha256 = "51b98478119b183da968d15ed172f9d0ce491e1f89f0d62b1aa230bac35dcb46"
-license = "SIL-OFL-1.1"
-
-[[font]]
 family = "PT Sans"
 path = "pt-sans/PTSans-Bold.ttf"
 bytes = 288340

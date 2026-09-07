@@ -11,7 +11,7 @@ The first reference plugin is `plugins/markdown-cleanup`. Its runtime-independen
 - launcher and native Open Vault flow;
 - Obsidian-like activity rail and collapsible/sortable Markdown/image tree with persistent 180–480 px resize;
 - recent-vault switcher plus a reference-shaped vault manager; successful switching replaces the current workspace only after durable-save gating;
-- reference-shaped Settings with remembered section, virtualized installed-font selector, bundled PT Sans/PT Mono defaults plus Inter/JetBrains Mono, reset controls, sidebar/status/tree-sort controls and independent interface/tree/editor font sizes;
+- reference-shaped Settings with remembered section, virtualized installed-font selector, Inter/JetBrains Mono defaults, optional system-font discovery, reset controls, sidebar/status/tree-sort controls and independent interface/tree/editor font sizes;
 - navigation-flow tabs with per-flow Back/Forward stacks and explicit context-menu **Open in New Tab**;
 - tree context operations for New Note/New Folder/Rename/Move/Move to Trash/Reveal;
 - source-preserving Markdown Live Preview with semantic active-line styling, caret/selection, fenced-code treatment and inactive typographic unordered-list bullets;
@@ -56,10 +56,11 @@ Then open **Settings → Community Plugins → Install local plugin**, choose th
 ## Bundled fonts
 
 InkVault ships a small native font pack so a clean machine gets the intended typography without
-installing system fonts first: PT Sans (UI/tree/editor default), PT Mono (fenced-code default), plus
-Inter and JetBrains Mono in the selector. The TTF payloads are embedded into the binary and
-registered through GPUI's own `TextSystem`; SIL OFL 1.1 notices and exact payload hashes live under
-`crates/app/assets/fonts/`. System fonts are still discovered and appended to the selector.
+installing system fonts first: Inter Variable is the UI/tree/editor default and JetBrains Mono
+Variable is the fenced-code default. PT Sans remains bundled as a compatibility choice; PT Mono is
+no longer embedded and is offered when it is installed on the operating system. The TTF payloads
+are registered through GPUI's own `TextSystem`; SIL OFL 1.1 notices and exact payload hashes live
+under `crates/app/assets/fonts/`. System fonts are still discovered and appended to the selector.
 
 ## Development checks
 

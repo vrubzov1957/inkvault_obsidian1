@@ -3883,6 +3883,45 @@ Editing presentation is source-oriented: all textual rows, including Markdown he
 
 ---
 
+## 35.4. Iteration 24 integrated editor chrome, source/width controls and managed-name amendment
+
+This amendment supersedes only the presentation defaults called out in §§35.2–35.3; editor/source
+identity and dependency boundaries stay unchanged:
+
+- the virtual filename title remains UI-only, but it is materialized inside the first virtualized
+  editor row rather than as a fixed sibling above the list. It uses the editor font/column, scrolls
+  with source rows, and reuses the existing UTF-8-safe header rename control/caret. It therefore
+  looks like the first text line without entering Markdown bytes or `DisplayMap`;
+- Live Preview gains a persisted **Show source** switch. In editing mode it keeps Markdown syntax
+  markers/fences visible on every line while retaining semantic styling and exact source ranges.
+  Reading mode remains a distinct rendered projection;
+- the historical 83-column measure is now a persisted preference rather than an unconditional
+  maximum. Full-width mode uses the actual editor-list viewport after sidebar/minimap composition
+  and reserves row padding for the physical line-number gutter; no second scroll/layout authority is
+  introduced;
+- the activity/plugin rail and file tree are one sidebar surface. Hiding the tree hides the rail.
+  Normal vaults use the persisted preference (default visible); the managed Temporary workspace
+  starts each session hidden without overwriting that normal-vault preference;
+- new/reset typography defaults are `Inter` for UI/tree/editor and `JetBrains Mono` for fenced code.
+  Both variable families remain bundled. PT Mono is no longer an embedded asset and is available
+  only through platform font discovery/explicit legacy settings; PT Sans remains a bundled
+  compatibility choice. Settings schema 2 performs the old PT-default migration once so a later
+  explicit PT selection is not repeatedly rewritten. Editing-mode code/body rows continue to use
+  identical font-size/line-height metrics;
+- ADR-0002 governs navigation-flow state while `show_tabs` controls only presentation and is off by
+  default. Hidden tabs cannot create invisible new flows. One unified top command row owns
+  Back/Forward/Git plus reading, management and focus controls; an enabled tab strip sits below it.
+  ADR-0007 remains authoritative for transient focus state;
+- ADR-0010 governs Temporary-file identity. Search and result presentation use metadata
+  `display_name` while opaque paths remain internal navigation keys. The leading status dot may
+  become an explicit discard X that removes only the managed mirror + metadata, never the attached
+  external original.
+
+These changes do not authorize Markdown-title/source conflation, opaque-path rewriting, a second
+search engine, or a second editor/layout model.
+
+---
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`

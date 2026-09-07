@@ -6,14 +6,18 @@ files never become vault/document data.
 
 Bundled families:
 
-- **PT Sans** — Regular, Bold, Italic, Bold Italic. Default for interface, tree and editor.
-- **PT Mono** — Regular. Default for fenced code and line-number/code-local numbering surfaces.
-- **Inter** — variable roman + italic (`opsz,wght`). Available in the font picker out of the box.
-- **JetBrains Mono** — variable roman + italic (`wght`). Available in the font picker out of the box.
+- **Inter** — variable roman + italic (`opsz,wght`). Default for interface, tree and editor.
+- **JetBrains Mono** — variable roman + italic (`wght`). Default for fenced code and numbering.
+- **PT Sans** — Regular, Bold, Italic, Bold Italic. Retained as a compatibility/selectable family.
 
-The source packages were supplied for Iteration 22. Every family is redistributed under SIL Open
-Font License 1.1; the corresponding unmodified `OFL.txt` is stored beside its payloads. The
-`manifest.toml` records exact byte sizes and SHA-256 hashes for delivery verification.
+**PT Mono is no longer bundled.** It remains a valid font setting and appears in the selector when
+the operating system font catalog reports it. PT Sans is also discovered from the operating system
+when installed; the bundled PT Sans faces keep old explicit selections deterministic on clean
+machines.
 
-System-installed fonts are still discovered asynchronously and appended to the selector. Bundled
-families therefore remain available even on a clean machine with none of them installed globally.
+The source packages were supplied for Iteration 22. Every bundled family is redistributed under
+SIL Open Font License 1.1; the corresponding unmodified `OFL.txt` is stored beside its payloads.
+The `manifest.toml` records exact byte sizes and SHA-256 hashes for delivery verification.
+
+System-installed fonts are discovered asynchronously and appended to the selector. Bundled Inter
+and JetBrains Mono therefore remain available for the new defaults even on a clean machine.

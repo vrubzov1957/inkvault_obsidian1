@@ -2,6 +2,7 @@ use inkvault_core::{
     Revision, SourceOffset,
     display_map::{
         CodeBlockPart, TextStyleId, VisualRun, build_display_map, build_reading_display_map,
+        build_source_display_map,
     },
 };
 
@@ -17,6 +18,22 @@ fn hides_heading_and_strong_delimiters_off_active_line() {
             ..
         }
     )));
+}
+
+#[test]
+fn show_source_keeps_markdown_markers_visible_on_every_line() {
+    let source = "# Title\nThis is **bold** and [linked](target.md).\n```rust\nfn main() {}\n```\n";
+    let map = build_source_display_map(source, Revision(101));
+
+    assert_eq!(map.blocks[0].visible_text(), "# Title");
+    assert_eq!(
+        map.blocks[1].visible_text(),
+        "This is **bold** and [linked](target.md)."
+    );
+    assert_eq!(map.blocks[2].visible_text(), "```rust");
+    assert_eq!(map.blocks[3].visible_text(), "fn main() {}");
+    assert_eq!(map.blocks[4].visible_text(), "```");
+    assert!(map.blocks.iter().all(|block| block.raw_reveal));
 }
 
 #[test]

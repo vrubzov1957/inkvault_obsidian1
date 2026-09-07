@@ -31,3 +31,14 @@ Keeping UI tabs keyed directly by `DocumentId` cannot express two independent na
 - Closing one flow does not discard a document buffer merely because another flow/history may still reference it. Durable-close handling is still applied when a dirty current document is being closed.
 - Rename/move keeps `FileId` stable for known app operations, so in-memory histories survive without rewriting IDs. Persisted path histories and per-file view state are rewritten during the same foreground rename/move reconciliation transaction.
 - This is a narrow product-level deviation from handbook §19.5. Other tab contracts (single editor pane, dirty/conflict markers, durable close) remain applicable.
+
+## Iteration 24 presentation amendment — optional tab strip
+
+The navigation-flow model above remains authoritative, but the visual tab strip is now an optional
+application setting and is **off by default**. Hiding the strip does not delete `NavigationTab`
+history or change `DocumentId` ownership: normal navigation continues in the active flow and
+Back/Forward remain available in the unified top command row. While the strip is hidden, an
+explicit `NewTab` disposition falls back to navigating the active flow and the tree does not expose
+**Open in New Tab**; this prevents invisible flows from being created. Enabling the setting renders
+the existing flow strip immediately below the command row without changing persisted document
+identity or save semantics.

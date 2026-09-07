@@ -388,6 +388,83 @@ pub fn remove_external_entry_if_safe(
     save_external_session(root, session)
 }
 
+/// Explicitly discard one managed mirror from the Temporary vault.
+///
+/// Unlike `remove_external_entry_if_safe`, this is a user-requested destructive action and may
+/// remove dirty or unsourced text. The external source is never touched. The mirror is first
+/// moved under `.inkvault` so a metadata-write failure can restore it without losing the only
+/// durable copy; only after the session commit succeeds is the staged mirror unlinked.
+pub fn discard_external_entry(
+    root: &Path,
+    session: &mut ExternalWorkspaceSession,
+    relative: &VaultRelativePath,
+) -> Result<bool, ExternalWorkspaceError> {
+    let Some(index) = session
+        .entries
+        .iter()
+        .position(|entry| &entry.cache_relative_path == relative)
+    else {
+        return Ok(false);
+    };
+    let entry = session.entries[index].clone();
+    let cache = root.join(entry.cache_relative_path.0.as_std_path());
+    let discard_dir = root.join(".inkvault").join("discard-staging");
+    fs::create_dir_all(&discard_dir).map_err(|source| ExternalWorkspaceError::Io {
+        path: discard_dir.clone(),
+        source,
+    })?;
+    let staged = discard_dir.join(format!("{}.md", entry.entry_id));
+    if staged.exists() {
+        fs::remove_file(&staged).map_err(|source| ExternalWorkspaceError::Io {
+            path: staged.clone(),
+            source,
+        })?;
+    }
+    let moved = if cache.exists() {
+        fs::rename(&cache, &staged).map_err(|source| ExternalWorkspaceError::Io {
+            path: cache.clone(),
+            source,
+        })?;
+        true
+    } else {
+        false
+    };
+
+    session.entries.remove(index);
+    if let Err(error) = save_external_session(root, session) {
+        session.entries.insert(index, entry);
+        if moved && let Err(source) = fs::rename(&staged, &cache) {
+            return Err(ExternalWorkspaceError::InvalidSession(format!(
+                "discard metadata write failed ({error}) and mirror rollback failed: {source}"
+            )));
+        }
+        return Err(error);
+    }
+
+    if moved && let Err(source) = fs::remove_file(&staged) {
+        // Restore both durable pieces when final unlink fails, so the caller never observes a
+        // half-discarded entry. This path is rare (permissions/AV) but explicit discard must still
+        // have transactional semantics.
+        session.entries.insert(index, entry.clone());
+        if let Err(metadata_error) = save_external_session(root, session) {
+            return Err(ExternalWorkspaceError::InvalidSession(format!(
+                "discard cleanup failed ({source}) and metadata rollback failed: {metadata_error}"
+            )));
+        }
+        if let Err(rollback_error) = fs::rename(&staged, &cache) {
+            return Err(ExternalWorkspaceError::InvalidSession(format!(
+                "discard cleanup failed ({source}) and mirror rollback failed: {rollback_error}"
+            )));
+        }
+        return Err(ExternalWorkspaceError::Io {
+            path: staged,
+            source,
+        });
+    }
+
+    Ok(true)
+}
+
 fn import_one(
     root: &Path,
     session: &mut ExternalWorkspaceSession,
@@ -1139,6 +1216,26 @@ mod tests {
         ));
         assert_eq!(fs::read_to_string(cache).unwrap(), "only durable copy");
         assert_eq!(session.entries.len(), 1);
+    }
+
+    #[test]
+    fn explicit_discard_removes_mirror_metadata_without_touching_external_source() {
+        let temp = tempdir().unwrap();
+        let original = temp.path().join("sample.md");
+        fs::write(&original, "external source").unwrap();
+        let root = temp.path().join("managed");
+        let prepared = prepared_in(&root, &original);
+        let mut session = prepared.session;
+        let relative = session.entries[0].cache_relative_path.clone();
+        let cache = root.join(relative.0.as_std_path());
+        fs::write(&cache, "dirty mirror").unwrap();
+
+        assert!(discard_external_entry(&root, &mut session, &relative).unwrap());
+        assert!(session.entries.is_empty());
+        assert!(!cache.exists());
+        assert_eq!(fs::read_to_string(original).unwrap(), "external source");
+        let reloaded = load_external_session(&root).unwrap();
+        assert!(reloaded.entries.is_empty());
     }
 
     #[test]

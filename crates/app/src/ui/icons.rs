@@ -19,6 +19,8 @@ pub const GIT_HISTORY: &str = "icons/git-history.svg";
 pub const PLAY: &str = "icons/play.svg";
 pub const BOOK_OPEN: &str = "icons/book-open.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
+pub const MORE: &str = "icons/more.svg";
+pub const CHECK: &str = "icons/check.svg";
 
 #[must_use]
 pub fn icon(path: &'static str, size: f32, color: impl Into<Hsla>) -> Svg {

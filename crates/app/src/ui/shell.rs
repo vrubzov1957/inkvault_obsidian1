@@ -44,4 +44,4 @@ pub const SYNTAX_STRING: ThemeColorToken = ThemeColorToken(ThemeColorRole::Synta
 pub const SYNTAX_NUMBER: ThemeColorToken = ThemeColorToken(ThemeColorRole::SyntaxNumber);
 
 // Default family for new/legacy settings. Users can choose installed families per surface.
-pub const UI_FONT_FAMILY: &str = "PT Sans";
+pub const UI_FONT_FAMILY: &str = "Inter";

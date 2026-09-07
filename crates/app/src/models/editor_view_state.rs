@@ -2,7 +2,7 @@ use inkvault_core::{
     DocumentId, Revision, SourceOffset,
     display_map::{
         DisplayMap, build_display_map_with_cursor, build_reading_display_map,
-        inline_reveal_spans_at,
+        build_source_display_map, inline_reveal_spans_at,
     },
 };
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
@@ -27,6 +27,7 @@ struct ProjectionCache {
     revision: Revision,
     reveal_line: usize,
     reading_mode: bool,
+    show_source: bool,
     reveal_spans: Vec<Range<SourceOffset>>,
     map: Arc<DisplayMap>,
 }
@@ -116,18 +117,24 @@ impl EditorViewState {
         reveal_line: usize,
         reveal_cursor: Option<SourceOffset>,
         reading_mode: bool,
+        show_source: bool,
     ) -> Arc<DisplayMap> {
         // The precise-inline reveal model must not turn normal caret motion into an O(document)
         // reprojection. Cache by the *set of syntax ranges* containing the caret, not by its raw
         // byte offset. Moving inside plain text or within one link/image reuses the same map.
-        let reveal_spans = reveal_cursor
-            .map(|cursor| inline_reveal_spans_at(source, reveal_line, cursor))
-            .unwrap_or_default();
+        let reveal_spans = if show_source {
+            Vec::new()
+        } else {
+            reveal_cursor
+                .map(|cursor| inline_reveal_spans_at(source, reveal_line, cursor))
+                .unwrap_or_default()
+        };
         if let Some(cache) = &self.projection
             && cache.document_id == document_id
             && cache.revision == revision
             && cache.reveal_line == reveal_line
             && cache.reading_mode == reading_mode
+            && cache.show_source == show_source
             && cache.reveal_spans == reveal_spans
         {
             return cache.map.clone();
@@ -135,6 +142,8 @@ impl EditorViewState {
 
         let map = if reading_mode {
             Arc::new(build_reading_display_map(source, revision))
+        } else if show_source {
+            Arc::new(build_source_display_map(source, revision))
         } else {
             Arc::new(build_display_map_with_cursor(
                 source,
@@ -148,6 +157,7 @@ impl EditorViewState {
             revision,
             reveal_line,
             reading_mode,
+            show_source,
             reveal_spans,
             map: map.clone(),
         });
@@ -247,6 +257,7 @@ mod tests {
             usize::MAX,
             None,
             false,
+            false,
         );
 
         let current_source = state
@@ -280,6 +291,7 @@ mod tests {
             usize::MAX,
             None,
             false,
+            false,
         );
         assert_eq!(editing.blocks.len(), 2);
 
@@ -290,6 +302,7 @@ mod tests {
             usize::MAX,
             None,
             true,
+            false,
         );
         assert_eq!(reading.blocks.len(), 1);
         assert_eq!(reading.blocks[0].visible_text(), "alpha beta");

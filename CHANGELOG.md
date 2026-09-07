@@ -1,5 +1,16 @@
 # Changelog
 
+## Iteration 24 — integrated editor title/chrome, source/width preferences and Temporary-vault presentation — 2026-09-07
+
+- Integrated the virtual filename into the first virtualized editor row: smaller editor-family typography, source-column alignment, natural list scrolling, GPUI text hit-testing/caret editing and the existing collision-safe rename transaction.
+- Added persisted **Show source**, **Editor width** (83 columns/full viewport) and **Navigation tabs** controls; tabs default off, and hidden tabs cannot create invisible new navigation flows.
+- Unified the separate tab/editor-tool rows into one Simplenote-like top command row with Back/Forward/Git on the left and reading/management/focus controls on the right; optional tabs render directly below. The new horizontal-more menu exposes Reading mode, Show source, Find and Delete.
+- Coupled the activity/plugin rail to file-tree visibility. Ordinary vaults keep the persisted/default-visible preference; managed Temporary files start each session with the combined sidebar hidden without overwriting the normal-vault preference.
+- Switched new/reset typography defaults to bundled Inter Variable + JetBrains Mono Variable, removed bundled PT Mono, retained PT Sans compatibility, and advanced settings to schema 2 so the old PT-default tuple migrates once while later system-PT selections remain valid. Editing-mode code and prose continue to share identical text metrics.
+- Made Temporary-file Quick Open/FTS/recent/search presentation use metadata display names instead of opaque mirror filenames while preserving opaque `VaultRelativePath` identity internally.
+- Moved Temporary-file gray/green/red status to the left of the name; hover exposes a same-color X whose explicit discard transaction removes only the managed mirror + metadata and never the attached external original.
+- Native Rust/GPUI fmt/clippy/test/build remain target-host gates when the pinned toolchain/runtime is unavailable; source/static audits are supplementary only.
+
 ## Iteration 23 — inline filename title, focused Spotlight, robust packaging/plugins and managed external files — 2026-09-06
 
 - Added an Obsidian-style virtual editable filename title above Markdown source; new notes focus/select it immediately, header edits are capped at 32 Unicode characters with a notice, and existing save-first/collision-safe rename remains authoritative.
