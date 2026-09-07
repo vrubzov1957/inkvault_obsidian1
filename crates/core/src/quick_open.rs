@@ -75,20 +75,23 @@ impl QuickOpenMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camino::Utf8PathBuf;
+
+    fn item(path: &str, title: Option<&str>) -> PathItem {
+        PathItem {
+            file_id: FileId(1),
+            kind: PathItemKind::Markdown,
+            relative_path: VaultRelativePath(path.into()),
+            file_name: path.to_owned(),
+            title: title.map(str::to_owned),
+        }
+    }
 
     #[test]
-    fn metadata_title_is_the_only_search_key_when_present() {
-        let item = PathItem {
-            file_id: FileId(7),
-            kind: PathItemKind::Markdown,
-            relative_path: VaultRelativePath(Utf8PathBuf::from("managed/opaque-1234.md")),
-            file_name: "Quarterly Plan.md".into(),
-            title: Some("Quarterly Plan.md".into()),
-        };
-        let mut matcher = QuickOpenMatcher::new([item]);
+    fn title_override_is_the_match_surface_when_present() {
+        let mut matcher =
+            QuickOpenMatcher::new([item("b7f979e5-opaque-mirror.md", Some("Project Atlas"))]);
 
-        assert_eq!(matcher.query("quarterly", 10).len(), 1);
-        assert!(matcher.query("opaque-1234", 10).is_empty());
+        assert_eq!(matcher.query("Atlas", 10).len(), 1);
+        assert!(matcher.query("b7f979e5", 10).is_empty());
     }
 }

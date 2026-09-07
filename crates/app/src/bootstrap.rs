@@ -4,8 +4,8 @@ use crate::{
     ui::{LandingWindow, SettingsWindow, WorkspaceWindow},
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point,
-    px, size,
+    AnyWindowHandle, App, AppContext, Bounds, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    point, px, size,
 };
 use inkvault_core::{
     VaultRelativePath, VaultRoot,
@@ -13,9 +13,13 @@ use inkvault_core::{
         ExternalWorkspaceSession, ensure_external_workspace_root, external_workspace_root,
         is_external_workspace_root, open_external_workspace, prepare_external_workspace,
     },
-    session::{AppSettings, TreeSortMode, load_settings, load_vault_session},
+    session::{
+        AppSettings, MainWindowState, TreeSortMode, load_main_window_state, load_settings,
+        load_vault_session, save_main_window_state,
+    },
     vault::{
-        VaultDecorations, VaultInstanceLock, ensure_metadata, load_vault_decorations, scan_vault,
+        VaultDecorations, VaultInstanceLock, VaultMetadata, VaultPresentationSettings,
+        ensure_metadata, load_vault_decorations, save_metadata, scan_vault,
     },
 };
 use inkvault_search_index::{IndexWriter, SearchWorker};
@@ -31,8 +35,15 @@ fn window_options(
     bounds: Bounds<gpui::Pixels>,
     min_size: gpui::Size<gpui::Pixels>,
 ) -> WindowOptions {
+    window_options_with_state(WindowBounds::Windowed(bounds), min_size)
+}
+
+fn window_options_with_state(
+    window_bounds: WindowBounds,
+    min_size: gpui::Size<gpui::Pixels>,
+) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         window_min_size: Some(min_size),
         titlebar: Some(TitlebarOptions {
             title: Some("InkVault".into()),
@@ -44,12 +55,51 @@ fn window_options(
     }
 }
 
+fn main_window_options(
+    fallback_bounds: Bounds<gpui::Pixels>,
+    min_size: gpui::Size<gpui::Pixels>,
+) -> WindowOptions {
+    let restored = load_main_window_state().map(|state| {
+        let bounds = Bounds::new(
+            point(px(state.x), px(state.y)),
+            size(px(state.width), px(state.height)),
+        );
+        if state.fullscreen {
+            WindowBounds::Fullscreen(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        }
+    });
+    window_options_with_state(
+        restored.unwrap_or(WindowBounds::Windowed(fallback_bounds)),
+        min_size,
+    )
+}
+
+fn persist_main_window_state(window: &Window) {
+    let (fullscreen, restore) = match window.window_bounds() {
+        WindowBounds::Windowed(bounds) | WindowBounds::Maximized(bounds) => (false, bounds),
+        WindowBounds::Fullscreen(bounds) => (true, bounds),
+    };
+    let state = MainWindowState {
+        fullscreen,
+        x: f32::from(restore.origin.x),
+        y: f32::from(restore.origin.y),
+        width: f32::from(restore.size.width),
+        height: f32::from(restore.size.height),
+    };
+    if let Err(error) = save_main_window_state(state) {
+        tracing::warn!(%error, "failed to persist main window state");
+    }
+}
+
 pub struct WorkspaceInit {
     pub root: VaultRoot,
     pub tree: inkvault_core::vault::VaultTreeSnapshot,
     pub lock: VaultInstanceLock,
     pub session: inkvault_core::session::VaultSession,
     pub decorations: VaultDecorations,
+    pub metadata: VaultMetadata,
     pub index_writer: IndexWriter,
     pub search_worker: SearchWorker,
     pub external_session: Option<ExternalWorkspaceSession>,
@@ -106,8 +156,14 @@ pub fn launch(cx: &mut App, options: LaunchOptions) {
 pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
     let _ = cx.open_window(
-        window_options(bounds, size(px(900.0), px(580.0))),
-        move |window, cx| cx.new(|_| LandingWindow::new(settings, diagnostics, window)),
+        main_window_options(bounds, size(px(900.0), px(580.0))),
+        move |window, cx| {
+            window.on_window_should_close(cx, |window, _cx| {
+                persist_main_window_state(window);
+                true
+            });
+            cx.new(|_| LandingWindow::new(settings, diagnostics, window))
+        },
     );
 }
 
@@ -176,7 +232,7 @@ pub fn prepare_external_and_open(
     let task = cx.background_executor().spawn(async move {
         let root_path = ensure_external_workspace_root().map_err(|error| error.to_string())?;
         let root = VaultRoot::open(&root_path).map_err(|error| error.to_string())?;
-        let _metadata = ensure_metadata(&root.native, env!("CARGO_PKG_VERSION"))
+        let metadata = ensure_metadata(&root.native, env!("CARGO_PKG_VERSION"))
             .map_err(|error| error.to_string())?;
         let lock = VaultInstanceLock::acquire(&root).map_err(|error| error.to_string())?;
 
@@ -185,7 +241,8 @@ pub fn prepare_external_and_open(
         // discovering the lock conflict. Scan/index happen after import below.
         let prepared = prepare_external_workspace(&paths).map_err(|error| error.to_string())?;
         debug_assert_eq!(prepared.root, root.native);
-        let mut init = prepare_workspace_from_locked_root(root, lock, clear_cache)?;
+        let mut init = prepare_workspace_from_locked_root(root, lock, metadata, clear_cache)?;
+        sync_external_document_languages(&mut init, &prepared.session)?;
         init.external_session = Some(prepared.session);
         init.initial_relative_path = prepared.active_relative_path;
         Ok::<WorkspaceInit, String>(init)
@@ -241,7 +298,7 @@ fn prepare_workspace_internal(path: PathBuf, clear_cache: bool) -> Result<Worksp
     };
     let root = VaultRoot::open(&path).map_err(|e| e.to_string())?;
     let managed_external = is_external_workspace_root(&root.native);
-    let _metadata =
+    let metadata =
         ensure_metadata(&root.native, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
     let lock = VaultInstanceLock::acquire(&root).map_err(|e| e.to_string())?;
 
@@ -259,18 +316,36 @@ fn prepare_workspace_internal(path: PathBuf, clear_cache: bool) -> Result<Worksp
                 "Managed external workspace path does not match InkVault system data".into(),
             );
         }
-        let mut init = prepare_workspace_from_locked_root(root, lock, clear_cache)?;
+        let mut init = prepare_workspace_from_locked_root(root, lock, metadata, clear_cache)?;
+        sync_external_document_languages(&mut init, &prepared.session)?;
         init.external_session = Some(prepared.session);
         init.initial_relative_path = prepared.active_relative_path;
         return Ok(init);
     }
 
-    prepare_workspace_from_locked_root(root, lock, clear_cache)
+    prepare_workspace_from_locked_root(root, lock, metadata, clear_cache)
+}
+
+fn sync_external_document_languages(
+    init: &mut WorkspaceInit,
+    session: &ExternalWorkspaceSession,
+) -> Result<(), String> {
+    let mut metadata_changed = false;
+    for entry in &session.entries {
+        metadata_changed |= init
+            .metadata
+            .set_document_language(entry.cache_relative_path.clone(), entry.language.clone());
+    }
+    if metadata_changed {
+        save_metadata(&init.root.native, &init.metadata).map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn prepare_workspace_from_locked_root(
     root: VaultRoot,
     lock: VaultInstanceLock,
+    metadata: VaultMetadata,
     clear_cache: bool,
 ) -> Result<WorkspaceInit, String> {
     if clear_cache {
@@ -293,6 +368,7 @@ fn prepare_workspace_from_locked_root(
         lock,
         session,
         decorations,
+        metadata,
         index_writer,
         search_worker,
         external_session: None,
@@ -300,11 +376,23 @@ fn prepare_workspace_from_locked_root(
     })
 }
 
-fn open_workspace(init: WorkspaceInit, settings: AppSettings, diagnostics: bool, cx: &mut App) {
+fn open_workspace(
+    mut init: WorkspaceInit,
+    mut settings: AppSettings,
+    diagnostics: bool,
+    cx: &mut App,
+) {
+    resolve_workspace_presentation(&mut init, &mut settings);
+    theme::commit_selection(cx, settings.theme.clone());
+
     let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
     let _ = cx.open_window(
-        window_options(bounds, size(px(900.0), px(620.0))),
+        main_window_options(bounds, size(px(900.0), px(620.0))),
         move |window, cx| {
+            window.on_window_should_close(cx, |window, _cx| {
+                persist_main_window_state(window);
+                true
+            });
             cx.new(|cx| {
                 WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx)
             })
@@ -313,11 +401,39 @@ fn open_workspace(init: WorkspaceInit, settings: AppSettings, diagnostics: bool,
     cx.activate(true);
 }
 
+/// Resolve the presentation snapshot that belongs to one vault before its root is installed.
+///
+/// This is intentionally shared by cold-open bootstrap and in-window vault switching. Keeping the
+/// resolution outside `WorkspaceWindow::new` means theme, fonts, sidebar visibility and focus-mode
+/// restoration are all decided before GPUI can paint the first frame for the destination vault.
+pub(crate) fn resolve_workspace_presentation(init: &mut WorkspaceInit, settings: &mut AppSettings) {
+    let managed_external = init.external_session.is_some();
+    if init.metadata.presentation.is_none() {
+        // Presentation is vault-owned. A vault without serialized presentation starts from the
+        // product defaults instead of inheriting the previously opened vault through app-global
+        // fallback settings. Managed external/system workspaces differ only in the default shell:
+        // their sidebar starts hidden, while a normal vault starts visible.
+        let mut presentation = VaultPresentationSettings::default();
+        presentation.sidebar_visible = !managed_external;
+        init.metadata.presentation = Some(presentation);
+        if let Err(error) = save_metadata(&init.root.native, &init.metadata) {
+            tracing::warn!(%error, "failed to initialize vault presentation metadata");
+        }
+    }
+    if let Some(presentation) = init.metadata.presentation.as_ref() {
+        presentation.apply_to_app_settings(settings);
+    }
+}
+
 fn open_landing_with_error(settings: AppSettings, diagnostics: bool, error: String, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
     let _ = cx.open_window(
-        window_options(bounds, size(px(900.0), px(580.0))),
+        main_window_options(bounds, size(px(900.0), px(580.0))),
         move |window, cx| {
+            window.on_window_should_close(cx, |window, _cx| {
+                persist_main_window_state(window);
+                true
+            });
             cx.new(|_| LandingWindow::with_error(settings, diagnostics, error, window))
         },
     );

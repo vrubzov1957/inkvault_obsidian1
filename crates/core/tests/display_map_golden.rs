@@ -1,8 +1,8 @@
 use inkvault_core::{
     Revision, SourceOffset,
     display_map::{
-        CodeBlockPart, TextStyleId, VisualRun, build_display_map, build_reading_display_map,
-        build_source_display_map,
+        CodeBlockPart, TextStyleId, VisualRun, build_display_map,
+        build_display_map_with_source_mode, build_reading_display_map,
     },
 };
 
@@ -18,22 +18,6 @@ fn hides_heading_and_strong_delimiters_off_active_line() {
             ..
         }
     )));
-}
-
-#[test]
-fn show_source_keeps_markdown_markers_visible_on_every_line() {
-    let source = "# Title\nThis is **bold** and [linked](target.md).\n```rust\nfn main() {}\n```\n";
-    let map = build_source_display_map(source, Revision(101));
-
-    assert_eq!(map.blocks[0].visible_text(), "# Title");
-    assert_eq!(
-        map.blocks[1].visible_text(),
-        "This is **bold** and [linked](target.md)."
-    );
-    assert_eq!(map.blocks[2].visible_text(), "```rust");
-    assert_eq!(map.blocks[3].visible_text(), "fn main() {}");
-    assert_eq!(map.blocks[4].visible_text(), "```");
-    assert!(map.blocks.iter().all(|block| block.raw_reveal));
 }
 
 #[test]
@@ -85,6 +69,19 @@ fn active_inline_markdown_reveals_markers_and_keeps_styles() {
             ..
         } if text == "guide" || text == "alias"
     )));
+}
+
+#[test]
+fn show_source_mode_keeps_markdown_markers_and_fences_visible_without_caret_focus() {
+    let source = "# **Title**\n```rust\nlet value = *literal*;\n```\n";
+    let map = build_display_map_with_source_mode(source, Revision(51), usize::MAX, None, true);
+
+    assert_eq!(map.blocks[0].visible_text(), "# **Title**");
+    assert_eq!(map.blocks[1].visible_text(), "```rust");
+    assert_eq!(map.blocks[2].visible_text(), "let value = *literal*;");
+    assert_eq!(map.blocks[3].visible_text(), "```");
+    assert_eq!(map.blocks[1].code_block, Some(CodeBlockPart::OpeningFence));
+    assert_eq!(map.blocks[3].code_block, Some(CodeBlockPart::ClosingFence));
 }
 
 #[test]

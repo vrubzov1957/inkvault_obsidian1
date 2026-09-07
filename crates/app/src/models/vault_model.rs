@@ -78,24 +78,103 @@ impl VaultModel {
     }
 
     pub fn replace_tree(&mut self, tree: VaultTreeSnapshot) {
+        // FileId values are scan-snapshot identities. A watcher reconciliation after a local
+        // rename may legitimately assign a fresh FileId to the same relative path; carrying the
+        // stale id in a tab/document makes the freshly renamed note look impossible to reopen.
+        // Remap every navigation/document identity by the old authoritative path before swapping
+        // snapshots. Relative paths remain the durable cross-reconcile identity.
+        let mut id_remap = self
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|old| {
+                tree.by_path(&old.relative_path)
+                    .map(|new| (old.id, new.id))
+                    .filter(|(old_id, new_id)| old_id != new_id)
+            })
+            .collect::<HashMap<_, _>>();
+        // `handle_external_deltas` intentionally rewrites a loaded document's path before this
+        // snapshot swap. That lets a local rename bridge old-id -> new-path -> new-id even though
+        // the old snapshot no longer has the renamed path.
+        for document in self.documents.values() {
+            if let Some(new) = tree.by_path(&document.relative_path)
+                && new.id != document.file_id
+            {
+                id_remap.insert(document.file_id, new.id);
+            }
+        }
+
+        for tab in &mut self.tabs {
+            tab.current_file = remapped_file_id(tab.current_file, &id_remap);
+            for file_id in &mut tab.back {
+                *file_id = remapped_file_id(*file_id, &id_remap);
+            }
+            for file_id in &mut tab.forward {
+                *file_id = remapped_file_id(*file_id, &id_remap);
+            }
+        }
+        if let Some(selected) = self.selected_node {
+            self.selected_node = Some(remapped_file_id(selected, &id_remap));
+        }
+        if !id_remap.is_empty() {
+            self.loading_files = self
+                .loading_files
+                .drain()
+                .map(|file_id| remapped_file_id(file_id, &id_remap))
+                .collect();
+            for document in self.documents.values_mut() {
+                document.file_id = remapped_file_id(document.file_id, &id_remap);
+            }
+            self.file_to_document = self
+                .documents
+                .iter()
+                .map(|(document_id, document)| (document.file_id, *document_id))
+                .collect();
+        }
+
         self.quick_open.replace_items(path_items(&tree));
         self.tree = tree;
         self.sync_active_document();
     }
 
-    /// Rebuild quick-open labels/search keys with workspace-owned virtual names while preserving
-    /// opaque vault-relative paths as navigation identity. Used by the managed Temporary vault.
-    pub fn apply_quick_open_display_names(
-        &mut self,
-        display_names: &HashMap<VaultRelativePath, String>,
-    ) {
-        let mut items = path_items(&self.tree);
-        for item in &mut items {
-            if let Some(display_name) = display_names.get(&item.relative_path) {
-                item.file_name = display_name.clone();
-                item.title = Some(display_name.clone());
+    /// Rebind one scan-local FileId while preserving tabs, loaded document ownership and the
+    /// current selection. Used by rename reconciliation before the replacement tree becomes the
+    /// active snapshot.
+    pub fn remap_file_identity(&mut self, from: FileId, to: FileId) {
+        if from == to {
+            return;
+        }
+        for tab in &mut self.tabs {
+            if tab.current_file == from {
+                tab.current_file = to;
+            }
+            for file_id in &mut tab.back {
+                if *file_id == from {
+                    *file_id = to;
+                }
+            }
+            for file_id in &mut tab.forward {
+                if *file_id == from {
+                    *file_id = to;
+                }
             }
         }
+        if self.selected_node == Some(from) {
+            self.selected_node = Some(to);
+        }
+        if self.loading_files.remove(&from) {
+            self.loading_files.insert(to);
+        }
+        if let Some(document_id) = self.file_to_document.remove(&from) {
+            if let Some(document) = self.documents.get_mut(&document_id) {
+                document.file_id = to;
+            }
+            self.file_to_document.insert(to, document_id);
+        }
+        self.sync_active_document();
+    }
+
+    pub fn replace_quick_open_items(&mut self, items: impl IntoIterator<Item = PathItem>) {
         self.quick_open.replace_items(items);
     }
 
@@ -336,6 +415,10 @@ impl VaultModel {
             .active_file()
             .and_then(|file_id| self.file_to_document.get(&file_id).copied());
     }
+}
+
+fn remapped_file_id(file_id: FileId, remap: &HashMap<FileId, FileId>) -> FileId {
+    remap.get(&file_id).copied().unwrap_or(file_id)
 }
 
 fn restore_tabs(

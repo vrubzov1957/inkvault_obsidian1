@@ -3861,7 +3861,7 @@ Target-host evidence after Iteration 21 showed editor scroll peaks still around 
 - The physical file-line gutter is continuous through fenced code. Code-local `1..N` belongs inside the code surface. Narrow windows reserve a larger minimum row clearance for the absolute outer gutter; the 83-column readable maximum remains authoritative and is never widened by chrome.
 - `DocumentTransform` remains one whole-document guest invocation returning bounded batch edits. Host preview generation must not truncate the source: the trusted edit-plan diff is built completely off the GPUI foreground thread with source/range sweeps linear in document size plus edit intersections, then virtualized for display. Guests should coalesce nearby micro-edits into bounded transport batches when semantics permit.
 - ADR-0006 remains authoritative: Pulley is still the default developer-preview engine. Algorithmic/host costs are optimized here, but Cranelift is not enabled silently; its exact signed/notarized macOS packaging/JIT gate remains open.
-- Settings persist the last visited section. Standalone Settings performs its own background installed-font refresh, and a virtualized selector opens by clicking the current font name while arrow cycling remains available. Reset controls restore repository defaults. New defaults are `PT Sans` for UI/tree/editor and `PT Mono` for fenced code; `Inter` and `JetBrains Mono` remain built-in alternatives. A compact OFL-licensed TTF pack for those four families is embedded and registered once through GPUI `TextSystem` before the first window, while system font discovery stays additive.
+- Settings persist the last visited section. Standalone Settings performs its own background installed-font refresh, and a virtualized selector opens by clicking the current font name while arrow cycling remains available. Reset controls restore repository defaults. New defaults are `PT Sans` for UI/tree/editor and `PT Mono` for fenced code; `Inter` and `JetBrains Mono` remain built-in alternatives. A compact OFL-licensed TTF pack for those four families is embedded and registered once through GPUI `TextSystem` before the first window, while system font discovery stays additive. This records the Iteration-22 state; ADR-0011 and §35.4 supersede only its default/bundled-family choice while preserving the same GPUI text-system and installed-font-discovery authority.
 - Soft-wrapped text preserves semantic paragraph indentation: list continuations align to projected list content and ordinary leading spaces/tabs become the continuation prefix. Transparent macOS titlebar drag ownership belongs only to intentionally blank regions, not parent containers that also contain interactive tabs/buttons. Short plugin command choosers size naturally; tree-row hover/selection chrome spans the full sidebar width.
 
 Bundled font bytes are application resources only: they never become vault data and do not authorize a second rasterizer, web-font stack or alternate text-layout authority.
@@ -3883,42 +3883,40 @@ Editing presentation is source-oriented: all textual rows, including Markdown he
 
 ---
 
-## 35.4. Iteration 24 integrated editor chrome, source/width controls and managed-name amendment
 
-This amendment supersedes only the presentation defaults called out in §§35.2–35.3; editor/source
-identity and dependency boundaries stay unchanged:
+## 35.4. Iteration 24 editor-shell, typography and managed-file presentation amendment
 
-- the virtual filename title remains UI-only, but it is materialized inside the first virtualized
-  editor row rather than as a fixed sibling above the list. It uses the editor font/column, scrolls
-  with source rows, and reuses the existing UTF-8-safe header rename control/caret. It therefore
-  looks like the first text line without entering Markdown bytes or `DisplayMap`;
-- Live Preview gains a persisted **Show source** switch. In editing mode it keeps Markdown syntax
-  markers/fences visible on every line while retaining semantic styling and exact source ranges.
-  Reading mode remains a distinct rendered projection;
-- the historical 83-column measure is now a persisted preference rather than an unconditional
-  maximum. Full-width mode uses the actual editor-list viewport after sidebar/minimap composition
-  and reserves row padding for the physical line-number gutter; no second scroll/layout authority is
-  introduced;
-- the activity/plugin rail and file tree are one sidebar surface. Hiding the tree hides the rail.
-  Normal vaults use the persisted preference (default visible); the managed Temporary workspace
-  starts each session hidden without overwriting that normal-vault preference;
-- new/reset typography defaults are `Inter` for UI/tree/editor and `JetBrains Mono` for fenced code.
-  Both variable families remain bundled. PT Mono is no longer an embedded asset and is available
-  only through platform font discovery/explicit legacy settings; PT Sans remains a bundled
-  compatibility choice. Settings schema 2 performs the old PT-default migration once so a later
-  explicit PT selection is not repeatedly rewritten. Editing-mode code/body rows continue to use
-  identical font-size/line-height metrics;
-- ADR-0002 governs navigation-flow state while `show_tabs` controls only presentation and is off by
-  default. Hidden tabs cannot create invisible new flows. One unified top command row owns
-  Back/Forward/Git plus reading, management and focus controls; an enabled tab strip sits below it.
-  ADR-0007 remains authoritative for transient focus state;
-- ADR-0010 governs Temporary-file identity. Search and result presentation use metadata
-  `display_name` while opaque paths remain internal navigation keys. The leading status dot may
-  become an explicit discard X that removes only the managed mirror + metadata, never the attached
-  external original.
+Iteration 24 refines presentation and search without replacing the editor, navigation-flow, save or managed-external-file authorities. ADR-0011, ADR-0012 and the Iteration-24 addendum to ADR-0010 are authoritative where they narrow older presentation defaults.
 
-These changes do not authorize Markdown-title/source conflation, opaque-path rewriting, a second
-search engine, or a second editor/layout model.
+- The virtual filename title remains UI-only and outside Markdown source, but it is materialized inside the first virtual editor row. It shares the same readable-column container as source rows, participates in `ListState` height/scroll ownership and uses shaped-text hit testing for ordinary-vault header rename. It must not create a second document/editor model or a source offset before byte zero.
+- Editor width is a persisted presentation choice: the existing measured 83-column cap remains the default, while full-width mode may consume the editor viewport remaining after row/gutter/minimap chrome. Both modes keep the same source offsets, wrapping authority and virtual list.
+- `show_markdown_source` is a projection presentation policy. When enabled, Markdown syntax markers remain visible even when the caret is elsewhere; Reading mode remains its separate rendered projection. Toggling source visibility must not mutate document bytes or navigation state.
+- File-tree visibility owns the complete left workspace sidebar, including the activity/plugin rail. The normal-vault preference defaults visible and remains persisted; the managed Temporary-files workspace starts hidden without overwriting that normal-vault preference.
+- ADR-0011 changes bundled/default typography to Inter Variable for UI/tree/editor and JetBrains Mono Variable for fenced code. PT Sans/PT Mono are system-optional only. Edit-mode heading/body/code font size and line-height equality from §35.3 remains mandatory; no separate code scale is introduced.
+- ADR-0012 keeps the navigation-flow model but makes its tab strip optional and hidden by default. The topmost command bar owns Back/Forward, Git, reading, document-menu and editor-focus controls; the redundant filename/breadcrumb toolbar is removed. Enabling tabs renders the strip directly below that command bar without changing loaded-document or flow identity.
+- In the managed Temporary-files workspace, metadata `display_name` is authoritative for filename search and search-result presentation. Opaque mirror paths remain internal identity/navigation keys and must not leak as the normal filename label when metadata exists.
+- The managed-file status affordance appears immediately before the display name. Hover may reveal a same-status-colored discard `×`. A synchronized mirror may use the existing re-observing safe-removal path; dirty/conflicting/unsourced mirrors require explicit second-step discard confirmation, and discard deletes only mirror content plus relationship metadata, never the attached external original.
+- The document command menu is host-rendered and may expose Reading mode, Show source, Find and Delete. Checkmarks describe persisted/current state; destructive behavior must route through the same ordinary-vault trash or managed-external safe/discard contracts rather than bypassing them.
+
+These refinements are presentation and compatibility policy. They do not authorize a second tab model, a second scroll authority, path-as-document-identity, or direct autosave writes to attached external originals.
+
+---
+
+## 35.5. Iteration 25 persistence, source-language and manual-order amendment
+
+Target-host testing of Iteration 24 exposed two concrete correctness bugs (destructive inline-title truncation plus stale scan-local `FileId` after rename) and a macOS path-spelling test assumption. Iteration 25 also changes state ownership. ADR-0013 and ADR-0014 are authoritative where they supersede older rules.
+
+- Inline filename editing is never a display truncation operation. The validated full stem enters the ordinary rename path. Watcher/full reconcile treats relative path as the durable bridge and remaps scan-local `FileId` values in tabs/history/loaded documents so a renamed note remains navigable after switching away and back.
+- Document/context menus must be clamped against the current GPUI window viewport. A top-right command trigger opens its menu inward; no popup may rely on a fixed right-side offset that can place content outside a narrow/restored window.
+- ADR-0013 supersedes ADR-0011: PT Sans/PT Mono are bundled defaults again, while Inter/JetBrains Mono remain embedded alternatives. App-settings schema migration rewrites only the exact Iteration-24 default quartet. Editor presets expose PT Sans + PT Mono and PT Mono + PT Mono. The edit-mode one-size/one-line-height invariant still applies.
+- Vault metadata schema 2 may persist only bounded vault-local presentation/organization state in addition to identity metadata: selected theme IDs/mode (not theme definitions), UI/tree/editor/code font families, UI/tree/editor sizes, sidebar visibility, optional focused-editor path, per-note source language and manual tree rank order. If no presentation snapshot exists, the vault starts from product defaults rather than inheriting another vault's presentation; normal vaults default sidebar-visible and the managed Temporary-files vault defaults sidebar-hidden. These values are resolved before the destination workspace's first paint, including in-window vault switches.
+- ADR-0007's runtime focus mechanism remains separate from OS fullscreen, but ADR-0014 supersedes its prohibition on persistence for the Editor restore intent. Only the focused relative path is durable. Missing paths invalidate the restore instead of focusing an unrelated tab.
+- The managed Temporary-files relationship manifest is schema 3 and preserves each external source's language independently from the opaque `.md` mirror extension. Unknown/no extension defaults to Markdown; explicit plain-text extensions use a source-preserving no-syntax projection; known programming/data/markup extensions use a canonical code language and the existing code-font/visible-row syntax presentation. Document bytes and undo/source offsets do not change.
+- Manual tree sorting is presentation only. Same-parent drag establishes a durable rank order; filesystem hierarchy stays authoritative and cross-parent relocation continues to use Move. New created items enter after the active sibling when possible, and rank/language/focus metadata follow path rename/move/delete rewrites.
+- Real native window fullscreen plus restore bounds are installation-local state in the app system-data SQLite database, not vault/session metadata. They are read before main-window construction so native fullscreen restores without a windowed first-frame flash. Auxiliary windows do not own this state.
+- macOS external-source canonicalization remains a production invariant. Tests comparing temporary paths must compare canonical spellings (`/private/var/...` versus `/var/...`) instead of weakening source identity.
+
+These additions do not authorize theme definitions inside vaults, a second code editor, filesystem mutation for sorting, or native-window state in vault metadata.
 
 ---
 

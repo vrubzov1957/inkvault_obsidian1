@@ -1,3 +1,71 @@
+# Iteration 25 verification
+
+Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`, accepted ADRs through ADR-0014, and the Iteration 25 research note `docs/architecture/inkvault-iteration-25-state-language-tree-research.md`. Baseline is the saved Iteration 24 current.
+
+Iteration 25 is **PARTIAL** until this exact artifact is compiled and exercised on the macOS GPUI target. The artifact environment is Debian Linux and has no `cargo`, `rustc`, `rustfmt`, `rustup`, `just`, or native macOS window runtime.
+
+## Iteration 24 field evidence consumed by this iteration
+
+The supplied macOS test log reports 118/118 application tests passing. Core reported 33/35: both failures compared the same canonical temporary file through the two macOS spellings `/var/folders/...` and `/private/var/folders/...`. Iteration 25 canonicalizes the expected temporary path in those two tests instead of changing production identity semantics. The same log reports one dead-code warning for `WorkspaceBlockFocus::is_active`; Iteration 25 now uses that API in the editor-focus UI path. Cargo also reported future-incompatibility notices for transitive `block 0.1.6` and `proc-macro-error2 2.0.1`; those are verification debt, not silently upgraded in this UI/state iteration.
+
+## Sandbox/source verification
+
+```bash
+bash scripts/source-audit.sh
+# Iteration 25: PASS=454 FAIL=1
+# Iteration 24 exact baseline rerun: PASS=445 FAIL=1
+# The one failure in both artifacts is the same inherited Iteration-23 release-workflow assertion
+# about explicit macOS packager config/manual cross-platform workflow dispatch.
+
+bash -n scripts/source-audit.sh
+python3 -m py_compile scripts/package_portable.py
+```
+
+`Cargo.lock` changes only by adding the already-locked workspace `rusqlite 0.40.2` package as a direct dependency of `inkvault-core`; no package version resolution changed. That direct edge is required by the new system-only main-window state database.
+
+## Required first native pass
+
+```bash
+rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
+rustup default 1.98.0
+
+just check
+just build-release
+just dev /absolute/path/to/disposable-vault
+```
+
+Equivalent native gates are:
+
+```bash
+bash ./scripts/source-audit.sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo deny check
+cargo build --workspace --release --locked
+```
+
+After the test run, inspect the transitive warning details without changing dependency pins blindly:
+
+```bash
+cargo report future-incompatibilities --id 1
+```
+
+## Interactive Iteration 25 smoke on macOS
+
+1. In a normal vault, rename a note from the inline Obsidian-style title to a name longer than 32 characters and repeat with Cyrillic/emoji. Click the beginning/middle/end to place the caret, press Enter or click away, switch to another note and back. The full stem must survive and the renamed note must reopen normally.
+2. Open the top-right `…` document menu near the right/top edge and after shrinking the window to its minimum size. The complete popup must remain inside the live viewport.
+3. Confirm a fresh vault uses PT Sans for prose/UI/tree and PT Mono for fenced/whole-document code. In Settings → Editor fonts, apply **Default** (PT Sans + PT Mono), then **Code-like** (PT Mono + PT Mono). Body/code must use one nominal editor size/line-height in edit mode rather than a larger monospace scale.
+4. Put the real macOS window in native fullscreen, quit normally, and reopen InkVault. The first main window must be created fullscreen immediately. Exit fullscreen, quit, reopen, and confirm it no longer forces fullscreen.
+5. Open external `.py`, `.txt`, and unknown/no-extension files. `.py` must use whole-document code font/syntax, `.txt` must remain literal plain text with no Markdown hiding, and unknown/no-extension input defaults to Markdown. Save As to a different extension and verify the stored language follows the new original path.
+6. Open a never-before-configured normal vault and the managed Temporary/system vault. The normal vault starts with sidebar visible; Temporary starts hidden. Change theme, fonts/sizes, sidebar visibility and editor-focus mode, close/switch away, then reopen: the destination vault must paint its own stored presentation on the first frame without inheriting/flashing the previous vault. If focused-editor mode was stored, it must restore the recorded file; deleting that file must clear the stale focus restore safely.
+7. Drag a file/folder above and below siblings. The first successful sibling drop must switch the tree to **Manual** and survive restart. Create a new note while Manual is active: it should appear immediately below the active sibling in that parent. Rename/move/delete ranked items and verify ordering metadata follows or removes their paths.
+8. Re-run the supplied Iteration 24 regression commands and confirm the two macOS canonical-path tests and the `WorkspaceBlockFocus::is_active` warning are gone.
+
+The exact implementation inventory, sandbox checks, limitations and artifact commands are recorded in `docs/iteration_reports/inkvault-iteration-25-report.md`.
+
+---
+
 # Iteration 16 verification
 
 Architecture authority: `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`, accepted ADRs through ADR-0006, and `docs/architecture/inkvault-plugins-markdown-cleanup-supplement-v2.md` for the plugin-specific research boundary. Baseline is the saved Iteration 15 current.

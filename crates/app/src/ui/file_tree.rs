@@ -1,5 +1,5 @@
 use inkvault_core::{
-    FileId,
+    FileId, VaultRelativePath,
     session::TreeSortMode,
     vault::{VaultNode, VaultNodeKind, VaultTreeSnapshot},
 };
@@ -21,6 +21,76 @@ pub fn visible_rows(
     expanded: &HashSet<String>,
     sort_mode: TreeSortMode,
 ) -> Vec<VisibleTreeRow> {
+    visible_rows_with_manual_order(tree, expanded, sort_mode, &[])
+}
+
+/// Project visible tree rows while honoring a vault-owned manual sibling order.
+///
+/// Manual order is stored as one flat relative-path sequence. Sibling groups consult the same
+/// rank map, so directory hierarchy remains authoritative while drag sorting never mutates disk
+/// paths. Paths absent from the stored sequence sort after ranked siblings using the deterministic
+/// default comparator until the workspace inserts them into the manual order.
+#[must_use]
+pub fn visible_rows_with_manual_order(
+    tree: &VaultTreeSnapshot,
+    expanded: &HashSet<String>,
+    sort_mode: TreeSortMode,
+    manual_order: &[VaultRelativePath],
+) -> Vec<VisibleTreeRow> {
+    let children_by_parent = sorted_children(tree, sort_mode, manual_order);
+    let mut rows = Vec::new();
+    append_children(&children_by_parent, None, 0, expanded, &mut rows);
+    rows
+}
+
+/// Stable full-tree order used to seed Manual mode before the first drag. Unlike `visible_rows`,
+/// this includes descendants of collapsed folders so later expansion does not reshuffle items.
+#[must_use]
+pub fn ordered_paths(
+    tree: &VaultTreeSnapshot,
+    sort_mode: TreeSortMode,
+    manual_order: &[VaultRelativePath],
+) -> Vec<VaultRelativePath> {
+    let children_by_parent = sorted_children(tree, sort_mode, manual_order);
+    let mut paths = Vec::with_capacity(tree.nodes.len());
+    append_all_paths(&children_by_parent, None, &mut paths);
+    paths
+}
+
+/// Move one already-ranked path immediately before another path.
+///
+/// Drag targets represent a visible insertion position, not a direction-dependent swap. Adjust
+/// the target index after removing a source that was originally above it so dragging upward and
+/// downward has the same semantics.
+pub fn move_manual_path_before(
+    order: &mut Vec<VaultRelativePath>,
+    source: &VaultRelativePath,
+    target: &VaultRelativePath,
+) -> bool {
+    if source == target {
+        return false;
+    }
+    let Some(source_index) = order.iter().position(|path| path == source) else {
+        return false;
+    };
+    let Some(target_index) = order.iter().position(|path| path == target) else {
+        return false;
+    };
+    let moved = order.remove(source_index);
+    let insert_at = if source_index < target_index {
+        target_index.saturating_sub(1)
+    } else {
+        target_index
+    };
+    order.insert(insert_at.min(order.len()), moved);
+    true
+}
+
+fn sorted_children<'a>(
+    tree: &'a VaultTreeSnapshot,
+    sort_mode: TreeSortMode,
+    manual_order: &[VaultRelativePath],
+) -> HashMap<Option<FileId>, Vec<&'a VaultNode>> {
     // Build sibling groups once. The old recursive implementation rescanned the complete vault
     // snapshot for every expanded directory, turning a root re-render during editor scrolling into
     // O(nodes * expanded-directories) work. Grouping once keeps the projection O(nodes) plus the
@@ -32,13 +102,15 @@ pub fn visible_rows(
             .or_default()
             .push(node);
     }
+    let manual_rank = manual_order
+        .iter()
+        .enumerate()
+        .map(|(rank, path)| (path.0.as_str(), rank))
+        .collect::<HashMap<_, _>>();
     for children in children_by_parent.values_mut() {
-        children.sort_by(|a, b| compare_nodes(a, b, sort_mode));
+        children.sort_by(|a, b| compare_nodes(a, b, sort_mode, &manual_rank));
     }
-
-    let mut rows = Vec::new();
-    append_children(&children_by_parent, None, 0, expanded, &mut rows);
-    rows
+    children_by_parent
 }
 
 fn append_children(
@@ -66,14 +138,28 @@ fn append_children(
     }
 }
 
-fn compare_nodes(a: &VaultNode, b: &VaultNode, sort_mode: TreeSortMode) -> Ordering {
-    let a_folder = matches!(&a.kind, VaultNodeKind::Folder);
-    let b_folder = matches!(&b.kind, VaultNodeKind::Folder);
-    let folder_order = b_folder.cmp(&a_folder);
-    if folder_order != Ordering::Equal {
-        return folder_order;
+fn append_all_paths(
+    children_by_parent: &HashMap<Option<FileId>, Vec<&VaultNode>>,
+    parent: Option<FileId>,
+    paths: &mut Vec<VaultRelativePath>,
+) {
+    let Some(children) = children_by_parent.get(&parent) else {
+        return;
+    };
+    for node in children {
+        paths.push(node.relative_path.clone());
+        if matches!(&node.kind, VaultNodeKind::Folder) {
+            append_all_paths(children_by_parent, Some(node.id), paths);
+        }
     }
+}
 
+fn compare_nodes(
+    a: &VaultNode,
+    b: &VaultNode,
+    sort_mode: TreeSortMode,
+    manual_rank: &HashMap<&str, usize>,
+) -> Ordering {
     let name_ascending = || {
         a.name
             .to_lowercase()
@@ -81,19 +167,54 @@ fn compare_nodes(a: &VaultNode, b: &VaultNode, sort_mode: TreeSortMode) -> Order
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.relative_path.0.cmp(&b.relative_path.0))
     };
+    let default_with_folders_first = || {
+        let a_folder = matches!(&a.kind, VaultNodeKind::Folder);
+        let b_folder = matches!(&b.kind, VaultNodeKind::Folder);
+        b_folder.cmp(&a_folder).then_with(name_ascending)
+    };
 
     match sort_mode {
-        TreeSortMode::NameAscending => name_ascending(),
-        TreeSortMode::NameDescending => name_ascending().reverse(),
-        TreeSortMode::ModifiedNewest => b.modified.cmp(&a.modified).then_with(name_ascending),
-        TreeSortMode::ModifiedOldest => a.modified.cmp(&b.modified).then_with(name_ascending),
+        TreeSortMode::Manual => manual_rank
+            .get(a.relative_path.0.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+            .cmp(
+                &manual_rank
+                    .get(b.relative_path.0.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            )
+            .then_with(default_with_folders_first),
+        TreeSortMode::NameAscending => default_with_folders_first(),
+        TreeSortMode::NameDescending => {
+            let a_folder = matches!(&a.kind, VaultNodeKind::Folder);
+            let b_folder = matches!(&b.kind, VaultNodeKind::Folder);
+            b_folder
+                .cmp(&a_folder)
+                .then_with(|| name_ascending().reverse())
+        }
+        TreeSortMode::ModifiedNewest => {
+            let a_folder = matches!(&a.kind, VaultNodeKind::Folder);
+            let b_folder = matches!(&b.kind, VaultNodeKind::Folder);
+            b_folder
+                .cmp(&a_folder)
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(name_ascending)
+        }
+        TreeSortMode::ModifiedOldest => {
+            let a_folder = matches!(&a.kind, VaultNodeKind::Folder);
+            let b_folder = matches!(&b.kind, VaultNodeKind::Folder);
+            b_folder
+                .cmp(&a_folder)
+                .then_with(|| a.modified.cmp(&b.modified))
+                .then_with(name_ascending)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inkvault_core::VaultRelativePath;
     use std::{sync::Arc, time::SystemTime};
 
     fn node(id: u64, name: &str, folder: bool, modified: Option<SystemTime>) -> VaultNode {
@@ -169,5 +290,52 @@ mod tests {
                 ("folder/zeta.md", 1, false),
             ]
         );
+    }
+
+    #[test]
+    fn manual_order_can_put_files_before_folders_without_changing_hierarchy() {
+        let tree = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from([
+                node(1, "a-folder", true, None),
+                node(2, "a.md", false, None),
+                node(3, "b.md", false, None),
+            ]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        };
+        let manual = [
+            VaultRelativePath("b.md".into()),
+            VaultRelativePath("a-folder".into()),
+            VaultRelativePath("a.md".into()),
+        ];
+        let rows =
+            visible_rows_with_manual_order(&tree, &HashSet::new(), TreeSortMode::Manual, &manual);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b.md", "a-folder", "a.md"]
+        );
+        assert_eq!(
+            ordered_paths(&tree, TreeSortMode::Manual, &manual),
+            manual.to_vec()
+        );
+    }
+
+    #[test]
+    fn manual_drop_position_is_direction_independent() {
+        let a = VaultRelativePath("a.md".into());
+        let b = VaultRelativePath("b.md".into());
+        let c = VaultRelativePath("c.md".into());
+        let d = VaultRelativePath("d.md".into());
+
+        let mut down = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+        assert!(move_manual_path_before(&mut down, &b, &d));
+        assert_eq!(down, vec![a.clone(), c.clone(), b.clone(), d.clone()]);
+
+        let mut up = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+        assert!(move_manual_path_before(&mut up, &d, &b));
+        assert_eq!(up, vec![a, d, b, c]);
     }
 }

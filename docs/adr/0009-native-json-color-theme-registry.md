@@ -58,3 +58,11 @@ The previous dark InkVault palette is preserved exactly as the emergency fallbac
 - Invalid schema/color data is rejected without removing fallback themes.
 - Missing selected names resolve to the matching built-in appearance.
 - Native compile/test/clippy must be run on the pinned Rust 1.98.0 toolchain before release.
+
+## Iteration 25 vault-selection ownership amendment
+
+ADR-0014 keeps this ADR's theme **definitions**, validation and `GlobalTheme` runtime registry
+application-owned, but moves the committed theme **selection** for an opened workspace into that
+vault's presentation snapshot. `AppSettings.theme` remains the compatibility/new-vault fallback and
+landing-window selection; bootstrap resolves the vault selection before the workspace's first paint.
+No theme JSON/CSS definition is copied into `.inkvault`.

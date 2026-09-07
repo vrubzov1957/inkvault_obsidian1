@@ -59,7 +59,7 @@ Files opened outside normal vaults use one app-managed persistent **Temporary fi
 - External text decoding is UTF-8 only; UTF-16/legacy encodings need an explicit future codec policy.
 - External-file changes are guaranteed to be detected at explicit export/re-open, but there is no separate live watcher for arbitrary external paths in this slice.
 - Mirror filenames are intentionally opaque and identity-managed; users organize them by folders and content-derived/original display names, not by renaming UUID files.
-- System file association and hover-X remain gated on native GPUI interaction verification; the core data-safety rules are already authoritative.
+- System file association remains gated on native GPUI open-event interaction verification. The Iteration-24 hover-X discard UI is implemented under the safe-removal/explicit-discard contract below.
 
 ## Validation
 
@@ -74,22 +74,24 @@ Files opened outside normal vaults use one app-managed persistent **Temporary fi
 - NUL/binary, non-UTF-8 and >64 MiB inputs are rejected before import/export.
 - Native Rust tests/clippy must pass on target hosts. Before enabling system file associations, repeated Finder/Explorer/desktop open events must also pass a target-host callback/lock smoke test.
 
-## Iteration 24 presentation/search/discard amendment
+## Iteration 24 presentation/search/discard addendum
 
-Temporary-files presentation must not leak the opaque mirror filename. Quick Open uses the metadata
-`display_name` as its match key, initial/incremental FTS indexing writes that display name into the
-indexed file-name/title fields, and search/recent result chrome maps the internal relative path back
-to the metadata name. `VaultRelativePath` remains the internal identity and is still stored in the
-index solely as the navigation key.
+Iteration 24 lifts the previously deferred hover-X interaction while preserving this ADR's data-safety boundary:
 
-The tree status control moves to the leading edge of each managed file name. Gray/green/red retain
-the status meanings above; hover turns the colored dot into a same-colored X. Clicking it invokes a
-new **explicit discard** transaction: the managed Markdown mirror and its metadata entry are
-removed, while an attached external original is never touched. This destructive action is
-deliberately separate from `remove_external_entry_if_safe`, which keeps the synchronized-only
-history-cleanup rule. The core discard stages the mirror under `.inkvault` before committing
-metadata so an ordinary metadata-write failure can roll back without losing the only durable copy.
+- `display_name` in managed external metadata is authoritative for normal filename presentation and filename-search surfaces. Opaque mirror paths remain identity/navigation keys only; FTS indexes the metadata display name and content-result UI labels hits with that display name rather than exposing the mirror UUID.
+- The tree status indicator moves immediately before the display name. Its resting presentation is a status-colored dot; hover reveals a same-status-colored `×` affordance.
+- Clicking `×` on a synchronized entry uses the existing re-observing safe-removal path. Dirty/conflicting/unsourced entries require a second explicit click within a short confirmation window before InkVault invokes the discard path.
+- Explicit discard removes only the managed Markdown mirror plus its relationship metadata. It never deletes the attached external original. This second-step confirmation is required because an unsourced mirror can still be the user's only durable copy.
+- The Temporary-files workspace starts with the whole left sidebar hidden as a presentation default, without overwriting the user's normal-vault sidebar preference.
 
-Temporary workspaces also start each session with the combined activity-rail/file-tree sidebar
-hidden without changing the user's persisted normal-vault sidebar preference. Ordinary vaults keep
-the persisted preference and default to visible.
+This addendum implements the previously gated hover-X presentation but does not weaken the rule that no dirty/unsourced durable mirror is removed as ordinary history by a single click.
+
+## Iteration 25 source-language addendum
+
+ADR-0014 advances the managed relationship manifest to schema 3. Each entry now persists a
+`DocumentLanguage` derived from the attached external source extension, and bootstrap mirrors that
+value into vault document metadata. This is required because the stable managed cache filename is
+intentionally opaque and ends in `.md`; that physical cache suffix is no longer allowed to imply
+Markdown rendering. Schema-1/schema-2 sessions migrate without changing mirror bytes or external
+identity. Unknown/no source extension falls back to Markdown; explicit plain-text extensions disable
+Markdown/syntax presentation; recognized code/data/markup extensions keep a canonical language id.

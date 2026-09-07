@@ -20,12 +20,12 @@ pub const MINIMAP_WIDTH_MIN: f32 = 40.0;
 pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
-const APP_SETTINGS_SCHEMA: u32 = 2;
 
-pub const DEFAULT_UI_FONT_FAMILY: &str = "Inter";
-pub const DEFAULT_TREE_FONT_FAMILY: &str = "Inter";
-pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "Inter";
-pub const DEFAULT_CODE_FONT_FAMILY: &str = "JetBrains Mono";
+pub const APP_SETTINGS_SCHEMA: u32 = 3;
+pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
+pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
+pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
+pub const DEFAULT_CODE_FONT_FAMILY: &str = "PT Mono";
 pub const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
 pub const DEFAULT_TREE_FONT_SIZE: f32 = 13.5;
 pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 16.0;
@@ -163,20 +163,17 @@ pub struct AppSettings {
     pub sidebar_width: f32,
     pub sidebar_visible: bool,
     pub show_status_bar: bool,
-    /// Keep browser-like navigation tabs visible. Disabled by default for the simpler note-first
-    /// workspace; navigation history remains available through Back/Forward either way.
-    pub show_tabs: bool,
     /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
     pub reading_mode: bool,
-    /// Always expose Markdown source markers (`#`, `*`, fences, and inline delimiters) in Live
-    /// Preview instead of revealing them only around the caret.
-    pub show_markdown_source: bool,
-    /// Constrain editor content to the handbook's 83-column readable measure. When disabled the
-    /// editor fills the available viewport after gutter/minimap/sidebar geometry is reserved.
-    pub limit_editor_width: bool,
     pub minimap_mode: MinimapMode,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
+    /// Keep the editor content centered at the readable-column cap instead of filling the viewport.
+    pub limit_editor_width: bool,
+    /// Keep Markdown syntax markers visible even when the caret is elsewhere.
+    pub show_markdown_source: bool,
+    /// Show the navigation-flow tab strip below the workspace command bar.
+    pub show_tabs: bool,
     pub minimap_width: f32,
     pub minimap_max_columns: usize,
     /// Last settings category visited in either settings surface.
@@ -201,12 +198,12 @@ impl Default for AppSettings {
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_visible: true,
             show_status_bar: true,
-            show_tabs: false,
             reading_mode: false,
-            show_markdown_source: false,
-            limit_editor_width: true,
             minimap_mode: MinimapMode::Off,
             show_line_numbers: false,
+            limit_editor_width: true,
+            show_markdown_source: false,
+            show_tabs: false,
             minimap_width: MINIMAP_DEFAULT_WIDTH,
             minimap_max_columns: 96,
             last_settings_section: SettingsSectionPreference::General,
@@ -218,16 +215,15 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn normalize(&mut self) {
-        // Schema 1 serialized the old PT family defaults explicitly, so changing `Default` alone
-        // would strand existing installs on those values. Migrate the exact old-default tuple once
-        // while advancing the settings schema. Schema-2 users may deliberately choose the same PT
-        // tuple later; normalize must preserve that choice so system-installed PT Mono/PT Sans
-        // remain valid selectable families.
         if self.schema < APP_SETTINGS_SCHEMA {
-            if self.ui_font_family.eq_ignore_ascii_case("PT Sans")
-                && self.tree_font_family.eq_ignore_ascii_case("PT Sans")
-                && self.editor_font_family.eq_ignore_ascii_case("PT Sans")
-                && self.code_font_family.eq_ignore_ascii_case("PT Mono")
+            // Iteration 25 restores the bundled PT defaults. Schema 2 wrote the Iteration-24
+            // Inter/JetBrains defaults explicitly, so migrate only that exact default quartet.
+            // Any custom family selection survives the schema bump unchanged.
+            if self.schema == 2
+                && self.ui_font_family == "Inter"
+                && self.tree_font_family == "Inter"
+                && self.editor_font_family == "Inter"
+                && self.code_font_family == "JetBrains Mono"
             {
                 self.ui_font_family = DEFAULT_UI_FONT_FAMILY.into();
                 self.tree_font_family = DEFAULT_TREE_FONT_FAMILY.into();
@@ -300,6 +296,7 @@ pub enum TreeSortMode {
     NameDescending,
     ModifiedNewest,
     ModifiedOldest,
+    Manual,
 }
 
 impl TreeSortMode {
@@ -309,7 +306,7 @@ impl TreeSortMode {
             Self::NameAscending => Self::NameDescending,
             Self::NameDescending => Self::ModifiedNewest,
             Self::ModifiedNewest => Self::ModifiedOldest,
-            Self::ModifiedOldest => Self::NameAscending,
+            Self::ModifiedOldest | Self::Manual => Self::NameAscending,
         }
     }
 
@@ -320,6 +317,7 @@ impl TreeSortMode {
             Self::NameDescending => "Name Z-A",
             Self::ModifiedNewest => "Modified newest",
             Self::ModifiedOldest => "Modified oldest",
+            Self::Manual => "Manual",
         }
     }
 }
@@ -513,6 +511,96 @@ fn rewrite_path(path: &mut VaultRelativePath, from: &VaultRelativePath, to: &Vau
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MainWindowState {
+    pub fullscreen: bool,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+fn window_state_db_path() -> Option<PathBuf> {
+    ProjectDirs::from("io", "inkvault", "InkVault")
+        .map(|dirs| dirs.data_local_dir().join("system-state.sqlite"))
+}
+
+#[must_use]
+pub fn load_main_window_state() -> Option<MainWindowState> {
+    let path = window_state_db_path()?;
+    let connection = rusqlite::Connection::open(path).ok()?;
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS main_window_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                fullscreen INTEGER NOT NULL,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL
+            );",
+        )
+        .ok()?;
+    connection
+        .query_row(
+            "SELECT fullscreen, x, y, width, height FROM main_window_state WHERE id = 1",
+            [],
+            |row| {
+                Ok(MainWindowState {
+                    fullscreen: row.get::<_, i64>(0)? != 0,
+                    x: row.get::<_, f64>(1)? as f32,
+                    y: row.get::<_, f64>(2)? as f32,
+                    width: row.get::<_, f64>(3)? as f32,
+                    height: row.get::<_, f64>(4)? as f32,
+                })
+            },
+        )
+        .ok()
+        .filter(|state| state.width >= 320.0 && state.height >= 240.0)
+}
+
+pub fn save_main_window_state(state: MainWindowState) -> Result<(), String> {
+    let Some(path) = window_state_db_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let connection = rusqlite::Connection::open(&path).map_err(|error| error.to_string())?;
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS main_window_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                fullscreen INTEGER NOT NULL,
+                x REAL NOT NULL,
+                y REAL NOT NULL,
+                width REAL NOT NULL,
+                height REAL NOT NULL
+            );",
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "INSERT INTO main_window_state (id, fullscreen, x, y, width, height)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                 fullscreen = excluded.fullscreen,
+                 x = excluded.x,
+                 y = excluded.y,
+                 width = excluded.width,
+                 height = excluded.height",
+            rusqlite::params![
+                if state.fullscreen { 1_i64 } else { 0_i64 },
+                f64::from(state.x),
+                f64::from(state.y),
+                f64::from(state.width),
+                f64::from(state.height),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub fn config_dir() -> Option<PathBuf> {
     ProjectDirs::from("io", "inkvault", "InkVault").map(|dirs| dirs.config_dir().to_path_buf())
 }
@@ -632,7 +720,6 @@ mod tests {
         let settings: AppSettings = serde_json::from_slice(legacy).expect("legacy settings parse");
         assert!(settings.sidebar_visible);
         assert!(settings.show_status_bar);
-        assert!(!settings.show_tabs);
         assert!(settings.recent_vaults.is_empty());
         assert_eq!(settings.ui_font_family, DEFAULT_UI_FONT_FAMILY);
         assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
@@ -642,10 +729,11 @@ mod tests {
         assert_eq!(settings.tree_font_size, 13.5);
         assert_eq!(settings.ui_zoom, 1.0);
         assert!(!settings.reading_mode);
-        assert!(!settings.show_markdown_source);
-        assert!(settings.limit_editor_width);
         assert_eq!(settings.minimap_mode, MinimapMode::Off);
         assert!(!settings.show_line_numbers);
+        assert!(settings.limit_editor_width);
+        assert!(!settings.show_markdown_source);
+        assert!(!settings.show_tabs);
         assert_eq!(settings.minimap_width, MINIMAP_DEFAULT_WIDTH);
         assert_eq!(settings.minimap_max_columns, 96);
         assert_eq!(settings.theme.mode, ThemeModePreference::Dark);
@@ -703,6 +791,36 @@ mod tests {
     }
 
     #[test]
+    fn schema_two_iteration24_defaults_migrate_to_pt_without_overwriting_custom_fonts() {
+        let mut old_default = AppSettings {
+            schema: 2,
+            ui_font_family: "Inter".into(),
+            tree_font_family: "Inter".into(),
+            editor_font_family: "Inter".into(),
+            code_font_family: "JetBrains Mono".into(),
+            ..AppSettings::default()
+        };
+        old_default.normalize();
+        assert_eq!(old_default.schema, APP_SETTINGS_SCHEMA);
+        assert_eq!(old_default.ui_font_family, "PT Sans");
+        assert_eq!(old_default.tree_font_family, "PT Sans");
+        assert_eq!(old_default.editor_font_family, "PT Sans");
+        assert_eq!(old_default.code_font_family, "PT Mono");
+
+        let mut custom = AppSettings {
+            schema: 2,
+            ui_font_family: "Inter".into(),
+            tree_font_family: "Inter".into(),
+            editor_font_family: "Menlo".into(),
+            code_font_family: "JetBrains Mono".into(),
+            ..AppSettings::default()
+        };
+        custom.normalize();
+        assert_eq!(custom.editor_font_family, "Menlo");
+        assert_eq!(custom.ui_font_family, "Inter");
+    }
+
+    #[test]
     fn app_settings_normalize_sidebar_and_font_ranges() {
         let mut settings = AppSettings {
             sidebar_width: 900.0,
@@ -730,41 +848,6 @@ mod tests {
         assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
         assert_eq!(settings.editor_font_family, DEFAULT_EDITOR_FONT_FAMILY);
         assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
-    }
-
-    #[test]
-    fn exact_legacy_pt_font_defaults_migrate_once_to_the_bundled_inter_pack() {
-        let mut settings = AppSettings {
-            schema: 1,
-            ui_font_family: "PT Sans".into(),
-            tree_font_family: "PT Sans".into(),
-            editor_font_family: "PT Sans".into(),
-            code_font_family: "PT Mono".into(),
-            ..AppSettings::default()
-        };
-        settings.normalize();
-        assert_eq!(settings.schema, APP_SETTINGS_SCHEMA);
-        assert_eq!(settings.ui_font_family, "Inter");
-        assert_eq!(settings.tree_font_family, "Inter");
-        assert_eq!(settings.editor_font_family, "Inter");
-        assert_eq!(settings.code_font_family, "JetBrains Mono");
-    }
-
-    #[test]
-    fn current_schema_preserves_an_explicit_pt_family_choice() {
-        let mut settings = AppSettings {
-            ui_font_family: "PT Sans".into(),
-            tree_font_family: "PT Sans".into(),
-            editor_font_family: "PT Sans".into(),
-            code_font_family: "PT Mono".into(),
-            ..AppSettings::default()
-        };
-        settings.normalize();
-        assert_eq!(settings.schema, APP_SETTINGS_SCHEMA);
-        assert_eq!(settings.ui_font_family, "PT Sans");
-        assert_eq!(settings.tree_font_family, "PT Sans");
-        assert_eq!(settings.editor_font_family, "PT Sans");
-        assert_eq!(settings.code_font_family, "PT Mono");
     }
 
     #[test]

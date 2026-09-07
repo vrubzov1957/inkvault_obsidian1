@@ -13,3 +13,7 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0008: Vault UI decorations live outside the vault](0008-vault-ui-decorations-live-outside-the-vault.md)
 - [ADR-0009: App-owned native JSON color theme registry](0009-native-json-color-theme-registry.md)
 - [ADR-0010: Managed external-file workspace for system-opened text files](0010-managed-external-file-workspace.md)
+- [ADR-0011: Inter/JetBrains Mono are bundled defaults; PT families are system-optional](0011-default-inter-jetbrains-system-optional-pt.md)
+- [ADR-0012: Top command bar with optional navigation-flow tab strip](0012-top-command-bar-optional-tab-strip.md)
+- [ADR-0013: Restore bundled PT defaults and keep Inter/JetBrains as built-in alternatives](0013-restore-bundled-pt-defaults-and-editor-presets.md)
+- [ADR-0014: Vault-local presentation/language/order; OS window state remains system-local](0014-vault-local-presentation-language-order-and-system-window-state.md)

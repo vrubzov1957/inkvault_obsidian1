@@ -34,18 +34,15 @@ pub fn build_display_map_with_cursor(
     reveal_line: usize,
     reveal_cursor: Option<SourceOffset>,
 ) -> DisplayMap {
-    build_editing_display_map(source, revision, reveal_line, reveal_cursor, false)
+    build_display_map_with_source_mode(source, revision, reveal_line, reveal_cursor, false)
 }
 
-/// Build Live Preview while preserving every Markdown source marker. This keeps the normal style
-/// runs/source mapping, but disables presentation hiding so `#`, emphasis/link delimiters and
-/// fenced-code markers remain visible even when the caret is elsewhere.
+/// Build the editing projection, optionally preserving all Markdown source markers.
+///
+/// `show_source` is a presentation policy only: source offsets and visual block identity stay
+/// unchanged, so toggling it does not mutate the document or navigation state.
 #[must_use]
-pub fn build_source_display_map(source: &str, revision: Revision) -> DisplayMap {
-    build_editing_display_map(source, revision, usize::MAX, None, true)
-}
-
-fn build_editing_display_map(
+pub fn build_display_map_with_source_mode(
     source: &str,
     revision: Revision,
     reveal_line: usize,
@@ -88,6 +85,61 @@ fn build_editing_display_map(
     DisplayMap {
         revision,
         reveal_line,
+        source_line_count,
+        blocks,
+    }
+}
+
+/// Build an exact source projection for plain-text and programming-language documents.
+///
+/// Managed external files keep an opaque `.md` mirror for vault identity, but their original
+/// language is metadata. This projection deliberately performs no Markdown transformations: one
+/// physical source line stays one visual block and every byte remains directly editable. Syntax
+/// coloring, when applicable, is a renderer concern keyed by the stored document language.
+#[must_use]
+pub fn build_plain_display_map(source: &str, revision: Revision) -> DisplayMap {
+    let lines = source_lines(source);
+    let source_line_count = lines.len().max(1);
+    let mut blocks = Vec::with_capacity(source_line_count);
+    for (line_index, line) in lines.iter().enumerate() {
+        blocks.push(VisualBlock {
+            source: SourceOffset(line.start)..SourceOffset(line.end),
+            line_index,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            block_style: TextStyleId::Body,
+            runs: if line.raw.is_empty() {
+                Vec::new()
+            } else {
+                vec![VisualRun::Text {
+                    source: SourceOffset(line.start)..SourceOffset(line.end),
+                    text: line.raw.to_owned(),
+                    style: TextStyleId::Body,
+                }]
+            },
+        });
+    }
+    if source.is_empty() {
+        blocks.push(VisualBlock {
+            source: SourceOffset(0)..SourceOffset(0),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            block_style: TextStyleId::Body,
+            runs: Vec::new(),
+        });
+    }
+    DisplayMap {
+        revision,
+        reveal_line: usize::MAX,
         source_line_count,
         blocks,
     }
@@ -280,8 +332,11 @@ fn build_visual_block(
             text: line.raw.to_owned(),
             style: TextStyleId::Code,
         }],
-        None if show_source => project_line_revealed(line.raw, line.start, None),
-        None if raw_reveal => project_line_revealed(line.raw, line.start, reveal_cursor),
+        None if raw_reveal => project_line_revealed(
+            line.raw,
+            line.start,
+            if show_source { None } else { reveal_cursor },
+        ),
         None => project_line(line.raw, line.start),
     };
     VisualBlock {

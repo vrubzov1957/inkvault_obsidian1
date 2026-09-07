@@ -1,9 +1,10 @@
 use inkvault_core::{
     DocumentId, Revision, SourceOffset,
     display_map::{
-        DisplayMap, build_display_map_with_cursor, build_reading_display_map,
-        build_source_display_map, inline_reveal_spans_at,
+        DisplayMap, build_display_map_with_source_mode, build_plain_display_map,
+        build_reading_display_map, inline_reveal_spans_at,
     },
+    external_workspace::DocumentLanguage,
 };
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
@@ -28,6 +29,7 @@ struct ProjectionCache {
     reveal_line: usize,
     reading_mode: bool,
     show_source: bool,
+    language: DocumentLanguage,
     reveal_spans: Vec<Range<SourceOffset>>,
     map: Arc<DisplayMap>,
 }
@@ -119,45 +121,88 @@ impl EditorViewState {
         reading_mode: bool,
         show_source: bool,
     ) -> Arc<DisplayMap> {
+        self.projection_for_language(
+            document_id,
+            revision,
+            source,
+            reveal_line,
+            reveal_cursor,
+            reading_mode,
+            show_source,
+            &DocumentLanguage::Markdown,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn projection_for_language(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        source: &str,
+        reveal_line: usize,
+        reveal_cursor: Option<SourceOffset>,
+        reading_mode: bool,
+        show_source: bool,
+        language: &DocumentLanguage,
+    ) -> Arc<DisplayMap> {
         // The precise-inline reveal model must not turn normal caret motion into an O(document)
         // reprojection. Cache by the *set of syntax ranges* containing the caret, not by its raw
-        // byte offset. Moving inside plain text or within one link/image reuses the same map.
-        let reveal_spans = if show_source {
-            Vec::new()
+        // byte offset. When source markers are globally visible, caret position is presentation-
+        // irrelevant, so canonicalize it away and reuse one projection for the whole revision.
+        let markdown = language.is_markdown();
+        // Plain/code documents never hide Markdown markers, so caret/reveal location cannot alter
+        // their projection. Canonicalize those cache coordinates just like Markdown Show Source
+        // mode; otherwise moving a caret between source lines would rebuild the entire plain map.
+        let projection_is_source_exact = !markdown || show_source;
+        let effective_reveal_line = if projection_is_source_exact {
+            usize::MAX
+        } else {
+            reveal_line
+        };
+        let effective_reveal_cursor = if projection_is_source_exact {
+            None
         } else {
             reveal_cursor
-                .map(|cursor| inline_reveal_spans_at(source, reveal_line, cursor))
+        };
+        let reveal_spans = if markdown {
+            effective_reveal_cursor
+                .map(|cursor| inline_reveal_spans_at(source, effective_reveal_line, cursor))
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         if let Some(cache) = &self.projection
             && cache.document_id == document_id
             && cache.revision == revision
-            && cache.reveal_line == reveal_line
+            && cache.reveal_line == effective_reveal_line
             && cache.reading_mode == reading_mode
             && cache.show_source == show_source
+            && cache.language == *language
             && cache.reveal_spans == reveal_spans
         {
             return cache.map.clone();
         }
 
-        let map = if reading_mode {
+        let map = if !markdown {
+            Arc::new(build_plain_display_map(source, revision))
+        } else if reading_mode {
             Arc::new(build_reading_display_map(source, revision))
-        } else if show_source {
-            Arc::new(build_source_display_map(source, revision))
         } else {
-            Arc::new(build_display_map_with_cursor(
+            Arc::new(build_display_map_with_source_mode(
                 source,
                 revision,
-                reveal_line,
-                reveal_cursor,
+                effective_reveal_line,
+                effective_reveal_cursor,
+                show_source,
             ))
         };
         self.projection = Some(ProjectionCache {
             document_id,
             revision,
-            reveal_line,
+            reveal_line: effective_reveal_line,
             reading_mode,
             show_source,
+            language: language.clone(),
             reveal_spans,
             map: map.clone(),
         });
@@ -278,6 +323,110 @@ mod tests {
                 .current_projection_snapshot(DocumentId(10), Revision(3))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn projection_cache_distinguishes_show_source_mode() {
+        let mut state = EditorViewState::default();
+        let source = "# Heading with *emphasis*";
+        let live = state.projection_with_reveal(
+            DocumentId(8),
+            Revision(1),
+            source,
+            usize::MAX,
+            None,
+            false,
+            false,
+        );
+        assert_eq!(live.blocks[0].visible_text(), "Heading with emphasis");
+
+        let source_visible = state.projection_with_reveal(
+            DocumentId(8),
+            Revision(1),
+            source,
+            usize::MAX,
+            None,
+            false,
+            true,
+        );
+        assert_eq!(source_visible.blocks[0].visible_text(), source);
+        assert!(!Arc::ptr_eq(&live, &source_visible));
+    }
+
+    #[test]
+    fn show_source_projection_reuses_cache_across_caret_motion() {
+        let mut state = EditorViewState::default();
+        let source = "# Heading with *emphasis*";
+        let first = state.projection_with_reveal(
+            DocumentId(11),
+            Revision(1),
+            source,
+            0,
+            Some(SourceOffset(2)),
+            false,
+            true,
+        );
+        let moved = state.projection_with_reveal(
+            DocumentId(11),
+            Revision(1),
+            source,
+            9,
+            Some(SourceOffset(source.len())),
+            false,
+            true,
+        );
+
+        assert!(Arc::ptr_eq(&first, &moved));
+        assert_eq!(moved.blocks[0].visible_text(), source);
+    }
+
+    #[test]
+    fn non_markdown_language_keeps_markdown_markers_literal() {
+        let mut state = EditorViewState::default();
+        let source = "# not a heading\nlet n = 42;";
+        let language = DocumentLanguage::Code("rust".into());
+        let map = state.projection_for_language(
+            DocumentId(12),
+            Revision(1),
+            source,
+            0,
+            Some(SourceOffset(2)),
+            false,
+            false,
+            &language,
+        );
+
+        assert_eq!(map.blocks.len(), 2);
+        assert_eq!(map.blocks[0].visible_text(), "# not a heading");
+        assert_eq!(map.blocks[1].visible_text(), "let n = 42;");
+    }
+
+    #[test]
+    fn source_exact_language_projection_ignores_caret_line_for_cache_identity() {
+        let mut state = EditorViewState::default();
+        let source = "first\nsecond";
+        let language = DocumentLanguage::PlainText;
+        let first = state.projection_for_language(
+            DocumentId(13),
+            Revision(1),
+            source,
+            0,
+            Some(SourceOffset(1)),
+            false,
+            false,
+            &language,
+        );
+        let second = state.projection_for_language(
+            DocumentId(13),
+            Revision(1),
+            source,
+            1,
+            Some(SourceOffset(8)),
+            false,
+            false,
+            &language,
+        );
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]

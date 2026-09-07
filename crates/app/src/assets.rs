@@ -1,17 +1,18 @@
 use gpui::{App, AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
-pub const BUNDLED_FONT_FAMILIES: &[&str] = &["PT Sans", "Inter", "JetBrains Mono"];
+pub const BUNDLED_FONT_FAMILIES: &[&str] = &["PT Sans", "PT Mono", "Inter", "JetBrains Mono"];
 
 const BUNDLED_FONT_FACES: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/pt-sans/PTSans-Regular.ttf"),
-    include_bytes!("../assets/fonts/pt-sans/PTSans-Bold.ttf"),
-    include_bytes!("../assets/fonts/pt-sans/PTSans-Italic.ttf"),
-    include_bytes!("../assets/fonts/pt-sans/PTSans-BoldItalic.ttf"),
     include_bytes!("../assets/fonts/inter/Inter-VariableFont_opsz,wght.ttf"),
     include_bytes!("../assets/fonts/inter/Inter-Italic-VariableFont_opsz,wght.ttf"),
     include_bytes!("../assets/fonts/jetbrains-mono/JetBrainsMono-VariableFont_wght.ttf"),
     include_bytes!("../assets/fonts/jetbrains-mono/JetBrainsMono-Italic-VariableFont_wght.ttf"),
+    include_bytes!("../assets/fonts/pt-mono/PTMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/pt-sans/PTSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/pt-sans/PTSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/pt-sans/PTSans-Italic.ttf"),
+    include_bytes!("../assets/fonts/pt-sans/PTSans-BoldItalic.ttf"),
 ];
 
 pub fn register_bundled_fonts(cx: &mut App) {
@@ -107,9 +108,9 @@ mod tests {
     fn bundled_font_payloads_are_nonempty_sfnt_faces() {
         assert_eq!(
             BUNDLED_FONT_FAMILIES,
-            &["PT Sans", "Inter", "JetBrains Mono"]
+            &["PT Sans", "PT Mono", "Inter", "JetBrains Mono"]
         );
-        assert_eq!(BUNDLED_FONT_FACES.len(), 8);
+        assert_eq!(BUNDLED_FONT_FACES.len(), 9);
         assert!(
             BUNDLED_FONT_FACES
                 .iter()

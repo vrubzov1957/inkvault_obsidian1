@@ -1,21 +1,21 @@
 # InkVault
 
-InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A vault remains an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative identity metadata only. Search indexes and other derived caches stay outside the vault.
+InkVault is a native Rust/GPUI Markdown-vault editor aimed at low-latency work on large local note collections. A normal vault remains an ordinary folder of Markdown and images; `.inkvault/vault.json` is small non-authoritative vault metadata for identity plus bounded presentation/language/manual-order state. Search indexes and other derived caches stay outside the vault.
 
-**Iteration 16 status:** the existing Rust/GPUI editor foundation now includes an experimental local `DocumentTransform` plugin path. Plugins are WebAssembly Components executed off the GPUI foreground thread through an isolated Wasmtime runtime; the guest receives immutable Markdown and can only return bounded source-edit proposals. The host owns document identity/revision, preview and one-transaction apply. Settings now support local install, enable/disable and remove, and enabled commands can contribute a host-rendered activity-rail action.
+**Iteration 25 status:** the existing Rust/GPUI editor foundation now includes the Iteration-25 rename/menu fixes plus vault-local presentation, original-source language metadata, native fullscreen restore and manual tree ordering alongside the experimental local `DocumentTransform` plugin path. Plugins are WebAssembly Components executed off the GPUI foreground thread through an isolated Wasmtime runtime; the guest receives immutable Markdown and can only return bounded source-edit proposals. The host owns document identity/revision, preview and one-transaction apply. Settings now support local install, enable/disable and remove, and enabled commands can contribute a host-rendered activity-rail action.
 
 The first reference plugin is `plugins/markdown-cleanup`. Its runtime-independent engine, tiny Rust SDK and WIT contract are included in the repository so a community author can build a component, install the compiled package from disk and run it through the same public-shaped path. Production/community release activation is still gated by ADR-0006 and the macOS P0 signing/notarization/performance evidence; this source artifact does not claim that gate has passed.
 
 ## Current vertical slice
 
 - launcher and native Open Vault flow;
-- Obsidian-like activity rail and collapsible/sortable Markdown/image tree with persistent 180–480 px resize;
+- Obsidian-like activity rail and collapsible Markdown/image tree with persistent 180–480 px resize, deterministic sort modes and drag-activated per-vault Manual sibling ordering;
 - recent-vault switcher plus a reference-shaped vault manager; successful switching replaces the current workspace only after durable-save gating;
-- reference-shaped Settings with remembered section, virtualized installed-font selector, Inter/JetBrains Mono defaults, optional system-font discovery, reset controls, sidebar/status/tree-sort controls and independent interface/tree/editor font sizes;
-- navigation-flow tabs with per-flow Back/Forward stacks and explicit context-menu **Open in New Tab**;
+- reference-shaped Settings with remembered section, virtualized installed-font selector, bundled PT Sans/PT Mono defaults, Inter/JetBrains Mono alternatives, Default/Code-like font presets, optional tabs/source-visible/full-width editor modes, sidebar/status/tree-sort controls and interface/tree/editor font sizes;
+- navigation-flow tabs with per-flow Back/Forward stacks; the tab strip is presentation-only, optional, and hidden by default;
 - tree context operations for New Note/New Folder/Rename/Move/Move to Trash/Reveal;
 - source-preserving Markdown Live Preview with semantic active-line styling, caret/selection, fenced-code treatment and inactive typographic unordered-list bullets;
-- Obsidian-style virtual filename title above the Markdown source; new notes focus the title immediately and header renames are capped at 32 Unicode characters with a visible truncation notice;
+- Obsidian-style virtual filename title integrated into the first virtual editor row so it aligns and scrolls with the text; ordinary-vault titles support shaped-text caret placement/rename with the complete validated stem and watcher reconciliation remaps scan-local file identities after rename;
 - smart Markdown list Enter handling, Tab/Shift+Tab indentation, plus Cmd/Ctrl formatting actions for bold, italic, strikethrough, inline code and heading levels 1–3;
 - 500 ms autosave with expected-base fingerprint checks, durable tab-close flush and explicit conflict states;
 - identity-preserving app-known rename/move reconcile for files and folder descendants;
@@ -25,12 +25,13 @@ The first reference plugin is `plugins/markdown-cleanup`. Its runtime-independen
 - Nucleo filename Quick Open;
 - SQLite FTS5 `unicode61` + BM25 background indexing, two-line global-search results/current-source jump, and coalesced active-note yellow match highlighting;
 - Spotlight **Search current file** scope entered with Tab/Enter: typing only highlights matches in the current note and never navigates between them;
-- versioned settings/session persistence including recent vaults, sidebar width/visibility, status-bar preference and the last visited Settings category;
+- versioned settings/session persistence including recent vaults, sidebar width, status-bar preference and the last visited Settings category;
+- vault-local cold-start presentation snapshot for selected theme, UI/tree/editor/code typography, sidebar visibility and focused-editor restore path; real native main-window fullscreen/restore bounds stay installation-local in `system-state.sqlite`;
 - vault-root Git MVP with explicit initialization, async file/path/revision-scoped status, durable-save-gated file-only commit, bounded history popup, dated read-only preview and non-committing restore;
 - persisted global reading mode plus an asynchronous bounded Canvas/quad minimap with Off/Auto/Always and width settings;
 - experimental local WASM Component plugins with Settings install/enable/disable/remove, bounded serial execution, host preview/apply and activity-rail commands;
 - a tiny Rust `DocumentTransform` SDK plus the buildable `plugins/markdown-cleanup` reference plugin;
-- system-opened UTF-8 text files through a selectable app-managed **Temporary files** workspace with 64 MiB/binary guards, opaque durable Markdown mirrors, move-safe external-path metadata, unsourced debounced autosave/Save As and outward-save fingerprint conflicts; package-level `.md`/`.markdown` association is intentionally deferred until repeated native open events are routed safely;
+- system-opened UTF-8 text files through a selectable app-managed **Temporary files** workspace with 64 MiB/binary guards, opaque durable mirrors, metadata-owned display/search names and original source-language semantics (Markdown/plain/code inferred from the external extension), left-side status/discard controls, move-safe external-path metadata, unsourced debounced autosave/Save As and outward-save fingerprint conflicts; package-level `.md`/`.markdown` association is intentionally deferred until repeated native open events are routed safely;
 - diagnostics, manual-only cross-platform CI/package workflows, portable archives, and macOS `.app`/DMG packaging/release recipes.
 
 ## Start
@@ -55,12 +56,12 @@ Then open **Settings → Community Plugins → Install local plugin**, choose th
 
 ## Bundled fonts
 
-InkVault ships a small native font pack so a clean machine gets the intended typography without
-installing system fonts first: Inter Variable is the UI/tree/editor default and JetBrains Mono
-Variable is the fenced-code default. PT Sans remains bundled as a compatibility choice; PT Mono is
-no longer embedded and is offered when it is installed on the operating system. The TTF payloads
-are registered through GPUI's own `TextSystem`; SIL OFL 1.1 notices and exact payload hashes live
-under `crates/app/assets/fonts/`. System fonts are still discovered and appended to the selector.
+InkVault ships a native font pack so a clean machine gets the intended typography without
+installing system fonts first: PT Sans is the UI/tree/editor default and PT Mono is the code
+default. Inter Variable and JetBrains Mono Variable remain bundled, selectable alternatives. The
+TTF payloads are embedded into the binary and registered through GPUI's own `TextSystem`; SIL OFL
+1.1 notices live under `crates/app/assets/fonts/`. Installed host families discovered through the
+platform font catalog remain selectable as well.
 
 ## Development checks
 

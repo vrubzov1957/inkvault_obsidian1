@@ -3216,6 +3216,7 @@ dependencies = [
  "nucleo",
  "proptest",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

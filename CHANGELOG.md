@@ -1,15 +1,16 @@
 # Changelog
 
-## Iteration 24 — integrated editor title/chrome, source/width preferences and Temporary-vault presentation — 2026-09-07
+## Iteration 25 — durable rename identity, vault presentation/language state, native fullscreen and manual tree order — 2026-09-08
 
-- Integrated the virtual filename into the first virtualized editor row: smaller editor-family typography, source-column alignment, natural list scrolling, GPUI text hit-testing/caret editing and the existing collision-safe rename transaction.
-- Added persisted **Show source**, **Editor width** (83 columns/full viewport) and **Navigation tabs** controls; tabs default off, and hidden tabs cannot create invisible new navigation flows.
-- Unified the separate tab/editor-tool rows into one Simplenote-like top command row with Back/Forward/Git on the left and reading/management/focus controls on the right; optional tabs render directly below. The new horizontal-more menu exposes Reading mode, Show source, Find and Delete.
-- Coupled the activity/plugin rail to file-tree visibility. Ordinary vaults keep the persisted/default-visible preference; managed Temporary files start each session with the combined sidebar hidden without overwriting the normal-vault preference.
-- Switched new/reset typography defaults to bundled Inter Variable + JetBrains Mono Variable, removed bundled PT Mono, retained PT Sans compatibility, and advanced settings to schema 2 so the old PT-default tuple migrates once while later system-PT selections remain valid. Editing-mode code and prose continue to share identical text metrics.
-- Made Temporary-file Quick Open/FTS/recent/search presentation use metadata display names instead of opaque mirror filenames while preserving opaque `VaultRelativePath` identity internally.
-- Moved Temporary-file gray/green/red status to the left of the name; hover exposes a same-color X whose explicit discard transaction removes only the managed mirror + metadata and never the attached external original.
-- Native Rust/GPUI fmt/clippy/test/build remain target-host gates when the pinned toolchain/runtime is unavailable; source/static audits are supplementary only.
+- Removed destructive inline-title filename truncation, reduced title typography, and remapped scan-local `FileId` values through rename reconciliation so a renamed note remains editable/navigable after switching away and back.
+- Clamped document/editor/tree context menus to the live GPUI viewport; top-right document menus open inward instead of overflowing restored/narrow windows.
+- Restored bundled PT Sans/PT Mono as defaults, retained Inter/JetBrains Mono as alternatives, and added Default plus Code-like editor font presets without changing edit-mode nominal size/line-height policy.
+- Added installation-local `system-state.sqlite` persistence for native main-window fullscreen/restore bounds, loaded before main-window construction.
+- Added external-session schema 3 plus vault document metadata for original source language inferred from external extensions; non-Markdown files retain exact source projection and code documents use the configured code font/syntax family.
+- Added vault-metadata schema 2 presentation snapshots (theme selection, typography/sizes, sidebar and focused-editor path) resolved before first paint, with ordinary-vault sidebar visible and Temporary-files sidebar hidden by default.
+- Added drag-activated Manual tree sorting persisted as vault-relative ranks; new items enter below the active sibling when possible and path metadata follows rename/move/delete.
+- Corrected the two macOS `/private/var` temporary-path tests by canonicalizing expected source paths and consumed the previously unused `WorkspaceBlockFocus::is_active` query in the real UI path.
+- Native Rust/macOS verification remains required in a toolchain-equipped target environment; the source audit still reports the inherited Iteration-23 release-workflow assertion unchanged from Iteration 24.
 
 ## Iteration 23 — inline filename title, focused Spotlight, robust packaging/plugins and managed external files — 2026-09-06
 

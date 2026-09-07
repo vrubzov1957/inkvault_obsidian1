@@ -14,9 +14,76 @@ use thiserror::Error;
 pub const EXTERNAL_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const EXTERNAL_WORKSPACE_MARKER: &str = "external-workspace-v1";
 const SESSION_FILE: &str = "external-session.json";
-const SESSION_VERSION: u32 = 2;
+const SESSION_VERSION: u32 = 3;
 const UNTITLED_DISPLAY_NAME: &str = "Untitled";
 const DISPLAY_NAME_MAX_CHARS: usize = 32;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "language", rename_all = "snake_case")]
+pub enum DocumentLanguage {
+    #[default]
+    Markdown,
+    PlainText,
+    Code(String),
+}
+
+impl DocumentLanguage {
+    #[must_use]
+    pub fn from_original_path(path: &Path) -> Self {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "md" | "markdown" | "mdown" | "mkd" => Self::Markdown,
+            "txt" | "text" | "log" => Self::PlainText,
+            "rs" => Self::Code("rust".into()),
+            "py" | "pyw" => Self::Code("python".into()),
+            "js" | "mjs" | "cjs" | "jsx" => Self::Code("javascript".into()),
+            "ts" | "mts" | "cts" | "tsx" => Self::Code("typescript".into()),
+            "java" => Self::Code("java".into()),
+            "c" | "h" => Self::Code("c".into()),
+            "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Self::Code("cpp".into()),
+            "cs" => Self::Code("csharp".into()),
+            "go" => Self::Code("go".into()),
+            "kt" | "kts" => Self::Code("kotlin".into()),
+            "swift" => Self::Code("swift".into()),
+            "php" => Self::Code("php".into()),
+            "rb" => Self::Code("ruby".into()),
+            "sh" | "bash" | "zsh" | "fish" => Self::Code("bash".into()),
+            "json" | "jsonc" => Self::Code("json".into()),
+            "yaml" | "yml" => Self::Code("yaml".into()),
+            "toml" => Self::Code("toml".into()),
+            "sql" => Self::Code("sql".into()),
+            "lua" => Self::Code("lua".into()),
+            "html" | "htm" => Self::Code("html".into()),
+            "xml" => Self::Code("xml".into()),
+            "css" | "scss" | "sass" => Self::Code("css".into()),
+            // Unknown/no extension follows the product requirement: retain Markdown behavior
+            // unless there is a positive signal that the source is plain text or code.
+            _ => Self::Markdown,
+        }
+    }
+
+    #[must_use]
+    pub fn syntax_language(&self) -> Option<&str> {
+        match self {
+            Self::Code(language) => Some(language.as_str()),
+            Self::Markdown | Self::PlainText => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_markdown(&self) -> bool {
+        matches!(self, Self::Markdown)
+    }
+
+    #[must_use]
+    pub const fn is_code(&self) -> bool {
+        matches!(self, Self::Code(_))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalFileStatus {
@@ -39,6 +106,8 @@ pub struct ExternalEntry {
     pub cache_relative_path: VaultRelativePath,
     #[serde(default)]
     pub display_name: String,
+    #[serde(default)]
+    pub language: DocumentLanguage,
     #[serde(default)]
     pub base_external_fingerprint: Option<ContentFingerprint>,
     #[serde(default)]
@@ -278,6 +347,7 @@ pub fn create_unsourced_mirror_entry(
         original_path: None,
         cache_relative_path: relative.clone(),
         display_name: UNTITLED_DISPLAY_NAME.into(),
+        language: DocumentLanguage::Markdown,
         base_external_fingerprint: None,
         observed_external_fingerprint: None,
         cache_fingerprint: Some(fingerprint),
@@ -349,6 +419,7 @@ pub fn export_external_entry_to(
     updated.original_missing = false;
     updated.display_name = display_name_from_path(&target)
         .unwrap_or_else(|| display_name_from_source(std::str::from_utf8(&cache).unwrap_or("")));
+    updated.language = DocumentLanguage::from_original_path(&target);
     Ok(updated)
 }
 
@@ -388,81 +459,32 @@ pub fn remove_external_entry_if_safe(
     save_external_session(root, session)
 }
 
-/// Explicitly discard one managed mirror from the Temporary vault.
+/// Permanently remove a managed mirror and its metadata without touching the external source.
 ///
-/// Unlike `remove_external_entry_if_safe`, this is a user-requested destructive action and may
-/// remove dirty or unsourced text. The external source is never touched. The mirror is first
-/// moved under `.inkvault` so a metadata-write failure can restore it without losing the only
-/// durable copy; only after the session commit succeeds is the staged mirror unlinked.
+/// This is the explicit discard path for dirty/conflicting/unsourced entries. Callers must provide
+/// their own user confirmation before invoking it; unlike `remove_external_entry_if_safe`, this
+/// intentionally does not require the mirror to be synchronized first.
 pub fn discard_external_entry(
     root: &Path,
     session: &mut ExternalWorkspaceSession,
     relative: &VaultRelativePath,
-) -> Result<bool, ExternalWorkspaceError> {
+) -> Result<(), ExternalWorkspaceError> {
     let Some(index) = session
         .entries
         .iter()
         .position(|entry| &entry.cache_relative_path == relative)
     else {
-        return Ok(false);
+        return Ok(());
     };
-    let entry = session.entries[index].clone();
-    let cache = root.join(entry.cache_relative_path.0.as_std_path());
-    let discard_dir = root.join(".inkvault").join("discard-staging");
-    fs::create_dir_all(&discard_dir).map_err(|source| ExternalWorkspaceError::Io {
-        path: discard_dir.clone(),
-        source,
-    })?;
-    let staged = discard_dir.join(format!("{}.md", entry.entry_id));
-    if staged.exists() {
-        fs::remove_file(&staged).map_err(|source| ExternalWorkspaceError::Io {
-            path: staged.clone(),
+    let cache = root.join(session.entries[index].cache_relative_path.0.as_std_path());
+    if cache.exists() {
+        fs::remove_file(&cache).map_err(|source| ExternalWorkspaceError::Io {
+            path: cache,
             source,
         })?;
     }
-    let moved = if cache.exists() {
-        fs::rename(&cache, &staged).map_err(|source| ExternalWorkspaceError::Io {
-            path: cache.clone(),
-            source,
-        })?;
-        true
-    } else {
-        false
-    };
-
     session.entries.remove(index);
-    if let Err(error) = save_external_session(root, session) {
-        session.entries.insert(index, entry);
-        if moved && let Err(source) = fs::rename(&staged, &cache) {
-            return Err(ExternalWorkspaceError::InvalidSession(format!(
-                "discard metadata write failed ({error}) and mirror rollback failed: {source}"
-            )));
-        }
-        return Err(error);
-    }
-
-    if moved && let Err(source) = fs::remove_file(&staged) {
-        // Restore both durable pieces when final unlink fails, so the caller never observes a
-        // half-discarded entry. This path is rare (permissions/AV) but explicit discard must still
-        // have transactional semantics.
-        session.entries.insert(index, entry.clone());
-        if let Err(metadata_error) = save_external_session(root, session) {
-            return Err(ExternalWorkspaceError::InvalidSession(format!(
-                "discard cleanup failed ({source}) and metadata rollback failed: {metadata_error}"
-            )));
-        }
-        if let Err(rollback_error) = fs::rename(&staged, &cache) {
-            return Err(ExternalWorkspaceError::InvalidSession(format!(
-                "discard cleanup failed ({source}) and mirror rollback failed: {rollback_error}"
-            )));
-        }
-        return Err(ExternalWorkspaceError::Io {
-            path: staged,
-            source,
-        });
-    }
-
-    Ok(true)
+    save_external_session(root, session)
 }
 
 fn import_one(
@@ -522,6 +544,7 @@ fn import_one(
         entry.original_missing = false;
         entry.display_name =
             display_name_from_path(&original).unwrap_or_else(|| UNTITLED_DISPLAY_NAME.into());
+        entry.language = DocumentLanguage::from_original_path(&original);
         return Ok(entry.cache_relative_path.clone());
     }
 
@@ -536,6 +559,7 @@ fn import_one(
         cache_relative_path: cache_relative_path.clone(),
         display_name: display_name_from_path(&original)
             .unwrap_or_else(|| UNTITLED_DISPLAY_NAME.into()),
+        language: DocumentLanguage::from_original_path(&original),
         base_external_fingerprint: Some(observed),
         observed_external_fingerprint: Some(observed),
         cache_fingerprint: Some(observed),
@@ -631,13 +655,14 @@ fn normalize_loaded_session(
     root: &Path,
     mut session: ExternalWorkspaceSession,
 ) -> Result<ExternalWorkspaceSession, ExternalWorkspaceError> {
-    if session.version != 1 && session.version != SESSION_VERSION {
+    if !(1..=SESSION_VERSION).contains(&session.version) {
         return Err(ExternalWorkspaceError::InvalidSession(format!(
             "unsupported external session version {}",
             session.version
         )));
     }
     let legacy_v1 = session.version == 1;
+    let legacy_language = session.version < 3;
     for entry in &mut session.entries {
         if entry.entry_id.is_empty() {
             let seed = entry.original_path.as_ref().map_or_else(
@@ -657,6 +682,13 @@ fn normalize_loaded_session(
                 .as_ref()
                 .and_then(|path| display_name_from_path(path))
                 .unwrap_or_else(|| UNTITLED_DISPLAY_NAME.into());
+        }
+        if legacy_language {
+            entry.language = entry
+                .original_path
+                .as_deref()
+                .map(DocumentLanguage::from_original_path)
+                .unwrap_or_default();
         }
         if entry.cache_fingerprint.is_none() {
             let cache_path = root.join(entry.cache_relative_path.0.as_std_path());
@@ -982,6 +1014,34 @@ mod tests {
     }
 
     #[test]
+    fn imported_language_tracks_original_extension_and_survives_mirror_indirection() {
+        let temp = tempdir().unwrap();
+        let python = temp.path().join("script.py");
+        fs::write(&python, "print('ok')\n").unwrap();
+        let workspace_root = temp.path().join("managed");
+        let prepared = prepared_in(&workspace_root, &python);
+        assert_eq!(
+            prepared.session.entries[0].language,
+            DocumentLanguage::Code("python".into())
+        );
+        assert!(
+            prepared.session.entries[0]
+                .cache_relative_path
+                .file_name()
+                .ends_with(".md")
+        );
+
+        assert_eq!(
+            DocumentLanguage::from_original_path(Path::new("README")),
+            DocumentLanguage::Markdown
+        );
+        assert_eq!(
+            DocumentLanguage::from_original_path(Path::new("notes.txt")),
+            DocumentLanguage::PlainText
+        );
+    }
+
+    #[test]
     fn unsourced_mirror_gets_title_from_content_and_can_attach_source() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("managed");
@@ -1026,9 +1086,10 @@ mod tests {
         refresh_missing_entries(&root, &mut prepared.session).unwrap();
 
         assert_eq!(prepared.session.entries[0].entry_id, before_id);
+        let canonical_original = original.canonicalize().unwrap();
         assert_eq!(
             prepared.session.entries[0].original_path.as_deref(),
-            Some(original.as_path())
+            Some(canonical_original.as_path())
         );
         assert_eq!(
             prepared.session.entries[0].cache_relative_path.0.as_str(),
@@ -1067,9 +1128,10 @@ mod tests {
 
         let migrated = load_external_session(&root).unwrap();
         assert_eq!(migrated.version, SESSION_VERSION);
+        let canonical_original = original.canonicalize().unwrap();
         assert_eq!(
             migrated.entries[0].original_path.as_deref(),
-            Some(original.as_path())
+            Some(canonical_original.as_path())
         );
         assert!(!migrated.entries[0].entry_id.is_empty());
         assert_eq!(
@@ -1219,23 +1281,22 @@ mod tests {
     }
 
     #[test]
-    fn explicit_discard_removes_mirror_metadata_without_touching_external_source() {
+    fn explicit_discard_removes_only_the_mirror_and_metadata() {
         let temp = tempdir().unwrap();
-        let original = temp.path().join("sample.md");
+        let original = temp.path().join("sample.txt");
         fs::write(&original, "external source").unwrap();
         let root = temp.path().join("managed");
-        let prepared = prepared_in(&root, &original);
-        let mut session = prepared.session;
-        let relative = session.entries[0].cache_relative_path.clone();
+        let mut prepared = prepared_in(&root, &original);
+        let relative = prepared.session.entries[0].cache_relative_path.clone();
         let cache = root.join(relative.0.as_std_path());
-        fs::write(&cache, "dirty mirror").unwrap();
+        fs::write(&cache, "local-only edit").unwrap();
 
-        assert!(discard_external_entry(&root, &mut session, &relative).unwrap());
-        assert!(session.entries.is_empty());
+        discard_external_entry(&root, &mut prepared.session, &relative).unwrap();
+
         assert!(!cache.exists());
-        assert_eq!(fs::read_to_string(original).unwrap(), "external source");
-        let reloaded = load_external_session(&root).unwrap();
-        assert!(reloaded.entries.is_empty());
+        assert_eq!(fs::read_to_string(&original).unwrap(), "external source");
+        assert!(prepared.session.entries.is_empty());
+        assert!(load_external_session(&root).unwrap().entries.is_empty());
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub struct PreparedBlock {
     pub is_blank: bool,
     pub is_hidden_only: bool,
     pub is_code: bool,
+    /// Use the configured monospace code family without implying fenced-code chrome.
+    pub use_code_font: bool,
     /// Present only when the projected row contains one collapsed image plus whitespace/hidden
     /// runs. Inline images embedded in prose remain a lightweight text replacement for now.
     pub image: Option<PreparedImage>,
@@ -102,6 +104,18 @@ pub fn line_height_px_for_mode(style: TextStyleId, reading_mode: bool) -> f32 {
 
 #[must_use]
 pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedBlock {
+    prepare_with_document_language(block, decorations, None, false)
+}
+
+/// Prepare one projected row. Whole-document code mode supplies a syntax language and requests
+/// the code font while keeping the row out of fenced-code chrome/local-number treatment.
+#[must_use]
+pub fn prepare_with_document_language(
+    block: &VisualBlock,
+    decorations: &BlockDecorations,
+    document_syntax_language: Option<&str>,
+    document_code_like: bool,
+) -> PreparedBlock {
     let mut visible_text_runs = block.runs.iter().filter_map(|run| match run {
         VisualRun::Text { text, style, .. } if !text.is_empty() => Some(*style),
         _ => None,
@@ -153,7 +167,9 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
             continue;
         }
 
-        let syntax_spans = if block.code_block == Some(CodeBlockPart::Body)
+        let syntax_spans = if !replacement && document_code_like {
+            syntax::highlights(document_syntax_language, value)
+        } else if block.code_block == Some(CodeBlockPart::Body)
             && style == TextStyleId::Code
             && !replacement
         {
@@ -256,6 +272,7 @@ pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedB
         is_blank: text.is_empty() && (!has_source_content || !has_visible_run),
         is_hidden_only: has_source_content && text.is_empty() && !has_visible_run,
         is_code: block.code_block.is_some(),
+        use_code_font: block.code_block.is_some() || document_code_like,
         text,
         highlights,
         caret_byte: decorations.caret_visible.then_some(caret_byte).flatten(),
@@ -596,6 +613,35 @@ mod tests {
                 .iter()
                 .any(|(_, style)| style.background_color.is_some())
         );
+    }
+
+    #[test]
+    fn whole_document_code_uses_code_font_and_syntax_without_fenced_chrome() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(11),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(11),
+                text: "let n = 42;".into(),
+                style: TextStyleId::Body,
+            }],
+        };
+        let prepared = prepare_with_document_language(
+            &block,
+            &BlockDecorations::default(),
+            Some("rust"),
+            true,
+        );
+        assert!(!prepared.is_code);
+        assert!(prepared.use_code_font);
+        assert!(prepared.highlights.len() > 1);
     }
 
     #[test]

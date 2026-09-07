@@ -1,218 +1,140 @@
-# InkVault Iteration 24 Report
+# InkVault — Iteration 24 report
 
-**Date:** 2026-09-07
-**Baseline:** supplied `obs_v23.zip`
-**Reference screenshots:** `obs-23-screen.png`, `simlenote-head.png`, `obsidian-menu.png`
-**Architecture authority:** `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` + accepted ADRs
-**Supplementary research:** `docs/architecture/inkvault-foundation-research-v2.md`
-**Iteration:** 24
-**Status: PARTIAL**
+**Date:** 2026-09-07  
+**Baseline:** `obs_v23.zip` (repository state from Iteration 23)  
+**Status:** **PARTIAL**
 
-The requested Iteration 24 behavior is implemented in source and the repository-level static/source gates pass. The status is `PARTIAL` only because this execution environment does not contain the pinned Rust/native toolchain (`cargo`, `rustc`, `rustfmt`, `just`) or a GPUI/macOS runtime, so compile, Clippy, Rust tests and native UI interaction could not be run honestly here.
+`PARTIAL` here is a verification status, not an intentionally unfinished feature slice. The requested Iteration-24 implementation is present in the repository and the available source/static gates were run, but this execution environment has no Rust 1.98 toolchain and is Linux rather than a native macOS GPUI host. Therefore compiler/type checks, clippy/tests and real GPUI interaction cannot honestly be marked passed.
 
 ## Что сделано
 
-### 1. Виртуальное имя файла стало частью scrollable editor surface
+1. **Виртуальное имя заметки стало частью прокручиваемой editor surface.** Оно остаётся отдельным filename-input и не попадает в Markdown bytes, но теперь материализуется только в первой виртуальной строке `ListState`, находится в том же ограниченном/центрированном content container, что и Markdown, прокручивается вместе с текстом и использует shaped-text hit testing/caret/selection для обычного vault. Размер уменьшен с отдельного 36 px заголовка до относительного 1.45× editor font. Gutter/indent geometry первой строки учитывает высоту title.
+2. **Добавлены настройки ширины и исходного Markdown.** `Editor width` переключает существующий измеренный 83-column cap и всю доступную ширину editor viewport после gutter/minimap chrome. `Show source` делает Markdown markers/fences постоянно видимыми в Live Preview; это presentation flag DisplayMap, а не мутация документа. При включённом source-mode caret position канонизируется из projection-cache key, поэтому перемещение каретки не создаёт лишнюю O(document) reprojection.
+3. **Sidebar/tree связаны.** Скрытие sidebar теперь скрывает весь левый workspace shell: activity/plugin rail и дерево. Свежий обычный vault использует persisted/default-visible preference; managed `Temporary files` стартует со sidebar hidden и не перезаписывает preference обычного vault.
+4. **Шрифты переведены на Inter / JetBrains Mono.** Bundled/default UI/tree/editor font — Inter Variable, code — JetBrains Mono Variable. PT Sans/PT Mono удалены из embedded archive и остаются доступными только через platform font discovery, если установлены в системе. Settings schema поднята до 2 с одноразовой миграцией только прежних точных PT-defaults. Отдельного app-side увеличения mono/code размера не найдено: существующие edit-mode font/line-height helpers уже дают body/heading/code одинаковые метрики; regression guard сохранён.
+5. **Tabs стали опциональной presentation-фичей и по умолчанию выключены.** Внутренний ADR-0002 navigation-flow model, history/session/close semantics сохранены. При `show_tabs=false` strip не рендерится и `Open in New Tab` не предлагается в tree context menu; при включении tab strip находится под верхней command bar. Back/Forward, Git, scroll-to-top, reading, document menu и focus/fullscreen перенесены в верхнюю command bar; дублирующий filename/breadcrumb toolbar удалён.
+6. **Managed/system vault использует metadata display names в поиске.** Temporary-files Quick Open матчится по `ExternalEntry.display_name`, FTS получает metadata name в `file_name`, а opaque mirror path остаётся только identity/navigation key. Search/content rows показывают metadata name и не выставляют UUID-like mirror path как пользовательское имя. Untracked managed Markdown mirrors не подмешиваются в Quick Open/index как обычные заметки.
+7. **Статус external mirror перенесён слева от имени и стал remove-control.** Серый/зелёный/красный resting control визуально выглядит как круг; на hover фон исчезает и виден `×` того же status color. Synced entry удаляется через повторную fingerprint-проверку. Dirty/conflict/unsourced entry требует второй клик в течение 5 секунд; explicit discard удаляет только managed `.md` snapshot и metadata, никогда не исходный внешний файл.
+8. **Добавлено document menu по горизонтальному SVG-троеточию.** Кнопка стоит в top command bar слева от focus/fullscreen control. Меню содержит `Reading mode`, `Show source` с SVG checkmark, `Find…` и `Delete file`; для managed entry delete использует тот же безопасный mirror-removal path.
+9. **Архитектурная конституция обновлена.** Добавлены ADR-0011/0012, Iteration-24 research note и §35.4 amendment handbook. ADR-0002/0010 дополнены без переписывания их исторического решения.
 
-- Имя файла больше не живёт отдельным фиксированным блоком над редактором. Оно вставляется в **первую виртуальную строку GPUI `ListState`**, поэтому прокручивается вместе с Markdown-текстом и использует тот же центрированный/full-width content column.
-- Размер title уменьшен до умеренного `1.35x` от editor body вместо прежнего визуально чрезмерного размера; family берётся из editor font.
-- Title остаётся UI-only и не попадает в Markdown source, `DisplayMap`, undo offsets, plugin input или search offsets.
-- Обычный vault: title кликабелен как text input, показывает selection/caret, поддерживает существующий rename keyboard/clipboard path и commit-on-blur. Первый mouse-down сразу ставит caret в ближайшую shaped text position, а не только в конец имени.
-- Temporary/system vault: title показывает metadata display name, но не переименовывает opaque mirror identity — имя внешнего sourced файла по-прежнему принадлежит внешнему пути.
-- Physical line-number gutter учитывает высоту virtual title, поэтому номер первой source-строки начинается ниже title и не накладывается на него.
+## Изменённые / новые файлы
 
-### 2. Настройки source visibility и ширины editor
-
-В `AppSettings` добавлены и сохранены:
-
-- `show_markdown_source` — по умолчанию `false`;
-- `limit_editor_width` — по умолчанию `true`;
-- `show_tabs` — по умолчанию `false`.
-
-Для `show_markdown_source = true` добавлен отдельный source projection: Markdown markers/fences не скрываются вне caret line. Existing semantic styling/source mapping сохраняются.
-
-Для ширины editor:
-
-- constrained mode сохраняет существующую меру `83ch`;
-- full-width mode использует фактическую ширину editor list viewport после shell composition;
-- line-number gutter резервируется row padding, minimap/tree уже исключены из viewport geometry;
-- переключение ширины/source старается сохранить текущую visual/source top anchor, а не прыгать в начало файла.
-
-Standalone Settings и существующий in-workspace Settings surface оба получили соответствующие controls.
-
-### 3. Sidebar теперь единая поверхность: rail + file tree
-
-- Если `sidebar_visible = false`, `render_sidebar()` возвращает zero-width surface: activity/plugin rail больше не остаётся отдельно от скрытого file tree.
-- Для обычного vault persisted default остаётся `sidebar_visible = true`.
-- Для managed Temporary/system vault sidebar на **каждом открытии** стартует скрытым и это session-only runtime choice: переключение не затирает persisted preference обычного vault.
-- Standalone Settings при применении к Temporary workspace также не перезаписывает runtime sidebar значением обычного vault.
-
-### 4. Font defaults: Inter Variable + JetBrains Mono
-
-- UI/tree/editor defaults переключены на `Inter`.
-- Fenced-code default переключён на `JetBrains Mono`.
-- Bundled `PT Mono` удалён из assets и manifest.
-- `PT Mono` остаётся доступным через существующий asynchronous OS font catalog, если установлен в системе или уже указан в legacy/current setting.
-- `PT Sans` сохранён как compatibility bundled family; установленный системный PT Sans также дедуплицируется catalog'ом.
-- Settings schema поднята до 2. Только **точная schema-1 комбинация прежних defaults** (`PT Sans/PT Sans/PT Sans/PT Mono`) мигрирует один раз на новые defaults. Явный выбор PT family в schema 2 не переписывается.
-- Existing edit-mode typography regression test подтверждает, что code/body используют одну text-size/line-height metric в editing mode; собственный дополнительный scale для mono code не добавлялся.
-
-### 5. Tabs стали опциональными, command chrome объединён
-
-- `show_tabs` по умолчанию `false`.
-- Tab strip появляется отдельной строкой **под** верхней command bar только при включённой настройке и не показывается в editor-focus mode.
-- Если tabs выключены, `NavigationDisposition::NewTab` деградирует в обычную current-flow navigation; tree context menu не предлагает `Open in New Tab`.
-- Back, Forward и Git history перенесены в единую верхнюю строку. Справа в этой же строке: scroll-to-top (когда нужен), Reading mode, новый More menu, Focus/fullscreen control.
-- Breadcrumb/filename из верхней chrome удалён: filename теперь только virtual first editor line.
-- Git history popup anchor пересчитан относительно новой единой command row и optional tab strip.
-
-### 6. Temporary search/quick-open использует metadata display names
-
-- Quick-open matcher при наличии metadata title использует его как user-facing search key вместо opaque physical mirror filename.
-- Initial/incremental FTS indexing для Temporary entries пишет metadata display name в `file_name` и `title`; opaque relative path сохраняется только как identity/navigation key.
-- Global search, Spotlight/recent presentation и quick-open rows отображают metadata display name, включая content matches.
-- Добавлен regression test, что opaque physical mirror name не становится альтернативным quick-open search key, если есть metadata title.
-
-### 7. Temporary status dot слева + explicit discard
-
-- Status control теперь расположен **между disclosure и filename**, то есть слева от имени.
-- Цвета: synced — серый, dirty/unsourced — зелёный, missing/conflict — красный.
-- В обычном состоянии `×` окрашен тем же цветом, что background, поэтому виден как круг; на hover background сменяется и проявляется `×` того же status color.
-- Click запускает новый **explicit discard** flow: удаляется managed mirror `.md` и запись metadata, но внешний original path никогда не удаляется.
-- Core discard сначала staging-переносит mirror, затем atomically сохраняет metadata и имеет rollback path на ошибки persistence/unlink.
-- UI защищён от повторного concurrent discard одного path и после завершения очищает navigation/document/pending-save state перед reconcile.
-- Добавлен core regression test, который проверяет удаление mirror + metadata при сохранении внешнего original.
-
-### 8. More menu в верхней панели
-
-- Использован существующий horizontal `more.svg`; добавлен `check.svg` для checked state.
-- Меню открывается из top command row слева от focus/fullscreen control.
-- Реализованы пункты:
-  - `Reading mode` с check;
-  - `Show source code` с check;
-  - `Find…`;
-  - `Delete file`.
-- Для обычного vault Delete использует существующий trash flow; для Temporary — explicit discard mirror, а не удаление external original.
-
-### 9. Архитектурные документы и audit обновлены
-
-- Handbook дополнен Iteration 24 amendment, фиксирующим boundary между UI-only virtual title и source, source/full-width settings, unified sidebar/chrome и Temporary metadata/discard semantics.
-- ADR-0002 дополнен optional-tab presentation policy.
-- ADR-0007 дополнен unified top command row/focus composition.
-- ADR-0010 дополнен Temporary metadata-name/search/discard/sidebar policy.
-- `scripts/source-audit.sh` обновлён под реально текущую архитектуру. Несколько старых assertions ссылались на удалённые iteration-23/старше toolbar/title структуры и на workflow assumptions, которые уже не соответствовали самому supplied baseline; unrelated CI/release workflows не переписывались ради прохождения audit.
-
-## Изменённые / новые / удалённые файлы
-
-### Application/core source
-
-- `crates/app/src/ui/window.rs` → virtual title внутри первой list row, full-width/source settings wiring, единая command bar, optional tabs, More menu, unified sidebar, Temporary metadata presentation/status/discard, scroll-anchor preservation.
-- `crates/app/src/ui/editor.rs` → расчёт constrained/full editor content width + unit regression.
-- `crates/app/src/ui/shell.rs` → default UI token `Inter`.
-- `crates/app/src/ui/icons.rs` → export `CHECK`/More icon references для нового menu.
-- `crates/app/src/app_events.rs` → completion event explicit Temporary discard.
-- `crates/app/src/models/editor_view_state.rs` → projection cache key учитывает show-source mode и вызывает source projection.
-- `crates/app/src/models/vault_model.rs` → quick-open rebuild с metadata display names.
-- `crates/app/src/assets.rs` → 8 bundled font faces без PT Mono + registration `check.svg`.
-- `crates/app/src/font_catalog.rs` → PT Mono system-only behavior; recommended family seed соответствует bundled compatibility pack.
-- `crates/core/src/session.rs` → settings schema 2, новые settings/defaults и one-time PT-default migration.
-- `crates/core/src/display_map/builder.rs` → explicit always-source `DisplayMap` builder.
-- `crates/core/src/display_map/mod.rs` → export source display-map API.
-- `crates/core/src/quick_open.rs` → metadata title становится единственным filename search key при его наличии + regression test.
-- `crates/core/src/external_workspace.rs` → transactional explicit mirror discard + safety regression test.
-- `crates/core/tests/display_map_golden.rs` → golden test always-visible Markdown source markers/fences.
-
-### Assets/fonts
-
-- `crates/app/assets/icons/check.svg` → новый checked-state SVG.
-- `crates/app/assets/fonts/manifest.toml` → 8 payloads; PT Mono удалён.
-- `crates/app/assets/fonts/README.md` → новые default/system-font semantics.
-- `crates/app/assets/fonts/pt-mono/OFL.txt` → удалён вместе с больше не bundled PT Mono.
-- `crates/app/assets/fonts/pt-mono/PTMono-Regular.ttf` → удалён.
-
-### Docs / decisions / project audit
-
-- `CHANGELOG.md` → Iteration 24 summary.
-- `README.md` → актуальные font defaults/bundling semantics.
-- `docs/adr/0002-navigation-flow-tabs.md` → optional tabs amendment.
-- `docs/adr/0007-transient-workspace-block-focus-mode.md` → unified command row amendment.
-- `docs/adr/0010-managed-external-file-workspace.md` → metadata-name/search/discard/sidebar amendment.
-- `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` → §35.4 Iteration 24 constitution amendment.
-- `scripts/source-audit.sh` → current-architecture guards и Iteration 24 source contracts.
-- `docs/iteration_reports/inkvault-iteration-24-report.md` → этот отчёт; также поставляется отдельным файлом рядом с result ZIP.
+| Путь | Что и зачем |
+|---|---|
+| `README.md` | Актуальный Iteration-24 shell/fonts/title/Temporary-files status. |
+| `crates/core/src/session.rs` | Settings schema 2; `limit_editor_width`, `show_markdown_source`, `show_tabs`; Inter/JB defaults и one-time PT migration. |
+| `crates/core/src/display_map/builder.rs` | `show_source` projection mode поверх существующего source-authoritative DisplayMap. |
+| `crates/core/src/display_map/mod.rs` | Экспорт нового source-mode builder. |
+| `crates/core/tests/display_map_golden.rs` | Regression: source-mode показывает heading/emphasis/fences без caret focus. |
+| `crates/core/src/quick_open.rs` | Optional presentation title становится match surface для managed Quick Open; regression на отсутствие UUID-match. |
+| `crates/core/src/external_workspace.rs` | Explicit confirmed discard primitive, удаляющий только mirror+metadata; safety regression test. |
+| `crates/app/src/models/editor_view_state.rs` | `show_source` в projection cache; source-mode cache не зависит от движения caret. |
+| `crates/app/src/models/vault_model.rs` | Замена Quick Open items после metadata/external reconcile. |
+| `crates/app/src/ui/window.rs` | Основная GPUI интеграция: inline title в row 0, width/source/tabs settings, unified sidebar, top command bar, document menu, metadata search labels/indexing, external status/remove control. |
+| `crates/app/src/ui/shell.rs` | Default UI font token → Inter. |
+| `crates/app/src/ui/icons.rs` | Check icon token. |
+| `crates/app/src/assets.rs` | Bundled fonts сокращены до Inter/JB; register `check.svg`. |
+| `crates/app/src/font_catalog.rs` | PT Sans/PT Mono только canonicalized when discovered; не синтезируются как bundled recommendations. |
+| `crates/app/assets/icons/check.svg` | SVG checkmark для document menu. |
+| `crates/app/assets/fonts/manifest.toml` | 4 embedded variable faces с byte/SHA-256 pins. |
+| `crates/app/assets/fonts/README.md` | Bundled/system font policy. |
+| `crates/app/assets/fonts/pt-sans/` | **Удалено** из bundled assets; PT Sans теперь system-optional. |
+| `crates/app/assets/fonts/pt-mono/` | **Удалено** из bundled assets; PT Mono теперь system-optional. |
+| `docs/adr/0002-navigation-flow-tabs.md` | Clarification: visual strip optional per ADR-0012, flow model remains authority. |
+| `docs/adr/0010-managed-external-file-workspace.md` | Metadata-name search/presentation и safe hover-X discard amendment. |
+| `docs/adr/0011-default-inter-jetbrains-system-optional-pt.md` | Новое принятое решение по typography/default migration. |
+| `docs/adr/0012-top-command-bar-optional-tab-strip.md` | Новое принятое решение по shell/tab presentation/sidebar ownership. |
+| `docs/adr/README.md` | Индекс новых ADR. |
+| `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` | §35.4 Iteration-24 amendment; Iteration-22 PT default отмечен как исторически superseded только в typography части. |
+| `docs/architecture/inkvault-iteration-24-editor-shell-search-research.md` | Spike/root-cause note по title/ListState, source projection, tab model, fonts, metadata search и discard safety. |
+| `scripts/source-audit.sh` | Iteration-24 regression guards и обновление устаревших presentation assertions для sidebar/topbar/fonts. |
+| `docs/iteration_reports/inkvault-iteration-24-report.md` | Этот отчёт. |
 
 ## Важные архитектурные решения
 
-1. **Filename title остаётся UI-only, но теперь участвует в той же virtual-scroll geometry, что и source.** Это даёт нужное Obsidian-подобное ощущение без изменения document identity/offsets и без миграции Markdown bytes.
-2. **Full width вычисляется от реального editor viewport, а не повторяет shell arithmetic.** Tree/rail/minimap уже отняты layout-композицией; line-number gutter остаётся row decoration. Это снижает риск рассинхронизации при дальнейших shell changes.
-3. **Always-source — отдельная presentation projection, не мутация source/reveal state.** Cursor-driven hidden-marker behavior остаётся стандартным режимом, а setting лишь выбирает другой projection contract.
-4. **Tabs — presentation option поверх существующей flow/navigation модели.** Session/history contracts не удаляются; при скрытых tabs NewTab intent не создаёт невидимую дополнительную flow.
-5. **Temporary mirror path остаётся opaque identity.** User-facing search/display берётся из metadata, поэтому UUID-like basename не просачивается в UX и не становится пользовательским rename target.
-6. **Explicit discard отделён от safe-history cleanup.** Пользовательский X имеет собственную destructive transaction, которая может удалить dirty/unsourced mirror, но ни при каких условиях не удаляет external original. Это намеренно другой contract, чем автоматическая safe cleanup.
-7. **Temporary sidebar visibility session-only.** Special system vault не имеет права переписывать normal-vault preference.
-8. **PT compatibility migration versioned.** Schema bump не позволяет повторно «лечить» сознательный пользовательский выбор PT fonts при каждом запуске.
-9. **Новых dependencies нет.** Изменения используют существующие GPUI/text/index/session/external-workspace APIs.
+- **Filename title не смешивается с Markdown source.** Он только визуально находится в той же virtual row/content geometry. Это сохраняет source offsets, undo, plugins, save format и search body semantics.
+- **`ListState` остаётся единственной scroll/height authority.** Не добавлен второй scroll container или sticky header.
+- **Full-width и Show source — presentation settings.** Они не попадают в document/session content identity; Show source переиспользует существующую reveal projection.
+- **Tab strip ≠ navigation model.** Выключение strip не уничтожает durable flows/history и не создаёт второй navigation subsystem.
+- **Font policy меняется через schema migration, а не hardcoded fallback hack.** После schema 2 пользовательский выбор системного PT сохраняется.
+- **Managed metadata name — presentation/search truth, opaque path — identity truth.** Search index не переименовывает физические mirrors.
+- **Hover-X не обходит ADR-0010 durability invariant.** One-click destructive delete разрешён только для re-observed Synced; остальные требуют явного второго действия. External original не удаляется.
 
 ## Checks
 
 | Команда / проверка | Статус | Результат / причина |
 |---|---|---|
-| `bash -n` для `scripts/*.sh` | passed | 4 repository shell scripts синтаксически валидны |
-| `python3 -m py_compile scripts/*.py` | passed | Python packaging helper компилируется; созданный `__pycache__` затем удалён |
-| repo structured parse (`tomllib`, `json`, PyYAML, XML parser) | passed | 13 TOML, 4 JSON, 3 workflow YAML и 23 SVG разобраны без ошибок |
-| bundled-font manifest/hash + `fontTools.ttLib` parse | passed | 8/8 faces совпали по bytes/SHA-256; families: Inter, JetBrains Mono, PT Sans; `pt-mono/` отсутствует |
-| `bash scripts/source-audit.sh` | passed | final source tree: `448 PASS / 0 FAIL` |
-| `git diff --no-index --check /mnt/data/obs_v23_baseline_compare /mnt/data/obs_v24_work` | passed | whitespace diagnostics отсутствуют; `--no-index` возвращает `1` только потому, что деревья действительно различаются |
-| generated/secret/log scan | passed | нет generated `target/dist/node_modules/cache` dirs, secret/log-like файлов; `docs/build` сохранён как baseline documentation, не build artifact |
-| `unzip -t /mnt/data/inkvault-iteration-24-result.zip` | passed | ZIP integrity: compressed data без ошибок |
-| extract result ZIP + `bash scripts/source-audit.sh` | passed | extracted artifact: `448 PASS / 0 FAIL` |
-| extracted artifact structured/forbidden scan + report identity | passed | 291 repo files; 13 TOML, 4 JSON, 3 YAML, 23 SVG; forbidden/generated/secrets/logs отсутствуют; bundled report byte-identical standalone report |
-| `cargo fmt --all --check` | **not-run** | `cargo` и `rustfmt` отсутствуют в execution environment |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | **not-run** | Rust toolchain/clippy отсутствуют |
-| `cargo test --workspace --locked` | **not-run** | `cargo`/`rustc` отсутствуют |
-| `cargo build -p inkvault-app --release --locked` | **not-run** | `cargo`/`rustc` отсутствуют |
-| `cargo run -p inkvault-app --release --locked -- /absolute/path/to/vault` | **not-run** | нет Rust toolchain и native GPUI/macOS runtime |
-| native GPUI manual smoke against supplied screenshots | **not-run** | environment не предоставляет target GUI runtime/window interaction |
+| `bash scripts/source-audit.sh` | **failed (pre-existing baseline assertion)** | Current Iteration-24 result: `PASS=445 FAIL=1`. Единственный FAIL — Iteration-23 packaging assertion о manual-only workflows. Тот же untouched baseline `obs_v23` даёт `PASS=435 FAIL=1`. Архив baseline фактически содержит `ci.yml` с `pull_request`, `release-macos.yml` с tag `push` и не содержит заявленный в Iteration-23 report `manual-packages.yml`; current task workflows не менял. |
+| `find scripts -type f -name '*.sh' ... bash -n` | **passed** | Все shell scripts синтаксически валидны для Bash parser. |
+| `python3 -m py_compile scripts/package_portable.py` | **passed** | Python package helper компилируется в bytecode. Generated `__pycache__` удалён перед упаковкой. |
+| Parse repository `*.json` + `.github/workflows/*.yml` (`json`, PyYAML) | **passed** | JSON/YAML syntax parse clean. |
+| Parse `crates/app/assets/fonts/manifest.toml` + verify `bytes`/SHA-256 | **passed** | Все 4 Inter/JB payload соответствуют manifest. |
+| Static scan of Rust `include_bytes!` / `include_str!` targets | **passed** | Все literal asset include targets существуют. |
+| Static call-site/stale-symbol audit (`projection_with_reveal`, `index_document`, `start_initial_index`, removed toolbar constants/functions) | **passed** | Новые сигнатуры используются согласованно; удалённых toolbar/focus-guard symbols не осталось. |
+| `cargo fmt --all --check` | **not-run** | `cargo`/`rustfmt` отсутствуют в execution environment. |
+| `cargo test --workspace --locked` | **not-run** | Rust toolchain отсутствует. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | **not-run** | `cargo`/clippy отсутствуют. |
+| `cargo build -p inkvault-app --release --locked` | **not-run** | `cargo`/`rustc` отсутствуют. |
+| Native GPUI/macOS interaction smoke | **not-run** | Host — Linux x86_64; нет macOS window/runtime для проверки real layout/hit testing/traffic lights/font discovery. |
 
-## Точные команды build / run / manual verify
+### Не считать static checks доказательством native correctness
 
-На target host с pinned Rust `1.98.0`:
+В среде явно отсутствуют `cargo`, `rustc`, `rustup`, `just`; host определяется как Linux x86_64. Поэтому source audit не доказывает Rust type/borrow/API correctness и не доказывает визуальные GPUI bounds. Merge/release должен ждать native compiler gate и macOS smoke.
+
+### Предсуществующее несоответствие baseline, не исправленное этой итерацией
+
+Iteration-23 report/release docs и поздний handbook amendment заявляют manual-only workflows и explicit Cargo Packager config, но фактический `obs_v23` baseline имеет PR-triggered CI, tag-triggered macOS release, отсутствующий `manual-packages.yml`, а `release-macos.yml` вызывает `cargo packager --release` без `--config packager.json`. Это не связано с текущими 8 UI/editor требованиями; чтобы не смешивать юрисдикции и не менять release policy молча, workflow files оставлены как в baseline. Source audit поэтому честно сохраняет этот единственный pre-existing FAIL.
+
+## Точные команды build / run / verify
+
+### Native Rust gate
 
 ```bash
 rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
 rustup default 1.98.0
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-bash scripts/source-audit.sh
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build -p inkvault-app --release --locked
-cargo run -p inkvault-app --release --locked -- /absolute/path/to/test-vault
+bash scripts/source-audit.sh
 ```
 
-Manual verify:
+### Run обычного vault
 
-1. В обычном vault открыть длинную заметку: filename title должен быть визуально в одном content column с body, прокручиваться вместе с ним, не оставаться закреплённым сверху; первый клик по середине имени должен поставить caret близко к месту клика, rename/selection/clipboard/blur commit должны работать.
-2. Settings → Editor: переключить `Editor width` между `83 columns` и `Full width`; проверить resize окна, tree on/off, line numbers on/off, minimap on/off. Text не должен залезать под gutter/minimap, а scroll position не должен прыгать в начало.
-3. Settings / More → `Show source code`: при On `#`, `*`, link/fence markers остаются видимыми без caret; при Off возвращается существующее caret-reveal поведение.
-4. Скрыть sidebar: одновременно должны исчезнуть file tree и activity/plugin rail. Открыть обычный vault повторно — persisted normal-vault preference применяется. Открыть `Temporary files` — sidebar должен стартовать hidden независимо от normal preference.
-5. На clean settings проверить defaults: Inter для UI/tree/editor и JetBrains Mono для code. В edit mode mono code не должен выглядеть больше body из-за InkVault scaling. Если PT Mono установлен в OS, он должен появиться в font picker; explicit PT choice после сохранения не должен сам мигрировать обратно.
-6. На fresh/default settings tabs не показываются. Верхняя строка должна содержать Back → Forward → Git слева и Reading → `…` → Focus справа. Включить Navigation tabs — strip появляется под этой строкой; выключить — New Tab UI/behavior не создаёт невидимый tab flow.
-7. Открыть More menu: checked-state у Reading/Show source должен соответствовать настройкам; Find открывает существующий Cmd/Ctrl+F flow; Delete в обычном vault использует trash.
-8. В `Temporary files` импортировать файл с понятным внешним именем и opaque mirror basename. Quick Open/Global Search по metadata filename должен находить запись, а result row/content hit должен показывать metadata name, не UUID-like basename.
-9. В Temporary tree status dot должен быть слева от filename; hover показывает `×` в status color. Нажатие удаляет mirror + metadata entry. После этого **внешний original file обязан остаться на месте и с прежним содержимым**.
-10. Проверить git-history popup с tabs Off/On и focus mode: anchor должен оставаться под Git control новой command row.
+```bash
+cargo run -p inkvault-app --locked -- /absolute/path/to/vault
+```
+
+### Run external/system-file flow
+
+```bash
+cargo run -p inkvault-app --locked -- /absolute/path/to/sample.txt
+```
+
+### Manual verify — обязательный macOS smoke
+
+1. **Inline title:** открыть длинную заметку; убедиться, что title начинается ровно по той же text-column, что body, размер близок к editor text, click ставит caret по glyph position, Shift-selection/typing/Enter/blur переименовывают заметку, а vertical scroll уносит title вместе с первой строкой.
+2. **83/full width:** с line numbers + minimap + видимым/скрытым sidebar переключать `Editor width`; проверить 83-column cap и заполнение оставшегося viewport без захода под gutter/minimap.
+3. **Show source:** на headings, emphasis, links, lists и fenced code включить setting/document-menu item; markers должны оставаться видимыми независимо от caret. Выключение возвращает Live Preview reveal behavior без прыжка текущего source anchor.
+4. **Sidebar:** свежий normal vault стартует с left shell visible; hide убирает одновременно rail/plugins + tree. Temporary files при входе стартует hidden; ручное открытие/скрытие там не меняет saved normal-vault default.
+5. **Fonts:** на clean host проверить Inter UI/editor и JetBrains Mono fenced code; body/code в edit mode должны иметь одинаковую nominal size/line-height. Установить PT Sans/PT Mono системно и убедиться, что они появляются в selector; без установки их быть не должно.
+6. **Tabs/topbar:** default `show_tabs=false`; Back/Forward/Git/reading/ellipsis/focus находятся в самой верхней command bar и filename там отсутствует. Включить Tabs — strip должен появиться непосредственно под command bar; `Open in New Tab` доступен только тогда.
+7. **Temporary-files search:** импортировать файл с human name и opaque mirror ID; Quick Open/global/content search должны матчить/показывать metadata human name, а запрос по opaque mirror ID не должен выдавать файл как filename-match.
+8. **External status/remove:** synced gray, dirty/unsourced green, missing/conflict red; resting circle слева от имени, hover показывает same-color `×`. Synced удаляется из mirror; dirty/conflict/unsourced первый click только предупреждает, второй в 5 s удаляет mirror+metadata. Внешний original после обоих путей должен остаться на диске.
+9. **Document menu:** horizontal ellipsis открывает checked Reading/Show source, Find и Delete. Проверить закрытие по outside click и отсутствие click-through в editor.
+10. **Regression:** editor typing/selection/IME, Git history source-anchor switching, line-number gutter, minimap scrolling, file rename/move/trash в normal vault, plugin rail и transform preview.
 
 ## Известные ограничения
 
-- Native Rust compile/type-check не выполнен в этой среде. Static/source audit не является заменой `cargo check/test/clippy` и GPUI runtime smoke.
-- Pixel-level spacing/hover/traffic-light behavior новой topbar и exact title baseline относительно supplied screenshots нужно подтвердить на target macOS GPUI renderer; здесь нет возможности открыть приложение.
-- Full-width mode основан на measured `ListState` viewport. Source contract выглядит корректно, но resize/minimap/sidebar transitions должны быть проверены runtime smoke, особенно первый frame после layout change.
-- Temporary sourced title намеренно не редактируется inline: display name принадлежит external path. Это сохраняет ADR-0010 identity boundary; rename external source остаётся внешней операцией.
-- `PT Sans` не удалялся из bundle, потому что задание явно требовало удалить `PT Mono`; PT Sans оставлен как compatibility family. Если следующая product decision требует сделать **оба** PT family строго system-only, это отдельная маленькая asset-policy migration.
-- Body content по-прежнему участвует в full-text search. Изменение касается filename/title key и user-facing presentation: при content match Temporary result показывает metadata display name.
+- Rust compiler/clippy/tests и native GPUI smoke не запускались в этой среде; это главный блокирующий verification gap.
+- Визуальные детали title caret, macOS traffic-light/topbar spacing и exact font rasterization требуют реального macOS run.
+- PT Sans/PT Mono availability зависит от того, что конкретный platform font catalog сообщает GPUI; в Linux sandbox это не доказывает macOS discovery.
+- Для managed dirty/conflict/unsourced remove специально используется двухкликовое 5-second confirmation вместо безусловного single-click delete, чтобы не нарушить ADR-0010 и не уничтожить единственную durable copy.
+- Предсуществующее release-workflow/docs несоответствие baseline оставлено отдельным последующим maintenance item, а не смешано с этой UI итерацией.
 
 ## Что важно следующей итерации
 
-1. Первый gate — native `cargo fmt/clippy/test/build` на target Rust 1.98.0 и полный compiler diagnostic при любой ошибке.
-2. Затем один focused GPUI smoke-pass по 10 пунктам выше, особенно: first-click caret в title, scroll geometry, full-width resize, topbar/tab layout и Temporary discard safety.
-3. Если runtime покажет mismatch, исправлять по измеренному GPUI geometry/API diagnostic, не возвращая fixed overlay title, duplicate toolbar или opaque mirror name в user-facing search.
+1. Сначала прогнать pinned Rust 1.98 `fmt/test/clippy/build` и исправлять только реальные compiler/test failures, не маскируя их source checks.
+2. На macOS провести visual/input smoke именно по title-in-list, topbar/tab geometry, Show source, full-width, sidebar defaults и external hover-X confirmation.
+3. После UI acceptance отдельно решить baseline release-policy inconsistency: либо вернуть manual-only workflows + explicit `--config`, как требует поздний handbook amendment, либо принять новый ADR и синхронно обновить handbook/release docs/source audit.

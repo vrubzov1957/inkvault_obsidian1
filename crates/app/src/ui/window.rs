@@ -34,10 +34,12 @@ use crate::{
         editor::{
             EDITOR_BLANK_LINE_HEIGHT, EDITOR_BOTTOM_PADDING, EDITOR_FALLBACK_CH_EM,
             EDITOR_HIDDEN_LINE_HEIGHT, EDITOR_HORIZONTAL_PADDING, EDITOR_READABLE_COLUMNS,
-            EDITOR_TOP_PADDING, editor_content_width, readable_content_width,
+            EDITOR_TOP_PADDING, readable_content_width,
         },
         editor_block,
-        file_tree::{VisibleTreeRow, visible_rows},
+        file_tree::{
+            VisibleTreeRow, move_manual_path_before, ordered_paths, visible_rows_with_manual_order,
+        },
         icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
         search_panel::{
@@ -71,12 +73,13 @@ use inkvault_core::{
     },
     document::{CoordinateMapper, Document, EditorAdapter, encode_utf8, load_note_file},
     external_workspace::{
-        ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession, create_unsourced_mirror_entry,
-        discard_external_entry, export_external_entry, export_external_entry_to,
-        external_workspace_root, save_external_session,
+        DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
+        create_unsourced_mirror_entry, discard_external_entry, display_name_from_source,
+        export_external_entry, export_external_entry_to, external_workspace_root,
+        remove_external_entry_if_safe, save_external_session,
     },
     links::{LinkResolution, internal_link_at, resolve_wikilink},
-    quick_open::PathItemKind,
+    quick_open::{PathItem, PathItemKind},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
         SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
@@ -90,8 +93,9 @@ use inkvault_core::{
         TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
     },
     vault::{
-        TreeLabelColor, VaultDecorations, VaultDelta, VaultNodeKind, VaultWatcher, create_folder,
-        create_note, full_reconcile, full_reconcile_after_rename, move_to, move_to_trash, rename,
+        TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNodeKind,
+        VaultPresentationSettings, VaultWatcher, create_folder, create_note, full_reconcile,
+        full_reconcile_after_rename, move_to, move_to_trash, rename, save_metadata,
         save_vault_decorations, validate_rename_stem,
     },
 };
@@ -119,14 +123,14 @@ const LIVE_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const SCROLLBAR_INSET: f32 = 4.0;
 const SCROLLBAR_WIDTH: f32 = 7.0;
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
-const INLINE_TITLE_MAX_CHARS: usize = 32;
-const INLINE_TITLE_FONT_SCALE: f32 = 1.35;
-const INLINE_TITLE_GAP: f32 = 10.0;
+const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
+const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
+const TREE_DRAG_THRESHOLD_PX: f32 = 5.0;
 const EDITOR_TOOLBAR_HORIZONTAL_PADDING: f32 = 12.0;
 const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
 const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
 const NORMAL_TOPBAR_HEIGHT: f32 = 48.0;
-const TAB_STRIP_HEIGHT: f32 = 34.0;
+const TABBAR_HEIGHT: f32 = 36.0;
 const GIT_HISTORY_POPUP_GAP: f32 = 4.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
 // Roughly three editor rows on either side absorb wheel bursts without shaping an extra
@@ -730,22 +734,10 @@ struct RenameEdit {
 }
 
 #[derive(Clone, Debug)]
-struct InlineTitleRenderState {
-    file_id: FileId,
-    filename: String,
-    editable: bool,
-    edit: Option<RenameEdit>,
-    caret_visible: bool,
-    font_family: String,
-    font_size: f32,
-    ui_zoom: f32,
-}
-
-#[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Editor,
-    EditorToolbar,
     Tree(FileId),
+    Document,
 }
 
 #[derive(Clone, Debug)]
@@ -934,21 +926,12 @@ impl SettingsWindow {
         cx.spawn(async move |_, cx| {
             let _ = target.update(cx, move |workspace, window, cx| {
                 let reading_changed = workspace.app.settings.reading_mode != settings.reading_mode;
-                let source_changed =
-                    workspace.app.settings.show_markdown_source != settings.show_markdown_source;
-                let width_changed =
-                    workspace.app.settings.limit_editor_width != settings.limit_editor_width;
                 let zoom_changed =
                     (workspace.app.settings.ui_zoom - settings.ui_zoom).abs() >= f32::EPSILON;
                 let top_line = workspace.editor_list.logical_scroll_top().item_ix;
                 let top_source_line = workspace.editor.source_line_for_block_index(top_line);
-                let runtime_sidebar = workspace.app.sidebar_visible;
                 workspace.app.settings = settings.clone();
-                workspace.app.sidebar_visible = if workspace.external_workspace.is_some() {
-                    runtime_sidebar
-                } else {
-                    settings.sidebar_visible
-                };
+                workspace.app.sidebar_visible = settings.sidebar_visible;
                 workspace.vault.tree_sort = tree_sort;
                 workspace.sidebar_resize_active = false;
                 if zoom_changed {
@@ -957,10 +940,10 @@ impl SettingsWindow {
                 workspace.editor.invalidate_projection();
                 workspace.editor_list_document = None;
                 workspace.editor_list_revision = None;
-                if reading_changed || source_changed {
+                if reading_changed {
                     workspace.editor.pending_scroll_source_line = Some(top_source_line);
                     workspace.editor.pending_scroll_line = None;
-                } else if zoom_changed || width_changed {
+                } else if zoom_changed {
                     workspace.editor.pending_scroll_line = Some(top_line);
                 }
                 workspace.reset_minimap_for_navigation();
@@ -1404,6 +1387,17 @@ impl SettingsWindow {
             FontSettingTarget::Editor => self.settings.font_size = DEFAULT_EDITOR_FONT_SIZE,
             FontSettingTarget::Code => return,
         }
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn apply_editor_font_preset(&mut self, code_like: bool, cx: &mut Context<Self>) {
+        self.settings.editor_font_family = if code_like {
+            "PT Mono".into()
+        } else {
+            "PT Sans".into()
+        };
+        self.settings.code_font_family = "PT Mono".into();
         self.apply_to_workspace(cx);
         cx.notify();
     }
@@ -2121,8 +2115,12 @@ impl SettingsWindow {
                 } else {
                     "Hidden"
                 };
-                let tabs = if self.settings.show_tabs { "On" } else { "Off" };
                 let sidebar_width = format!("{:.0}px", self.settings.sidebar_width);
+                let tabs = if self.settings.show_tabs {
+                    "Shown"
+                } else {
+                    "Hidden"
+                };
                 card = card
                     .child(
                         Self::setting_row(
@@ -2131,24 +2129,6 @@ impl SettingsWindow {
                             "Use the arrows for quick changes, or click the font name to choose from the catalog.",
                         )
                         .child(self.font_control(FontSettingTarget::Interface, cx)),
-                    )
-                    .child(div().h(px(1.0)).bg(BORDER))
-                    .child(
-                        Self::setting_row(
-                            &self.settings,
-                            "Navigation tabs",
-                            "Show browser-like navigation flows below the top command bar. Disabled by default.",
-                        )
-                        .child(Self::control_button(
-                            &self.settings,
-                            "settings-window-tabs-visible",
-                            tabs,
-                            cx.listener(|this, _, _, cx| {
-                                this.settings.show_tabs = !this.settings.show_tabs;
-                                this.apply_to_workspace(cx);
-                                cx.notify();
-                            }),
-                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
@@ -2198,6 +2178,24 @@ impl SettingsWindow {
                             sidebar,
                             cx.listener(|this, _, _, cx| {
                                 this.settings.sidebar_visible = !this.settings.sidebar_visible;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Tabs",
+                            "Show the navigation-flow tab strip below the top command bar.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-tabs-visible",
+                            tabs,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.show_tabs = !this.settings.show_tabs;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
@@ -2257,26 +2255,56 @@ impl SettingsWindow {
                 } else {
                     "Off"
                 };
+                let minimap = self.settings.minimap_mode.label();
+                let minimap_width = format!("{:.0}px", self.settings.minimap_width);
                 let source = if self.settings.show_markdown_source {
                     "On"
                 } else {
                     "Off"
                 };
-                let width = if self.settings.limit_editor_width {
+                let width_mode = if self.settings.limit_editor_width {
                     "83 columns"
                 } else {
                     "Full width"
                 };
-                let minimap = self.settings.minimap_mode.label();
-                let minimap_width = format!("{:.0}px", self.settings.minimap_width);
                 card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Font presets",
+                            "Default uses PT Sans for notes and PT Mono for code. Code-like uses PT Mono for both.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-font-preset-default",
+                                    "Default",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_editor_font_preset(false, cx);
+                                    }),
+                                ))
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-font-preset-code-like",
+                                    "Code-like",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_editor_font_preset(true, cx);
+                                    }),
+                                )),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::setting_row(&self.settings, "Editor font", "Use the arrows for quick changes, or click the font name to choose from the catalog.")
                             .child(self.font_control(FontSettingTarget::Editor, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Code block font", "Use the arrows or click the name; this family is used only inside fenced code blocks.")
+                        Self::setting_row(&self.settings, "Code font", "Use the arrows or click the name; this family is used by fenced blocks and whole-document code languages.")
                             .child(self.font_control(FontSettingTarget::Code, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
@@ -2299,18 +2327,18 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Show source", "Always show Markdown syntax markers instead of hiding them away from the caret.")
-                            .child(Self::control_button(&self.settings, "settings-window-show-source", source, cx.listener(|this, _, _, cx| {
-                                this.settings.show_markdown_source = !this.settings.show_markdown_source;
+                        Self::setting_row(&self.settings, "Editor width", "Keep the readable 83-column cap or use all editor viewport width after gutters and minimap.")
+                            .child(Self::control_button(&self.settings, "settings-window-editor-width", width_mode, cx.listener(|this, _, _, cx| {
+                                this.settings.limit_editor_width = !this.settings.limit_editor_width;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }))),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Editor width", "Keep the 83-column reading measure or use all available editor width after gutter, minimap and sidebar geometry.")
-                            .child(Self::control_button(&self.settings, "settings-window-editor-width", width, cx.listener(|this, _, _, cx| {
-                                this.settings.limit_editor_width = !this.settings.limit_editor_width;
+                        Self::setting_row(&self.settings, "Show source", "Always show Markdown syntax markers instead of revealing them only near the caret.")
+                            .child(Self::control_button(&self.settings, "settings-window-show-source", source, cx.listener(|this, _, _, cx| {
+                                this.settings.show_markdown_source = !this.settings.show_markdown_source;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }))),
@@ -2714,6 +2742,13 @@ enum ScrollbarKind {
 struct ScrollbarDrag {
     kind: ScrollbarKind,
     pointer_delta: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TreeDragState {
+    file_id: FileId,
+    origin: Point<Pixels>,
+    dragging: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3240,8 +3275,13 @@ impl EditorSurface {
         &mut self,
         workspace: &WorkspaceWindow,
         window: &mut Window,
+        use_code_font: bool,
     ) -> (f32, f32) {
-        let family = workspace.app.settings.editor_font_family.clone();
+        let family = if use_code_font {
+            workspace.app.settings.code_font_family.clone()
+        } else {
+            workspace.app.settings.editor_font_family.clone()
+        };
         let pixel_size = workspace.app.settings.font_size * workspace.app.settings.ui_zoom;
         if let Some(cache) = self.font_metrics_cache.as_ref()
             && cache.family == family
@@ -3275,12 +3315,14 @@ struct TreeProjectionCache {
     tree_version: u64,
     sort_mode: TreeSortMode,
     expanded_epoch: u64,
+    manual_epoch: u64,
     rows: Arc<[VisibleTreeRow]>,
 }
 
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
+    vault_metadata: VaultMetadata,
     editor: EditorViewState,
     search: SearchState,
     find: FindState,
@@ -3320,6 +3362,8 @@ pub struct WorkspaceWindow {
     tree_list_ids: Vec<FileId>,
     tree_projection_cache: Option<TreeProjectionCache>,
     tree_expanded_epoch: u64,
+    tree_manual_epoch: u64,
+    tree_drag: Option<TreeDragState>,
     editor_surface: Entity<EditorSurface>,
     editor_list: ListState,
     editor_list_document: Option<DocumentId>,
@@ -3352,8 +3396,8 @@ pub struct WorkspaceWindow {
     pending_vault_switch: Option<PendingVaultSwitch>,
     external_workspace: Option<ExternalWorkspaceSession>,
     pending_external_exports: HashSet<DocumentId>,
-    pending_external_discards: HashSet<VaultRelativePath>,
     pending_external_save_targets: HashMap<DocumentId, std::path::PathBuf>,
+    pending_external_remove_confirm: Option<(VaultRelativePath, Instant)>,
     session_dirty_since: Option<Instant>,
     last_live_view_state_capture: Option<Instant>,
     last_persisted_session: VaultSession,
@@ -3372,32 +3416,42 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let external_workspace = init.external_session.clone();
-        let external_display_names = external_workspace
-            .as_ref()
-            .map(external_display_name_map)
-            .unwrap_or_default();
         let initial_relative_path = init.initial_relative_path.clone();
         if external_workspace.is_none() {
             app.settings.remember_vault(init.root.native.clone());
         }
-        // The managed Temporary workspace starts as an editor-first surface every time without
-        // overwriting the user's persisted normal-vault sidebar preference.
-        app.sidebar_visible = if external_workspace.is_some() {
-            false
-        } else {
-            app.settings.sidebar_visible
-        };
+        // Bootstrap already resolved the per-vault presentation before creating this window.
+        // Do not reapply a special external-vault override here or the first frame would differ
+        // from the durable vault metadata.
+        app.sidebar_visible = app.settings.sidebar_visible;
+        let persisted_focus_path = init
+            .metadata
+            .presentation
+            .as_ref()
+            .and_then(|presentation| presentation.editor_focus_path.clone());
         if let Err(error) = save_settings(&app.settings) {
             tracing::warn!(%error, "failed to persist app settings");
         }
         let (events_tx, events_rx) = async_channel::bounded::<AppEvent>(4096);
+        let external_index_names = external_workspace.as_ref().map(|session| {
+            session
+                .entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.cache_relative_path.clone(),
+                        entry.display_name.clone(),
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        });
         start_watcher_service(init.root.clone(), init.tree.clone(), events_tx.clone());
         start_initial_index(
             init.root.clone(),
             init.tree.clone(),
+            external_index_names,
             init.index_writer.commands.clone(),
             events_tx.clone(),
-            external_display_names.clone(),
         );
 
         let focus_handle = cx.focus_handle();
@@ -3463,6 +3517,7 @@ impl WorkspaceWindow {
                 init.session,
                 init.decorations,
             ),
+            vault_metadata: init.metadata,
             app,
             editor: EditorViewState::default(),
             search: SearchState::default(),
@@ -3509,6 +3564,8 @@ impl WorkspaceWindow {
             tree_list_ids: Vec::new(),
             tree_projection_cache: None,
             tree_expanded_epoch: 0,
+            tree_manual_epoch: 0,
+            tree_drag: None,
             editor_surface,
             editor_list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
             editor_list_document: None,
@@ -3541,8 +3598,8 @@ impl WorkspaceWindow {
             pending_vault_switch: None,
             external_workspace,
             pending_external_exports: HashSet::new(),
-            pending_external_discards: HashSet::new(),
             pending_external_save_targets: HashMap::new(),
+            pending_external_remove_confirm: None,
             session_dirty_since: None,
             last_live_view_state_capture: None,
             last_persisted_session,
@@ -3552,6 +3609,9 @@ impl WorkspaceWindow {
             decorations_write_thread: None,
             _theme_appearance_subscription: theme_appearance_subscription,
         };
+        if workspace.vault.tree_sort == TreeSortMode::Manual {
+            workspace.ensure_manual_tree_order_seeded();
+        }
         let restore_files = workspace
             .vault
             .tabs
@@ -3561,7 +3621,12 @@ impl WorkspaceWindow {
         for file_id in restore_files {
             workspace.ensure_note_loaded(file_id);
         }
-        if let Some(relative_path) = initial_relative_path
+
+        let requested_path = initial_relative_path
+            .clone()
+            .or_else(|| persisted_focus_path.clone());
+        let mut requested_path_opened = false;
+        if let Some(relative_path) = requested_path
             && let Some(file_id) = workspace
                 .vault
                 .tree
@@ -3569,21 +3634,43 @@ impl WorkspaceWindow {
                 .map(|node| node.id)
         {
             workspace.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+            requested_path_opened = true;
         }
-        workspace.refresh_external_quick_open();
+        if persisted_focus_path.is_some() && requested_path_opened {
+            workspace
+                .app
+                .workspace_block_focus
+                .toggle(WorkspaceBlockTarget::Editor);
+            // An explicit launch path wins over the previously focused document, but the mode is
+            // still restored and its durable path is updated to the newly opened file below.
+            workspace.persist_vault_presentation();
+        } else if persisted_focus_path.is_some() {
+            // Do not silently move a persisted focused-editor state to an unrelated session tab
+            // when its recorded file disappeared. A missing durable path invalidates the focus
+            // restore and is repaired in metadata immediately.
+            if let Some(presentation) = workspace.vault_metadata.presentation.as_mut() {
+                presentation.editor_focus_path = None;
+            }
+            workspace.persist_vault_metadata();
+        }
+        workspace.refresh_external_quick_open_items();
         // Legacy session tabs are migrated to flow tabs on the first coalesced session flush.
         workspace.mark_session_dirty();
         workspace
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut changed = if self.vault.active_file().is_none() {
+        let focus_cleared = if self.vault.active_file().is_none() {
             self.app
                 .workspace_block_focus
                 .clear_if_active(WorkspaceBlockTarget::Editor)
         } else {
             false
         };
+        if focus_cleared {
+            self.persist_vault_presentation();
+        }
+        let mut changed = focus_cleared;
         while let Ok(event) = self.events_rx.try_recv() {
             self.apply_event(event);
             changed = true;
@@ -4034,8 +4121,23 @@ impl WorkspaceWindow {
             AppEvent::VaultReconciled { tree, deltas } => {
                 self.handle_external_deltas(&deltas);
                 self.reindex_vault_deltas(&deltas);
+                // Reconcile scanners may allocate a fresh FileId for a renamed path. Bridge the
+                // explicit rename delta before replacing the snapshot so active tabs/documents do
+                // not retain an id that no longer exists in the tree.
+                for delta in &deltas {
+                    if let VaultDelta::Renamed {
+                        file_id: Some(previous),
+                        to,
+                        ..
+                    } = delta
+                        && let Some(current) = tree.by_path(to)
+                    {
+                        self.vault.remap_file_identity(*previous, current.id);
+                    }
+                }
                 self.vault.replace_tree(tree);
-                self.refresh_external_quick_open();
+                self.reconcile_manual_created_paths(&deltas);
+                self.refresh_external_quick_open_items();
                 self.mark_session_dirty();
                 self.schedule_git_status_refresh();
             }
@@ -4117,6 +4219,8 @@ impl WorkspaceWindow {
                 self.mark_session_dirty();
             }
             AppEvent::ExternalWorkspaceEntryCreated { entry } => {
+                let entry_path = entry.cache_relative_path.clone();
+                let entry_language = entry.language.clone();
                 let persist_error = if let Some(session) = self.external_workspace.as_mut() {
                     if session.entries.iter().any(|candidate| {
                         candidate.entry_id == entry.entry_id
@@ -4144,43 +4248,12 @@ impl WorkspaceWindow {
                 };
                 if let Some(message) = persist_error {
                     self.show_notice(message);
-                }
-                self.refresh_external_quick_open();
-            }
-            AppEvent::ExternalWorkspaceDiscardFinished {
-                relative_path,
-                result,
-            } => {
-                self.pending_external_discards.remove(&relative_path);
-                match result {
-                    Ok(session) => {
-                        let removed_file =
-                            self.vault.tree.by_path(&relative_path).map(|node| node.id);
-                        self.external_workspace = Some(session);
-                        if let Some(file_id) = removed_file {
-                            let removed = HashSet::from([file_id]);
-                            self.vault.remove_files_from_navigation(&removed);
-                            self.vault.loading_files.remove(&file_id);
-                            if let Some(document_id) = self.vault.file_to_document.remove(&file_id)
-                            {
-                                self.editor.dirty_since.remove(&document_id);
-                                self.editor.save_in_flight.remove(&document_id);
-                                self.pending_tab_close.remove(&document_id);
-                                self.pending_external_exports.remove(&document_id);
-                                self.pending_external_save_targets.remove(&document_id);
-                                self.vault.documents.remove(&document_id);
-                            }
-                            self.vault.selected_node = self.vault.active_file();
-                            self.restore_active_view_state();
-                        }
-                        self.refresh_external_quick_open();
-                        self.mark_session_dirty();
-                        self.show_notice("Removed file from Temporary vault");
-                    }
-                    Err(message) => {
-                        self.app.status_message = Some(message.clone());
-                        self.show_notice(message);
-                    }
+                } else if self
+                    .vault_metadata
+                    .set_document_language(entry_path, entry_language)
+                {
+                    self.persist_vault_metadata();
+                    self.editor.invalidate_projection();
                 }
             }
             AppEvent::ExternalObserved {
@@ -4259,6 +4332,8 @@ impl WorkspaceWindow {
                 result,
             } => match result {
                 Ok(updated) => {
+                    let updated_path = updated.cache_relative_path.clone();
+                    let updated_language = updated.language.clone();
                     if let Some(session) = self.external_workspace.as_mut() {
                         if let Some(entry) = session.entry_for_cache_mut(&relative_path) {
                             *entry = updated.clone();
@@ -4267,8 +4342,15 @@ impl WorkspaceWindow {
                             .iter_mut()
                             .find(|entry| entry.entry_id == updated.entry_id)
                         {
-                            *entry = updated;
+                            *entry = updated.clone();
                         }
+                    }
+                    if self
+                        .vault_metadata
+                        .set_document_language(updated_path, updated_language)
+                    {
+                        self.persist_vault_metadata();
+                        self.editor.invalidate_projection();
                     }
                     if let Some(session) = self.external_workspace.as_ref()
                         && let Err(error) = save_external_session(&self.vault.root.native, session)
@@ -4326,86 +4408,6 @@ impl WorkspaceWindow {
         }
     }
 
-    fn refresh_external_quick_open(&mut self) {
-        let Some(session) = self.external_workspace.as_ref() else {
-            return;
-        };
-        self.vault
-            .apply_quick_open_display_names(&external_display_name_map(session));
-    }
-
-    fn external_display_name(&self, relative: &VaultRelativePath) -> Option<&str> {
-        self.external_workspace
-            .as_ref()
-            .and_then(|session| session.entry_for_cache(relative))
-            .map(|entry| entry.display_name.as_str())
-    }
-
-    fn display_path_for_relative_path(&self, relative: &VaultRelativePath) -> String {
-        let Some(display_name) = self.external_display_name(relative) else {
-            return relative.0.to_string();
-        };
-        relative
-            .0
-            .parent()
-            .filter(|parent| !parent.as_str().is_empty())
-            .map_or_else(
-                || display_name.to_owned(),
-                |parent| format!("{parent}/{display_name}"),
-            )
-    }
-
-    fn request_discard_external_entry(&mut self, relative_path: VaultRelativePath) {
-        let Some(session) = self.external_workspace.clone() else {
-            return;
-        };
-        if !self.pending_external_discards.insert(relative_path.clone()) {
-            return;
-        }
-        let root = self.vault.root.clone();
-        let tree = self.vault.tree.clone();
-        let tx = self.events_tx.clone();
-        thread::spawn(move || {
-            let mut session = session;
-            match discard_external_entry(&root.native, &mut session, &relative_path) {
-                Ok(true) => {
-                    let reconcile = full_reconcile(&root, &tree);
-                    let _ = tx.send_blocking(AppEvent::ExternalWorkspaceDiscardFinished {
-                        relative_path: relative_path.clone(),
-                        result: Ok(session),
-                    });
-                    match reconcile {
-                        Ok((tree, deltas)) => {
-                            let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
-                        }
-                        Err(error) => {
-                            let _ = tx.send_blocking(AppEvent::OperationFailed {
-                                message: format!(
-                                    "Temporary vault reconcile failed after discard: {error}"
-                                ),
-                            });
-                        }
-                    }
-                }
-                Ok(false) => {
-                    let _ = tx.send_blocking(AppEvent::ExternalWorkspaceDiscardFinished {
-                        relative_path,
-                        result: Err(
-                            "Managed mirror is no longer present in Temporary vault metadata"
-                                .into(),
-                        ),
-                    });
-                }
-                Err(error) => {
-                    let _ = tx.send_blocking(AppEvent::ExternalWorkspaceDiscardFinished {
-                        relative_path,
-                        result: Err(format!("Could not remove managed mirror: {error}")),
-                    });
-                }
-            }
-        });
-    }
-
     fn handle_external_deltas(&mut self, deltas: &[VaultDelta]) {
         for delta in deltas {
             match delta {
@@ -4428,6 +4430,7 @@ impl WorkspaceWindow {
                     }
                 }
                 VaultDelta::Deleted { path, .. } => {
+                    self.remove_vault_metadata_path_prefix(path);
                     if self.vault.decorations.remove_path_prefix(path) {
                         self.mark_decorations_dirty();
                     }
@@ -4454,6 +4457,7 @@ impl WorkspaceWindow {
                     }
                 }
                 VaultDelta::Renamed { file_id, from, to } => {
+                    self.rewrite_vault_metadata_path_prefix(from, to);
                     let external_metadata_error = {
                         let vault_root = self.vault.root.native.clone();
                         self.external_workspace.as_mut().and_then(|session| {
@@ -4509,7 +4513,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn reindex_vault_deltas(&self, deltas: &[VaultDelta]) {
+    fn reindex_vault_deltas(&mut self, deltas: &[VaultDelta]) {
         let mut deletes = Vec::new();
         let mut upserts = Vec::new();
         for delta in deltas {
@@ -4541,11 +4545,18 @@ impl WorkspaceWindow {
 
         let root = self.vault.root.clone();
         let commands = self.index_writer.commands.clone();
-        let external_display_names = self
-            .external_workspace
-            .as_ref()
-            .map(external_display_name_map)
-            .unwrap_or_default();
+        let external_index_names = self.external_workspace.as_ref().map(|session| {
+            session
+                .entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.cache_relative_path.clone(),
+                        entry.display_name.clone(),
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        });
         thread::spawn(move || {
             for path in deletes {
                 let _ = commands.send_blocking(IndexCommand::DeleteByPath(path.0.to_string()));
@@ -4555,12 +4566,16 @@ impl WorkspaceWindow {
                 let Ok(loaded) = load_note_file(&native_path) else {
                     continue;
                 };
-                let external_name = external_display_names.get(&relative_path).cloned();
-                let file_name = external_name
-                    .clone()
-                    .unwrap_or_else(|| relative_path.file_name().to_owned());
-                let title = external_name
-                    .unwrap_or_else(|| title_from_source(&loaded.decoded.text, &file_name));
+                let file_name = match external_index_names.as_ref() {
+                    Some(names) => {
+                        let Some(name) = names.get(&relative_path) else {
+                            continue;
+                        };
+                        name.clone()
+                    }
+                    None => relative_path.file_name().to_owned(),
+                };
+                let title = title_from_source(&loaded.decoded.text, &file_name);
                 let mtime_ns = loaded
                     .modified
                     .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -4579,6 +4594,8 @@ impl WorkspaceWindow {
                 let _ = commands.send_blocking(IndexCommand::Upsert(index_document));
             }
         });
+        self.search.last_dispatched_query.clear();
+        self.search.last_dispatched_scope = None;
     }
 
     fn ensure_note_loaded(&mut self, file_id: FileId) {
@@ -4633,11 +4650,8 @@ impl WorkspaceWindow {
             NavigationDisposition::CurrentTab => {
                 self.vault.navigate_active(file_id);
             }
-            NavigationDisposition::NewTab if self.app.settings.show_tabs => {
-                self.vault.open_new_tab(file_id);
-            }
             NavigationDisposition::NewTab => {
-                self.vault.navigate_active(file_id);
+                self.vault.open_new_tab(file_id);
             }
         }
         self.vault.selected_node = Some(file_id);
@@ -4656,6 +4670,9 @@ impl WorkspaceWindow {
             .session
             .touch_spotlight_file(&relative_path, unix_now_ms());
         self.mark_session_dirty();
+        if self.editor_focus_mode_active() {
+            self.persist_vault_presentation();
+        }
     }
 
     fn spawn_open_note(&mut self, file_id: FileId) {
@@ -5682,25 +5699,6 @@ impl WorkspaceWindow {
     }
 
     fn commit_rename(&mut self) -> bool {
-        let mut title_was_truncated = false;
-        if let Some(edit) = self.rename_edit.as_mut()
-            && edit.surface == RenameSurface::Header
-        {
-            let truncated = truncate_filename_title(&edit.value, INLINE_TITLE_MAX_CHARS);
-            if truncated != edit.value {
-                edit.value = truncated;
-                edit.cursor = edit.value.len();
-                edit.selection_anchor = None;
-                title_was_truncated = true;
-            }
-        }
-        if title_was_truncated {
-            let message = format!(
-                "Filename was truncated to {INLINE_TITLE_MAX_CHARS} characters before rename"
-            );
-            self.app.status_message = Some(message.clone());
-            self.show_notice(message);
-        }
         let Some(edit) = self.rename_edit.as_ref() else {
             return true;
         };
@@ -6400,6 +6398,95 @@ impl WorkspaceWindow {
         self.search.last_dispatched_scope = None;
     }
 
+    fn external_display_name_for_path(&self, path: &VaultRelativePath) -> Option<&str> {
+        self.external_workspace
+            .as_ref()
+            .and_then(|session| session.entry_for_cache(path))
+            .map(|entry| entry.display_name.as_str())
+            .filter(|name| !name.is_empty())
+    }
+
+    fn display_name_for_path(&self, path: &VaultRelativePath, fallback: &str) -> String {
+        self.external_display_name_for_path(path)
+            .unwrap_or(fallback)
+            .to_owned()
+    }
+
+    fn document_language_for_path(&self, path: &VaultRelativePath) -> DocumentLanguage {
+        self.vault_metadata
+            .document_language(path)
+            .cloned()
+            .or_else(|| {
+                self.external_workspace
+                    .as_ref()
+                    .and_then(|session| session.entry_for_cache(path))
+                    .map(|entry| entry.language.clone())
+            })
+            .unwrap_or(DocumentLanguage::Markdown)
+    }
+
+    fn display_name_for_search_path(&self, relative_path: &str) -> String {
+        let path = VaultRelativePath(relative_path.into());
+        self.external_display_name_for_path(&path)
+            .map(str::to_owned)
+            .unwrap_or_else(|| result_file_name(relative_path).to_owned())
+    }
+
+    fn display_search_path_detail(&self, relative_path: &str) -> String {
+        let path = VaultRelativePath(relative_path.into());
+        if self.external_display_name_for_path(&path).is_some() {
+            String::new()
+        } else {
+            relative_path.to_owned()
+        }
+    }
+
+    fn display_path_item_detail(&self, item: &PathItem) -> String {
+        if item.kind == PathItemKind::Markdown
+            && self
+                .external_display_name_for_path(&item.relative_path)
+                .is_some()
+        {
+            String::new()
+        } else {
+            item.relative_path.0.to_string()
+        }
+    }
+
+    fn refresh_external_quick_open_items(&mut self) {
+        let Some(session) = self.external_workspace.as_ref() else {
+            return;
+        };
+        let items = self
+            .vault
+            .tree
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.kind {
+                VaultNodeKind::Markdown => {
+                    let entry = session.entry_for_cache(&node.relative_path)?;
+                    let display_name = entry.display_name.clone();
+                    Some(PathItem {
+                        file_id: node.id,
+                        kind: PathItemKind::Markdown,
+                        relative_path: node.relative_path.clone(),
+                        file_name: display_name.clone(),
+                        title: Some(display_name),
+                    })
+                }
+                VaultNodeKind::Folder => Some(PathItem {
+                    file_id: node.id,
+                    kind: PathItemKind::Folder,
+                    relative_path: node.relative_path.clone(),
+                    file_name: node.name.clone(),
+                    title: None,
+                }),
+                VaultNodeKind::Image(_) => None,
+            })
+            .collect::<Vec<_>>();
+        self.vault.replace_quick_open_items(items);
+    }
+
     fn refresh_spotlight_fast(&mut self) {
         if self.search.mode != SearchMode::Spotlight {
             return;
@@ -6439,7 +6526,7 @@ impl WorkspaceWindow {
                             file_id: node.id,
                             kind: PathItemKind::Markdown,
                             relative_path: node.relative_path.clone(),
-                            file_name: node.name.clone(),
+                            file_name: self.display_name_for_path(&node.relative_path, &node.name),
                             title: None,
                         }
                     })
@@ -6472,18 +6559,12 @@ impl WorkspaceWindow {
                         file_id: node.id,
                         kind: PathItemKind::Markdown,
                         relative_path: node.relative_path.clone(),
-                        file_name: node.name.clone(),
+                        file_name: self.display_name_for_path(&node.relative_path, &node.name),
                         title: None,
                     });
                     if recent_files.len() == 5 {
                         break;
                     }
-                }
-            }
-            for item in &mut recent_files {
-                if let Some(display_name) = self.external_display_name(&item.relative_path) {
-                    item.file_name = display_name.to_owned();
-                    item.title = Some(display_name.to_owned());
                 }
             }
             self.search.spotlight_recent_files = recent_files;
@@ -6558,11 +6639,13 @@ impl WorkspaceWindow {
             self.show_notice("The current note path is unavailable");
             return;
         };
-        let display_name = self
-            .external_display_name(&path)
-            .map(str::to_owned)
-            .or_else(|| self.vault.tree.node(file_id).map(|node| node.name.clone()))
-            .unwrap_or_else(|| path.file_name().to_owned());
+        let fallback = self
+            .vault
+            .tree
+            .node(file_id)
+            .map(|node| node.name.as_str())
+            .unwrap_or_else(|| path.file_name());
+        let display_name = self.display_name_for_path(&path, fallback);
         self.invalidate_search_dispatch();
         self.search.spotlight_scope = Some(SpotlightScope::current_file(
             path.0.to_string(),
@@ -7273,9 +7356,24 @@ impl WorkspaceWindow {
         self.editor.pending_scroll_line = None;
         self.persist_app_settings();
         self.show_notice(if self.app.settings.show_markdown_source {
-            "Markdown source markers are always visible"
+            "Markdown source markers always visible"
         } else {
             "Markdown source markers follow the caret"
+        });
+        cx.notify();
+    }
+
+    fn toggle_editor_width_mode(&mut self, cx: &mut Context<Self>) {
+        let top_line = self.editor_list.logical_scroll_top().item_ix;
+        self.app.settings.limit_editor_width = !self.app.settings.limit_editor_width;
+        self.editor_list_document = None;
+        self.editor_list_revision = None;
+        self.editor.pending_scroll_line = Some(top_line);
+        self.persist_app_settings();
+        self.show_notice(if self.app.settings.limit_editor_width {
+            "Editor width limited to 83 columns"
+        } else {
+            "Editor uses full available width"
         });
         cx.notify();
     }
@@ -7589,14 +7687,15 @@ impl WorkspaceWindow {
         } else {
             self.editor.reveal_line
         };
-        let reveal_spans = if self.app.settings.show_markdown_source {
-            Vec::new()
-        } else {
+        let language = self.document_language_for_path(&document.relative_path);
+        let reveal_spans = if language.is_markdown() {
             reveal_cursor
                 .map(|cursor| inline_reveal_spans_at(&source, reveal_line, cursor))
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        let map = self.editor.projection_with_reveal(
+        let map = self.editor.projection_for_language(
             document_id,
             revision,
             &source,
@@ -7604,6 +7703,7 @@ impl WorkspaceWindow {
             reveal_cursor,
             self.app.settings.reading_mode,
             self.app.settings.show_markdown_source,
+            &language,
         );
         if map.blocks.is_empty() {
             return;
@@ -8379,6 +8479,19 @@ impl WorkspaceWindow {
                 let mut flush_latest = false;
                 let mut committed_relative_path = None;
                 let mut committed_source = None;
+                let external_index_name =
+                    self.vault.documents.get(&document_id).and_then(|document| {
+                        self.external_workspace
+                            .as_ref()
+                            .and_then(|session| session.entry_for_cache(&document.relative_path))
+                            .map(|entry| {
+                                if entry.original_path.is_none() {
+                                    display_name_from_source(&document.editor.source())
+                                } else {
+                                    entry.display_name.clone()
+                                }
+                            })
+                    });
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     committed_relative_path = Some(document.relative_path.clone());
                     committed_source = Some(document.editor.source());
@@ -8386,6 +8499,12 @@ impl WorkspaceWindow {
                     document.last_saved_revision = revision;
                     if document.editor.revision() == revision {
                         document.disk.save_state = SaveState::Clean;
+                        let doc =
+                            index_document(document, fingerprint, external_index_name.as_deref());
+                        let _ = self
+                            .index_writer
+                            .commands
+                            .try_send(IndexCommand::Upsert(doc));
                         clean = true;
                     } else {
                         document.disk.save_state = SaveState::Dirty {
@@ -8421,19 +8540,8 @@ impl WorkspaceWindow {
                     tracing::warn!(%error, "failed to persist external mirror save metadata");
                     self.show_notice("Mirror was saved, but its metadata could not be persisted");
                 }
-                self.refresh_external_quick_open();
+                self.refresh_external_quick_open_items();
                 if clean {
-                    let external_name = committed_relative_path
-                        .as_ref()
-                        .and_then(|relative| self.external_display_name(relative))
-                        .map(str::to_owned);
-                    if let Some(document) = self.vault.documents.get(&document_id) {
-                        let doc = index_document(document, fingerprint, external_name.as_deref());
-                        let _ = self
-                            .index_writer
-                            .commands
-                            .try_send(IndexCommand::Upsert(doc));
-                    }
                     if self.pending_external_exports.remove(&document_id)
                         && let Some(relative_path) = committed_relative_path
                     {
@@ -8666,7 +8774,12 @@ impl WorkspaceWindow {
         let task = gpui::background_executor()
             .spawn(async move { bootstrap::prepare_workspace(path, false) });
         cx.spawn(async move |this, cx| match task.await {
-            Ok(init) => {
+            Ok(mut init) => {
+                // Resolve the destination vault's persisted theme/fonts/sidebar/focus state before
+                // replacing the current GPUI root. Otherwise an in-window vault switch would
+                // briefly inherit (and potentially persist) the source vault's presentation.
+                let mut resolved_settings = settings;
+                bootstrap::resolve_workspace_presentation(&mut init, &mut resolved_settings);
                 let Some(workspace_handle) = window_handle.downcast::<WorkspaceWindow>() else {
                     return;
                 };
@@ -8689,8 +8802,14 @@ impl WorkspaceWindow {
                     return;
                 }
                 let replaced = window_handle.update(cx, move |_, window, app| {
+                    theme::commit_selection(app, resolved_settings.theme.clone());
                     window.replace_root(app, move |window, cx| {
-                        WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx)
+                        WorkspaceWindow::new(
+                            init,
+                            AppModel::new(resolved_settings, diagnostics),
+                            window,
+                            cx,
+                        )
                     });
                 });
                 if let Err(error) = replaced {
@@ -8732,22 +8851,277 @@ impl WorkspaceWindow {
         self.begin_open_vault(window, cx);
     }
 
-    fn persist_app_settings(&mut self) {
-        if self.external_workspace.is_none() {
-            self.app.settings.sidebar_visible = self.app.sidebar_visible;
+    fn ensure_manual_tree_order_seeded(&mut self) {
+        let seed_sort = if self.vault.tree_sort == TreeSortMode::Manual {
+            TreeSortMode::NameAscending
+        } else {
+            self.vault.tree_sort
+        };
+        let next = if self.vault_metadata.manual_tree_order.is_empty() {
+            ordered_paths(&self.vault.tree, seed_sort, &[])
+        } else {
+            ordered_paths(
+                &self.vault.tree,
+                TreeSortMode::Manual,
+                &self.vault_metadata.manual_tree_order,
+            )
+        };
+        if next != self.vault_metadata.manual_tree_order {
+            self.vault_metadata.manual_tree_order = next;
+            self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+            self.persist_vault_metadata();
         }
+    }
+
+    fn rewrite_vault_metadata_path_prefix(
+        &mut self,
+        from: &VaultRelativePath,
+        to: &VaultRelativePath,
+    ) {
+        let mut changed = self.vault_metadata.rewrite_document_path_prefix(from, to);
+        for path in &mut self.vault_metadata.manual_tree_order {
+            if let Some(rewritten) = rewritten_relative_path(path, from, to) {
+                if *path != rewritten {
+                    *path = rewritten;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(focus_path) = self
+            .vault_metadata
+            .presentation
+            .as_mut()
+            .and_then(|presentation| presentation.editor_focus_path.as_mut())
+            && let Some(rewritten) = rewritten_relative_path(focus_path, from, to)
+            && *focus_path != rewritten
+        {
+            *focus_path = rewritten;
+            changed = true;
+        }
+        if changed {
+            self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+            self.persist_vault_metadata();
+        }
+    }
+
+    fn remove_vault_metadata_path_prefix(&mut self, removed: &VaultRelativePath) {
+        let mut changed = self.vault_metadata.remove_document_path_prefix(removed);
+        let before = self.vault_metadata.manual_tree_order.len();
+        self.vault_metadata
+            .manual_tree_order
+            .retain(|path| !path_is_within(path, removed));
+        changed |= before != self.vault_metadata.manual_tree_order.len();
+        if self
+            .vault_metadata
+            .presentation
+            .as_ref()
+            .and_then(|presentation| presentation.editor_focus_path.as_ref())
+            .is_some_and(|path| path_is_within(path, removed))
+        {
+            if let Some(presentation) = self.vault_metadata.presentation.as_mut() {
+                presentation.editor_focus_path = None;
+            }
+            changed = true;
+        }
+        if changed {
+            self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+            self.persist_vault_metadata();
+        }
+    }
+
+    fn place_manual_tree_path_after(
+        &mut self,
+        path: &VaultRelativePath,
+        reference: Option<&VaultRelativePath>,
+    ) {
+        if self.vault.tree_sort != TreeSortMode::Manual {
+            return;
+        }
+        self.ensure_manual_tree_order_seeded();
+        let Some(node) = self.vault.tree.by_path(path) else {
+            return;
+        };
+        let parent = node.parent;
+        self.vault_metadata
+            .manual_tree_order
+            .retain(|known| known != path);
+
+        let reference_index = reference.and_then(|reference| {
+            let reference_node = self.vault.tree.by_path(reference)?;
+            (reference_node.parent == parent)
+                .then(|| {
+                    self.vault_metadata
+                        .manual_tree_order
+                        .iter()
+                        .position(|known| known == reference)
+                })
+                .flatten()
+        });
+        let insert_at = reference_index.map_or_else(
+            || {
+                self.vault_metadata
+                    .manual_tree_order
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, known)| {
+                        self.vault
+                            .tree
+                            .by_path(known)
+                            .is_some_and(|known_node| known_node.parent == parent)
+                            .then_some(index + 1)
+                    })
+                    .max()
+                    .unwrap_or(self.vault_metadata.manual_tree_order.len())
+            },
+            |index| index + 1,
+        );
+        self.vault_metadata.manual_tree_order.insert(
+            insert_at.min(self.vault_metadata.manual_tree_order.len()),
+            path.clone(),
+        );
+        self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+        self.persist_vault_metadata();
+    }
+
+    fn reconcile_manual_created_paths(&mut self, deltas: &[VaultDelta]) {
+        if self.vault.tree_sort != TreeSortMode::Manual {
+            return;
+        }
+        let mut reference = self
+            .vault
+            .active_file()
+            .and_then(|file_id| self.vault.path_for_file(file_id));
+        for delta in deltas {
+            if let VaultDelta::Created(observation) = delta {
+                self.place_manual_tree_path_after(&observation.path, reference.as_ref());
+                reference = Some(observation.path.clone());
+            }
+        }
+    }
+
+    fn begin_tree_drag_candidate(&mut self, file_id: FileId, origin: Point<Pixels>) {
+        self.tree_drag = Some(TreeDragState {
+            file_id,
+            origin,
+            dragging: false,
+        });
+    }
+
+    fn update_tree_drag(&mut self, event: &MouseMoveEvent) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(drag) = self.tree_drag.as_mut() else {
+            return;
+        };
+        if drag.dragging {
+            return;
+        }
+        let dx = f32::from(event.position.x) - f32::from(drag.origin.x);
+        let dy = f32::from(event.position.y) - f32::from(drag.origin.y);
+        if dx.mul_add(dx, dy * dy).sqrt() >= TREE_DRAG_THRESHOLD_PX {
+            drag.dragging = true;
+        }
+    }
+
+    fn finish_tree_drag(&mut self, target: FileId, cx: &mut Context<Self>) {
+        let Some(drag) = self.tree_drag.take() else {
+            return;
+        };
+        if !drag.dragging || drag.file_id == target {
+            return;
+        }
+        let Some(source_node) = self.vault.tree.node(drag.file_id).cloned() else {
+            return;
+        };
+        let Some(target_node) = self.vault.tree.node(target).cloned() else {
+            return;
+        };
+        if source_node.parent != target_node.parent {
+            self.show_notice("Manual sorting reorders siblings; filesystem moves still use Move");
+            cx.notify();
+            return;
+        }
+
+        let seed_sort = self.vault.tree_sort;
+        if self.vault_metadata.manual_tree_order.is_empty() {
+            self.vault_metadata.manual_tree_order = ordered_paths(&self.vault.tree, seed_sort, &[]);
+        } else {
+            self.vault_metadata.manual_tree_order = ordered_paths(
+                &self.vault.tree,
+                TreeSortMode::Manual,
+                &self.vault_metadata.manual_tree_order,
+            );
+        }
+        if !move_manual_path_before(
+            &mut self.vault_metadata.manual_tree_order,
+            &source_node.relative_path,
+            &target_node.relative_path,
+        ) {
+            return;
+        }
+        self.vault.tree_sort = TreeSortMode::Manual;
+        self.vault.session.tree_sort = TreeSortMode::Manual;
+        self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+        self.mark_session_dirty();
+        self.persist_vault_metadata();
+        self.show_notice("Manual file order enabled");
+        cx.notify();
+    }
+
+    fn persist_vault_metadata(&mut self) {
+        if let Some(presentation) = self.vault_metadata.presentation.as_mut() {
+            presentation.normalize();
+        }
+        if let Err(error) = save_metadata(&self.vault.root.native, &self.vault_metadata) {
+            tracing::warn!(%error, "failed to persist vault metadata");
+            self.app.status_message = Some(format!("Vault metadata persistence failed: {error}"));
+        }
+    }
+
+    fn persist_vault_presentation(&mut self) {
+        let focus_path = self
+            .editor_focus_mode_active()
+            .then(|| {
+                self.vault
+                    .active_file()
+                    .and_then(|file_id| self.vault.path_for_file(file_id))
+            })
+            .flatten();
+        let presentation = self.vault_metadata.presentation.get_or_insert_with(|| {
+            VaultPresentationSettings::from_app_settings(
+                &self.app.settings,
+                self.app.sidebar_visible,
+            )
+        });
+        presentation.theme = self.app.settings.theme.clone();
+        presentation.ui_font_family = self.app.settings.ui_font_family.clone();
+        presentation.tree_font_family = self.app.settings.tree_font_family.clone();
+        presentation.editor_font_family = self.app.settings.editor_font_family.clone();
+        presentation.code_font_family = self.app.settings.code_font_family.clone();
+        presentation.ui_font_size = self.app.settings.ui_font_size;
+        presentation.tree_font_size = self.app.settings.tree_font_size;
+        presentation.editor_font_size = self.app.settings.font_size;
+        presentation.sidebar_visible = self.app.sidebar_visible;
+        presentation.editor_focus_path = focus_path;
+        self.persist_vault_metadata();
+    }
+
+    fn persist_app_settings(&mut self) {
+        // Keep app-global settings for landing/auxiliary UI and non-vault preferences. The active
+        // vault owns theme/typography/sidebar/focus and overrides those fields during bootstrap.
+        self.app.settings.sidebar_visible = self.app.sidebar_visible;
         self.app.settings.normalize();
         if let Err(error) = save_settings(&self.app.settings) {
             tracing::warn!(%error, "failed to persist app settings");
             self.app.status_message = Some(format!("Settings persistence failed: {error}"));
         }
+        self.persist_vault_presentation();
     }
 
     fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.app.sidebar_visible = visible;
-        if self.external_workspace.is_none() {
-            self.app.settings.sidebar_visible = visible;
-        }
+        self.app.settings.sidebar_visible = visible;
         if !visible {
             self.sidebar_resize_active = false;
         }
@@ -8812,7 +9186,10 @@ impl WorkspaceWindow {
         self.context_menu = None;
         self.font_picker = None;
         self.settings_open = false;
-        let settings = self.app.settings.clone();
+        let mut settings = self.app.settings.clone();
+        if self.external_workspace.is_some() {
+            settings.sidebar_visible = self.app.sidebar_visible;
+        }
         let tree_sort = self.vault.tree_sort;
         let available_fonts = self.available_fonts.clone();
         let target_workspace = window.window_handle();
@@ -10239,23 +10616,80 @@ impl WorkspaceWindow {
         self.tree_list_ids = next_ids;
     }
 
+    fn request_remove_external_entry(
+        &mut self,
+        relative: VaultRelativePath,
+        status: ExternalFileStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let confirmed =
+            self.pending_external_remove_confirm
+                .as_ref()
+                .is_some_and(|(pending, since)| {
+                    pending == &relative && since.elapsed() <= Duration::from_secs(5)
+                });
+        if status != ExternalFileStatus::Synced && !confirmed {
+            self.pending_external_remove_confirm = Some((relative, now));
+            self.show_notice("This mirror has unsynced/conflicting data. Click its × again within 5 seconds to discard the mirror snapshot; the original external file is not deleted.");
+            cx.notify();
+            return;
+        }
+
+        let root = self.vault.root.native.clone();
+        let result = if let Some(session) = self.external_workspace.as_mut() {
+            if confirmed {
+                discard_external_entry(&root, session, &relative)
+            } else {
+                remove_external_entry_if_safe(&root, session, &relative)
+            }
+        } else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                let _ = self
+                    .index_writer
+                    .commands
+                    .try_send(IndexCommand::DeleteByPath(relative.0.to_string()));
+                self.refresh_external_quick_open_items();
+                self.pending_external_remove_confirm = None;
+                self.context_menu = None;
+                self.show_notice("Removed from Temporary files mirror");
+            }
+            Err(error) => {
+                self.pending_external_remove_confirm = Some((relative, now));
+                self.show_notice(format!("Mirror changed or could not be removed: {error}. Click × again within 5 seconds only if you want to discard the mirror snapshot."));
+            }
+        }
+        cx.notify();
+    }
+
     fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let tree_version = self.vault.tree.version;
         let sort_mode = self.vault.tree_sort;
         let expanded_epoch = self.tree_expanded_epoch;
+        let manual_epoch = self.tree_manual_epoch;
         let cache_matches = self.tree_projection_cache.as_ref().is_some_and(|cache| {
             cache.tree_version == tree_version
                 && cache.sort_mode == sort_mode
                 && cache.expanded_epoch == expanded_epoch
+                && cache.manual_epoch == manual_epoch
         });
         if !cache_matches {
-            let rows: Arc<[VisibleTreeRow]> =
-                visible_rows(&self.vault.tree, &self.vault.expanded, sort_mode).into();
+            let rows: Arc<[VisibleTreeRow]> = visible_rows_with_manual_order(
+                &self.vault.tree,
+                &self.vault.expanded,
+                sort_mode,
+                &self.vault_metadata.manual_tree_order,
+            )
+            .into();
             self.sync_tree_list_rows(&rows);
             self.tree_projection_cache = Some(TreeProjectionCache {
                 tree_version,
                 sort_mode,
                 expanded_epoch,
+                manual_epoch,
                 rows,
             });
         }
@@ -10314,39 +10748,6 @@ impl WorkspaceWindow {
 
             let tree_label = decorations.tree_label(&row.node.relative_path);
             let external_status = external_entry.map(|(status, _)| *status);
-            let external_status_control = external_status.map(|status| {
-                let color = match status {
-                    ExternalFileStatus::Synced => ICON_MUTED,
-                    ExternalFileStatus::Dirty | ExternalFileStatus::Unsourced => SUCCESS,
-                    ExternalFileStatus::MissingOriginal
-                    | ExternalFileStatus::MissingCache
-                    | ExternalFileStatus::Conflict => ERROR,
-                };
-                let discard_weak = weak.clone();
-                let relative_path = row.node.relative_path.clone();
-                div()
-                    .id(SharedString::from(format!("external-status-dot-{}", id.0)))
-                    .size(rems(12.0 / 16.0))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(color)
-                    .text_color(color)
-                    .text_size(rems(12.0 / 16.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(BG_HOVER).text_color(color))
-                    .on_click(move |_, _, app| {
-                        app.stop_propagation();
-                        let relative_path = relative_path.clone();
-                        let _ = discard_weak.update(app, |this, cx| {
-                            this.request_discard_external_entry(relative_path);
-                            cx.notify();
-                        });
-                    })
-                    .child("×")
-            });
 
             let disclosure = if is_folder {
                 let disclosure_weak = weak.clone();
@@ -10484,6 +10885,39 @@ impl WorkspaceWindow {
                 label = label.child(display_name);
             }
 
+            let external_status_control = external_status.map(|status| {
+                let color = match status {
+                    ExternalFileStatus::Synced => ICON_MUTED,
+                    ExternalFileStatus::Dirty | ExternalFileStatus::Unsourced => SUCCESS,
+                    ExternalFileStatus::MissingOriginal
+                    | ExternalFileStatus::MissingCache
+                    | ExternalFileStatus::Conflict => ERROR,
+                };
+                let remove_weak = weak.clone();
+                let relative_path = row.node.relative_path.clone();
+                div()
+                    .id(SharedString::from(format!("external-status-dot-{}", id.0)))
+                    .size(rems(12.0 / 16.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(color)
+                    .text_color(color)
+                    .text_size(rems(12.0 / 16.0))
+                    .line_height(rems(12.0 / 16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(BG_HOVER).text_color(color))
+                    .on_click(move |_, _, app| {
+                        app.stop_propagation();
+                        let _ = remove_weak.update(app, |this, cx| {
+                            this.request_remove_external_entry(relative_path.clone(), status, cx);
+                        });
+                    })
+                    .child("×")
+            });
+
             let left = 4.0 + row.depth as f32 * 18.0;
             let mut indent_guides = div()
                 .absolute()
@@ -10520,7 +10954,7 @@ impl WorkspaceWindow {
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
                 .child(indent_guides)
                 .child(disclosure)
-                .when_some(external_status_control, |line, status| line.child(status))
+                .when_some(external_status_control, |line, control| line.child(control))
                 .child(label)
                 .when_some(tree_label, |line, color| {
                     line.child(
@@ -10537,11 +10971,13 @@ impl WorkspaceWindow {
                 line = line.bg(BG_SELECTED);
             }
             let click_weak = weak.clone();
+            let drop_weak = weak.clone();
             let context_weak = weak.clone();
             line.on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, app| {
                     let _ = click_weak.update(app, |this, cx| {
+                        this.begin_tree_drag_candidate(id, event.position);
                         if event.click_count >= 2 {
                             this.on_tree_double_click(id, cx);
                         } else {
@@ -10550,6 +10986,9 @@ impl WorkspaceWindow {
                     });
                 },
             )
+            .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                let _ = drop_weak.update(app, |this, cx| this.finish_tree_drag(id, cx));
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 move |event: &MouseDownEvent, _window, app| {
@@ -10640,11 +11079,6 @@ impl WorkspaceWindow {
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        // The activity/plugin rail and file tree are one sidebar surface. Hiding the tree must not
-        // leave a detached rail occupying the window edge.
-        if !self.app.sidebar_visible {
-            return div().w(rems(0.0 / 16.0)).h_full();
-        }
         let plugin_rail_commands = self
             .plugin_catalog
             .rail_commands()
@@ -10669,7 +11103,9 @@ impl WorkspaceWindow {
             rail = rail.child(self.rail_plugin_button(plugin_id, command_id, cx));
         }
 
-        let content = {
+        let content = if !self.app.sidebar_visible {
+            div().w(rems(0.0 / 16.0)).h_full()
+        } else {
             let width = self.app.settings.sidebar_width;
             let body = if self.search.mode == SearchMode::Global {
                 self.render_global_search(cx)
@@ -11030,12 +11466,7 @@ impl WorkspaceWindow {
                         .whitespace_nowrap()
                         .text_size(ui_text_px(&self.app.settings, 13.5))
                         .text_color(TEXT)
-                        .child({
-                            let relative = VaultRelativePath(hit.relative_path.clone().into());
-                            self.external_display_name(&relative)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| result_file_name(&hit.relative_path).to_owned())
-                        }),
+                        .child(self.display_name_for_search_path(&hit.relative_path)),
                 )
                 .child(
                     div()
@@ -11145,21 +11576,12 @@ impl WorkspaceWindow {
 
     fn render_topbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let editor_focus_active = self.editor_focus_mode_active();
-        let left_width = if editor_focus_active {
-            76.0
-        } else if self.app.sidebar_visible {
+        let left_width = if self.app.sidebar_visible {
             RAIL_WIDTH + self.app.settings.sidebar_width
         } else {
             144.0
         };
-        let left_chrome = if editor_focus_active {
-            div()
-                .w(rems(left_width / 16.0))
-                .h_full()
-                .flex_none()
-                .window_control_area(WindowControlArea::Drag)
-                .bg(BG_TAB)
-        } else {
+        let left_chrome = (!editor_focus_active).then(|| {
             div()
                 .w(rems(left_width / 16.0))
                 .h_full()
@@ -11180,16 +11602,21 @@ impl WorkspaceWindow {
                         .window_control_area(WindowControlArea::Drag),
                 )
                 .child(self.top_toggle_sidebar_button(cx))
-        };
+        });
 
-        let controls = div()
+        let mut controls = div()
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .h_full()
-            .px_3()
+            .bg(BG_TAB)
             .flex()
             .items_center()
-            .gap_1()
+            .px_3()
+            .gap_1();
+        if editor_focus_active {
+            controls = controls.pl(rems(76.0 / 16.0));
+        }
+        controls = controls
             .child(self.history_button(
                 "editor-back",
                 icons::ARROW_LEFT,
@@ -11207,9 +11634,8 @@ impl WorkspaceWindow {
             .child(self.render_git_navigation_controls(cx))
             .child(
                 div()
-                    .id("topbar-editor-drag-gap")
                     .flex_1()
-                    .min_w(rems(12.0 / 16.0))
+                    .min_w(rems(24.0 / 16.0))
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
@@ -11217,7 +11643,7 @@ impl WorkspaceWindow {
                 controls.child(self.render_scroll_to_top_control(cx))
             })
             .child(self.render_reading_mode_control(cx))
-            .child(self.render_editor_more_control(cx))
+            .child(self.render_document_more_control(cx))
             .child(self.render_editor_focus_control(cx));
 
         div()
@@ -11229,32 +11655,16 @@ impl WorkspaceWindow {
             .border_color(BORDER)
             .flex()
             .items_center()
-            .child(left_chrome)
+            .when_some(left_chrome, |topbar, chrome| topbar.child(chrome))
             .child(controls)
     }
 
-    fn render_tab_strip(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut strip = div()
-            .h(rems(TAB_STRIP_HEIGHT / 16.0))
-            .w_full()
-            .flex_none()
-            .bg(BG_TAB_BAR)
-            .border_b_1()
-            .border_color(BORDER)
-            .flex()
-            .items_center();
-        if self.app.sidebar_visible {
-            strip = strip.child(
-                div()
-                    .w(rems((RAIL_WIDTH + self.app.settings.sidebar_width) / 16.0))
-                    .h_full()
-                    .flex_none()
-                    .border_r_1()
-                    .border_color(BORDER)
-                    .bg(BG_TAB),
-            );
-        }
-
+    fn render_tabbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let left_width = if self.app.sidebar_visible {
+            RAIL_WIDTH + self.app.settings.sidebar_width
+        } else {
+            0.0
+        };
         let mut tabs = div()
             .h_full()
             .flex_1()
@@ -11262,7 +11672,8 @@ impl WorkspaceWindow {
             .overflow_hidden()
             .bg(BG_TAB)
             .flex()
-            .items_end();
+            .items_center();
+
         if self.vault.tabs.is_empty() {
             tabs = tabs.child(
                 div()
@@ -11272,7 +11683,7 @@ impl WorkspaceWindow {
                     .px_3()
                     .flex()
                     .items_center()
-                    .text_size(ui_text_px(&self.app.settings, 13.0))
+                    .text_size(ui_text_px(&self.app.settings, 12.5))
                     .text_color(TEXT_MUTED)
                     .child("No open flow"),
             );
@@ -11304,15 +11715,12 @@ impl WorkspaceWindow {
                     })
                     .or_else(|| {
                         self.vault.tree.node(file_id).map(|node| {
-                            self.external_display_name(&node.relative_path)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| {
-                                    node.relative_path
-                                        .0
-                                        .file_stem()
-                                        .unwrap_or(node.name.as_str())
-                                        .to_owned()
-                                })
+                            let fallback = node
+                                .relative_path
+                                .0
+                                .file_stem()
+                                .unwrap_or(node.name.as_str());
+                            self.display_name_for_path(&node.relative_path, fallback)
                         })
                     })
                     .unwrap_or_else(|| "Missing note".into());
@@ -11346,7 +11754,7 @@ impl WorkspaceWindow {
                     );
                 let close = div()
                     .id(SharedString::from(format!("tab-close-{}", tab_id.0)))
-                    .size(rems(28.0 / 16.0))
+                    .size(rems(26.0 / 16.0))
                     .mr_1()
                     .rounded_sm()
                     .flex_none()
@@ -11356,10 +11764,8 @@ impl WorkspaceWindow {
                     .text_color(TEXT_MUTED)
                     .cursor_pointer()
                     .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.request_close_tab(tab_id, cx);
-                    }))
-                    .child(icons::icon(icons::CLOSE, 13.5, ICON_MUTED));
+                    .on_click(cx.listener(move |this, _, _, cx| this.request_close_tab(tab_id, cx)))
+                    .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED));
                 tabs = tabs.child(
                     div()
                         .id(SharedString::from(format!("tab-{}", tab_id.0)))
@@ -11372,7 +11778,7 @@ impl WorkspaceWindow {
                         .items_center()
                         .border_r_1()
                         .border_color(BORDER)
-                        .text_size(ui_text_px(&self.app.settings, 13.0))
+                        .text_size(ui_text_px(&self.app.settings, 12.5))
                         .text_color(if active { TEXT } else { TEXT_MUTED })
                         .bg(if active {
                             BG_TAB_ACTIVE
@@ -11384,27 +11790,64 @@ impl WorkspaceWindow {
                 );
             }
         }
-        strip.child(tabs)
+        tabs = tabs.child(
+            div()
+                .flex_1()
+                .min_w(rems(28.0 / 16.0))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag),
+        );
+
+        div()
+            .h(rems(TABBAR_HEIGHT / 16.0))
+            .w_full()
+            .flex_none()
+            .bg(BG_TAB_BAR)
+            .border_b_1()
+            .border_color(BORDER)
+            .flex()
+            .when(left_width > 0.0, |bar| {
+                bar.child(
+                    div()
+                        .w(rems(left_width / 16.0))
+                        .h_full()
+                        .flex_none()
+                        .bg(BG_SIDEBAR)
+                        .border_r_1()
+                        .border_color(BORDER),
+                )
+            })
+            .child(tabs)
     }
 
-    fn render_editor_more_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_document_more_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let enabled = self.vault.active_file().is_some();
         div()
-            .id("editor-more-control")
-            .size(rems(EDITOR_TOOLBAR_CONTROL_SIZE / 16.0))
+            .id("document-more-control")
+            .w(rems(36.0 / 16.0))
+            .h(rems(30.0 / 16.0))
+            .flex_none()
             .rounded_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(BG_HOVER))
             .flex()
             .items_center()
             .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    this.open_context_menu(ContextMenuTarget::EditorToolbar, event.position);
-                    cx.notify();
-                }),
-            )
-            .child(icons::icon(icons::MORE, 16.0, ICON_MUTED))
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.open_context_menu(ContextMenuTarget::Document, event.position);
+                            cx.notify();
+                        }),
+                    )
+            })
+            .child(icons::icon(
+                icons::MORE,
+                17.0,
+                if enabled { TEXT_MUTED } else { ICON_MUTED },
+            ))
     }
 
     fn render_git_navigation_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -11480,7 +11923,9 @@ impl WorkspaceWindow {
     }
 
     fn editor_focus_mode_active(&self) -> bool {
-        self.app.workspace_block_focus.active() == Some(WorkspaceBlockTarget::Editor)
+        self.app
+            .workspace_block_focus
+            .is_active(WorkspaceBlockTarget::Editor)
     }
 
     fn toggle_editor_focus_mode(&mut self, cx: &mut Context<Self>) {
@@ -11504,6 +11949,7 @@ impl WorkspaceWindow {
             self.sidebar_resize_active = false;
             self.scrollbar_drag = None;
             self.minimap_drag_active = false;
+            self.persist_vault_presentation();
             cx.notify();
         }
     }
@@ -11745,21 +12191,23 @@ impl WorkspaceWindow {
         };
         let read_only = self.editor_is_read_only();
         let editor_focus_active = self.editor_focus_mode_active();
-        let command_left = if editor_focus_active {
-            76.0
+        let editor_left = if editor_focus_active {
+            0.0
         } else if self.app.sidebar_visible {
             RAIL_WIDTH + self.app.settings.sidebar_width
         } else {
             144.0
         };
-        // The Git control now lives in the single top command row. Anchor the popup to the same
-        // left lane and account only for the optional tab strip below that row.
-        let git_button_left = command_left
+        // Keep this anchor derived from the same toolbar geometry as the Git button. In focus
+        // mode the editor starts at the window's left edge; in the normal workspace it starts
+        // after the activity rail and (when visible) the sidebar. The button itself follows the
+        // two 28px history controls inside the toolbar's 12px leading padding.
+        let git_button_left = editor_left
             + EDITOR_TOOLBAR_HORIZONTAL_PADDING
             + 2.0 * (EDITOR_TOOLBAR_CONTROL_SIZE + EDITOR_TOOLBAR_CONTROL_GAP);
         let popup_top = NORMAL_TOPBAR_HEIGHT
-            + if self.app.settings.show_tabs && !editor_focus_active {
-                TAB_STRIP_HEIGHT
+            + if !editor_focus_active && self.app.settings.show_tabs {
+                TABBAR_HEIGHT
             } else {
                 0.0
             }
@@ -12145,14 +12593,15 @@ impl WorkspaceWindow {
             };
             (source, revision, caret, reveal_line)
         };
-        let reveal_spans = if self.app.settings.show_markdown_source {
-            Vec::new()
-        } else {
+        let language = self.document_language_for_path(&document.relative_path);
+        let reveal_spans = if language.is_markdown() {
             caret
                 .map(|cursor| inline_reveal_spans_at(&source, reveal_line, cursor))
                 .unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        let map = self.editor.projection_with_reveal(
+        let map = self.editor.projection_for_language(
             document_id,
             revision,
             &source,
@@ -12160,6 +12609,7 @@ impl WorkspaceWindow {
             caret,
             self.app.settings.reading_mode,
             self.app.settings.show_markdown_source,
+            &language,
         );
         self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
         if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
@@ -12194,39 +12644,6 @@ impl WorkspaceWindow {
                 self.editor.scrolled_from_top = line > 0;
             }
         }
-    }
-
-    fn inline_title_render_state(&self) -> Option<InlineTitleRenderState> {
-        let file_id = self.vault.active_file()?;
-        let path = self.vault.path_for_file(file_id)?;
-        let external_entry = self
-            .external_workspace
-            .as_ref()
-            .and_then(|session| session.entry_for_cache(&path));
-        let filename = external_entry
-            .map(|entry| entry.display_name.clone())
-            .unwrap_or_else(|| {
-                path.0
-                    .file_stem()
-                    .unwrap_or_else(|| path.file_name())
-                    .to_owned()
-            });
-        let editable = !self.editor_is_historical_preview() && external_entry.is_none();
-        let edit = self
-            .rename_edit
-            .as_ref()
-            .filter(|edit| edit.file_id == file_id && edit.surface == RenameSurface::Header)
-            .cloned();
-        Some(InlineTitleRenderState {
-            file_id,
-            filename,
-            editable,
-            edit,
-            caret_visible: self.caret_visible,
-            font_family: self.app.settings.editor_font_family.clone(),
-            font_size: self.app.settings.font_size,
-            ui_zoom: self.app.settings.ui_zoom,
-        })
     }
 
     fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -12723,17 +13140,9 @@ impl WorkspaceWindow {
                     let detail = single_line_snippet(&hit.snippet);
                     results = results.child(self.render_spotlight_row(
                         flat_index,
-                        {
-                            let relative = VaultRelativePath(hit.relative_path.clone().into());
-                            self.external_display_name(&relative)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| result_file_name(&hit.relative_path).to_owned())
-                        },
+                        self.display_name_for_search_path(&hit.relative_path),
                         detail,
-                        {
-                            let relative = VaultRelativePath(hit.relative_path.clone().into());
-                            self.display_path_for_relative_path(&relative)
-                        },
+                        self.display_search_path_detail(&hit.relative_path),
                         cx,
                     ));
                     flat_index += 1;
@@ -12771,7 +13180,7 @@ impl WorkspaceWindow {
                     results = results.child(self.render_spotlight_row(
                         flat_index,
                         item.file_name.clone(),
-                        self.display_path_for_relative_path(&item.relative_path),
+                        self.display_path_item_detail(item),
                         "Tab: search in file".into(),
                         cx,
                     ));
@@ -12833,7 +13242,7 @@ impl WorkspaceWindow {
                     results = results.child(self.render_spotlight_row(
                         flat_index,
                         item.file_name.clone(),
-                        self.display_path_for_relative_path(&item.relative_path),
+                        self.display_path_item_detail(item),
                         scope_hint.into(),
                         cx,
                     ));
@@ -12854,17 +13263,9 @@ impl WorkspaceWindow {
                 for hit in content.iter().take(12) {
                     results = results.child(self.render_spotlight_row(
                         flat_index,
-                        {
-                            let relative = VaultRelativePath(hit.relative_path.clone().into());
-                            self.external_display_name(&relative)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| result_file_name(&hit.relative_path).to_owned())
-                        },
+                        self.display_name_for_search_path(&hit.relative_path),
                         single_line_snippet(&hit.snippet),
-                        {
-                            let relative = VaultRelativePath(hit.relative_path.clone().into());
-                            self.display_path_for_relative_path(&relative)
-                        },
+                        self.display_search_path_detail(&hit.relative_path),
                         cx,
                     ));
                     flat_index += 1;
@@ -13277,6 +13678,18 @@ impl WorkspaceWindow {
             FontSettingTarget::Editor => self.app.settings.editor_font_family = family,
             FontSettingTarget::Code => self.app.settings.code_font_family = family,
         }
+        self.font_picker = None;
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn apply_editor_font_preset(&mut self, code_like: bool, cx: &mut Context<Self>) {
+        self.app.settings.editor_font_family = if code_like {
+            "PT Mono".into()
+        } else {
+            "PT Sans".into()
+        };
+        self.app.settings.code_font_family = "PT Mono".into();
         self.font_picker = None;
         self.persist_app_settings();
         cx.notify();
@@ -13710,11 +14123,11 @@ impl WorkspaceWindow {
             }
             SettingsSection::Interface => {
                 let sidebar_on = self.app.sidebar_visible;
-                let tabs_on = self.app.settings.show_tabs;
                 let status_on = self.app.settings.show_status_bar;
                 let width_label = format!("{:.0} px", self.app.settings.sidebar_width);
                 let ui_size_label = format!("{:.0} px", self.app.settings.ui_font_size);
                 let tree_size_label = format!("{:.1} px", self.app.settings.tree_font_size);
+                let tabs_on = self.app.settings.show_tabs;
                 let ui_font_button = self.settings_font_button(FontSettingTarget::Interface, cx);
                 let tree_font_button = self.settings_font_button(FontSettingTarget::Tree, cx);
                 content = content.child(
@@ -13732,24 +14145,6 @@ impl WorkspaceWindow {
                                 "Uses fonts installed on this system for application chrome and controls.",
                             )
                             .child(ui_font_button),
-                        )
-                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
-                        .child(
-                            Self::settings_row(
-                                &self.app.settings,
-                                "Navigation tabs",
-                                "Show browser-like navigation flows below the top command bar. Disabled by default.",
-                            )
-                            .child(Self::settings_button(
-                                &self.app.settings,
-                                if tabs_on { "On" } else { "Off" },
-                                "settings-tabs-visible",
-                                cx.listener(|this, _, _, cx| {
-                                    this.app.settings.show_tabs = !this.app.settings.show_tabs;
-                                    this.persist_app_settings();
-                                    cx.notify();
-                                }),
-                            )),
                         )
                         .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                         .child(
@@ -13854,6 +14249,24 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
+                                "Tabs",
+                                "Show the navigation-flow tab strip below the top command bar.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                if tabs_on { "Hide" } else { "Show" },
+                                "settings-tabs-visible",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.show_tabs = !this.app.settings.show_tabs;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
                                 "Sidebar width",
                                 "Drag the divider in the workspace, or reset to the handbook default.",
                             )
@@ -13937,6 +14350,36 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
+                                "Font presets",
+                                "Default: PT Sans notes + PT Mono code. Code-like: PT Mono for both.",
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(Self::settings_button(
+                                        &self.app.settings,
+                                        "Default",
+                                        "settings-font-preset-default",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.apply_editor_font_preset(false, cx);
+                                        }),
+                                    ))
+                                    .child(Self::settings_button(
+                                        &self.app.settings,
+                                        "Code-like",
+                                        "settings-font-preset-code-like",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.apply_editor_font_preset(true, cx);
+                                        }),
+                                    )),
+                            ),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
                                 "Editor font",
                                 "Choose the font family used by rendered Markdown outside fenced code blocks.",
                             )
@@ -13946,45 +14389,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Show source",
-                                "Always show Markdown syntax markers instead of hiding them away from the caret.",
-                            )
-                            .child(Self::settings_button(
-                                &self.app.settings,
-                                source_label,
-                                "settings-show-source",
-                                cx.listener(|this, _, _, cx| this.toggle_show_markdown_source(cx)),
-                            )),
-                        )
-                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
-                        .child(
-                            Self::settings_row(
-                                &self.app.settings,
-                                "Editor width",
-                                "Keep the 83-column reading measure or use all available width after gutter, minimap and sidebar geometry.",
-                            )
-                            .child(Self::settings_button(
-                                &self.app.settings,
-                                width_label,
-                                "settings-editor-width",
-                                cx.listener(|this, _, _, cx| {
-                                    let top_line = this.editor_list.logical_scroll_top().item_ix;
-                                    this.app.settings.limit_editor_width =
-                                        !this.app.settings.limit_editor_width;
-                                    this.editor_list_document = None;
-                                    this.editor_list_revision = None;
-                                    this.editor.pending_scroll_line = Some(top_line);
-                                    this.persist_app_settings();
-                                    cx.notify();
-                                }),
-                            )),
-                        )
-                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
-                        .child(
-                            Self::settings_row(
-                                &self.app.settings,
-                                "Code block font",
-                                "Choose a separate font family used only inside fenced code blocks.",
+                                "Code font",
+                                "Choose the font family used by fenced blocks and whole-document code languages.",
                             )
                             .child(code_font_button),
                         )
@@ -14038,6 +14444,34 @@ impl WorkspaceWindow {
                                 reading_label,
                                 "settings-reading-mode",
                                 cx.listener(|this, _, _, cx| this.toggle_reading_mode(cx)),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Editor width",
+                                "Keep the readable 83-column cap or use the full editor viewport after gutters and minimap.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                width_label,
+                                "settings-editor-width",
+                                cx.listener(|this, _, _, cx| this.toggle_editor_width_mode(cx)),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Show source",
+                                "Always show Markdown syntax markers instead of revealing them only around the caret.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                source_label,
+                                "settings-show-source",
+                                cx.listener(|this, _, _, cx| this.toggle_show_markdown_source(cx)),
                             )),
                         )
                         .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
@@ -14733,7 +15167,11 @@ impl WorkspaceWindow {
             .child(font_picker)
     }
 
-    fn render_context_menu(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_context_menu(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let Some(menu) = self.context_menu.clone() else {
             return div().id("context-menu-empty");
         };
@@ -14757,8 +15195,6 @@ impl WorkspaceWindow {
         let mut panel = div()
             .id("context-menu")
             .absolute()
-            .left(menu.position.x)
-            .top(menu.position.y)
             .w(rems(232.0 / 16.0))
             .p_1()
             .rounded_md()
@@ -14772,6 +15208,28 @@ impl WorkspaceWindow {
                     cx.notify();
                 }
             }));
+        // Context-menu click positions are window-local. Clamp the popup against the drawable
+        // viewport instead of anchoring the document menu to a fixed right offset; the latter
+        // pushed most of the menu outside narrow/restored windows.
+        let viewport = window.viewport_size();
+        let zoom = self.app.settings.ui_zoom;
+        let edge = 8.0 * zoom;
+        let menu_width = 232.0 * zoom;
+        let estimated_height = match &menu.target {
+            ContextMenuTarget::Editor => 142.0 * zoom,
+            ContextMenuTarget::Document => 148.0 * zoom,
+            ContextMenuTarget::Tree(_) => 332.0 * zoom,
+        };
+        let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
+            f32::from(menu.position.x) - menu_width + 30.0 * zoom
+        } else {
+            f32::from(menu.position.x)
+        };
+        let max_left = (f32::from(viewport.width) - menu_width - edge).max(edge);
+        let left = desired_left.clamp(edge, max_left);
+        let max_top = (f32::from(viewport.height) - estimated_height - edge).max(edge);
+        let top = f32::from(menu.position.y).clamp(edge, max_top);
+        panel = panel.left(px(left)).top(px(top));
 
         match menu.target {
             ContextMenuTarget::Editor => {
@@ -14812,36 +15270,35 @@ impl WorkspaceWindow {
                             })),
                     );
             }
-            ContextMenuTarget::EditorToolbar => {
-                let reading_mode = self.app.settings.reading_mode;
-                let show_source = self.app.settings.show_markdown_source;
-                let checked_slot = |checked: bool| {
-                    div()
-                        .w(rems(18.0 / 16.0))
-                        .h_full()
-                        .mr_1()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(checked, |slot| {
-                            slot.child(icons::icon(icons::CHECK, 13.0, TEXT_CHROME))
-                        })
+            ContextMenuTarget::Document => {
+                let reading_checked = self.app.settings.reading_mode;
+                let source_checked = self.app.settings.show_markdown_source;
+                let checked_row = |id: &'static str, label: &'static str, checked: bool| {
+                    item_base(id)
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(rems(16.0 / 16.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(checked, |slot| {
+                                    slot.child(icons::icon(icons::CHECK, 14.0, TEXT_CHROME))
+                                }),
+                        )
+                        .child(label)
                 };
                 panel = panel
                     .child(
-                        item_base("context-reading-mode")
-                            .child(checked_slot(reading_mode))
-                            .child("Reading mode")
+                        checked_row("context-document-reading", "Reading mode", reading_checked)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.toggle_reading_mode(cx);
                             })),
                     )
                     .child(
-                        item_base("context-show-source")
-                            .child(checked_slot(show_source))
-                            .child("Show source code")
+                        checked_row("context-document-source", "Show source", source_checked)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.toggle_show_markdown_source(cx);
@@ -14849,8 +15306,9 @@ impl WorkspaceWindow {
                     )
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
-                        item_base("context-find")
-                            .child(checked_slot(false))
+                        item_base("context-document-find")
+                            .gap_2()
+                            .child(div().w(rems(16.0 / 16.0)).flex_none())
                             .child("Find…")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
@@ -14859,22 +15317,31 @@ impl WorkspaceWindow {
                             })),
                     );
                 if let Some(file_id) = self.vault.active_file() {
-                    panel = panel.child(
-                        item_base("context-delete-file")
-                            .child(checked_slot(false))
-                            .child("Delete file")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                if let Some(relative_path) = this.vault.path_for_file(file_id) {
-                                    if this.external_workspace.is_some() {
-                                        this.request_discard_external_entry(relative_path);
+                    panel = panel
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                        .child(
+                            item_base("context-document-delete")
+                                .gap_2()
+                                .text_color(ERROR)
+                                .child(div().w(rems(16.0 / 16.0)).flex_none())
+                                .child("Delete file")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    let external =
+                                        this.vault.path_for_file(file_id).and_then(|path| {
+                                            this.external_workspace
+                                                .as_ref()
+                                                .and_then(|session| session.entry_for_cache(&path))
+                                                .map(|entry| (path, entry.status()))
+                                        });
+                                    if let Some((path, status)) = external {
+                                        this.request_remove_external_entry(path, status, cx);
                                     } else {
                                         this.begin_trash(file_id);
+                                        cx.notify();
                                     }
-                                }
-                                cx.notify();
-                            })),
-                    );
+                                })),
+                        );
                 }
             }
             ContextMenuTarget::Tree(file_id) => {
@@ -15707,7 +16174,6 @@ impl Render for EditorSurface {
         let map_for_list = map.clone();
         let source_for_list = source.clone();
         let block_count = map.blocks.len();
-        let inline_title_state = workspace.inline_title_render_state();
         let caret_visible = workspace.caret_visible && caret.is_some();
         let search_matches = if workspace.find.open
             && workspace.find.document == Some(document_id)
@@ -15731,6 +16197,9 @@ impl Render for EditorSurface {
         } else {
             Arc::from([])
         };
+        let document_language = workspace.document_language_for_path(&document.relative_path);
+        let document_syntax_language = document_language.syntax_language().map(str::to_owned);
+        let document_code_like = document_language.is_code();
         let editor_font_size = workspace.app.settings.font_size;
         let editor_font_family = workspace.app.settings.editor_font_family.clone();
         let code_font_family = workspace.app.settings.code_font_family.clone();
@@ -15754,21 +16223,22 @@ impl Render for EditorSurface {
         } else {
             EDITOR_HORIZONTAL_PADDING
         };
-        let (ch_advance, indent_space_advance) = self.editor_text_metrics(workspace, window);
-        let readable_width = readable_content_width(ch_advance);
+        let (ch_advance, indent_space_advance) =
+            self.editor_text_metrics(workspace, window, document_code_like);
+        let readable_width_cap = readable_content_width(ch_advance);
         let viewport_width = f32::from(workspace.editor_list.viewport_bounds().size.width);
-        // The list viewport is already the width remaining after the tree/rail and minimap. Row
-        // padding reserves the outer line-number decoration, so full-width mode can safely use the
-        // rest without duplicating shell geometry here.
-        let content_width = editor_content_width(
-            viewport_width,
-            row_horizontal_padding,
-            ui_zoom,
-            readable_width,
-            workspace.app.settings.limit_editor_width,
-        );
+        let available_content_width = if viewport_width > 1.0 {
+            (viewport_width - 2.0 * row_horizontal_padding * ui_zoom).max(1.0)
+        } else {
+            readable_width_cap
+        };
+        let readable_width = if workspace.app.settings.limit_editor_width {
+            available_content_width.min(readable_width_cap)
+        } else {
+            available_content_width
+        };
         let fast_path_width = if viewport_width > 1.0 {
-            content_width
+            readable_width
         } else {
             0.0
         };
@@ -15789,7 +16259,8 @@ impl Render for EditorSurface {
         );
         let theme_generation = theme::generation(cx);
         let row_workspace_weak = workspace_weak.clone();
-        let editor_list = list(workspace.editor_list.clone(), move |index, window, _app| {
+        let row_workspace_entity = workspace_entity.clone();
+        let editor_list = list(workspace.editor_list.clone(), move |index, window, app| {
             let block = &map_for_list.blocks[index];
             let line_index = block.line_index;
             let decorations = editor_block::BlockDecorations {
@@ -15800,7 +16271,15 @@ impl Render for EditorSurface {
             };
             let (prepared, prepared_key) =
                 if editor_block_has_dynamic_decorations(block, &decorations) {
-                    (Arc::new(editor_block::prepare(block, &decorations)), None)
+                    (
+                        Arc::new(editor_block::prepare_with_document_language(
+                            block,
+                            &decorations,
+                            document_syntax_language.as_deref(),
+                            document_code_like,
+                        )),
+                        None,
+                    )
                 } else {
                     let key = EditorPreparedBlockKey {
                         document_id,
@@ -15810,7 +16289,12 @@ impl Render for EditorSurface {
                         theme_generation,
                     };
                     let prepared = prepared_blocks.borrow_mut().get_or_insert_with(key, || {
-                        editor_block::prepare(block, &editor_block::BlockDecorations::default())
+                        editor_block::prepare_with_document_language(
+                            block,
+                            &editor_block::BlockDecorations::default(),
+                            document_syntax_language.as_deref(),
+                            document_code_like,
+                        )
                     });
                     (prepared, Some(key))
                 };
@@ -15819,7 +16303,7 @@ impl Render for EditorSurface {
                     fast_path_width > 1.0 && editor_block_is_shaped_line_eligible(&prepared)
                 })
                 .map(|prepared_key| {
-                    let font_family = if prepared.is_code {
+                    let font_family = if prepared.use_code_font {
                         code_font_family.as_str()
                     } else {
                         editor_font_family.as_str()
@@ -15884,15 +16368,17 @@ impl Render for EditorSurface {
             };
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
+            let inline_title = (index == 0).then(|| {
+                render_inline_title_block(
+                    row_workspace_entity.read(app),
+                    row_workspace_weak.clone(),
+                )
+            });
             let (mut element, text_layout) = render_editor_block(
                 block,
                 &source_for_list,
                 index,
                 block_count,
-                (index == 0)
-                    .then(|| inline_title_state.clone())
-                    .flatten()
-                    .map(|state| render_inline_title_block(state, row_workspace_weak.clone())),
                 prepared,
                 round_top,
                 round_bottom,
@@ -15911,7 +16397,8 @@ impl Render for EditorSurface {
                 fast_path_width,
                 ui_zoom,
                 indent_space_advance,
-                content_width,
+                readable_width,
+                inline_title,
                 document_id,
                 revision,
                 inline_image_requests.clone(),
@@ -16190,15 +16677,16 @@ impl Render for WorkspaceWindow {
         } else {
             let editor_focus_active = self.editor_focus_mode_active();
             let topbar = self.render_topbar(cx);
-            let tab_strip = (self.app.settings.show_tabs && !editor_focus_active)
-                .then(|| self.render_tab_strip(cx));
-            let sidebar = (!editor_focus_active).then(|| self.render_sidebar(cx));
+            let tabbar = (!editor_focus_active && self.app.settings.show_tabs)
+                .then(|| self.render_tabbar(cx));
+            let sidebar =
+                (!editor_focus_active && self.app.sidebar_visible).then(|| self.render_sidebar(cx));
             let editor = self.render_editor(cx);
             let status = (!editor_focus_active).then(|| self.render_status());
             let quick_open = self.render_spotlight(cx);
             let notice = self.render_notice();
             let vault_switcher = self.render_vault_switcher(cx);
-            let context_menu = self.render_context_menu(cx);
+            let context_menu = self.render_context_menu(window, cx);
             let git_history_popup = self.render_git_history_popup(cx);
             let settings_overlay = self.render_settings_overlay(cx);
 
@@ -16208,7 +16696,7 @@ impl Render for WorkspaceWindow {
                     .flex()
                     .flex_col()
                     .child(topbar)
-                    .when_some(tab_strip, |root, tabs| root.child(tabs))
+                    .when_some(tabbar, |root, tabbar| root.child(tabbar))
                     .child(
                         div()
                             .flex_1()
@@ -16258,6 +16746,7 @@ impl Render for WorkspaceWindow {
                 this.update_scrollbar_drag(event, cx);
                 this.update_sidebar_resize(event, cx);
                 this.update_minimap_drag(event, cx);
+                this.update_tree_drag(event);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -16265,6 +16754,10 @@ impl Render for WorkspaceWindow {
                     this.end_scrollbar_drag(cx);
                     this.end_sidebar_resize(cx);
                     this.end_minimap_drag(cx);
+                    // A release over tree whitespace has no row drop target. Do not keep a stale
+                    // drag candidate alive into the next pointer gesture. Row mouse-up handlers
+                    // consume successful sibling drops before this bubbled root handler runs.
+                    this.tree_drag = None;
                 }),
             )
             .on_mouse_up_out(
@@ -16273,6 +16766,7 @@ impl Render for WorkspaceWindow {
                     this.end_scrollbar_drag(cx);
                     this.end_sidebar_resize(cx);
                     this.end_minimap_drag(cx);
+                    this.tree_drag = None;
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
@@ -16318,43 +16812,55 @@ impl Render for WorkspaceWindow {
     }
 }
 
-fn inline_title_height(editor_font_size: f32, ui_zoom: f32) -> f32 {
-    EDITOR_TOP_PADDING * ui_zoom
-        + editor_font_size * INLINE_TITLE_FONT_SCALE * 1.45 * ui_zoom
-        + INLINE_TITLE_GAP * ui_zoom
-}
-
 fn render_inline_title_block(
-    state: InlineTitleRenderState,
-    weak: WeakEntity<WorkspaceWindow>,
+    workspace: &WorkspaceWindow,
+    weak: gpui::WeakEntity<WorkspaceWindow>,
 ) -> gpui::Stateful<gpui::Div> {
-    let line_height = state.font_size * INLINE_TITLE_FONT_SCALE * 1.45 * state.ui_zoom;
-    let title_height = inline_title_height(state.font_size, state.ui_zoom);
+    let Some(file_id) = workspace.vault.active_file() else {
+        return div().id("editor-inline-title");
+    };
+    let Some(path) = workspace.vault.path_for_file(file_id) else {
+        return div().id("editor-inline-title");
+    };
+    let external_entry = workspace
+        .external_workspace
+        .as_ref()
+        .and_then(|session| session.entry_for_cache(&path));
+    let filename = external_entry
+        .map(|entry| entry.display_name.clone())
+        .unwrap_or_else(|| {
+            path.0
+                .file_stem()
+                .unwrap_or_else(|| path.file_name())
+                .to_owned()
+        });
+    let zoom = workspace.app.settings.ui_zoom;
+    let font_size = workspace.app.settings.font_size * INLINE_TITLE_FONT_SCALE * zoom;
     let mut title = div()
         .id("editor-inline-title")
         .relative()
         .w_full()
-        .h(px(title_height))
+        .h(px(INLINE_TITLE_ROW_HEIGHT * zoom))
         .flex_none()
-        .pt(px(EDITOR_TOP_PADDING * state.ui_zoom))
-        .pb(px(INLINE_TITLE_GAP * state.ui_zoom))
+        .pb(px(4.0 * zoom))
         .overflow_hidden()
         .whitespace_nowrap()
-        .font_family(state.font_family)
-        .text_size(px(state.font_size
-            * INLINE_TITLE_FONT_SCALE
-            * state.ui_zoom))
-        .line_height(px(line_height))
-        .text_color(TEXT);
+        .text_size(px(font_size))
+        .line_height(px((INLINE_TITLE_ROW_HEIGHT - 4.0) * zoom))
+        .text_color(TEXT)
+        .font_family(workspace.app.settings.editor_font_family.clone());
 
-    if !state.editable {
-        return title.child(state.filename);
+    if workspace.editor_is_historical_preview() || external_entry.is_some() {
+        return title.child(filename);
     }
 
-    let file_id = state.file_id;
-    if let Some(edit) = state.edit {
+    if let Some(edit) = workspace
+        .rename_edit
+        .as_ref()
+        .filter(|edit| edit.file_id == file_id && edit.surface == RenameSurface::Header)
+    {
         let cursor = clamp_char_boundary(&edit.value, edit.cursor);
-        let highlights = rename_selection_range(&edit)
+        let highlights = rename_selection_range(edit)
             .map(|range| {
                 vec![(
                     range,
@@ -16370,9 +16876,9 @@ fn render_inline_title_block(
         let layout = text.layout().clone();
         let caret_layout = layout.clone();
         let click_layout = layout;
-        let edit_weak = weak.clone();
-        let out_weak = weak.clone();
-        let caret = state.caret_visible.then(|| {
+        let rename_weak = weak.clone();
+        let outside_weak = weak;
+        let caret = workspace.caret_visible.then(|| {
             canvas(
                 |_, _, _| (),
                 move |_, _, window, _| {
@@ -16400,7 +16906,7 @@ fn render_inline_title_block(
                         .index_for_position(event.position)
                         .unwrap_or_else(|nearest| nearest)
                         .min(click_layout.len());
-                    let _ = edit_weak.update(app, |this, cx| {
+                    let _ = rename_weak.update(app, |this, cx| {
                         if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
                             edit.file_id == file_id && edit.surface == RenameSurface::Header
                         }) {
@@ -16419,7 +16925,7 @@ fn render_inline_title_block(
                 },
             )
             .on_mouse_down_out(move |_, _, app| {
-                let _ = out_weak.update(app, |this, cx| {
+                let _ = outside_weak.update(app, |this, cx| {
                     let _ = this.commit_rename();
                     cx.notify();
                 });
@@ -16427,8 +16933,9 @@ fn render_inline_title_block(
             .child(text)
             .when_some(caret, |title, caret| title.child(caret));
     } else {
-        let text = StyledText::new(state.filename);
-        let click_layout = text.layout().clone();
+        let click_text = StyledText::new(filename.clone());
+        let click_layout = click_text.layout().clone();
+        let click_weak = weak;
         title = title
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
@@ -16439,7 +16946,7 @@ fn render_inline_title_block(
                         .index_for_position(event.position)
                         .unwrap_or_else(|nearest| nearest)
                         .min(click_layout.len());
-                    let _ = weak.update(app, |this, cx| {
+                    let _ = click_weak.update(app, |this, cx| {
                         this.begin_rename_on(file_id, RenameSurface::Header);
                         if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
                             edit.file_id == file_id && edit.surface == RenameSurface::Header
@@ -16447,12 +16954,13 @@ fn render_inline_title_block(
                             edit.cursor = clamp_char_boundary(&edit.value, cursor);
                             edit.selection_anchor = None;
                         }
+                        this.reset_caret_blink();
                         window.focus(&this.focus_handle);
                         cx.notify();
                     });
                 },
             )
-            .child(text);
+            .child(click_text);
     }
 
     title
@@ -16464,7 +16972,6 @@ fn render_editor_block(
     source: &str,
     index: usize,
     block_count: usize,
-    inline_title: Option<gpui::Stateful<gpui::Div>>,
     prepared: Arc<editor_block::PreparedBlock>,
     round_top: bool,
     round_bottom: bool,
@@ -16483,7 +16990,8 @@ fn render_editor_block(
     fast_path_width: f32,
     ui_zoom: f32,
     indent_space_advance: f32,
-    content_width: f32,
+    readable_width: f32,
+    inline_title: Option<gpui::Stateful<gpui::Div>>,
     document_id: DocumentId,
     revision: Revision,
     inline_image_requests: Sender<InlineImageRequest>,
@@ -16493,6 +17001,11 @@ fn render_editor_block(
     let prepared = prepared.as_ref();
     let style = prepared.primary_style;
     let is_code = prepared.is_code;
+    let text_font_family = if prepared.use_code_font {
+        code_font_family.clone()
+    } else {
+        editor_font_family.clone()
+    };
     let code_local_gutter = if show_line_numbers && block.code_block.is_some() {
         28.0
     } else {
@@ -16727,7 +17240,7 @@ fn render_editor_block(
             } => {
                 let natural_width = width.max(1) as f32;
                 let natural_height = height.max(1) as f32;
-                let max_width = (content_width - indent).max(32.0);
+                let max_width = (readable_width - indent).max(32.0);
                 let max_height = 420.0 * ui_zoom;
                 let image_scale = (max_width / natural_width)
                     .min(max_height / natural_height)
@@ -16762,7 +17275,7 @@ fn render_editor_block(
             InlineImageState::Pending => div()
                 .w_full()
                 .pl(px(indent))
-                .font_family(editor_font_family.clone())
+                .font_family(text_font_family.clone())
                 .text_size(px(
                     editor_block::font_px_for_mode(style, reading_mode) * font_scale
                 ))
@@ -16776,7 +17289,7 @@ fn render_editor_block(
             InlineImageState::Failed => div()
                 .w_full()
                 .pl(px(indent))
-                .font_family(editor_font_family.clone())
+                .font_family(text_font_family.clone())
                 .text_size(px(
                     editor_block::font_px_for_mode(style, reading_mode) * font_scale
                 ))
@@ -16860,7 +17373,7 @@ fn render_editor_block(
                 .min_w(rems(0.0 / 16.0))
                 .flex()
                 .items_start()
-                .font_family(editor_font_family.clone())
+                .font_family(text_font_family.clone())
                 .text_size(px(
                     editor_block::font_px_for_mode(style, reading_mode) * font_scale
                 ))
@@ -16918,7 +17431,7 @@ fn render_editor_block(
                 .relative()
                 .w_full()
                 .min_w(rems(0.0 / 16.0))
-                .font_family(editor_font_family.clone())
+                .font_family(text_font_family.clone())
                 .text_size(px(
                     editor_block::font_px_for_mode(style, reading_mode) * font_scale
                 ))
@@ -17006,11 +17519,12 @@ fn render_editor_block(
     // Indent markers are source-column geometry: one level is exactly four literal source spaces.
     // Use GPUI's measured advance for the space glyph from the editor font. `ch` is the advance of
     // `0`, which is materially wider in proportional fonts and was the actual 2x offset bug.
-    let title_height = inline_title
-        .as_ref()
-        .map(|_| inline_title_height(editor_font_size, ui_zoom))
-        .unwrap_or(0.0);
-    let mut source_content = div().relative().w_full();
+    let inline_title_height = if inline_title.is_some() {
+        INLINE_TITLE_ROW_HEIGHT * ui_zoom
+    } else {
+        0.0
+    };
+    let mut content = div().relative().w_full();
     if indent_guides > 0 {
         let guide_step = editor_block::indent_guide_step(indent_space_advance);
         let mut guide_layer = div()
@@ -17024,7 +17538,7 @@ fn render_editor_block(
                 div()
                     .absolute()
                     .left(px(guide_step * (level + 1) as f32 - 1.0))
-                    .top(rems(2.0 / 16.0))
+                    .top(px(inline_title_height + 2.0 * ui_zoom))
                     .h(px((editor_block::line_height_px_for_mode(
                         style,
                         reading_mode,
@@ -17035,28 +17549,27 @@ fn render_editor_block(
                     .bg(BORDER),
             );
         }
-        source_content = source_content.child(guide_layer);
+        content = content.child(guide_layer);
     }
-    source_content = source_content.child(inner);
+    if let Some(title) = inline_title {
+        content = content.child(title);
+    }
+    let mut content = content.child(inner);
     if reading_mode && is_code && round_top {
-        source_content = source_content.mt_1();
+        content = content.mt_1();
     }
     if reading_mode && is_code && round_bottom {
-        source_content = source_content.mb_1();
+        content = content.mb_1();
     }
     let top_padding = if index == 0 {
-        if inline_title.is_some() {
-            0.0
-        } else {
-            EDITOR_TOP_PADDING * ui_zoom
-        }
+        EDITOR_TOP_PADDING * ui_zoom
     } else if is_code {
         0.0
     } else {
         heading_top
     };
     if top_padding > 0.0 {
-        source_content = source_content.pt(px(top_padding));
+        content = content.pt(px(top_padding));
     }
     let bottom_padding = if index + 1 == block_count {
         EDITOR_BOTTOM_PADDING * ui_zoom
@@ -17065,16 +17578,11 @@ fn render_editor_block(
     } else {
         heading_bottom
     };
-    let mut content = div().relative().w_full();
-    if let Some(title) = inline_title {
-        content = content.child(title);
-    }
-    content = content.child(source_content);
     if bottom_padding > 0.0 {
         content = content.pb(px(bottom_padding));
     }
 
-    let content = content.max_w(px(content_width)).mx_auto();
+    let content = content.max_w(px(readable_width)).mx_auto();
     let mut row = div()
         .relative()
         .id(SharedString::from(format!(
@@ -17085,8 +17593,12 @@ fn render_editor_block(
         .px(px(row_horizontal_padding * ui_zoom))
         .child(content);
     if let Some(number_line) = outer_number_line {
-        let number_top = title_height
-            + top_padding
+        let number_top = top_padding
+            + if index == 0 {
+                INLINE_TITLE_ROW_HEIGHT * ui_zoom
+            } else {
+                0.0
+            }
             + if reading_mode && is_code {
                 (if round_top { 10.0 } else { 3.0 }) * ui_zoom
             } else {
@@ -17233,13 +17745,6 @@ fn replace_rename_selection(edit: &mut RenameEdit, text: &str) {
         edit.cursor = cursor + text.len();
     }
     edit.selection_anchor = None;
-}
-
-fn truncate_filename_title(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        return value.to_owned();
-    }
-    value.chars().take(max_chars).collect()
 }
 
 fn sanitize_save_suggestion(value: &str) -> String {
@@ -17532,30 +18037,25 @@ fn start_watcher_service(
         .expect("failed to start reconcile thread");
 }
 
-fn external_display_name_map(
-    session: &ExternalWorkspaceSession,
-) -> HashMap<VaultRelativePath, String> {
-    session
-        .entries
-        .iter()
-        .map(|entry| {
-            (
-                entry.cache_relative_path.clone(),
-                entry.display_name.clone(),
-            )
-        })
-        .collect()
-}
-
 fn start_initial_index(
     root: inkvault_core::VaultRoot,
     tree: inkvault_core::vault::VaultTreeSnapshot,
+    external_display_names: Option<HashMap<VaultRelativePath, String>>,
     commands: Sender<IndexCommand>,
     tx: Sender<AppEvent>,
-    external_display_names: HashMap<VaultRelativePath, String>,
 ) {
     thread::Builder::new().name("inkvault-initial-index".into()).spawn(move || {
-        let notes = tree.nodes.iter().filter(|node| matches!(&node.kind, VaultNodeKind::Markdown)).cloned().collect::<Vec<_>>();
+        let notes = tree
+            .nodes
+            .iter()
+            .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
+            .filter(|node| {
+                external_display_names
+                    .as_ref()
+                    .is_none_or(|names| names.contains_key(&node.relative_path))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let total = notes.len();
         let mut indexed = 0usize;
         let mut failed = 0usize;
@@ -17573,10 +18073,16 @@ fn start_initial_index(
                     continue;
                 }
             };
-            let external_name = external_display_names.get(&node.relative_path).cloned();
-            let file_name = external_name.clone().unwrap_or_else(|| node.name.clone());
-            let title = external_name
-                .unwrap_or_else(|| title_from_source(&loaded.decoded.text, &file_name));
+            let file_name = match external_display_names.as_ref() {
+                Some(names) => {
+                    let Some(name) = names.get(&node.relative_path) else {
+                        continue;
+                    };
+                    name.clone()
+                }
+                None => node.name.clone(),
+            };
+            let title = title_from_source(&loaded.decoded.text, &file_name);
             let mtime_ns = loaded.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
             let document = IndexDocument {
                 relative_path: node.relative_path.0.to_string(),
@@ -17604,15 +18110,13 @@ fn start_initial_index(
 fn index_document(
     document: &Document,
     fingerprint: ContentFingerprint,
-    external_display_name: Option<&str>,
+    file_name_override: Option<&str>,
 ) -> IndexDocument {
     let body = document.editor.source();
-    let file_name = external_display_name
-        .map(str::to_owned)
-        .unwrap_or_else(|| document.relative_path.file_name().to_owned());
-    let title = external_display_name
-        .map(str::to_owned)
-        .unwrap_or_else(|| title_from_source(&body, &file_name));
+    let file_name = file_name_override
+        .unwrap_or_else(|| document.relative_path.file_name())
+        .to_owned();
+    let title = title_from_source(&body, &file_name);
     IndexDocument {
         relative_path: document.relative_path.0.to_string(),
         file_name,
@@ -17682,18 +18186,6 @@ mod tests {
         assert_eq!(edit.value, "abZcd");
         assert_eq!(edit.cursor, "abZ".len());
         assert_eq!(edit.selection_anchor, None);
-    }
-
-    #[test]
-    fn inline_filename_title_truncates_by_unicode_scalar_count() {
-        let long = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяXYZ";
-        let truncated = truncate_filename_title(long, INLINE_TITLE_MAX_CHARS);
-        assert_eq!(truncated.chars().count(), INLINE_TITLE_MAX_CHARS);
-        assert!(long.starts_with(&truncated));
-        assert_eq!(
-            truncate_filename_title("коротко", INLINE_TITLE_MAX_CHARS),
-            "коротко"
-        );
     }
 
     #[test]

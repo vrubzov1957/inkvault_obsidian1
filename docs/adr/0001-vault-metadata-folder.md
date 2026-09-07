@@ -30,3 +30,11 @@ If `vault.json` is missing, InkVault recreates it during explicit vault open. If
 ## Verification
 
 `vault_integration::first_open_creates_metadata_and_scanner_ignores_it` checks creation and scanner exclusion. `vault_integration::metadata_is_not_required_to_read_notes` checks that note discovery survives metadata removal.
+
+## Iteration 25 bounded presentation/document/order amendment
+
+ADR-0014 expands the versioned non-content metadata envelope with three bounded domains: vault-local
+presentation selection, per-note source-language labels, and manual tree-order ranks. This does not
+make `.inkvault/vault.json` authoritative for note bytes, theme definitions, indexes, native window
+state or external source content. Every path-bearing field follows the same rename/move/delete
+rewriting rules as other vault-relative UI metadata.

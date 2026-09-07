@@ -12,7 +12,9 @@ pub use decorations::{
     save_vault_decorations,
 };
 pub use lock::{VaultInstanceLock, cache_dir_for_vault, vault_key};
-pub use metadata::{VaultMetadata, ensure_metadata};
+pub use metadata::{
+    VaultDocumentMetadata, VaultMetadata, VaultPresentationSettings, ensure_metadata, save_metadata,
+};
 pub use model::{
     ImageKind, UnsupportedEntry, VaultDelta, VaultNode, VaultNodeFlags, VaultNodeKind,
     VaultTreeSnapshot,
