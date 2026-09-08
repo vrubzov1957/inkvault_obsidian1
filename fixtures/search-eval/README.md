@@ -1,6 +1,6 @@
 # InkVault search evaluation fixture
 
-This fixture is the labelled lexical-search baseline introduced by Iteration 27 from `inkvault-smart-search-research-v2.md`.
+This fixture is the labelled lexical-search baseline introduced by Iteration 27 from `inkvault-smart-search-research-v2.md` and extended in the Iteration-28 follow-up with the canonical `gjhn` → `порт` layout-recovery case. Cyrillic corpus paths are stored as real Unicode paths; literal `#Uxxxx` path spellings are packaging errors, not fixture semantics.
 
 `queries.jsonl` contains one JSON object per query with `id`, `class`, `query`, `relevant`, and `notes`. `relevant` paths are relative to `corpus/`. Zero-overlap semantic queries are deliberately labelled even though lexical S0–S4 is not expected to recover them; they prevent a later reranker from being misreported as semantic retrieval.
 

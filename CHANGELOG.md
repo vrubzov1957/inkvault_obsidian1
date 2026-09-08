@@ -1,5 +1,14 @@
 # Changelog
 
+## Iteration 28 follow-up — persisted Loose search, fixture cleanup and scroll hot-path guard — 2026-09-08
+
+- Promoted Smart Search's **Loose** switch from session-local UI state into schema-4 `AppSettings`; both Settings surfaces now expose it and Spotlight/sidebar toggles persist the same preference. Strict mode remains literal, while Loose mode keeps typo/layout intelligence.
+- Repaired the search-evaluation corpus packaging artifact that had materialized Cyrillic paths as literal `#Uxxxx` names. The fixture now uses real `русский/...` paths and adds the canonical `gjhn` → `порт` acceptance case.
+- Reduced minimap scroll CPU pressure by quantizing the sticky raster window to 16 visual-row steps. The viewport highlight still moves every frame, but small scroll deltas now reuse the cached minimap texture instead of regenerating it one row at a time.
+- Made the Git integration tests independent from host/system Git template hooks by forcing an empty per-test template directory, addressing the Homebrew `pre-commit.sample: File exists` failure reported in `it28_test.md`.
+- Removed the remaining actionable Iteration-28 Rust warnings: the intentionally gated Automation preview module now documents/suppresses dormant-surface dead-code noise in one place, and the worker no longer imports an unused `PluginRuntime`. Dependency future-incompatibility notices remain upstream/toolchain diagnostics rather than local source warnings.
+- Native Rust/GPUI compile, clippy, test and macOS manual verification remain not-run here because Cargo/Rust 1.98 and a macOS GPUI runtime are unavailable. The repository source audit passes all current iteration checks and retains only the pre-existing missing manual-packages workflow failure.
+
 ## Iteration 28 — rename cache identity, progressive Smart Search and Automation API preview — 2026-09-08
 
 - Fixed the post-rename tree-open failure at its cache boundary: projected tree rows now require both the reconcile version and the exact `VaultTreeSnapshot::nodes` identity, so two independent reconcile producers cannot reuse row closures carrying stale scan-local `FileId` values merely because their numeric versions coincide.

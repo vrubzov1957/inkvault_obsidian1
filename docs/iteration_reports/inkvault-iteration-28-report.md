@@ -1,253 +1,156 @@
 # InkVault — Iteration 28 report
 
-**Date:** 2026-09-08
+**Date:** 2026-09-08  
 **Status:** PARTIAL
 
 ## Why PARTIAL
 
-The requested source changes are implemented against `obs_v27.zip`, including the rename root-cause fix, modal containment, progressive/optional Smart Search correction, the host-side Automation API preview, and the supplied Obsidian API compatibility research document. However, this artifact environment has no `cargo`, `rustc`, `rustfmt`, `rustup`, or `just`, and it is not a supported macOS/GPUI runtime. Native Rust compilation, clippy, tests, release build, SDK test, and GUI verification therefore remain **not-run** and are not presented as passed.
+The requested follow-up was implemented against the supplied `obs_v28.zip` baseline. The repository now includes the missing persistent Loose-search setting, corrected Unicode search fixtures, the canonical `gjhn` → `порт` evaluation case, a deterministic fix for the host-dependent Git integration-test failure from `it28_test.md`, warning cleanup for the intentionally gated Automation preview, and a targeted minimap scroll hot-path optimization.
 
-The Obsidian API research itself also keeps the public Automation ABI behind explicit host-call topology/lifecycle gates. Iteration 28 removes the global-serial plugin execution bottleneck and implements finite app-side P2A primitives plus a preview WIT/SDK surface, but it intentionally does **not** bypass those gates by activating live vault/workspace/UI imports in the installed-plugin manifest. P2B/P2C/P3 remain deferred exactly as the accepted research requires.
+This environment still has no `cargo`, `rustc`, `rustfmt`, `clippy`, `rustup`, or `just`, and it is Linux rather than a supported macOS GPUI runtime. Therefore Rust compile/test/clippy/build and interactive GUI/performance verification are **not-run**, not passed. The repository source audit now reports **PASS=490 FAIL=1**; the only failure is the inherited Iteration-23 assertion that `.github/workflows/manual-packages.yml` is absent from the baseline.
 
-The repository source audit still has one inherited failure from Iteration 23: `.github/workflows/manual-packages.yml` is absent in the supplied baseline. Current result is `PASS=487 FAIL=1`; no new source-audit failure is introduced by Iteration 28.
+The accepted Obsidian API compatibility research explicitly keeps the public interactive Automation ABI behind lifecycle/host-call conformance gates. This iteration does not bypass that architecture contract: the finite P2A host-side preview remains compiled/testable while production plugin activation stays on the existing `document-transform@0.1.0` boundary until those gates are satisfied.
 
 ## Inputs and roles
 
-- **Primary baseline:** `obs_v27.zip` — factual repository baseline for this iteration.
-- **Architecture constitution:** `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` plus existing ADRs in the baseline.
-- **Normative search research:** supplied `inkvault-smart-search-research-v2.md`; the baseline already contained the same bytes and it remains the search-specific authority.
-- **Normative plugin/API research:** supplied `inkvault-obsidian-api-compatibility-research-v2.md`; copied byte-for-byte to `docs/architecture/inkvault-obsidian-api-compatibility-research-v2.md`.
-- **Reference only:** `bm25_v2.zip` and its `docs/SEARCH_ARCHITECTURE_RESEARCH-20260802.md` / `docs/ARCHITECTURE_AND_ALGORITHMS-20260802.md`. It was used to confirm the progressive publication/cancellation shape, not copied into InkVault and not treated as an alternate baseline.
-- **Test evidence from the target host:** supplied `it27_test.md` — one failing Git numstat rename parser test and one `clippy::if_same_then_else` error; both sites were corrected in source in this iteration.
-- **Visual reference only:** supplied current application screenshot.
+- **Primary baseline:** `obs_v28.zip` — factual current repository.
+- **Target-host evidence:** `it28_test.md` — Rust test output showing 33 local warnings plus one Git integration test failing during `git init` because a Homebrew template hook copy reported `File exists`.
+- **Architecture constitution:** `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` and repository ADRs.
+- **Normative search research:** `docs/architecture/inkvault-smart-search-research-v2.md`.
+- **Normative plugin/API research:** `docs/architecture/inkvault-obsidian-api-compatibility-research-v2.md`.
+- **Search reference only:** supplied `bm25_v2.zip`; not mixed into the baseline and not copied as an alternate implementation authority.
+- **Visual reference:** supplied current application screenshot.
 
 ## What was done
 
-### 1. Fixed the post-rename file-tree lockout at its root cause
+### 1. Persistent Loose search setting
 
-The observed symptom — a directly renamed untracked/no-history file becoming unopenable until another Git-history rename happened — came from **two independent tree snapshot producers reusing the same numeric snapshot version**.
+Iteration 28 already had visible **Loose** controls in Spotlight and the Search Sidebar, but the state was session-local. That is why Settings did not contain the requested switch and why the mode did not represent a durable user preference.
 
-The local rename reconciliation and filesystem watcher reconciliation can each publish a new `VaultTreeSnapshot` whose scan-local `FileId`s differ while the numeric `tree.version` is equal. `VaultModel::replace_tree` already remaps open document/tab identity correctly by path, but `WorkspaceWindow::render_tree` cached projected tree rows using only the numeric version/sort/epoch tuple. That allowed an old projected row closure to survive while carrying a stale `FileId`. Clicking that row could no longer resolve the node in the current tree. A later rename/reconcile advanced the version and rebuilt the projection, which explains why the first file appeared to “repair itself”.
+- Bumped `AppSettings` schema from 3 to 4 and added `loose_search: bool` with a default of `true`.
+- Workspace search state now initializes from the persisted setting.
+- Toggling Loose mode from Spotlight/sidebar updates and persists `AppSettings`.
+- Both Settings surfaces now expose **Loose search** under General.
+- Applying Settings to an open workspace synchronizes the active `SearchState` immediately.
+- Strict mode continues to force raw/literal search; Loose mode allows the already-implemented typo and RU/EN keyboard-layout intelligence.
 
-The tree projection cache now binds to the **actual backing `Arc<[VaultNode]>` snapshot identity** in addition to the numeric version. Same-version/different-snapshot publication is therefore a cache miss. A regression test covers this exact collision.
+### 2. Search fixture packaging bug and canonical `gjhn` case
 
-### 2. Fixed the Iteration-27 Git history parser failure
+The literal path `fixtures/search-eval/corpus/#U0440...` was **not intentional**. The labeled queries reference real Cyrillic paths such as `русский/архитектура.md`, and the ZIP contained Unicode-path metadata in addition to the escaped spellings. The escaped names were therefore a packaging/extraction artifact rather than search semantics.
 
-`git --numstat -z` uses a trailing tab with an empty path as the marker that rename/copy source and destination paths follow in separate NUL-delimited fields. The parser previously called a generic ASCII-whitespace trim, which stripped that trailing tab and destroyed the marker. It now removes only the leading CR/LF inserted after the pretty-format header and preserves the trailing tab.
+- Replaced escaped `#Uxxxx` corpus paths with real Unicode paths.
+- Added `fixtures/search-eval/corpus/русский/порт.md`.
+- Added query `q117`: `gjhn` → relevant `русский/порт.md` as the explicit product acceptance example.
+- Validated all 117 JSONL records parse and every referenced corpus path exists.
+- Updated the fixture README to state that `#Uxxxx` path spellings are invalid packaging artifacts.
 
-The existing failing `history_parser_tracks_destination_path_for_numstat_rename` path is fixed in source, and an additional regression test preserves the zero-length numstat path marker.
+The search-index source already contains focused unit coverage for `gjhn` → `порт` and the reader-side fallback that can recover a current-vault term even when the typo-correction snapshot is stale. The new fixture makes that exact requirement visible in the end-to-end evaluation corpus as well.
 
-### 3. Kept the Git rename decision modal inside its bounds
+### 3. `it28_test.md` warnings and Git integration-test failure
 
-The Git rename decision modal now has a bounded/scrollable body for long paths and a non-shrinking action row. Long path text is clipped to one line inside the body instead of pushing the action buttons below the modal. The modal has a larger but bounded maximum height, so the buttons remain reachable when names/path text is long.
+The reported 33 source warnings were concentrated in the staged `plugins::automation` preview: finite P2A types are deliberately compiled before the live ABI gate, so many production call sites do not exist yet. Rather than scattering fake usages through product code, the preview module now has one documented lint boundary for dormant `dead_code`/unused re-export noise. The actually unused `PluginRuntime` worker import was removed.
 
-### 4. Smart Search: optional Loose mode, working layout fallback, immediate first publication
+The failing Git test never reached InkVault rename behavior. `git init` failed while copying a host Homebrew template hook. Test Git commands now force an explicit empty per-test `GIT_TEMPLATE_DIR`, making repository initialization independent of system/global Git templates and hooks. A standalone Git smoke with the same environment override passes in this environment.
 
-The persistent Search Sidebar and Spotlight now expose a **Loose** toggle. It is session-local:
+Cargo's future-incompatibility notices for transitive crates (`block`, `proc-macro-error2`) are dependency/toolchain notices rather than local unused/dead-code warnings. They were not hidden or papered over without a dependency-upgrade verification environment.
 
-- **Loose ON:** layout correction and conservative typo intelligence may participate; the raw query remains available via the existing “Search as typed” action.
-- **Loose OFF:** the request is forced raw/literal, preserving strict behavior from before Smart Search intelligence.
+### 4. Scroll CPU regression: minimap raster hot path
 
-The `gjhn` → `порт` failure had two practical causes: correction vocabulary intentionally excludes rare body-only terms from the typo candidate map, and the correction snapshot can lag the latest FTS writer generation. Layout correction is deterministic and should not depend on a term being admitted to the typo map. The reader now performs the raw FTS query first and, only when it is empty and Loose mode permits it, performs **at most one** deterministic keyboard-layout-remapped FTS fallback in the same generation. If that fallback hits, the result carries `LayoutCorrection`; forced raw/strict mode bypasses it. The correction snapshot separately marks terms that are eligible typo candidates so broader evidence cannot turn rare technical/body terms into aggressive typo corrections.
+The editor already contains revision-addressed source/projection caches, prepared-block and shaped-line caches, cached line-number shaping, virtualized rows, foreground-free minimap snapshot generation, and a child `EditorSurface` so ListState scrolling does not rebuild the whole workspace shell.
 
-Search publication is now progressive:
+The remaining concrete scroll-specific recomputation found in the current code was the sticky minimap texture window. Its cache signature included the exact `window_start_visual_row`. Once the sticky window began following a long document, a one-row change in that start invalidated the texture and reran full minimap rasterization/image construction repeatedly during continuous scrolling. The viewport highlight itself does not require texture regeneration.
 
-1. every Global query mutation invalidates the previous generation, clears stale authoritative FTS rows immediately, and synchronously publishes a small Markdown-only Nucleo path/name tranche from the already-loaded quick-open catalog;
-2. after the normal 75 ms debounce, FTS5 publishes authoritative content/name/title/path hits asynchronously;
-3. provisional path rows duplicated by FTS are removed, and selection is restored by stable relative path where possible.
+The sticky minimap window now moves in **16 visual-row quanta**. Small scroll deltas retain the same cached texture while the viewport highlight still moves every frame. New tests assert that small adjacent scroll positions reuse the raster window. This is a narrow cache-policy correction; it does not change minimap ownership, DisplayMap authority, source/visual mapping, or introduce another renderer.
 
-This preserves FTS5 as the sole full-text authority while making the visible list respond on every keystroke. The intentional Search Sidebar presentation change is recorded in ADR 0017 and the handbook amendment.
+Because GPUI/macOS profiling is unavailable here, the exact CPU reduction (90% → target range) must be measured on the target host before calling the performance issue fully closed.
 
-The Iteration-27 clippy failure in `query_intelligence.rs` is also rewritten as one combined condition rather than two identical branches.
+### 5. Obsidian-compatible plugin/API research review
 
-### 5. Plugin runtime topology: per-plugin bounded serial lanes
+The required research document is present in `docs/architecture/` and the baseline implementation already contains the Iteration-28 P2A host primitives: opaque handles, revision-guarded edits, bounded dynamic commands/predicates, bounded provenance-aware events with resync, vault-scoped storage, versioned metadata DTOs, finite host UI requests and source-preserving frontmatter patches. Per-plugin bounded serial execution lanes are recorded in ADR-0016.
 
-The previous plugin worker had one global serial runtime thread. That topology is acceptable for the current pure transform profile, but it is a blocker for the Automation research because one future prompt/user wait could head-of-line block every plugin.
-
-Iteration 28 introduces a cloneable `PluginRuntimeFactory` that shares immutable Wasmtime `Engine` configuration while each plugin lane owns its own mutable `PluginRuntime`, linker/component cache, and bounded serial queue. A bounded dispatcher routes requests by `plugin_id`; ordering is preserved within a plugin, while unrelated plugins can proceed independently. Lane overload returns typed `RuntimeError::Busy` for a run request and may skip a warm-up instead of allocating unbounded work. GPUI foreground still never executes Wasmtime/guest code.
-
-ADR 0016 records the accepted topology step and, importantly, the remaining gates before a public interactive Automation ABI can freeze: prompt suspension, cancellation on disable/vault close/quit, timeout accounting while waiting, no host/guest wait cycle, and live host-call conformance.
-
-### 6. Implemented the finite host-side Automation API preview without violating the activation gate
-
-A new `crates/app/src/plugins/automation/` host module implements the safe semantic primitives from the research without creating a giant runtime service or leaking core/GPUI/SQLite handles:
-
-- session-scoped opaque `FileRef`/`DocumentRef` translation with explicit invalidation/remap behavior;
-- revision-guarded document edit commit through the existing editor transaction authority;
-- bounded whole-set dynamic command registry with host-evaluable predicates and no guest callback on palette/key paths;
-- bounded plugin event queue with provenance, coalescing, and `ResyncRequired` overflow semantics;
-- vault-scoped small JSON storage in app support with quota, namespace validation, atomic writes, and collision fail-closed envelope identity;
-- versioned metadata DTOs whose source ranges are meaningful only against `SourceVersion`;
-- finite host-rendered UI request types (`notice`, `confirm`, `prompt_text`, `choose`, `progress`) with explicit bounds;
-- a source-preserving frontmatter patch preview limited to top-level scalar keys. Existing comments/order/unrelated bytes are preserved; arrays/objects/nested paths/block mappings/complex YAML fail with typed `Unsupported` instead of being reserialized or corrupted.
-
-The preview contract is mirrored in `sdk/wit/automation-preview.wit` and host-independent Rust SDK value types. It is deliberately **outside** the production bindgen/manifest gate: `API_VERSION` remains `inkvault:document-transform@0.1.0` until the remaining lifecycle/topology gates pass. Live vault/workspace/UI imports are therefore not falsely presented as production-ready.
-
-### 7. Architecture/docs/source audit alignment
-
-- Added ADR 0016 for per-plugin execution lanes.
-- Added ADR 0017 for progressive Search Sidebar publication and strict/Loose behavior.
-- Added an Iteration-28 handbook amendment covering tree snapshot identity, numstat parsing, progressive search, correction fallback, and staged Automation API boundaries.
-- Bundled the supplied Obsidian API compatibility research byte-for-byte in `docs/architecture/`.
-- Updated `scripts/source-audit.sh` to recognize the new bounded per-plugin plugin execution topology rather than the previous single global serial worker assertion.
-- No `Cargo.toml`, `Cargo.lock`, or `rust-toolchain.toml` change was made; Iteration 28 adds no dependency.
+No P2B/P2C/P3 surface was activated because the accepted research explicitly defers it and requires host-call topology/lifecycle gates before a public interactive ABI freeze. Treating the research as permission to expose unfinished live imports would violate the repository's stated architecture constitution rather than “complete” it.
 
 ## Changed / new files
 
 | Path | What and why |
 |---|---|
-| `CHANGELOG.md` | Iteration-28 summary and verification caveat. |
-| `crates/app/src/git/parse.rs` | Preserve Git `--numstat -z` trailing empty-path marker; regression test for rename history parsing. |
-| `crates/app/src/models/search_state.rs` | Immediate Global navigation tranche and session-local `loose_search` state. |
-| `crates/app/src/plugins/mod.rs` | Expose the new staged app-side Automation host module. |
-| `crates/app/src/plugins/worker.rs` | Replace one global execution bottleneck with bounded per-plugin serialized lanes and typed overload handling. |
-| `crates/app/src/plugins/automation/types.rs` | Opaque refs, versioned snapshots/edit DTOs and typed Automation errors. |
-| `crates/app/src/plugins/automation/handles.rs` | Session-scoped core identity translation/remap/invalidation. |
-| `crates/app/src/plugins/automation/document.rs` | Revision-guarded edit transaction adapter through existing editor authority. |
-| `crates/app/src/plugins/automation/commands.rs` | Bounded atomic dynamic commands and host-evaluable predicates. |
-| `crates/app/src/plugins/automation/events.rs` | Bounded/provenanced/coalesced events with resync overflow. |
-| `crates/app/src/plugins/automation/storage.rs` | Small vault-scoped app-support storage with quota and atomic writes. |
-| `crates/app/src/plugins/automation/frontmatter.rs` | Source-preserving top-level scalar frontmatter patch subset; complex YAML fails typed. |
-| `crates/app/src/plugins/automation/metadata.rs` | Versioned semantic metadata snapshot DTOs. |
-| `crates/app/src/plugins/automation/ui.rs` | Finite bounded host-rendered UI request types. |
-| `crates/app/src/plugins/automation/mod.rs` | Module/re-export surface for the staged app host. |
-| `crates/app/src/ui/window.rs` | Tree cache snapshot-identity fix, rename modal containment, progressive Global results, Loose toggle, strict/raw flow and stable selection/dedup. |
-| `crates/plugin-runtime/src/lib.rs` | `PluginRuntimeFactory`, shared engine/per-lane runtime creation, and typed `Busy`. |
-| `crates/search-index/src/correction.rs` | Split correction evidence from typo-candidate eligibility. |
-| `crates/search-index/src/query_intelligence.rs` | Remove clippy-identical branches; correction tests including layout case. |
-| `crates/search-index/src/reader.rs` | Data-version correction refresh and retrieval-aware single layout-remapped FTS fallback. |
-| `crates/search-index/src/vocab.rs` | Mark typo-eligible vocabulary separately while keeping conservative body thresholds. |
-| `docs/adr/0016-p2a-per-plugin-execution-lanes.md` | Accepted narrow topology step and remaining public-ABI blockers. |
-| `docs/adr/0017-progressive-global-search-publication.md` | Progressive Global Search publication, FTS authority, Loose/strict policy. |
-| `docs/adr/README.md` | Register ADR 0016 and 0017. |
-| `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` | Iteration-28 constitutional amendment. |
-| `docs/architecture/inkvault-obsidian-api-compatibility-research-v2.md` | Exact supplied plugin/API research document bundled in repo. |
-| `scripts/source-audit.sh` | Audit assertions updated for per-plugin execution lanes/current Pulley factory site. |
-| `sdk/rust/inkvault-plugin-sdk/src/automation.rs` | Host-independent preview Automation value types for native port/conformance work. |
-| `sdk/rust/inkvault-plugin-sdk/src/lib.rs` | Export the staged preview module without changing production transform `API_VERSION`. |
-| `sdk/wit/automation-preview.wit` | Explicitly non-activated finite Automation preview contract. |
-| `docs/iteration_reports/inkvault-iteration-28-report.md` | This report, also delivered separately. |
+| `crates/core/src/session.rs` | Settings schema 4; persisted `loose_search` preference. |
+| `crates/app/src/ui/window.rs` | Initialize/synchronize/persist Loose search; add both Settings controls. |
+| `crates/app/src/ui/minimap.rs` | Quantized sticky minimap raster window so small scrolls reuse cached texture; tests. |
+| `crates/app/src/git/command.rs` | Test Git commands use an empty per-test template directory to remove host-template flakiness. |
+| `crates/app/src/plugins/automation/mod.rs` | Documented lint boundary for intentionally dormant Automation preview types/re-exports. |
+| `crates/app/src/plugins/worker.rs` | Removed unused `PluginRuntime` import. |
+| `fixtures/search-eval/corpus/русский/архитектура.md` | Restored real Unicode fixture path. |
+| `fixtures/search-eval/corpus/русский/перевод.md` | Restored real Unicode fixture path. |
+| `fixtures/search-eval/corpus/русский/порт.md` | New canonical wrong-layout acceptance fixture. |
+| `fixtures/search-eval/queries.jsonl` | Added q117 `gjhn` → `порт`. |
+| `fixtures/search-eval/README.md` | Documents Unicode-path requirement and the new canonical case. |
+| `scripts/source-audit.sh` | Updated settings-schema assertion and added Iteration-28 follow-up checks. |
+| `CHANGELOG.md` | Iteration-28 follow-up summary. |
+| `README.md` | Current vertical slice/status updated for persisted Loose search and minimap cache policy. |
+| `docs/iteration_reports/inkvault-iteration-28-report.md` | This report. |
 
 ## Important architectural decisions
 
-1. **Tree projection cache identity is a snapshot identity problem, not a Git special case.** Numeric tree versions remain useful sequencing metadata but are not a globally unique identity across independent snapshot producers. Any cache that closes over scan-local `FileId`s must bind the actual backing snapshot.
-2. **FTS5 remains the full-text authority.** The new immediate Global tranche is navigation/path feedback from the already-loaded Nucleo catalog; it is replaced/deduplicated as asynchronous FTS results arrive. No second body engine or query syntax was added.
-3. **Loose search is an explicit policy switch.** Turning it off forces literal/raw FTS and disables layout/typo adaptation. Turning it on permits conservative intelligence while preserving one-action raw fallback.
-4. **Wrong-layout recovery is bounded and retrieval-aware.** Raw FTS runs first; an empty result may trigger at most one deterministic remapped FTS query. Typo correction remains a separate candidate policy.
-5. **One semantic host, not one giant service.** Product semantics live in app-side small modules; `plugin-runtime` owns Wasmtime/runtime mechanics. Runtime IDs, GPUI objects, SQL handles, and mutable core objects never cross the preview boundary.
-6. **Per-plugin lanes are necessary but not sufficient for P2A activation.** They remove global head-of-line blocking while retaining bounded queues and per-plugin ordering. Public interactive imports remain gated on cancellation/user-wait/lifecycle/no-cycle evidence.
-7. **Every preview document mutation is revision-guarded.** No unguarded `replace_selection` wire primitive was introduced.
-8. **Frontmatter mutation fails closed.** The preview supports only source-preserving top-level scalar changes; unsupported YAML shapes produce typed errors instead of whole-map serialization.
-9. **No new dependency was justified.** Cargo manifests/lock/toolchain are byte-identical to the Iteration-27 baseline.
+- **No second search engine.** Nucleo remains immediate navigation/path matching; SQLite FTS5 remains indexed full-text authority.
+- **Loose vs strict is a durable user preference, not a second search pipeline.** Strict mode forces the existing raw path; Loose only enables bounded query intelligence/fallback.
+- **Minimap performance fix is cache policy, not renderer replacement.** The same snapshot/raster/texture ownership remains; only sticky texture-window invalidation frequency changes.
+- **Automation preview remains gated.** Dormant API types are not wired to fake call sites merely to silence warnings, and the public ABI is not frozen ahead of the research's lifecycle/conformance gates.
+- No new Cargo dependency and no ADR were required for these narrow follow-up changes.
 
 ## Checks
 
-| Command / check | Status | Result / reason |
+| Command / check | Status | Reason |
 |---|---|---|
-| Supplied target-host `cargo test --workspace --locked` from `it27_test.md` | **failed (baseline evidence)** | 131 passed / 1 failed at `git::parse::tests::history_parser_tracks_destination_path_for_numstat_rename`; the parser root cause is fixed in source here, but cannot be rerun in this environment. |
-| Supplied target-host `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` from `it27_test.md` | **failed (baseline evidence)** | `clippy::if_same_then_else` in `query_intelligence.rs`; rewritten in source here, but cannot be rerun in this environment. |
-| `bash -n scripts/source-audit.sh` | **passed** | Shell syntax valid. |
-| `bash scripts/source-audit.sh` | **failed (inherited)** | `PASS=487 FAIL=1`. Sole failure is the pre-existing Iteration-23 packaging assertion because `.github/workflows/manual-packages.yml` is absent. |
-| Exact-byte compare: supplied Obsidian API research → `docs/architecture/inkvault-obsidian-api-compatibility-research-v2.md` | **passed** | Byte-identical copy. |
-| Exact-byte compare: supplied Smart Search research → baseline/repo Smart Search v2 document | **passed** | Already byte-identical; no alternate search document was introduced. |
-| `cmp` of `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` against `obs_v27.zip` baseline | **passed** | All three are byte-identical; no dependency/toolchain drift. |
-| Iteration-28 targeted static invariant scan | **passed** | Confirmed rename parser marker, tree snapshot cache guard/test, Loose search + layout fallback, correction split, per-plugin lanes/factory, Automation modules/frontmatter failure test, preview WIT, ADRs, handbook/changelog. |
-| Changed/new Rust/source trailing-whitespace and `diff --check` scan | **passed** | Code/source files clean. The byte-identical supplied research Markdown intentionally retains its source Markdown hard-break trailing spaces. |
-| `cargo fmt --all --check` | **not-run** | `cargo`/`rustfmt` are not installed. |
-| `cargo metadata --format-version 1 --locked` | **not-run** | `cargo` is not installed. |
-| `cargo check --workspace --all-targets --locked` | **not-run** | Rust toolchain is not installed. |
-| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | **not-run** | Cargo/clippy are unavailable. |
-| `cargo test --workspace --locked` | **not-run** | Cargo/Rust 1.98 are unavailable; new and repaired Rust tests have not executed here. |
-| `cargo test --manifest-path sdk/rust/inkvault-plugin-sdk/Cargo.toml` | **not-run** | Cargo is unavailable. |
-| `cargo deny check` | **not-run** | Cargo/cargo-deny are unavailable; dependency files did not change. |
-| `cargo build --workspace --release --locked` | **not-run** | Cargo/Rust toolchain unavailable. |
-| `just check` | **not-run** | `just` and Rust toolchain unavailable. |
-| Native `cargo run -p inkvault-app --locked -- /path/to/vault` + GPUI manual verification | **not-run** | This container is not the supported macOS GPUI runtime and has no Rust toolchain. |
+| `python3` JSONL parse + corpus reference validation | **passed** | 117 valid records, 0 missing referenced files. |
+| Standalone `git init` with empty `GIT_TEMPLATE_DIR` | **passed** | Confirms the host-template isolation mechanism initializes a repo successfully here. |
+| `bash scripts/source-audit.sh` | **failed (inherited only)** | `PASS=490 FAIL=1`; sole failure is the pre-existing missing `.github/workflows/manual-packages.yml` Iteration-23 assertion. All Iteration-28 follow-up checks pass. |
+| `cargo metadata --format-version 1 --locked` | **not-run** | `cargo` is not installed in this environment. |
+| `cargo fmt --all --check` | **not-run** | Rust toolchain/rustfmt unavailable. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | **not-run** | Rust toolchain/clippy unavailable. |
+| `cargo test --workspace --locked` | **not-run** | Rust toolchain unavailable. Target-host prior evidence had 147 passed / 1 host-template failure; source was changed to isolate Git templates. |
+| `cargo deny check` | **not-run** | Cargo/toolchain unavailable. |
+| `cargo build -p inkvault-app --locked` | **not-run** | Cargo/toolchain unavailable. |
+| GPUI manual rename/search/settings/minimap verification | **not-run** | This host is Linux and cannot run the supported macOS GPUI target UX. |
+| macOS CPU profile while scrolling | **not-run** | Requires target build + Instruments/Activity Monitor on the affected machine. |
 
-The Rust dependencies that the supplied target-host log warns may be rejected by a future Rust version (`block 0.1.6`, `proc-macro-error2 2.0.1`) are transitive/currently locked. Iteration 28 does not update them without a separate dependency/upstream compatibility decision.
+## Exact build / run / manual verify commands
 
-## Exact build / run / verification commands
-
-Run from repository root on the supported Rust 1.98/macOS development host:
+Run from repository root on the target Rust 1.98/macOS host:
 
 ```bash
 rustup show
 cargo metadata --format-version 1 --locked
 cargo fmt --all --check
-cargo check --workspace --all-targets --locked
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo test --manifest-path sdk/rust/inkvault-plugin-sdk/Cargo.toml
 cargo deny check
+cargo build -p inkvault-app --locked
 bash scripts/source-audit.sh
-cargo build --workspace --release --locked
-```
-
-Run the application with a disposable ordinary vault:
-
-```bash
 cargo run -p inkvault-app --locked -- /absolute/path/to/test-vault
 ```
 
-Or use the repository recipes:
+Manual acceptance:
 
-```bash
-just fmt-check
-just clippy
-just test
-just check
-just build-release
-just dev -- /absolute/path/to/test-vault
-```
-
-## Manual verification
-
-### Rename/file tree
-
-1. Create a new Markdown file with no Git history, rename it directly from the tree/title, then immediately click/open the renamed row. Wait for filesystem watcher reconciliation and repeat; the file must remain openable without a second rename.
-2. Repeat with several no-history files and then interleave a Git-history rename. The first renamed file must not require the later Git rename to “repair” it.
-3. Repeat while another external filesystem event happens so local/watcher tree snapshots can interleave.
-4. Verify open tabs/history still follow the remapped path and no stale row opens the wrong file.
-
-### Git rename modal/history
-
-1. Use a Git-tracked file with history and choose rename.
-2. Test a very long filename/path that would wrap the explanatory body. The action buttons must remain fully inside the modal and clickable; body content may scroll/clip rather than displacing actions.
-3. Test Cancel, plain rename, and history-preserving rename as in Iteration 27.
-4. Open history across a rename and confirm the old-path commit reads correctly; this specifically verifies the repaired `--numstat -z` parser.
-
-### Smart Search
-
-1. Open the persistent Search Sidebar and type rapidly. On every keypress the visible stale result list should change/clear immediately; path/name candidates may appear at once, then authoritative FTS rows join after the debounce.
-2. While the FTS tranche arrives, move selection manually and verify identity/path-based restoration does not unexpectedly jump to an unrelated row.
-3. With a note whose body contains `порт`, enable **Loose** and search `gjhn`. The result should be recovered through layout mapping and the correction strip should indicate the effective query; choose **Search as typed** and verify raw `gjhn` behavior.
-4. Disable **Loose** and repeat `gjhn`: search must be strict/literal and must not layout-remap or typo-correct.
-5. Try a common natural-language typo and confirm suggestion/corrected fallback is conservative. Try crate/API/error/path identifiers and confirm they are not aggressively rewritten.
-6. Rename a file while Global Search is open and verify the immediate Nucleo tranche refreshes rather than retaining a stale `FileId`.
-
-### Plugin/runtime preview
-
-1. Re-run the existing installed `document-transform@0.1.0` plugin flow and confirm enable/warm/execute/preview/commit behavior is unchanged.
-2. Exercise two different plugin IDs with deliberately slow transforms in a test fixture. Same-plugin requests must remain ordered, while the second plugin should no longer wait behind the first plugin's lane.
-3. Fill one plugin's bounded lane and verify a run receives the typed Busy result rather than growing unbounded memory or blocking GPUI.
-4. Run the new Automation host unit tests. In particular verify stale document revisions reject edits, old session handles do not become valid after clear, duplicate dynamic commands fail atomically, event overflow emits resync, storage remains vault-scoped, and complex/block YAML is rejected.
-5. Do **not** expect `automation@0.1` plugins to install yet; the preview WIT is intentionally not activated in the manifest/runtime binding path.
+1. **Loose setting persistence** — Settings → General → Loose search Off; close/reopen app/workspace; verify it stays Off. With Off, `gjhn` is literal and must not become `порт`. Turn On; `gjhn` should recover/search `порт`, while “Search as typed” still forces the raw query.
+2. **Immediate search publication** — type quickly in Search Sidebar and Spotlight; filename/path tranche must update every keystroke, then indexed content may asynchronously supplement/replace provisional rows without stale-generation flashes.
+3. **Rename no-history file** — rename an untracked/no-history note, switch to another note, then reopen the renamed note from the tree repeatedly. It must remain resolvable without performing a later Git rename.
+4. **Long Git-rename modal** — use a long nested path/name and verify all action buttons remain inside/reachable in the modal.
+5. **Git integration test on the prior failing Homebrew host** — rerun `cargo test --workspace --locked`; the `git_rename_commits_only_the_rename_and_history_follows_old_path` test must progress past `git init` and execute the actual rename/history assertions.
+6. **Scroll performance** — reproduce the same long document/settings that previously reached ~90% CPU. Measure editor-only, line-numbers on/off, minimap Off/Auto/Always, and search highlight idle/active separately. Use Instruments Time Profiler for at least 15 seconds of continuous wheel/trackpad scrolling. Confirm minimap rasterization/image creation no longer appears for every tiny scroll step and record CPU before/after.
 
 ## Known limitations
 
-- Native Rust compile/fmt/clippy/tests/release build and macOS GPUI behavior remain unverified in this environment. This is the main reason for `PARTIAL`.
-- The inherited Iteration-23 manual packaging source-audit assertion remains failing because the supplied baseline does not contain `.github/workflows/manual-packages.yml`; this unrelated release-policy issue was not changed.
-- The Automation preview is **not** a public runtime promise yet. Live host calls for vault/workspace/UI are not wired into the installed-plugin ABI until prompt suspension, disable/vault-close/quit cancellation, timeout accounting, no-cycle/no-lock behavior, and conformance tests pass.
-- P2B metadata query/collection UI, P2C network/secrets/external grants/scheduler, and P3 Obsidian JS/QuickJS are deferred by the supplied research and were not silently added.
-- Frontmatter writes deliberately support only a source-preserving top-level scalar subset. Complex YAML returns `Unsupported` until the dedicated mutation spike justifies a broader safe subset.
-- Loose mode is session-local in this iteration; no new persisted setting was added without an established preferences/product contract.
-- The immediate Global Search tranche is filename/path navigation feedback, not a second full-text authority. FTS5 remains authoritative for note content.
-- Semantic Smart Search S5+ remains deferred by the Smart Search v2 stop-point; this iteration does not add Core Spotlight/MiniLM/ANN/provider abstractions.
+- Native Rust compile/clippy/tests were not available in this artifact environment, so source-level changes still need the target-host gate.
+- Exact GPUI CPU improvement cannot be claimed without a target macOS profile. The identified minimap raster invalidation is fixed, but any remaining hotspot revealed by Instruments must be addressed from measured stacks rather than guessed.
+- The inherited missing `.github/workflows/manual-packages.yml` source-audit failure remains untouched because it is unrelated to this iteration and was already absent in the supplied baseline.
+- Public live Automation host calls remain intentionally gated; P2B/P2C/P3 are not falsely presented as implemented.
+- Transitive dependency future-incompatibility notices from the supplied test log remain pending a toolchain-equipped dependency review.
 
 ## What matters for the next iteration
 
-1. First run Rust 1.98/macOS `fmt`, `clippy -D warnings`, full workspace tests, SDK test, release build, and the manual rename/search/modal matrix. Any compiler/GPUI feedback should be fixed before expanding the Automation surface.
-2. Add target-host concurrency tests around per-plugin lanes and complete the P2A topology gate: prompt/user wait suspension, cancellation on plugin disable/vault close/quit, timeout accounting, and no host/guest wait cycle.
-3. Only after that topology evidence passes should the smallest real Automation imports be wired to existing app/domain workers; do not create parallel filesystem/editor truth or expose raw runtime IDs.
-4. Exercise the five representative native ports from the research against the preview primitives and use the failures to decide the next API delta. Keep P2B/P2C/P3 separately gated.
-5. Run the existing Smart Search evaluation/stress/correction resource gates from Iteration 27, including technical-token false positives and high-cardinality behavior, before further ranking/correction expansion.
+- First run the full Rust 1.98 fmt/clippy/test/build gates on the target host and capture any compiler-level corrections.
+- Re-run the previously failing Git test on the same Homebrew Git installation to verify the template isolation fixes the exact reported environment.
+- Profile scrolling with Instruments and attach the top stacks plus CPU comparison for minimap Off vs Always, line numbers Off vs On, and long wrapped Markdown. If CPU is still materially above the earlier 30–40% range, use those stacks to drive the next narrow cache/layout change.
+- Run the Smart Search evaluation/scale harness (including q117) and retain p50/p95/p99, indexing throughput, DB size and RSS for the research stop-point decision.
+- Do not activate the public Automation ABI until ADR-0016/research lifecycle, cancellation, timeout and host-call conformance gates are demonstrated.

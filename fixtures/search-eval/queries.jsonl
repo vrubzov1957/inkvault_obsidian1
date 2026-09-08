@@ -114,3 +114,4 @@
 {"id": "q114", "class": "zero_overlap_semantic", "query": "why old filenames should remain traceable", "relevant": ["ops/git-history.md"], "notes": "Future semantic-retrieval class; lexical S0-S4 may legitimately miss."}
 {"id": "q115", "class": "zero_overlap_semantic", "query": "avoid outdated keystroke results", "relevant": ["architecture/search-pipeline.md"], "notes": "Future semantic-retrieval class; lexical S0-S4 may legitimately miss."}
 {"id": "q116", "class": "zero_overlap_semantic", "query": "how host ownership prevents guest takeover", "relevant": ["api/search-provider.md"], "notes": "Future semantic-retrieval class; lexical S0-S4 may legitimately miss."}
+{"id": "q117", "class": "wrong_layout", "query": "gjhn", "relevant": ["русский/порт.md"], "notes": "Canonical product acceptance example: Loose search maps the physical-key typo to порт; strict mode remains literal."}

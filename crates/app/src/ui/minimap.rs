@@ -10,6 +10,9 @@ use gpui::{RenderImage, Rgba, canvas, fill, prelude::*, px, size};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 const MINIMAP_FOLLOW_MARGIN_FRACTION: f32 = 0.18;
+/// Re-rasterizing the minimap texture for every one-row scroll step is expensive. Keep the
+/// texture window on small visual-row quanta while the highlight itself still moves every frame.
+const MINIMAP_TEXTURE_WINDOW_STEP_ROWS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TextureSignature {
@@ -192,11 +195,15 @@ fn follow_window_start(
     let viewport_end = viewport_end.max(viewport_start as f32).ceil() as u32;
 
     if viewport_start < start.saturating_add(margin) {
-        start = viewport_start.saturating_sub(margin);
+        let desired = viewport_start.saturating_sub(margin);
+        start = desired / MINIMAP_TEXTURE_WINDOW_STEP_ROWS * MINIMAP_TEXTURE_WINDOW_STEP_ROWS;
     } else if viewport_end > start.saturating_add(visible_rows).saturating_sub(margin) {
-        start = viewport_end
+        let desired = viewport_end
             .saturating_add(margin)
             .saturating_sub(visible_rows);
+        start = desired.saturating_add(MINIMAP_TEXTURE_WINDOW_STEP_ROWS - 1)
+            / MINIMAP_TEXTURE_WINDOW_STEP_ROWS
+            * MINIMAP_TEXTURE_WINDOW_STEP_ROWS;
     }
     start.min(max_start)
 }
@@ -272,11 +279,20 @@ mod tests {
         let shifted = follow_window_start(1000, visible, 82.0, 96.0, 0);
         assert!(shifted > 0);
         assert!(shifted < 82);
+        assert_eq!(shifted % super::MINIMAP_TEXTURE_WINDOW_STEP_ROWS, 0);
         let next = follow_window_start(1000, visible, 83.0, 97.0, shifted);
-        assert!(next >= shifted);
-        assert!(
-            next <= shifted + 1,
-            "sticky minimap should follow slowly, one row here"
+        assert_eq!(
+            next, shifted,
+            "small scrolls must reuse the same raster window"
         );
+    }
+
+    #[test]
+    fn minimap_texture_window_moves_in_bounded_quanta() {
+        let visible = 120;
+        let first = follow_window_start(2000, visible, 100.0, 118.0, 0);
+        let second = follow_window_start(2000, visible, 101.0, 119.0, first);
+        assert_eq!(first, second);
+        assert_eq!(first % super::MINIMAP_TEXTURE_WINDOW_STEP_ROWS, 0);
     }
 }

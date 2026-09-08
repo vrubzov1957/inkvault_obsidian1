@@ -1121,6 +1121,7 @@ impl SettingsWindow {
                 let top_line = workspace.editor_list.logical_scroll_top().item_ix;
                 let top_source_line = workspace.editor.source_line_for_block_index(top_line);
                 workspace.app.settings = settings.clone();
+                workspace.search.loose_search = settings.loose_search;
                 workspace.app.sidebar_visible = settings.sidebar_visible;
                 workspace.vault.tree_sort = tree_sort;
                 workspace.sidebar_resize_active = false;
@@ -2230,23 +2231,47 @@ impl SettingsWindow {
                 } else {
                     "Off"
                 };
-                card = card.child(
-                    Self::setting_row(
-                        &self.settings,
-                        "Status bar",
-                        "Show save/indexing state and document statistics at the bottom of the workspace.",
+                let loose_label = if self.settings.loose_search {
+                    "On"
+                } else {
+                    "Off"
+                };
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Status bar",
+                            "Show save/indexing state and document statistics at the bottom of the workspace.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-status-bar",
+                            label,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.show_status_bar = !this.settings.show_status_bar;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
                     )
-                    .child(Self::control_button(
-                        &self.settings,
-                        "settings-window-status-bar",
-                        label,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings.show_status_bar = !this.settings.show_status_bar;
-                            this.apply_to_workspace(cx);
-                            cx.notify();
-                        }),
-                    )),
-                );
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Loose search",
+                            "Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-loose-search",
+                            loose_label,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.loose_search = !this.settings.loose_search;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    );
             }
             SettingsSection::Appearance => {
                 let zoom = format!("{}%", (self.settings.ui_zoom * 100.0).round() as u32);
@@ -3743,6 +3768,9 @@ impl WorkspaceWindow {
         let _ = git_worker.requests.try_send(GitRequest::ProbeRepo {
             generation: repo_generation,
         });
+        let loose_search = app.settings.loose_search;
+        let mut search = SearchState::default();
+        search.loose_search = loose_search;
         let mut workspace = Self {
             vault: VaultModel::new(
                 init.root,
@@ -3754,7 +3782,7 @@ impl WorkspaceWindow {
             vault_metadata: init.metadata,
             app,
             editor: EditorViewState::default(),
-            search: SearchState::default(),
+            search,
             find: FindState::default(),
             find_worker: FindWorker::spawn(8),
             events_tx,
@@ -6858,6 +6886,8 @@ impl WorkspaceWindow {
 
     fn toggle_loose_search(&mut self) {
         self.search.loose_search = !self.search.loose_search;
+        self.app.settings.loose_search = self.search.loose_search;
+        self.persist_app_settings();
         self.invalidate_search_dispatch();
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
@@ -15420,6 +15450,23 @@ impl WorkspaceWindow {
                                     .child("System")
                                     .child("⌄"),
                             ),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                    .child(
+                        Self::settings_row(
+                            &self.app.settings,
+                            "Loose search",
+                            "Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search.",
+                        )
+                        .child(Self::settings_button(
+                            &self.app.settings,
+                            if self.app.settings.loose_search { "On" } else { "Off" },
+                            "settings-loose-search",
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_loose_search();
+                                cx.notify();
+                            }),
+                        )),
                     );
                 content = content.child(card).child(
                     div()

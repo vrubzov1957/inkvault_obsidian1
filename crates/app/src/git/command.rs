@@ -384,10 +384,17 @@ mod tests {
     }
 
     fn raw_git(root: &Path, args: &[&str]) -> Output {
+        // Test repositories must not inherit Homebrew/system template hooks. Some Git installs
+        // copy template hooks through multiple configured template paths and can fail `git init`
+        // with `File exists`, making the integration test host-dependent before InkVault code is
+        // exercised at all. An explicit empty per-test template directory keeps init deterministic.
+        let template_dir = root.join(".inkvault-empty-git-template");
+        fs::create_dir_all(&template_dir).expect("create empty git template dir");
         Command::new("git")
             .arg("-C")
             .arg(root)
             .args(args)
+            .env("GIT_TEMPLATE_DIR", &template_dir)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("LC_ALL", "C")

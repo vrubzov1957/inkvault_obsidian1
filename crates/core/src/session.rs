@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 3;
+pub const APP_SETTINGS_SCHEMA: u32 = 4;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -166,6 +166,9 @@ pub struct AppSettings {
     /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
     pub reading_mode: bool,
     pub minimap_mode: MinimapMode,
+    /// Enable typo and keyboard-layout correction in global/Spotlight search.
+    /// When disabled, search remains strictly literal as typed.
+    pub loose_search: bool,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
     /// Keep the editor content centered at the readable-column cap instead of filling the viewport.
@@ -200,6 +203,7 @@ impl Default for AppSettings {
             show_status_bar: true,
             reading_mode: false,
             minimap_mode: MinimapMode::Off,
+            loose_search: true,
             show_line_numbers: false,
             limit_editor_width: true,
             show_markdown_source: false,
