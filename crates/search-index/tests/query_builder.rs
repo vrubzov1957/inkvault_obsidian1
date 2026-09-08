@@ -6,9 +6,29 @@ fn user_input_is_quoted_not_interpreted_as_fts_syntax() {
         literal_fts_query("rust \"fast\" editor")
             .expect("query")
             .as_deref(),
-        Some("\"rust\" AND \"\"\"fast\"\"\" AND \"editor\"")
+        Some(
+            "\"rust\" AND \"\"\"fast\"\"\" AND (\"editor\" OR {file_name title rel_path} : \"editor\"*)"
+        )
     );
     assert_eq!(literal_fts_query("   ").expect("query"), None);
+}
+
+#[test]
+fn only_host_generated_last_token_prefix_can_be_an_operator() {
+    assert_eq!(
+        literal_fts_query("rust archi").expect("query").as_deref(),
+        Some("\"rust\" AND (\"archi\" OR {file_name title rel_path} : \"archi\"*)")
+    );
+    assert_eq!(
+        literal_fts_query("ab").expect("query").as_deref(),
+        Some("\"ab\"")
+    );
+    let injected = literal_fts_query("rust OR title:*\"")
+        .expect("query")
+        .unwrap();
+    assert!(injected.contains("\"OR\""));
+    assert!(injected.contains("\"title:*\"\"\""));
+    assert!(!injected.contains(" OR title:"));
 }
 
 #[test]

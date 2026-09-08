@@ -22,6 +22,8 @@ pub use model::{
 pub use operations::{
     create_folder, create_note, move_to, move_to_trash, rename, validate_rename_stem,
 };
-pub use reconcile::{full_reconcile, full_reconcile_after_rename};
+pub use reconcile::{
+    full_reconcile, full_reconcile_after_rename, reconcile_snapshot_after_known_rename,
+};
 pub use scan::scan_vault;
 pub use watcher::{VaultWatcher, WatcherHint};

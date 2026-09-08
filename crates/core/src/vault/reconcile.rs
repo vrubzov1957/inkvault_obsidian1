@@ -32,6 +32,22 @@ pub fn full_reconcile_after_rename(
     Ok((next, deltas))
 }
 
+/// Reinterprets a scanner-produced delete/create echo for a rename that InkVault already knows
+/// it initiated. This is the watcher-side companion to `full_reconcile_after_rename`: it accepts
+/// an already-scanned snapshot, restores stable logical identities through the renamed subtree,
+/// and recomputes deltas as `Renamed` instead of `Deleted + Created`.
+#[must_use]
+pub fn reconcile_snapshot_after_known_rename(
+    previous: &VaultTreeSnapshot,
+    scanned: VaultTreeSnapshot,
+    from: &VaultRelativePath,
+    to: &VaultRelativePath,
+) -> (VaultTreeSnapshot, Vec<VaultDelta>) {
+    let (next, renames) = preserve_known_rename(previous, scanned, from, to);
+    let deltas = diff_snapshots(previous, &next, &renames);
+    (next, deltas)
+}
+
 fn preserve_known_rename(
     previous: &VaultTreeSnapshot,
     scanned: VaultTreeSnapshot,
@@ -167,4 +183,49 @@ fn diff_snapshots(
         }
     }
     deltas
+}
+
+#[cfg(test)]
+mod known_rename_tests {
+    use super::*;
+    use crate::vault::{VaultNode, VaultNodeFlags, VaultNodeKind};
+    use std::sync::Arc;
+
+    fn node(id: u64, path: &str) -> VaultNode {
+        VaultNode {
+            id: FileId(id),
+            parent: None,
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            relative_path: VaultRelativePath(path.into()),
+            kind: VaultNodeKind::Markdown,
+            flags: VaultNodeFlags::None,
+            modified: None,
+            size: 1,
+        }
+    }
+
+    #[test]
+    fn watcher_delete_create_echo_becomes_stable_rename() {
+        let previous = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from(vec![node(7, "old.md")]),
+            root_children: Arc::from(vec![FileId(7)]),
+            unsupported: Arc::from([]),
+        };
+        let scanned = VaultTreeSnapshot {
+            version: 2,
+            nodes: Arc::from(vec![node(99, "new.md")]),
+            root_children: Arc::from(vec![FileId(99)]),
+            unsupported: Arc::from([]),
+        };
+        let from = VaultRelativePath("old.md".into());
+        let to = VaultRelativePath("new.md".into());
+        let (next, deltas) = reconcile_snapshot_after_known_rename(&previous, scanned, &from, &to);
+        assert_eq!(next.by_path(&to).map(|node| node.id), Some(FileId(7)));
+        assert!(matches!(
+            deltas.as_slice(),
+            [VaultDelta::Renamed { file_id: Some(FileId(7)), from: actual_from, to: actual_to }]
+                if actual_from == &from && actual_to == &to
+        ));
+    }
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## Iteration 27 — rename lifecycle, Git-aware rename and lexical Smart Search v2 — 2026-09-08
+
+- Normalized the filesystem watcher's delete/create echo for app-known renames back into the stable rename transition before document missing/conflict handling, so an open note no longer becomes unusable after a rename until restart. Long inline tree renames now horizontally offset the clipped text surface to keep the caret visible.
+- Added a pre-rename Git-history check for ordinary vault files. Files with existing history open a centered choice between cancel, a plain filesystem rename, and a history-preserving serialized Git rename. The Git path uses `git mv` plus a path-limited rename commit, preserves unrelated staged changes, follows rename/copy history and resolves historical previews against the path used by each commit.
+- Implemented Smart Search v2 lexical phases S0–S4 on the existing FTS/Nucleo architecture: FTS schema v2 indexes `file_name/title/rel_path/body`, host-generated final-token prefix retrieval is limited to privileged fields, Spotlight content uses the 75 ms foundation debounce, and native query intelligence adds conservative RU/EN layout handling plus corpus-backed typo suggestion/one-shot fallback without changing technical identifiers aggressively.
+- Added a rebuildable `fts5vocab` correction snapshot, internal ranking diagnostics, a 116-query labeled evaluation fixture, deterministic large-vault fixture generation and a search benchmark harness. Temporary/external workspaces continue to index and display their metadata-owned display names instead of exposing opaque managed IDs.
+- Bundled the accepted `inkvault-smart-search-research-v2.md` and amended the implementation handbook without introducing a second full-text engine, ML dependency, speculative provider API or semantic-search authority. S5+ semantic work remains an evidence-gated follow-up exactly as the research requires.
+- Native Rust/GPUI compile, clippy and test gates remain not-run in this artifact environment because Cargo/Rust 1.98 and a macOS GPUI runtime are unavailable. Source/static checks and standalone SQLite/Git behavior smokes were run; the source audit retains the same inherited Iteration-23 packaging-workflow failure as the supplied Iteration-26 baseline.
+
 ## Iteration 25 — durable rename identity, vault presentation/language state, native fullscreen and manual tree order — 2026-09-08
 
 - Removed destructive inline-title filename truncation, reduced title typography, and remapped scan-local `FileId` values through rename reconciliation so a renamed note remains editable/navigable after switching away and back.

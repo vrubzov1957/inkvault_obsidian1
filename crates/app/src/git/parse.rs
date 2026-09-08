@@ -22,7 +22,7 @@ pub fn parse_porcelain_v2(bytes: &[u8]) -> FileStatus {
 pub fn parse_history(bytes: &[u8]) -> Result<Vec<GitHistoryEntry>, String> {
     let mut entries = Vec::new();
     for chunk in bytes.split(|byte| *byte == 0x1e).skip(1) {
-        let mut fields = chunk.split(|byte| *byte == 0);
+        let mut fields = chunk.split(|byte| *byte == 0).peekable();
         let Some(header) = fields.next() else {
             continue;
         };
@@ -45,7 +45,8 @@ pub fn parse_history(bytes: &[u8]) -> Result<Vec<GitHistoryEntry>, String> {
         let mut added = 0_u64;
         let mut deleted = 0_u64;
         let mut binary = false;
-        for field in fields {
+        let mut historical_path = String::new();
+        while let Some(field) = fields.next() {
             let field = trim_ascii_whitespace(field);
             if field.is_empty() {
                 continue;
@@ -58,22 +59,41 @@ pub fn parse_history(bytes: &[u8]) -> Result<Vec<GitHistoryEntry>, String> {
                 continue;
             };
             let deleted_field = &rest[..second_tab_rel];
+            let path_field = &rest[second_tab_rel + 1..];
             let added_field = &field[..first_tab];
             if added_field == b"-" || deleted_field == b"-" {
                 binary = true;
-                continue;
+            } else {
+                if let Ok(value) = std::str::from_utf8(added_field)
+                    .unwrap_or_default()
+                    .parse::<u64>()
+                {
+                    added = added.saturating_add(value);
+                }
+                if let Ok(value) = std::str::from_utf8(deleted_field)
+                    .unwrap_or_default()
+                    .parse::<u64>()
+                {
+                    deleted = deleted.saturating_add(value);
+                }
             }
-            if let Ok(value) = std::str::from_utf8(added_field)
-                .unwrap_or_default()
-                .parse::<u64>()
-            {
-                added = added.saturating_add(value);
-            }
-            if let Ok(value) = std::str::from_utf8(deleted_field)
-                .unwrap_or_default()
-                .parse::<u64>()
-            {
-                deleted = deleted.saturating_add(value);
+
+            if path_field.is_empty() {
+                // In `--numstat -z`, rename/copy records encode the two paths as separate NUL
+                // fields after an empty path in the stats record. The destination is the path
+                // that exists in this commit and is therefore the one historical preview needs.
+                let _source_path = fields.next();
+                if let Some(destination_path) = fields.next()
+                    && historical_path.is_empty()
+                {
+                    historical_path = std::str::from_utf8(destination_path)
+                        .map_err(|_| "Git history path is not valid UTF-8".to_owned())?
+                        .to_owned();
+                }
+            } else if historical_path.is_empty() {
+                historical_path = std::str::from_utf8(path_field)
+                    .map_err(|_| "Git history path is not valid UTF-8".to_owned())?
+                    .to_owned();
             }
         }
 
@@ -84,6 +104,7 @@ pub fn parse_history(bytes: &[u8]) -> Result<Vec<GitHistoryEntry>, String> {
             added,
             deleted,
             binary,
+            historical_path,
         });
     }
     Ok(entries)
@@ -125,6 +146,16 @@ mod tests {
         assert_eq!(entries[0].oid, "abc123");
         assert_eq!(entries[0].added, 3);
         assert_eq!(entries[0].deleted, 1);
+        assert_eq!(entries[0].historical_path, "note.md");
         assert_eq!(entries[1].added, 10);
+    }
+
+    #[test]
+    fn history_parser_tracks_destination_path_for_numstat_rename() {
+        let bytes =
+            b"\x1eabc123\x1f2026-09-04T10:11:12+03:00\x1fRename\0\n0\t0\t\0old.md\0new.md\0";
+        let entries = parse_history(bytes).expect("history parses");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].historical_path, "new.md");
     }
 }

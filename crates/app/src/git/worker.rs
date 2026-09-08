@@ -28,6 +28,9 @@ pub struct GitHistoryEntry {
     pub added: u64,
     pub deleted: u64,
     pub binary: bool,
+    /// Path that exists in this commit. It may differ from the current path when `--follow`
+    /// crosses a rename/copy boundary.
+    pub historical_path: String,
 }
 
 #[derive(Clone, Debug)]
@@ -61,7 +64,17 @@ pub enum GitRequest {
         generation: u64,
         document_id: DocumentId,
         path: String,
+        historical_path: String,
         commit_oid: String,
+    },
+    HasHistory {
+        generation: u64,
+        path: String,
+    },
+    RenameFile {
+        generation: u64,
+        from: String,
+        to: String,
     },
     Shutdown,
 }
@@ -98,6 +111,17 @@ pub enum GitResult {
         path: String,
         commit_oid: String,
         source: Result<String, String>,
+    },
+    HasHistory {
+        generation: u64,
+        path: String,
+        has_history: Result<bool, String>,
+    },
+    RenameFile {
+        generation: u64,
+        from: String,
+        to: String,
+        result: Result<(), String>,
     },
 }
 
@@ -202,13 +226,29 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             generation,
             document_id,
             path,
+            historical_path,
             commit_oid,
         } => GitResult::HistoricalFile {
             generation,
             document_id,
-            source: command::read_historical_file(root, &path, &commit_oid),
+            source: command::read_historical_file(root, &historical_path, &commit_oid),
             path,
             commit_oid,
+        },
+        GitRequest::HasHistory { generation, path } => GitResult::HasHistory {
+            generation,
+            has_history: command::has_history(root, &path),
+            path,
+        },
+        GitRequest::RenameFile {
+            generation,
+            from,
+            to,
+        } => GitResult::RenameFile {
+            generation,
+            result: command::rename_file_with_commit(root, &from, &to),
+            from,
+            to,
         },
         GitRequest::Shutdown => return,
     };

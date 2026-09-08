@@ -215,9 +215,95 @@ pub fn commit_file(root: &Path, path: &str, message: &str) -> Result<FileStatus,
     status_file(root, path)
 }
 
+pub fn has_history(root: &Path, path: &str) -> Result<bool, String> {
+    let mut command = git_command(root);
+    command.args([
+        "--no-optional-locks",
+        "log",
+        "--follow",
+        "--find-renames",
+        "--find-copies",
+        "-n1",
+        "--format=%H",
+        "--",
+    ]);
+    command.arg(path);
+    let output = run(command)?;
+    if !output.status.success() {
+        let message = stderr_message(&output);
+        if message.contains("does not have any commits yet")
+            || message.contains("bad default revision")
+        {
+            return Ok(false);
+        }
+        return Err(message);
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+/// Performs a history-preserving rename as one serialized Git transaction. The active path must
+/// be Git-clean so the automatically-created rename commit cannot silently absorb unrelated note
+/// edits. Unrelated staged paths are preserved by the path-limited `git commit --only`.
+pub fn rename_file_with_commit(root: &Path, from: &str, to: &str) -> Result<(), String> {
+    let status = status_file(root, from)?;
+    if status.changed {
+        return Err(
+            "The file has uncommitted Git changes. Commit/discard them first, or choose rename without Git history."
+                .into(),
+        );
+    }
+    if !has_history(root, from)? {
+        return Err("The file no longer has Git history to preserve".into());
+    }
+
+    let mut move_command = git_command(root);
+    move_command.args(["mv", "--"]);
+    move_command.arg(from);
+    move_command.arg(to);
+    let moved = run(move_command)?;
+    if !moved.status.success() {
+        return Err(stderr_message(&moved));
+    }
+
+    let mut commit = git_command(root);
+    commit.args(["commit", "--only", "-m"]);
+    commit.arg(format!("Rename {from} to {to}"));
+    commit.arg("--");
+    commit.arg(from);
+    commit.arg(to);
+    let committed = run(commit)?;
+    if committed.status.success() {
+        return Ok(());
+    }
+
+    let commit_error = stderr_message(&committed);
+    let mut rollback = git_command(root);
+    rollback.args(["mv", "--"]);
+    rollback.arg(to);
+    rollback.arg(from);
+    match run(rollback) {
+        Ok(output) if output.status.success() => Err(format!(
+            "{commit_error}\nThe filesystem/index rename was rolled back because the commit failed."
+        )),
+        Ok(output) => Err(format!(
+            "{commit_error}\nGit rename rollback also failed: {}. Inspect `git status` before continuing.",
+            stderr_message(&output)
+        )),
+        Err(rollback_error) => Err(format!(
+            "{commit_error}\nGit rename rollback could not run: {rollback_error}. Inspect `git status` before continuing."
+        )),
+    }
+}
+
 pub fn history_file(root: &Path, path: &str, limit: usize) -> Result<Vec<GitHistoryEntry>, String> {
     let mut command = git_command(root);
-    command.args(["--no-optional-locks", "log", "--follow"]);
+    command.args([
+        "--no-optional-locks",
+        "log",
+        "--follow",
+        "--find-renames",
+        "--find-copies",
+    ]);
     command.arg(format!("-n{}", limit.clamp(1, 100)));
     command.arg("--format=%x1e%H%x1f%cI%x1f%s");
     command.args(["--numstat", "-z", "--"]);
@@ -426,6 +512,76 @@ mod tests {
         )
         .to_string();
         assert_eq!(still_staged.trim(), "existing.md");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_rename_commits_only_the_rename_and_history_follows_old_path() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        fs::create_dir_all(&root).expect("create repo dir");
+        assert_git_ok(&root, &["init", "--initial-branch=main"]);
+        assert_git_ok(&root, &["config", "user.name", "InkVault Test"]);
+        assert_git_ok(
+            &root,
+            &["config", "user.email", "inkvault-test@example.invalid"],
+        );
+
+        fs::write(root.join("old.md"), "historical body\n").expect("write old note");
+        fs::write(root.join("unrelated.md"), "base\n").expect("write unrelated");
+        assert_git_ok(&root, &["add", "--", "old.md", "unrelated.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        assert!(has_history(&root, "old.md").expect("history probe"));
+
+        fs::write(root.join("unrelated.md"), "staged unrelated\n").expect("change unrelated");
+        assert_git_ok(&root, &["add", "--", "unrelated.md"]);
+
+        rename_file_with_commit(&root, "old.md", "new.md").expect("Git rename");
+        assert!(!root.join("old.md").exists());
+        assert!(root.join("new.md").exists());
+
+        let rename_status = String::from_utf8_lossy(
+            &assert_git_ok(
+                &root,
+                &[
+                    "show",
+                    "--format=",
+                    "--name-status",
+                    "--find-renames",
+                    "HEAD",
+                ],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert!(
+            rename_status
+                .lines()
+                .any(|line| { line.starts_with('R') && line.contains("\told.md\tnew.md") }),
+            "rename commit must be recognized as a rename: {rename_status:?}"
+        );
+
+        let still_staged = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["diff", "--cached", "--name-only"]).stdout,
+        )
+        .to_string();
+        assert_eq!(still_staged.trim(), "unrelated.md");
+
+        let history = history_file(&root, "new.md", 20).expect("renamed history");
+        assert!(history.len() >= 2);
+        let baseline = history
+            .iter()
+            .find(|entry| entry.subject == "baseline")
+            .expect("baseline history follows rename");
+        assert_eq!(baseline.historical_path, "old.md");
+        assert_eq!(
+            read_historical_file(&root, &baseline.historical_path, &baseline.oid)
+                .expect("historical old path"),
+            "historical body\n"
+        );
 
         let _ = fs::remove_dir_all(root);
     }

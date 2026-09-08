@@ -1,0 +1,116 @@
+{"id": "q001", "class": "exact_filename", "query": "system-overview", "relevant": ["architecture/system-overview.md"], "notes": ""}
+{"id": "q002", "class": "exact_filename", "query": "System Architecture Overview", "relevant": ["architecture/system-overview.md"], "notes": ""}
+{"id": "q003", "class": "exact_filename", "query": "search-pipeline", "relevant": ["architecture/search-pipeline.md"], "notes": ""}
+{"id": "q004", "class": "exact_filename", "query": "borrow-checker", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q005", "class": "exact_filename", "query": "gpui-rendering", "relevant": ["rust/gpui-rendering.md"], "notes": ""}
+{"id": "q006", "class": "exact_filename", "query": "vault-secrets", "relevant": ["ops/vault-secrets.md"], "notes": ""}
+{"id": "q007", "class": "exact_filename", "query": "git-history", "relevant": ["ops/git-history.md"], "notes": ""}
+{"id": "q008", "class": "exact_filename", "query": "sqlite-fts5", "relevant": ["api/sqlite-fts5.md"], "notes": ""}
+{"id": "q009", "class": "exact_filename", "query": "tcp-notes", "relevant": ["projects/networking/tcp-notes.md"], "notes": ""}
+{"id": "q010", "class": "exact_filename", "query": "dns-notes", "relevant": ["projects/networking/dns-notes.md"], "notes": ""}
+{"id": "q011", "class": "filename_prefix", "query": "sys", "relevant": ["architecture/system-overview.md"], "notes": ""}
+{"id": "q012", "class": "filename_prefix", "query": "sear", "relevant": ["architecture/search-pipeline.md"], "notes": ""}
+{"id": "q013", "class": "filename_prefix", "query": "bor", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q014", "class": "filename_prefix", "query": "gpu", "relevant": ["rust/gpui-rendering.md"], "notes": ""}
+{"id": "q015", "class": "filename_prefix", "query": "vau", "relevant": ["ops/vault-secrets.md"], "notes": ""}
+{"id": "q016", "class": "filename_prefix", "query": "git", "relevant": ["ops/git-history.md"], "notes": ""}
+{"id": "q017", "class": "filename_prefix", "query": "sql", "relevant": ["api/sqlite-fts5.md"], "notes": ""}
+{"id": "q018", "class": "filename_prefix", "query": "tcp", "relevant": ["projects/networking/tcp-notes.md"], "notes": ""}
+{"id": "q019", "class": "filename_prefix", "query": "dns", "relevant": ["projects/networking/dns-notes.md"], "notes": ""}
+{"id": "q020", "class": "filename_prefix", "query": "archit", "relevant": ["architectural-decisions.md"], "notes": ""}
+{"id": "q021", "class": "folder_path", "query": "architecture", "relevant": ["architecture/system-overview.md", "architecture/search-pipeline.md"], "notes": ""}
+{"id": "q022", "class": "folder_path", "query": "rust", "relevant": ["rust/borrow-checker.md", "rust/gpui-rendering.md"], "notes": ""}
+{"id": "q023", "class": "folder_path", "query": "ops", "relevant": ["ops/vault-secrets.md", "ops/git-history.md"], "notes": ""}
+{"id": "q024", "class": "folder_path", "query": "api", "relevant": ["api/sqlite-fts5.md", "api/search-provider.md"], "notes": ""}
+{"id": "q025", "class": "folder_path", "query": "networking", "relevant": ["projects/networking/tcp-notes.md", "projects/networking/dns-notes.md"], "notes": ""}
+{"id": "q026", "class": "folder_path", "query": "projects", "relevant": ["projects/networking/tcp-notes.md", "projects/networking/dns-notes.md"], "notes": ""}
+{"id": "q027", "class": "folder_path", "query": "русский", "relevant": ["русский/архитектура.md", "русский/перевод.md"], "notes": ""}
+{"id": "q028", "class": "folder_path", "query": "arch", "relevant": ["architecture/system-overview.md", "architecture/search-pipeline.md"], "notes": ""}
+{"id": "q029", "class": "folder_path", "query": "net", "relevant": ["projects/networking/tcp-notes.md", "projects/networking/dns-notes.md"], "notes": ""}
+{"id": "q030", "class": "folder_path", "query": "long", "relevant": ["long/tail-occurrence.md"], "notes": ""}
+{"id": "q031", "class": "multi_term_body", "query": "SQLite full-text", "relevant": ["architecture/system-overview.md"], "notes": ""}
+{"id": "q032", "class": "multi_term_body", "query": "generation stale responses", "relevant": ["architecture/search-pipeline.md"], "notes": ""}
+{"id": "q033", "class": "multi_term_body", "query": "ownership data races", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q034", "class": "multi_term_body", "query": "virtualized expensive shaping", "relevant": ["rust/gpui-rendering.md"], "notes": ""}
+{"id": "q035", "class": "multi_term_body", "query": "database passwords certificates", "relevant": ["ops/vault-secrets.md"], "notes": ""}
+{"id": "q036", "class": "multi_term_body", "query": "rename copy detection", "relevant": ["ops/git-history.md"], "notes": ""}
+{"id": "q037", "class": "multi_term_body", "query": "исходный запрос доступен", "relevant": ["русский/архитектура.md"], "notes": ""}
+{"id": "q038", "class": "multi_term_body", "query": "физическое соответствие клавиш", "relevant": ["русский/перевод.md"], "notes": ""}
+{"id": "q039", "class": "multi_term_body", "query": "unicode61 prefix snippets", "relevant": ["api/sqlite-fts5.md"], "notes": ""}
+{"id": "q040", "class": "multi_term_body", "query": "authoritative name servers", "relevant": ["projects/networking/dns-notes.md"], "notes": ""}
+{"id": "q041", "class": "adjacent_text", "query": "full text index", "relevant": ["architecture/system-overview.md"], "notes": ""}
+{"id": "q042", "class": "adjacent_text", "query": "short debounce", "relevant": ["architecture/search-pipeline.md"], "notes": ""}
+{"id": "q043", "class": "adjacent_text", "query": "borrowed as mutable", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q044", "class": "adjacent_text", "query": "scroll authority", "relevant": ["rust/gpui-rendering.md"], "notes": ""}
+{"id": "q045", "class": "adjacent_text", "query": "high availability cluster", "relevant": ["ops/vault-secrets.md"], "notes": ""}
+{"id": "q046", "class": "adjacent_text", "query": "dedicated rename commit", "relevant": ["ops/git-history.md"], "notes": ""}
+{"id": "q047", "class": "adjacent_text", "query": "семантический поиск", "relevant": ["русский/перевод.md"], "notes": ""}
+{"id": "q048", "class": "adjacent_text", "query": "relative path", "relevant": ["api/sqlite-fts5.md"], "notes": ""}
+{"id": "q049", "class": "adjacent_text", "query": "ordered reliable byte stream", "relevant": ["projects/networking/tcp-notes.md"], "notes": ""}
+{"id": "q050", "class": "adjacent_text", "query": "derived indexes", "relevant": ["semantic-encryption.md"], "notes": ""}
+{"id": "q051", "class": "typo", "query": "archtecture", "relevant": ["architecture/system-overview.md", "ambiguous-architecture.md", "architectural-decisions.md"], "notes": ""}
+{"id": "q052", "class": "typo", "query": "serach pipeline", "relevant": ["architecture/search-pipeline.md"], "notes": ""}
+{"id": "q053", "class": "typo", "query": "borow checker", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q054", "class": "typo", "query": "virtalized", "relevant": ["rust/gpui-rendering.md"], "notes": ""}
+{"id": "q055", "class": "typo", "query": "certifcates", "relevant": ["ops/vault-secrets.md"], "notes": ""}
+{"id": "q056", "class": "typo", "query": "histroy renames", "relevant": ["ops/git-history.md"], "notes": ""}
+{"id": "q057", "class": "typo", "query": "архитектра", "relevant": ["русский/архитектура.md"], "notes": ""}
+{"id": "q058", "class": "typo", "query": "первод", "relevant": ["русский/перевод.md"], "notes": ""}
+{"id": "q059", "class": "typo", "query": "unicod61", "relevant": ["api/sqlite-fts5.md"], "notes": ""}
+{"id": "q060", "class": "typo", "query": "retransmision", "relevant": ["projects/networking/tcp-notes.md"], "notes": ""}
+{"id": "q061", "class": "wrong_layout", "query": "gthtdjl", "relevant": ["русский/перевод.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q062", "class": "wrong_layout", "query": "fh[bntrnehf", "relevant": ["русский/архитектура.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q063", "class": "wrong_layout", "query": "штвуч", "relevant": ["architecture/system-overview.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q064", "class": "wrong_layout", "query": "ыуфкср", "relevant": ["architecture/search-pipeline.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q065", "class": "wrong_layout", "query": "ищккщц", "relevant": ["rust/borrow-checker.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q066", "class": "wrong_layout", "query": "пзгш", "relevant": ["rust/gpui-rendering.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q067", "class": "wrong_layout", "query": "мфгде", "relevant": ["ops/vault-secrets.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q068", "class": "wrong_layout", "query": "пше", "relevant": ["ops/git-history.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q069", "class": "wrong_layout", "query": "ыйдшеу", "relevant": ["api/sqlite-fts5.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q070", "class": "wrong_layout", "query": "есз", "relevant": ["projects/networking/tcp-notes.md"], "notes": "Physical-key mapping candidate; verify against QueryIntelligence corpus evidence."}
+{"id": "q071", "class": "rare_identifier", "query": "E0502", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q072", "class": "rare_identifier", "query": "serde_json", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q073", "class": "rare_identifier", "query": "VecDeque", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q074", "class": "rare_identifier", "query": "INK-2741", "relevant": ["issue-INK-2741.md"], "notes": ""}
+{"id": "q075", "class": "rare_identifier", "query": "quasar_kestrel_9f2a", "relevant": ["rare-token.md"], "notes": ""}
+{"id": "q076", "class": "rare_identifier", "query": "fts5vocab", "relevant": ["api/sqlite-fts5.md"], "notes": ""}
+{"id": "q077", "class": "rare_identifier", "query": "ListState", "relevant": ["rust/gpui-rendering.md"], "notes": ""}
+{"id": "q078", "class": "rare_identifier", "query": "git mv", "relevant": ["ops/git-history.md"], "notes": ""}
+{"id": "q079", "class": "rare_identifier", "query": "SearchProvider", "relevant": ["api/search-provider.md"], "notes": ""}
+{"id": "q080", "class": "rare_identifier", "query": "tailneedle_7842", "relevant": ["long/tail-occurrence.md"], "notes": ""}
+{"id": "q081", "class": "mixed_ru_en", "query": "Rust borrow", "relevant": ["rust/borrow-checker.md"], "notes": ""}
+{"id": "q082", "class": "mixed_ru_en", "query": "Git история", "relevant": ["ops/git-history.md"], "notes": ""}
+{"id": "q083", "class": "mixed_ru_en", "query": "SQLite поиск", "relevant": ["api/sqlite-fts5.md"], "notes": ""}
+{"id": "q084", "class": "mixed_ru_en", "query": "GPUI каретка", "relevant": ["rust/gpui-rendering.md"], "notes": ""}
+{"id": "q085", "class": "mixed_ru_en", "query": "Vault секреты", "relevant": ["ops/vault-secrets.md"], "notes": ""}
+{"id": "q086", "class": "mixed_ru_en", "query": "Search раскладка", "relevant": ["русский/перевод.md"], "notes": ""}
+{"id": "q087", "class": "long_note_tail", "query": "tailneedle_7842", "relevant": ["long/tail-occurrence.md"], "notes": ""}
+{"id": "q088", "class": "long_note_tail", "query": "final searchable marker", "relevant": ["long/tail-occurrence.md"], "notes": ""}
+{"id": "q089", "class": "long_note_tail", "query": "tail occurrence marker", "relevant": ["long/tail-occurrence.md"], "notes": ""}
+{"id": "q090", "class": "long_note_tail", "query": "retrievable full body", "relevant": ["long/tail-occurrence.md"], "notes": ""}
+{"id": "q091", "class": "long_note_tail", "query": "near the end relevant token", "relevant": ["long/tail-occurrence.md"], "notes": ""}
+{"id": "q092", "class": "ambiguous_correction", "query": "architectur", "relevant": ["ambiguous-architecture.md", "architectural-decisions.md", "architecture/system-overview.md"], "notes": "Do not reward aggressive silent correction; raw/prefix evidence is acceptable."}
+{"id": "q093", "class": "ambiguous_correction", "query": "architectre", "relevant": ["ambiguous-architecture.md", "architectural-decisions.md", "architecture/system-overview.md"], "notes": "Do not reward aggressive silent correction; raw/prefix evidence is acceptable."}
+{"id": "q094", "class": "ambiguous_correction", "query": "architectral", "relevant": ["ambiguous-architecture.md", "architectural-decisions.md", "architecture/system-overview.md"], "notes": "Do not reward aggressive silent correction; raw/prefix evidence is acceptable."}
+{"id": "q095", "class": "ambiguous_correction", "query": "architechture", "relevant": ["ambiguous-architecture.md", "architectural-decisions.md", "architecture/system-overview.md"], "notes": "Do not reward aggressive silent correction; raw/prefix evidence is acceptable."}
+{"id": "q096", "class": "ambiguous_correction", "query": "architecure", "relevant": ["ambiguous-architecture.md", "architectural-decisions.md", "architecture/system-overview.md"], "notes": "Do not reward aggressive silent correction; raw/prefix evidence is acceptable."}
+{"id": "q097", "class": "no_result", "query": "zzzz_no_match", "relevant": [], "notes": ""}
+{"id": "q098", "class": "no_result", "query": "purple submarine thermodynamics", "relevant": [], "notes": ""}
+{"id": "q099", "class": "no_result", "query": "E999999", "relevant": [], "notes": ""}
+{"id": "q100", "class": "no_result", "query": "несуществующиймаркер", "relevant": [], "notes": ""}
+{"id": "q101", "class": "no_result", "query": "foo_bar_baz_missing", "relevant": [], "notes": ""}
+{"id": "q102", "class": "no_result", "query": "remote llama ranker", "relevant": [], "notes": ""}
+{"id": "q103", "class": "no_result", "query": "123456789012345", "relevant": [], "notes": ""}
+{"id": "q104", "class": "no_result", "query": "xqzvplm", "relevant": [], "notes": ""}
+{"id": "q105", "class": "no_result", "query": "no such vault token", "relevant": [], "notes": ""}
+{"id": "q106", "class": "no_result", "query": "totally-absent-identifier", "relevant": [], "notes": ""}
+{"id": "q107", "class": "paraphrase_overlap", "query": "local search without network", "relevant": ["semantic-encryption.md", "api/search-provider.md"], "notes": ""}
+{"id": "q108", "class": "paraphrase_overlap", "query": "on device private note index", "relevant": ["semantic-encryption.md"], "notes": ""}
+{"id": "q109", "class": "paraphrase_overlap", "query": "rename history commit", "relevant": ["ops/git-history.md"], "notes": ""}
+{"id": "q110", "class": "paraphrase_overlap", "query": "fast lexical navigation", "relevant": ["architecture/search-pipeline.md"], "notes": ""}
+{"id": "q111", "class": "paraphrase_overlap", "query": "database secret storage", "relevant": ["ops/vault-secrets.md"], "notes": ""}
+{"id": "q112", "class": "zero_overlap_semantic", "query": "keep my writing away from cloud services", "relevant": ["semantic-encryption.md"], "notes": "Future semantic-retrieval class; lexical S0-S4 may legitimately miss."}
+{"id": "q113", "class": "zero_overlap_semantic", "query": "protect credentials centrally", "relevant": ["ops/vault-secrets.md"], "notes": "Future semantic-retrieval class; lexical S0-S4 may legitimately miss."}
+{"id": "q114", "class": "zero_overlap_semantic", "query": "why old filenames should remain traceable", "relevant": ["ops/git-history.md"], "notes": "Future semantic-retrieval class; lexical S0-S4 may legitimately miss."}
+{"id": "q115", "class": "zero_overlap_semantic", "query": "avoid outdated keystroke results", "relevant": ["architecture/search-pipeline.md"], "notes": "Future semantic-retrieval class; lexical S0-S4 may legitimately miss."}
+{"id": "q116", "class": "zero_overlap_semantic", "query": "how host ownership prevents guest takeover", "relevant": ["api/search-provider.md"], "notes": "Future semantic-retrieval class; lexical S0-S4 may legitimately miss."}

@@ -1,21 +1,40 @@
 use crate::error::{SearchError, SearchResult};
 use regex::RegexBuilder;
 
+const QUERY_LIMIT_BYTES: usize = 512;
+const PREFIX_MIN_CHARS: usize = 3;
+
+fn quoted_literal(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
+/// Builds a literal-safe FTS5 query. User text never becomes FTS syntax. The only generated
+/// operator beyond AND/OR is a final-token prefix branch limited to privileged navigation fields.
 pub fn literal_fts_query(input: &str) -> SearchResult<Option<String>> {
-    if input.len() > 512 {
+    if input.len() > QUERY_LIMIT_BYTES {
         return Err(SearchError::QueryTooLong);
     }
     let terms = terms(input);
     if terms.is_empty() {
         return Ok(None);
     }
-    Ok(Some(
-        terms
-            .into_iter()
-            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" AND "),
-    ))
+
+    let last = terms.len() - 1;
+    let mut clauses = Vec::with_capacity(terms.len());
+    for (index, term) in terms.into_iter().enumerate() {
+        let exact = quoted_literal(&term);
+        if index == last && term.chars().count() >= PREFIX_MIN_CHARS {
+            // The star is host-generated outside the quoted token. Any user-provided star remains
+            // inside the escaped literal and therefore cannot turn into an operator.
+            let prefix = format!("{}*", quoted_literal(&term));
+            clauses.push(format!(
+                "({exact} OR {{file_name title rel_path}} : {prefix})"
+            ));
+        } else {
+            clauses.push(exact);
+        }
+    }
+    Ok(Some(clauses.join(" AND ")))
 }
 
 #[must_use]

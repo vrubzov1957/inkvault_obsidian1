@@ -94,14 +94,16 @@ use inkvault_core::{
     },
     vault::{
         TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNodeKind,
-        VaultPresentationSettings, VaultWatcher, create_folder, create_note, full_reconcile,
-        full_reconcile_after_rename, move_to, move_to_trash, rename, save_metadata,
-        save_vault_decorations, validate_rename_stem,
+        VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, create_note,
+        full_reconcile, full_reconcile_after_rename, move_to, move_to_trash,
+        reconcile_snapshot_after_known_rename, rename, save_metadata, save_vault_decorations,
+        validate_rename_stem,
     },
 };
 use inkvault_search_index::{
-    IndexCommand, IndexDocument, IndexWriter, SearchRequest, SearchScope, SearchWorker,
-    SearchWorkerResult, query::locate_current_match, title_from_source,
+    IndexCommand, IndexDocument, IndexWriter, QueryInterpretationKind, SearchRequest, SearchScope,
+    SearchWorker, SearchWorkerResult, keyboard_layout_alternative, query::locate_current_match,
+    title_from_source,
 };
 use std::{
     cell::RefCell,
@@ -116,7 +118,7 @@ use std::{
 const EVENT_PUMP: Duration = Duration::from_millis(32);
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 const SEARCH_DELAY: Duration = Duration::from_millis(75);
-const SPOTLIGHT_CONTENT_DELAY: Duration = Duration::from_millis(110);
+const SPOTLIGHT_CONTENT_DELAY: Duration = Duration::from_millis(75);
 const CARET_BLINK: Duration = Duration::from_millis(530);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const LIVE_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
@@ -892,6 +894,33 @@ struct RenameEdit {
     cursor: usize,
     selection_anchor: Option<usize>,
     surface: RenameSurface,
+}
+
+#[derive(Clone, Debug)]
+struct ExpectedSelfRename {
+    from: VaultRelativePath,
+    to: VaultRelativePath,
+    allow_reverse: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingGitRenameDecision {
+    generation: u64,
+    file_id: FileId,
+    surface: RenameSurface,
+    original_value: String,
+    from: VaultRelativePath,
+    to: VaultRelativePath,
+    new_stem: String,
+    checking: bool,
+}
+
+#[derive(Clone, Debug)]
+struct GitRenameInFlight {
+    generation: u64,
+    from: VaultRelativePath,
+    to: VaultRelativePath,
+    baseline: VaultTreeSnapshot,
 }
 
 #[derive(Clone, Debug)]
@@ -2918,6 +2947,10 @@ enum FileOperationKind {
         from: VaultRelativePath,
         new_stem: String,
     },
+    GitRename {
+        from: VaultRelativePath,
+        to: VaultRelativePath,
+    },
     Move {
         from: VaultRelativePath,
         destination: Option<VaultRelativePath>,
@@ -2931,13 +2964,17 @@ enum FileOperationKind {
 impl FileOperationKind {
     fn source(&self) -> &VaultRelativePath {
         match self {
-            Self::Rename { from, .. } | Self::Move { from, .. } | Self::Trash { from, .. } => from,
+            Self::Rename { from, .. }
+            | Self::GitRename { from, .. }
+            | Self::Move { from, .. }
+            | Self::Trash { from, .. } => from,
         }
     }
 
     fn progress_message(&self) -> &'static str {
         match self {
             Self::Rename { .. } => "Renaming…",
+            Self::GitRename { .. } => "Renaming and committing to Git…",
             Self::Move { .. } => "Moving…",
             Self::Trash { .. } => "Moving to Trash…",
         }
@@ -3547,6 +3584,9 @@ pub struct WorkspaceWindow {
     caret_visible: bool,
     next_caret_toggle: Instant,
     rename_edit: Option<RenameEdit>,
+    expected_self_rename: Option<ExpectedSelfRename>,
+    pending_git_rename: Option<PendingGitRenameDecision>,
+    git_rename_in_flight: Option<GitRenameInFlight>,
     mouse_selection_anchor: Option<SourceOffset>,
     context_menu: Option<ContextMenuState>,
     vault_switcher_open: bool,
@@ -3758,6 +3798,9 @@ impl WorkspaceWindow {
             caret_visible: true,
             next_caret_toggle: Instant::now() + CARET_BLINK,
             rename_edit: None,
+            expected_self_rename: None,
+            pending_git_rename: None,
+            git_rename_in_flight: None,
             mouse_selection_anchor: None,
             context_menu: None,
             vault_switcher_open: false,
@@ -4298,6 +4341,31 @@ impl WorkspaceWindow {
     fn apply_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::VaultReconciled { tree, deltas } => {
+                let (tree, deltas) = if let Some(expected) = self.expected_self_rename.as_ref()
+                    && watcher_echo_matches_known_rename(&deltas, &expected.from, &expected.to)
+                {
+                    reconcile_snapshot_after_known_rename(
+                        &self.vault.tree,
+                        tree,
+                        &expected.from,
+                        &expected.to,
+                    )
+                } else if let Some(expected) = self.expected_self_rename.as_ref()
+                    && expected.allow_reverse
+                    && watcher_echo_matches_known_rename(&deltas, &expected.to, &expected.from)
+                {
+                    // `git mv` is rolled back when its follow-up commit fails. Normalize the
+                    // rollback watcher echo too, otherwise a transient new-path snapshot can put
+                    // an already-open document into Missing state before the rollback settles.
+                    reconcile_snapshot_after_known_rename(
+                        &self.vault.tree,
+                        tree,
+                        &expected.to,
+                        &expected.from,
+                    )
+                } else {
+                    (tree, deltas)
+                };
                 self.handle_external_deltas(&deltas);
                 self.reindex_vault_deltas(&deltas);
                 // Reconcile scanners may allocate a fresh FileId for a renamed path. Bridge the
@@ -4355,6 +4423,7 @@ impl WorkspaceWindow {
                     Some(format!("Failed to open {}: {message}", path.display()))
             }
             AppEvent::OperationFailed { message } => {
+                self.expected_self_rename = None;
                 self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
@@ -4500,6 +4569,7 @@ impl WorkspaceWindow {
                 self.app.status_message = Some("Using polling for file changes".into())
             }
             AppEvent::OperationSucceeded { message } => {
+                self.expected_self_rename = None;
                 self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
@@ -5300,6 +5370,15 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        if self.pending_git_rename.is_some() {
+            if event.keystroke.key == "escape" {
+                self.pending_git_rename = None;
+                self.app.status_message = Some("Rename cancelled".into());
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "escape" && self.plugin_command_picker.take().is_some() {
             cx.notify();
             cx.stop_propagation();
@@ -5930,6 +6009,47 @@ impl WorkspaceWindow {
             self.show_notice(message);
             return false;
         }
+
+        // A history-preserving Git rename must be decided before touching the filesystem: after
+        // a plain rename the old path is no longer available to `git mv`. Keep folders on the
+        // ordinary vault path and only preflight files inside a Git repository owned by this
+        // vault. Temporary/external vaults retain their managed-identity restriction below.
+        let git_preflight = self.external_workspace.is_none()
+            && matches!(self.git.repo_state, GitRepoState::Ready)
+            && self
+                .vault
+                .tree
+                .node(edit.file_id)
+                .is_some_and(|node| !matches!(node.kind, VaultNodeKind::Folder));
+        if git_preflight {
+            let from = edit.relative_path.clone();
+            let to = rename_target_relative_path(&from, &edit.value, true);
+            let generation = self.git.next_generation();
+            let request = GitRequest::HasHistory {
+                generation,
+                path: from.0.to_string(),
+            };
+            if self.git_worker.requests.try_send(request).is_err() {
+                self.app.status_message = Some("Git worker is busy; rename was not started".into());
+                self.show_notice("Git history check is busy; rename was not started");
+                return false;
+            }
+            let edit = self.rename_edit.take().expect("rename edit checked above");
+            self.pending_git_rename = Some(PendingGitRenameDecision {
+                generation,
+                file_id: edit.file_id,
+                surface: edit.surface,
+                original_value: edit.original_value,
+                from,
+                to,
+                new_stem: edit.value,
+                checking: true,
+            });
+            self.app.status_message = Some("Checking Git history before rename…".into());
+            self.show_notice("Checking Git history before rename…");
+            return true;
+        }
+
         let edit = self.rename_edit.take().expect("rename edit checked above");
         self.begin_file_operation(FileOperationKind::Rename {
             from: edit.relative_path,
@@ -6042,6 +6162,20 @@ impl WorkspaceWindow {
     }
 
     fn spawn_file_operation(&mut self, kind: FileOperationKind) {
+        if let FileOperationKind::GitRename { from, to } = &kind {
+            self.dispatch_git_rename_operation(from.clone(), to.clone());
+            return;
+        }
+        if let FileOperationKind::Rename { from, new_stem } = &kind
+            && let Some(node) = self.vault.tree.by_path(from)
+        {
+            let is_file = !matches!(node.kind, VaultNodeKind::Folder);
+            self.expected_self_rename = Some(ExpectedSelfRename {
+                from: from.clone(),
+                to: rename_target_relative_path(from, new_stem, is_file),
+                allow_reverse: false,
+            });
+        }
         let root = self.vault.root.clone();
         let baseline = self.vault.tree.clone();
         let tx = self.events_tx.clone();
@@ -6071,6 +6205,9 @@ impl WorkspaceWindow {
                         });
                     }
                 }
+            }
+            FileOperationKind::GitRename { .. } => {
+                unreachable!("Git rename is dispatched through the serialized Git worker")
             }
             FileOperationKind::Move { from, destination } => {
                 let result = (|| {
@@ -6130,6 +6267,45 @@ impl WorkspaceWindow {
                 }
             },
         });
+    }
+
+    fn dispatch_git_rename_operation(&mut self, from: VaultRelativePath, to: VaultRelativePath) {
+        if !matches!(self.git.repo_state, GitRepoState::Ready) {
+            self.show_notice("Git is no longer ready; rename was not started");
+            return;
+        }
+        if self.git.operation_in_flight || self.git_rename_in_flight.is_some() {
+            self.show_notice("Another Git operation is already running");
+            return;
+        }
+
+        let generation = self.git.next_generation();
+        let request = GitRequest::RenameFile {
+            generation,
+            from: from.0.to_string(),
+            to: to.0.to_string(),
+        };
+        if self.git_worker.requests.try_send(request).is_err() {
+            self.app.status_message = Some("Git worker is busy; rename was not started".into());
+            self.show_notice("Git worker is busy; rename was not started");
+            return;
+        }
+
+        self.expected_self_rename = Some(ExpectedSelfRename {
+            from: from.clone(),
+            to: to.clone(),
+            allow_reverse: true,
+        });
+        self.git.operation_in_flight = true;
+        self.git.operation_generation = generation;
+        self.git_rename_in_flight = Some(GitRenameInFlight {
+            generation,
+            from,
+            to,
+            baseline: self.vault.tree.clone(),
+        });
+        self.app.status_message = Some("Renaming file with Git…".into());
+        self.show_notice("Renaming and committing to Git…");
     }
 
     fn begin_move(&mut self, file_id: FileId, cx: &mut Context<Self>) {
@@ -6614,6 +6790,31 @@ impl WorkspaceWindow {
         self.search.changed_at = None;
         self.search.last_dispatched_query.clear();
         self.search.last_dispatched_scope = None;
+        self.search.last_dispatched_forced_raw = false;
+        self.search.forced_raw = false;
+        self.search.interpretation = None;
+        self.search.spotlight_navigation_layout = None;
+    }
+
+    fn search_as_typed(&mut self) {
+        self.invalidate_search_dispatch();
+        self.search.forced_raw = true;
+        self.search.selected = 0;
+        self.search.changed_at = Some(Instant::now());
+        if self.search.mode == SearchMode::Spotlight {
+            self.refresh_spotlight_fast();
+        }
+    }
+
+    fn accept_search_suggestion(&mut self, suggestion: String) {
+        self.invalidate_search_dispatch();
+        self.search.query = suggestion;
+        self.search.reset_spotlight_input_caret_to_end();
+        self.search.selected = 0;
+        self.search.changed_at = Some(Instant::now());
+        if self.search.mode == SearchMode::Spotlight {
+            self.refresh_spotlight_fast();
+        }
     }
 
     fn external_display_name_for_path(&self, path: &VaultRelativePath) -> Option<&str> {
@@ -6810,10 +7011,24 @@ impl WorkspaceWindow {
             5,
         );
 
+        self.search.spotlight_navigation_layout = None;
         let mut paths = self
             .vault
             .quick_open
             .query(&query, MAX_VISIBLE_RESULTS.saturating_mul(2));
+        if paths.is_empty()
+            && !self.search.forced_raw
+            && let Some(remapped) = keyboard_layout_alternative(&query)
+        {
+            let remapped_paths = self
+                .vault
+                .quick_open
+                .query(&remapped, MAX_VISIBLE_RESULTS.saturating_mul(2));
+            if !remapped_paths.is_empty() {
+                paths = remapped_paths;
+                self.search.spotlight_navigation_layout = Some(remapped);
+            }
+        }
         let file_history = &self.vault.session.spotlight_files;
         let mut ranked_paths = paths
             .drain(..)
@@ -7116,7 +7331,8 @@ impl WorkspaceWindow {
         };
         if changed_at.elapsed() < delay
             || (self.search.query == self.search.last_dispatched_query
-                && scope == self.search.last_dispatched_scope)
+                && scope == self.search.last_dispatched_scope
+                && self.search.forced_raw == self.search.last_dispatched_forced_raw)
         {
             return false;
         }
@@ -7127,10 +7343,12 @@ impl WorkspaceWindow {
             generation: self.search.generation,
             user_query: self.search.query.clone(),
             scope: scope.clone(),
+            forced_raw: self.search.forced_raw,
         };
         if self.search_worker.requests.try_send(request).is_ok() {
             self.search.last_dispatched_query = self.search.query.clone();
             self.search.last_dispatched_scope = scope;
+            self.search.last_dispatched_forced_raw = self.search.forced_raw;
             return true;
         }
         false
@@ -7138,9 +7356,12 @@ impl WorkspaceWindow {
 
     fn apply_search_result(&mut self, result: SearchWorkerResult) {
         match result {
-            SearchWorkerResult::Results { generation, hits }
-                if generation == self.search.generation =>
-            {
+            SearchWorkerResult::Results {
+                generation,
+                hits,
+                interpretation,
+            } if generation == self.search.generation => {
+                self.search.interpretation = Some(interpretation);
                 match self.search.mode {
                     SearchMode::Global => self.search.global_results = hits,
                     SearchMode::Spotlight => {
@@ -8326,6 +8547,144 @@ impl WorkspaceWindow {
                     }
                 }
             }
+            GitResult::HasHistory {
+                generation,
+                path,
+                has_history,
+            } => {
+                let Some(pending) = self.pending_git_rename.as_ref() else {
+                    return;
+                };
+                if generation != pending.generation || path != pending.from.0.as_str() {
+                    return;
+                }
+                match has_history {
+                    Ok(true) => {
+                        if let Some(pending) = self.pending_git_rename.as_mut() {
+                            pending.checking = false;
+                        }
+                        self.git.error = None;
+                        self.app.status_message =
+                            Some("Git history found; choose how to rename the file".into());
+                    }
+                    Ok(false) => {
+                        let pending = self
+                            .pending_git_rename
+                            .take()
+                            .expect("Git rename preflight matched pending state");
+                        self.git.error = None;
+                        self.begin_file_operation(FileOperationKind::Rename {
+                            from: pending.from,
+                            new_stem: pending.new_stem,
+                        });
+                    }
+                    Err(message) => {
+                        let pending = self
+                            .pending_git_rename
+                            .take()
+                            .expect("Git rename preflight matched pending state");
+                        self.restore_git_rename_edit(pending);
+                        self.git.error = Some(message.clone());
+                        self.app.status_message =
+                            Some(format!("Git history check failed: {message}"));
+                        self.show_notice(
+                            "Git history could not be checked; rename was not started",
+                        );
+                    }
+                }
+            }
+            GitResult::RenameFile {
+                generation,
+                from,
+                to,
+                result,
+            } => {
+                let Some(in_flight) = self.git_rename_in_flight.as_ref() else {
+                    return;
+                };
+                if generation != in_flight.generation
+                    || from != in_flight.from.0.as_str()
+                    || to != in_flight.to.0.as_str()
+                {
+                    return;
+                }
+                let in_flight = self
+                    .git_rename_in_flight
+                    .take()
+                    .expect("Git rename result matched in-flight state");
+                self.git.operation_in_flight = false;
+                match result {
+                    Ok(()) => {
+                        self.git.error = None;
+                        self.git.active_status = None;
+                        self.git.last_status_signature = None;
+                        self.git.history_cache.remove(in_flight.from.0.as_str());
+                        self.git.history_cache.remove(in_flight.to.0.as_str());
+                        self.git.history_entries = Arc::from([]);
+                        self.git.history_for_document = None;
+                        self.git.history_for_path = None;
+                        self.git_history_list.reset(0);
+                        self.schedule_git_status_refresh();
+
+                        let root = self.vault.root.clone();
+                        let tx = self.events_tx.clone();
+                        thread::spawn(move || {
+                            match full_reconcile_after_rename(
+                                &root,
+                                &in_flight.baseline,
+                                &in_flight.from,
+                                &in_flight.to,
+                            ) {
+                                Ok((tree, deltas)) => {
+                                    let _ = tx
+                                        .send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                                    let _ = tx.send_blocking(AppEvent::OperationSucceeded {
+                                        message: format!(
+                                            "Renamed to {} and committed the rename to Git",
+                                            in_flight.to.file_name()
+                                        ),
+                                    });
+                                }
+                                Err(error) => {
+                                    let _ = tx.send_blocking(AppEvent::OperationFailed {
+                                        message: format!(
+                                            "Git rename was committed, but vault refresh failed: {error}"
+                                        ),
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    Err(message) => {
+                        self.git.error = Some(message.clone());
+                        self.app.status_message = Some(format!("Git rename failed: {message}"));
+                        self.show_notice("Git rename failed; reconciling the vault state");
+
+                        // The Git command attempts to roll `git mv` back if its commit fails.
+                        // Reconcile after that serialized command settles, while keeping the
+                        // expected rename echo alive until OperationFailed clears it. This covers
+                        // both successful rollback and the actionable partial-failure case.
+                        let root = self.vault.root.clone();
+                        let tx = self.events_tx.clone();
+                        thread::spawn(move || match full_reconcile(&root, &in_flight.baseline) {
+                            Ok((tree, deltas)) => {
+                                let _ =
+                                    tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                                let _ = tx.send_blocking(AppEvent::OperationFailed {
+                                    message: format!("Git rename failed: {message}"),
+                                });
+                            }
+                            Err(error) => {
+                                let _ = tx.send_blocking(AppEvent::OperationFailed {
+                                    message: format!(
+                                        "Git rename failed: {message}. Vault refresh also failed: {error}"
+                                    ),
+                                });
+                            }
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -8350,6 +8709,22 @@ impl WorkspaceWindow {
             self.app.status_message = Some("Git worker is busy; try again".into());
         }
         cx.notify();
+    }
+
+    fn restore_git_rename_edit(&mut self, pending: PendingGitRenameDecision) {
+        if self.vault.tree.by_path(&pending.from).is_none() {
+            return;
+        }
+        let cursor = pending.new_stem.len();
+        self.rename_edit = Some(RenameEdit {
+            file_id: pending.file_id,
+            relative_path: pending.from,
+            original_value: pending.original_value,
+            value: pending.new_stem,
+            cursor,
+            selection_anchor: None,
+            surface: pending.surface,
+        });
     }
 
     fn dispatch_git_commit(&mut self, pending: PendingGitCommit, cx: &mut Context<Self>) {
@@ -8537,10 +8912,20 @@ impl WorkspaceWindow {
             return;
         }
         let generation = self.git.next_generation();
+        let current_path = document.relative_path.0.to_string();
+        let historical_path = self
+            .git
+            .history_entries
+            .iter()
+            .find(|entry| entry.oid == commit_oid)
+            .map(|entry| entry.historical_path.clone())
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| current_path.clone());
         let request = GitRequest::ReadHistoricalFile {
             generation,
             document_id,
-            path: document.relative_path.0.to_string(),
+            path: current_path,
+            historical_path,
             commit_oid: commit_oid.clone(),
         };
         if self.git_worker.requests.try_send(request).is_ok() {
@@ -8982,7 +9367,11 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        if self.pending_vault_switch.is_some() || self.pending_file_operation.is_some() {
+        if self.pending_vault_switch.is_some()
+            || self.pending_file_operation.is_some()
+            || self.pending_git_rename.is_some()
+            || self.git_rename_in_flight.is_some()
+        {
             self.show_notice("Finish the current save/file operation before switching vaults");
             cx.notify();
             return;
@@ -11204,6 +11593,8 @@ impl WorkspaceWindow {
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
+        let tree_ui_zoom = self.app.settings.ui_zoom;
+        let sidebar_width = self.app.settings.sidebar_width;
         let decorations = self.vault.decorations.clone();
         let live_external_edits = self
             .vault
@@ -11235,7 +11626,7 @@ impl WorkspaceWindow {
             })
             .unwrap_or_default();
         let rows_for_list = rows.clone();
-        let tree = list(self.tree_list.clone(), move |index, _window, _app| {
+        let tree = list(self.tree_list.clone(), move |index, window, _app| {
             let row = &rows_for_list[index];
             let id = row.node.id;
             let selected = selected_node == Some(id);
@@ -11323,6 +11714,34 @@ impl WorkspaceWindow {
                     let layout = text.layout().clone();
                     let caret_layout = layout.clone();
                     let click_layout = layout;
+                    let fixed_width = 4.0
+                        + row.depth as f32 * 18.0
+                        + 8.0
+                        + 18.0
+                        + 18.0
+                        + 16.0
+                        + if external_status.is_some() { 22.0 } else { 0.0 }
+                        + if tree_label.is_some() { 13.0 } else { 0.0 };
+                    let rename_viewport_width = (sidebar_width - fixed_width).max(48.0);
+                    let shape_font = font(tree_font_family.clone());
+                    let shape_runs = [TextRun {
+                        len: edit.value.len(),
+                        font: shape_font,
+                        color: Hsla::from(TEXT),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }];
+                    let shaped = window.text_system().shape_line(
+                        edit.value.clone().into(),
+                        px(tree_font_size * tree_ui_zoom),
+                        &shape_runs,
+                        None,
+                    );
+                    let caret_x = f32::from(shaped.x_for_index(cursor));
+                    let text_width = f32::from(shaped.width);
+                    let rename_scroll =
+                        rename_scroll_offset(caret_x, text_width, rename_viewport_width);
                     let rename_weak = weak.clone();
                     let rename_out_weak = weak.clone();
                     let caret = caret_visible.then(|| {
@@ -11385,8 +11804,15 @@ impl WorkspaceWindow {
                                 cx.notify();
                             });
                         })
-                        .child(text)
-                        .when_some(caret, |label, caret| label.child(caret));
+                        .child(
+                            div()
+                                .relative()
+                                .left(px(-rename_scroll))
+                                .w(px(text_width.max(rename_viewport_width) + 2.0))
+                                .flex_none()
+                                .child(text)
+                                .when_some(caret, |content, caret| content.child(caret)),
+                        );
                 } else {
                     label = label.child(edit.value.clone());
                 }
@@ -11978,6 +12404,89 @@ impl WorkspaceWindow {
             .child(icons::icon(icons::PANEL_LEFT, 16.0, ICON_MUTED))
     }
 
+    fn render_search_correction_strip(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.search.query.trim().is_empty() || self.search.forced_raw {
+            return None;
+        }
+        let mut action_suggestion = None;
+        let (message, action_label) =
+            if let Some(interpretation) = self.search.interpretation.as_ref() {
+                match interpretation.kind {
+                    QueryInterpretationKind::LayoutCorrection => (
+                        format!(
+                            "Searching as “{}” · keyboard layout corrected",
+                            interpretation.effective_query
+                        ),
+                        "Search as typed",
+                    ),
+                    QueryInterpretationKind::TypoSuggestion => {
+                        let suggestion = interpretation.suggestion.clone()?;
+                        action_suggestion = Some(suggestion.clone());
+                        (format!("Did you mean “{suggestion}”?"), "Search")
+                    }
+                    QueryInterpretationKind::TypoFallback => (
+                        format!("Showing results for “{}”", interpretation.effective_query),
+                        "Search as typed",
+                    ),
+                    QueryInterpretationKind::Raw => {
+                        let remapped = self.search.spotlight_navigation_layout.clone()?;
+                        (
+                            format!("File matches use keyboard layout “{remapped}”"),
+                            "Search as typed",
+                        )
+                    }
+                }
+            } else {
+                let remapped = self.search.spotlight_navigation_layout.clone()?;
+                (
+                    format!("File matches use keyboard layout “{remapped}”"),
+                    "Search as typed",
+                )
+            };
+        let weak_action = action_suggestion.clone();
+        Some(
+            div()
+                .min_h(rems(30.0 / 16.0))
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_size(ui_text_px(&self.app.settings, 10.5))
+                .text_color(TEXT_MUTED)
+                .child(
+                    div()
+                        .min_w(rems(0.0 / 16.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(message),
+                )
+                .child(
+                    div()
+                        .id("search-correction-action")
+                        .flex_none()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .text_color(LINK)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(BG_HOVER))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(suggestion) = weak_action.clone() {
+                                this.accept_search_suggestion(suggestion);
+                            } else {
+                                this.search_as_typed();
+                            }
+                            cx.notify();
+                        }))
+                        .child(action_label),
+                ),
+        )
+    }
+
     fn render_global_search(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let mut results = div()
             .id("global-search-scroll")
@@ -12125,6 +12634,9 @@ impl WorkspaceWindow {
                             )),
                     ),
             )
+            .when_some(self.render_search_correction_strip(cx), |root, strip| {
+                root.child(strip)
+            })
             .child(results)
     }
 
@@ -13539,7 +14051,9 @@ impl WorkspaceWindow {
         let index = self
             .search
             .indexing
-            .map(|(done, total)| format!("Indexing {done}/{total}"))
+            .map(|(done, total)| {
+                format!("Indexing {done}/{total} — search results may be incomplete")
+            })
             .unwrap_or_default();
         let (document_stats, selection_stats) = if let Some(document_id) =
             self.vault.active_document
@@ -13684,6 +14198,9 @@ impl WorkspaceWindow {
             .max_h(rems(520.0 / 16.0))
             .overflow_y_scroll()
             .p_2();
+        if let Some(strip) = self.render_search_correction_strip(cx) {
+            results = results.child(strip);
+        }
 
         if let Some(scope) = scope.as_ref() {
             if scope.kind == SpotlightScopeKind::CurrentFile {
@@ -16233,6 +16750,133 @@ impl WorkspaceWindow {
             )
     }
 
+    fn render_git_rename_prompt(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let Some(pending) = self.pending_git_rename.as_ref() else {
+            return div().id("git-rename-prompt-empty");
+        };
+        if pending.checking {
+            return div().id("git-rename-prompt-checking");
+        }
+        let from = pending.from.0.to_string();
+        let to = pending.to.0.to_string();
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .h(rems(34.0 / 16.0))
+                .px_4()
+                .rounded_md()
+                .border_1()
+                .border_color(BORDER)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_size(ui_text_px(&self.app.settings, 11.5))
+                .text_color(TEXT)
+                .hover(|style| style.bg(BG_HOVER))
+        };
+
+        div()
+            .id("git-rename-prompt")
+            .absolute()
+            .top(rems(0.0))
+            .right(rems(0.0))
+            .bottom(rems(0.0))
+            .left(rems(0.0))
+            .bg(gpui::rgba(0x00000088))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(rems(590.0 / 16.0))
+                    .max_w(rems(590.0 / 16.0))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 16.0))
+                            .text_color(TEXT)
+                            .child("This file has Git history"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 12.0))
+                            .line_height(ui_text_px(&self.app.settings, 18.0))
+                            .text_color(TEXT_MUTED)
+                            .child(
+                                "A plain filesystem rename can make the existing history harder to follow. InkVault can perform the move through Git and create a rename commit, or rename only on disk without touching Git.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_2()
+                            .rounded_md()
+                            .bg(BG_SELECTED)
+                            .text_size(ui_text_px(&self.app.settings, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child(format!("{from}  →  {to}")),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("git-rename-cancel")
+                                    .bg(BG_SELECTED)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_git_rename = None;
+                                        this.app.status_message = Some("Rename cancelled".into());
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                button("git-rename-plain")
+                                    .bg(BG_SELECTED)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let Some(pending) = this.pending_git_rename.take() else {
+                                            return;
+                                        };
+                                        this.begin_file_operation(FileOperationKind::Rename {
+                                            from: pending.from,
+                                            new_stem: pending.new_stem,
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Rename without Git history"),
+                            )
+                            .child(
+                                button("git-rename-preserve")
+                                    .bg(ACCENT)
+                                    .border_color(ACCENT)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let Some(pending) = this.pending_git_rename.take() else {
+                                            return;
+                                        };
+                                        this.begin_file_operation(FileOperationKind::GitRename {
+                                            from: pending.from,
+                                            to: pending.to,
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Rename with Git"),
+                            ),
+                    ),
+            )
+    }
+
     fn render_notice(&self) -> gpui::Div {
         let Some(notice) = &self.app.notice else {
             return div();
@@ -17426,6 +18070,7 @@ impl Render for WorkspaceWindow {
             let git_history_popup = self.render_git_history_popup(cx);
             let settings_overlay = self.render_settings_overlay(cx);
             let external_close_prompt = self.render_external_close_prompt(cx);
+            let git_rename_prompt = self.render_git_rename_prompt(cx);
 
             Some(
                 div()
@@ -17458,7 +18103,8 @@ impl Render for WorkspaceWindow {
                     .child(git_history_popup)
                     .child(context_menu)
                     .child(settings_overlay)
-                    .child(external_close_prompt),
+                    .child(external_close_prompt)
+                    .child(git_rename_prompt),
             )
         };
         let plugin_command_picker = self.render_plugin_command_picker(cx);
@@ -18920,6 +19566,45 @@ fn path_is_within(path: &VaultRelativePath, parent: &VaultRelativePath) -> bool 
     path.0.strip_prefix(&parent.0).is_ok()
 }
 
+fn rename_scroll_offset(caret_x: f32, text_width: f32, viewport_width: f32) -> f32 {
+    let viewport_width = viewport_width.max(1.0);
+    let max_scroll = (text_width - viewport_width).max(0.0);
+    let right_guard = 8.0_f32.min(viewport_width * 0.25);
+    (caret_x - (viewport_width - right_guard))
+        .max(0.0)
+        .min(max_scroll)
+}
+
+fn rename_target_relative_path(
+    source: &VaultRelativePath,
+    new_stem: &str,
+    is_file: bool,
+) -> VaultRelativePath {
+    let target_name = if is_file {
+        source.0.extension().map_or_else(
+            || new_stem.to_owned(),
+            |extension| format!("{new_stem}.{extension}"),
+        )
+    } else {
+        new_stem.to_owned()
+    };
+    VaultRelativePath(source.0.with_file_name(target_name))
+}
+
+fn watcher_echo_matches_known_rename(
+    deltas: &[VaultDelta],
+    from: &VaultRelativePath,
+    to: &VaultRelativePath,
+) -> bool {
+    let saw_deleted_root = deltas
+        .iter()
+        .any(|delta| matches!(delta, VaultDelta::Deleted { path, .. } if path == from));
+    let saw_created_root = deltas
+        .iter()
+        .any(|delta| matches!(delta, VaultDelta::Created(observation) if &observation.path == to));
+    saw_deleted_root && saw_created_root
+}
+
 fn rewritten_relative_path(
     path: &VaultRelativePath,
     from: &VaultRelativePath,
@@ -19104,5 +19789,55 @@ mod tests {
             inactive_rounding,
             vec![(true, false), (false, false), (false, true)]
         );
+    }
+}
+
+#[cfg(test)]
+mod iteration27_rename_tests {
+    use super::*;
+    use inkvault_core::vault::model::FileObservation;
+
+    #[test]
+    fn long_tree_rename_scroll_keeps_caret_inside_viewport() {
+        assert_eq!(rename_scroll_offset(20.0, 200.0, 100.0), 0.0);
+        assert_eq!(rename_scroll_offset(180.0, 200.0, 100.0), 88.0);
+        let scroll = rename_scroll_offset(130.0, 260.0, 100.0);
+        assert!(130.0 - scroll <= 100.0);
+        assert!(130.0 - scroll >= 0.0);
+    }
+
+    #[test]
+    fn rename_target_preserves_file_extension_but_not_folder_suffixes() {
+        assert_eq!(
+            rename_target_relative_path(&VaultRelativePath("docs/old.md".into()), "new", true,),
+            VaultRelativePath("docs/new.md".into())
+        );
+        assert_eq!(
+            rename_target_relative_path(&VaultRelativePath("docs/old.folder".into()), "new", false,),
+            VaultRelativePath("docs/new".into())
+        );
+    }
+
+    #[test]
+    fn watcher_echo_is_only_recognized_for_matching_delete_create_pair() {
+        let from = VaultRelativePath("old.md".into());
+        let to = VaultRelativePath("new.md".into());
+        let deltas = vec![
+            VaultDelta::Deleted {
+                file_id: Some(FileId(7)),
+                path: from.clone(),
+            },
+            VaultDelta::Created(FileObservation {
+                path: to.clone(),
+                modified: None,
+                size: 1,
+            }),
+        ];
+        assert!(watcher_echo_matches_known_rename(&deltas, &from, &to));
+        assert!(!watcher_echo_matches_known_rename(
+            &deltas,
+            &from,
+            &VaultRelativePath("other.md".into())
+        ));
     }
 }

@@ -3,7 +3,7 @@ use crate::spotlight::{
     model::{SpotlightItem, SpotlightItemKey, SpotlightScope},
 };
 use inkvault_core::{DocumentId, QueryGeneration, Revision, SourceOffset, quick_open::PathItem};
-use inkvault_search_index::{SearchHit, SearchScope};
+use inkvault_search_index::{QueryInterpretation, SearchHit, SearchScope};
 use std::{ops::Range, sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,10 @@ pub struct SearchState {
     pub changed_at: Option<Instant>,
     pub last_dispatched_query: String,
     pub last_dispatched_scope: Option<SearchScope>,
+    pub last_dispatched_forced_raw: bool,
+    pub forced_raw: bool,
+    pub interpretation: Option<QueryInterpretation>,
+    pub spotlight_navigation_layout: Option<String>,
     pub indexing: Option<(usize, usize)>,
     pub pending_jump: Option<PendingSearchJump>,
     pub highlight_generation: u64,
@@ -148,6 +152,9 @@ impl SearchState {
         self.spotlight_content.clear();
         self.last_dispatched_query.clear();
         self.last_dispatched_scope = None;
+        self.last_dispatched_forced_raw = false;
+        self.interpretation = None;
+        self.spotlight_navigation_layout = None;
     }
 }
 
@@ -172,6 +179,10 @@ impl Default for SearchState {
             changed_at: None,
             last_dispatched_query: String::new(),
             last_dispatched_scope: None,
+            last_dispatched_forced_raw: false,
+            forced_raw: false,
+            interpretation: None,
+            spotlight_navigation_layout: None,
             indexing: None,
             pending_jump: None,
             highlight_generation: 0,
@@ -221,6 +232,7 @@ mod tests {
                 snippet: "needle".into(),
                 terms: Arc::from(vec!["needle".to_owned()]),
                 score: 0.0,
+                rank: Default::default(),
             }],
             ..SearchState::default()
         };
@@ -252,6 +264,7 @@ mod tests {
             snippet: "note".into(),
             terms: Arc::from(vec!["note".to_owned()]),
             score: 0.0,
+            rank: Default::default(),
         });
         state.restore_spotlight_selection(key);
         assert_eq!(state.selected, 0);

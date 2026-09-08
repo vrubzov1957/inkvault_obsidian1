@@ -97,3 +97,39 @@ fn folder_scope_escapes_sql_like_wildcards_in_paths() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].relative_path, "docs_100/a.md");
 }
+
+#[test]
+fn rel_path_and_privileged_prefix_are_retrievable_but_body_prefix_is_not() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db = SearchDatabase::open(temp.path().join("index.sqlite")).expect("db");
+    for doc in [
+        IndexDocument {
+            relative_path: "architecture/overview.md".into(),
+            file_name: "overview.md".into(),
+            title: Some("System Overview".into()),
+            body: "plain body".into(),
+            mtime_ns: 1,
+            size_bytes: 10,
+            content_hash: None,
+        },
+        IndexDocument {
+            relative_path: "notes/body-only.md".into(),
+            file_name: "body-only.md".into(),
+            title: None,
+            body: "architecture lives only in body".into(),
+            mtime_ns: 1,
+            size_bytes: 31,
+            content_hash: None,
+        },
+    ] {
+        db.upsert(&doc).expect("upsert");
+    }
+
+    let hits = db
+        .search(QueryGeneration(20), "archi")
+        .expect("prefix search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].relative_path, "architecture/overview.md");
+    assert!(hits[0].rank.path_component_exact == false);
+    assert!(hits[0].score.is_finite());
+}

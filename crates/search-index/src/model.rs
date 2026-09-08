@@ -1,3 +1,4 @@
+use crate::ranking::RankComponents;
 use inkvault_core::QueryGeneration;
 use std::sync::Arc;
 
@@ -20,7 +21,9 @@ pub struct SearchHit {
     pub title: Option<String>,
     pub snippet: String,
     pub terms: Arc<[String]>,
+    /// Search-index-normalized lexical score. Higher is better.
     pub score: f64,
+    pub rank: RankComponents,
 }
 
 #[derive(Clone, Debug)]
@@ -43,11 +46,30 @@ pub enum SearchScope {
     Folder(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QueryInterpretationKind {
+    #[default]
+    Raw,
+    LayoutCorrection,
+    TypoSuggestion,
+    TypoFallback,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryInterpretation {
+    pub raw_query: String,
+    pub effective_query: String,
+    pub suggestion: Option<String>,
+    pub kind: QueryInterpretationKind,
+    pub forced_raw: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchRequest {
     pub generation: QueryGeneration,
     pub user_query: String,
     pub scope: Option<SearchScope>,
+    pub forced_raw: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +77,7 @@ pub enum SearchWorkerResult {
     Results {
         generation: QueryGeneration,
         hits: Vec<SearchHit>,
+        interpretation: QueryInterpretation,
     },
     InvalidQuery {
         generation: QueryGeneration,

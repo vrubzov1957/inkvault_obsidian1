@@ -3942,6 +3942,24 @@ These refinements do not authorize a second editor model, a second scroll author
 
 ---
 
+## 35.7. Iteration 27 rename/Git and Smart Search amendment
+
+Iteration 27 activates the lexical S0–S4 portion of `inkvault-smart-search-research-v2.md` and fixes a rename lifecycle race observed on the target app. It does not activate semantic search or a plugin search-provider boundary.
+
+- An app-initiated rename owns one expected self-operation window. Watcher snapshots that report the same operation as `Deleted(old) + Created(new)` are normalized back into a stable `Renamed` delta before document conflict/missing handling. This is correctness, not watcher-event suppression: the current scanned filesystem snapshot still replaces the tree. A Git rename may also normalize the inverse echo while a failed rename commit is rolling `git mv` back.
+- Filename editing in the tree remains one single-line control, but its rendered text is horizontally offset inside a clipped viewport so the actual shaped-text caret remains visible for long names. The underlying rename value, hit testing and filesystem operation are unchanged.
+- Git integration remains the existing serialized system-Git CLI architecture. Before renaming a regular file in a vault-owned ready Git repository, InkVault checks whether the path has history. If no history exists the ordinary rename continues. If history exists, a centered decision surface offers cancel, a plain filesystem rename that intentionally does not mutate Git, or a history-preserving path that performs `git mv` and a path-limited rename commit. Unrelated staged paths must remain untouched. Git history reads use explicit rename/copy detection and historical preview resolves the path that existed in each selected commit. No `git2`/libgit2 dependency is introduced.
+- Search schema version 2 keeps SQLite FTS5 as the sole full-text authority and indexes `(file_name, title, rel_path, body)` with starting BM25 weights `8/4/2/1`. Existing temporary/external workspace display-name substitution remains the indexed `file_name`; opaque managed IDs are not reintroduced into visible result labels.
+- User text is never raw FTS syntax. Ordinary terms are literal-safe AND clauses. The host may generate a prefix branch only for the final token, only from three Unicode characters onward, and only in `file_name/title/rel_path`; body prefix remains off. No FTS `prefix=` index is added without benchmark evidence.
+- `QueryIntelligence` is native `search-index` infrastructure. It may derive a corpus-evidenced RU↔EN physical-keyboard layout interpretation and one conservative natural-word typo suggestion from an immutable `fts5vocab`-derived correction snapshot. Code/path/mixed-script/number tokens are not typo-autocorrected. A typo may cause at most one corrected FTS fallback when the normal lexical result is empty; correction-snapshot build failure fails open to raw/layout-only search. The raw query remains available through the UI.
+- Spotlight preserves immediate Nucleo navigation and section ownership; indexed content uses the same 75 ms lexical delay/generation/cancellation authority as persistent search. Search Sidebar remains the exhaustive FTS surface. Rank diagnostics are typed and internal; no user-facing synthetic relevance percentage is introduced.
+- The lexical implementation has an explicit stop point. Core Spotlight semantic search, MiniLM/runtime/model supply chain, ANN/HNSW and public `SearchProvider`/WIT expansion remain deferred until a separate measured spike satisfies the research gates. Search must remain fully usable without any semantic component or plugin runtime.
+- Search quality changes require the repository evaluation fixture and high-cardinality measurements. 50k/100k/200k are stress targets, not shipping guarantees. The inherited hard SLOs remain authoritative until measured evidence and, where required, an ADR changes them.
+
+These changes preserve filesystem/document identity authority, app-without-SQL layering, one FTS engine, one search worker plus one index writer, and the existing plugin activation boundary.
+
+---
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`
@@ -3981,8 +3999,8 @@ The research intentionally left some implementation-level latitude. Handbook v1 
 - note deletion uses OS Trash and has no permanent-delete fallback;
 - local image decoded-dimension cap 8192×8192, 64 MiB per decoded image, 128 MiB memory cache;
 - title = first ATX H1 found in first 64 KiB outside fences, else filename stem;
-- search query = Unicode-whitespace tokens quoted and AND-combined, max 512 UTF-8 bytes;
-- FTS BM25 weights = filename 8, title 4, body 1;
+- search query = Unicode-whitespace tokens kept literal-safe and AND-combined, max 512 UTF-8 bytes; the host may add the Iteration-27 final-token privileged-field prefix branch described in §35.7;
+- FTS schema = filename, title, relative path, body; starting BM25 weights = 8, 4, 2, 1 respectively;
 - one search worker + one index writer;
 - session/settings JSON with bounded LRUs;
 - logging retention 7 days / 50 MiB;

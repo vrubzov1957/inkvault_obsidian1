@@ -42,7 +42,15 @@ check "generated target artifacts are ignored source, not repository content" ba
 check "no nested git directory" bash -c '! find . -mindepth 2 -type d -name .git -print -quit | grep -q .'
 check "no source TODO/FIXME/unimplemented markers" not_grep 'TODO|FIXME|todo!\(|unimplemented!\(' crates
 check "vault operations re-exported" grep_q 'create_folder, create_note, move_to, move_to_trash, rename, validate_rename_stem' crates/core/src/vault/mod.rs
-check "reconcile APIs re-exported" grep_q 'pub use reconcile::\{full_reconcile, full_reconcile_after_rename\}' crates/core/src/vault/mod.rs
+check "reconcile APIs re-exported" bash -c 'grep -q "full_reconcile, full_reconcile_after_rename, reconcile_snapshot_after_known_rename" crates/core/src/vault/mod.rs'
+check "watcher rename echo is normalized before external-delta handling" grep_q 'reconcile_snapshot_after_known_rename' crates/app/src/ui/window.rs
+check "Git rename preflight checks file history" grep_q 'GitRequest::HasHistory' crates/app/src/ui/window.rs
+check "Git rename is serialized through git mv" grep_q 'move_command.args\(\["mv", "--"\]\)' crates/app/src/git/command.rs
+check "Git history enables rename and copy detection" bash -c 'grep -q '"'"'"--find-renames"'"'"' crates/app/src/git/command.rs && grep -q '"'"'"--find-copies"'"'"' crates/app/src/git/command.rs'
+check "search FTS schema carries relative path" grep_q 'file_name, title, rel_path, body' crates/search-index/src/schema.rs
+check "search final-token prefix is host generated and privileged" grep_q '\{file_name title rel_path\}' crates/search-index/src/query.rs
+check "query intelligence stays inside search-index" test -f crates/search-index/src/query_intelligence.rs
+check "query correction uses FTS vocabulary instead of a second tokenizer" grep_q "fts5vocab\(main, 'notes_fts', 'col'\)" crates/search-index/src/vocab.rs
 check "theme constants do not call non-const gpui::rgba" not_grep '^pub const .*gpui::rgba\(' crates/app/src/ui/shell.rs
 check "shell colors are semantic theme handles" grep_q 'ThemeColorToken\(ThemeColorRole::Background\)' crates/app/src/ui/shell.rs
 check "portable classic theme preserves reference editor color" grep_q '"background": "#1C2127FF"' crates/app/assets/themes/inkvault-classic.json
@@ -644,7 +652,7 @@ check "Iteration 22 tree row hover spans full sidebar width" bash -c 'grep -A12 
 
 # Iteration 23: virtual filename title, non-navigating current-file Spotlight, robust packaging,
 # pinned plugin authoring preflight, local-link cleanup and managed external-file workspace.
-check "Iteration 25 inline filename title never mutates long names and rename reconciliation remaps scan-local FileIds" bash -c 'grep -q "fn render_inline_title_block" crates/app/src/ui/window.rs && ! grep -q "INLINE_TITLE_MAX_CHARS" crates/app/src/ui/window.rs && ! grep -q "Filename was truncated" crates/app/src/ui/window.rs && grep -q "pub fn remap_file_identity" crates/app/src/models/vault_model.rs && grep -A30 "AppEvent::VaultReconciled" crates/app/src/ui/window.rs | grep -q "remap_file_identity" && grep -A40 "AppEvent::ItemCreated" crates/app/src/ui/window.rs | grep -q "begin_rename_on(file_id, RenameSurface::Header)"' 
+check "Iteration 25 inline filename title never mutates long names and rename reconciliation remaps scan-local FileIds" bash -c 'grep -q "fn render_inline_title_block" crates/app/src/ui/window.rs && ! grep -q "INLINE_TITLE_MAX_CHARS" crates/app/src/ui/window.rs && ! grep -q "Filename was truncated" crates/app/src/ui/window.rs && grep -q "pub fn remap_file_identity" crates/app/src/models/vault_model.rs && grep -A55 "AppEvent::VaultReconciled" crates/app/src/ui/window.rs | grep -q "remap_file_identity" && grep -A40 "AppEvent::ItemCreated" crates/app/src/ui/window.rs | grep -q "begin_rename_on(file_id, RenameSurface::Header)"' 
 check "Iteration 23 Spotlight current-file scope highlights without selectable navigation rows" bash -c 'grep -q "SearchCurrentFile" crates/app/src/spotlight/commands.rs && grep -q "CurrentFile" crates/app/src/spotlight/model.rs && grep -q "fn enter_current_file_spotlight_scope" crates/app/src/ui/window.rs && grep -q "Type text to highlight matches in yellow. Enter does not navigate." crates/app/src/ui/window.rs && grep -q "current_file_spotlight_scope_is_highlight_only_and_has_no_selectable_rows" crates/app/src/models/search_state.rs'
 check "Iteration 23 macOS packaging selects config explicitly and cross-platform release workflows stay manual" bash -c 'grep -q "cargo packager --config packager.json --release" Justfile .github/workflows/manual-packages.yml .github/workflows/release-macos.yml && test -f scripts/package_portable.py && test -f scripts/install-portable.sh && test -f scripts/install-portable.ps1 && python3 - <<"PY2"
 from pathlib import Path
@@ -800,5 +808,10 @@ check "Iteration 26 report is bundled" test -f docs/iteration_reports/inkvault-i
 check "Iteration 26 follow-up removes host-reported dead scroll helper and selection test uses semantic token" bash -c '! grep -Rq "editor_scroll_visible_items" crates/app/src && grep -A45 "fn search_background_is_composed_under_selection" crates/app/src/ui/editor_block.rs | grep -q "Hsla::from(EDITOR_SELECTION_BG)" && ! grep -A45 "fn search_background_is_composed_under_selection" crates/app/src/ui/editor_block.rs | grep -q "Hsla::from(BG_SELECTED)"'
 check "Iteration 26 tree row ellipsis is visible only through the row hover group" bash -c 'grep -q "tree-row-hover-" crates/app/src/ui/window.rs && grep -A30 "let tree_more = div()" crates/app/src/ui/window.rs | grep -q "\.invisible()" && grep -A30 "let tree_more = div()" crates/app/src/ui/window.rs | grep -q "group_hover(hover_group.clone(), |style| style.visible())" && grep -A8 "format!(\"tree-{}\", id.0)" crates/app/src/ui/window.rs | grep -q "\.group(hover_group)"'
 check "Iteration 26 status bar reports UTF-8-safe selected character count only for a non-empty selection" bash -c 'grep -q "fn selected_character_count" crates/app/src/ui/window.rs && grep -A40 "fn render_status" crates/app/src/ui/window.rs | grep -q "Selected: {count}" && grep -q "selected_character_count_is_utf8_safe_and_normalizes_reverse_selection" crates/app/src/ui/window.rs'
+
+# Iteration 27: stable rename echo reconciliation, Git-aware rename and lexical Smart Search v2.
+check "Iteration 27 long tree rename keeps caret in a clipped horizontal viewport" bash -c 'grep -q "fn rename_scroll_offset" crates/app/src/ui/window.rs && grep -q "long_tree_rename_scroll_keeps_caret_inside_viewport" crates/app/src/ui/window.rs'
+check "Iteration 27 Git rename decision modal and historical paths are wired" bash -c 'grep -q "fn render_git_rename_prompt" crates/app/src/ui/window.rs && grep -q "Rename with Git" crates/app/src/ui/window.rs && grep -q "historical_path" crates/app/src/git/worker.rs crates/app/src/git/parse.rs'
+check "Iteration 27 Smart Search research evaluation and report are bundled" bash -c 'test -f docs/architecture/inkvault-smart-search-research-v2.md && grep -q "35.7. Iteration 27" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f fixtures/search-eval/queries.jsonl && test -f docs/iteration_reports/inkvault-iteration-27-report.md'
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

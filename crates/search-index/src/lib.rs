@@ -1,20 +1,27 @@
+pub mod correction;
 pub mod error;
 pub mod model;
 pub mod query;
+pub mod query_intelligence;
+pub mod ranking;
 pub mod reader;
 pub mod rebuild;
 pub mod schema;
+pub mod vocab;
 pub mod writer;
 
 pub use error::{SearchError, SearchResult as IndexResult};
 pub use model::{
-    IndexCommand, IndexDocument, SearchHit, SearchRequest, SearchScope, SearchWorkerResult,
+    IndexCommand, IndexDocument, QueryInterpretation, QueryInterpretationKind, SearchHit,
+    SearchRequest, SearchScope, SearchWorkerResult,
 };
+pub use query_intelligence::{QueryTokenClass, keyboard_layout_alternative};
+pub use ranking::RankComponents;
 pub use reader::SearchWorker;
 pub use writer::IndexWriter;
 
 use inkvault_core::QueryGeneration;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Row, params};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -39,7 +46,7 @@ fn remove_database_files(path: &Path) -> IndexResult<()> {
 }
 
 /// Synchronous database facade used by deterministic tests and command-line benchmarks.
-/// The UI uses IndexWriter/SearchWorker instead, so no Connection crosses into the app crate.
+/// UI code uses IndexWriter/SearchWorker; no SQLite connection crosses into `app`.
 pub struct SearchDatabase {
     connection: Connection,
 }
@@ -47,6 +54,12 @@ pub struct SearchDatabase {
 impl SearchDatabase {
     pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
         self.connection.get_interrupt_handle()
+    }
+
+    pub(crate) fn data_version(&self) -> IndexResult<i64> {
+        self.connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(Into::into)
     }
 
     pub fn open(path: impl AsRef<Path>) -> IndexResult<Self> {
@@ -95,16 +108,36 @@ impl SearchDatabase {
             )
             .ok();
         let id = if let Some(id) = existing {
-            tx.execute("UPDATE files SET file_name=?2,title=?3,mtime_ns=?4,size_bytes=?5,content_hash=?6 WHERE id=?1", params![id, doc.file_name, doc.title, doc.mtime_ns, doc.size_bytes, doc.content_hash])?;
+            tx.execute(
+                "UPDATE files SET file_name=?2,title=?3,mtime_ns=?4,size_bytes=?5,content_hash=?6 WHERE id=?1",
+                params![
+                    id,
+                    doc.file_name,
+                    doc.title,
+                    doc.mtime_ns,
+                    doc.size_bytes,
+                    doc.content_hash
+                ],
+            )?;
             tx.execute("DELETE FROM notes_fts WHERE rowid=?1", [id])?;
             id
         } else {
-            tx.execute("INSERT INTO files(rel_path,file_name,title,mtime_ns,size_bytes,content_hash) VALUES(?1,?2,?3,?4,?5,?6)", params![doc.relative_path, doc.file_name, doc.title, doc.mtime_ns, doc.size_bytes, doc.content_hash])?;
+            tx.execute(
+                "INSERT INTO files(rel_path,file_name,title,mtime_ns,size_bytes,content_hash) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    doc.relative_path,
+                    doc.file_name,
+                    doc.title,
+                    doc.mtime_ns,
+                    doc.size_bytes,
+                    doc.content_hash
+                ],
+            )?;
             tx.last_insert_rowid()
         };
         tx.execute(
-            "INSERT INTO notes_fts(rowid,file_name,title,body) VALUES(?1,?2,?3,?4)",
-            params![id, doc.file_name, doc.title, doc.body],
+            "INSERT INTO notes_fts(rowid,file_name,title,rel_path,body) VALUES(?1,?2,?3,?4,?5)",
+            params![id, doc.file_name, doc.title, doc.relative_path, doc.body],
         )?;
         tx.commit()?;
         Ok(id)
@@ -145,8 +178,8 @@ impl SearchDatabase {
             params![id, new_path, new_name, title],
         )?;
         tx.execute(
-            "UPDATE notes_fts SET file_name=?2,title=?3 WHERE rowid=?1",
-            params![id, new_name, title],
+            "UPDATE notes_fts SET file_name=?2,title=?3,rel_path=?4 WHERE rowid=?1",
+            params![id, new_name, title, new_path],
         )?;
         tx.commit()?;
         Ok(())
@@ -170,24 +203,18 @@ impl SearchDatabase {
             return Ok(Vec::new());
         };
         let terms: Arc<[String]> = Arc::from(query::terms(user_query));
-        let select = "SELECT f.id,f.rel_path,f.title,snippet(notes_fts,2,'','', ' … ', 18),bm25(notes_fts,8.0,4.0,1.0) AS score\n\
+        let select = "SELECT f.id,f.rel_path,f.file_name,f.title,\
+                      snippet(notes_fts,3,'','', ' … ', 18),\
+                      bm25(notes_fts,8.0,4.0,2.0,1.0) AS bm25_score\n\
                       FROM notes_fts JOIN files f ON f.id=notes_fts.rowid\n\
                       WHERE notes_fts MATCH ?1";
-        let order = " ORDER BY score LIMIT 50";
+        let order = " ORDER BY bm25_score LIMIT 50";
 
         match scope {
             None => {
                 let mut statement = self.connection.prepare(&format!("{select}{order}"))?;
                 let rows = statement.query_map([expression], |row| {
-                    Ok(SearchHit {
-                        generation,
-                        index_file_id: row.get(0)?,
-                        relative_path: row.get(1)?,
-                        title: row.get(2)?,
-                        snippet: row.get(3)?,
-                        terms: terms.clone(),
-                        score: row.get(4)?,
-                    })
+                    hit_from_row(row, generation, terms.clone())
                 })?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
             }
@@ -196,15 +223,7 @@ impl SearchDatabase {
                     .connection
                     .prepare(&format!("{select} AND f.rel_path = ?2{order}"))?;
                 let rows = statement.query_map(params![expression, path], |row| {
-                    Ok(SearchHit {
-                        generation,
-                        index_file_id: row.get(0)?,
-                        relative_path: row.get(1)?,
-                        title: row.get(2)?,
-                        snippet: row.get(3)?,
-                        terms: terms.clone(),
-                        score: row.get(4)?,
-                    })
+                    hit_from_row(row, generation, terms.clone())
                 })?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
             }
@@ -214,20 +233,40 @@ impl SearchDatabase {
                     "{select} AND f.rel_path LIKE ?2 ESCAPE '^'{order}"
                 ))?;
                 let rows = statement.query_map(params![expression, prefix], |row| {
-                    Ok(SearchHit {
-                        generation,
-                        index_file_id: row.get(0)?,
-                        relative_path: row.get(1)?,
-                        title: row.get(2)?,
-                        snippet: row.get(3)?,
-                        terms: terms.clone(),
-                        score: row.get(4)?,
-                    })
+                    hit_from_row(row, generation, terms.clone())
                 })?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
             }
         }
     }
+}
+
+fn hit_from_row(
+    row: &Row<'_>,
+    generation: QueryGeneration,
+    terms: Arc<[String]>,
+) -> rusqlite::Result<SearchHit> {
+    let relative_path: String = row.get(1)?;
+    let file_name: String = row.get(2)?;
+    let title: Option<String> = row.get(3)?;
+    let bm25: f64 = row.get(5)?;
+    let rank = ranking::RankComponents::from_fields(
+        bm25,
+        &file_name,
+        title.as_deref(),
+        &relative_path,
+        &terms,
+    );
+    Ok(SearchHit {
+        generation,
+        index_file_id: row.get(0)?,
+        relative_path,
+        title,
+        snippet: row.get(4)?,
+        terms,
+        score: -bm25,
+        rank,
+    })
 }
 
 fn escape_like(value: &str) -> String {
@@ -265,7 +304,7 @@ pub fn title_from_source(source: &str, file_name: &str) -> String {
     }
     PathBuf::from(file_name)
         .file_stem()
-        .and_then(|s| s.to_str())
+        .and_then(|value| value.to_str())
         .unwrap_or(file_name)
         .to_owned()
 }

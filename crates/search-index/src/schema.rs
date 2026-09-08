@@ -1,7 +1,7 @@
 use crate::error::SearchResult;
 use rusqlite::Connection;
 
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 pub fn initialize(connection: &Connection) -> SearchResult<()> {
     connection.execute_batch(
@@ -18,9 +18,9 @@ pub fn initialize(connection: &Connection) -> SearchResult<()> {
            content_hash BLOB\n\
          );\n\
          CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(\n\
-           file_name, title, body, tokenize='unicode61 remove_diacritics 2'\n\
+           file_name, title, rel_path, body, tokenize='unicode61 remove_diacritics 2'\n\
          );\n\
-         PRAGMA user_version=1;",
+         PRAGMA user_version=2;",
     )?;
     Ok(())
 }
@@ -41,5 +41,18 @@ pub fn contains_index_objects(connection: &Connection) -> SearchResult<bool> {
 }
 
 pub fn validate(connection: &Connection) -> SearchResult<bool> {
-    Ok(version(connection)? == SCHEMA_VERSION)
+    if version(connection)? != SCHEMA_VERSION {
+        return Ok(false);
+    }
+    let columns = connection
+        .prepare("PRAGMA table_info(notes_fts)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(columns
+        == vec![
+            "file_name".to_owned(),
+            "title".to_owned(),
+            "rel_path".to_owned(),
+            "body".to_owned(),
+        ])
 }
