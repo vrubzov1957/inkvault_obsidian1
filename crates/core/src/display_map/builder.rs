@@ -395,9 +395,7 @@ fn reading_line_runs(
             }
         }
         ReadingLineBreak::Soft => {
-            end = raw[..end]
-                .trim_end_matches(|ch| matches!(ch, ' ' | '\t'))
-                .len();
+            end = raw[..end].trim_end_matches([' ', '\t']).len();
         }
         ReadingLineBreak::None => {}
     }

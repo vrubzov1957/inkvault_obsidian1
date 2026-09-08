@@ -290,10 +290,7 @@ fn local_link_replacement(label: &str, destination: &str, full: bool) -> String 
     };
     let label = label.trim();
     let destination_code = markdown_inline_code(destination);
-    if label.is_empty()
-        || label == destination
-        || label.trim_matches(|ch| matches!(ch, '<' | '>')) == destination
-    {
+    if label.is_empty() || label == destination || label.trim_matches(['<', '>']) == destination {
         destination_code
     } else {
         format!("{label} ({destination_code})")
@@ -312,7 +309,7 @@ fn markdown_inline_code(value: &str) -> String {
 /// Moving these targets into a document-wide Links appendix makes local operational notes harder
 /// to read and can accidentally present a non-routable endpoint as a public citation.
 fn is_local_or_non_routable_url(value: &str) -> bool {
-    let value = value.trim().trim_matches(|ch| matches!(ch, '<' | '>'));
+    let value = value.trim().trim_matches(['<', '>']);
     let Some(scheme_end) = value.find("://") else {
         return false;
     };
@@ -323,9 +320,7 @@ fn is_local_or_non_routable_url(value: &str) -> bool {
         return false;
     }
     let rest = &value[scheme_end + 3..];
-    let authority_end = rest
-        .find(|ch| matches!(ch, '/' | '?' | '#'))
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
     let host = if let Some(bracketed) = host_port.strip_prefix('[') {

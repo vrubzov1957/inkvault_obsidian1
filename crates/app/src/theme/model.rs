@@ -89,6 +89,8 @@ pub struct ThemeStyleRefinement {
     pub editor_background: Option<ColorSpec>,
     #[serde(rename = "editor.foreground")]
     pub editor_foreground: Option<ColorSpec>,
+    #[serde(rename = "editor.selection.background")]
+    pub editor_selection_background: Option<ColorSpec>,
     #[serde(rename = "editor.code_block.background")]
     pub editor_code_block_background: Option<ColorSpec>,
     #[serde(rename = "minimap.code_block.background")]
@@ -151,6 +153,7 @@ pub struct ThemeColors {
     pub info: Rgba,
     pub editor_background: Rgba,
     pub editor_foreground: Rgba,
+    pub editor_selection_background: Rgba,
     pub markdown_heading: Rgba,
     pub markdown_strong: Rgba,
     pub markdown_emphasis: Rgba,
@@ -194,6 +197,7 @@ impl ThemeColors {
             info: rgba(0x61afefff),
             editor_background: rgba(0x1c2127ff),
             editor_foreground: rgba(0xdadadaff),
+            editor_selection_background: rgba(0x313f5cff),
             markdown_heading: rgba(0x2f80f2ff),
             markdown_strong: rgba(0xff82b2ff),
             markdown_emphasis: rgba(0xff82b2ff),
@@ -237,6 +241,7 @@ impl ThemeColors {
             info: rgba(0x0969daff),
             editor_background: rgba(0xfcfcfdff),
             editor_foreground: rgba(0x24292fff),
+            editor_selection_background: rgba(0xd4e1f5ff),
             markdown_heading: rgba(0x0969daff),
             markdown_strong: rgba(0xb72c6dff),
             markdown_emphasis: rgba(0x8250dfff),
@@ -308,6 +313,7 @@ impl ThemeColors {
         apply!(link, "link");
         apply!(editor_background, "editor.background");
         apply!(editor_foreground, "editor.foreground");
+        apply!(editor_selection_background, "editor.selection.background");
         apply!(editor_code_block_background, "editor.code_block.background");
         apply!(
             minimap_code_block_background,

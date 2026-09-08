@@ -16,7 +16,7 @@ pub struct TabId(pub u64);
 #[derive(Clone, Debug)]
 pub struct NavigationTab {
     pub id: TabId,
-    pub current_file: FileId,
+    pub current_file: Option<FileId>,
     pub back: Vec<FileId>,
     pub forward: Vec<FileId>,
 }
@@ -105,7 +105,9 @@ impl VaultModel {
         }
 
         for tab in &mut self.tabs {
-            tab.current_file = remapped_file_id(tab.current_file, &id_remap);
+            tab.current_file = tab
+                .current_file
+                .map(|file_id| remapped_file_id(file_id, &id_remap));
             for file_id in &mut tab.back {
                 *file_id = remapped_file_id(*file_id, &id_remap);
             }
@@ -145,8 +147,8 @@ impl VaultModel {
             return;
         }
         for tab in &mut self.tabs {
-            if tab.current_file == from {
-                tab.current_file = to;
+            if tab.current_file == Some(from) {
+                tab.current_file = Some(to);
             }
             for file_id in &mut tab.back {
                 if *file_id == from {
@@ -199,7 +201,7 @@ impl VaultModel {
 
     #[must_use]
     pub fn active_file(&self) -> Option<FileId> {
-        self.active_tab().map(|tab| tab.current_file)
+        self.active_tab().and_then(|tab| tab.current_file)
     }
 
     #[must_use]
@@ -221,9 +223,11 @@ impl VaultModel {
         }
         let tab_id = self.active_tab.expect("active tab checked above");
         if let Some(tab) = self.active_tab_mut() {
-            tab.back.push(tab.current_file);
-            trim_history(&mut tab.back);
-            tab.current_file = file_id;
+            if let Some(current_file) = tab.current_file {
+                tab.back.push(current_file);
+                trim_history(&mut tab.back);
+            }
+            tab.current_file = Some(file_id);
             tab.forward.clear();
         }
         self.sync_active_document();
@@ -235,7 +239,23 @@ impl VaultModel {
         self.next_tab_id += 1;
         self.tabs.push(NavigationTab {
             id,
-            current_file: file_id,
+            current_file: Some(file_id),
+            back: Vec::new(),
+            forward: Vec::new(),
+        });
+        self.active_tab = Some(id);
+        self.sync_active_document();
+        id
+    }
+
+    /// Open an empty navigation flow. The tab exists independently from any file until the user
+    /// selects a note; normal navigation then fills this flow without creating or mutating a file.
+    pub fn open_empty_tab(&mut self) -> TabId {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        self.tabs.push(NavigationTab {
+            id,
+            current_file: None,
             back: Vec::new(),
             forward: Vec::new(),
         });
@@ -256,9 +276,11 @@ impl VaultModel {
     pub fn go_back(&mut self) -> Option<FileId> {
         let tab = self.active_tab_mut()?;
         let target = tab.back.pop()?;
-        tab.forward.push(tab.current_file);
-        trim_history(&mut tab.forward);
-        tab.current_file = target;
+        if let Some(current_file) = tab.current_file {
+            tab.forward.push(current_file);
+            trim_history(&mut tab.forward);
+        }
+        tab.current_file = Some(target);
         self.sync_active_document();
         Some(target)
     }
@@ -266,9 +288,11 @@ impl VaultModel {
     pub fn go_forward(&mut self) -> Option<FileId> {
         let tab = self.active_tab_mut()?;
         let target = tab.forward.pop()?;
-        tab.back.push(tab.current_file);
-        trim_history(&mut tab.back);
-        tab.current_file = target;
+        if let Some(current_file) = tab.current_file {
+            tab.back.push(current_file);
+            trim_history(&mut tab.back);
+        }
+        tab.current_file = Some(target);
         self.sync_active_document();
         Some(target)
     }
@@ -290,7 +314,10 @@ impl VaultModel {
     }
 
     pub fn remove_files_from_navigation(&mut self, removed: &HashSet<FileId>) {
-        self.tabs.retain(|tab| !removed.contains(&tab.current_file));
+        self.tabs.retain(|tab| {
+            tab.current_file
+                .is_none_or(|file_id| !removed.contains(&file_id))
+        });
         for tab in &mut self.tabs {
             tab.back.retain(|file_id| !removed.contains(file_id));
             tab.forward.retain(|file_id| !removed.contains(file_id));
@@ -309,7 +336,8 @@ impl VaultModel {
             .tabs
             .iter()
             .flat_map(|tab| {
-                std::iter::once(tab.current_file)
+                tab.current_file
+                    .into_iter()
                     .chain(tab.back.iter().copied())
                     .chain(tab.forward.iter().copied())
             })
@@ -351,7 +379,10 @@ impl VaultModel {
         let mut flows = Vec::with_capacity(self.tabs.len());
         let mut active_index = None;
         for tab in &self.tabs {
-            let Some(current_path) = self.path_for_file(tab.current_file) else {
+            let Some(current_file) = tab.current_file else {
+                continue;
+            };
+            let Some(current_path) = self.path_for_file(current_file) else {
                 continue;
             };
             if self.active_tab == Some(tab.id) {
@@ -447,7 +478,7 @@ fn restore_tabs(
         let id = TabId(tabs.len() as u64 + 1);
         tabs.push(NavigationTab {
             id,
-            current_file,
+            current_file: Some(current_file),
             back: flow
                 .back
                 .iter()
@@ -467,7 +498,8 @@ fn restore_tabs(
         .or_else(|| {
             session.active_tab.as_ref().and_then(|path| {
                 tabs.iter().position(|tab| {
-                    tree.node(tab.current_file)
+                    tab.current_file
+                        .and_then(|file_id| tree.node(file_id))
                         .is_some_and(|node| &node.relative_path == path)
                 })
             })
@@ -513,13 +545,27 @@ mod tests {
     fn history_switches_content_inside_one_tab() {
         let mut tab = NavigationTab {
             id: TabId(1),
-            current_file: FileId(1),
+            current_file: Some(FileId(1)),
             back: Vec::new(),
             forward: Vec::new(),
         };
-        tab.back.push(tab.current_file);
-        tab.current_file = FileId(2);
+        tab.back
+            .push(tab.current_file.expect("test tab has a file"));
+        tab.current_file = Some(FileId(2));
         assert_eq!(tab.back, vec![FileId(1)]);
-        assert_eq!(tab.current_file, FileId(2));
+        assert_eq!(tab.current_file, Some(FileId(2)));
+    }
+
+    #[test]
+    fn empty_tab_accepts_first_navigation_without_fake_history() {
+        let mut tab = NavigationTab {
+            id: TabId(1),
+            current_file: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+        };
+        tab.current_file = Some(FileId(9));
+        assert!(tab.back.is_empty());
+        assert_eq!(tab.current_file, Some(FileId(9)));
     }
 }

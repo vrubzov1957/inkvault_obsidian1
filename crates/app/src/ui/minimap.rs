@@ -52,6 +52,10 @@ pub fn render(
     theme_generation: u64,
     texture_cache: Rc<RefCell<MinimapTextureCache>>,
 ) -> impl IntoElement {
+    // Resolve semantic tokens while the owning workspace is rendering. The paint closure may run
+    // after another native window rendered, so reading thread-local theme tokens inside paint
+    // would let one vault's colors leak into another window's minimap.
+    let palette = palette();
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -89,7 +93,7 @@ pub fn render(
                 cache.visible_visual_rows = visible_visual_rows.max(1);
                 if cache.signature != Some(signature) || cache.image.is_none() {
                     let bitmap =
-                        rasterize(&snapshot, width, height, palette(), window_start_visual_row);
+                        rasterize(&snapshot, width, height, palette, window_start_visual_row);
                     debug_assert_eq!(bitmap.document_id, snapshot.document_id);
                     debug_assert_eq!(bitmap.revision, snapshot.revision);
                     let Some(buffer) =
@@ -133,6 +137,37 @@ pub fn render(
         },
     )
     .size_full()
+}
+
+pub fn stable_viewport_visual_span(
+    snapshot: &MinimapSnapshot,
+    total_source_units: f32,
+    visible_source_units: f32,
+    top_source_units: f32,
+) -> f32 {
+    if total_source_units <= f32::EPSILON {
+        return 1.0;
+    }
+
+    let source_to_visual = |source_units: f32| {
+        let clamped = source_units.clamp(0.0, total_source_units);
+        if clamped >= total_source_units - f32::EPSILON {
+            return snapshot.visual_row_count.max(1) as f32;
+        }
+        let max_line = snapshot.source_line_count.saturating_sub(1) as usize;
+        let line = (clamped.floor() as usize).min(max_line);
+        let fraction = (clamped - clamped.floor()).clamp(0.0, 0.999);
+        let start = snapshot.visual_start_row_for_source_line(line);
+        let end = snapshot
+            .visual_end_row_for_source_line(line)
+            .max(start + 1.0);
+        start + (end - start) * fraction
+    };
+
+    let visual_start = source_to_visual(top_source_units);
+    let visual_end =
+        source_to_visual((top_source_units + visible_source_units).min(total_source_units));
+    (visual_end - visual_start).max(1.0)
 }
 
 fn follow_window_start(
@@ -193,7 +228,10 @@ fn bgra(color: impl Into<Rgba>) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{follow_window_start, palette};
+    use super::{follow_window_start, palette, stable_viewport_visual_span};
+    use crate::minimap::MinimapSnapshot;
+    use inkvault_core::{DocumentId, Revision};
+    use std::sync::Arc;
 
     #[test]
     fn code_surface_is_visually_distinct_from_minimap_background() {
@@ -204,6 +242,26 @@ mod tests {
     #[test]
     fn short_minimap_never_scrolls_into_blank_panel_space() {
         assert_eq!(follow_window_start(80, 400, 60.0, 80.0, 30), 0);
+    }
+
+    #[test]
+    fn viewport_highlight_span_uses_stable_source_units_not_row_measurements() {
+        let snapshot = MinimapSnapshot {
+            document_id: DocumentId(1),
+            revision: Revision(1),
+            source_line_count: 4,
+            visual_row_count: 7,
+            max_columns: 83,
+            source_visual_starts: Arc::from([0, 2, 3, 6, 7]),
+            sampled_rows: Arc::from([]),
+        };
+        let first = stable_viewport_visual_span(&snapshot, 4.0, 1.5, 0.25);
+        let repeated = stable_viewport_visual_span(&snapshot, 4.0, 1.5, 0.25);
+        assert!((first - repeated).abs() <= f32::EPSILON);
+        assert!(first > 1.0);
+
+        let at_bottom = stable_viewport_visual_span(&snapshot, 4.0, 1.0, 3.0);
+        assert!((at_bottom - 1.0).abs() <= f32::EPSILON);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::ui::{
     shell::{
-        BG_CODE, BG_SELECTED, EDITOR_TEXT, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS,
+        BG_CODE, EDITOR_SELECTION_BG, EDITOR_TEXT, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS,
         MARKDOWN_HEADING, MARKDOWN_HIGHLIGHT_BG, MARKDOWN_LINK, MARKDOWN_STRONG, SEARCH_MATCH_BG,
     },
     syntax,
@@ -102,6 +102,7 @@ pub fn line_height_px_for_mode(style: TextStyleId, reading_mode: bool) -> f32 {
     }
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn prepare(block: &VisualBlock, decorations: &BlockDecorations) -> PreparedBlock {
     prepare_with_document_language(block, decorations, None, false)
@@ -462,7 +463,7 @@ fn push_composed_highlights(
             highlight.background_color = Some(Hsla::from(SEARCH_MATCH_BG));
         }
         if selection.is_some_and(|selection| selection.start <= start && end <= selection.end) {
-            highlight.background_color = Some(Hsla::from(BG_SELECTED));
+            highlight.background_color = Some(Hsla::from(EDITOR_SELECTION_BG));
         }
         output.push((global_start + start..global_start + end, highlight));
     }
@@ -732,7 +733,7 @@ mod tests {
             range == &(0..5) && style.background_color == Some(Hsla::from(SEARCH_MATCH_BG))
         }));
         assert!(prepared.highlights.iter().any(|(range, style)| {
-            range == &(6..11) && style.background_color == Some(Hsla::from(BG_SELECTED))
+            range == &(6..11) && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
         }));
     }
 

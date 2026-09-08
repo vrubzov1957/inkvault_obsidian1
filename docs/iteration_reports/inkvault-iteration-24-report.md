@@ -1,7 +1,7 @@
 # InkVault — Iteration 24 report
 
 **Date:** 2026-09-07  
-**Baseline:** `obs_v23.zip` (repository state from Iteration 23)  
+**Baseline:** `obs_v23(2).zip` (repository state from Iteration 23)  
 **Status:** **PARTIAL**
 
 `PARTIAL` here is a verification status, not an intentionally unfinished feature slice. The requested Iteration-24 implementation is present in the repository and the available source/static gates were run, but this execution environment has no Rust 1.98 toolchain and is Linux rather than a native macOS GPUI host. Therefore compiler/type checks, clippy/tests and real GPUI interaction cannot honestly be marked passed.

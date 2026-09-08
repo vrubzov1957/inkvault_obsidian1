@@ -812,7 +812,7 @@ pub fn display_name_from_source(source: &str) -> String {
         .unwrap_or(UNTITLED_DISPLAY_NAME)
         .trim_start_matches('#')
         .trim_start_matches('>')
-        .trim_start_matches(|ch: char| matches!(ch, '-' | '*' | '+'))
+        .trim_start_matches(['-', '*', '+'])
         .trim();
     let normalized = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {

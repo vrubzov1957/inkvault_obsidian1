@@ -286,6 +286,14 @@ impl AppSettings {
         self.recent_vaults.insert(0, path.clone());
         self.last_vault = Some(path);
     }
+
+    /// Remove a vault from launcher history without touching anything inside that vault.
+    pub fn forget_vault(&mut self, path: &Path) {
+        self.recent_vaults.retain(|known| known != path);
+        if self.last_vault.as_deref() == Some(path) {
+            self.last_vault = self.recent_vaults.first().cloned();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -788,6 +796,20 @@ mod tests {
         assert_eq!(settings.recent_vaults.len(), 24);
         assert_eq!(settings.recent_vaults[0], PathBuf::from("/vault/5"));
         assert_eq!(settings.last_vault, Some(PathBuf::from("/vault/5")));
+    }
+
+    #[test]
+    fn forgetting_vault_only_updates_launcher_history() {
+        let mut settings = AppSettings::default();
+        let first = PathBuf::from("/vault/first");
+        let second = PathBuf::from("/vault/second");
+        settings.remember_vault(first.clone());
+        settings.remember_vault(second.clone());
+
+        settings.forget_vault(&second);
+
+        assert_eq!(settings.recent_vaults, vec![first.clone()]);
+        assert_eq!(settings.last_vault, Some(first));
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub enum ThemeColorRole {
     TabInactiveBackground,
     EditorBackground,
     EditorForeground,
+    EditorSelectionBackground,
     ElementSelected,
     ElementHover,
     CodeBlockBackground,
@@ -118,6 +119,7 @@ impl ThemeColors {
             ThemeColorRole::TabInactiveBackground => self.tab_inactive_background,
             ThemeColorRole::EditorBackground => self.editor_background,
             ThemeColorRole::EditorForeground => self.editor_foreground,
+            ThemeColorRole::EditorSelectionBackground => self.editor_selection_background,
             ThemeColorRole::ElementSelected => self.element_selected,
             ThemeColorRole::ElementHover => self.element_hover,
             ThemeColorRole::CodeBlockBackground => self.editor_code_block_background,
@@ -168,23 +170,39 @@ pub fn initialize(cx: &mut App, settings: &AppSettings) {
     set_current_colors(colors);
 }
 
-pub fn sync_color_tokens(cx: &App) {
+/// Install color tokens for one window's vault-owned selection without changing the app-global
+/// registry/selection. This is the compatibility seam that lets multiple workspace windows render
+/// different persisted vault themes while keeping the existing semantic `ThemeColorToken` API.
+/// A live Settings preview remains intentionally global so the existing preview contract is
+/// preserved; committed windows immediately return to their own selection on the next render.
+pub fn sync_selection_color_tokens(cx: &App, selection: &ThemeSelection) {
     if let Some(theme) = cx.try_global::<GlobalTheme>() {
-        set_current_colors(theme.active.colors);
+        let effective = theme.preview_selection.as_ref().unwrap_or(selection);
+        let active = theme
+            .registry
+            .resolve_selection(effective, theme.system_appearance);
+        set_current_colors(active.colors);
     }
+}
+
+#[must_use]
+pub fn active_name_for_selection(cx: &App, selection: &ThemeSelection) -> String {
+    cx.try_global::<GlobalTheme>()
+        .map(|theme| {
+            let effective = theme.preview_selection.as_ref().unwrap_or(selection);
+            theme
+                .registry
+                .resolve_selection(effective, theme.system_appearance)
+                .name
+                .clone()
+        })
+        .unwrap_or_else(|| DEFAULT_DARK_THEME.to_owned())
 }
 
 #[must_use]
 pub fn generation(cx: &App) -> u64 {
     cx.try_global::<GlobalTheme>()
         .map_or(0, |theme| theme.generation)
-}
-
-#[must_use]
-pub fn active_name(cx: &App) -> String {
-    cx.try_global::<GlobalTheme>()
-        .map(|theme| theme.active.name.clone())
-        .unwrap_or_else(|| DEFAULT_DARK_THEME.to_owned())
 }
 
 #[must_use]
@@ -336,6 +354,7 @@ mod tests {
             ThemeColorRole::TabInactiveBackground,
             ThemeColorRole::EditorBackground,
             ThemeColorRole::EditorForeground,
+            ThemeColorRole::EditorSelectionBackground,
             ThemeColorRole::ElementSelected,
             ThemeColorRole::ElementHover,
             ThemeColorRole::CodeBlockBackground,

@@ -23,6 +23,7 @@ pub struct WorkspaceBlockFocus {
 }
 
 impl WorkspaceBlockFocus {
+    #[cfg(test)]
     #[must_use]
     pub fn active(self) -> Option<WorkspaceBlockTarget> {
         self.active

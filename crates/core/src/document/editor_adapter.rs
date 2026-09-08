@@ -951,7 +951,7 @@ fn fenced_code_container(
 }
 
 fn markdown_fence_marker(line: &str) -> Option<(u8, usize)> {
-    let trimmed = line.trim_start_matches(|ch| matches!(ch, ' ' | '\t'));
+    let trimmed = line.trim_start_matches([' ', '\t']);
     let marker = *trimmed.as_bytes().first()?;
     if !matches!(marker, b'`' | b'~') {
         return None;
@@ -965,13 +965,13 @@ fn markdown_fence_marker(line: &str) -> Option<(u8, usize)> {
 }
 
 fn markdown_fence_is_opening(line: &str, marker: u8, width: usize) -> bool {
-    let trimmed = line.trim_start_matches(|ch| matches!(ch, ' ' | '\t'));
+    let trimmed = line.trim_start_matches([' ', '\t']);
     let info = trimmed.get(width..).unwrap_or_default();
     marker != b'`' || !info.contains('`')
 }
 
 fn markdown_fence_is_closing(line: &str, marker: u8, width: usize) -> bool {
-    let trimmed = line.trim_start_matches(|ch| matches!(ch, ' ' | '\t'));
+    let trimmed = line.trim_start_matches([' ', '\t']);
     trimmed
         .as_bytes()
         .iter()

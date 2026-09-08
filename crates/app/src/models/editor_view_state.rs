@@ -111,28 +111,6 @@ impl EditorViewState {
         label
     }
 
-    pub fn projection_with_reveal(
-        &mut self,
-        document_id: DocumentId,
-        revision: Revision,
-        source: &str,
-        reveal_line: usize,
-        reveal_cursor: Option<SourceOffset>,
-        reading_mode: bool,
-        show_source: bool,
-    ) -> Arc<DisplayMap> {
-        self.projection_for_language(
-            document_id,
-            revision,
-            source,
-            reveal_line,
-            reveal_cursor,
-            reading_mode,
-            show_source,
-            &DocumentLanguage::Markdown,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn projection_for_language(
         &mut self,
@@ -295,7 +273,7 @@ mod tests {
     fn current_snapshots_are_revision_and_document_addressed() {
         let mut state = EditorViewState::default();
         let source = state.source_snapshot(DocumentId(9), Revision(3), || "alpha\nbeta".into());
-        let map = state.projection_with_reveal(
+        let map = state.projection_for_language(
             DocumentId(9),
             Revision(3),
             &source,
@@ -303,6 +281,7 @@ mod tests {
             None,
             false,
             false,
+            &DocumentLanguage::Markdown,
         );
 
         let current_source = state
@@ -329,7 +308,7 @@ mod tests {
     fn projection_cache_distinguishes_show_source_mode() {
         let mut state = EditorViewState::default();
         let source = "# Heading with *emphasis*";
-        let live = state.projection_with_reveal(
+        let live = state.projection_for_language(
             DocumentId(8),
             Revision(1),
             source,
@@ -337,10 +316,11 @@ mod tests {
             None,
             false,
             false,
+            &DocumentLanguage::Markdown,
         );
         assert_eq!(live.blocks[0].visible_text(), "Heading with emphasis");
 
-        let source_visible = state.projection_with_reveal(
+        let source_visible = state.projection_for_language(
             DocumentId(8),
             Revision(1),
             source,
@@ -348,6 +328,7 @@ mod tests {
             None,
             false,
             true,
+            &DocumentLanguage::Markdown,
         );
         assert_eq!(source_visible.blocks[0].visible_text(), source);
         assert!(!Arc::ptr_eq(&live, &source_visible));
@@ -357,7 +338,7 @@ mod tests {
     fn show_source_projection_reuses_cache_across_caret_motion() {
         let mut state = EditorViewState::default();
         let source = "# Heading with *emphasis*";
-        let first = state.projection_with_reveal(
+        let first = state.projection_for_language(
             DocumentId(11),
             Revision(1),
             source,
@@ -365,8 +346,9 @@ mod tests {
             Some(SourceOffset(2)),
             false,
             true,
+            &DocumentLanguage::Markdown,
         );
-        let moved = state.projection_with_reveal(
+        let moved = state.projection_for_language(
             DocumentId(11),
             Revision(1),
             source,
@@ -374,6 +356,7 @@ mod tests {
             Some(SourceOffset(source.len())),
             false,
             true,
+            &DocumentLanguage::Markdown,
         );
 
         assert!(Arc::ptr_eq(&first, &moved));
@@ -433,7 +416,7 @@ mod tests {
     fn projection_cache_distinguishes_reading_mode() {
         let mut state = EditorViewState::default();
         let source = "alpha\nbeta";
-        let editing = state.projection_with_reveal(
+        let editing = state.projection_for_language(
             DocumentId(7),
             Revision(1),
             source,
@@ -441,10 +424,11 @@ mod tests {
             None,
             false,
             false,
+            &DocumentLanguage::Markdown,
         );
         assert_eq!(editing.blocks.len(), 2);
 
-        let reading = state.projection_with_reveal(
+        let reading = state.projection_for_language(
             DocumentId(7),
             Revision(1),
             source,
@@ -452,6 +436,7 @@ mod tests {
             None,
             true,
             false,
+            &DocumentLanguage::Markdown,
         );
         assert_eq!(reading.blocks.len(), 1);
         assert_eq!(reading.blocks[0].visible_text(), "alpha beta");

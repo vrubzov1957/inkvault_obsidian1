@@ -31,7 +31,14 @@ grep_q() {
 check "workspace manifest exists" test -f Cargo.toml
 check "toolchain pinned" grep_q 'channel = "1\.98\.0"' rust-toolchain.toml
 check "Cargo.lock committed (handbook Gate 0)" test -f Cargo.lock
-check "no generated target directory" test ! -d target
+check "generated target artifacts are ignored source, not repository content" bash -c '
+  grep -Eq "^/?target/?$|^target/" .gitignore &&
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    ! git ls-files target | grep -q .
+  else
+    true
+  fi
+'
 check "no nested git directory" bash -c '! find . -mindepth 2 -type d -name .git -print -quit | grep -q .'
 check "no source TODO/FIXME/unimplemented markers" not_grep 'TODO|FIXME|todo!\(|unimplemented!\(' crates
 check "vault operations re-exported" grep_q 'create_folder, create_note, move_to, move_to_trash, rename, validate_rename_stem' crates/core/src/vault/mod.rs
@@ -59,7 +66,7 @@ check "visible new-note button uses direct entity listener" grep_q 'fn new_note_
 check "visible new-folder button uses direct entity listener" grep_q 'fn new_folder_button' crates/app/src/ui/window.rs
 check "new-note click invokes create flow directly" grep_q 'this\.spawn_create\(false\)' crates/app/src/ui/window.rs
 check "new-folder click invokes create flow directly" grep_q 'this\.spawn_create\(true\)' crates/app/src/ui/window.rs
-check "create target follows selected tree context" grep_q 'let parent = self\.vault\.create_parent\(\)' crates/app/src/ui/window.rs
+check "create target follows selected tree context" bash -c 'grep -q "fn spawn_create" crates/app/src/ui/window.rs && grep -A8 "fn spawn_create" crates/app/src/ui/window.rs | grep -q "self.vault.create_parent()"'
 check "selected folder parent resolver exists" grep_q 'pub fn create_parent' crates/app/src/models/vault_model.rs
 check "new item expands its parent folder" grep_q 'insert\(parent\.relative_path\.0\.to_string\(\)\)' crates/app/src/ui/window.rs
 check "create flow reconciles immediately after filesystem create" grep_q 'full_reconcile\(&root, &baseline\)' crates/app/src/ui/window.rs
@@ -153,7 +160,7 @@ check "tree sort mode persists in session" grep_q 'tree_sort: TreeSortMode' crat
 check "tree default sort keeps folders first with deterministic lowercase name order" bash -c 'grep -q "default_with_folders_first" crates/app/src/ui/file_tree.rs && grep -q "to_lowercase" crates/app/src/ui/file_tree.rs && grep -q "a.name.cmp" crates/app/src/ui/file_tree.rs' 
 check "tree sort control cycles real sort state" grep_q 'this\.vault\.tree_sort = this\.vault\.tree_sort\.next\(\)' crates/app/src/ui/window.rs
 check "collapse-tree control clears expanded paths" grep_q 'this\.vault\.expanded\.clear\(\)' crates/app/src/ui/window.rs
-check "sidebar renderer owns activity rail and tree as one shell" bash -c 'grep -Eq "let (mut )?rail = div\(\)" crates/app/src/ui/window.rs && grep -q "fn render_sidebar" crates/app/src/ui/window.rs && grep -q "let sidebar = (!editor_focus_active && self.app.sidebar_visible).then" crates/app/src/ui/window.rs'
+check "sidebar renderer owns activity rail and tree as one shell" bash -c 'grep -q "fn render_sidebar" crates/app/src/ui/window.rs && grep -A190 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "RAIL_WIDTH" && grep -A190 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "render_tree(cx)" && grep -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs'
 check "tree context exposes move trash and reveal" bash -c 'grep -q "context-move" crates/app/src/ui/window.rs && grep -q "context-trash" crates/app/src/ui/window.rs && grep -q "context-reveal" crates/app/src/ui/window.rs'
 check "dirty affected notes flush before file operations" grep_q 'Saving affected notes before file operation' crates/app/src/ui/window.rs
 check "move uses identity-preserving known-operation reconcile" bash -c 'grep -q "move_to(&root, &from" crates/app/src/ui/window.rs && test "$(grep -c "full_reconcile_after_rename" crates/app/src/ui/window.rs)" -ge 3'
@@ -183,7 +190,7 @@ check "vault switching replaces current workspace root rather than opening a sec
 check "vault switching rechecks durable state after target preparation" bash -c 'grep -q "let can_replace" crates/app/src/ui/window.rs && grep -q "New edits arrived while opening the next vault" crates/app/src/ui/window.rs'
 check "folder rail button restores file-tree mode" bash -c 'grep -A20 "fn rail_open_vault_button" crates/app/src/ui/window.rs | grep -q "show_file_tree"'
 check "folder top button restores file-tree mode" bash -c 'grep -A20 "fn top_open_vault_button" crates/app/src/ui/window.rs | grep -q "show_file_tree"'
-check "sidebar hidden state is enforced before rail/tree rendering" bash -c 'grep -q "let sidebar = (!editor_focus_active && self.app.sidebar_visible).then" crates/app/src/ui/window.rs && grep -q "when_some(sidebar" crates/app/src/ui/window.rs'
+check "sidebar hidden state is enforced before rail/tree rendering" bash -c 'grep -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs && grep -q "when_some(sidebar" crates/app/src/ui/window.rs'
 check "sidebar visibility is vault-owned with an app fallback" bash -c 'grep -q "pub sidebar_visible: bool" crates/core/src/session.rs && grep -q "pub sidebar_visible: bool" crates/core/src/vault/metadata.rs && grep -q "presentation.sidebar_visible = self.app.sidebar_visible" crates/app/src/ui/window.rs && ! grep -q "normal_sidebar_visible" crates/app/src/ui/window.rs' 
 check "sidebar resize handle uses horizontal resize cursor" bash -c 'grep -q "sidebar-resize-handle" crates/app/src/ui/window.rs && grep -q "CursorStyle::ResizeLeftRight" crates/app/src/ui/window.rs'
 check "sidebar resize is clamped and persists on drag end" bash -c 'grep -q "clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)" crates/app/src/ui/window.rs && grep -A10 "fn end_sidebar_resize" crates/app/src/ui/window.rs | grep -q "persist_app_settings"'
@@ -243,7 +250,7 @@ check "Git research records the command-line safety spike" grep_q 'Iteration 6 c
 # Iteration 7: editor viewport stability, interaction polish, async search/font work, and Git MVP.
 check "newline edits preserve the editor logical top anchor" bash -c 'grep -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "logical_scroll_top" && grep -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "scroll_to(anchor)"'
 check "small line-count changes splice instead of resetting the whole virtual list" bash -c 'grep -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "abs_diff(block_count) > 8" && grep -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "editor_list.*splice\|\.splice"'
-check "editor scrollbar uses measured visible row bounds without measure_all" bash -c 'grep -A70 "fn editor_scroll_visible_items" crates/app/src/ui/window.rs | grep -q "bounds_for_item" && ! grep -Fq ".measure_all(" crates/app/src/ui/window.rs'
+check "editor scrollbar avoids measure_all and uses the stable source-unit path that supersedes measured visible-row bounds" bash -c '! grep -Fq ".measure_all(" crates/app/src/ui/window.rs && grep -A45 "fn editor_scrollbar_units" crates/app/src/ui/window.rs | grep -q "logical_scroll_top" && ! grep -A45 "fn editor_scrollbar_units" crates/app/src/ui/window.rs | grep -q "bounds_for_item"'
 check "double click selects words and triple click selects logical lines" bash -c 'grep -q "click_count >= 3" crates/app/src/ui/window.rs && grep -q "select_word_at" crates/core/src/document/editor_adapter.rs && grep -q "select_line_at" crates/core/src/document/editor_adapter.rs'
 check "UTF-8 word and line selection regressions exist" bash -c 'grep -q "double_click_word_selection_is_utf8_safe" crates/core/tests/editor_properties.rs && grep -q "triple_click_line_selection_excludes_line_ending" crates/core/tests/editor_properties.rs'
 check "code blocks have outer top and bottom breathing room" bash -c 'grep -q "is_code && round_top" crates/app/src/ui/window.rs && grep -q "content = content.mt_1" crates/app/src/ui/window.rs && grep -q "content = content.mb_1" crates/app/src/ui/window.rs'
@@ -513,7 +520,7 @@ check "Iteration 18 report is bundled" test -f docs/iteration_reports/inkvault-i
 # lightweight fenced syntax families, and externalized Finder-style vault labels.
 check "Iteration 19 focus accessor is consumed without dead-code warning" bash -c 'grep -A6 "fn editor_focus_mode_active" crates/app/src/ui/window.rs | grep -q "is_active(WorkspaceBlockTarget::Editor)"' 
 check "Iteration 19 minimap raster test has an explicit pixel array type" bash -c 'grep -q "let pixel = |x: usize, y: usize| -> \[u8; 4\]" crates/app/src/minimap/rasterizer.rs'
-check "focus shell keeps the top command bar while hiding tabs sidebar and hidden minimap work" bash -c 'grep -q "let topbar = self.render_topbar(cx)" crates/app/src/ui/window.rs && grep -q "let tabbar = (!editor_focus_active && self.app.settings.show_tabs)" crates/app/src/ui/window.rs && grep -q "let sidebar = (!editor_focus_active && self.app.sidebar_visible).then" crates/app/src/ui/window.rs && grep -A12 "fn minimap_should_reserve" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active" && grep -A12 "fn maybe_dispatch_minimap" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active"'
+check "focus shell keeps the top command bar while hiding tabs sidebar and hidden minimap work" bash -c 'grep -q "let topbar = self.render_topbar(cx)" crates/app/src/ui/window.rs && grep -q "!editor_focus_active && self.app.settings.show_tabs" crates/app/src/ui/window.rs && grep -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs && grep -A18 "fn minimap_should_reserve" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active" && grep -A18 "fn maybe_dispatch_minimap" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active"'
 check "scroll-to-top action lives in the top command bar instead of a floating overlay" bash -c 'grep -q "fn render_scroll_to_top_control" crates/app/src/ui/window.rs && grep -q "controls.child(self.render_scroll_to_top_control(cx))" crates/app/src/ui/window.rs && ! grep -q "editor-scroll-to-top-floating" crates/app/src/ui/window.rs'
 check "editor scrollbar position and drag use whole-document source authority" bash -c 'grep -q "fn scrollbar_progress_from_units" crates/app/src/ui/window.rs && grep -q "block_index_for_source_line" crates/app/src/ui/window.rs && grep -q "document_scrollbar_progress_uses_stable_whole_document_units" crates/app/src/ui/window.rs && ! grep -q "\.scroll_px_offset_for_scrollbar()" crates/app/src/ui/window.rs && ! grep -q "\.max_offset_for_scrollbar()" crates/app/src/ui/window.rs'
 check "reading mode applies CommonMark soft and hard line-break semantics" bash -c 'grep -q "build_reading_display_map" crates/core/src/display_map/builder.rs && grep -q "reading_hard_break_marker" crates/core/src/display_map/builder.rs && grep -q "reading_mode_collapses_commonmark_soft_line_breaks_to_spaces" crates/core/tests/display_map_golden.rs && grep -q "reading_mode_preserves_commonmark_hard_line_breaks_without_markers" crates/core/tests/display_map_golden.rs'
@@ -641,7 +648,8 @@ check "Iteration 25 inline filename title never mutates long names and rename re
 check "Iteration 23 Spotlight current-file scope highlights without selectable navigation rows" bash -c 'grep -q "SearchCurrentFile" crates/app/src/spotlight/commands.rs && grep -q "CurrentFile" crates/app/src/spotlight/model.rs && grep -q "fn enter_current_file_spotlight_scope" crates/app/src/ui/window.rs && grep -q "Type text to highlight matches in yellow. Enter does not navigate." crates/app/src/ui/window.rs && grep -q "current_file_spotlight_scope_is_highlight_only_and_has_no_selectable_rows" crates/app/src/models/search_state.rs'
 check "Iteration 23 macOS packaging selects config explicitly and cross-platform release workflows stay manual" bash -c 'grep -q "cargo packager --config packager.json --release" Justfile .github/workflows/manual-packages.yml .github/workflows/release-macos.yml && test -f scripts/package_portable.py && test -f scripts/install-portable.sh && test -f scripts/install-portable.ps1 && python3 - <<"PY2"
 from pathlib import Path
-for path in Path(".github/workflows").glob("*.yml"):
+for name in ("manual-packages.yml", "release-macos.yml"):
+    path=Path(".github/workflows") / name
     text=path.read_text()
     assert "workflow_dispatch:" in text, path
     for trigger in ("push:", "pull_request:", "schedule:"):
@@ -697,7 +705,7 @@ check "Iteration 24 Show source is a cached projection presentation mode" bash -
 check "Iteration 24 width toggle reuses measured readable column and viewport" bash -c 'grep -q "limit_editor_width" crates/app/src/ui/window.rs && grep -q "available_content_width" crates/app/src/ui/window.rs && grep -q "readable_width_cap" crates/app/src/ui/window.rs'
 check "Iteration 24 title lives in first virtual row and uses shaped hit testing" bash -c 'grep -q "render_inline_title_block" crates/app/src/ui/window.rs && grep -q "let inline_title = (index == 0)" crates/app/src/ui/window.rs && grep -A180 "fn render_inline_title_block" crates/app/src/ui/window.rs | grep -q "index_for_position" && ! grep -q "root.child(inline_title).child(body)" crates/app/src/ui/window.rs'
 check "Iteration 25 restores PT bundles while keeping Inter and JetBrains Mono alternatives" bash -c 'grep -q "BUNDLED_FONT_FAMILIES:.*PT Sans.*PT Mono.*Inter.*JetBrains Mono" crates/app/src/assets.rs && find crates/app/assets/fonts/pt-sans -type f | grep -q "PTSans-Regular.ttf" && find crates/app/assets/fonts/pt-mono -type f | grep -q "PTMono-Regular.ttf"' 
-check "Iteration 24/25 left activity rail and tree share one vault-owned sidebar visibility" bash -c 'grep -q "let sidebar = (!editor_focus_active && self.app.sidebar_visible).then" crates/app/src/ui/window.rs && grep -q "presentation.sidebar_visible = self.app.sidebar_visible" crates/app/src/ui/window.rs && ! grep -q "normal_sidebar_visible" crates/app/src/ui/window.rs' 
+check "Iteration 24/25 left activity rail and tree share one vault-owned sidebar visibility" bash -c 'grep -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs && grep -q "presentation.sidebar_visible = self.app.sidebar_visible" crates/app/src/ui/window.rs && ! grep -q "normal_sidebar_visible" crates/app/src/ui/window.rs' 
 check "Iteration 24 tabs are optional and top command bar owns document controls" bash -c 'grep -q "show_tabs: false" crates/core/src/session.rs && grep -q "fn render_tabbar" crates/app/src/ui/window.rs && grep -q "render_document_more_control" crates/app/src/ui/window.rs && grep -q "ContextMenuTarget::Document" crates/app/src/ui/window.rs && test -f docs/adr/0012-top-command-bar-optional-tab-strip.md'
 check "Iteration 24 managed search uses metadata display names instead of opaque mirror names" bash -c 'grep -q "refresh_external_quick_open_items" crates/app/src/ui/window.rs && grep -q "external_index_names" crates/app/src/ui/window.rs && grep -q "display_name_for_search_path" crates/app/src/ui/window.rs && grep -q "title_override_is_the_match_surface_when_present" crates/core/src/quick_open.rs'
 check "Iteration 24 managed status dot is left of label and explicit discard never deletes original" bash -c 'python3 - <<"PY2"
@@ -707,7 +715,8 @@ a=s.index("let external_status_control = external_status.map")
 b=s.index("if selected {",a)
 chunk=s[a:b]
 assert chunk.index("external_status_control") < chunk.index(".child(label)") if ".child(label)" in chunk else True
-assert "request_remove_external_entry" in s and "Duration::from_secs(5)" in s
+assert "request_remove_external_entry" in s and "render_external_close_prompt" in s
+assert ".size(rems(6.0 / 16.0))" in chunk and ".size(rems(18.0 / 16.0))" in chunk
 core=Path("crates/core/src/external_workspace.rs").read_text()
 assert "pub fn discard_external_entry" in core
 assert "explicit_discard_removes_only_the_mirror_and_metadata" in core
@@ -726,5 +735,70 @@ check "Iteration 25 manual tree drag persists order and new items follow the act
 check "Iteration 25 macOS temp-path tests compare canonical spellings" bash -c 'grep -q "original.canonicalize" crates/core/src/external_workspace.rs && grep -q "legacy_v1_session_migrates_without_losing_original_or_mirror" crates/core/src/external_workspace.rs && grep -q "moved_mirror_repairs_path_without_losing_external_identity" crates/core/src/external_workspace.rs'
 check "Iteration 25 architecture decisions and research are bundled" bash -c 'grep -q "ADR-0013" docs/adr/README.md && grep -q "ADR-0014" docs/adr/README.md && grep -q "35.5. Iteration 25" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/architecture/inkvault-iteration-25-state-language-tree-research.md'
 check "Iteration 25 report is bundled" test -f docs/iteration_reports/inkvault-iteration-25-report.md
+
+# Iteration 26: pre-reserved minimap geometry, stable scrollbar, empty-surface double-clicks,
+# transactional Temporary close, opt-in multi-window vaults and non-blocking mirror switching.
+check "Iteration 26 minimap reserves its width before async raster publication" bash -c 'grep -A28 "fn minimap_should_reserve" crates/app/src/ui/window.rs | grep -q "current_projection" && grep -A28 "fn minimap_should_reserve" crates/app/src/ui/window.rs | grep -q "source_line_count" && grep -A28 "fn minimap_should_reserve" crates/app/src/ui/window.rs | grep -q "MINIMAP_AUTO_LINE_THRESHOLD"'
+check "Iteration 26 editor scrollbar thumb geometry is independent from materialized row bounds" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s=Path("crates/app/src/ui/window.rs").read_text()
+a=s.index("fn editor_scrollbar_units")
+b=s.index("fn editor_scrollbar_target_offset", a)
+chunk=s[a:b]
+assert "estimated_row" in chunk and "logical_scroll_top" in chunk
+assert "bounds_for_item" not in chunk
+PY2'
+check "Iteration 26 virtual filename title is bold across editing states" bash -c 'grep -q "fn inline_title_styled_text" crates/app/src/ui/window.rs && grep -A55 "fn inline_title_styled_text" crates/app/src/ui/window.rs | grep -q "FontWeight::BOLD" && test "$(grep -c "inline_title_styled_text" crates/app/src/ui/window.rs)" -ge 4'
+check "Iteration 26 empty tab strip and tree surfaces own double-click creation" bash -c 'grep -q "tab-strip-empty-area" crates/app/src/ui/window.rs && grep -q "file-tree-empty-surface" crates/app/src/ui/window.rs && grep -q "fn open_empty_tab" crates/app/src/models/vault_model.rs crates/app/src/ui/window.rs && test "$(grep -c "click_count >= 2" crates/app/src/ui/window.rs)" -ge 2'
+check "Iteration 26 tree empty-surface renderer keeps GPUI stateful return type" grep -Fq 'fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div>' crates/app/src/ui/window.rs
+check "Iteration 26 document menu is anchored below its topbar trigger" bash -c 'grep -A80 "fn render_context_menu" crates/app/src/ui/window.rs | grep -q "NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP" && grep -A80 "fn render_context_menu" crates/app/src/ui/window.rs | grep -q "desired_left.clamp(edge, max_left)"'
+check "Iteration 26 minimap viewport highlight keeps stable source-unit extent during selection repaint" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s=Path("crates/app/src/ui/window.rs").read_text()
+a=s.index("fn minimap_viewport_rows")
+b=s.index("fn scroll_editor_to_minimap_ratio", a)
+chunk=s[a:b]
+assert "stable_minimap_viewport_span" in chunk
+assert "measured_end" not in chunk
+ui=Path("crates/app/src/ui/minimap.rs").read_text()
+assert "pub fn stable_viewport_visual_span" in ui
+assert "viewport_highlight_span_uses_stable_source_units_not_row_measurements" in ui
+PY2'
+check "Iteration 26 editor selection uses a dedicated persisted-theme semantic color" bash -c 'grep -q '"'"'"editor.selection.background": "#313F5CFF"'"'"' crates/app/assets/themes/inkvault-classic.json && grep -q '"'"'"editor.selection.background": "#344A68FF"'"'"' crates/app/assets/themes/inkvault-aurora.json && grep -q "EditorSelectionBackground" crates/app/src/theme/mod.rs && grep -q "EDITOR_SELECTION_BG" crates/app/src/ui/shell.rs crates/app/src/ui/editor_block.rs && grep -q "pub theme: ThemeSelection" crates/core/src/vault/metadata.rs'
+check "Iteration 26 context menus use an occluding backdrop so clicking a trigger again closes first" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s=Path("crates/app/src/ui/window.rs").read_text()
+a=s.index("fn render_context_menu")
+b=s.index("fn render_external_close_prompt", a)
+chunk=s[a:b]
+assert "context-menu-backdrop" in chunk
+assert ".occlude()" in chunk
+assert chunk.count("context_menu.take()") >= 2
+assert ".on_mouse_down(MouseButton::Left, close_left)" in chunk
+PY2'
+check "Iteration 26 tree rows expose the same context menu from a left-click ellipsis" bash -c 'grep -q '"'"'"tree-more-{}"'"'"' crates/app/src/ui/window.rs && test "$(grep -c "open_tree_context_menu(id, event.position, cx)" crates/app/src/ui/window.rs)" -ge 2 && grep -A30 '"'"'"tree-more-{}"'"'"' crates/app/src/ui/window.rs | grep -q "icons::MORE"'
+check "Iteration 26 host-reported Rust 1.98 clippy sites are rewritten" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+bootstrap=Path("crates/app/src/bootstrap.rs").read_text()
+window=Path("crates/app/src/ui/window.rs").read_text()
+state=Path("crates/app/src/models/editor_view_state.rs").read_text()
+assert "let mut presentation = VaultPresentationSettings::default();" not in bootstrap
+assert "source_to_visible_byte(&current.block()" not in window
+assert "visible_byte_to_source(&target.block()" not in window
+assert "rems(16.0 / 16.0)" not in window
+assert "bold.clone()" not in window
+assert "projection_with_reveal" not in state
+PY2'
+check "Iteration 26 Temporary close is a three-way modal and removes only after save/export success" bash -c 'grep -q "struct ExternalClosePrompt" crates/app/src/ui/window.rs && grep -q "fn render_external_close_prompt" crates/app/src/ui/window.rs && grep -q "external-close-discard" crates/app/src/ui/window.rs && grep -q "external-close-cancel" crates/app/src/ui/window.rs && grep -q "external-close-save" crates/app/src/ui/window.rs && grep -q "pending_external_remove_after_save" crates/app/src/ui/window.rs && grep -q "pending_external_discard_after_save" crates/app/src/ui/window.rs && grep -q "pending_external_remove_after_export" crates/app/src/ui/window.rs && grep -q "effective_external_status" crates/app/src/ui/window.rs && grep -q "begin_external_remove_export" crates/app/src/ui/window.rs'
+check "Iteration 26 Temporary vault switching flushes mirrors without unresolved-state blocking" bash -c 'grep -q "let managed_external = self.external_workspace.is_some()" crates/app/src/ui/window.rs && grep -q "if !managed_external" crates/app/src/ui/window.rs && grep -q "queue_managed_mirror_flush" crates/app/src/ui/window.rs && grep -q "Saving Temporary mirrors before switching vaults" crates/app/src/ui/window.rs'
+check "Iteration 26 repeat vault switches use bounded warm tree snapshots with eager reconcile" bash -c 'grep -q "WARM_TREE_CACHE_LIMIT" crates/app/src/bootstrap.rs && grep -q "fn remember_warm_tree" crates/app/src/bootstrap.rs && grep -q "fn take_warm_tree" crates/app/src/bootstrap.rs && grep -q "warm_tree_reconcile" crates/app/src/bootstrap.rs crates/app/src/ui/window.rs && grep -A20 "fn spawn_workspace_switch" crates/app/src/ui/window.rs | grep -q "remember_warm_tree" && grep -A40 "fn start_watcher_service" crates/app/src/ui/window.rs | grep -q "if reconcile_immediately"'
+check "Iteration 26 vault manager has reveal remove-history and explicit new-window actions" bash -c 'grep -q "vault-context-open-window" crates/app/src/ui/window.rs && grep -q "vault-context-reveal" crates/app/src/ui/window.rs && grep -q "vault-context-remove" crates/app/src/ui/window.rs && grep -q "fn open_path_in_new_window" crates/app/src/ui/window.rs && grep -q "pub fn forget_vault" crates/core/src/session.rs'
+check "Iteration 26 auxiliary vault windows do not own primary fullscreen state" bash -c 'grep -q "pub fn prepare_and_open_auxiliary" crates/app/src/bootstrap.rs && grep -q "owns_main_window_state: bool" crates/app/src/bootstrap.rs && grep -A35 "fn open_workspace" crates/app/src/bootstrap.rs | grep -q "if owns_main_window_state" && grep -A35 "fn open_workspace" crates/app/src/bootstrap.rs | grep -q "WindowBounds::Windowed(bounds)"'
+check "Iteration 26 committed workspace colors resolve from each vault selection" bash -c 'grep -q "pub fn sync_selection_color_tokens" crates/app/src/theme/mod.rs && grep -A8 "impl Render for WorkspaceWindow" crates/app/src/ui/window.rs | grep -q "sync_selection_color_tokens(cx, &self.app.settings.theme)" && grep -A6 "active_name_for_selection(" crates/app/src/ui/window.rs | grep -q "&self.app.settings.theme"'
+check "Iteration 26 architecture decisions and research are bundled" bash -c 'grep -q "ADR-0015" docs/adr/README.md && test -f docs/adr/0015-opt-in-multi-window-vaults.md && grep -q "35.6. Iteration 26" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/architecture/inkvault-iteration-26-close-scroll-window-research.md'
+check "Iteration 26 report is bundled" test -f docs/iteration_reports/inkvault-iteration-26-report.md
+check "Iteration 26 follow-up removes host-reported dead scroll helper and selection test uses semantic token" bash -c '! grep -Rq "editor_scroll_visible_items" crates/app/src && grep -A45 "fn search_background_is_composed_under_selection" crates/app/src/ui/editor_block.rs | grep -q "Hsla::from(EDITOR_SELECTION_BG)" && ! grep -A45 "fn search_background_is_composed_under_selection" crates/app/src/ui/editor_block.rs | grep -q "Hsla::from(BG_SELECTED)"'
+check "Iteration 26 tree row ellipsis is visible only through the row hover group" bash -c 'grep -q "tree-row-hover-" crates/app/src/ui/window.rs && grep -A30 "let tree_more = div()" crates/app/src/ui/window.rs | grep -q "\.invisible()" && grep -A30 "let tree_more = div()" crates/app/src/ui/window.rs | grep -q "group_hover(hover_group.clone(), |style| style.visible())" && grep -A8 "format!(\"tree-{}\", id.0)" crates/app/src/ui/window.rs | grep -q "\.group(hover_group)"'
+check "Iteration 26 status bar reports UTF-8-safe selected character count only for a non-empty selection" bash -c 'grep -q "fn selected_character_count" crates/app/src/ui/window.rs && grep -A40 "fn render_status" crates/app/src/ui/window.rs | grep -q "Selected: {count}" && grep -q "selected_character_count_is_utf8_safe_and_normalizes_reverse_selection" crates/app/src/ui/window.rs'
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

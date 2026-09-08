@@ -15,6 +15,7 @@ pub struct VisibleTreeRow {
     pub expanded: bool,
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn visible_rows(
     tree: &VaultTreeSnapshot,

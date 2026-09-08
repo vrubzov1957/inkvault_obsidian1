@@ -23,7 +23,41 @@ use inkvault_core::{
     },
 };
 use inkvault_search_index::{IndexWriter, SearchWorker};
-use std::path::PathBuf;
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+const WARM_TREE_CACHE_LIMIT: usize = 4;
+
+type WarmTreeCache = VecDeque<(PathBuf, inkvault_core::vault::VaultTreeSnapshot)>;
+
+static WARM_TREE_CACHE: OnceLock<Mutex<WarmTreeCache>> = OnceLock::new();
+
+fn warm_tree_cache() -> &'static Mutex<WarmTreeCache> {
+    WARM_TREE_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Keep a bounded process-local tree snapshot so switching back to a vault can paint immediately.
+/// The reopened workspace always schedules a background full reconcile before trusting the cache
+/// for ongoing filesystem observation; this is latency hiding, never durable filesystem truth.
+pub(crate) fn remember_warm_tree(root: &VaultRoot, tree: &inkvault_core::vault::VaultTreeSnapshot) {
+    let Ok(mut cache) = warm_tree_cache().lock() else {
+        return;
+    };
+    cache.retain(|(path, _)| path != &root.native);
+    cache.push_front((root.native.clone(), tree.clone()));
+    cache.truncate(WARM_TREE_CACHE_LIMIT);
+}
+
+fn take_warm_tree(path: &Path) -> Option<inkvault_core::vault::VaultTreeSnapshot> {
+    let Ok(mut cache) = warm_tree_cache().lock() else {
+        return None;
+    };
+    let index = cache.iter().position(|(known, _)| known == path)?;
+    cache.remove(index).map(|(_, tree)| tree)
+}
 
 pub struct LaunchOptions {
     pub paths: Vec<PathBuf>,
@@ -104,6 +138,8 @@ pub struct WorkspaceInit {
     pub search_worker: SearchWorker,
     pub external_session: Option<ExternalWorkspaceSession>,
     pub initial_relative_path: Option<VaultRelativePath>,
+    /// A process-local tree snapshot was used for first-frame latency; reconcile it immediately.
+    pub warm_tree_reconcile: bool,
 }
 
 pub fn launch(cx: &mut App, options: LaunchOptions) {
@@ -249,7 +285,7 @@ pub fn prepare_external_and_open(
     });
     cx.spawn(async move |cx| match task.await {
         Ok(init) => {
-            let _ = cx.update(|cx| open_workspace(init, settings, diagnostics, cx));
+            let _ = cx.update(|cx| open_workspace(init, settings, diagnostics, true, cx));
         }
         Err(message) => {
             tracing::error!(error = %message, "external-file bootstrap failed");
@@ -266,16 +302,48 @@ pub fn prepare_and_open(
     clear_cache: bool,
     cx: &mut App,
 ) {
+    prepare_and_open_with_window_role(path, settings, diagnostics, clear_cache, true, cx);
+}
+
+/// Open a second vault window without transferring primary-window fullscreen/restore ownership.
+pub fn prepare_and_open_auxiliary(
+    path: PathBuf,
+    settings: AppSettings,
+    diagnostics: bool,
+    clear_cache: bool,
+    cx: &mut App,
+) {
+    prepare_and_open_with_window_role(path, settings, diagnostics, clear_cache, false, cx);
+}
+
+fn prepare_and_open_with_window_role(
+    path: PathBuf,
+    settings: AppSettings,
+    diagnostics: bool,
+    clear_cache: bool,
+    owns_main_window_state: bool,
+    cx: &mut App,
+) {
     let task = cx
         .background_executor()
         .spawn(async move { prepare_workspace(path, clear_cache) });
     cx.spawn(async move |cx| match task.await {
         Ok(init) => {
-            let _ = cx.update(|cx| open_workspace(init, settings, diagnostics, cx));
+            let _ = cx.update(|cx| {
+                open_workspace(init, settings, diagnostics, owns_main_window_state, cx);
+            });
         }
         Err(message) => {
             tracing::error!(error = %message, "vault bootstrap failed");
-            let _ = cx.update(|cx| open_landing_with_error(settings, diagnostics, message, cx));
+            let _ = cx.update(|cx| {
+                open_landing_with_error_role(
+                    settings,
+                    diagnostics,
+                    message,
+                    owns_main_window_state,
+                    cx,
+                );
+            });
         }
     })
     .detach();
@@ -356,7 +424,13 @@ fn prepare_workspace_from_locked_root(
             }
         }
     }
-    let tree = scan_vault(&root, 1).map_err(|e| e.to_string())?;
+    let (tree, warm_tree_reconcile) = if clear_cache {
+        (scan_vault(&root, 1).map_err(|e| e.to_string())?, false)
+    } else if let Some(tree) = take_warm_tree(&root.native) {
+        (tree, true)
+    } else {
+        (scan_vault(&root, 1).map_err(|e| e.to_string())?, false)
+    };
     let session = load_vault_session(&lock.cache_dir);
     let decorations = load_vault_decorations(&root.native);
     let index_path = lock.cache_dir.join("index.sqlite");
@@ -373,6 +447,7 @@ fn prepare_workspace_from_locked_root(
         search_worker,
         external_session: None,
         initial_relative_path: None,
+        warm_tree_reconcile,
     })
 }
 
@@ -380,24 +455,27 @@ fn open_workspace(
     mut init: WorkspaceInit,
     mut settings: AppSettings,
     diagnostics: bool,
+    owns_main_window_state: bool,
     cx: &mut App,
 ) {
     resolve_workspace_presentation(&mut init, &mut settings);
     theme::commit_selection(cx, settings.theme.clone());
 
     let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
-    let _ = cx.open_window(
-        main_window_options(bounds, size(px(900.0), px(620.0))),
-        move |window, cx| {
+    let window_options = if owns_main_window_state {
+        main_window_options(bounds, size(px(900.0), px(620.0)))
+    } else {
+        window_options_with_state(WindowBounds::Windowed(bounds), size(px(900.0), px(620.0)))
+    };
+    let _ = cx.open_window(window_options, move |window, cx| {
+        if owns_main_window_state {
             window.on_window_should_close(cx, |window, _cx| {
                 persist_main_window_state(window);
                 true
             });
-            cx.new(|cx| {
-                WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx)
-            })
-        },
-    );
+        }
+        cx.new(|cx| WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx))
+    });
     cx.activate(true);
 }
 
@@ -413,8 +491,10 @@ pub(crate) fn resolve_workspace_presentation(init: &mut WorkspaceInit, settings:
         // product defaults instead of inheriting the previously opened vault through app-global
         // fallback settings. Managed external/system workspaces differ only in the default shell:
         // their sidebar starts hidden, while a normal vault starts visible.
-        let mut presentation = VaultPresentationSettings::default();
-        presentation.sidebar_visible = !managed_external;
+        let presentation = VaultPresentationSettings {
+            sidebar_visible: !managed_external,
+            ..VaultPresentationSettings::default()
+        };
         init.metadata.presentation = Some(presentation);
         if let Err(error) = save_metadata(&init.root.native, &init.metadata) {
             tracing::warn!(%error, "failed to initialize vault presentation metadata");
@@ -426,15 +506,29 @@ pub(crate) fn resolve_workspace_presentation(init: &mut WorkspaceInit, settings:
 }
 
 fn open_landing_with_error(settings: AppSettings, diagnostics: bool, error: String, cx: &mut App) {
+    open_landing_with_error_role(settings, diagnostics, error, true, cx);
+}
+
+fn open_landing_with_error_role(
+    settings: AppSettings,
+    diagnostics: bool,
+    error: String,
+    owns_main_window_state: bool,
+    cx: &mut App,
+) {
     let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
-    let _ = cx.open_window(
-        main_window_options(bounds, size(px(900.0), px(580.0))),
-        move |window, cx| {
+    let window_options = if owns_main_window_state {
+        main_window_options(bounds, size(px(900.0), px(580.0)))
+    } else {
+        window_options_with_state(WindowBounds::Windowed(bounds), size(px(900.0), px(580.0)))
+    };
+    let _ = cx.open_window(window_options, move |window, cx| {
+        if owns_main_window_state {
             window.on_window_should_close(cx, |window, _cx| {
                 persist_main_window_state(window);
                 true
             });
-            cx.new(|_| LandingWindow::with_error(settings, diagnostics, error, window))
-        },
-    );
+        }
+        cx.new(|_| LandingWindow::with_error(settings, diagnostics, error, window))
+    });
 }
