@@ -3517,10 +3517,28 @@ impl EditorSurface {
 
 struct TreeProjectionCache {
     tree_version: u64,
+    tree_nodes: Arc<[inkvault_core::vault::VaultNode]>,
     sort_mode: TreeSortMode,
     expanded_epoch: u64,
     manual_epoch: u64,
     rows: Arc<[VisibleTreeRow]>,
+}
+
+fn tree_projection_cache_matches(
+    cache: &TreeProjectionCache,
+    tree: &VaultTreeSnapshot,
+    sort_mode: TreeSortMode,
+    expanded_epoch: u64,
+    manual_epoch: u64,
+) -> bool {
+    cache.tree_version == tree.version
+        // Reconcile producers keep independent version counters. A local rename and the watcher
+        // echo can therefore publish different snapshots with the same numeric version. Snapshot
+        // identity prevents row closures from retaining FileIds owned by the older snapshot.
+        && Arc::ptr_eq(&cache.tree_nodes, &tree.nodes)
+        && cache.sort_mode == sort_mode
+        && cache.expanded_epoch == expanded_epoch
+        && cache.manual_epoch == manual_epoch
 }
 
 pub struct WorkspaceWindow {
@@ -4385,6 +4403,11 @@ impl WorkspaceWindow {
                 self.vault.replace_tree(tree);
                 self.reconcile_manual_created_paths(&deltas);
                 self.refresh_external_quick_open_items();
+                match self.search.mode {
+                    SearchMode::Spotlight => self.refresh_spotlight_fast(),
+                    SearchMode::Global => self.refresh_global_search_fast(),
+                    SearchMode::None => {}
+                }
                 self.mark_session_dirty();
                 self.schedule_git_status_refresh();
             }
@@ -6477,7 +6500,9 @@ impl WorkspaceWindow {
         }
         self.invalidate_search_dispatch();
         self.search.selected = 0;
+        self.search.global_results.clear();
         self.search.changed_at = Some(Instant::now());
+        self.refresh_global_search_fast();
     }
 
     fn spotlight_accepts_platform_input(&self) -> bool {
@@ -6764,7 +6789,11 @@ impl WorkspaceWindow {
     fn current_search_len(&self) -> usize {
         match self.search.mode {
             SearchMode::Spotlight => self.search.spotlight_len(),
-            SearchMode::Global => self.search.global_results.len(),
+            SearchMode::Global => self
+                .search
+                .global_paths
+                .len()
+                .saturating_add(self.search.global_results.len()),
             SearchMode::None => 0,
         }
     }
@@ -6801,8 +6830,13 @@ impl WorkspaceWindow {
         self.search.forced_raw = true;
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
-        if self.search.mode == SearchMode::Spotlight {
-            self.refresh_spotlight_fast();
+        match self.search.mode {
+            SearchMode::Spotlight => self.refresh_spotlight_fast(),
+            SearchMode::Global => {
+                self.search.global_results.clear();
+                self.refresh_global_search_fast();
+            }
+            SearchMode::None => {}
         }
     }
 
@@ -6812,8 +6846,31 @@ impl WorkspaceWindow {
         self.search.reset_spotlight_input_caret_to_end();
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
-        if self.search.mode == SearchMode::Spotlight {
-            self.refresh_spotlight_fast();
+        match self.search.mode {
+            SearchMode::Spotlight => self.refresh_spotlight_fast(),
+            SearchMode::Global => {
+                self.search.global_results.clear();
+                self.refresh_global_search_fast();
+            }
+            SearchMode::None => {}
+        }
+    }
+
+    fn toggle_loose_search(&mut self) {
+        self.search.loose_search = !self.search.loose_search;
+        self.invalidate_search_dispatch();
+        self.search.selected = 0;
+        self.search.changed_at = Some(Instant::now());
+        match self.search.mode {
+            SearchMode::Spotlight => {
+                self.search.spotlight_content.clear();
+                self.refresh_spotlight_fast();
+            }
+            SearchMode::Global => {
+                self.search.global_results.clear();
+                self.refresh_global_search_fast();
+            }
+            SearchMode::None => {}
         }
     }
 
@@ -7017,6 +7074,7 @@ impl WorkspaceWindow {
             .quick_open
             .query(&query, MAX_VISIBLE_RESULTS.saturating_mul(2));
         if paths.is_empty()
+            && self.search.loose_search
             && !self.search.forced_raw
             && let Some(remapped) = keyboard_layout_alternative(&query)
         {
@@ -7049,6 +7107,43 @@ impl WorkspaceWindow {
         self.search.spotlight_paths = ranked_paths
             .into_iter()
             .map(|(_, _, item)| item)
+            .take(12)
+            .collect();
+    }
+
+    fn refresh_global_search_fast(&mut self) {
+        if self.search.mode != SearchMode::Global {
+            return;
+        }
+        let query = self.search.query.trim();
+        if query.is_empty() {
+            self.search.global_paths.clear();
+            self.search.spotlight_navigation_layout = None;
+            return;
+        }
+
+        self.search.spotlight_navigation_layout = None;
+        let mut paths = self
+            .vault
+            .quick_open
+            .query(query, MAX_VISIBLE_RESULTS.saturating_mul(2));
+        if paths.is_empty()
+            && self.search.loose_search
+            && !self.search.forced_raw
+            && let Some(remapped) = keyboard_layout_alternative(query)
+        {
+            let remapped_paths = self
+                .vault
+                .quick_open
+                .query(&remapped, MAX_VISIBLE_RESULTS.saturating_mul(2));
+            if !remapped_paths.is_empty() {
+                paths = remapped_paths;
+                self.search.spotlight_navigation_layout = Some(remapped);
+            }
+        }
+        self.search.global_paths = paths
+            .into_iter()
+            .filter(|item| item.kind == PathItemKind::Markdown)
             .take(12)
             .collect();
     }
@@ -7206,11 +7301,25 @@ impl WorkspaceWindow {
                 }
             }
             SearchMode::Global => {
-                let hit = self
+                if let Some(path) = self.search.global_paths.get(self.search.selected).cloned() {
+                    self.search.pending_jump = None;
+                    if self
+                        .vault
+                        .session
+                        .touch_spotlight_query(&self.search.query, unix_now_ms())
+                    {
+                        self.mark_session_dirty();
+                    }
+                    self.navigate_to_file(path.file_id, NavigationDisposition::CurrentTab);
+                    self.search.input_focused = false;
+                    return;
+                }
+
+                let hit_index = self
                     .search
-                    .global_results
-                    .get(self.search.selected)
-                    .cloned();
+                    .selected
+                    .saturating_sub(self.search.global_paths.len());
+                let hit = self.search.global_results.get(hit_index).cloned();
                 let Some(hit) = hit else {
                     self.search.pending_jump = None;
                     return;
@@ -7329,10 +7438,11 @@ impl WorkspaceWindow {
         let Some(changed_at) = self.search.changed_at else {
             return false;
         };
+        let forced_raw = self.search.forced_raw || !self.search.loose_search;
         if changed_at.elapsed() < delay
             || (self.search.query == self.search.last_dispatched_query
                 && scope == self.search.last_dispatched_scope
-                && self.search.forced_raw == self.search.last_dispatched_forced_raw)
+                && forced_raw == self.search.last_dispatched_forced_raw)
         {
             return false;
         }
@@ -7343,12 +7453,12 @@ impl WorkspaceWindow {
             generation: self.search.generation,
             user_query: self.search.query.clone(),
             scope: scope.clone(),
-            forced_raw: self.search.forced_raw,
+            forced_raw,
         };
         if self.search_worker.requests.try_send(request).is_ok() {
             self.search.last_dispatched_query = self.search.query.clone();
             self.search.last_dispatched_scope = scope;
-            self.search.last_dispatched_forced_raw = self.search.forced_raw;
+            self.search.last_dispatched_forced_raw = forced_raw;
             return true;
         }
         false
@@ -7363,7 +7473,51 @@ impl WorkspaceWindow {
             } if generation == self.search.generation => {
                 self.search.interpretation = Some(interpretation);
                 match self.search.mode {
-                    SearchMode::Global => self.search.global_results = hits,
+                    SearchMode::Global => {
+                        let selected_path = if self.search.selected < self.search.global_paths.len()
+                        {
+                            self.search
+                                .global_paths
+                                .get(self.search.selected)
+                                .map(|item| item.relative_path.0.to_string())
+                        } else {
+                            self.search
+                                .global_results
+                                .get(
+                                    self.search
+                                        .selected
+                                        .saturating_sub(self.search.global_paths.len()),
+                                )
+                                .map(|hit| hit.relative_path.clone())
+                        };
+                        let authoritative_paths = hits
+                            .iter()
+                            .map(|hit| hit.relative_path.as_str())
+                            .collect::<HashSet<_>>();
+                        self.search.global_paths.retain(|item| {
+                            !authoritative_paths.contains(item.relative_path.0.as_str())
+                        });
+                        self.search.global_results = hits;
+                        if let Some(selected_path) = selected_path {
+                            if let Some(index) = self.search.global_paths.iter().position(|item| {
+                                item.relative_path.0.as_str() == selected_path.as_str()
+                            }) {
+                                self.search.selected = index;
+                            } else if let Some(index) =
+                                self.search.global_results.iter().position(|hit| {
+                                    hit.relative_path.as_str() == selected_path.as_str()
+                                })
+                            {
+                                self.search.selected =
+                                    self.search.global_paths.len().saturating_add(index);
+                            } else {
+                                self.search.selected = self
+                                    .search
+                                    .selected
+                                    .min(self.current_search_len().saturating_sub(1));
+                            }
+                        }
+                    }
                     SearchMode::Spotlight => {
                         let selected_key = self.search.spotlight_key_at(self.search.selected);
                         self.search.spotlight_content = hits;
@@ -7380,8 +7534,10 @@ impl WorkspaceWindow {
                 generation,
                 message,
             } if generation == self.search.generation => {
-                if self.search.mode == SearchMode::Spotlight {
-                    self.search.spotlight_content.clear();
+                match self.search.mode {
+                    SearchMode::Spotlight => self.search.spotlight_content.clear(),
+                    SearchMode::Global => self.search.global_results.clear(),
+                    SearchMode::None => {}
                 }
                 self.app.status_message = Some(message);
             }
@@ -10284,7 +10440,9 @@ impl WorkspaceWindow {
         self.search.mode = SearchMode::Global;
         self.search.input_focused = true;
         self.search.selected = 0;
+        self.search.global_results.clear();
         self.search.changed_at = Some(Instant::now());
+        self.refresh_global_search_fast();
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -11556,10 +11714,13 @@ impl WorkspaceWindow {
         let expanded_epoch = self.tree_expanded_epoch;
         let manual_epoch = self.tree_manual_epoch;
         let cache_matches = self.tree_projection_cache.as_ref().is_some_and(|cache| {
-            cache.tree_version == tree_version
-                && cache.sort_mode == sort_mode
-                && cache.expanded_epoch == expanded_epoch
-                && cache.manual_epoch == manual_epoch
+            tree_projection_cache_matches(
+                cache,
+                &self.vault.tree,
+                sort_mode,
+                expanded_epoch,
+                manual_epoch,
+            )
         });
         if !cache_matches {
             let rows: Arc<[VisibleTreeRow]> = visible_rows_with_manual_order(
@@ -11572,6 +11733,7 @@ impl WorkspaceWindow {
             self.sync_tree_list_rows(&rows);
             self.tree_projection_cache = Some(TreeProjectionCache {
                 tree_version,
+                tree_nodes: self.vault.tree.nodes.clone(),
                 sort_mode,
                 expanded_epoch,
                 manual_epoch,
@@ -12405,7 +12567,10 @@ impl WorkspaceWindow {
     }
 
     fn render_search_correction_strip(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if self.search.query.trim().is_empty() || self.search.forced_raw {
+        if self.search.query.trim().is_empty()
+            || self.search.forced_raw
+            || !self.search.loose_search
+        {
             return None;
         }
         let mut action_suggestion = None;
@@ -12492,8 +12657,57 @@ impl WorkspaceWindow {
             .id("global-search-scroll")
             .flex_1()
             .overflow_y_scroll();
-        for (index, hit) in self.search.global_results.iter().enumerate() {
+        for (index, item) in self.search.global_paths.iter().enumerate() {
             let selected = index == self.search.selected;
+            let detail = self.display_path_item_detail(item);
+            let mut row = div()
+                .id(SharedString::from(format!("search-fast-{index}")))
+                .h(rems(SEARCH_RESULT_HEIGHT / 16.0))
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .child(
+                    div()
+                        .h(rems(20.0 / 16.0))
+                        .min_w(rems(0.0 / 16.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(ui_text_px(&self.app.settings, 13.5))
+                        .text_color(TEXT)
+                        .child(self.display_name_for_path(&item.relative_path, &item.file_name)),
+                )
+                .child(
+                    div()
+                        .h(rems(20.0 / 16.0))
+                        .min_w(rems(0.0 / 16.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(ui_text_px(&self.app.settings, 12.0))
+                        .text_color(TEXT_MUTED)
+                        .child(detail),
+                );
+            if selected {
+                row = row.bg(BG_SELECTED);
+            }
+            let file_id = item.file_id;
+            row = row.on_click(cx.listener(move |this, _, _, cx| {
+                this.search.pending_jump = None;
+                this.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                this.search.input_focused = false;
+                cx.notify();
+            }));
+            results = results.child(row);
+        }
+        let fast_count = self.search.global_paths.len();
+        for (index, hit) in self.search.global_results.iter().enumerate() {
+            let row_index = fast_count.saturating_add(index);
+            let selected = row_index == self.search.selected;
             let snippet_text = single_line_snippet(&hit.snippet);
             let highlights = snippet_highlights(&snippet_text, &hit.terms)
                 .into_iter()
@@ -12510,7 +12724,7 @@ impl WorkspaceWindow {
                 .collect::<Vec<_>>();
             let snippet = StyledText::new(snippet_text).with_highlights(highlights);
             let mut row = div()
-                .id(SharedString::from(format!("search-{index}")))
+                .id(SharedString::from(format!("search-{row_index}")))
                 .h(rems(SEARCH_RESULT_HEIGHT / 16.0))
                 .px_3()
                 .py_1()
@@ -12632,6 +12846,31 @@ impl WorkspaceWindow {
                                     " "
                                 }
                             )),
+                    )
+                    .child(
+                        div()
+                            .id("global-search-loose-toggle")
+                            .flex_none()
+                            .h(rems(28.0 / 16.0))
+                            .px_2()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(ui_text_px(&self.app.settings, 10.5))
+                            .text_color(if self.search.loose_search {
+                                TEXT
+                            } else {
+                                TEXT_MUTED
+                            })
+                            .when(self.search.loose_search, |control| control.bg(BG_SELECTED))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_loose_search();
+                                cx.notify();
+                            }))
+                            .child("Loose"),
                     ),
             )
             .when_some(self.render_search_correction_strip(cx), |root, strip| {
@@ -14512,6 +14751,35 @@ impl WorkspaceWindow {
                                         .bottom(rems(0.0 / 16.0))
                                         .left(rems(0.0 / 16.0)),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .id("spotlight-loose-toggle")
+                                    .flex_none()
+                                    .h(rems(28.0 / 16.0))
+                                    .px_2()
+                                    .rounded_sm()
+                                    .bg(if self.search.loose_search {
+                                        BG_SELECTED
+                                    } else {
+                                        BG_TAB
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .text_size(ui_text_px(&self.app.settings, 10.0))
+                                    .text_color(if self.search.loose_search {
+                                        TEXT
+                                    } else {
+                                        TEXT_MUTED
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_loose_search();
+                                        cx.notify();
+                                    }))
+                                    .child("Loose"),
                             ),
                     )
                     .child(results)
@@ -16792,6 +17060,7 @@ impl WorkspaceWindow {
                 div()
                     .w(rems(590.0 / 16.0))
                     .max_w(rems(590.0 / 16.0))
+                    .max_h(rems(520.0 / 16.0))
                     .p_5()
                     .rounded_xl()
                     .bg(BG_TAB)
@@ -16803,31 +17072,44 @@ impl WorkspaceWindow {
                     .gap_3()
                     .child(
                         div()
+                            .flex_none()
                             .text_size(ui_text_px(&self.app.settings, 16.0))
                             .text_color(TEXT)
                             .child("This file has Git history"),
                     )
                     .child(
                         div()
-                            .text_size(ui_text_px(&self.app.settings, 12.0))
-                            .line_height(ui_text_px(&self.app.settings, 18.0))
-                            .text_color(TEXT_MUTED)
+                            .id("git-rename-history-scroll")
+                            .max_h(rems(260.0 / 16.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
                             .child(
-                                "A plain filesystem rename can make the existing history harder to follow. InkVault can perform the move through Git and create a rename commit, or rename only on disk without touching Git.",
+                                div()
+                                    .text_size(ui_text_px(&self.app.settings, 12.0))
+                                    .line_height(ui_text_px(&self.app.settings, 18.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(
+                                        "A plain filesystem rename can make the existing history harder to follow. InkVault can perform the move through Git and create a rename commit, or rename only on disk without touching Git.",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(BG_SELECTED)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(ui_text_px(&self.app.settings, 11.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(format!("{from}  →  {to}")),
                             ),
                     )
                     .child(
                         div()
-                            .p_2()
-                            .rounded_md()
-                            .bg(BG_SELECTED)
-                            .text_size(ui_text_px(&self.app.settings, 11.0))
-                            .text_color(TEXT_MUTED)
-                            .child(format!("{from}  →  {to}")),
-                    )
-                    .child(
-                        div()
                             .mt_2()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .justify_end()
@@ -19838,6 +20120,51 @@ mod iteration27_rename_tests {
             &deltas,
             &from,
             &VaultRelativePath("other.md".into())
+        ));
+    }
+
+    #[test]
+    fn same_numeric_tree_version_does_not_reuse_projection_for_a_new_snapshot() {
+        let old_nodes = Arc::from([inkvault_core::vault::VaultNode {
+            id: FileId(7),
+            parent: None,
+            name: "old.md".into(),
+            relative_path: VaultRelativePath("old.md".into()),
+            kind: VaultNodeKind::Markdown,
+            flags: inkvault_core::vault::VaultNodeFlags::None,
+            modified: None,
+            size: 1,
+        }]);
+        let new_nodes = Arc::from([inkvault_core::vault::VaultNode {
+            id: FileId(8),
+            parent: None,
+            name: "new.md".into(),
+            relative_path: VaultRelativePath("new.md".into()),
+            kind: VaultNodeKind::Markdown,
+            flags: inkvault_core::vault::VaultNodeFlags::None,
+            modified: None,
+            size: 1,
+        }]);
+        let cache = TreeProjectionCache {
+            tree_version: 42,
+            tree_nodes: old_nodes,
+            sort_mode: TreeSortMode::NameAscending,
+            expanded_epoch: 0,
+            manual_epoch: 0,
+            rows: Arc::from([]),
+        };
+        let tree = VaultTreeSnapshot {
+            version: 42,
+            nodes: new_nodes,
+            root_children: Arc::from([FileId(8)]),
+            unsupported: Arc::from([]),
+        };
+        assert!(!tree_projection_cache_matches(
+            &cache,
+            &tree,
+            TreeSortMode::NameAscending,
+            0,
+            0
         ));
     }
 }

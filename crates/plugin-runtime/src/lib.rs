@@ -88,6 +88,8 @@ pub enum RuntimeError {
     ComponentLoad(String),
     #[error("component could not be linked or instantiated: {0}")]
     Instantiate(String),
+    #[error("plugin execution queue is busy: {0}")]
+    Busy(String),
     #[error("plugin execution exhausted its compute budget")]
     TimedOut,
     #[error("plugin execution exceeded its memory budget")]
@@ -124,6 +126,23 @@ struct CachedComponent {
     len: u64,
 }
 
+#[derive(Clone)]
+pub struct PluginRuntimeFactory {
+    engine: Engine,
+}
+
+impl PluginRuntimeFactory {
+    pub fn new(engine_kind: RuntimeEngine) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            engine: PluginRuntime::engine_for(engine_kind)?,
+        })
+    }
+
+    pub fn create(&self) -> Result<PluginRuntime, RuntimeError> {
+        PluginRuntime::from_engine(self.engine.clone())
+    }
+}
+
 pub struct PluginRuntime {
     engine: Engine,
     linker: Linker<HostState>,
@@ -134,6 +153,12 @@ pub struct PluginRuntime {
 
 impl PluginRuntime {
     pub fn new(engine_kind: RuntimeEngine) -> Result<Self, RuntimeError> {
+        Self::from_engine(Self::engine_for(engine_kind)?)
+    }
+
+    /// Builds the immutable Wasmtime engine separately from a runtime lane so several plugin
+    /// lanes can share compiled-engine configuration without sharing mutable guest state.
+    pub fn engine_for(engine_kind: RuntimeEngine) -> Result<Engine, RuntimeError> {
         let mut config = Config::new();
         config.consume_fuel(true);
         if engine_kind == RuntimeEngine::Pulley {
@@ -146,8 +171,10 @@ impl PluginRuntime {
                 .target(pulley_target)
                 .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
         }
-        let engine =
-            Engine::new(&config).map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+        Engine::new(&config).map_err(|error| RuntimeError::Configuration(error.to_string()))
+    }
+
+    pub fn from_engine(engine: Engine) -> Result<Self, RuntimeError> {
         let mut linker = Linker::<HostState>::new(&engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
             .map_err(|error| RuntimeError::Configuration(error.to_string()))?;

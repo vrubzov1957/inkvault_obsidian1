@@ -20,6 +20,10 @@ pub struct CorrectionTerm {
     pub text: String,
     pub document_frequency: u32,
     pub privileged: bool,
+    /// Whether this corpus term is allowed to participate in typo candidate generation.
+    /// Exact evidence is intentionally broader so rare body terms can still prove a
+    /// deterministic keyboard-layout remap without making typo correction noisy.
+    pub typo_candidate: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,6 +49,7 @@ impl CorrectionSnapshot {
             if left.text == right.text {
                 left.document_frequency = left.document_frequency.max(right.document_frequency);
                 left.privileged |= right.privileged;
+                left.typo_candidate |= right.typo_candidate;
                 true
             } else {
                 false
@@ -59,6 +64,9 @@ impl CorrectionSnapshot {
         let mut postings = 0usize;
         let mut typo_enabled = true;
         'terms: for (index, term) in terms.iter().enumerate() {
+            if !term.typo_candidate {
+                continue;
+            }
             for deleted in delete_variants(&term.text, MAX_DELETE_DISTANCE) {
                 if deletes.len() >= max_delete_keys && !deletes.contains_key(&deleted) {
                     typo_enabled = false;
@@ -137,6 +145,7 @@ impl CorrectionSnapshot {
         let mut ranked = candidates
             .into_iter()
             .filter_map(|index| self.terms.get(index))
+            .filter(|candidate| candidate.typo_candidate)
             .filter_map(|candidate| {
                 let distance = damerau_levenshtein(&token, &candidate.text);
                 (distance <= max_distance).then_some((distance, candidate))
@@ -233,11 +242,13 @@ mod tests {
                 text: "architecture".into(),
                 document_frequency: 2,
                 privileged: true,
+                typo_candidate: true,
             },
             CorrectionTerm {
                 text: "architectures".into(),
                 document_frequency: 20,
                 privileged: false,
+                typo_candidate: true,
             },
         ])
         .expect("snapshot");
@@ -256,6 +267,7 @@ mod tests {
                 text: "перевод".into(),
                 document_frequency: 8,
                 privileged: true,
+                typo_candidate: true,
             }],
             0,
             0,
@@ -264,5 +276,17 @@ mod tests {
         assert!(snapshot.evidence("перевод").is_some());
         assert!(!snapshot.stats().typo_enabled);
         assert!(snapshot.best_candidate("переводд", 1).is_none());
+    }
+    #[test]
+    fn evidence_only_term_never_becomes_a_typo_candidate() {
+        let snapshot = CorrectionSnapshot::build(vec![CorrectionTerm {
+            text: "порт".into(),
+            document_frequency: 1,
+            privileged: false,
+            typo_candidate: false,
+        }])
+        .expect("evidence-only snapshot");
+        assert!(snapshot.evidence("порт").is_some());
+        assert!(snapshot.best_candidate("порь", 1).is_none());
     }
 }

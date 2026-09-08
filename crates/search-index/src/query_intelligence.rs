@@ -81,9 +81,9 @@ pub fn plan(raw_query: &str, forced_raw: bool, snapshot: Option<&CorrectionSnaps
         .iter()
         .filter(|token| snapshot.evidence(token).is_some())
         .count();
-    let candidate_index = if raw_tokens.len() == 1 && eligible.len() == 1 {
-        Some(eligible[0].0)
-    } else if eligible.len() == 1 && strong_other_tokens + 1 == raw_tokens.len() {
+    let candidate_index = if eligible.len() == 1
+        && (raw_tokens.len() == 1 || strong_other_tokens + 1 == raw_tokens.len())
+    {
         Some(eligible[0].0)
     } else {
         None
@@ -252,11 +252,13 @@ mod tests {
                 text: "перевод".into(),
                 document_frequency: 8,
                 privileged: true,
+                typo_candidate: true,
             },
             CorrectionTerm {
                 text: "architecture".into(),
                 document_frequency: 5,
                 privileged: true,
+                typo_candidate: true,
             },
         ])
         .expect("snapshot");
@@ -281,5 +283,24 @@ mod tests {
         assert_eq!(forced.interpretation.effective_query, "archtecture");
         assert!(forced.interpretation.suggestion.is_none());
         assert!(forced.typo_fallback_query.is_none());
+    }
+    #[test]
+    fn rare_body_term_can_prove_keyboard_layout_without_becoming_typo_noise() {
+        use crate::correction::{CorrectionSnapshot, CorrectionTerm};
+
+        let snapshot = CorrectionSnapshot::build(vec![CorrectionTerm {
+            text: "порт".into(),
+            document_frequency: 1,
+            privileged: false,
+            typo_candidate: false,
+        }])
+        .expect("snapshot");
+        let layout = plan("gjhn", false, Some(&snapshot));
+        assert_eq!(layout.interpretation.effective_query, "порт");
+        assert_eq!(
+            layout.interpretation.kind,
+            QueryInterpretationKind::LayoutCorrection
+        );
+        assert!(snapshot.best_candidate("порь", 1).is_none());
     }
 }

@@ -47,7 +47,11 @@ pub fn parse_history(bytes: &[u8]) -> Result<Vec<GitHistoryEntry>, String> {
         let mut binary = false;
         let mut historical_path = String::new();
         while let Some(field) = fields.next() {
-            let field = trim_ascii_whitespace(field);
+            // `--numstat -z` prefixes the first stats record with a newline after the
+            // pretty-format header. Preserve trailing tabs: an empty path after the
+            // second tab is how Git marks rename/copy records whose paths follow in
+            // separate NUL-delimited fields.
+            let field = trim_numstat_record_prefix(field);
             if field.is_empty() {
                 continue;
             }
@@ -110,6 +114,13 @@ pub fn parse_history(bytes: &[u8]) -> Result<Vec<GitHistoryEntry>, String> {
     Ok(entries)
 }
 
+fn trim_numstat_record_prefix(mut bytes: &[u8]) -> &[u8] {
+    while matches!(bytes.first(), Some(b'\r' | b'\n')) {
+        bytes = &bytes[1..];
+    }
+    bytes
+}
+
 fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
     while bytes.first().is_some_and(u8::is_ascii_whitespace) {
         bytes = &bytes[1..];
@@ -157,5 +168,11 @@ mod tests {
         let entries = parse_history(bytes).expect("history parses");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].historical_path, "new.md");
+    }
+
+    #[test]
+    fn history_parser_preserves_zero_length_numstat_path_marker() {
+        let field = trim_numstat_record_prefix(b"\n0\t0\t");
+        assert_eq!(field, b"0\t0\t");
     }
 }

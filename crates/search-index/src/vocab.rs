@@ -31,6 +31,9 @@ pub fn build_correction_snapshot(path: &Path) -> Result<CorrectionSnapshot, Stri
             continue;
         }
         let privileged = matches!(column.as_str(), "file_name" | "title" | "rel_path");
+        // Keep the in-memory correction vocabulary bounded. Rare body-only terms are recovered
+        // for keyboard-layout mistakes by the retrieval-aware FTS fallback in the reader, while
+        // privileged filename/title/path terms remain useful even at frequency one.
         if !privileged && document_frequency < 2 {
             continue;
         }
@@ -45,6 +48,7 @@ pub fn build_correction_snapshot(path: &Path) -> Result<CorrectionSnapshot, Stri
                 text,
                 document_frequency,
                 privileged,
+                typo_candidate: privileged || document_frequency >= 2,
             })
             .collect(),
     )

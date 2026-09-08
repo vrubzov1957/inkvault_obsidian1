@@ -1,0 +1,231 @@
+// PREVIEW CONTRACT — not yet accepted by the installed-plugin manifest gate.
+// It records the P2A Automation surface implemented on the host side in iteration 28. The
+// production `inkvault:automation@0.1` promise remains gated on live host-call cancellation and
+// lifecycle conformance; do not persist file/document ids returned by this interface.
+package inkvault:automation@0.1.0;
+
+interface types {
+    type file-ref = u64;
+    type document-ref = u64;
+
+    record source-range {
+        start-byte: u64,
+        end-byte: u64,
+    }
+
+    record open-document-version {
+        document: document-ref,
+        revision: u64,
+    }
+
+    record closed-file-version {
+        fingerprint: string,
+    }
+
+    variant source-version {
+        open-document(open-document-version),
+        closed-file(closed-file-version),
+    }
+
+    record text-snapshot {
+        file: file-ref,
+        relative-path: string,
+        version: source-version,
+        source: string,
+    }
+
+    record text-edit {
+        range: source-range,
+        replacement: string,
+    }
+
+    record document-context {
+        document: document-ref,
+        file: file-ref,
+        revision: u64,
+        selection: source-range,
+        writable: bool,
+    }
+
+    variant automation-error {
+        not-found,
+        stale,
+        invalid-argument(string),
+        policy(string),
+        unsupported(string),
+        busy(string),
+        cancelled,
+        internal(string),
+    }
+
+    enum command-context {
+        global,
+        document,
+    }
+
+    variant command-predicate {
+        active-document,
+        selection-nonempty,
+        writable-document,
+        markdown-file,
+        capability-available(string),
+    }
+
+    record dynamic-command {
+        stable-local-id: string,
+        title: string,
+        context: command-context,
+        predicates: list<command-predicate>,
+    }
+}
+
+interface commands {
+    use types.{dynamic-command, automation-error};
+    replace-dynamic-commands: func(commands: list<dynamic-command>) -> result<bool, automation-error>;
+}
+
+interface storage {
+    use types.{automation-error};
+    load-json: func() -> result<option<string>, automation-error>;
+    save-json: func(value: string) -> result<bool, automation-error>;
+    clear: func() -> result<bool, automation-error>;
+}
+
+interface vault {
+    use types.{file-ref, text-snapshot, automation-error};
+
+    record file-entry {
+        file: file-ref,
+        relative-path: string,
+        kind: string,
+    }
+
+    record file-page {
+        items: list<file-entry>,
+        next-cursor: option<string>,
+    }
+
+    list: func(cursor: option<string>, limit: u32) -> result<file-page, automation-error>;
+    resolve-path: func(relative-path: string) -> result<option<file-ref>, automation-error>;
+    read-text: func(file: file-ref) -> result<text-snapshot, automation-error>;
+    create-note: func(relative-path: string, initial-text: string) -> result<file-ref, automation-error>;
+    create-folder: func(relative-path: string) -> result<file-ref, automation-error>;
+    rename: func(file: file-ref, new-relative-path: string) -> result<bool, automation-error>;
+    trash: func(file: file-ref) -> result<bool, automation-error>;
+}
+
+interface document {
+    use types.{document-context, document-ref, text-edit, automation-error};
+    active-context: func() -> result<option<document-context>, automation-error>;
+    commit-edits: func(document: document-ref, expected-revision: u64, edits: list<text-edit>) -> result<bool, automation-error>;
+}
+
+interface metadata {
+    use types.{file-ref, source-version, source-range, automation-error};
+
+    record heading {
+        level: u8,
+        text: string,
+        range: source-range,
+    }
+
+    record link {
+        target: string,
+        display: option<string>,
+        range: source-range,
+    }
+
+    record task {
+        checked: bool,
+        text: string,
+        range: source-range,
+    }
+
+    record metadata-snapshot {
+        file: file-ref,
+        version: source-version,
+        metadata-generation: u64,
+        frontmatter-json: option<string>,
+        tags: list<string>,
+        headings: list<heading>,
+        links: list<link>,
+        tasks: list<task>,
+    }
+
+    get: func(file: file-ref) -> result<metadata-snapshot, automation-error>;
+}
+
+interface workspace {
+    use types.{file-ref, source-range, automation-error};
+    active-file: func() -> result<option<file-ref>, automation-error>;
+    open-file: func(file: file-ref, range: option<source-range>) -> result<bool, automation-error>;
+    reveal-file: func(file: file-ref) -> result<bool, automation-error>;
+    layout-ready: func() -> bool;
+}
+
+interface events {
+    use types.{file-ref, source-version};
+
+    variant event-origin {
+        user,
+        external,
+        system,
+        plugin(string),
+    }
+
+    enum event-kind {
+        vault-ready,
+        file-created,
+        file-renamed,
+        file-deleted,
+        file-changed,
+        metadata-changed,
+        active-file-changed,
+        document-saved,
+        resync-required,
+    }
+
+    record plugin-event {
+        event-generation: u64,
+        kind: event-kind,
+        file: option<file-ref>,
+        version: option<source-version>,
+        origin: event-origin,
+        coalesced: bool,
+    }
+
+    next-event: func() -> option<plugin-event>;
+}
+
+interface ui {
+    use types.{automation-error};
+
+    record choice-item {
+        stable-id: string,
+        label: string,
+        detail: option<string>,
+    }
+
+    notice: func(message: string) -> result<bool, automation-error>;
+    confirm: func(title: string, message: string) -> result<bool, automation-error>;
+    prompt-text: func(title: string, message: string, initial: string) -> result<option<string>, automation-error>;
+    choose: func(title: string, items: list<choice-item>) -> result<option<string>, automation-error>;
+    progress: func(title: string, completed: u64, total: option<u64>) -> result<bool, automation-error>;
+}
+
+interface automation {
+    use types.{automation-error};
+    run-command: func(command-id: string) -> result<bool, automation-error>;
+}
+
+world automation-plugin {
+    import commands;
+    import storage;
+    import vault;
+    import document;
+    import metadata;
+    import workspace;
+    import events;
+    import ui;
+    export automation;
+}

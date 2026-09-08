@@ -36,6 +36,10 @@ pub struct SearchState {
     pub spotlight_recent_files: Vec<PathItem>,
     pub spotlight_recent_queries: Vec<String>,
     pub spotlight_scope: Option<SpotlightScope>,
+    /// Immediate navigation-first tranche for the persistent search panel. FTS remains the
+    /// content authority and arrives asynchronously; these rows are derived from the existing
+    /// Nucleo quick-open catalog so every keystroke changes the visible list immediately.
+    pub global_paths: Vec<PathItem>,
     pub global_results: Vec<SearchHit>,
     pub selected: usize,
     pub generation: QueryGeneration,
@@ -44,6 +48,9 @@ pub struct SearchState {
     pub last_dispatched_scope: Option<SearchScope>,
     pub last_dispatched_forced_raw: bool,
     pub forced_raw: bool,
+    /// Enables keyboard-layout and typo intelligence. When false, both navigation and FTS use
+    /// the literal query exactly as typed. This preference is session-local by design.
+    pub loose_search: bool,
     pub interpretation: Option<QueryInterpretation>,
     pub spotlight_navigation_layout: Option<String>,
     pub indexing: Option<(usize, usize)>,
@@ -173,6 +180,7 @@ impl Default for SearchState {
             spotlight_recent_files: Vec::new(),
             spotlight_recent_queries: Vec::new(),
             spotlight_scope: None,
+            global_paths: Vec::new(),
             global_results: Vec::new(),
             selected: 0,
             generation: QueryGeneration(0),
@@ -181,6 +189,7 @@ impl Default for SearchState {
             last_dispatched_scope: None,
             last_dispatched_forced_raw: false,
             forced_raw: false,
+            loose_search: true,
             interpretation: None,
             spotlight_navigation_layout: None,
             indexing: None,

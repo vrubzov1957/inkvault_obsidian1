@@ -3960,6 +3960,22 @@ These changes preserve filesystem/document identity authority, app-without-SQL l
 
 ---
 
+## 35.8. Iteration 28 rename-cache, progressive-search and staged Automation amendment
+
+Iteration 28 records three narrow corrections plus one explicitly staged plugin-platform extension. ADR-0016 and ADR-0017 are authoritative where this amendment refines earlier wording.
+
+- `VaultTreeSnapshot::version` is not a globally unique snapshot identity because local-operation reconciliation and filesystem-watcher reconciliation own independent producers/counters. Any UI cache whose rows/closures capture scan-local `FileId` values must therefore validate the actual snapshot node backing in addition to the numeric version. A same-version/different-snapshot publication must rebuild projected tree rows. Durable/session identity remains path-based as already required; this does not make `FileId` persistable.
+- Git `--numstat -z` parsing must preserve the trailing tab of an empty path field for rename/copy records. Trimming record-ending whitespace before detecting the empty path destroys the marker that tells the parser to consume the following NUL-delimited source/destination paths.
+- ADR-0017 supersedes the §35.7 sentence that the persistent Search Sidebar is FTS-only in presentation. On each input mutation the Sidebar may synchronously publish a small Markdown-only tranche from the already-resident Nucleo navigation catalog, while clearing stale FTS rows. SQLite FTS5 remains the sole full-text/relevance authority and publishes later under the existing debounce/generation/interrupt rules. Duplicate path rows are removed when authoritative FTS hits arrive, and selection is restored by relative path. This is progressive publication, not a second body-search engine.
+- Search correction is explicitly user-controllable through a session-local non-strict/`Loose` mode. When disabled, both navigation and indexed search use the literal query. When enabled, deterministic RU↔EN keyboard-layout remapping and conservative typo handling may perform only bounded fallback work. If raw FTS is empty while the correction snapshot is stale/not-ready, one deterministic layout-remapped FTS query may use current indexed retrieval itself as corpus evidence; raw/forced-literal search remains one action away.
+- ADR-0016 replaces the experimental plugin runtime's one-global-serial execution queue with a bounded dispatcher plus one bounded serial lane per plugin id. Lanes share immutable Wasmtime engine configuration but own mutable runtime/component state. Per-plugin ordering is preserved, unrelated plugins can progress independently, and no guest execution moves onto GPUI foreground. Queue saturation is a typed busy condition.
+- The P2A Automation surface added in Iteration 28 is **preview-only**. App-side modules may define session-scoped opaque file/document handles, revision-guarded editor transactions, bounded whole-set dynamic commands with host-evaluable predicates, vault-scoped small storage, versioned metadata snapshots, bounded/coalescing events with `resync_required`, source-preserving frontmatter scalar patches and finite host-rendered UI request values. Preview WIT/SDK definitions live outside the installed runtime bindgen/manifest gate. They do not activate `inkvault:automation@0.1` or Obsidian JS compatibility.
+- Before that gate can accept Automation components, the remaining host-call topology evidence from `inkvault-obsidian-api-compatibility-research-v2.md` still has to pass: live sync/async import behavior, user-prompt suspension, cancellation on disable/vault close/quit, timeout accounting, no-lock/no-cycle conformance and per-plugin ordering under actual host calls. P2B metadata collections, P2C privileged capabilities and P3 QuickJS/Obsidian façade remain separately gated/deferred.
+
+These refinements preserve one filesystem/document/save authority, one lexical FTS authority, GPUI-only host UI, no durable runtime IDs, no generic DOM/CM6/Node surface and no public Automation ABI before its explicit gate passes.
+
+---
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`

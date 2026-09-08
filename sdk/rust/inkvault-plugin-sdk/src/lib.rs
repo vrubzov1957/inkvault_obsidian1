@@ -3,6 +3,10 @@
 //! The SDK intentionally does not expose editor/vault/runtime handles. A plugin receives one
 //! immutable source value and returns an edit proposal. The WIT binding itself is generated in the
 //! guest with `wit-bindgen`; these types keep transform logic testable on the host target.
+//! Iteration 28 also exposes host-independent value types for the staged Automation profile under
+//! [`automation`]; that profile is still behind the installed-plugin activation gate.
+
+pub mod automation;
 
 pub const API_VERSION: &str = "inkvault:document-transform@0.1.0";
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;

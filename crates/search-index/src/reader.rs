@@ -105,6 +105,13 @@ fn worker_loop(
             }
         }
 
+        if let Ok(version) = database.data_version()
+            && version != observed_data_version
+        {
+            observed_data_version = version;
+            let _ = refresh_tx.try_send(());
+        }
+
         let generation = request.generation;
         let mut plan =
             query_intelligence::plan(&request.user_query, request.forced_raw, snapshot.as_deref());
@@ -114,6 +121,33 @@ fn worker_loop(
             request.scope.as_ref(),
         ) {
             Ok(mut hits) => {
+                // The correction snapshot is rebuilt asynchronously and may legitimately lag
+                // initial/incremental indexing. A deterministic keyboard-layout remap is cheap,
+                // so when raw retrieval is empty let FTS itself provide corpus evidence. This
+                // preserves literal search as the default and fixes the first-query window where
+                // `gjhn` should already be able to recover a current-vault `порт`.
+                if hits.is_empty()
+                    && !request.forced_raw
+                    && plan.interpretation.kind == QueryInterpretationKind::Raw
+                    && let Some(remapped) =
+                        query_intelligence::keyboard_layout_alternative(&request.user_query)
+                {
+                    match database.search_scoped(generation, &remapped, request.scope.as_ref()) {
+                        Ok(remapped_hits) if !remapped_hits.is_empty() => {
+                            hits = remapped_hits;
+                            plan.interpretation.effective_query = remapped;
+                            plan.interpretation.kind = QueryInterpretationKind::LayoutCorrection;
+                            plan.typo_fallback_query = None;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::debug!(
+                                %error,
+                                "layout fallback search failed; preserving raw result"
+                            );
+                        }
+                    }
+                }
                 if hits.is_empty()
                     && let Some(corrected) = plan.typo_fallback_query.take()
                 {

@@ -18,3 +18,5 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0013: Restore bundled PT defaults and keep Inter/JetBrains as built-in alternatives](0013-restore-bundled-pt-defaults-and-editor-presets.md)
 - [ADR-0014: Vault-local presentation/language/order; OS window state remains system-local](0014-vault-local-presentation-language-order-and-system-window-state.md)
 - [ADR-0015: Opt-in multi-window vaults; ordinary switching stays in-window](0015-opt-in-multi-window-vaults.md)
+- [ADR-0016: P2A uses bounded per-plugin execution lanes](0016-p2a-per-plugin-execution-lanes.md)
+- [ADR-0017: Persistent search publishes immediate navigation candidates before FTS](0017-progressive-global-search-publication.md)

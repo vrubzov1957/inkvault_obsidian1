@@ -1,5 +1,16 @@
 # Changelog
 
+## Iteration 28 — rename cache identity, progressive Smart Search and Automation API preview — 2026-09-08
+
+- Fixed the post-rename tree-open failure at its cache boundary: projected tree rows now require both the reconcile version and the exact `VaultTreeSnapshot::nodes` identity, so two independent reconcile producers cannot reuse row closures carrying stale scan-local `FileId` values merely because their numeric versions coincide.
+- Kept the Git-aware rename decision surface inside a bounded modal: descriptive/path content scrolls or clips independently while the action row remains fixed. Also fixed `git log --numstat -z` rename parsing by preserving the trailing empty-path tab that precedes the NUL-delimited old/new paths.
+- Made persistent search visibly progressive: every query mutation immediately replaces the old list with a small Nucleo Markdown navigation tranche, then the existing generation-guarded FTS5 worker asynchronously publishes/deduplicates authoritative content hits. Added an explicit session-local **Loose** toggle; disabling it forces literal search.
+- Hardened RU/EN layout recovery so an empty raw FTS query may perform one deterministic remapped FTS fallback even while the asynchronous correction vocabulary is stale or still rebuilding. Rare body terms can provide exact layout evidence without being promoted into noisy typo candidates.
+- Reworked the experimental plugin execution topology from one global serial Wasmtime worker to bounded per-plugin serial lanes sharing one immutable engine configuration. Unrelated plugins no longer head-of-line block each other; overload is a typed busy result.
+- Added the staged P2A Automation host surface and preview SDK/WIT: session-scoped opaque handles, revision-guarded document edits, bounded dynamic commands with host-evaluable predicates, vault-scoped storage, versioned metadata DTOs, bounded best-effort events with resync, source-preserving scalar frontmatter patches and finite host-rendered UI request types. The installed-plugin gate still accepts only `document-transform@0.1.0`; live Automation host calls remain gated on cancellation/lifecycle conformance.
+- Bundled the accepted `inkvault-obsidian-api-compatibility-research-v2.md` and recorded ADRs for per-plugin lanes and progressive Search Sidebar publication. No new Cargo dependency or second search/runtime authority was introduced.
+- The supplied Iteration-27 test/clippy failures were corrected in source (`--numstat -z` rename parsing and `if_same_then_else`). Native Rust 1.98 format/test/clippy/build verification remains not-run in this artifact environment because the Rust toolchain is unavailable.
+
 ## Iteration 27 — rename lifecycle, Git-aware rename and lexical Smart Search v2 — 2026-09-08
 
 - Normalized the filesystem watcher's delete/create echo for app-known renames back into the stable rename transition before document missing/conflict handling, so an open note no longer becomes unusable after a rename until restart. Long inline tree renames now horizontally offset the clipped text surface to keep the caret visible.
