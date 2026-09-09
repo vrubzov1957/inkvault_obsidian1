@@ -21,6 +21,7 @@ use crate::{
     plugins::{
         PluginCatalog, PluginRunRequest, PluginRunResult, PluginStore, PluginWorker,
         TransformInvocation, TransformPlan,
+        read_aloud::{PlaybackStatus, ReadAloudState, ReadAloudWorker, SpeakRequest},
     },
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
     spotlight::{
@@ -92,6 +93,7 @@ use inkvault_core::{
         SIDEBAR_MIN_WIDTH, SettingsSectionPreference, ThemeModePreference, ThemeSelection,
         TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
     },
+    speech::build_speech_plan,
     vault::{
         TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNodeKind,
         VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, create_note,
@@ -1408,14 +1410,22 @@ impl SettingsWindow {
                         .plugins
                         .iter()
                         .find(|plugin| plugin.manifest.id == id_for_task)
-                        .map(|plugin| plugin.component_path.clone())
+                        .map(|plugin| (plugin.component_path.clone(), plugin.manifest.api.clone()))
                         .ok_or_else(|| format!("plugin `{id_for_task}` is not installed"));
                     component
-                        .and_then(|component_path| {
+                        .and_then(|(component_path, api)| {
                             inkvault_plugin_runtime::PluginRuntime::new(
                                 inkvault_plugin_runtime::RuntimeEngine::Pulley,
                             )
-                            .and_then(|mut runtime| runtime.validate_component(&component_path))
+                            .and_then(|mut runtime| {
+                                if api == inkvault_plugin_runtime::DOCUMENT_TRANSFORM_API {
+                                    runtime.validate_component(&component_path)
+                                } else {
+                                    // TTS components are compiled here; provider world validation
+                                    // occurs on first bounded provider invocation.
+                                    runtime.preload_component(&component_path)
+                                }
+                            })
                             .map_err(|error| format!("component validation failed: {error}"))
                         })
                         .and_then(|()| {
@@ -3587,6 +3597,8 @@ pub struct WorkspaceWindow {
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
     plugin_catalog: PluginCatalog,
     plugin_worker: PluginWorker,
+    read_aloud: ReadAloudState,
+    read_aloud_worker: ReadAloudWorker,
     plugin_request_generation: u64,
     plugin_in_flight: Option<u64>,
     plugin_preview_build_in_flight: Option<u64>,
@@ -3755,6 +3767,7 @@ impl WorkspaceWindow {
         let plugin_store = PluginStore::system();
         let plugin_catalog = plugin_store.discover();
         let plugin_worker = PluginWorker::spawn(64);
+        let read_aloud_worker = ReadAloudWorker::spawn();
         for plugin in plugin_catalog
             .plugins
             .iter()
@@ -3798,6 +3811,11 @@ impl WorkspaceWindow {
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
             plugin_catalog,
             plugin_worker,
+            read_aloud: ReadAloudState {
+                follow: true,
+                ..ReadAloudState::default()
+            },
+            read_aloud_worker,
             plugin_request_generation: 0,
             plugin_in_flight: None,
             plugin_preview_build_in_flight: None,
@@ -3965,6 +3983,22 @@ impl WorkspaceWindow {
             self.apply_plugin_result(result, cx);
             changed = true;
         }
+        while let Ok(result) = self.read_aloud_worker.results.try_recv() {
+            if let Some((generation, segment)) = self.read_aloud.completed(&result) {
+                self.dispatch_read_aloud(generation, segment);
+            }
+            changed = true;
+        }
+        if let Some(document_id) = self.vault.active_document
+            && let Some(document) = self.vault.documents.get(&document_id)
+            && self
+                .read_aloud
+                .invalidate_if_stale(document_id, document.editor.revision())
+        {
+            self.read_aloud_worker.stop();
+            self.show_notice("Read Aloud stopped because the document changed");
+            changed = true;
+        }
         while let Ok(result) = self.minimap_worker.results.try_recv() {
             changed |= self.apply_minimap_result(result);
         }
@@ -4041,6 +4075,150 @@ impl WorkspaceWindow {
             message: message.into(),
             expires_at: Instant::now() + Duration::from_millis(2200),
         });
+    }
+
+    fn dispatch_read_aloud(
+        &mut self,
+        generation: u64,
+        segment: inkvault_core::speech::SpeechSegment,
+    ) {
+        let Some((plan_document_id, plan_revision)) = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .map(|plan| (plan.document_id, plan.revision))
+        else {
+            return;
+        };
+        let request = SpeakRequest {
+            generation,
+            document_id: plan_document_id,
+            revision: plan_revision,
+            segment_index: self.read_aloud.index,
+            text: segment.text,
+            voice: String::new(),
+            speed: 1.0,
+        };
+        if self.read_aloud_worker.speak(request) {
+            self.read_aloud.status = PlaybackStatus::Playing;
+            if self.read_aloud.follow {
+                let line = self.vault.documents.get(&plan_document_id).map(|document| {
+                    let source = document.editor.source();
+                    source[..segment.source.start.0.min(source.len())]
+                        .bytes()
+                        .filter(|byte| *byte == b'\n')
+                        .count()
+                });
+                if let Some(line) = line {
+                    self.editor.pending_scroll_source_line = Some(line);
+                }
+            }
+        } else {
+            self.read_aloud.status = PlaybackStatus::Error;
+            self.read_aloud.error = Some("speech worker queue is busy".into());
+        }
+    }
+
+    fn toggle_read_aloud(&mut self, cx: &mut Context<Self>) {
+        match self.read_aloud.status {
+            PlaybackStatus::Playing => {
+                if self.read_aloud.pause() {
+                    self.read_aloud_worker.pause();
+                }
+            }
+            PlaybackStatus::Paused => {
+                if self.read_aloud.resume() {
+                    self.read_aloud_worker.resume();
+                }
+            }
+            _ => {
+                let Some(document_id) = self.vault.active_document else {
+                    self.show_notice("Open a note before Read Aloud");
+                    return;
+                };
+                let Some(document) = self.vault.documents.get(&document_id) else {
+                    return;
+                };
+                let snapshot = document.snapshot();
+                let plan = build_speech_plan(
+                    &snapshot,
+                    document.editor.cursor_offset(),
+                    document.editor.selection(),
+                );
+                if let Some((generation, segment)) = self.read_aloud.start(plan) {
+                    self.dispatch_read_aloud(generation, segment);
+                } else {
+                    self.show_notice("No readable text at the caret");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn move_read_aloud(&mut self, delta: isize, paragraph: bool, cx: &mut Context<Self>) {
+        self.read_aloud_worker.stop();
+        let next = if paragraph {
+            self.read_aloud.move_paragraph(delta)
+        } else {
+            self.read_aloud.move_sentence(delta)
+        };
+        if let Some((generation, segment)) = next {
+            self.dispatch_read_aloud(generation, segment);
+        }
+        cx.notify();
+    }
+
+    fn stop_read_aloud(&mut self, cx: &mut Context<Self>) {
+        self.read_aloud.stop();
+        self.read_aloud_worker.stop();
+        cx.notify();
+    }
+    fn on_toggle_read_aloud(
+        &mut self,
+        _: &ToggleReadAloud,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_read_aloud(cx);
+    }
+    fn on_read_aloud_previous(
+        &mut self,
+        _: &ReadAloudPrevious,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_read_aloud(-1, false, cx);
+    }
+    fn on_read_aloud_next(&mut self, _: &ReadAloudNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.move_read_aloud(1, false, cx);
+    }
+    fn on_read_aloud_previous_paragraph(
+        &mut self,
+        _: &ReadAloudPreviousParagraph,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_read_aloud(-1, true, cx);
+    }
+    fn on_read_aloud_next_paragraph(
+        &mut self,
+        _: &ReadAloudNextParagraph,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.move_read_aloud(1, true, cx);
+    }
+    fn on_stop_read_aloud(&mut self, _: &StopReadAloud, _: &mut Window, cx: &mut Context<Self>) {
+        self.stop_read_aloud(cx);
+    }
+    fn on_toggle_read_aloud_follow(
+        &mut self,
+        _: &ToggleReadAloudFollow,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.read_aloud.follow = !self.read_aloud.follow;
+        cx.notify();
     }
 
     fn plugin_transform_preflight(&mut self, plugin_id: &str) -> bool {
@@ -14308,6 +14486,139 @@ impl WorkspaceWindow {
             )
     }
 
+    fn render_read_aloud_overlay(&self, cx: &mut Context<Self>) -> gpui::Div {
+        if matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished
+        ) {
+            return div();
+        }
+        let status = match self.read_aloud.status {
+            PlaybackStatus::Preparing => "Preparing",
+            PlaybackStatus::Playing => "Playing",
+            PlaybackStatus::Paused => "Paused",
+            PlaybackStatus::Error => "Error",
+            PlaybackStatus::Idle | PlaybackStatus::Finished => "Finished",
+        };
+        let text = self
+            .read_aloud
+            .current()
+            .map(|segment| segment.text.clone())
+            .unwrap_or_else(|| self.read_aloud.error.clone().unwrap_or_default());
+        let count = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .map_or(0, |plan| plan.segments.len());
+        let index = self.read_aloud.index.saturating_add(1).min(count);
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .size(rems(28.0 / 16.0))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .text_color(TEXT_CHROME)
+                .child(label)
+        };
+        div()
+            .absolute()
+            .left(rems(24.0 / 16.0))
+            .right(rems(24.0 / 16.0))
+            .bottom(rems(38.0 / 16.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w(rems(620.0 / 16.0))
+                    .max_w_full()
+                    .min_h(rems(64.0 / 16.0))
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .min_w(rems(0.0 / 16.0))
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_size(ui_text_px(&self.app.settings, 10.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(format!("{status} · System voice · {index}/{count}"))
+                                    .child(if self.read_aloud.follow {
+                                        "Follow on"
+                                    } else {
+                                        "Follow off"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(ui_text_px(&self.app.settings, 12.0))
+                                    .text_color(TEXT)
+                                    .child(text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(button("read-aloud-previous-paragraph", "¶‹").on_click(
+                                cx.listener(|this, _, _, cx| this.move_read_aloud(-1, true, cx)),
+                            ))
+                            .child(button("read-aloud-previous", "‹").on_click(
+                                cx.listener(|this, _, _, cx| this.move_read_aloud(-1, false, cx)),
+                            ))
+                            .child(
+                                button(
+                                    "read-aloud-toggle",
+                                    if self.read_aloud.status == PlaybackStatus::Paused {
+                                        "▶"
+                                    } else {
+                                        "Ⅱ"
+                                    },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
+                            )
+                            .child(button("read-aloud-next", "›").on_click(
+                                cx.listener(|this, _, _, cx| this.move_read_aloud(1, false, cx)),
+                            ))
+                            .child(button("read-aloud-next-paragraph", "›¶").on_click(
+                                cx.listener(|this, _, _, cx| this.move_read_aloud(1, true, cx)),
+                            ))
+                            .child(button("read-aloud-follow", "◎").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.read_aloud.follow = !this.read_aloud.follow;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(
+                                button("read-aloud-stop", "■").on_click(
+                                    cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),
+                                ),
+                            ),
+                    ),
+            )
+    }
+
     fn render_status(&mut self) -> gpui::Div {
         if !self.app.settings.show_status_bar {
             return div();
@@ -17884,7 +18195,7 @@ impl Render for EditorSurface {
         let source_for_list = source.clone();
         let block_count = map.blocks.len();
         let caret_visible = workspace.caret_visible && caret.is_some();
-        let search_matches = if workspace.find.open
+        let mut search_matches = if workspace.find.open
             && workspace.find.document == Some(document_id)
             && workspace.find.revision == Some(revision)
             && workspace.find.result_query == workspace.find.query
@@ -17906,6 +18217,17 @@ impl Render for EditorSurface {
         } else {
             Arc::from([])
         };
+        if workspace
+            .read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.document_id == document_id && plan.revision == revision)
+            && let Some(segment) = workspace.read_aloud.current()
+        {
+            let mut combined = search_matches.iter().cloned().collect::<Vec<_>>();
+            combined.push(segment.source.clone());
+            search_matches = Arc::from(combined);
+        }
         let document_language = workspace.document_language_for_path(&document.relative_path);
         let document_syntax_language = document_language.syntax_language().map(str::to_owned);
         let document_code_like = document_language.is_code();
@@ -18394,6 +18716,7 @@ impl Render for WorkspaceWindow {
             let status = (!editor_focus_active).then(|| self.render_status());
             let quick_open = self.render_spotlight(cx);
             let notice = self.render_notice();
+            let read_aloud_overlay = self.render_read_aloud_overlay(cx);
             let vault_switcher = self.render_vault_switcher(cx);
             let context_menu = self.render_context_menu(window, cx);
             let git_history_popup = self.render_git_history_popup(cx);
@@ -18428,6 +18751,7 @@ impl Render for WorkspaceWindow {
                     )
                     .child(quick_open)
                     .child(notice)
+                    .child(read_aloud_overlay)
                     .child(vault_switcher)
                     .child(git_history_popup)
                     .child(context_menu)
@@ -18510,6 +18834,13 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_toggle_heading_1))
             .on_action(cx.listener(Self::on_toggle_heading_2))
             .on_action(cx.listener(Self::on_toggle_heading_3))
+            .on_action(cx.listener(Self::on_toggle_read_aloud))
+            .on_action(cx.listener(Self::on_read_aloud_previous))
+            .on_action(cx.listener(Self::on_read_aloud_next))
+            .on_action(cx.listener(Self::on_read_aloud_previous_paragraph))
+            .on_action(cx.listener(Self::on_read_aloud_next_paragraph))
+            .on_action(cx.listener(Self::on_stop_read_aloud))
+            .on_action(cx.listener(Self::on_toggle_read_aloud_follow))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_paste))

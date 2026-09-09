@@ -7,6 +7,7 @@
 //! [`automation`]; that profile is still behind the installed-plugin activation gate.
 
 pub mod automation;
+pub mod tts;
 
 pub const API_VERSION: &str = "inkvault:document-transform@0.1.0";
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -144,15 +145,27 @@ mod tests {
         };
         let overlap = TransformOutput {
             edits: vec![
-                TextEdit { start_byte: 0, end_byte: 1, replacement: "x".into() },
-                TextEdit { start_byte: 0, end_byte: 1, replacement: "y".into() },
+                TextEdit {
+                    start_byte: 0,
+                    end_byte: 1,
+                    replacement: "x".into(),
+                },
+                TextEdit {
+                    start_byte: 0,
+                    end_byte: 1,
+                    replacement: "y".into(),
+                },
             ],
             summary: String::new(),
             warnings: Vec::new(),
         };
         assert!(validate_output(&input, &overlap).is_err());
         let split = TransformOutput {
-            edits: vec![TextEdit { start_byte: 2, end_byte: 3, replacement: "x".into() }],
+            edits: vec![TextEdit {
+                start_byte: 2,
+                end_byte: 3,
+                replacement: "x".into(),
+            }],
             summary: String::new(),
             warnings: Vec::new(),
         };

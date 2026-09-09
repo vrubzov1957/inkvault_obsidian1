@@ -65,5 +65,17 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-2", ToggleHeading2, None),
         KeyBinding::new("cmd-alt-3", ToggleHeading3, None),
         KeyBinding::new("ctrl-alt-3", ToggleHeading3, None),
+        KeyBinding::new("cmd-alt-space", ToggleReadAloud, None),
+        KeyBinding::new("ctrl-alt-space", ToggleReadAloud, None),
+        KeyBinding::new("cmd-alt-left", ReadAloudPrevious, None),
+        KeyBinding::new("ctrl-alt-left", ReadAloudPrevious, None),
+        KeyBinding::new("cmd-alt-right", ReadAloudNext, None),
+        KeyBinding::new("ctrl-alt-right", ReadAloudNext, None),
+        KeyBinding::new("cmd-alt-shift-left", ReadAloudPreviousParagraph, None),
+        KeyBinding::new("ctrl-alt-shift-left", ReadAloudPreviousParagraph, None),
+        KeyBinding::new("cmd-alt-shift-right", ReadAloudNextParagraph, None),
+        KeyBinding::new("ctrl-alt-shift-right", ReadAloudNextParagraph, None),
+        KeyBinding::new("cmd-alt-backspace", StopReadAloud, None),
+        KeyBinding::new("ctrl-alt-backspace", StopReadAloud, None),
     ]);
 }

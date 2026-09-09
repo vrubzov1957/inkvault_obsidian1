@@ -1,0 +1,35 @@
+set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
+
+root := justfile_directory()
+toolchain := "1.98.0"
+
+# Everything below routes cargo through scripts/plugin-cargo.sh: it pins the rustup toolchain's
+# exact cargo/rustc (so an unrelated rust on PATH cannot shadow them) and, on macOS, points
+# DYLD_LIBRARY_PATH at the toolchain lib dir so rust-lld can load libLLVM.dylib.
+cargo *args:
+    PLUGIN_TOOLCHAIN={{toolchain}} bash "{{root}}/../../scripts/plugin-cargo.sh" {{args}}
+
+preflight:
+    bash "{{root}}/../../scripts/plugin-preflight.sh"
+
+setup:
+    bash "{{root}}/../../scripts/plugin-preflight.sh" --fix
+
+test: preflight
+    just cargo test --manifest-path "{{root}}/Cargo.toml" --locked
+    just cargo test --manifest-path "{{root}}/../../sdk/rust/inkvault-plugin-sdk/Cargo.toml" --locked
+
+fmt:
+    just cargo fmt --manifest-path "{{root}}/Cargo.toml"
+
+fmt-check:
+    just cargo fmt --manifest-path "{{root}}/Cargo.toml" --check
+
+build: preflight
+    just cargo build --manifest-path "{{root}}/Cargo.toml" --target wasm32-wasip2 --release --locked
+    mkdir -p "{{root}}/dist"
+    cp "{{root}}/target/wasm32-wasip2/release/inkvault_read_aloud_plugin.wasm" "{{root}}/dist/read-aloud.wasm"
+    cp "{{root}}/plugin.toml" "{{root}}/dist/plugin.toml"
+
+clean:
+    rm -rf "{{root}}/target" "{{root}}/dist"

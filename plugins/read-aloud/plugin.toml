@@ -1,0 +1,90 @@
+id = "inkvault.read-aloud"
+name = "Read Aloud Providers"
+version = "0.1.0"
+api = "inkvault:tts-provider@0.1.0"
+kind = "wasm-component"
+
+[[network.origins]]
+id = "edge"
+origin = "wss://speech.platform.bing.com"
+[[network.origins]]
+id = "gemini"
+origin = "https://generativelanguage.googleapis.com"
+[[network.origins]]
+id = "openai"
+origin = "https://api.openai.com"
+[[network.origins]]
+id = "loopback"
+origin = "http://127.0.0.1:8000"
+
+[[secrets]]
+id = "gemini-api-key"
+label = "Gemini API key"
+optional = false
+[[secrets]]
+id = "openai-api-key"
+label = "OpenAI-compatible API key"
+optional = false
+[[secrets]]
+id = "loopback-api-key"
+label = "Loopback API key"
+optional = true
+
+[[providers]]
+id = "mock"
+name = "Offline test voice"
+default-voice = "test-tone"
+voices = ["test-tone"]
+default-model = "fixture-v1"
+models = ["fixture-v1"]
+requires-network = false
+supports-speed = true
+[[providers]]
+id = "edge"
+name = "Edge Read Aloud (unofficial)"
+default-voice = "ru-RU-SvetlanaNeural"
+voices = ["ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural", "en-US-AriaNeural", "en-US-GuyNeural"]
+default-model = "edge-read-aloud"
+models = ["edge-read-aloud"]
+requires-network = true
+origin-id = "edge"
+supports-language = true
+supports-speed = true
+[[providers]]
+id = "gemini"
+name = "Gemini TTS"
+default-voice = "Kore"
+voices = ["Kore", "Puck", "Charon", "Aoede", "Fenrir"]
+default-model = "gemini-3.1-flash-tts-preview"
+models = ["gemini-3.1-flash-tts-preview"]
+requires-network = true
+origin-id = "gemini"
+secret-slot = "gemini-api-key"
+supports-language = true
+supports-style = true
+[[providers]]
+id = "openai"
+name = "OpenAI Speech"
+default-voice = "coral"
+voices = ["alloy", "ash", "ballad", "coral", "echo", "nova", "onyx", "sage", "shimmer", "verse"]
+default-model = "gpt-4o-mini-tts"
+models = ["gpt-4o-mini-tts", "tts-1", "tts-1-hd"]
+requires-network = true
+origin-id = "openai"
+secret-slot = "openai-api-key"
+supports-language = true
+supports-speed = true
+supports-style = true
+[[providers]]
+id = "loopback-openai"
+name = "Local OpenAI-compatible"
+default-voice = "default"
+voices = ["default"]
+default-model = "local-tts"
+models = ["local-tts", "qwen3-tts", "kokoro", "higgs-audio"]
+requires-network = true
+origin-id = "loopback"
+secret-slot = "loopback-api-key"
+supports-language = true
+supports-speed = true
+supports-style = true

@@ -3,6 +3,12 @@ set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 root := justfile_directory()
 toolchain := "1.98.0"
 
+# Everything below routes cargo through scripts/plugin-cargo.sh: it pins the rustup toolchain's
+# exact cargo/rustc (so an unrelated rust on PATH cannot shadow them) and, on macOS, points
+# DYLD_LIBRARY_PATH at the toolchain lib dir so rust-lld can load libLLVM.dylib.
+cargo *args:
+    PLUGIN_TOOLCHAIN={{toolchain}} bash "{{root}}/../../scripts/plugin-cargo.sh" {{args}}
+
 # Fast, read-only prerequisite check. It fails before Cargo starts resolving/compiling.
 preflight:
     bash "{{root}}/../../scripts/plugin-preflight.sh"
@@ -13,14 +19,20 @@ setup:
 
 # Exercise SDK-level plugin logic on the pinned toolchain, plus the reusable cleanup corpus and SDK.
 test: preflight
-    rustup run {{toolchain}} cargo test --manifest-path "{{root}}/Cargo.toml" --locked
-    rustup run {{toolchain}} cargo test --manifest-path "{{root}}/../../Cargo.toml" -p inkvault-markdown-cleanup --locked
-    rustup run {{toolchain}} cargo test --manifest-path "{{root}}/../../sdk/rust/inkvault-plugin-sdk/Cargo.toml" --locked
+    just cargo test --manifest-path "{{root}}/Cargo.toml" --locked
+    just cargo test --manifest-path "{{root}}/../../Cargo.toml" -p inkvault-markdown-cleanup --locked
+    just cargo test --manifest-path "{{root}}/../../sdk/rust/inkvault-plugin-sdk/Cargo.toml" --locked
+
+fmt:
+    just cargo fmt --manifest-path "{{root}}/Cargo.toml"
+
+fmt-check:
+    just cargo fmt --manifest-path "{{root}}/Cargo.toml" --check
 
 # wasm32-wasip2 is Rust's WASI Preview 2 component-model target. WIT bindings are compiled by
 # wit-bindgen in this crate; cargo-component is not an implicit prerequisite for this sample.
 build: preflight
-    rustup run {{toolchain}} cargo build --manifest-path "{{root}}/Cargo.toml" --target wasm32-wasip2 --release --locked
+    just cargo build --manifest-path "{{root}}/Cargo.toml" --target wasm32-wasip2 --release --locked
     mkdir -p "{{root}}/dist"
     cp "{{root}}/target/wasm32-wasip2/release/inkvault_markdown_cleanup_plugin.wasm" "{{root}}/dist/markdown-cleanup.wasm"
     cp "{{root}}/plugin.toml" "{{root}}/dist/plugin.toml"

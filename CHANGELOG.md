@@ -322,3 +322,5 @@
 - Markdown parser worker + source-preserving projection prototype; the live UI is not yet `MarkdownTree`-driven.
 - Nucleo Quick Open and SQLite FTS5 background index/search architecture.
 - Settings/session persistence, diagnostics, CI and macOS packaging/release recipes.
+
+- Iteration 29: added the bounded Read Aloud WASM provider contract and buildable multi-provider sample package.

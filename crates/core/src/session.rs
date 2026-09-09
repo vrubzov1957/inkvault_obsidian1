@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 4;
+pub const APP_SETTINGS_SCHEMA: u32 = 5;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -146,6 +146,30 @@ impl MinimapMode {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ReadAloudSettings {
+    pub provider: String,
+    pub voice: String,
+    pub model: String,
+    pub speed: f32,
+    pub style: String,
+    pub follow: bool,
+}
+
+impl Default for ReadAloudSettings {
+    fn default() -> Self {
+        Self {
+            provider: "system".into(),
+            voice: String::new(),
+            model: String::new(),
+            speed: 1.0,
+            style: String::new(),
+            follow: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub schema: u32,
     pub theme: ThemeSelection,
@@ -169,6 +193,8 @@ pub struct AppSettings {
     /// Enable typo and keyboard-layout correction in global/Spotlight search.
     /// When disabled, search remains strictly literal as typed.
     pub loose_search: bool,
+    /// Host-rendered Read Aloud provider/voice/model controls; secrets are never serialized here.
+    pub read_aloud: ReadAloudSettings,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
     /// Keep the editor content centered at the readable-column cap instead of filling the viewport.
@@ -204,6 +230,7 @@ impl Default for AppSettings {
             reading_mode: false,
             minimap_mode: MinimapMode::Off,
             loose_search: true,
+            read_aloud: ReadAloudSettings::default(),
             show_line_numbers: false,
             limit_editor_width: true,
             show_markdown_source: false,
@@ -252,6 +279,10 @@ impl AppSettings {
             .minimap_width
             .clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
         self.minimap_max_columns = self.minimap_max_columns.clamp(48, 160);
+        self.read_aloud.speed = self.read_aloud.speed.clamp(0.5, 2.0);
+        if self.read_aloud.provider.trim().is_empty() {
+            self.read_aloud.provider = "system".into();
+        }
         if self.ui_font_family.trim().is_empty() {
             self.ui_font_family = DEFAULT_UI_FONT_FAMILY.into();
         }

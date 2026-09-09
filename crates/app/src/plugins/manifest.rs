@@ -1,4 +1,4 @@
-use inkvault_plugin_runtime::DOCUMENT_TRANSFORM_API;
+use inkvault_plugin_runtime::{DOCUMENT_TRANSFORM_API, TTS_PROVIDER_API};
 use std::collections::HashSet;
 use thiserror::Error;
 
@@ -63,6 +63,7 @@ impl PluginManifest {
         let mut kind = None;
         let mut commands = Vec::<PluginCommand>::new();
         let mut current_command: Option<PluginCommandDraft> = None;
+        let mut skip_tts_section = false;
 
         for (index, raw_line) in text.lines().enumerate() {
             let line_number = index + 1;
@@ -71,6 +72,7 @@ impl PluginManifest {
                 continue;
             }
             if line == "[[commands]]" {
+                skip_tts_section = false;
                 if let Some(draft) = current_command.take() {
                     commands.push(draft.finish(line_number)?);
                 }
@@ -78,6 +80,15 @@ impl PluginManifest {
                     return Err(ManifestError::TooManyCommands);
                 }
                 current_command = Some(PluginCommandDraft::default());
+                continue;
+            }
+            if matches!(
+                line,
+                "[[providers]]" | "[[network.origins]]" | "[[secrets]]"
+            ) && api.as_deref() == Some(TTS_PROVIDER_API)
+            {
+                skip_tts_section = true;
+                current_command = None;
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
@@ -88,6 +99,11 @@ impl PluginManifest {
             };
             let key = key.trim();
             let value = value.trim();
+            if skip_tts_section {
+                // TTS profile/origin/secret details are validated at the dedicated runtime and
+                // transport boundary; this v0.1 catalog parser only owns package identity.
+                continue;
+            }
             if let Some(command) = current_command.as_mut() {
                 match key {
                     "id" => command.id = Some(parse_string(value, line_number)?),
@@ -140,7 +156,7 @@ impl PluginManifest {
         if !is_identifier(&self.id) || self.id.len() > 128 {
             return Err(ManifestError::InvalidPluginId(self.id.clone()));
         }
-        if self.api != DOCUMENT_TRANSFORM_API {
+        if !matches!(self.api.as_str(), DOCUMENT_TRANSFORM_API | TTS_PROVIDER_API) {
             return Err(ManifestError::UnsupportedApi(self.api.clone()));
         }
         if self.kind != PLUGIN_KIND_WASM_COMPONENT {
@@ -173,10 +189,16 @@ impl PluginManifest {
                 return Err(ManifestError::DuplicateCommand(command.id.clone()));
             }
         }
-        if self.commands.is_empty() {
+        if self.api == DOCUMENT_TRANSFORM_API && self.commands.is_empty() {
             return Err(ManifestError::Syntax {
                 line: 1,
                 message: "a document-transform plugin must declare at least one command".into(),
+            });
+        }
+        if self.api == TTS_PROVIDER_API && !self.commands.is_empty() {
+            return Err(ManifestError::Syntax {
+                line: 1,
+                message: "a TTS provider plugin cannot declare document-transform commands".into(),
             });
         }
         Ok(())

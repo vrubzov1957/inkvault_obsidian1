@@ -11,10 +11,11 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 wasmtime::component::bindgen!({
     world: "document-transform-plugin",
-    path: "../../wit",
+    path: "../../wit/document-transform.wit",
 });
 
 pub const DOCUMENT_TRANSFORM_API: &str = "inkvault:document-transform@0.1.0";
+pub const TTS_PROVIDER_API: &str = "inkvault:tts-provider@0.1.0";
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_EDIT_COUNT: usize = 50_000;
 pub const MAX_TOTAL_REPLACEMENT_BYTES: usize = 8 * 1024 * 1024;

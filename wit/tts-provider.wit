@@ -1,0 +1,43 @@
+package inkvault:tts-provider@0.1.0;
+
+interface tts-provider {
+  enum audio-format { pcm-s16le, wav, mp3 }
+  record voice-info { id: string, name: string, language: option<string> }
+  record provider-info {
+    id: string, name: string, default-voice-id: string, voices: list<voice-info>,
+    default-model: string, models: list<string>, supports-language: bool,
+    supports-speed: bool, supports-style: bool, requires-network: bool,
+  }
+  record synthesis-input {
+    text: string, language: option<string>, voice-id: string, model: string,
+    speed: option<float32>, style: option<string>,
+  }
+  record header { name: string, value: string }
+  record secret-header { name: string, secret-slot: string, prefix: string, suffix: string }
+  record http-plan {
+    origin-id: string, method: string, path: string, headers: list<header>,
+    secret-headers: list<secret-header>, body: list<u8>, max-response-bytes: u32,
+    timeout-ms: u32,
+  }
+  record websocket-message { binary: bool, data: list<u8> }
+  record websocket-plan {
+    origin-id: string, path: string, headers: list<header>, messages: list<websocket-message>,
+    max-response-bytes: u32, timeout-ms: u32,
+  }
+  variant transport-plan { local, http(http-plan), websocket(websocket-plan) }
+  record continuation { opaque: list<u8> }
+  record prepared-request { transport: transport-plan, continuation: continuation }
+  record http-response { status: u16, headers: list<header>, body: list<u8> }
+  record websocket-response { messages: list<websocket-message> }
+  variant transport-response { local, http(http-response), websocket(websocket-response) }
+  record pcm-info { sample-rate-hz: u32, channels: u8 }
+  record synthesis-output { format: audio-format, pcm: option<pcm-info>, audio: list<u8> }
+  variant provider-error {
+    invalid-config(string), unsupported(string), remote(string),
+    invalid-response(string), output-limit, failed(string),
+  }
+  providers: func() -> list<provider-info>;
+  prepare: func(provider-id: string, input: synthesis-input) -> result<prepared-request, provider-error>;
+  finish: func(provider-id: string, continuation: continuation, response: transport-response) -> result<synthesis-output, provider-error>;
+}
+world tts-provider-plugin { export tts-provider; }

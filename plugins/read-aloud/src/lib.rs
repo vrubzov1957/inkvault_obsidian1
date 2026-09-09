@@ -1,0 +1,751 @@
+use inkvault_plugin_sdk::tts::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub struct Providers;
+const EDGE_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+const EDGE_VERSION: &str = "143.0.3650.75";
+
+impl TtsProvider for Providers {
+    fn providers() -> Vec<ProviderInfo> {
+        vec![
+            info(
+                "mock",
+                "Offline test voice",
+                "test-tone",
+                &["test-tone"],
+                "fixture-v1",
+                &["fixture-v1"],
+                false,
+            ),
+            info(
+                "edge",
+                "Edge Read Aloud (unofficial)",
+                "ru-RU-SvetlanaNeural",
+                &[
+                    "ru-RU-SvetlanaNeural",
+                    "ru-RU-DmitryNeural",
+                    "en-US-AriaNeural",
+                    "en-US-GuyNeural",
+                ],
+                "edge-read-aloud",
+                &["edge-read-aloud"],
+                true,
+            ),
+            info(
+                "gemini",
+                "Gemini TTS",
+                "Kore",
+                &["Kore", "Puck", "Charon", "Aoede", "Fenrir"],
+                "gemini-3.1-flash-tts-preview",
+                &["gemini-3.1-flash-tts-preview"],
+                true,
+            ),
+            info(
+                "openai",
+                "OpenAI Speech",
+                "coral",
+                &[
+                    "alloy", "ash", "ballad", "coral", "echo", "nova", "onyx", "sage", "shimmer",
+                    "verse",
+                ],
+                "gpt-4o-mini-tts",
+                &["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
+                true,
+            ),
+            info(
+                "loopback-openai",
+                "Local OpenAI-compatible",
+                "default",
+                &["default"],
+                "local-tts",
+                &["local-tts", "qwen3-tts", "kokoro", "higgs-audio"],
+                true,
+            ),
+        ]
+    }
+
+    fn prepare(
+        provider_id: String,
+        input: SynthesisInput,
+    ) -> Result<PreparedRequest, ProviderError> {
+        validate_input(&input)?;
+        let prepared = match provider_id.as_str() {
+            "mock" => Ok(PreparedRequest {
+                transport: TransportPlan::Local,
+                continuation: input.text.into_bytes(),
+            }),
+            "edge" => edge_prepare(input),
+            "gemini" => gemini_prepare(input),
+            "openai" => openai_prepare(input, "openai", "openai-api-key"),
+            "loopback-openai" => openai_prepare(input, "loopback", "loopback-api-key"),
+            other => Err(ProviderError::Unsupported(other.into())),
+        }?;
+        validate_prepared(&prepared)?;
+        Ok(prepared)
+    }
+
+    fn finish(
+        provider_id: String,
+        continuation: Vec<u8>,
+        response: TransportResponse,
+    ) -> Result<SynthesisOutput, ProviderError> {
+        let output = match provider_id.as_str() {
+            "mock" => mock_finish(continuation, response),
+            "edge" => edge_finish(response),
+            "gemini" => gemini_finish(response),
+            "openai" | "loopback-openai" => container_finish(response),
+            other => Err(ProviderError::Unsupported(other.into())),
+        }?;
+        validate_output(&output)?;
+        Ok(output)
+    }
+}
+
+fn info(
+    id: &str,
+    name: &str,
+    voice: &str,
+    voices: &[&str],
+    model: &str,
+    models: &[&str],
+    network: bool,
+) -> ProviderInfo {
+    ProviderInfo {
+        id: id.into(),
+        name: name.into(),
+        default_voice_id: voice.into(),
+        voices: voices
+            .iter()
+            .map(|v| VoiceInfo {
+                id: (*v).into(),
+                name: (*v).into(),
+                language: None,
+            })
+            .collect(),
+        default_model: model.into(),
+        models: models.iter().map(|v| (*v).into()).collect(),
+        supports_language: id != "mock",
+        supports_speed: id != "gemini",
+        supports_style: matches!(id, "gemini" | "openai" | "loopback-openai"),
+        requires_network: network,
+    }
+}
+
+fn openai_prepare(
+    input: SynthesisInput,
+    origin: &str,
+    slot: &str,
+) -> Result<PreparedRequest, ProviderError> {
+    let style = input
+        .style
+        .filter(|v| !v.is_empty())
+        .map(|v| format!(",\"instructions\":\"{}\"", json(&v)))
+        .unwrap_or_default();
+    let speed = input
+        .speed
+        .map(|v| format!(",\"speed\":{v:.3}"))
+        .unwrap_or_default();
+    let body = format!(
+        "{{\"model\":\"{}\",\"voice\":\"{}\",\"input\":\"{}\",\"response_format\":\"mp3\"{style}{speed}}}",
+        json(&input.model),
+        json(&input.voice_id),
+        json(&input.text),
+    );
+    Ok(PreparedRequest {
+        transport: TransportPlan::Http(HttpPlan {
+            origin_id: origin.into(),
+            method: "POST".into(),
+            path: "/v1/audio/speech".into(),
+            headers: vec![
+                Header {
+                    name: "content-type".into(),
+                    value: "application/json".into(),
+                },
+                Header {
+                    name: "accept".into(),
+                    value: "audio/mpeg".into(),
+                },
+            ],
+            secret_headers: vec![SecretHeader {
+                name: "authorization".into(),
+                secret_slot: slot.into(),
+                prefix: "Bearer ".into(),
+                suffix: String::new(),
+            }],
+            body: body.into_bytes(),
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }),
+        continuation: Vec::new(),
+    })
+}
+
+fn gemini_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError> {
+    let prompt = input
+        .style
+        .filter(|v| !v.is_empty())
+        .map_or(input.text.clone(), |style| {
+            format!("{style}\n\n{}", input.text)
+        });
+    let body = format!(
+        "{{\"model\":\"{}\",\"input\":\"{}\",\"response_format\":{{\"type\":\"audio\",\"speech_config\":{{\"voice\":\"{}\"}}}}}}",
+        json(&input.model),
+        json(&prompt),
+        json(&input.voice_id),
+    );
+    Ok(PreparedRequest {
+        transport: TransportPlan::Http(HttpPlan {
+            origin_id: "gemini".into(),
+            method: "POST".into(),
+            path: "/v1beta/interactions".into(),
+            headers: vec![Header {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            }],
+            secret_headers: vec![SecretHeader {
+                name: "x-goog-api-key".into(),
+                secret_slot: "gemini-api-key".into(),
+                prefix: String::new(),
+                suffix: String::new(),
+            }],
+            body: body.into_bytes(),
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }),
+        continuation: Vec::new(),
+    })
+}
+
+fn edge_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError> {
+    let config = format!(
+        "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"true\",\"wordBoundaryEnabled\":\"true\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}"
+    );
+    let rate = ((input.speed.unwrap_or(1.0) - 1.0) * 100.0).round() as i32;
+    let ssml = format!(
+        "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n<speak version='1.0' xml:lang='{}'><voice name='{}'><prosody rate='{rate:+}%'>{}</prosody></voice></speak>",
+        request_id(),
+        xml(input.language.as_deref().unwrap_or("en-US")),
+        xml(&input.voice_id),
+        xml(&input.text)
+    );
+    let path = format!(
+        "/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken={EDGE_TOKEN}&Sec-MS-GEC={}&Sec-MS-GEC-Version=1-{EDGE_VERSION}&ConnectionId={}",
+        edge_gec(),
+        request_id()
+    );
+    Ok(PreparedRequest {
+        transport: TransportPlan::WebSocket(WebSocketPlan {
+            origin_id: "edge".into(),
+            path,
+            headers: vec![
+                Header {
+                    name: "origin".into(),
+                    value: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold".into(),
+                },
+                Header {
+                    name: "user-agent".into(),
+                    value: format!("Mozilla/5.0 Chrome/{EDGE_VERSION}"),
+                },
+            ],
+            messages: vec![
+                WebSocketMessage {
+                    binary: false,
+                    data: config.into_bytes(),
+                },
+                WebSocketMessage {
+                    binary: false,
+                    data: ssml.into_bytes(),
+                },
+            ],
+            max_response_bytes: MAX_RESPONSE_BYTES,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+        }),
+        continuation: Vec::new(),
+    })
+}
+
+fn mock_finish(
+    text: Vec<u8>,
+    response: TransportResponse,
+) -> Result<SynthesisOutput, ProviderError> {
+    if !matches!(response, TransportResponse::Local) {
+        return Err(ProviderError::InvalidResponse(
+            "mock expects local transport".into(),
+        ));
+    }
+    let samples = String::from_utf8(text)
+        .map_err(|_| ProviderError::InvalidResponse("invalid continuation".into()))?
+        .chars()
+        .count()
+        .clamp(2, 80)
+        * 1200;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        pcm.extend_from_slice(&(if i % 120 < 60 { 3000i16 } else { -3000i16 }).to_le_bytes());
+    }
+    Ok(SynthesisOutput {
+        format: AudioFormat::Wav,
+        pcm: None,
+        audio: wav(&pcm),
+    })
+}
+
+fn container_finish(response: TransportResponse) -> Result<SynthesisOutput, ProviderError> {
+    let TransportResponse::Http(value) = response else {
+        return Err(ProviderError::InvalidResponse("expected HTTP".into()));
+    };
+    success(&value)?;
+    Ok(SynthesisOutput {
+        format: AudioFormat::Mp3,
+        pcm: None,
+        audio: value.body,
+    })
+}
+
+fn gemini_finish(response: TransportResponse) -> Result<SynthesisOutput, ProviderError> {
+    let TransportResponse::Http(value) = response else {
+        return Err(ProviderError::InvalidResponse("expected HTTP".into()));
+    };
+    success(&value)?;
+    let content_type = value
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| h.value.as_str())
+        .unwrap_or("");
+    let audio =
+        if content_type.starts_with("audio/") {
+            value.body
+        } else {
+            let text = std::str::from_utf8(&value.body)
+                .map_err(|_| ProviderError::InvalidResponse("Gemini JSON is not UTF-8".into()))?;
+            base64_decode(json_data(text).ok_or_else(|| {
+                ProviderError::InvalidResponse("Gemini audio data missing".into())
+            })?)?
+        };
+    Ok(SynthesisOutput {
+        format: AudioFormat::PcmS16Le,
+        pcm: Some(PcmInfo {
+            sample_rate_hz: 24_000,
+            channels: 1,
+        }),
+        audio,
+    })
+}
+
+fn edge_finish(response: TransportResponse) -> Result<SynthesisOutput, ProviderError> {
+    let TransportResponse::WebSocket(value) = response else {
+        return Err(ProviderError::InvalidResponse("expected WebSocket".into()));
+    };
+    let mut audio = Vec::new();
+    let mut ended = false;
+    for message in value.messages {
+        if !message.binary {
+            ended |= String::from_utf8_lossy(&message.data).contains("Path:turn.end");
+            continue;
+        }
+        if message.data.len() < 2 {
+            continue;
+        }
+        let n = u16::from_be_bytes([message.data[0], message.data[1]]) as usize;
+        if message.data.len() < n + 2 {
+            return Err(ProviderError::InvalidResponse(
+                "truncated Edge frame".into(),
+            ));
+        }
+        if String::from_utf8_lossy(&message.data[2..2 + n]).contains("Path:audio") {
+            audio.extend_from_slice(&message.data[2 + n..]);
+        }
+        if audio.len() > MAX_RESPONSE_BYTES as usize {
+            return Err(ProviderError::OutputLimit);
+        }
+    }
+    if !ended || audio.is_empty() {
+        return Err(ProviderError::InvalidResponse(
+            "Edge turn ended without audio".into(),
+        ));
+    }
+    Ok(SynthesisOutput {
+        format: AudioFormat::Mp3,
+        pcm: None,
+        audio,
+    })
+}
+
+fn success(response: &HttpResponse) -> Result<(), ProviderError> {
+    if (200..300).contains(&response.status) {
+        Ok(())
+    } else {
+        Err(ProviderError::Remote(format!(
+            "HTTP {}: {}",
+            response.status,
+            String::from_utf8_lossy(&response.body)
+                .chars()
+                .take(240)
+                .collect::<String>()
+        )))
+    }
+}
+
+fn json(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn xml(v: &str) -> String {
+    v.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&apos;")
+        .replace('"', "&quot;")
+}
+
+fn request_id() -> String {
+    format!(
+        "{:032x}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |v| v.as_nanos())
+    )
+}
+
+fn wav(pcm: &[u8]) -> Vec<u8> {
+    let n = pcm.len() as u32;
+    let mut v = Vec::with_capacity(pcm.len() + 44);
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(n + 36).to_le_bytes());
+    v.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    v.extend_from_slice(&24000u32.to_le_bytes());
+    v.extend_from_slice(&48000u32.to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&n.to_le_bytes());
+    v.extend_from_slice(pcm);
+    v
+}
+
+fn json_data(text: &str) -> Option<&str> {
+    let rest = &text[text.find("\"data\"")? + 6..];
+    let rest = &rest[rest.find(':')? + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    Some(&rest[..rest.find('"')?])
+}
+
+fn base64_decode(v: &str) -> Result<Vec<u8>, ProviderError> {
+    let mut out = Vec::new();
+    let (mut a, mut bits) = (0u32, 0u8);
+    for b in v.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let d = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(ProviderError::InvalidResponse("invalid base64".into())),
+        };
+        a = (a << 6) | u32::from(d);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((a >> bits) as u8);
+            a &= (1u32 << bits).saturating_sub(1);
+        }
+    }
+    Ok(out)
+}
+
+fn edge_gec() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |v| v.as_secs());
+    let ticks = ((secs + 11_644_473_600) / 300 * 300) * 10_000_000;
+    sha256(format!("{ticks}{EDGE_TOKEN}").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect()
+}
+
+fn sha256(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut m = input.to_vec();
+    let len = (m.len() as u64) * 8;
+    m.push(128);
+    while m.len() % 64 != 56 {
+        m.push(0);
+    }
+    m.extend_from_slice(&len.to_be_bytes());
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    for block in m.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, c) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(c.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let a = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let b = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(a)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(b);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut z] = h;
+        for i in 0..64 {
+            let x = z
+                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+                .wrapping_add((e & f) ^ (!e & g))
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let y = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
+                .wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            z = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(x);
+            d = c;
+            c = b;
+            b = a;
+            a = x.wrapping_add(y);
+        }
+        for (s, v) in h.iter_mut().zip([a, b, c, d, e, f, g, z]) {
+            *s = s.wrapping_add(v);
+        }
+    }
+    let mut o = [0; 32];
+    for (c, v) in o.chunks_exact_mut(4).zip(h) {
+        c.copy_from_slice(&v.to_be_bytes());
+    }
+    o
+}
+
+#[cfg(target_arch = "wasm32")]
+mod guest {
+    use super::Providers;
+    use inkvault_plugin_sdk::tts as s;
+
+    wit_bindgen::generate!({ world: "tts-provider-plugin", path: "wit" });
+    use exports::inkvault::tts_provider::tts_provider as w;
+
+    struct Adapter;
+
+    impl w::Guest for Adapter {
+        fn providers() -> Vec<w::ProviderInfo> {
+            <Providers as s::TtsProvider>::providers()
+                .into_iter()
+                .map(|p| w::ProviderInfo {
+                    id: p.id,
+                    name: p.name,
+                    default_voice_id: p.default_voice_id,
+                    voices: p
+                        .voices
+                        .into_iter()
+                        .map(|v| w::VoiceInfo {
+                            id: v.id,
+                            name: v.name,
+                            language: v.language,
+                        })
+                        .collect(),
+                    default_model: p.default_model,
+                    models: p.models,
+                    supports_language: p.supports_language,
+                    supports_speed: p.supports_speed,
+                    supports_style: p.supports_style,
+                    requires_network: p.requires_network,
+                })
+                .collect()
+        }
+
+        fn prepare(
+            id: String,
+            i: w::SynthesisInput,
+        ) -> Result<w::PreparedRequest, w::ProviderError> {
+            let i = s::SynthesisInput {
+                text: i.text,
+                language: i.language,
+                voice_id: i.voice_id,
+                model: i.model,
+                speed: i.speed,
+                style: i.style,
+            };
+            <Providers as s::TtsProvider>::prepare(id, i)
+                .map(plan)
+                .map_err(err)
+        }
+
+        fn finish(
+            id: String,
+            c: w::Continuation,
+            r: w::TransportResponse,
+        ) -> Result<w::SynthesisOutput, w::ProviderError> {
+            <Providers as s::TtsProvider>::finish(id, c.opaque, response(r))
+                .map(output)
+                .map_err(err)
+        }
+    }
+
+    fn h(v: s::Header) -> w::Header {
+        w::Header {
+            name: v.name,
+            value: v.value,
+        }
+    }
+
+    fn m(v: s::WebSocketMessage) -> w::WebsocketMessage {
+        w::WebsocketMessage {
+            binary: v.binary,
+            data: v.data,
+        }
+    }
+
+    fn plan(v: s::PreparedRequest) -> w::PreparedRequest {
+        let transport = match v.transport {
+            s::TransportPlan::Local => w::TransportPlan::Local,
+            s::TransportPlan::Http(p) => w::TransportPlan::Http(w::HttpPlan {
+                origin_id: p.origin_id,
+                method: p.method,
+                path: p.path,
+                headers: p.headers.into_iter().map(h).collect(),
+                secret_headers: p
+                    .secret_headers
+                    .into_iter()
+                    .map(|x| w::SecretHeader {
+                        name: x.name,
+                        secret_slot: x.secret_slot,
+                        prefix: x.prefix,
+                        suffix: x.suffix,
+                    })
+                    .collect(),
+                body: p.body,
+                max_response_bytes: p.max_response_bytes,
+                timeout_ms: p.timeout_ms,
+            }),
+            s::TransportPlan::WebSocket(p) => w::TransportPlan::Websocket(w::WebsocketPlan {
+                origin_id: p.origin_id,
+                path: p.path,
+                headers: p.headers.into_iter().map(h).collect(),
+                messages: p.messages.into_iter().map(m).collect(),
+                max_response_bytes: p.max_response_bytes,
+                timeout_ms: p.timeout_ms,
+            }),
+        };
+        w::PreparedRequest {
+            transport,
+            continuation: w::Continuation {
+                opaque: v.continuation,
+            },
+        }
+    }
+
+    fn response(v: w::TransportResponse) -> s::TransportResponse {
+        match v {
+            w::TransportResponse::Local => s::TransportResponse::Local,
+            w::TransportResponse::Http(p) => s::TransportResponse::Http(s::HttpResponse {
+                status: p.status,
+                headers: p
+                    .headers
+                    .into_iter()
+                    .map(|x| s::Header {
+                        name: x.name,
+                        value: x.value,
+                    })
+                    .collect(),
+                body: p.body,
+            }),
+            w::TransportResponse::Websocket(p) => {
+                s::TransportResponse::WebSocket(s::WebSocketResponse {
+                    messages: p
+                        .messages
+                        .into_iter()
+                        .map(|x| s::WebSocketMessage {
+                            binary: x.binary,
+                            data: x.data,
+                        })
+                        .collect(),
+                })
+            }
+        }
+    }
+
+    fn output(v: s::SynthesisOutput) -> w::SynthesisOutput {
+        w::SynthesisOutput {
+            format: match v.format {
+                s::AudioFormat::PcmS16Le => w::AudioFormat::PcmS16le,
+                s::AudioFormat::Wav => w::AudioFormat::Wav,
+                s::AudioFormat::Mp3 => w::AudioFormat::Mp3,
+            },
+            pcm: v.pcm.map(|p| w::PcmInfo {
+                sample_rate_hz: p.sample_rate_hz,
+                channels: p.channels,
+            }),
+            audio: v.audio,
+        }
+    }
+
+    fn err(v: s::ProviderError) -> w::ProviderError {
+        match v {
+            s::ProviderError::InvalidConfig(x) => w::ProviderError::InvalidConfig(x),
+            s::ProviderError::Unsupported(x) => w::ProviderError::Unsupported(x),
+            s::ProviderError::Remote(x) => w::ProviderError::Remote(x),
+            s::ProviderError::InvalidResponse(x) => w::ProviderError::InvalidResponse(x),
+            s::ProviderError::OutputLimit => w::ProviderError::OutputLimit,
+            s::ProviderError::Failed(x) => w::ProviderError::Failed(x),
+        }
+    }
+
+    export!(Adapter);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_is_wav() {
+        let i = SynthesisInput {
+            text: "hello".into(),
+            language: None,
+            voice_id: "test-tone".into(),
+            model: "fixture-v1".into(),
+            speed: None,
+            style: None,
+        };
+        let p = <Providers as TtsProvider>::prepare("mock".into(), i).unwrap();
+        let o = <Providers as TtsProvider>::finish(
+            "mock".into(),
+            p.continuation,
+            TransportResponse::Local,
+        )
+        .unwrap();
+        assert_eq!(&o.audio[..4], b"RIFF");
+    }
+
+    #[test]
+    fn sha_vector() {
+        assert_eq!(
+            sha256(b"abc")
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
