@@ -30,6 +30,7 @@ build: preflight
     mkdir -p "{{root}}/dist"
     cp "{{root}}/target/wasm32-wasip2/release/inkvault_read_aloud_plugin.wasm" "{{root}}/dist/read-aloud.wasm"
     cp "{{root}}/plugin.toml" "{{root}}/dist/plugin.toml"
+    cp "{{root}}/icon.svg" "{{root}}/dist/icon.svg"
 
 clean:
     rm -rf "{{root}}/target" "{{root}}/dist"

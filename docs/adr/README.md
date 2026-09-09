@@ -23,3 +23,5 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0018: Host-owned Read Aloud and viewport paint batching](0018-host-owned-read-aloud-and-viewport-paint-batching.md)
 - [ADR-0019: Host-owned Read Aloud with bounded WASM providers](0019-read-aloud-wasm-provider-boundary.md)
 - [ADR-0020: Activate bounded TTS provider transport and host-owned Read Aloud UI](0020-bounded-tts-provider-transport-and-host-ui.md)
+- [ADR-0021: Adaptive Read Aloud buffering, background recording and bounded plugin visuals](0021-adaptive-read-aloud-recording-and-plugin-visuals.md)
+- [ADR-0022: Content-addressed minimap atlas and bounded editor scroll hot path](0022-content-addressed-minimap-atlas-and-scroll-hot-path.md)

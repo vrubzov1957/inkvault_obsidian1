@@ -1,6 +1,8 @@
 id = "inkvault.read-aloud"
 name = "Read Aloud Providers"
 version = "0.1.0"
+icon = "icon.svg"
+color = "#38BDF8"
 api = "inkvault:tts-provider@0.1.0"
 kind = "wasm-component"
 

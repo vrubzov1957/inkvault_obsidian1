@@ -5,7 +5,12 @@ use crate::{
 };
 use std::ops::Range;
 
-pub const MAX_SPEECH_SEGMENT_CHARS: usize = 600;
+/// Read-aloud requests are deliberately medium sized. Very small sentence-per-request chunks
+/// amplify provider latency and make the playback buffer fragile, while very large requests are
+/// slower to retry and exceed the practical limits of several hosted TTS APIs.
+pub const TARGET_SPEECH_SEGMENT_CHARS: usize = 500;
+pub const MIN_SPEECH_SEGMENT_CHARS: usize = 280;
+pub const MAX_SPEECH_SEGMENT_CHARS: usize = 650;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechScope {
@@ -20,8 +25,13 @@ pub enum SpeechSegmentKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechSegment {
     pub text: String,
+    /// Envelope used for follow/reveal compatibility. `source_ranges` is authoritative for
+    /// highlighting because a provider-sized chunk may span multiple paragraphs while skipping
+    /// excluded blocks such as fenced code.
     pub source: Range<SourceOffset>,
+    pub source_ranges: Vec<Range<SourceOffset>>,
     pub paragraph: usize,
+    pub paragraph_end: usize,
     pub kind: SpeechSegmentKind,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +48,16 @@ struct ProjectedChar {
     ch: char,
     start: usize,
     end: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SpeechUnit {
+    text: String,
+    source: Range<SourceOffset>,
+    paragraph: usize,
+    hard_break_before: bool,
+    force_chunk_start: bool,
+    natural_sentence: bool,
 }
 
 #[must_use]
@@ -59,7 +79,12 @@ pub fn build_speech_plan(
         SpeechScope::FromCaret
     };
     let range = selected.clone().unwrap_or(0..source_len);
-    let segments = project_segments(&snapshot.source, snapshot.revision, range);
+    let segments = project_segments(
+        &snapshot.source,
+        snapshot.revision,
+        range,
+        selected.is_none().then_some(cursor.0),
+    );
     let start_index = if selected.is_some() {
         0
     } else {
@@ -77,22 +102,35 @@ pub fn build_speech_plan(
     }
 }
 
-fn project_segments(source: &str, revision: Revision, range: Range<usize>) -> Vec<SpeechSegment> {
+fn project_segments(
+    source: &str,
+    revision: Revision,
+    range: Range<usize>,
+    cursor: Option<usize>,
+) -> Vec<SpeechSegment> {
     let display = build_reading_display_map(source, revision);
     let frontmatter = yaml_frontmatter_range(source);
-    let mut output = Vec::new();
+    let mut units = Vec::new();
     let mut paragraph = 0usize;
+    let mut hard_break_pending = false;
 
     for block in &display.blocks {
         let block_start = block.source.start.0;
         let block_end = block.source.end.0;
-        if block.code_block.is_some()
-            || block_end <= range.start
-            || block_start >= range.end
+        if block_end <= range.start || block_start >= range.end {
+            continue;
+        }
+        let excluded = block.code_block.is_some()
             || frontmatter
                 .as_ref()
-                .is_some_and(|yaml| block_start < yaml.end && block_end > yaml.start)
-        {
+                .is_some_and(|yaml| block_start < yaml.end && block_end > yaml.start);
+        if excluded {
+            // Never concatenate speech across content that the reading projection deliberately
+            // omits. This keeps the old privacy/semantics boundary while normal paragraphs are
+            // now free to share one provider request.
+            if !units.is_empty() {
+                hard_break_pending = true;
+            }
             continue;
         }
 
@@ -106,10 +144,25 @@ fn project_segments(source: &str, revision: Revision, range: Range<usize>) -> Ve
         if chars.is_empty() {
             continue;
         }
-        flush_projected_block(&mut output, &chars, paragraph);
-        paragraph += 1;
+        let first = units.len();
+        project_block_units(&mut units, &chars, paragraph);
+        if units.len() > first {
+            units[first].hard_break_before = hard_break_pending;
+            hard_break_pending = false;
+            paragraph += 1;
+        }
     }
-    output
+
+    if let Some(cursor) = cursor
+        && let Some(index) = units.iter().position(|unit| unit.source.end.0 > cursor)
+    {
+        // "Read from caret" starts at the first readable sentence at/after the caret. Force a
+        // provider chunk boundary here so coalescing preceding paragraphs never makes playback
+        // jump backwards merely to reach the ~500-character target.
+        units[index].force_chunk_start = true;
+    }
+
+    pack_speech_units(&units)
 }
 
 fn collect_run_chars(
@@ -260,37 +313,32 @@ fn html_tag_end(chars: &[ProjectedChar], start: usize) -> Option<usize> {
     None
 }
 
-fn flush_projected_block(
-    output: &mut Vec<SpeechSegment>,
-    chars: &[ProjectedChar],
-    paragraph: usize,
-) {
-    let mut start = 0usize;
+fn project_block_units(output: &mut Vec<SpeechUnit>, chars: &[ProjectedChar], paragraph: usize) {
+    let mut sentence_start = 0usize;
     for index in 0..chars.len() {
         let boundary = matches!(chars[index].ch, '.' | '!' | '?' | '。' | '！' | '？')
             && chars
                 .get(index + 1)
                 .is_none_or(|next| next.ch.is_whitespace());
         if boundary || index + 1 == chars.len() {
-            push_segment(output, chars, start, index + 1, paragraph);
-            start = index + 1;
+            push_unit_slices(output, chars, sentence_start, index + 1, paragraph);
+            sentence_start = index + 1;
         }
     }
 }
 
-fn push_segment(
-    output: &mut Vec<SpeechSegment>,
+fn push_unit_slices(
+    output: &mut Vec<SpeechUnit>,
     chars: &[ProjectedChar],
     mut start: usize,
     end: usize,
     paragraph: usize,
 ) {
-    while start < end && chars[start].ch.is_whitespace() {
-        start += 1;
-    }
+    start = trim_char_start(chars, start, end);
     if start >= end {
         return;
     }
+    let whole_sentence = end.saturating_sub(start) <= MAX_SPEECH_SEGMENT_CHARS;
     let mut chunk = start;
     while chunk < end {
         let mut stop = (chunk + MAX_SPEECH_SEGMENT_CHARS).min(end);
@@ -302,22 +350,24 @@ fn push_segment(
         {
             stop = split;
         }
-        let text = chars[chunk..stop]
-            .iter()
-            .map(|item| item.ch)
-            .collect::<String>()
-            .trim()
-            .to_owned();
-        if !text.is_empty() {
-            output.push(SpeechSegment {
+        let slice_start = trim_char_start(chars, chunk, stop);
+        let mut slice_end = stop;
+        while slice_end > slice_start && chars[slice_end - 1].ch.is_whitespace() {
+            slice_end -= 1;
+        }
+        if slice_start < slice_end {
+            let text = chars[slice_start..slice_end]
+                .iter()
+                .map(|item| item.ch)
+                .collect::<String>();
+            output.push(SpeechUnit {
                 text,
-                source: SourceOffset(chars[chunk].start)..SourceOffset(chars[stop - 1].end),
+                source: SourceOffset(chars[slice_start].start)
+                    ..SourceOffset(chars[slice_end - 1].end),
                 paragraph,
-                kind: if start == chunk && stop == end {
-                    SpeechSegmentKind::Sentence
-                } else {
-                    SpeechSegmentKind::ParagraphChunk
-                },
+                hard_break_before: false,
+                force_chunk_start: false,
+                natural_sentence: whole_sentence && slice_start == start && slice_end == end,
             });
         }
         chunk = stop;
@@ -325,6 +375,113 @@ fn push_segment(
             chunk += 1;
         }
     }
+}
+
+fn pack_speech_units(units: &[SpeechUnit]) -> Vec<SpeechSegment> {
+    #[derive(Default)]
+    struct PendingChunk {
+        text: String,
+        source_ranges: Vec<Range<SourceOffset>>,
+        paragraph: Option<usize>,
+        paragraph_end: usize,
+        natural_sentence_count: usize,
+        unit_count: usize,
+    }
+
+    fn flush(output: &mut Vec<SpeechSegment>, pending: &mut PendingChunk) {
+        if pending.text.is_empty() {
+            return;
+        }
+        let Some(first_source) = pending.source_ranges.first().cloned() else {
+            pending.text.clear();
+            return;
+        };
+        let last_source = pending
+            .source_ranges
+            .last()
+            .cloned()
+            .unwrap_or(first_source.clone());
+        let paragraph = pending.paragraph.unwrap_or(0);
+        output.push(SpeechSegment {
+            text: std::mem::take(&mut pending.text),
+            source: first_source.start..last_source.end,
+            source_ranges: std::mem::take(&mut pending.source_ranges),
+            paragraph,
+            paragraph_end: pending.paragraph_end,
+            kind: if pending.unit_count == 1 && pending.natural_sentence_count == 1 {
+                SpeechSegmentKind::Sentence
+            } else {
+                SpeechSegmentKind::ParagraphChunk
+            },
+        });
+        pending.paragraph = None;
+        pending.paragraph_end = 0;
+        pending.natural_sentence_count = 0;
+        pending.unit_count = 0;
+    }
+
+    let mut output = Vec::new();
+    let mut pending = PendingChunk::default();
+    for (index, unit) in units.iter().enumerate() {
+        if (unit.hard_break_before || unit.force_chunk_start) && !pending.text.is_empty() {
+            flush(&mut output, &mut pending);
+        }
+
+        let separator = if pending.text.is_empty() {
+            ""
+        } else if pending.paragraph_end != unit.paragraph {
+            // Preserve structural pauses for providers that understand multiline text. This is
+            // intentionally not whitespace-normalized away: short paragraphs/list items can now
+            // share one request without becoming one run-on sentence.
+            "\n\n"
+        } else {
+            " "
+        };
+        let current_len = pending.text.chars().count();
+        let candidate_len = current_len
+            .saturating_add(separator.chars().count())
+            .saturating_add(unit.text.chars().count());
+        let remaining_after = units[index + 1..]
+            .iter()
+            .take_while(|next| !next.hard_break_before && !next.force_chunk_start)
+            .map(|next| next.text.chars().count().saturating_add(1))
+            .sum::<usize>();
+        let split_near_target = !pending.text.is_empty()
+            && current_len >= MIN_SPEECH_SEGMENT_CHARS
+            && candidate_len > TARGET_SPEECH_SEGMENT_CHARS
+            && remaining_after >= MIN_SPEECH_SEGMENT_CHARS
+            && TARGET_SPEECH_SEGMENT_CHARS.saturating_sub(current_len)
+                <= candidate_len.saturating_sub(TARGET_SPEECH_SEGMENT_CHARS);
+        if !pending.text.is_empty()
+            && (candidate_len > MAX_SPEECH_SEGMENT_CHARS || split_near_target)
+        {
+            flush(&mut output, &mut pending);
+        }
+
+        let separator = if pending.text.is_empty() {
+            ""
+        } else if pending.paragraph_end != unit.paragraph {
+            "\n\n"
+        } else {
+            " "
+        };
+        pending.text.push_str(separator);
+        pending.text.push_str(&unit.text);
+        pending.source_ranges.push(unit.source.clone());
+        pending.paragraph.get_or_insert(unit.paragraph);
+        pending.paragraph_end = unit.paragraph;
+        pending.natural_sentence_count += usize::from(unit.natural_sentence);
+        pending.unit_count = pending.unit_count.saturating_add(1);
+    }
+    flush(&mut output, &mut pending);
+    output
+}
+
+fn trim_char_start(chars: &[ProjectedChar], mut start: usize, end: usize) -> usize {
+    while start < end && chars[start].ch.is_whitespace() {
+        start += 1;
+    }
+    start
 }
 
 fn yaml_frontmatter_range(source: &str) -> Option<Range<usize>> {
@@ -395,7 +552,39 @@ mod tests {
     fn caps_long_unicode_segments() {
         let s = snap(&"ж".repeat(1400));
         let p = build_speech_plan(&s, SourceOffset(0), None);
-        assert!(p.segments.iter().all(|x| x.text.chars().count() <= 600));
+        assert!(
+            p.segments
+                .iter()
+                .all(|x| x.text.chars().count() <= MAX_SPEECH_SEGMENT_CHARS)
+        );
+    }
+
+    #[test]
+    fn short_sentences_are_coalesced_into_provider_sized_chunks() {
+        let sentence = "A compact sentence with enough words to exercise batching. ";
+        let s = snap(&sentence.repeat(18));
+        let p = build_speech_plan(&s, SourceOffset(0), None);
+        assert!(p.segments.len() < 8, "segments: {:?}", p.segments);
+        assert!(
+            p.segments
+                .iter()
+                .all(|segment| segment.text.chars().count() <= MAX_SPEECH_SEGMENT_CHARS)
+        );
+        assert!(
+            p.segments
+                .iter()
+                .take(p.segments.len().saturating_sub(1))
+                .all(|segment| segment.text.chars().count() >= MIN_SPEECH_SEGMENT_CHARS)
+        );
+    }
+
+    #[test]
+    fn caret_sentence_starts_a_new_chunk_even_when_paragraph_is_batched() {
+        let source = "First short sentence. Second short sentence. Third short sentence. Fourth short sentence.";
+        let s = snap(source);
+        let cursor = SourceOffset(source.find("Third").unwrap());
+        let p = build_speech_plan(&s, cursor, None);
+        assert!(p.segments[p.start_index].text.starts_with("Third"));
     }
 
     #[test]
@@ -430,31 +619,74 @@ mod tests {
     }
 
     #[test]
-    fn list_items_keep_item_boundaries_without_speaking_markdown_markers() {
+    fn list_items_keep_structural_pauses_while_sharing_provider_chunks() {
         let s = snap(
             "Features:\n- First item\n* Second **bold** item\n1. Third item\n- [x] Done item\n",
         );
         let p = build_speech_plan(&s, SourceOffset(0), None);
-        let texts = p
-            .segments
-            .iter()
-            .map(|segment| segment.text.as_str())
-            .collect::<Vec<_>>();
+        assert_eq!(p.segments.len(), 1);
         assert_eq!(
-            texts,
-            vec![
-                "Features.",
-                "First item",
-                "Second bold item",
-                "Third item",
-                "Done item",
-            ]
+            p.segments[0].text,
+            "Features.\n\nFirst item\n\nSecond bold item\n\nThird item\n\nDone item"
+        );
+        assert_eq!(p.segments[0].paragraph, 0);
+        assert_eq!(p.segments[0].paragraph_end, 4);
+        assert_eq!(p.segments[0].source_ranges.len(), 5);
+        assert!(!p.segments[0].text.contains('*'));
+        assert!(!p.segments[0].text.contains("[x]"));
+    }
+
+    #[test]
+    fn short_paragraphs_batch_across_block_boundaries_toward_provider_target() {
+        let paragraph =
+            "A short paragraph with enough ordinary words to make batching behavior measurable.";
+        let source = (0..12)
+            .map(|index| format!("{paragraph} Number {index}."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let p = build_speech_plan(&snap(&source), SourceOffset(0), None);
+        assert!(p.segments.len() < 12, "segments: {:?}", p.segments);
+        assert!(
+            p.segments
+                .iter()
+                .any(|segment| segment.text.contains("\n\n"))
         );
         assert!(
             p.segments
-                .windows(2)
-                .all(|pair| pair[0].paragraph != pair[1].paragraph)
+                .iter()
+                .all(|segment| segment.text.chars().count() <= MAX_SPEECH_SEGMENT_CHARS)
         );
+        assert!(
+            p.segments
+                .iter()
+                .take(p.segments.len().saturating_sub(1))
+                .all(|segment| segment.text.chars().count() >= MIN_SPEECH_SEGMENT_CHARS)
+        );
+    }
+
+    #[test]
+    fn excluded_code_is_a_hard_batch_boundary_and_never_part_of_highlight_ranges() {
+        let before = "Before text with enough words for the spoken projection. ".repeat(5);
+        let after = "After text with enough words for the spoken projection. ".repeat(5);
+        let source = format!("{before}\n\n```rust\nlet secret = 42;\n```\n\n{after}");
+        let code_start = source.find("```rust").unwrap();
+        let code_end = source.rfind("```").unwrap() + 3;
+        let p = build_speech_plan(&snap(&source), SourceOffset(0), None);
+        assert!(p.segments.len() >= 2);
+        assert!(
+            p.segments
+                .iter()
+                .all(|segment| !segment.text.contains("secret"))
+        );
+        assert!(p.segments.iter().all(|segment| {
+            segment
+                .source_ranges
+                .iter()
+                .all(|range| range.end.0 <= code_start || range.start.0 >= code_end)
+        }));
+        assert!(p.segments.iter().all(|segment| {
+            !(segment.source.start.0 < code_start && segment.source.end.0 > code_end)
+        }));
     }
 
     #[test]

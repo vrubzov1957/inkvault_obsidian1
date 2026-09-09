@@ -2,32 +2,32 @@ use crate::{
     minimap::{
         MinimapSnapshot,
         model::MINIMAP_VISUAL_ROW_PITCH_PX,
-        rasterizer::{MinimapPalette, rasterize},
+        rasterizer::{MinimapPalette, rasterize_sampled_atlas},
     },
     ui::shell::{ACCENT, BG_EDITOR, CODE, EDITOR_TEXT, LINK, MINIMAP_CODE_BG, TEXT_MUTED},
 };
-use gpui::{RenderImage, Rgba, canvas, fill, prelude::*, px, size};
+use gpui::{ContentMask, RenderImage, Rgba, canvas, fill, prelude::*, px, size};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 const MINIMAP_FOLLOW_MARGIN_FRACTION: f32 = 0.18;
-/// Re-rasterizing the minimap texture for every one-row scroll step is expensive. Keep the
-/// texture window on small visual-row quanta while the highlight itself still moves every frame.
-const MINIMAP_TEXTURE_WINDOW_STEP_ROWS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TextureSignature {
+struct TextureIdentity {
     document_id: inkvault_core::DocumentId,
     revision: inkvault_core::Revision,
     width: u32,
-    height: u32,
     max_columns: u16,
-    window_start_visual_row: u32,
     theme_generation: u64,
+    scale_factor_bits: u32,
 }
 
+/// The minimap texture is content-addressed, not scroll-addressed. `image` is a compact atlas of
+/// the bounded sampled rows for one immutable minimap snapshot. During scrolling GPUI only moves
+/// that retained image under a clip and paints the viewport overlay; no bitmap allocation,
+/// rerasterization or image upload is allowed on the scroll-position path.
 #[derive(Default)]
 pub struct MinimapTextureCache {
-    signature: Option<TextureSignature>,
+    identity: Option<TextureIdentity>,
     image: Option<Arc<RenderImage>>,
     window_start_visual_row: u32,
     visible_visual_rows: u32,
@@ -41,13 +41,45 @@ impl MinimapTextureCache {
         (self.window_start_visual_row as f32 + local)
             .clamp(0.0, snapshot.visual_row_count.saturating_sub(1) as f32)
     }
+
+    fn image_for_snapshot(
+        &mut self,
+        snapshot: &MinimapSnapshot,
+        identity: TextureIdentity,
+        width: u32,
+        palette: MinimapPalette,
+        window: &mut gpui::Window,
+    ) -> Option<Arc<RenderImage>> {
+        if self.identity == Some(identity)
+            && let Some(image) = self.image.as_ref()
+        {
+            return Some(image.clone());
+        }
+
+        // Content/theme/device identity changed. Build one bounded atlas once, then retain it for
+        // every scroll frame of this snapshot. This is deliberately the only raster/upload site in
+        // the minimap painter.
+        let bitmap = rasterize_sampled_atlas(snapshot, width, palette);
+        debug_assert_eq!(bitmap.document_id, snapshot.document_id);
+        debug_assert_eq!(bitmap.revision, snapshot.revision);
+        let buffer = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.pixels)?;
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+        if let Some(previous) = self.image.replace(image.clone()) {
+            let _ = window.drop_image(previous);
+        }
+        self.identity = Some(identity);
+        Some(image)
+    }
 }
 
-/// Paint the projected visual snapshot as one cached image and keep the viewport highlight as a
-/// separate overlay. Unlike the old whole-document compression, tall notes use a fixed-pitch
-/// minimap window that follows the editor only when the highlight approaches a comfort margin.
-/// Short notes stay packed at the top, so the highlight can never falsely travel through blank
-/// minimap space just because the editor itself reached the bottom.
+/// Paint a retained sampled-row atlas plus a separate viewport highlight.
+///
+/// The atlas has at most the bounded minimap sample count (4096 rows), even for a much larger
+/// document. It is stretched to the document's virtual fixed-pitch height and clipped to the
+/// current sticky minimap window. Therefore editor scrolling changes only a transform/clip and the
+/// lightweight highlight geometry. Pixel generation is keyed solely by immutable content/theme/
+/// device identity, following the same retained-content principle used by Nexus' viewport scene
+/// caches.
 pub fn render(
     snapshot: Arc<MinimapSnapshot>,
     viewport_start_row: f32,
@@ -80,43 +112,49 @@ pub fn render(
                     cache.window_start_visual_row,
                 )
             };
-            let signature = TextureSignature {
+            let identity = TextureIdentity {
                 document_id: snapshot.document_id,
                 revision: snapshot.revision,
                 width,
-                height,
                 max_columns: snapshot.max_columns,
-                window_start_visual_row,
                 theme_generation,
+                scale_factor_bits: scale_factor.to_bits(),
             };
 
             let image = {
                 let mut cache = texture_cache.borrow_mut();
                 cache.window_start_visual_row = window_start_visual_row;
                 cache.visible_visual_rows = visible_visual_rows.max(1);
-                if cache.signature != Some(signature) || cache.image.is_none() {
-                    let bitmap =
-                        rasterize(&snapshot, width, height, palette, window_start_visual_row);
-                    debug_assert_eq!(bitmap.document_id, snapshot.document_id);
-                    debug_assert_eq!(bitmap.revision, snapshot.revision);
-                    let Some(buffer) =
-                        image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.pixels)
-                    else {
-                        return;
-                    };
-                    let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
-                    if let Some(previous) = cache.image.replace(image.clone()) {
-                        let _ = window.drop_image(previous);
-                    }
-                    cache.signature = Some(signature);
-                }
-                cache.image.clone()
+                cache.image_for_snapshot(&snapshot, identity, width, palette, window)
             };
 
+            // `editor-minimap` already owns BG_EDITOR, so custom paint does not submit a redundant
+            // background quad. Besides saving one quad per frame, this avoids passing a semantic
+            // ThemeColorToken directly to `fill` (GPUI 0.2.2 accepts concrete Hsla/Rgba there).
             if let Some(image) = image {
-                let _ = window.paint_image(bounds, Default::default(), image, 0, false);
+                let clip_bounds = window.content_mask().bounds.intersect(&bounds);
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: clip_bounds,
+                    }),
+                    |window| {
+                        let pitch = MINIMAP_VISUAL_ROW_PITCH_PX as f32;
+                        let virtual_height =
+                            (snapshot.visual_row_count.max(1) as f32 * pitch) / scale_factor;
+                        let y = -(window_start_visual_row as f32 * pitch) / scale_factor;
+                        let image_bounds = gpui::Bounds::new(
+                            gpui::Point::new(bounds.origin.x, bounds.origin.y + px(y)),
+                            size(bounds.size.width, px(virtual_height.max(1.0))),
+                        );
+                        let _ =
+                            window.paint_image(image_bounds, Default::default(), image, 0, false);
+                    },
+                );
             }
 
+            // Keep the viewport marker as a separate overlay over the retained atlas. It must
+            // never become part of cached minimap pixels, otherwise every scroll frame invalidates
+            // the expensive content image.
             let pitch = MINIMAP_VISUAL_ROW_PITCH_PX as f32;
             let start_device = ((viewport_start_row - window_start_visual_row as f32) * pitch)
                 .clamp(0.0, height as f32);
@@ -142,6 +180,33 @@ pub fn render(
     .size_full()
 }
 
+/// Map the editor's stable source-line scroll units to exact minimap visual rows. This conversion
+/// deliberately does not read virtual-list row measurements: those become available incrementally
+/// during GPUI layout and made the minimap viewport thumb jump while scrolling upward.
+#[must_use]
+pub fn visual_row_for_source_units(
+    snapshot: &MinimapSnapshot,
+    total_source_units: f32,
+    source_units: f32,
+) -> f32 {
+    if total_source_units <= f32::EPSILON {
+        return 0.0;
+    }
+    let clamped = source_units.clamp(0.0, total_source_units);
+    if clamped >= total_source_units - f32::EPSILON {
+        return snapshot.visual_row_count.max(1) as f32;
+    }
+    let max_line = snapshot.source_line_count.saturating_sub(1) as usize;
+    let line = (clamped.floor() as usize).min(max_line);
+    let fraction = (clamped - clamped.floor()).clamp(0.0, 0.999);
+    let start = snapshot.visual_start_row_for_source_line(line);
+    let end = snapshot
+        .visual_end_row_for_source_line(line)
+        .max(start + 1.0);
+    start + (end - start) * fraction
+}
+
+#[must_use]
 pub fn stable_viewport_visual_span(
     snapshot: &MinimapSnapshot,
     total_source_units: f32,
@@ -151,25 +216,12 @@ pub fn stable_viewport_visual_span(
     if total_source_units <= f32::EPSILON {
         return 1.0;
     }
-
-    let source_to_visual = |source_units: f32| {
-        let clamped = source_units.clamp(0.0, total_source_units);
-        if clamped >= total_source_units - f32::EPSILON {
-            return snapshot.visual_row_count.max(1) as f32;
-        }
-        let max_line = snapshot.source_line_count.saturating_sub(1) as usize;
-        let line = (clamped.floor() as usize).min(max_line);
-        let fraction = (clamped - clamped.floor()).clamp(0.0, 0.999);
-        let start = snapshot.visual_start_row_for_source_line(line);
-        let end = snapshot
-            .visual_end_row_for_source_line(line)
-            .max(start + 1.0);
-        start + (end - start) * fraction
-    };
-
-    let visual_start = source_to_visual(top_source_units);
-    let visual_end =
-        source_to_visual((top_source_units + visible_source_units).min(total_source_units));
+    let visual_start = visual_row_for_source_units(snapshot, total_source_units, top_source_units);
+    let visual_end = visual_row_for_source_units(
+        snapshot,
+        total_source_units,
+        (top_source_units + visible_source_units).min(total_source_units),
+    );
     (visual_end - visual_start).max(1.0)
 }
 
@@ -195,15 +247,11 @@ fn follow_window_start(
     let viewport_end = viewport_end.max(viewport_start as f32).ceil() as u32;
 
     if viewport_start < start.saturating_add(margin) {
-        let desired = viewport_start.saturating_sub(margin);
-        start = desired / MINIMAP_TEXTURE_WINDOW_STEP_ROWS * MINIMAP_TEXTURE_WINDOW_STEP_ROWS;
+        start = viewport_start.saturating_sub(margin);
     } else if viewport_end > start.saturating_add(visible_rows).saturating_sub(margin) {
-        let desired = viewport_end
+        start = viewport_end
             .saturating_add(margin)
             .saturating_sub(visible_rows);
-        start = desired.saturating_add(MINIMAP_TEXTURE_WINDOW_STEP_ROWS - 1)
-            / MINIMAP_TEXTURE_WINDOW_STEP_ROWS
-            * MINIMAP_TEXTURE_WINDOW_STEP_ROWS;
     }
     start.min(max_start)
 }
@@ -235,7 +283,9 @@ fn bgra(color: impl Into<Rgba>) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{follow_window_start, palette, stable_viewport_visual_span};
+    use super::{
+        follow_window_start, palette, stable_viewport_visual_span, visual_row_for_source_units,
+    };
     use crate::minimap::MinimapSnapshot;
     use inkvault_core::{DocumentId, Revision};
     use std::sync::Arc;
@@ -272,27 +322,31 @@ mod tests {
     }
 
     #[test]
-    fn long_minimap_uses_sticky_following_instead_of_whole_document_compression() {
+    fn source_units_map_deterministically_across_wrapped_lines() {
+        let snapshot = MinimapSnapshot {
+            document_id: DocumentId(1),
+            revision: Revision(1),
+            source_line_count: 4,
+            visual_row_count: 7,
+            max_columns: 83,
+            source_visual_starts: Arc::from([0, 2, 3, 6, 7]),
+            sampled_rows: Arc::from([]),
+        };
+        assert!((visual_row_for_source_units(&snapshot, 4.0, 0.5) - 1.0).abs() < 0.001);
+        assert!((visual_row_for_source_units(&snapshot, 4.0, 2.5) - 4.5).abs() < 0.001);
+        assert!((visual_row_for_source_units(&snapshot, 4.0, 4.0) - 7.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn long_minimap_follows_smoothly_without_quantized_texture_jumps() {
         let visible = 100;
         assert_eq!(follow_window_start(1000, visible, 10.0, 30.0, 0), 0);
         assert_eq!(follow_window_start(1000, visible, 60.0, 75.0, 0), 0);
         let shifted = follow_window_start(1000, visible, 82.0, 96.0, 0);
         assert!(shifted > 0);
         assert!(shifted < 82);
-        assert_eq!(shifted % super::MINIMAP_TEXTURE_WINDOW_STEP_ROWS, 0);
         let next = follow_window_start(1000, visible, 83.0, 97.0, shifted);
-        assert_eq!(
-            next, shifted,
-            "small scrolls must reuse the same raster window"
-        );
-    }
-
-    #[test]
-    fn minimap_texture_window_moves_in_bounded_quanta() {
-        let visible = 120;
-        let first = follow_window_start(2000, visible, 100.0, 118.0, 0);
-        let second = follow_window_start(2000, visible, 101.0, 119.0, first);
-        assert_eq!(first, second);
-        assert_eq!(first % super::MINIMAP_TEXTURE_WINDOW_STEP_ROWS, 0);
+        assert!(next >= shifted);
+        assert!(next.saturating_sub(shifted) <= 2);
     }
 }

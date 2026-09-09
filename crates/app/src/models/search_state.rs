@@ -19,17 +19,29 @@ pub struct PendingSearchJump {
     pub terms: Arc<[String]>,
 }
 
+#[derive(Clone, Debug)]
+struct SearchInputSnapshot {
+    query: String,
+    selection_utf16: Range<usize>,
+    selection_reversed: bool,
+}
+
+const SEARCH_INPUT_HISTORY_LIMIT: usize = 100;
+
 pub struct SearchState {
     pub mode: SearchMode,
     /// Logical text-input focus. Global search may remain visible while the editor owns typing.
     pub input_focused: bool,
     pub query: String,
-    /// Platform text-input selection for the one-line Spotlight field, in UTF-16 code units.
+    /// Platform text-input selection for the active one-line search field, in UTF-16 code units.
     pub input_selection_utf16: Range<usize>,
     /// Whether the active caret is at the start of `input_selection_utf16`.
     pub input_selection_reversed: bool,
-    /// Active IME marked range for Spotlight, in UTF-16 code units.
+    /// Active IME marked range for the active search field, in UTF-16 code units.
     pub input_marked_range_utf16: Option<Range<usize>>,
+    /// Bounded one-line edit history shared by Spotlight and persistent global search.
+    input_undo: Vec<SearchInputSnapshot>,
+    input_redo: Vec<SearchInputSnapshot>,
     pub spotlight_commands: Vec<SpotlightCommandMatch>,
     pub spotlight_paths: Vec<PathItem>,
     pub spotlight_content: Vec<SearchHit>,
@@ -148,11 +160,68 @@ impl SearchState {
         }
     }
 
-    pub fn reset_spotlight_input_caret_to_end(&mut self) {
+    pub fn reset_input_caret_to_end(&mut self) {
         let end = self.query.encode_utf16().count();
         self.input_selection_utf16 = end..end;
         self.input_selection_reversed = false;
         self.input_marked_range_utf16 = None;
+    }
+
+    pub fn clear_input_history(&mut self) {
+        self.input_undo.clear();
+        self.input_redo.clear();
+    }
+
+    pub fn checkpoint_input_edit(&mut self) {
+        let snapshot = SearchInputSnapshot {
+            query: self.query.clone(),
+            selection_utf16: self.input_selection_utf16.clone(),
+            selection_reversed: self.input_selection_reversed,
+        };
+        if self.input_undo.last().is_some_and(|previous| {
+            previous.query == snapshot.query
+                && previous.selection_utf16 == snapshot.selection_utf16
+                && previous.selection_reversed == snapshot.selection_reversed
+        }) {
+            return;
+        }
+        self.input_undo.push(snapshot);
+        if self.input_undo.len() > SEARCH_INPUT_HISTORY_LIMIT {
+            self.input_undo.remove(0);
+        }
+        self.input_redo.clear();
+    }
+
+    pub fn undo_input_edit(&mut self) -> bool {
+        let Some(previous) = self.input_undo.pop() else {
+            return false;
+        };
+        self.input_redo.push(SearchInputSnapshot {
+            query: self.query.clone(),
+            selection_utf16: self.input_selection_utf16.clone(),
+            selection_reversed: self.input_selection_reversed,
+        });
+        self.query = previous.query;
+        self.input_selection_utf16 = previous.selection_utf16;
+        self.input_selection_reversed = previous.selection_reversed;
+        self.input_marked_range_utf16 = None;
+        true
+    }
+
+    pub fn redo_input_edit(&mut self) -> bool {
+        let Some(next) = self.input_redo.pop() else {
+            return false;
+        };
+        self.input_undo.push(SearchInputSnapshot {
+            query: self.query.clone(),
+            selection_utf16: self.input_selection_utf16.clone(),
+            selection_reversed: self.input_selection_reversed,
+        });
+        self.query = next.query;
+        self.input_selection_utf16 = next.selection_utf16;
+        self.input_selection_reversed = next.selection_reversed;
+        self.input_marked_range_utf16 = None;
+        true
     }
 
     pub fn clear_spotlight_async_results(&mut self) {
@@ -174,6 +243,8 @@ impl Default for SearchState {
             input_selection_utf16: 0..0,
             input_selection_reversed: false,
             input_marked_range_utf16: None,
+            input_undo: Vec::new(),
+            input_redo: Vec::new(),
             spotlight_commands: Vec::new(),
             spotlight_paths: Vec::new(),
             spotlight_content: Vec::new(),
@@ -218,10 +289,50 @@ mod tests {
         };
         state.input_selection_utf16 = 0..0;
         state.input_marked_range_utf16 = Some(0..1);
-        state.reset_spotlight_input_caret_to_end();
+        state.reset_input_caret_to_end();
         assert_eq!(state.input_selection_utf16, 4..4);
         assert!(!state.input_selection_reversed);
         assert!(state.input_marked_range_utf16.is_none());
+    }
+
+    #[test]
+    fn search_input_history_restores_query_and_utf16_selection() {
+        let mut state = SearchState {
+            mode: SearchMode::Global,
+            query: "A😀я".into(),
+            ..SearchState::default()
+        };
+        state.input_selection_utf16 = 1..3;
+        state.input_selection_reversed = true;
+        state.checkpoint_input_edit();
+
+        state.query = "changed".into();
+        state.input_selection_utf16 = 7..7;
+        state.input_selection_reversed = false;
+        assert!(state.undo_input_edit());
+        assert_eq!(state.query, "A😀я");
+        assert_eq!(state.input_selection_utf16, 1..3);
+        assert!(state.input_selection_reversed);
+
+        assert!(state.redo_input_edit());
+        assert_eq!(state.query, "changed");
+        assert_eq!(state.input_selection_utf16, 7..7);
+        assert!(!state.input_selection_reversed);
+    }
+
+    #[test]
+    fn duplicate_search_input_checkpoints_do_not_consume_history() {
+        let mut state = SearchState {
+            query: "same".into(),
+            ..SearchState::default()
+        };
+        state.reset_input_caret_to_end();
+        state.checkpoint_input_edit();
+        state.checkpoint_input_edit();
+        state.query.push('!');
+        assert!(state.undo_input_edit());
+        assert_eq!(state.query, "same");
+        assert!(!state.undo_input_edit());
     }
 
     #[test]

@@ -11,14 +11,17 @@ use thiserror::Error;
 
 const MAX_COMPONENT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_ICON_BYTES: u64 = 64 * 1024;
 const ENABLED_MARKER: &str = ".enabled";
 const MANIFEST_NAME: &str = "plugin.toml";
 const COMPONENT_NAME: &str = "component.wasm";
+const ICON_NAME: &str = "icon.svg";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledPlugin {
     pub manifest: PluginManifest,
     pub component_path: PathBuf,
+    pub icon_path: Option<PathBuf>,
     pub enabled: bool,
 }
 
@@ -112,6 +115,10 @@ pub enum PluginStoreError {
     ComponentTooLarge,
     #[error("plugin component does not start with the WebAssembly magic bytes")]
     InvalidComponent,
+    #[error("plugin SVG illustration exceeds the 64 KiB local-install limit")]
+    IconTooLarge,
+    #[error("plugin SVG illustration is not accepted: {0}")]
+    InvalidIcon(String),
     #[error("manifest validation failed: {0}")]
     Manifest(String),
     #[error("plugin `{0}` is not installed")]
@@ -179,6 +186,16 @@ impl PluginStore {
         let manifest = PluginManifest::parse(&manifest_bytes)
             .map_err(|error| PluginStoreError::Manifest(error.to_string()))?;
         validate_component_file(&component_path)?;
+        let icon_path = manifest.icon.as_ref().map(|icon| {
+            manifest_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(icon)
+        });
+        if let Some(icon_path) = icon_path.as_deref() {
+            reject_symlink(icon_path)?;
+            validate_icon_file(icon_path)?;
+        }
 
         fs::create_dir_all(&self.root)?;
         let final_dir = self.root.join(&manifest.id);
@@ -200,6 +217,9 @@ impl PluginStore {
         let install_result = (|| -> Result<(), PluginStoreError> {
             write_new_file(&staging.join(MANIFEST_NAME), &manifest_bytes)?;
             copy_bounded(&component_path, &staging.join(COMPONENT_NAME))?;
+            if let Some(icon_path) = icon_path.as_deref() {
+                copy_bounded_to(icon_path, &staging.join(ICON_NAME), MAX_ICON_BYTES)?;
+            }
             // Installation is intentionally fail-closed: new bytes are disabled until the
             // foreground enable flow validates the exact installed component against the
             // supported WIT world. Existing package bytes are immutable; replacement requires
@@ -274,9 +294,15 @@ impl PluginStore {
             ));
         }
         validate_component_file(&component_path)?;
+        let icon_path = manifest.icon.as_ref().map(|_| dir.join(ICON_NAME));
+        if let Some(icon_path) = icon_path.as_deref() {
+            reject_symlink(icon_path)?;
+            validate_icon_file(icon_path)?;
+        }
         Ok(InstalledPlugin {
             manifest,
             component_path,
+            icon_path,
             enabled: dir.join(ENABLED_MARKER).is_file(),
         })
     }
@@ -348,6 +374,55 @@ fn validate_component_file(path: &Path) -> Result<(), PluginStoreError> {
     Ok(())
 }
 
+fn validate_icon_file(path: &Path) -> Result<(), PluginStoreError> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(PluginStoreError::InvalidIcon(format!(
+            "not a regular file: {}",
+            path.display()
+        )));
+    }
+    if metadata.len() > MAX_ICON_BYTES {
+        return Err(PluginStoreError::IconTooLarge);
+    }
+    let bytes = read_bounded(path, MAX_ICON_BYTES)?;
+    validate_icon_bytes(&bytes)
+}
+
+pub(crate) fn validate_icon_bytes(bytes: &[u8]) -> Result<(), PluginStoreError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| PluginStoreError::InvalidIcon("SVG must be UTF-8".into()))?;
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("<svg") {
+        return Err(PluginStoreError::InvalidIcon(
+            "document has no <svg> root".into(),
+        ));
+    }
+    const FORBIDDEN: &[&str] = &[
+        "<script",
+        "<image",
+        "<foreignobject",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<style",
+        "href=",
+        "url(",
+        "@import",
+        "<!entity",
+        "<?xml-stylesheet",
+        "onload=",
+        "onclick=",
+        "onerror=",
+    ];
+    if let Some(token) = FORBIDDEN.iter().find(|token| lower.contains(**token)) {
+        return Err(PluginStoreError::InvalidIcon(format!(
+            "forbidden SVG construct `{token}`"
+        )));
+    }
+    Ok(())
+}
+
 fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, PluginStoreError> {
     let metadata = fs::metadata(path)?;
     if metadata.len() > max {
@@ -360,20 +435,40 @@ fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, PluginStoreError> {
 }
 
 fn copy_bounded(source: &Path, destination: &Path) -> Result<(), PluginStoreError> {
-    let metadata = fs::metadata(source)?;
-    if metadata.len() > MAX_COMPONENT_BYTES {
+    copy_bounded_to(source, destination, MAX_COMPONENT_BYTES)?;
+    if fs::metadata(destination)?.len() > MAX_COMPONENT_BYTES {
         return Err(PluginStoreError::ComponentTooLarge);
+    }
+    Ok(())
+}
+
+fn copy_bounded_to(
+    source: &Path,
+    destination: &Path,
+    max_bytes: u64,
+) -> Result<(), PluginStoreError> {
+    let metadata = fs::metadata(source)?;
+    if metadata.len() > max_bytes {
+        return if max_bytes == MAX_ICON_BYTES {
+            Err(PluginStoreError::IconTooLarge)
+        } else {
+            Err(PluginStoreError::ComponentTooLarge)
+        };
     }
     let reader = fs::File::open(source)?;
     let mut writer = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)?;
-    io::copy(&mut reader.take(MAX_COMPONENT_BYTES + 1), &mut writer)?;
+    io::copy(&mut reader.take(max_bytes + 1), &mut writer)?;
     writer.flush()?;
     writer.sync_all()?;
-    if fs::metadata(destination)?.len() > MAX_COMPONENT_BYTES {
-        return Err(PluginStoreError::ComponentTooLarge);
+    if fs::metadata(destination)?.len() > max_bytes {
+        return if max_bytes == MAX_ICON_BYTES {
+            Err(PluginStoreError::IconTooLarge)
+        } else {
+            Err(PluginStoreError::ComponentTooLarge)
+        };
     }
     Ok(())
 }
@@ -444,6 +539,78 @@ activity-rail = true
         assert!(!store.discover().plugins[0].enabled);
         store.uninstall("example.clean").unwrap();
         assert!(store.discover().plugins.is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn install_copies_declared_svg_illustration_into_immutable_store() {
+        let root = std::env::temp_dir().join(format!(
+            "inkvault-plugin-store-icon-test-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("source");
+        let installed = root.join("installed");
+        fs::create_dir_all(&source).unwrap();
+        let manifest = String::from_utf8(manifest().to_vec()).unwrap().replace(
+            "version = \"0.1.0\"\n",
+            "version = \"0.1.0\"\nicon = \"spark.svg\"\ncolor = \"#A78BFA\"\n",
+        );
+        fs::write(source.join(MANIFEST_NAME), manifest).unwrap();
+        fs::write(
+            source.join("spark.svg"),
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path stroke="currentColor" d="M4 12h16"/></svg>"#,
+        )
+        .unwrap();
+        fs::write(source.join("clean.wasm"), b"\0asmfake-component").unwrap();
+
+        let store = PluginStore::new(installed.clone());
+        let plugin = store.install(&source).unwrap();
+        assert_eq!(plugin.manifest.icon.as_deref(), Some("spark.svg"));
+        assert_eq!(
+            plugin.icon_path,
+            Some(installed.join("example.clean").join(ICON_NAME))
+        );
+        assert!(installed.join("example.clean").join(ICON_NAME).is_file());
+        fs::write(source.join("spark.svg"), b"<svg/>").unwrap();
+        assert_ne!(
+            fs::read(source.join("spark.svg")).unwrap(),
+            fs::read(installed.join("example.clean").join(ICON_NAME)).unwrap()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn install_rejects_svg_with_external_or_active_content() {
+        let root = std::env::temp_dir().join(format!(
+            "inkvault-plugin-store-icon-policy-test-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = root.join("source");
+        fs::create_dir_all(&source).unwrap();
+        let manifest = String::from_utf8(manifest().to_vec()).unwrap().replace(
+            "version = \"0.1.0\"\n",
+            "version = \"0.1.0\"\nicon = \"spark.svg\"\n",
+        );
+        fs::write(source.join(MANIFEST_NAME), manifest).unwrap();
+        fs::write(
+            source.join("spark.svg"),
+            br#"<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.com/a.png"/></svg>"#,
+        )
+        .unwrap();
+        fs::write(source.join("clean.wasm"), b"\0asmfake-component").unwrap();
+        let store = PluginStore::new(root.join("installed"));
+        assert!(matches!(
+            store.install(&source),
+            Err(PluginStoreError::InvalidIcon(_))
+        ));
         let _ = fs::remove_dir_all(root);
     }
 

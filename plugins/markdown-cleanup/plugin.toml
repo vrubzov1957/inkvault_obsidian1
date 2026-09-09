@@ -1,6 +1,8 @@
 id = "inkvault.markdown-cleanup"
 name = "Markdown Cleanup"
 version = "0.1.0"
+icon = "icon.svg"
+color = "#A78BFA"
 api = "inkvault:document-transform@0.1.0"
 kind = "wasm-component"
 

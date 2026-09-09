@@ -1,4 +1,4 @@
-use gpui::{Hsla, Svg, prelude::*, rems, svg};
+use gpui::{Hsla, SharedString, Svg, prelude::*, rems, svg};
 
 pub const SEARCH: &str = "icons/search.svg";
 pub const FOLDER: &str = "icons/folder.svg";
@@ -17,12 +17,31 @@ pub const COLLAPSE: &str = "icons/collapse.svg";
 pub const SETTINGS: &str = "icons/settings.svg";
 pub const GIT_HISTORY: &str = "icons/git-history.svg";
 pub const PLAY: &str = "icons/play.svg";
+pub const TTS_PLAY: &str = "icons/tts-play.svg";
+pub const TTS_PAUSE: &str = "icons/tts-pause.svg";
+pub const TTS_RETRY: &str = "icons/tts-retry.svg";
+pub const TTS_STOP: &str = "icons/tts-stop.svg";
+pub const TTS_PREVIOUS: &str = "icons/tts-previous.svg";
+pub const TTS_NEXT: &str = "icons/tts-next.svg";
+pub const TTS_PREVIOUS_PARAGRAPH: &str = "icons/tts-previous-paragraph.svg";
+pub const TTS_NEXT_PARAGRAPH: &str = "icons/tts-next-paragraph.svg";
+pub const TTS_FOLLOW: &str = "icons/tts-follow.svg";
+pub const TTS_RECORD: &str = "icons/tts-record.svg";
 pub const BOOK_OPEN: &str = "icons/book-open.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
 pub const MORE: &str = "icons/more.svg";
 pub const CHECK: &str = "icons/check.svg";
 
 #[must_use]
-pub fn icon(path: &'static str, size: f32, color: impl Into<Hsla>) -> Svg {
+pub fn icon(path: impl Into<SharedString>, size: f32, color: impl Into<Hsla>) -> Svg {
     svg().size(rems(size / 16.0)).path(path).text_color(color)
+}
+
+#[must_use]
+pub fn plugin_icon(plugin_id: &str, size: f32, color: impl Into<Hsla>) -> Svg {
+    icon(
+        SharedString::from(format!("plugin-icons/{plugin_id}.svg")),
+        size,
+        color,
+    )
 }

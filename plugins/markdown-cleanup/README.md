@@ -16,9 +16,9 @@ just test
 just build
 ```
 
-The installable package is `dist/`: it contains `plugin.toml` and
+The installable package is `dist/`: it contains `plugin.toml`, `icon.svg` and
 `markdown-cleanup.wasm`. You can also choose the `.wasm` file directly; InkVault resolves the
-adjacent `plugin.toml` and copies both validated files into its own plugin store.
+adjacent manifest/illustration and copies the validated package assets into its own plugin store.
 
 ## Install and run manually
 

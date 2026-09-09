@@ -14,11 +14,14 @@ just test
 just build
 ```
 
+`dist/` contains the component, `plugin.toml` and the host-tinted `icon.svg` illustration.
+
 Install `plugins/read-aloud/dist` from **Settings → Plugins → Install local plugin**, review the
 origin/secret disclosure, enable it, then select a profile under **Settings → Read Aloud**.
 
 Secrets are entered in host UI and stored in OS credentials, never in plugin memory or settings
 JSON. Edge uses a private, unsupported service and may break; Gemini uses
 `POST /v1beta/interactions` with `gemini-3.1-flash-tts-preview`; OpenAI and local servers use
-`POST /v1/audio/speech`. Clear HTTP is accepted only for loopback. Limits: 600 Unicode chars per
-segment, 4 MiB per response, 16 MiB queued audio, two requests in flight, 20 s default/60 s hard.
+`POST /v1/audio/speech`. Clear HTTP is accepted only for loopback. Speech projection targets about
+500 Unicode characters per provider chunk and caps a chunk at 650; transport limits remain 4 MiB
+per response, 16 MiB queued audio, two requests in flight, 20 s default/60 s hard.

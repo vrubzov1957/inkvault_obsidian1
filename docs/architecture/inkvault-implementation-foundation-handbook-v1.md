@@ -3996,6 +3996,66 @@ These refinements preserve one editor/source authority, one GPUI list scroll aut
 
 ---
 
+## 35.10. Iteration 31 adaptive Read Aloud, plugin visuals and corrected editor/minimap amendment
+
+ADR-0021 refines the Iteration-30 provider pipeline without changing document, editor-scroll,
+plugin-runtime or transport authority. Target-host feedback inside Iteration 31 also rejects the
+first prepaint micro-optimization and replaces it with a narrower minimap hot-path correction.
+
+- Read Aloud provider batches target roughly 500 characters and prefer sentence boundaries, but
+  normal readable paragraphs/list blocks may share one request. Structural block pauses remain
+  `\n\n` in provider text. A request remains capped at 650 characters. Fenced code/frontmatter
+  exclusions are hard batch boundaries and are omitted from the authoritative `source_ranges` used
+  for follow highlighting. A From-caret plan must begin at the first readable unit at/after the
+  caret even when neighboring text would otherwise be coalesced.
+- Playback follows a waterfall: queue the current chunk first, admit the next only after current
+  reaches Prepared, and admit the conditional third visible slot only after real measurements show
+  provider throughput at or below real time and current plus next are already ready/playing. At
+  most two provider syntheses may be in flight as a safety bound; ordered playback/generation
+  invalidation remains authoritative.
+- TTS retry is host policy, not guest policy: at most three attempts with 250/500 ms exponential
+  backoff for transient network/remote-provider failures. Policy, credential and playback failures
+  remain fail-fast.
+- Read Aloud diagnostics are ephemeral process-local UI data. The detailed sidebar may show state,
+  characters, render seconds, audio seconds, chars/second, audio/render ratio and attempts. The
+  floating controller uses compact traffic-light health only: green = ready/playing, yellow =
+  rendering, red = queued/not-ready or failed; a preparing state uses a compact spinner without a
+  status sentence that can shift the controls.
+- Background Record is an independent host-owned render lane. It renders the complete document,
+  publishes bounded progress, appends provider audio to a private bounded temporary file, and only
+  after completion publishes a single provider-format MP3 or host-assembled WAV to the system
+  Downloads directory. System voice has no record path because it exposes no provider audio
+  payload. The lane is not a second playback state machine and does not grant filesystem access to
+  the guest.
+- Plugin visual metadata is declarative: optional package-local SVG basename plus `#RRGGBB` tint.
+  Install validates and copies the SVG into the immutable app-owned plugin store. Host surfaces may
+  render that copied asset via plugin ID, but no plugin gets arbitrary UI, remote-image or asset-path
+  authority.
+- Activity Rail continues to persist System and Community Plugin order separately. The subtle
+  separator and cross-section drag rejection are invariant; plugin visuals do not alter ordering
+  ownership.
+- The first Iteration-31 common-row shaped-prepaint capture merge is **reverted** after target-host
+  testing found no CPU improvement and a minimap regression in the same test pass. Iteration-30 row
+  prepaint ownership is restored. Frame-local pointer rows use a `Vec` rather than a `HashMap`
+  because hit testing is already linear.
+- GPUI `ListState` remains the only editor scroll authority and Iteration-30 `ViewportScene` remains
+  the static editor paint boundary. ADR-0022 supersedes the interim fixed-tile minimap attempt: the
+  interactive minimap retains one bounded sampled-row atlas keyed only by immutable
+  document/revision/theme/device identity, while ordinary scroll changes only clip/transform and a
+  separate viewport overlay. Viewport-highlight geometry derives from the editor scrollbar's stable
+  source-line units mapped through exact `source_visual_starts`; never use incrementally materialized
+  `ListState::bounds_for_item` rows as minimap-thumb geometry authority. Frame-local block/pointer
+  geometry uses capacity-retaining vectors and must not become a second scroll model.
+- Spotlight and persistent Global Search share one host-owned single-line input behavior:
+  `EntityInputHandler` UTF-16/IME semantics, click/drag caret selection, Shift-arrow extension,
+  Cmd/Ctrl A/C/V/X, bounded undo/redo, and the same `EDITOR_SELECTION_BG` semantic text-selection
+  surface used by the editor. Search input ownership must prevent those edit actions from mutating
+  the document behind the search surface.
+
+Target macOS CPU/frame-pacing claims still require Instruments/GPUI runtime measurement with the
+same note, font, window geometry, minimap setting and display refresh rate. Source-level elimination
+of minimap raster/upload work is not a substitute for that gate.
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`

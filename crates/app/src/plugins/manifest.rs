@@ -53,6 +53,8 @@ pub struct PluginManifest {
     pub id: String,
     pub name: String,
     pub version: String,
+    pub icon: Option<String>,
+    pub color: Option<String>,
     pub api: String,
     pub kind: String,
     pub commands: Vec<PluginCommand>,
@@ -75,6 +77,10 @@ pub enum ManifestError {
     UnsupportedKind(String),
     #[error("invalid plugin id `{0}`")]
     InvalidPluginId(String),
+    #[error("invalid plugin icon `{0}`; expected a package-local .svg basename")]
+    InvalidIcon(String),
+    #[error("invalid plugin color `{0}`; expected #RRGGBB")]
+    InvalidColor(String),
     #[error("invalid command id `{0}`")]
     InvalidCommandId(String),
     #[error("duplicate command id `{0}`")]
@@ -108,6 +114,8 @@ impl PluginManifest {
         let mut id = None;
         let mut name = None;
         let mut version = None;
+        let mut icon = None;
+        let mut color = None;
         let mut api = None;
         let mut kind = None;
         let mut commands = Vec::new();
@@ -192,6 +200,8 @@ impl PluginManifest {
                         "id" => id = Some(parsed),
                         "name" => name = Some(parsed),
                         "version" => version = Some(parsed),
+                        "icon" => icon = Some(parsed),
+                        "color" => color = Some(parsed),
                         "api" => api = Some(parsed),
                         "kind" => kind = Some(parsed),
                         other => return unknown_field(line_number, "root", other),
@@ -277,6 +287,8 @@ impl PluginManifest {
             id: id.ok_or(ManifestError::Missing("id"))?,
             name: name.ok_or(ManifestError::Missing("name"))?,
             version: version.ok_or(ManifestError::Missing("version"))?,
+            icon,
+            color,
             api: api.ok_or(ManifestError::Missing("api"))?,
             kind: kind.ok_or(ManifestError::Missing("kind"))?,
             commands,
@@ -303,6 +315,17 @@ impl PluginManifest {
                 line: 1,
                 message: "name/version is outside v0.1 text policy".into(),
             });
+        }
+
+        if let Some(icon) = self.icon.as_deref() {
+            if !is_safe_svg_basename(icon) {
+                return Err(ManifestError::InvalidIcon(icon.to_owned()));
+            }
+        }
+        if let Some(color) = self.color.as_deref() {
+            if !is_hex_color(color) {
+                return Err(ManifestError::InvalidColor(color.to_owned()));
+            }
         }
 
         let mut seen_commands = HashSet::new();
@@ -692,6 +715,26 @@ fn is_bounded_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
+fn is_safe_svg_basename(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.ends_with(".svg")
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn is_hex_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value.as_bytes()[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn is_identifier(value: &str) -> bool {
     let bytes = value.as_bytes();
     let Some(first) = bytes.first().copied() else {
@@ -770,6 +813,29 @@ network = true
         assert!(matches!(
             PluginManifest::parse(invalid),
             Err(ManifestError::Syntax { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_plugin_visual_metadata_and_rejects_unsafe_icon_paths() {
+        let manifest = PluginManifest::parse(include_bytes!(
+            "../../../../plugins/markdown-cleanup/plugin.toml"
+        ))
+        .unwrap();
+        assert_eq!(manifest.icon.as_deref(), Some("icon.svg"));
+        assert_eq!(manifest.color.as_deref(), Some("#A78BFA"));
+
+        let unsafe_icon = include_str!("../../../../plugins/markdown-cleanup/plugin.toml")
+            .replace("icon = \"icon.svg\"", "icon = \"../icon.svg\"");
+        assert!(matches!(
+            PluginManifest::parse(unsafe_icon.as_bytes()),
+            Err(ManifestError::InvalidIcon(_))
+        ));
+        let unsafe_color = include_str!("../../../../plugins/markdown-cleanup/plugin.toml")
+            .replace("color = \"#A78BFA\"", "color = \"purple\"");
+        assert!(matches!(
+            PluginManifest::parse(unsafe_color.as_bytes()),
+            Err(ManifestError::InvalidColor(_))
         ));
     }
 

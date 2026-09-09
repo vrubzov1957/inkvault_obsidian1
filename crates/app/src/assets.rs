@@ -1,5 +1,7 @@
+use crate::plugins::store::validate_icon_bytes;
 use gpui::{App, AssetSource, Result, SharedString};
-use std::borrow::Cow;
+use inkvault_core::session::config_dir;
+use std::{borrow::Cow, fs};
 
 pub const BUNDLED_FONT_FAMILIES: &[&str] = &["PT Sans", "PT Mono", "Inter", "JetBrains Mono"];
 
@@ -53,6 +55,32 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(plugin_id) = plugin_icon_id(path) {
+            let Some(root) = config_dir() else {
+                return Ok(None);
+            };
+            let icon_path = root
+                .join("plugins")
+                .join("installed")
+                .join(plugin_id)
+                .join("icon.svg");
+            let Ok(metadata) = fs::symlink_metadata(&icon_path) else {
+                return Ok(None);
+            };
+            if metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.len() > 64 * 1024
+            {
+                return Ok(None);
+            }
+            let Ok(bytes) = fs::read(icon_path) else {
+                return Ok(None);
+            };
+            if validate_icon_bytes(&bytes).is_err() {
+                return Ok(None);
+            }
+            return Ok(Some(Cow::Owned(bytes)));
+        }
         let bytes: Option<&'static [u8]> = match path {
             "icons/search.svg" => Some(include_bytes!("../assets/icons/search.svg")),
             "icons/folder.svg" => Some(include_bytes!("../assets/icons/folder.svg")),
@@ -76,6 +104,20 @@ impl AssetSource for Assets {
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
             "icons/git-history.svg" => Some(include_bytes!("../assets/icons/git-history.svg")),
             "icons/play.svg" => Some(include_bytes!("../assets/icons/play.svg")),
+            "icons/tts-play.svg" => Some(include_bytes!("../assets/icons/tts-play.svg")),
+            "icons/tts-pause.svg" => Some(include_bytes!("../assets/icons/tts-pause.svg")),
+            "icons/tts-retry.svg" => Some(include_bytes!("../assets/icons/tts-retry.svg")),
+            "icons/tts-stop.svg" => Some(include_bytes!("../assets/icons/tts-stop.svg")),
+            "icons/tts-previous.svg" => Some(include_bytes!("../assets/icons/tts-previous.svg")),
+            "icons/tts-next.svg" => Some(include_bytes!("../assets/icons/tts-next.svg")),
+            "icons/tts-previous-paragraph.svg" => {
+                Some(include_bytes!("../assets/icons/tts-previous-paragraph.svg"))
+            }
+            "icons/tts-next-paragraph.svg" => {
+                Some(include_bytes!("../assets/icons/tts-next-paragraph.svg"))
+            }
+            "icons/tts-follow.svg" => Some(include_bytes!("../assets/icons/tts-follow.svg")),
+            "icons/tts-record.svg" => Some(include_bytes!("../assets/icons/tts-record.svg")),
             "icons/focus-expand.svg" => Some(include_bytes!("../assets/icons/focus-expand.svg")),
             "icons/InkVault.png" => Some(include_bytes!("../assets/icons/InkVault.png")),
             "themes/inkvault-classic.json" => {
@@ -100,9 +142,36 @@ impl AssetSource for Assets {
     }
 }
 
+fn plugin_icon_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("plugin-icons/")?.strip_suffix(".svg")?;
+    if id.is_empty() || id.contains("..") {
+        return None;
+    }
+    let bytes = id.as_bytes();
+    let edge_ok = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    if !edge_ok(bytes[0]) || !edge_ok(*bytes.last()?) {
+        return None;
+    }
+    id.bytes()
+        .all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+        .then_some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_icon_virtual_paths_reject_traversal() {
+        assert_eq!(
+            plugin_icon_id("plugin-icons/example.clean.svg"),
+            Some("example.clean")
+        );
+        assert_eq!(plugin_icon_id("plugin-icons/../escape.svg"), None);
+        assert_eq!(plugin_icon_id("plugin-icons/Example.svg"), None);
+    }
 
     #[test]
     fn bundled_font_payloads_are_nonempty_sfnt_faces() {

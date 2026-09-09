@@ -36,6 +36,7 @@ build: preflight
     mkdir -p "{{root}}/dist"
     cp "{{root}}/target/wasm32-wasip2/release/inkvault_markdown_cleanup_plugin.wasm" "{{root}}/dist/markdown-cleanup.wasm"
     cp "{{root}}/plugin.toml" "{{root}}/dist/plugin.toml"
+    cp "{{root}}/icon.svg" "{{root}}/dist/icon.svg"
     printf 'Built %s\n' "{{root}}/dist/markdown-cleanup.wasm"
 
 clean:

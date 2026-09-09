@@ -237,7 +237,7 @@ check "app settings persist separate interface tree and editor font families" ba
 check "app settings persist separate interface tree and editor sizes" bash -c 'grep -q "pub ui_font_size: f32" crates/core/src/session.rs && grep -q "pub tree_font_size: f32" crates/core/src/session.rs && grep -q "Editor font size" crates/app/src/ui/window.rs'
 check "settings expose installed-font pickers for all three typography targets" bash -c 'grep -q "FontSettingTarget::Interface" crates/app/src/ui/window.rs && grep -q "FontSettingTarget::Tree" crates/app/src/ui/window.rs && grep -q "FontSettingTarget::Editor" crates/app/src/ui/window.rs && grep -q "font-choice-" crates/app/src/ui/window.rs'
 check "tree rows use persisted tree typography" bash -c 'grep -q "font_family(tree_font_family.clone())" crates/app/src/ui/window.rs && grep -q "text_size(rems(tree_font_size / 16.0))" crates/app/src/ui/window.rs'
-check "editor blocks select persisted editor/code family" bash -c 'grep -q "let text_font_family = if prepared.use_code_font" crates/app/src/ui/window.rs && grep -q "font_family(text_font_family.clone())" crates/app/src/ui/window.rs'
+check "editor blocks select persisted editor/code family" bash -c 'grep -q "let text_font_family = if prepared.use_code_font" crates/app/src/ui/window.rs && grep -q "font_family(text_font_family.to_owned())" crates/app/src/ui/window.rs'
 check "workspace chrome uses persisted interface font size" grep_q 'ui_text_px\(&self\.app\.settings' crates/app/src/ui/window.rs
 check "file tree uses a virtualized GPUI ListState" bash -c 'grep -q "tree_list: ListState" crates/app/src/ui/window.rs && grep -q "list(self.tree_list.clone()" crates/app/src/ui/window.rs && ! grep -q "tree_scroll: ScrollHandle" crates/app/src/ui/window.rs'
 check "tree and editor custom scroll thumbs use conditional logical metrics" bash -c 'grep -q "ScrollbarKind::Tree" crates/app/src/ui/window.rs && grep -q "ScrollbarKind::Editor" crates/app/src/ui/window.rs && [ "$(grep -c "if visible_units >= total_units" crates/app/src/ui/window.rs)" -ge 2 ]'
@@ -362,16 +362,17 @@ s = Path("crates/app/src/ui/window.rs").read_text()
 start = s.index("impl Render for EditorSurface")
 end = s.index("let editor_scrollbar =", start)
 chunk = s[start:end]
-assert "capture_layouts.borrow_mut().insert" in chunk
-assert "EditorPointerRowLayout" in chunk
-assert "canvas(\n                    move |bounds, _, _|" in chunk
-assert "|_, _, _, _| {}," in chunk
+assert "capture_layouts.borrow_mut().push(EditorBlockLayout" in chunk
+assert "canvas(" in chunk
+assert "EditorRowPrepaintCapture" not in s
+paint = Path("crates/app/src/ui/editor_viewport_paint.rs").read_text()
+assert "on_prepaint: Option<Rc<dyn Fn(Bounds<Pixels>)>>" not in paint
 assert ".filter(|prefix| layout.len()" not in chunk
 PY2'
 check "all cached TextLayout consumers are downstream of paint-ready cache publication" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
-assert "capture_layouts.borrow_mut().insert" in s
+assert "capture_layouts.borrow_mut().push(EditorBlockLayout" in s
 consumer = s[s.index("fn bounds_for_range"):s.index("fn character_index_for_point", s.index("fn bounds_for_range"))]
 assert ".editor_block_layouts" in consumer and ".borrow()" in consumer
 assert "window.handle_input(" in s
@@ -389,12 +390,12 @@ check "code block outer geometry is stable when fence markers toggle" bash -c 'g
 check "code block language and copy controls have one opening-surface owner" bash -c 'grep -A35 "fn code_block_copy_range" crates/app/src/ui/window.rs | grep -q "CodeBlockPart::OpeningFence" && grep -q "code_block_header_controls_are_owned_only_by_opening_fence" crates/app/src/ui/window.rs'
 check "editor indentation guides use measured editor-font space advance exactly once" bash -c 'grep -q "pub fn indent_guide_step(space_advance: f32)" crates/app/src/ui/editor_block.rs && grep -q "advance(editor_font_id" crates/app/src/ui/window.rs && grep -q "indent_space_advance" crates/app/src/ui/window.rs && grep -q "indent_guide_step(indent_space_advance)" crates/app/src/ui/window.rs && grep -q "indent_guide_step_is_exactly_four_measured_space_cells" crates/app/src/ui/editor_block.rs'
 check "minimap v2 research is bundled" bash -c 'test -f docs/architecture/inkvault-minimap-research-v2.md && grep -q "Window::paint_image" docs/architecture/inkvault-minimap-research-v2.md && grep -q "viewport thumb" docs/architecture/inkvault-minimap-research-v2.md'
-check "minimap rasterizes into a revision and device-size keyed RenderImage" bash -c 'grep -q "pub struct MinimapBitmap" crates/app/src/minimap/rasterizer.rs && grep -q "TextureSignature" crates/app/src/ui/minimap.rs && grep -q "RenderImage::new" crates/app/src/ui/minimap.rs && grep -q "window.drop_image" crates/app/src/ui/minimap.rs && grep -q "window.paint_image" crates/app/src/ui/minimap.rs'
+check "minimap rasterizes a revision/device-keyed bounded atlas into one retained RenderImage" bash -c 'grep -q "pub struct MinimapBitmap" crates/app/src/minimap/rasterizer.rs && grep -q "rasterize_sampled_atlas" crates/app/src/minimap/rasterizer.rs crates/app/src/ui/minimap.rs && grep -q "struct TextureIdentity" crates/app/src/ui/minimap.rs && grep -q "RenderImage::new" crates/app/src/ui/minimap.rs && grep -q "window.drop_image" crates/app/src/ui/minimap.rs && grep -q "window.paint_image" crates/app/src/ui/minimap.rs'
 check "minimap viewport highlight is not baked into cached pixels" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s=Path("crates/app/src/ui/minimap.rs").read_text()
-assert s.index("window.paint_image") < s.index("window.paint_quad")
-assert "viewport highlight as a" in s and "separate overlay" in s
+assert s.index("window.paint_image") < s.rindex("window.paint_quad")
+assert "separate overlay" in s
 PY2'
 check "Spotlight research and ADR are bundled" bash -c 'test -f docs/architecture/inkvault-spotlight-research-v1.md && test -f docs/adr/0004-spotlight-unifies-quick-open-sources.md && grep -q "Spotlight" docs/adr/0004-spotlight-unifies-quick-open-sources.md'
 check "Cmd Ctrl P Spotlight has commands paths content and frecency recents" bash -c 'grep -q "SearchMode::Spotlight" crates/app/src/models/search_state.rs && grep -q "spotlight_commands" crates/app/src/models/search_state.rs && grep -q "spotlight_paths" crates/app/src/models/search_state.rs && grep -q "spotlight_content" crates/app/src/models/search_state.rs && grep -q "spotlight_recent_files" crates/app/src/models/search_state.rs && grep -q "touch_spotlight_file" crates/core/src/session.rs'
@@ -428,11 +429,11 @@ model = Path("crates/app/src/models/search_state.rs").read_text()
 window = Path("crates/app/src/ui/window.rs").read_text()
 assert "input_selection_utf16" in model and "input_marked_range_utf16" in model
 handler = window[window.index("fn replace_and_mark_text_in_range"):window.index("fn bounds_for_range", window.index("fn replace_and_mark_text_in_range"))]
-assert "replace_spotlight_text" in handler
+assert "replace_search_input_text" in handler
 render = window[window.index("fn render_spotlight"):window.index("fn render_vault_switcher", window.index("fn render_spotlight"))]
 assert "ElementInputHandler::new" in render and "window.handle_input" in render
 PY2'
-check "Spotlight standard edit actions stay inside the modal input" bash -c 'grep -q "copy_spotlight_selection" crates/app/src/ui/window.rs && grep -q "paste_spotlight_clipboard" crates/app/src/ui/window.rs && grep -A45 "fn on_select_all" crates/app/src/ui/window.rs | grep -q "select_all_spotlight"'
+check "Spotlight and global search standard edit actions stay inside the active input" bash -c 'grep -q "copy_search_input_selection" crates/app/src/ui/window.rs && grep -q "paste_search_input_clipboard" crates/app/src/ui/window.rs && grep -A45 "fn on_select_all" crates/app/src/ui/window.rs | grep -q "select_all_search_input" && grep -q "fn search_accepts_platform_input" crates/app/src/ui/window.rs'
 
 check "Iteration 13 integration decisions are recorded" bash -c 'test -f docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "stable two-device-pixel pitch" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "EntityInputHandler" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md && grep -q "data HTML" docs/architecture/inkvault-iteration-13-input-minimap-clipboard.md'
 check "Iteration 13 report is bundled" test -f docs/iteration_reports/inkvault-iteration-13-report.md
@@ -444,7 +445,8 @@ check "minimap viewport highlight and editor scrollbar use separate coordinate m
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
 view = s[s.index("fn minimap_viewport_rows"):s.index("fn scroll_editor_to_minimap_ratio")]
-assert "visual_start_row_for_source_line" in view and "visual_end_row_for_source_line" in view
+assert "editor_scrollbar_units" in view and "visual_row_for_source_units" in view
+assert ".bounds_for_item(" not in view
 drag = s[s.index("fn begin_minimap_drag"):s.index("fn editor_is_historical_preview")]
 assert "scrollbar_drag_started" not in drag and "scrollbar_drag_ended" not in drag
 ui = Path("crates/app/src/ui/minimap.rs").read_text()
@@ -472,7 +474,7 @@ check "Markdown highlight survives collapsed delimiters as semantic boundaries" 
 check "rich clipboard preserves Obsidian-style marks brackets and list continuation" bash -c 'grep -q "preserves_browser_citation_brackets_and_literal_stars" crates/app/src/rich_clipboard.rs && grep -q "generic_block_css_does_not_invent_semantic_bold_but_span_css_does" crates/app/src/rich_clipboard.rs && grep -q "list_line_breaks_keep_obsidian_style_continuation_indent" crates/app/src/rich_clipboard.rs && grep -q "block_content_inside_list_stays_under_the_list_item" crates/app/src/rich_clipboard.rs && grep -q "mark_tag_maps_to_obsidian_highlight_syntax" crates/app/src/rich_clipboard.rs'
 check "embedded image cache identity is computed during DisplayMap projection" bash -c 'grep -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && grep -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && grep -q "let key = image.content_key" crates/app/src/ui/window.rs && ! grep -q "fn inline_image_key" crates/app/src/inline_image.rs'
 check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'grep -q "inkvault-inline-image" crates/app/src/inline_image.rs && grep -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && grep -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && grep -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && grep -q "last_access" crates/app/src/inline_image.rs && grep -q "evict_ready_to_fit" crates/app/src/inline_image.rs && grep -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && grep -q "https://example.com/image.png" crates/app/src/inline_image.rs && grep -q "window.drop_image" crates/app/src/ui/window.rs'
-check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'grep -q "source_visual_starts" crates/app/src/minimap/model.rs && grep -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && grep -q "follow_window_start" crates/app/src/ui/minimap.rs && grep -q "short_minimap_never_scrolls_into_blank_panel_space" crates/app/src/ui/minimap.rs && grep -q "long_minimap_uses_sticky_following_instead_of_whole_document_compression" crates/app/src/ui/minimap.rs && grep -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
+check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'grep -q "source_visual_starts" crates/app/src/minimap/model.rs && grep -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && grep -q "follow_window_start" crates/app/src/ui/minimap.rs && grep -q "short_minimap_never_scrolls_into_blank_panel_space" crates/app/src/ui/minimap.rs && grep -q "long_minimap_follows_smoothly_without_quantized_texture_jumps" crates/app/src/ui/minimap.rs && grep -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
 check "scrollbar uses stable thumb extent plus fractional current-item position" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
@@ -560,7 +562,7 @@ check "Iteration 20 report is bundled" test -f docs/iteration_reports/inkvault-i
 # Iteration 21: configurable fenced-code typography, virtualized line numbers, normal rename text
 # operations, physical Git-history anchors, and host-owned edit-plan diff for WASM transforms.
 check "Iteration 21 persists a separate fenced-code font and optional line numbers" bash -c 'grep -q "pub code_font_family: String" crates/core/src/session.rs && grep -q "pub show_line_numbers: bool" crates/core/src/session.rs && grep -q "FontSettingTarget::Code" crates/app/src/ui/window.rs && grep -q "Line numbers" crates/app/src/ui/window.rs'
-check "fenced-code and whole-document code rows use code font while prose can keep editor font" bash -c 'grep -A120 "let inner = if is_code" crates/app/src/ui/window.rs | grep -q "font_family(code_font_family.clone())" && grep -q "let text_font_family = if prepared.use_code_font" crates/app/src/ui/window.rs'
+check "fenced-code and whole-document code rows use code font while prose can keep editor font" bash -c 'grep -A120 "let inner = if is_code" crates/app/src/ui/window.rs | grep -q "font_family(code_font_family.to_owned())" && grep -q "let text_font_family = if prepared.use_code_font" crates/app/src/ui/window.rs'
 check "line numbers keep physical file identity separate from fenced-code local numbering" bash -c 'grep -q "pub code_line_number: Option<usize>" crates/core/src/display_map/model.rs && ! grep -q "gutter_line_number" crates/core/src/display_map/model.rs && grep -q "line.code_line_number = Some(body_line)" crates/core/src/display_map/builder.rs && grep -q "let value = block.line_index.saturating_add(1)" crates/app/src/ui/window.rs && grep -q "block.code_line_number.map" crates/app/src/ui/window.rs && grep -q "left(px(0.0))" crates/app/src/ui/window.rs && grep -q "border_b_1" crates/app/src/ui/window.rs && ! grep -q "max_w(px(readable_width + line_number_gutter_width" crates/app/src/ui/window.rs'
 check "code-block toggle is a GPUI action with section-key and ANSI physical-key bindings" bash -c 'grep -q "ToggleCodeBlock" crates/app/src/commands.rs && grep -q "cmd-§.*ToggleCodeBlock" crates/app/src/keymap.rs && grep -q "cmd-\`.*ToggleCodeBlock" crates/app/src/keymap.rs && grep -q "toggle_markdown_code_block" crates/core/src/document/editor_adapter.rs && grep -q "markdown_code_block_toggle_expands_selection_to_physical_lines_as_one_undo" crates/core/tests/editor_properties.rs'
 check "rename fields support UTF-8-safe selection clipboard and shaped mouse caret" bash -c 'grep -q "selection_anchor: Option<usize>" crates/app/src/ui/window.rs && grep -q "copy_rename_selection" crates/app/src/ui/window.rs && grep -q "paste_rename_clipboard" crates/app/src/ui/window.rs && grep -q "index_for_position(event.position)" crates/app/src/ui/window.rs && grep -q "rename_selection_replacement_is_utf8_safe" crates/app/src/ui/window.rs'
@@ -767,8 +769,8 @@ s=Path("crates/app/src/ui/window.rs").read_text()
 a=s.index("fn minimap_viewport_rows")
 b=s.index("fn scroll_editor_to_minimap_ratio", a)
 chunk=s[a:b]
-assert "stable_minimap_viewport_span" in chunk
-assert "measured_end" not in chunk
+assert "stable_viewport_visual_span" in chunk
+assert ".bounds_for_item(" not in chunk
 ui=Path("crates/app/src/ui/minimap.rs").read_text()
 assert "pub fn stable_viewport_visual_span" in ui
 assert "viewport_highlight_span_uses_stable_source_units_not_row_measurements" in ui
@@ -818,7 +820,7 @@ check "Iteration 27 Smart Search research evaluation and report are bundled" bas
 # Iteration 28 follow-up: persistent Loose search, Unicode fixture cleanup and scroll-cost guard.
 check "Iteration 28 loose search is persisted in settings and exposed in both settings surfaces" bash -c 'grep -q "pub loose_search: bool" crates/core/src/session.rs && grep -q "settings-window-loose-search" crates/app/src/ui/window.rs && grep -q "settings-loose-search" crates/app/src/ui/window.rs && grep -q "workspace.search.loose_search = settings.loose_search" crates/app/src/ui/window.rs'
 check "Iteration 28 search fixture uses real Unicode paths and covers canonical gjhn layout recovery" bash -c 'test -f "fixtures/search-eval/corpus/русский/порт.md" && grep -q '"'"'"query": "gjhn"'"'"' fixtures/search-eval/queries.jsonl && ! find fixtures/search-eval/corpus -type f -name '"'"'*#U*'"'"' | grep -q .'
-check "Iteration 28 minimap sticky window reuses raster textures across small scroll deltas" bash -c 'grep -q "MINIMAP_TEXTURE_WINDOW_STEP_ROWS" crates/app/src/ui/minimap.rs && grep -q "small scrolls must reuse the same raster window" crates/app/src/ui/minimap.rs'
+check "Iteration 28 minimap scrolling reuses retained raster content across small deltas" bash -c 'grep -q "fn image_for_snapshot" crates/app/src/ui/minimap.rs && grep -q "rasterize_sampled_atlas" crates/app/src/ui/minimap.rs && grep -q "long_minimap_follows_smoothly_without_quantized_texture_jumps" crates/app/src/ui/minimap.rs'
 
 # Iteration 30: viewport paint boundary, typed TTS world, host-owned provider UI/transport and CI.
 check "Iteration 30 editor static rows use one viewport paint boundary" bash -c 'test -f crates/app/src/ui/editor_viewport_paint.rs && grep -q "pub struct ViewportScene" crates/app/src/ui/editor_viewport_paint.rs && grep -q "editor_viewport_paint::line_placeholder" crates/app/src/ui/window.rs && grep -q "editor_viewport_paint::number_placeholder" crates/app/src/ui/window.rs && grep -q "editor_viewport_paint::overlay(viewport_scene)" crates/app/src/ui/window.rs'
@@ -838,11 +840,73 @@ check "Iteration 30 speech chunking uses clippy-clean let chain" bash -c 'grep -
 check "Iteration 30 PCM alignment uses Rust is_multiple_of lint idiom" bash -c 'grep -q "is_multiple_of" crates/plugin-runtime/src/lib.rs && grep -A2 "is_multiple_of" crates/plugin-runtime/src/lib.rs | grep -q "usize::from(pcm.channels) \\* 2"'
 check "Iteration 30 target-specific audio extension is explicitly consumed off Linux" bash -c 'grep -A5 "fn spawn_audio_player" crates/app/src/plugins/tts_host.rs | grep -q "cfg(not(target_os = \"linux\"))" && grep -A5 "fn spawn_audio_player" crates/app/src/plugins/tts_host.rs | grep -q "let _ = extension"'
 check "Iteration 30 Read Aloud restart keeps private audible state and empty-plan failure transactional" bash -c 'grep -q "ReadAloudState::with_follow(read_aloud_follow)" crates/app/src/ui/window.rs && grep -q "failed_start_does_not_leave_session_stuck_preparing" crates/app/src/plugins/read_aloud.rs && grep -q "caret_after_trailing_blank_lines_falls_back_to_last_readable_segment" crates/core/src/speech.rs'
-check "Iteration 30 Read Aloud queues two following segments with bounded concurrent synthesis" bash -c 'grep -q "READ_ALOUD_PREFETCH_AHEAD: usize = 2" crates/app/src/plugins/read_aloud.rs && grep -q "MAX_SYNTHESIS_IN_FLIGHT: usize = 2" crates/app/src/plugins/read_aloud.rs && grep -q "fn prefetch_read_aloud_following" crates/app/src/ui/window.rs && grep -A12 "if self.read_aloud.started" crates/app/src/ui/window.rs | grep -q "prefetch_read_aloud_following"'
-check "Iteration 30 speech projection reuses Reading semantics and strips TTS formatting noise" bash -c 'grep -q "build_reading_display_map" crates/core/src/speech.rs && grep -q "list_content_start" crates/core/src/speech.rs && grep -q "normalized.ch = '''.'''" crates/core/src/speech.rs && grep -q "list_items_keep_item_boundaries_without_speaking_markdown_markers" crates/core/src/speech.rs'
+check "Iteration 30 Read Aloud keeps bounded concurrent synthesis and a following prefetch path" bash -c 'grep -q "MAX_SYNTHESIS_IN_FLIGHT: usize = 2" crates/app/src/plugins/read_aloud.rs && grep -q "fn prefetch_read_aloud_following" crates/app/src/ui/window.rs && grep -q "prefetch_read_aloud_following(self.read_aloud.generation)" crates/app/src/ui/window.rs'
+check "Iteration 30 speech projection reuses Reading semantics and strips TTS formatting noise" bash -c 'grep -q "build_reading_display_map" crates/core/src/speech.rs && grep -q "list_content_start" crates/core/src/speech.rs && grep -q "normalized.ch = '''.'''" crates/core/src/speech.rs && grep -q "list_items_keep_structural_pauses_while_sharing_provider_chunks" crates/core/src/speech.rs'
 check "Iteration 30 activity rail persists separate system and Community Plugin orders" bash -c 'grep -q "pub activity_rail_system_order" crates/core/src/session.rs && grep -q "pub activity_rail_plugin_order" crates/core/src/session.rs && grep -q "enum ActivityRailSection" crates/app/src/ui/window.rs && grep -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window.rs && grep -q "reordered_activity_rail_preference" crates/app/src/ui/window.rs'
 check "Iteration 30 Community Plugin rail remains below a visible section separator" bash -c 'grep -A45 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "BORDER.with_alpha(0.35)" && grep -A55 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "rail_plugin_button"'
 check "Iteration 30 report is bundled" test -f docs/iteration_reports/inkvault-iteration-30-report.md
+
+# Iteration 31: medium TTS batches, adaptive diagnostics/recording, plugin visuals, workflow repair
+# plus same-iteration minimap/TTS/search corrections after target-host testing.
+check "Iteration 31 speech projection targets medium provider chunks and preserves caret start" bash -c 'grep -q "TARGET_SPEECH_SEGMENT_CHARS: usize = 500" crates/core/src/speech.rs && grep -q "MIN_SPEECH_SEGMENT_CHARS: usize = 280" crates/core/src/speech.rs && grep -q "MAX_SPEECH_SEGMENT_CHARS: usize = 650" crates/core/src/speech.rs && grep -q "short_sentences_are_coalesced_into_provider_sized_chunks" crates/core/src/speech.rs && grep -q "caret_sentence_starts_a_new_chunk_even_when_paragraph_is_batched" crates/core/src/speech.rs'
+check "Iteration 31 Read Aloud exposes adaptive three-slot health and bounded retry" bash -c 'grep -q "READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 1" crates/app/src/plugins/read_aloud.rs && grep -q "READ_ALOUD_SLOW_PREFETCH_AHEAD: usize = 2" crates/app/src/plugins/read_aloud.rs && grep -q "slow_provider_unlocks_third_slot_only_after_next_chunk_is_ready" crates/app/src/plugins/read_aloud.rs && grep -q "TTS_MAX_ATTEMPTS: u8 = 3" crates/app/src/plugins/tts_host.rs && grep -q "synthesize_with_retry" crates/app/src/plugins/tts_host.rs && grep -q "BUFFER DEBUG" crates/app/src/ui/window.rs && grep -q "read_aloud_buffer_state_color" crates/app/src/ui/window.rs'
+check "Iteration 31 Read Aloud waterfall starts current-only before admitting lookahead" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s=Path("crates/app/src/ui/window.rs").read_text()
+a=s.index("    fn queue_read_aloud_window")
+b=s.index("    fn prefetch_read_aloud_following", a)
+chunk=s[a:b]
+assert "dispatch_read_aloud_segment" in chunk
+assert "prefetch_read_aloud_following" not in chunk
+PY2'
+check "Iteration 31 background TTS recording is a separate file-backed provider render lane" bash -c 'grep -q "pub struct ReadAloudRecorder" crates/app/src/plugins/read_aloud.rs && grep -q "inkvault-tts-recording" crates/app/src/plugins/read_aloud.rs && grep -q "pub struct RecordingAssembler" crates/app/src/plugins/tts_host.rs && grep -q "temp_path: Option<PathBuf>" crates/app/src/plugins/tts_host.rs && grep -q "finish_to_downloads" crates/app/src/plugins/tts_host.rs && grep -q "BACKGROUND RECORD" crates/app/src/ui/window.rs && grep -q "read-aloud-sidebar-record" crates/app/src/ui/window.rs'
+check "Iteration 31 plugin manifests carry bounded SVG visual metadata and dist packages copy it" bash -c 'grep -q "pub icon: Option<String>" crates/app/src/plugins/manifest.rs && grep -q "pub color: Option<String>" crates/app/src/plugins/manifest.rs && grep -q "fn validate_icon_file" crates/app/src/plugins/store.rs && grep -q "plugin-icons/" crates/app/src/assets.rs crates/app/src/ui/icons.rs && grep -q "cp .*icon.svg.*dist/icon.svg" plugins/markdown-cleanup/Justfile && grep -q "cp .*icon.svg.*dist/icon.svg" plugins/read-aloud/Justfile && test -f plugins/markdown-cleanup/icon.svg && test -f plugins/read-aloud/icon.svg'
+check "Iteration 31 TTS floating controls use SVG assets and three health indicators" bash -c 'for f in tts-play tts-pause tts-retry tts-stop tts-previous tts-next tts-previous-paragraph tts-next-paragraph tts-follow tts-record; do test -f "crates/app/assets/icons/$f.svg" || exit 1; done && grep -q "icons::TTS_RECORD" crates/app/src/ui/window.rs && grep -q "for offset in 0..3" crates/app/src/ui/window.rs'
+check "Iteration 31 Activity Rail still separates persisted System and Community ordering" bash -c 'grep -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window.rs && grep -A45 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "BORDER.with_alpha(0.35)" && grep -q "activity_rail_system_order" crates/core/src/session.rs && grep -q "activity_rail_plugin_order" crates/core/src/session.rs'
+check "Iteration 31 macOS release environment is job-scoped and normal CI has no push trigger" bash -c 'grep -A8 "^jobs:" .github/workflows/release-macos.yml | grep -q "environment: release" && ! grep -q "^environment:" .github/workflows/release-macos.yml && grep -q "workflow_dispatch:" .github/workflows/release-macos.yml && grep -q "pull_request:" .github/workflows/ci.yml && grep -q "workflow_dispatch:" .github/workflows/ci.yml && ! grep -q "^[[:space:]]*push:" .github/workflows/ci.yml'
+check "Iteration 31 correction restores conservative row prepaint and keeps frame-local editor bookkeeping compact" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+paint = Path("crates/app/src/ui/editor_viewport_paint.rs").read_text()
+assert "struct EditorRowPrepaintCapture" not in s
+assert "on_prepaint: Option<Rc<dyn Fn(Bounds<Pixels>)>>" not in paint
+assert "editor_pointer_rows: Rc<RefCell<Vec<EditorPointerRowLayout>>>" in s
+assert "editor_block_layouts: Rc<RefCell<Vec<EditorBlockLayout>>>" in s
+assert "capture_pointer_rows.borrow_mut().push" in s
+assert "capture_layouts.borrow_mut().push(EditorBlockLayout" in s
+assert ".id((\"editor-block\", block.line_index))" in s
+assert "source_owner: &Arc<str>" in s
+assert s.index("let dynamic_decorations = editor_block_has_dynamic_decorations(") < s.index("if dynamic_decorations {") < s.index("let decorations = editor_block::BlockDecorations {")
+PY2'
+check "Iteration 31 correction keeps minimap scroll off raster and virtual-row measurement hot paths" bash -c 'grep -q "fn image_for_snapshot" crates/app/src/ui/minimap.rs && grep -q "rasterize_sampled_atlas" crates/app/src/minimap/rasterizer.rs crates/app/src/ui/minimap.rs && grep -q "sampled_atlas_keeps_late_geometric_samples_without_virtual_height_allocation" crates/app/src/minimap/rasterizer.rs && python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+view = s[s.index("fn minimap_viewport_rows"):s.index("fn scroll_editor_to_minimap_ratio")]
+assert "editor_scrollbar_units" in view and "visual_row_for_source_units" in view
+assert ".bounds_for_item(" not in view
+ui = Path("crates/app/src/ui/minimap.rs").read_text()
+identity = ui[ui.index("struct TextureIdentity"):ui.index("pub struct MinimapTextureCache")]
+assert "window_start_visual_row" not in identity
+assert "MINIMAP_TEXTURE_WINDOW_STEP_ROWS" not in ui
+assert "MINIMAP_TILE_VISUAL_ROWS" not in ui
+assert "fill(bounds, BG_EDITOR)" not in ui
+assert "long_minimap_follows_smoothly_without_quantized_texture_jumps" in ui
+PY2'
+check "Iteration 31 correction batches TTS across paragraphs while preserving hard exclusion boundaries" bash -c 'grep -q "source_ranges: Vec<Range<SourceOffset>>" crates/core/src/speech.rs && grep -q "paragraph_end: usize" crates/core/src/speech.rs && grep -q "pending.text.push_str(separator)" crates/core/src/speech.rs && grep -q "short_paragraphs_batch_across_block_boundaries_toward_provider_target" crates/core/src/speech.rs && grep -q "excluded_code_is_a_hard_batch_boundary_and_never_part_of_highlight_ranges" crates/core/src/speech.rs'
+check "Iteration 31 correction gives floating TTS traffic-light health without verbose preparing text" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s=Path("crates/app/src/ui/window.rs").read_text()
+color=s[s.index("fn read_aloud_buffer_state_color"):s.index("fn read_aloud_recording_debug_line", s.index("fn read_aloud_buffer_state_color"))]
+assert "BufferItemState::Waiting | BufferItemState::Failed => ERROR" in color
+assert "BufferItemState::Rendering => WARNING" in color
+assert "BufferItemState::Ready | BufferItemState::Playing => SUCCESS" in color
+overlay=s[s.index("fn render_read_aloud_overlay"):s.index("fn render_settings", s.index("fn render_read_aloud_overlay"))]
+assert "let rendering = self.read_aloud.status == PlaybackStatus::Preparing" in overlay
+assert ".when(!rendering" in overlay
+PY2'
+check "Iteration 31 correction gives Spotlight and global search shared native selection input semantics" bash -c 'grep -q "fn begin_search_input_pointer" crates/app/src/ui/window.rs && grep -q "fn update_search_input_drag" crates/app/src/ui/window.rs && grep -q "fn apply_search_input_history" crates/app/src/ui/window.rs && test "$(grep -c "background_color: Some(Hsla::from(EDITOR_SELECTION_BG))" crates/app/src/ui/window.rs)" -ge 2 && grep -q "SearchInputSnapshot" crates/app/src/models/search_state.rs && grep -q "search_input_history_restores_query_and_utf16_selection" crates/app/src/models/search_state.rs'
+check "Iteration 31 architecture spike ADRs and handbook amendment are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-31-editor-hot-path-spike.md && test -f docs/adr/0021-adaptive-read-aloud-recording-and-plugin-visuals.md && test -f docs/adr/0022-content-addressed-minimap-atlas-and-scroll-hot-path.md && grep -q "ADR-0021" docs/adr/README.md && grep -q "ADR-0022" docs/adr/README.md && grep -q "ADR-0022" docs/architecture/inkvault-iteration-31-editor-hot-path-spike.md && grep -q "ADR-0022 supersedes the interim fixed-tile minimap attempt" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && grep -q "35.10. Iteration 31" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
+check "Iteration 31 report is bundled" test -f docs/iteration_reports/inkvault-iteration-31-report.md
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

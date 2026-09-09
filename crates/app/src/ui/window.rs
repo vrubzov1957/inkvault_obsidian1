@@ -22,8 +22,10 @@ use crate::{
         PluginCatalog, PluginRunRequest, PluginRunResult, PluginStore, PluginWorker,
         TransformInvocation, TransformPlan,
         read_aloud::{
-            PlaybackStatus, READ_ALOUD_PREFETCH_AHEAD, ReadAloudState, ReadAloudWorker,
-            SpeakRequest, SpeechBackend,
+            BufferItemState, PlaybackStatus, READ_ALOUD_BASE_PREFETCH_AHEAD,
+            READ_ALOUD_SLOW_PREFETCH_AHEAD, ReadAloudRecorder, ReadAloudState, ReadAloudWorker,
+            RecordingRequest, RecordingState, RecordingStatus, SpeakEventKind, SpeakRequest,
+            SpeechBackend,
         },
         tts_host::{self, PluginTtsBackend},
     },
@@ -53,9 +55,9 @@ use crate::{
         },
         shell::{
             ACCENT, BG_CODE, BG_EDITOR, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR,
-            BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER, CODE, ERROR, ICON,
-            ICON_MUTED, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, SUCCESS, TEXT, TEXT_CHROME,
-            TEXT_MUTED, UI_FONT_FAMILY, WARNING,
+            BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER, CODE, EDITOR_SELECTION_BG,
+            ERROR, ICON, ICON_MUTED, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, SUCCESS, TEXT,
+            TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -3048,12 +3050,29 @@ impl SettingsWindow {
                             plugin.manifest.api.clone()
                         };
                         let toggle = if enabled { "Disable" } else { "Enable" };
+                        let visual_color = plugin_manifest_color(plugin.manifest.color.as_deref());
+                        let visual_icon = if plugin.manifest.icon.is_some() {
+                            icons::plugin_icon(&plugin.manifest.id, 22.0, visual_color)
+                        } else {
+                            icons::icon(icons::PLAY, 22.0, visual_color)
+                        };
                         let mut plugin_card = div().py_4().flex().flex_col().gap_3();
                         plugin_card = plugin_card.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_4()
+                                .child(
+                                    div()
+                                        .size(rems(34.0 / 16.0))
+                                        .rounded_md()
+                                        .bg(BG_SELECTED)
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(visual_icon),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
@@ -3389,6 +3408,22 @@ impl Render for SettingsWindow {
     }
 }
 
+fn plugin_manifest_color(value: Option<&str>) -> Hsla {
+    let Some(hex) = value.and_then(|value| value.strip_prefix('#')) else {
+        return ICON_MUTED.into();
+    };
+    let Ok(rgb) = u32::from_str_radix(hex, 16) else {
+        return ICON_MUTED.into();
+    };
+    Rgba {
+        r: ((rgb >> 16) & 0xff) as f32 / 255.0,
+        g: ((rgb >> 8) & 0xff) as f32 / 255.0,
+        b: (rgb & 0xff) as f32 / 255.0,
+        a: 1.0,
+    }
+    .into()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollbarKind {
     Tree,
@@ -3565,6 +3600,7 @@ struct EditorBlockLayout {
     /// run Strings) for every materialized list row on every scroll frame.
     map: Arc<DisplayMap>,
     block_index: usize,
+    line_index: usize,
     layout: EditorTextLayout,
     /// Byte offset in the block's visible text where this shaped layout begins. Hanging-list
     /// prefixes are shaped separately, so their body layout starts after the Markdown marker.
@@ -3575,6 +3611,18 @@ impl EditorBlockLayout {
     fn block(&self) -> &VisualBlock {
         &self.map.blocks[self.block_index]
     }
+}
+
+fn editor_block_layout_for_line(
+    layouts: &[EditorBlockLayout],
+    line_index: usize,
+) -> Option<&EditorBlockLayout> {
+    // This is frame-local geometry and normally contains only the materialized viewport rows.
+    // A compact linear scan is cheaper than rebuilding/hash-touching a map on every scroll frame,
+    // and mirrors Nexus' painted-item geometry ownership.
+    layouts
+        .iter()
+        .find(|layout| layout.line_index == line_index)
 }
 
 #[derive(Clone)]
@@ -4032,7 +4080,13 @@ fn tree_projection_cache_matches(
 #[derive(Clone)]
 struct PendingTtsConsent {
     backend: PluginTtsBackend,
-    plan: inkvault_core::speech::SpeechPlan,
+    action: PendingTtsAction,
+}
+
+#[derive(Clone)]
+enum PendingTtsAction {
+    Playback(inkvault_core::speech::SpeechPlan),
+    Recording(inkvault_core::speech::SpeechPlan),
 }
 
 pub struct WorkspaceWindow {
@@ -4058,6 +4112,8 @@ pub struct WorkspaceWindow {
     plugin_worker: PluginWorker,
     read_aloud: ReadAloudState,
     read_aloud_worker: ReadAloudWorker,
+    read_aloud_recorder: ReadAloudRecorder,
+    read_aloud_recording: RecordingState,
     read_aloud_backend: SpeechBackend,
     read_aloud_panel_open: bool,
     pending_tts_consent: Option<PendingTtsConsent>,
@@ -4094,10 +4150,14 @@ pub struct WorkspaceWindow {
     editor_list_reveal_spans: Vec<Range<SourceOffset>>,
     vertical_caret_column: Option<usize>,
     vertical_caret_x: Option<f32>,
-    editor_block_layouts: Rc<RefCell<HashMap<usize, EditorBlockLayout>>>,
-    editor_pointer_rows: Rc<RefCell<HashMap<usize, EditorPointerRowLayout>>>,
+    editor_block_layouts: Rc<RefCell<Vec<EditorBlockLayout>>>,
+    editor_pointer_rows: Rc<RefCell<Vec<EditorPointerRowLayout>>>,
     ime_document: Option<DocumentId>,
     ime_marked_range: Option<Range<SourceOffset>>,
+    /// Geometry/drag authority for whichever one-line search field is currently active. Only one
+    /// of Spotlight/global search can be visible, so they intentionally share this input surface.
+    search_input_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    search_mouse_selection_anchor_utf16: Option<usize>,
     git_history_list: ListState,
     caret_visible: bool,
     next_caret_toggle: Instant,
@@ -4231,6 +4291,7 @@ impl WorkspaceWindow {
         let plugin_catalog = plugin_store.discover();
         let plugin_worker = PluginWorker::spawn(64);
         let read_aloud_worker = ReadAloudWorker::spawn();
+        let read_aloud_recorder = ReadAloudRecorder::spawn();
         let read_aloud_follow = app.settings.read_aloud.follow;
         for plugin in plugin_catalog
             .plugins
@@ -4277,6 +4338,8 @@ impl WorkspaceWindow {
             plugin_worker,
             read_aloud: ReadAloudState::with_follow(read_aloud_follow),
             read_aloud_worker,
+            read_aloud_recorder,
+            read_aloud_recording: RecordingState::default(),
             read_aloud_backend: SpeechBackend::System,
             read_aloud_panel_open: false,
             pending_tts_consent: None,
@@ -4319,10 +4382,12 @@ impl WorkspaceWindow {
             editor_list_reveal_spans: Vec::new(),
             vertical_caret_column: None,
             vertical_caret_x: None,
-            editor_block_layouts: Rc::new(RefCell::new(HashMap::new())),
-            editor_pointer_rows: Rc::new(RefCell::new(HashMap::new())),
+            editor_block_layouts: Rc::new(RefCell::new(Vec::new())),
+            editor_pointer_rows: Rc::new(RefCell::new(Vec::new())),
             ime_document: None,
             ime_marked_range: None,
+            search_input_bounds: Rc::new(RefCell::new(None)),
+            search_mouse_selection_anchor_utf16: None,
             git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
             caret_visible: true,
             next_caret_toggle: Instant::now() + CARET_BLINK,
@@ -4452,17 +4517,45 @@ impl WorkspaceWindow {
             changed = true;
         }
         while let Ok(event) = self.read_aloud_worker.results.try_recv() {
-            if self.read_aloud.started(&event) {
-                if self.read_aloud.follow {
-                    self.ensure_current_read_aloud_visible();
+            let observed = self.read_aloud.observe_worker_event(&event);
+            match &event.kind {
+                SpeakEventKind::Started if self.read_aloud.started(&event) => {
+                    if self.read_aloud.follow {
+                        self.ensure_current_read_aloud_visible();
+                    }
+                    self.prefetch_read_aloud_following(self.read_aloud.generation);
                 }
-                // The current segment is now audible. Extend only the following window so
-                // synthesis overlaps playback without re-queueing/relabeling the audible segment.
-                self.prefetch_read_aloud_following(self.read_aloud.generation);
-            } else {
-                let _ = self.read_aloud.completed(&event);
+                SpeakEventKind::Prepared(_) if observed => {
+                    // A measured slow provider unlocks the third lookahead slot as soon as the
+                    // first usable throughput sample arrives.
+                    self.prefetch_read_aloud_following(self.read_aloud.generation);
+                }
+                SpeakEventKind::Finished(_) => {
+                    let _ = self.read_aloud.completed(&event);
+                }
+                SpeakEventKind::Queued
+                | SpeakEventKind::Synthesizing
+                | SpeakEventKind::Prepared(_) => {}
+                SpeakEventKind::Started => {}
             }
             changed = true;
+        }
+        while let Ok(event) = self.read_aloud_recorder.results.try_recv() {
+            let terminal_notice = match &event.kind {
+                crate::plugins::read_aloud::RecordingEventKind::Finished { path, .. } => {
+                    Some(format!("TTS recording saved to {}", path.display()))
+                }
+                crate::plugins::read_aloud::RecordingEventKind::Failed { error, .. } => {
+                    Some(format!("TTS recording failed: {error}"))
+                }
+                _ => None,
+            };
+            if self.read_aloud_recording.apply(&event) {
+                if let Some(message) = terminal_notice {
+                    self.show_notice(message);
+                }
+                changed = true;
+            }
         }
         if let Some(document_id) = self.vault.active_document
             && let Some(document) = self.vault.documents.get(&document_id)
@@ -4747,6 +4840,122 @@ impl WorkspaceWindow {
         }
     }
 
+    fn read_aloud_buffer_debug_line(&self, offset: usize) -> String {
+        let slot = match offset {
+            0 => "NOW",
+            1 => "NEXT",
+            _ => "+2",
+        };
+        let Some(plan) = self.read_aloud.plan.as_ref() else {
+            return format!("{slot} · empty");
+        };
+        let segment_index = self.read_aloud.index.saturating_add(offset);
+        let Some(segment) = plan.segments.get(segment_index) else {
+            return format!("{slot} · end");
+        };
+        let debug = self.read_aloud.buffer_item(segment_index);
+        let state = match debug.state {
+            BufferItemState::Waiting => "waiting",
+            BufferItemState::Rendering => "rendering",
+            BufferItemState::Ready => "ready",
+            BufferItemState::Playing => "playing",
+            BufferItemState::Failed => "failed",
+        };
+        let characters = debug.metrics.map_or_else(
+            || segment.text.chars().count(),
+            |metrics| metrics.characters,
+        );
+        let Some(metrics) = debug.metrics else {
+            return format!("{slot} · {state} · {characters} chars");
+        };
+        if metrics.render_seconds <= f64::EPSILON {
+            return format!("{slot} · {state} · {characters} chars · system voice");
+        }
+        let mut line = format!(
+            "{slot} · {state} · {characters} chars · {:.2}s render",
+            metrics.render_seconds
+        );
+        if let Some(chars_per_second) = metrics.chars_per_second() {
+            line.push_str(&format!(" · {chars_per_second:.0} char/s"));
+        }
+        if let Some(audio_seconds) = metrics.audio_seconds {
+            line.push_str(&format!(" · {audio_seconds:.2}s audio"));
+        }
+        if let Some(factor) = metrics.audio_realtime_factor() {
+            line.push_str(&format!(" · {factor:.2}× audio/render"));
+        }
+        if metrics.attempts > 1 {
+            line.push_str(&format!(" · {} attempts", metrics.attempts));
+        }
+        line
+    }
+
+    fn read_aloud_buffer_state_color(&self, offset: usize) -> Hsla {
+        let Some(plan) = self.read_aloud.plan.as_ref() else {
+            return TEXT_MUTED.into();
+        };
+        let segment_index = self.read_aloud.index.saturating_add(offset);
+        if segment_index >= plan.segments.len() {
+            return BORDER.into();
+        }
+        match self.read_aloud.buffer_item(segment_index).state {
+            // Floating buffer health uses traffic-light semantics: green is consumable/current,
+            // yellow is actively being synthesized, red is known/queued but not ready yet.
+            BufferItemState::Waiting | BufferItemState::Failed => ERROR.into(),
+            BufferItemState::Rendering => WARNING.into(),
+            BufferItemState::Ready | BufferItemState::Playing => SUCCESS.into(),
+        }
+    }
+
+    fn read_aloud_recording_debug_line(&self) -> String {
+        match self.read_aloud_recording.status {
+            RecordingStatus::Idle => {
+                "Idle · provider output is rendered independently from playback".into()
+            }
+            RecordingStatus::Rendering => {
+                let mut line = format!(
+                    "Rendering {} / {} chunks",
+                    self.read_aloud_recording.rendered, self.read_aloud_recording.total
+                );
+                if let Some(metrics) = self.read_aloud_recording.last_metrics {
+                    line.push_str(&format!(
+                        " · {} chars in {:.2}s",
+                        metrics.characters, metrics.render_seconds
+                    ));
+                    if let Some(factor) = metrics.audio_realtime_factor() {
+                        line.push_str(&format!(" · {factor:.2}× audio/render"));
+                    }
+                    if metrics.attempts > 1 {
+                        line.push_str(&format!(" · {} attempts", metrics.attempts));
+                    }
+                }
+                line
+            }
+            RecordingStatus::Finished => self
+                .read_aloud_recording
+                .output_path
+                .as_ref()
+                .map(|path| {
+                    format!(
+                        "Finished · {} / {} chunks · {}",
+                        self.read_aloud_recording.rendered,
+                        self.read_aloud_recording.total,
+                        path.display()
+                    )
+                })
+                .unwrap_or_else(|| "Finished".into()),
+            RecordingStatus::Error => format!(
+                "Failed after {} / {} chunks · {}",
+                self.read_aloud_recording.rendered,
+                self.read_aloud_recording.total,
+                self.read_aloud_recording
+                    .error
+                    .as_deref()
+                    .unwrap_or("unknown recording error")
+            ),
+        }
+    }
+
     fn start_read_aloud_plan(
         &mut self,
         plan: inkvault_core::speech::SpeechPlan,
@@ -4771,9 +4980,18 @@ impl WorkspaceWindow {
             self.app.settings.read_aloud.approved_origins.push(key);
             self.persist_app_settings();
         }
-        let backend = SpeechBackend::Plugin(pending.backend);
-        if !self.start_read_aloud_plan(pending.plan, backend) {
-            self.show_notice("No readable text at the caret");
+        match pending.action {
+            PendingTtsAction::Playback(plan) => {
+                let backend = SpeechBackend::Plugin(pending.backend);
+                if !self.start_read_aloud_plan(plan, backend) {
+                    self.show_notice("No readable text at the caret");
+                }
+            }
+            PendingTtsAction::Recording(plan) => {
+                if let Err(error) = self.start_read_aloud_recording(plan, pending.backend) {
+                    self.show_notice(error);
+                }
+            }
         }
         cx.notify();
     }
@@ -4814,7 +5032,6 @@ impl WorkspaceWindow {
             return;
         };
         self.dispatch_read_aloud_segment(generation, current, segment);
-        self.prefetch_read_aloud_following(generation);
     }
 
     fn prefetch_read_aloud_following(&mut self, generation: u64) {
@@ -4822,8 +5039,13 @@ impl WorkspaceWindow {
             return;
         };
         let start = self.read_aloud.index.saturating_add(1);
+        let prefetch_ahead = if self.read_aloud.should_prefetch_third() {
+            READ_ALOUD_SLOW_PREFETCH_AHEAD
+        } else {
+            READ_ALOUD_BASE_PREFETCH_AHEAD
+        };
         let end = start
-            .saturating_add(READ_ALOUD_PREFETCH_AHEAD)
+            .saturating_add(prefetch_ahead)
             .min(plan.segments.len());
         let segments = (start..end)
             .filter_map(|index| {
@@ -4937,7 +5159,7 @@ impl WorkspaceWindow {
                 {
                     self.pending_tts_consent = Some(PendingTtsConsent {
                         backend: plugin_backend.clone(),
-                        plan,
+                        action: PendingTtsAction::Playback(plan),
                     });
                     self.open_read_aloud_panel(cx);
                     self.show_notice(
@@ -4949,6 +5171,93 @@ impl WorkspaceWindow {
                     self.show_notice("No readable text at the caret");
                 }
             }
+        }
+        cx.notify();
+    }
+
+    fn start_read_aloud_recording(
+        &mut self,
+        plan: inkvault_core::speech::SpeechPlan,
+        backend: PluginTtsBackend,
+    ) -> Result<(), String> {
+        let total = plan.segments.len();
+        if total == 0 {
+            return Err("No readable text to record".into());
+        }
+        let voice = if self.app.settings.read_aloud.voice.is_empty() {
+            backend.provider.default_voice.clone()
+        } else {
+            self.app.settings.read_aloud.voice.clone()
+        };
+        let model = if self.app.settings.read_aloud.model.is_empty() {
+            backend.provider.default_model.clone()
+        } else {
+            self.app.settings.read_aloud.model.clone()
+        };
+        let request = RecordingRequest {
+            segments: plan
+                .segments
+                .into_iter()
+                .map(|segment| segment.text)
+                .collect(),
+            backend,
+            voice,
+            model,
+            speed: self.app.settings.read_aloud.speed,
+            style: self.app.settings.read_aloud.style.clone(),
+        };
+        let generation = self.read_aloud_recorder.start(request)?;
+        self.read_aloud_recording.begin(generation, total);
+        Ok(())
+    }
+
+    fn toggle_read_aloud_recording(&mut self, cx: &mut Context<Self>) {
+        if self.read_aloud_recording.status == RecordingStatus::Rendering {
+            self.read_aloud_recorder.cancel();
+            self.read_aloud_recording.cancel();
+            self.show_notice("TTS recording canceled");
+            cx.notify();
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            self.show_notice("Open a note before recording TTS");
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let snapshot = document.snapshot();
+        let plan = build_speech_plan(&snapshot, SourceOffset(0), None);
+        if plan.segments.is_empty() {
+            self.show_notice("No readable text to record");
+            return;
+        }
+        let backend = match self.read_aloud_backend_from_settings() {
+            Ok(SpeechBackend::Plugin(backend)) => backend,
+            Ok(SpeechBackend::System) => {
+                self.show_notice("Recording requires an enabled TTS provider (MP3/WAV output)");
+                return;
+            }
+            Err(error) => {
+                self.show_notice(error);
+                return;
+            }
+        };
+        if let Some(key) = backend.approval_key()
+            && !self.app.settings.read_aloud.approved_origins.contains(&key)
+        {
+            self.pending_tts_consent = Some(PendingTtsConsent {
+                backend,
+                action: PendingTtsAction::Recording(plan),
+            });
+            self.open_read_aloud_panel(cx);
+            self.show_notice(
+                "TTS recording needs permission to send the note to the selected provider",
+            );
+            return;
+        }
+        if let Err(error) = self.start_read_aloud_recording(plan, backend) {
+            self.show_notice(error);
         }
         cx.notify();
     }
@@ -6713,7 +7022,7 @@ impl WorkspaceWindow {
         let viewport_ready = viewport_bottom - viewport_top > 0.5;
         let scroll_delta = viewport_ready.then(|| {
             let layouts = self.editor_block_layouts.borrow();
-            layouts.get(&line).and_then(|current| {
+            editor_block_layout_for_line(&layouts, line).and_then(|current| {
                 let visible = editor_block::source_to_visible_byte(current.block(), cursor)?;
                 if visible < current.visible_offset {
                     return None;
@@ -6762,7 +7071,7 @@ impl WorkspaceWindow {
             .cursor_offset();
 
         let layouts = self.editor_block_layouts.borrow();
-        let current = layouts.get(&self.editor.reveal_line)?.clone();
+        let current = editor_block_layout_for_line(&layouts, self.editor.reveal_line)?.clone();
         let visible = editor_block::source_to_visible_byte(current.block(), cursor)?;
         if visible < current.visible_offset {
             return None;
@@ -6791,7 +7100,7 @@ impl WorkspaceWindow {
             } else {
                 self.editor.reveal_line.checked_sub(1)?
             };
-            let adjacent = layouts.get(&adjacent_line)?.clone();
+            let adjacent = editor_block_layout_for_line(&layouts, adjacent_line)?.clone();
             let bounds = adjacent.layout.bounds();
             let half_line = f32::from(adjacent.layout.line_height()) * 0.5;
             let y = if down {
@@ -7463,10 +7772,7 @@ impl WorkspaceWindow {
     ) -> bool {
         match self.search.mode {
             SearchMode::Spotlight => self.handle_spotlight_key(event, window, cx),
-            SearchMode::Global => {
-                self.handle_global_search_key(event, window, cx);
-                true
-            }
+            SearchMode::Global => self.handle_global_search_key(event, window, cx),
             SearchMode::None => false,
         }
     }
@@ -7476,15 +7782,16 @@ impl WorkspaceWindow {
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        match event.keystroke.key.as_str() {
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        match key {
             "escape" => {
                 self.search.input_focused = false;
-                return;
+                true
             }
             "up" => {
                 self.search.selected = self.search.selected.saturating_sub(1);
-                return;
+                true
             }
             "down" => {
                 self.search.selected = self
@@ -7492,42 +7799,65 @@ impl WorkspaceWindow {
                     .selected
                     .saturating_add(1)
                     .min(self.current_search_len().saturating_sub(1));
-                return;
+                true
             }
             "enter" => {
                 self.activate_search_selection(window, cx);
-                return;
+                true
             }
             "backspace" => {
-                self.search.query.pop();
+                self.delete_search_input_text(true);
+                true
             }
-            _ => {
-                if !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.alt
-                {
-                    if let Some(text) = event.keystroke.key_char.as_deref() {
-                        self.search.query.push_str(text);
-                    } else {
-                        return;
-                    }
-                } else {
-                    return;
-                }
+            "delete" => {
+                self.delete_search_input_text(false);
+                true
             }
+            "left" => {
+                self.move_search_input_caret(false, event.keystroke.modifiers.shift);
+                true
+            }
+            "right" => {
+                self.move_search_input_caret(true, event.keystroke.modifiers.shift);
+                true
+            }
+            "home" => {
+                self.move_search_input_caret_to_edge(false, event.keystroke.modifiers.shift);
+                true
+            }
+            "end" => {
+                self.move_search_input_caret_to_edge(true, event.keystroke.modifiers.shift);
+                true
+            }
+            "z" if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+                && !event.keystroke.modifiers.alt =>
+            {
+                self.apply_search_input_history(event.keystroke.modifiers.shift);
+                true
+            }
+            "a" | "c" | "v" | "x"
+                if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+                    && !event.keystroke.modifiers.alt =>
+            {
+                // Let GPUI's existing actions reach the search-aware clipboard/select handlers.
+                false
+            }
+            _ if !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt =>
+            {
+                // Printable text and IME are platform input, exactly like Spotlight/editor input.
+                false
+            }
+            _ => true,
         }
-        self.invalidate_search_dispatch();
-        self.search.selected = 0;
-        self.search.global_results.clear();
-        self.search.changed_at = Some(Instant::now());
-        self.refresh_global_search_fast();
     }
 
-    fn spotlight_accepts_platform_input(&self) -> bool {
-        self.search.mode == SearchMode::Spotlight && self.search.input_focused
+    fn search_accepts_platform_input(&self) -> bool {
+        self.search.mode != SearchMode::None && self.search.input_focused
     }
 
-    fn normalized_spotlight_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+    fn normalized_search_input_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
         let total = self.search.query.encode_utf16().count();
         if range.start > total || range.end > total {
             return None;
@@ -7535,9 +7865,9 @@ impl WorkspaceWindow {
         Some(range.start.min(range.end)..range.start.max(range.end))
     }
 
-    fn spotlight_caret_utf16(&self) -> usize {
+    fn search_input_caret_utf16(&self) -> usize {
         let range = self
-            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
             .unwrap_or_else(|| {
                 let end = self.search.query.encode_utf16().count();
                 end..end
@@ -7549,7 +7879,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn set_spotlight_selection(&mut self, anchor: usize, caret: usize) {
+    fn set_search_input_selection(&mut self, anchor: usize, caret: usize) {
         let total = self.search.query.encode_utf16().count();
         let anchor = anchor.min(total);
         let caret = caret.min(total);
@@ -7558,7 +7888,84 @@ impl WorkspaceWindow {
         self.search.input_marked_range_utf16 = None;
     }
 
-    fn spotlight_adjacent_caret_utf16(&self, caret: usize, forward: bool) -> usize {
+    fn search_input_utf16_for_point(&self, point: Point<Pixels>, window: &mut Window) -> usize {
+        let Some(bounds) = self.search_input_bounds.borrow().as_ref().cloned() else {
+            return self.search_input_caret_utf16();
+        };
+        let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
+        let ui_font = font(self.app.settings.ui_font_family.clone());
+        let font_id = window.text_system().resolve_font(&ui_font);
+        let font_size = ui_text_px(&self.app.settings, 14.0);
+        let mut width = 0.0_f32;
+        let mut utf16 = 0usize;
+        for ch in self.search.query.chars() {
+            let advance = window
+                .text_system()
+                .advance(font_id, font_size, ch)
+                .map(|advance| f32::from(advance.width))
+                .unwrap_or(f32::from(font_size) * 0.5);
+            if x < width + advance * 0.5 {
+                return utf16;
+            }
+            width += advance;
+            utf16 = utf16.saturating_add(ch.len_utf16());
+        }
+        utf16
+    }
+
+    fn begin_search_input_pointer(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.search.input_focused = true;
+        let caret = self.search_input_utf16_for_point(event.position, window);
+        let anchor = if event.modifiers.shift {
+            let range = self
+                .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
+                .unwrap_or(caret..caret);
+            if self.search.input_selection_reversed {
+                range.end
+            } else {
+                range.start
+            }
+        } else {
+            caret
+        };
+        self.set_search_input_selection(anchor, caret);
+        self.search_mouse_selection_anchor_utf16 = Some(anchor);
+        self.reset_caret_blink();
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn update_search_input_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) || !self.search_accepts_platform_input()
+        {
+            return;
+        }
+        let Some(anchor) = self.search_mouse_selection_anchor_utf16 else {
+            return;
+        };
+        let caret = self.search_input_utf16_for_point(event.position, window);
+        if caret != self.search_input_caret_utf16() {
+            self.set_search_input_selection(anchor, caret);
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    fn end_search_input_drag(&mut self) {
+        self.search_mouse_selection_anchor_utf16 = None;
+    }
+
+    fn search_input_adjacent_caret_utf16(&self, caret: usize, forward: bool) -> usize {
         let total = self.search.query.encode_utf16().count();
         let caret = caret.min(total);
         let byte = utf8_offset_for_utf16_in_str(&self.search.query, caret, false);
@@ -7577,9 +7984,9 @@ impl WorkspaceWindow {
         }
     }
 
-    fn move_spotlight_caret(&mut self, forward: bool, extend: bool) {
+    fn move_search_input_caret(&mut self, forward: bool, extend: bool) {
         let range = self
-            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
             .unwrap_or_else(|| {
                 let end = self.search.query.encode_utf16().count();
                 end..end
@@ -7591,7 +7998,7 @@ impl WorkspaceWindow {
         };
         if !extend && !range.is_empty() {
             let collapsed = if forward { range.end } else { range.start };
-            self.set_spotlight_selection(collapsed, collapsed);
+            self.set_search_input_selection(collapsed, collapsed);
             return;
         }
         let anchor = if self.search.input_selection_reversed {
@@ -7599,13 +8006,13 @@ impl WorkspaceWindow {
         } else {
             range.start
         };
-        let next = self.spotlight_adjacent_caret_utf16(caret, forward);
-        self.set_spotlight_selection(if extend { anchor } else { next }, next);
+        let next = self.search_input_adjacent_caret_utf16(caret, forward);
+        self.set_search_input_selection(if extend { anchor } else { next }, next);
     }
 
-    fn move_spotlight_caret_to_edge(&mut self, end: bool, extend: bool) {
+    fn move_search_input_caret_to_edge(&mut self, end: bool, extend: bool) {
         let range = self
-            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
             .unwrap_or(0..0);
         let anchor = if self.search.input_selection_reversed {
             range.end
@@ -7617,18 +8024,40 @@ impl WorkspaceWindow {
         } else {
             0
         };
-        self.set_spotlight_selection(if extend { anchor } else { caret }, caret);
+        self.set_search_input_selection(if extend { anchor } else { caret }, caret);
     }
 
-    fn spotlight_query_mutated(&mut self) {
+    fn search_query_mutated(&mut self) {
         self.invalidate_search_dispatch();
         self.search.selected = 0;
-        self.search.spotlight_content.clear();
-        self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
-        self.refresh_spotlight_fast();
+        match self.search.mode {
+            SearchMode::Spotlight => {
+                self.search.spotlight_content.clear();
+                self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
+                self.refresh_spotlight_fast();
+            }
+            SearchMode::Global => {
+                self.search.global_results.clear();
+                self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
+                self.refresh_global_search_fast();
+            }
+            SearchMode::None => {}
+        }
     }
 
-    fn replace_spotlight_text(
+    fn apply_search_input_history(&mut self, redo: bool) -> bool {
+        let changed = if redo {
+            self.search.redo_input_edit()
+        } else {
+            self.search.undo_input_edit()
+        };
+        if changed {
+            self.search_query_mutated();
+        }
+        changed
+    }
+
+    fn replace_search_input_text(
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
@@ -7640,14 +8069,18 @@ impl WorkspaceWindow {
             .clone()
             .or_else(|| Some(self.search.input_selection_utf16.clone()));
         let range = match range_utf16 {
-            Some(range) => self.normalized_spotlight_utf16_range(&range),
-            None => fallback.and_then(|range| self.normalized_spotlight_utf16_range(&range)),
+            Some(range) => self.normalized_search_input_utf16_range(&range),
+            None => fallback.and_then(|range| self.normalized_search_input_utf16_range(&range)),
         };
         let Some(range) = range else {
             return false;
         };
         let byte_start = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
         let byte_end = utf8_offset_for_utf16_in_str(&self.search.query, range.end, true);
+        let continuing_ime = self.search.input_marked_range_utf16.is_some();
+        if !continuing_ime {
+            self.search.checkpoint_input_edit();
+        }
         self.search
             .query
             .replace_range(byte_start..byte_end, new_text);
@@ -7657,7 +8090,7 @@ impl WorkspaceWindow {
         if let Some(relative) = marked_selection_utf16 {
             if new_text.is_empty() {
                 self.search.input_marked_range_utf16 = None;
-                self.set_spotlight_selection(range.start, range.start);
+                self.set_search_input_selection(range.start, range.start);
             } else {
                 self.search.input_marked_range_utf16 = Some(inserted.clone());
                 let relative_start = relative.start.min(inserted_len);
@@ -7673,13 +8106,13 @@ impl WorkspaceWindow {
             self.search.input_selection_utf16 = inserted.end..inserted.end;
             self.search.input_selection_reversed = false;
         }
-        self.spotlight_query_mutated();
+        self.search_query_mutated();
         true
     }
 
-    fn delete_spotlight_text(&mut self, backward: bool) -> bool {
+    fn delete_search_input_text(&mut self, backward: bool) -> bool {
         let range = self
-            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
             .unwrap_or_else(|| {
                 let end = self.search.query.encode_utf16().count();
                 end..end
@@ -7687,14 +8120,14 @@ impl WorkspaceWindow {
         let delete = if !range.is_empty() {
             range
         } else {
-            let caret = self.spotlight_caret_utf16();
-            let adjacent = self.spotlight_adjacent_caret_utf16(caret, !backward);
+            let caret = self.search_input_caret_utf16();
+            let adjacent = self.search_input_adjacent_caret_utf16(caret, !backward);
             if adjacent == caret {
                 return false;
             }
             adjacent.min(caret)..adjacent.max(caret)
         };
-        self.replace_spotlight_text(Some(delete), "", None)
+        self.replace_search_input_text(Some(delete), "", None)
     }
 
     fn handle_spotlight_key(
@@ -7760,33 +8193,38 @@ impl WorkspaceWindow {
                 true
             }
             "backspace" => {
-                self.delete_spotlight_text(true);
+                self.delete_search_input_text(true);
                 true
             }
             "delete" => {
-                self.delete_spotlight_text(false);
+                self.delete_search_input_text(false);
                 true
             }
             "left" => {
-                self.move_spotlight_caret(false, event.keystroke.modifiers.shift);
+                self.move_search_input_caret(false, event.keystroke.modifiers.shift);
                 true
             }
             "right" => {
-                self.move_spotlight_caret(true, event.keystroke.modifiers.shift);
+                self.move_search_input_caret(true, event.keystroke.modifiers.shift);
                 true
             }
             "home" => {
-                self.move_spotlight_caret_to_edge(false, event.keystroke.modifiers.shift);
+                self.move_search_input_caret_to_edge(false, event.keystroke.modifiers.shift);
                 true
             }
             "end" => {
-                self.move_spotlight_caret_to_edge(true, event.keystroke.modifiers.shift);
+                self.move_search_input_caret_to_edge(true, event.keystroke.modifiers.shift);
+                true
+            }
+            "z" if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+                && !event.keystroke.modifiers.alt =>
+            {
+                self.apply_search_input_history(event.keystroke.modifiers.shift);
                 true
             }
             "a" | "c" | "v" | "x"
-                if event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.alt
-                    && !event.keystroke.modifiers.control =>
+                if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+                    && !event.keystroke.modifiers.alt =>
             {
                 // Let the existing GPUI actions dispatch to Spotlight-aware copy/cut/paste/select
                 // handlers instead of accidentally editing the document behind the modal.
@@ -7822,7 +8260,10 @@ impl WorkspaceWindow {
         self.search.input_focused = false;
         self.search.spotlight_scope = None;
         self.search.query.clear();
-        self.search.reset_spotlight_input_caret_to_end();
+        self.search.reset_input_caret_to_end();
+        self.search.clear_input_history();
+        self.search_mouse_selection_anchor_utf16 = None;
+        *self.search_input_bounds.borrow_mut() = None;
         self.search.spotlight_commands.clear();
         self.search.spotlight_paths.clear();
         self.search.spotlight_content.clear();
@@ -7861,7 +8302,7 @@ impl WorkspaceWindow {
     fn accept_search_suggestion(&mut self, suggestion: String) {
         self.invalidate_search_dispatch();
         self.search.query = suggestion;
-        self.search.reset_spotlight_input_caret_to_end();
+        self.search.reset_input_caret_to_end();
         self.search.selected = 0;
         self.search.changed_at = Some(Instant::now());
         match self.search.mode {
@@ -8172,7 +8613,7 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.spotlight_scope = Some(SpotlightScope::from_path(&item));
         self.search.query.clear();
-        self.search.reset_spotlight_input_caret_to_end();
+        self.search.reset_input_caret_to_end();
         self.search.selected = 0;
         self.search.spotlight_content.clear();
         self.refresh_spotlight_fast();
@@ -8200,7 +8641,7 @@ impl WorkspaceWindow {
             display_name,
         ));
         self.search.query.clear();
-        self.search.reset_spotlight_input_caret_to_end();
+        self.search.reset_input_caret_to_end();
         self.search.selected = 0;
         self.search.spotlight_commands.clear();
         self.search.spotlight_paths.clear();
@@ -8212,7 +8653,7 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.spotlight_scope = None;
         self.search.query.clear();
-        self.search.reset_spotlight_input_caret_to_end();
+        self.search.reset_input_caret_to_end();
         self.search.selected = 0;
         self.search.spotlight_content.clear();
         let _ = self.clear_search_highlights();
@@ -8312,7 +8753,7 @@ impl WorkspaceWindow {
                         }
                         self.invalidate_search_dispatch();
                         self.search.query = query;
-                        self.search.reset_spotlight_input_caret_to_end();
+                        self.search.reset_input_caret_to_end();
                         self.search.selected = 0;
                         self.search.spotlight_content.clear();
                         self.search.changed_at = Some(Instant::now());
@@ -9199,88 +9640,31 @@ impl WorkspaceWindow {
             return (0.0, snapshot.visual_row_count.max(1) as f32);
         }
 
-        let top = self.editor_list.logical_scroll_top();
-        let top_index = top.item_ix.min(map.blocks.len().saturating_sub(1));
-        let viewport = self.editor_list.viewport_bounds();
-        let viewport_top = f32::from(viewport.origin.y);
-        let viewport_bottom = viewport_top + f32::from(viewport.size.height);
-        let mut measured_start = None::<f32>;
-
-        // Use the same measured row bounds GPUI uses for the actual virtualized editor. This
-        // keeps the overview highlight aligned when the first/last visible source line is only
-        // partially visible (wrapped paragraph, heading, image, etc.). We never measure all rows.
-        for index in top_index..map.blocks.len().min(top_index.saturating_add(512)) {
-            let Some(bounds) = self.editor_list.bounds_for_item(index) else {
-                if measured_start.is_some() {
-                    break;
-                }
-                continue;
-            };
-            let item_top = f32::from(bounds.origin.y);
-            let item_height = f32::from(bounds.size.height).max(1.0);
-            let item_bottom = item_top + item_height;
-            if item_top >= viewport_bottom {
-                break;
-            }
-            if item_bottom <= viewport_top {
-                continue;
-            }
-            let source_range = map.source_line_range_for_block(index).unwrap_or_else(|| {
-                let source_line = map.blocks[index].line_index;
-                source_line..source_line.saturating_add(1)
-            });
-            let visual_start = snapshot.visual_start_row_for_source_line(source_range.start);
-            let visual_end = snapshot.visual_end_row_for_source_line(
-                source_range.end.saturating_sub(1).max(source_range.start),
-            );
-            let visual_span = (visual_end - visual_start).max(1.0);
-            let clipped_start = ((viewport_top - item_top) / item_height).clamp(0.0, 1.0);
-            let row_start = visual_start + visual_span * clipped_start;
-            measured_start.get_or_insert(row_start);
-        }
-        if let Some(start) = measured_start {
-            let total = snapshot.visual_row_count.max(1) as f32;
-            let start = start.clamp(0.0, total);
-            let stable_span = self.stable_minimap_viewport_span(map, snapshot);
-            return (start, (start + stable_span).clamp(start, total));
-        }
-
-        // First frame / unmeasured fallback. Include the within-item ListOffset so the highlight
-        // still moves smoothly rather than jumping one source line at a time.
-        let top_range = map
-            .source_line_range_for_block(top_index)
-            .unwrap_or_else(|| {
-                let line = map.blocks[top_index].line_index;
-                line..line.saturating_add(1)
-            });
-        let top_visual = snapshot.visual_start_row_for_source_line(top_range.start);
-        let top_end = snapshot
-            .visual_end_row_for_source_line(top_range.end.saturating_sub(1).max(top_range.start));
-        let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
-        let estimated_row =
-            (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0);
-        let within = (f32::from(top.offset_in_item).abs() / estimated_row).clamp(0.0, 0.999);
-        let start = top_visual + (top_end - top_visual).max(1.0) * within;
-        let total = snapshot.visual_row_count.max(1) as f32;
-        let start = start.clamp(0.0, total);
-        let stable_span = self.stable_minimap_viewport_span(map, snapshot);
-        (start, (start + stable_span).clamp(start, total))
-    }
-
-    fn stable_minimap_viewport_span(&self, map: &DisplayMap, snapshot: &MinimapSnapshot) -> f32 {
         let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
-        let item_count = map.blocks.len();
-        if viewport_height <= 0.5 || item_count == 0 {
-            return 1.0;
+        if viewport_height <= 0.5 {
+            return (0.0, 1.0);
         }
+        // The minimap thumb must use the same stable source-line scroll authority as the editor
+        // scrollbar. Reading incrementally materialized virtual-row bounds here made the start row
+        // depend on which rows GPUI happened to measure this frame; while scrolling upward those
+        // measurements arrive/disappear and the thumb visibly jumps.
         let (total_source_units, visible_source_units, top_source_units) =
-            self.editor_scrollbar_units(viewport_height, item_count);
-        crate::ui::minimap::stable_viewport_visual_span(
+            self.editor_scrollbar_units(viewport_height, map.blocks.len());
+        let total_visual = snapshot.visual_row_count.max(1) as f32;
+        let start = crate::ui::minimap::visual_row_for_source_units(
+            snapshot,
+            total_source_units,
+            top_source_units,
+        )
+        .clamp(0.0, total_visual);
+        let span = crate::ui::minimap::stable_viewport_visual_span(
             snapshot,
             total_source_units,
             visible_source_units,
             top_source_units,
-        )
+        );
+        let end = (start + span).clamp(start, total_visual);
+        (start, end.max((start + 1.0).min(total_visual)))
     }
 
     fn scroll_editor_to_minimap_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
@@ -11446,7 +11830,10 @@ impl WorkspaceWindow {
         self.search.mode = SearchMode::Spotlight;
         self.search.input_focused = true;
         self.search.query.clear();
-        self.search.reset_spotlight_input_caret_to_end();
+        self.search.reset_input_caret_to_end();
+        self.search.clear_input_history();
+        self.search_mouse_selection_anchor_utf16 = None;
+        *self.search_input_bounds.borrow_mut() = None;
         self.search.spotlight_scope = None;
         self.search.selected = 0;
         self.search.clear_spotlight_async_results();
@@ -11466,6 +11853,10 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.mode = SearchMode::Global;
         self.search.input_focused = true;
+        self.search.reset_input_caret_to_end();
+        self.search.clear_input_history();
+        self.search_mouse_selection_anchor_utf16 = None;
+        *self.search_input_bounds.borrow_mut() = None;
         self.search.selected = 0;
         self.search.global_results.clear();
         self.search.changed_at = Some(Instant::now());
@@ -11579,11 +11970,19 @@ impl WorkspaceWindow {
     }
 
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
-        self.edit_history(true);
+        if self.search_accepts_platform_input() {
+            self.apply_search_input_history(false);
+        } else {
+            self.edit_history(true);
+        }
         cx.notify();
     }
     fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
-        self.edit_history(false);
+        if self.search_accepts_platform_input() {
+            self.apply_search_input_history(true);
+        } else {
+            self.edit_history(false);
+        }
         cx.notify();
     }
 
@@ -11771,8 +12170,8 @@ impl WorkspaceWindow {
         true
     }
 
-    fn spotlight_selected_text(&self) -> Option<String> {
-        let range = self.normalized_spotlight_utf16_range(&self.search.input_selection_utf16)?;
+    fn search_input_selected_text(&self) -> Option<String> {
+        let range = self.normalized_search_input_utf16_range(&self.search.input_selection_utf16)?;
         if range.is_empty() {
             return None;
         }
@@ -11781,31 +12180,31 @@ impl WorkspaceWindow {
         self.search.query.get(start..end).map(str::to_owned)
     }
 
-    fn copy_spotlight_selection(&self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.spotlight_selected_text() else {
+    fn copy_search_input_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.search_input_selected_text() else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
     }
 
-    fn cut_spotlight_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.spotlight_selected_text() else {
+    fn cut_search_input_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.search_input_selected_text() else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.replace_spotlight_text(Some(self.search.input_selection_utf16.clone()), "", None)
+        self.replace_search_input_text(Some(self.search.input_selection_utf16.clone()), "", None)
     }
 
-    fn paste_spotlight_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+    fn paste_search_input_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return false;
         };
         let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-        self.replace_spotlight_text(None, &text, None)
+        self.replace_search_input_text(None, &text, None)
     }
 
-    fn select_all_spotlight(&mut self) -> bool {
+    fn select_all_search_input(&mut self) -> bool {
         let end = self.search.query.encode_utf16().count();
         self.search.input_selection_utf16 = 0..end;
         self.search.input_selection_reversed = false;
@@ -11862,8 +12261,8 @@ impl WorkspaceWindow {
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let changed = if self.rename_edit.is_some() {
             self.copy_rename_selection(cx)
-        } else if self.search.mode == SearchMode::Spotlight {
-            self.copy_spotlight_selection(cx)
+        } else if self.search_accepts_platform_input() {
+            self.copy_search_input_selection(cx)
         } else {
             self.copy_editor_selection(cx)
         };
@@ -11874,8 +12273,8 @@ impl WorkspaceWindow {
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         let changed = if self.rename_edit.is_some() {
             self.cut_rename_selection(cx)
-        } else if self.search.mode == SearchMode::Spotlight {
-            self.cut_spotlight_selection(cx)
+        } else if self.search_accepts_platform_input() {
+            self.cut_search_input_selection(cx)
         } else {
             self.cut_editor_selection(cx)
         };
@@ -11886,8 +12285,8 @@ impl WorkspaceWindow {
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         let changed = if self.rename_edit.is_some() {
             self.paste_rename_clipboard(cx)
-        } else if self.search.mode == SearchMode::Spotlight {
-            self.paste_spotlight_clipboard(cx)
+        } else if self.search_accepts_platform_input() {
+            self.paste_search_input_clipboard(cx)
         } else {
             self.paste_editor_clipboard(cx)
         };
@@ -11898,8 +12297,8 @@ impl WorkspaceWindow {
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         let changed = if self.rename_edit.is_some() {
             self.select_all_rename()
-        } else if self.search.mode == SearchMode::Spotlight {
-            self.select_all_spotlight()
+        } else if self.search_accepts_platform_input() {
+            self.select_all_search_input()
         } else {
             self.select_all_editor()
         };
@@ -13738,9 +14137,9 @@ impl WorkspaceWindow {
             .child(setting(
                 "STATUS",
                 concat!(
-                    "Provider synthesis runs off the UI thread; up to two following segments are ",
-                    "prefetched so playback can continue without waiting for the previous sentence ",
-                    "to finish."
+                    "Provider synthesis runs off the UI thread. One following chunk is prefetched ",
+                    "normally; a third buffer slot is activated when measured synthesis throughput ",
+                    "falls to real-time or slower."
                 )
                 .into(),
                 runtime_status,
@@ -13831,6 +14230,74 @@ impl WorkspaceWindow {
                 })),
             );
 
+        let mut buffer_debug = div()
+            .w_full()
+            .border_t_1()
+            .border_color(BORDER)
+            .pt_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("BUFFER DEBUG"),
+            );
+        for offset in 0..3 {
+            buffer_debug = buffer_debug.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .mt(rems(5.0 / 16.0))
+                            .size(rems(7.0 / 16.0))
+                            .rounded_full()
+                            .flex_none()
+                            .bg(self.read_aloud_buffer_state_color(offset)),
+                    )
+                    .child(
+                        div()
+                            .min_w(rems(0.0 / 16.0))
+                            .text_size(ui_text_px(&self.app.settings, 9.5))
+                            .line_height(rems(1.0))
+                            .text_color(TEXT_MUTED)
+                            .child(self.read_aloud_buffer_debug_line(offset)),
+                    ),
+            );
+        }
+        buffer_debug = buffer_debug.child(
+            div()
+                .mt_2()
+                .pt_3()
+                .border_t_1()
+                .border_color(BORDER.with_alpha(0.55))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(ui_text_px(&self.app.settings, 10.0))
+                        .text_color(TEXT_MUTED)
+                        .child("BACKGROUND RECORD"),
+                )
+                .child(
+                    div()
+                        .text_size(ui_text_px(&self.app.settings, 9.5))
+                        .line_height(rems(1.0))
+                        .text_color(match self.read_aloud_recording.status {
+                            RecordingStatus::Error => ERROR,
+                            RecordingStatus::Finished => SUCCESS,
+                            RecordingStatus::Rendering => ACCENT,
+                            RecordingStatus::Idle => TEXT_MUTED,
+                        })
+                        .child(self.read_aloud_recording_debug_line()),
+                ),
+        );
+        settings = settings.child(buffer_debug);
+
         div()
             .size_full()
             .bg(BG_SIDEBAR)
@@ -13900,6 +14367,19 @@ impl WorkspaceWindow {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
                     )
                     .child(
+                        control(
+                            "read-aloud-sidebar-record",
+                            if self.read_aloud_recording.status == RecordingStatus::Rendering {
+                                "Cancel record".into()
+                            } else {
+                                "Record".into()
+                            },
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.toggle_read_aloud_recording(cx)),
+                        ),
+                    )
+                    .child(
                         control("read-aloud-sidebar-stop", "Stop".into())
                             .on_click(cx.listener(|this, _, _, cx| this.stop_read_aloud(cx))),
                     ),
@@ -13956,6 +14436,18 @@ impl WorkspaceWindow {
         let up_item = item;
         let run_plugin_id = plugin_id.clone();
         let run_command_id = command_id.clone();
+        let plugin = self
+            .plugin_catalog
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id);
+        let visual_color =
+            plugin_manifest_color(plugin.and_then(|plugin| plugin.manifest.color.as_deref()));
+        let visual_icon = if plugin.is_some_and(|plugin| plugin.manifest.icon.is_some()) {
+            icons::plugin_icon(&plugin_id, 17.0, visual_color)
+        } else {
+            icons::icon(icons::PLAY, 17.0, visual_color)
+        };
         div()
             .id(element_id)
             .size(rems(32.0 / 16.0))
@@ -13985,7 +14477,7 @@ impl WorkspaceWindow {
                     }
                 }),
             )
-            .child(icons::icon(icons::PLAY, 17.0, ICON_MUTED))
+            .child(visual_icon)
     }
 
     fn rail_new_note_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -14318,6 +14810,48 @@ impl WorkspaceWindow {
             }));
             results = results.child(row);
         }
+        let query = self.search.query.clone();
+        let caret_utf16 = self.search_input_caret_utf16();
+        let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
+        let selection = self
+            .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
+            .unwrap_or(caret_utf16..caret_utf16);
+        let selection_start_byte = utf8_offset_for_utf16_in_str(&query, selection.start, false);
+        let selection_end_byte = utf8_offset_for_utf16_in_str(&query, selection.end, true);
+        let selection_style = HighlightStyle {
+            color: Some(Hsla::from(TEXT)),
+            background_color: Some(Hsla::from(EDITOR_SELECTION_BG)),
+            ..Default::default()
+        };
+        let before_text = query[..caret_byte].to_owned();
+        let mut before_highlights = Vec::new();
+        if !selection.is_empty() && !self.search.input_selection_reversed {
+            before_highlights.push((selection_start_byte..selection_end_byte, selection_style));
+        }
+        let prompt_before = StyledText::new(before_text).with_highlights(before_highlights);
+        let after_text = if query.is_empty() {
+            "Search notes…".to_owned()
+        } else {
+            query[caret_byte..].to_owned()
+        };
+        let mut after_highlights = Vec::new();
+        if !selection.is_empty() && self.search.input_selection_reversed {
+            after_highlights.push((
+                0..selection_end_byte.saturating_sub(selection_start_byte),
+                selection_style,
+            ));
+        }
+        let prompt_after = StyledText::new(after_text).with_highlights(after_highlights);
+        let prompt_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
+        let caret_text = if self.search.input_focused && self.caret_visible {
+            "▏"
+        } else {
+            ""
+        };
+        let input_entity = cx.entity();
+        let input_focus = self.focus_handle.clone();
+        let input_bounds = self.search_input_bounds.clone();
+
         div()
             .w_full()
             .h_full()
@@ -14359,6 +14893,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .id("global-search-input")
+                            .relative()
                             .flex_1()
                             .min_w(rems(0.0 / 16.0))
                             .h(rems(30.0 / 16.0))
@@ -14369,22 +14904,51 @@ impl WorkspaceWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .cursor(CursorStyle::IBeam)
-                            .when(self.search.input_focused, |input| input.bg(BG_SELECTED))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.search.input_focused = true;
-                                this.reset_caret_blink();
-                                window.focus(&this.focus_handle);
-                                cx.notify();
-                            }))
-                            .child(format!(
-                                "Search: {}{}",
-                                self.search.query,
-                                if self.search.input_focused && self.caret_visible {
-                                    "▏"
-                                } else {
-                                    " "
-                                }
-                            )),
+                            .text_size(ui_text_px(&self.app.settings, 14.0))
+                            .text_color(prompt_color)
+                            .when(self.search.input_focused, |input| input.bg(BG_TAB))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    this.begin_search_input_pointer(event, window, cx);
+                                }),
+                            )
+                            .child(prompt_before)
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(0.0))
+                                    .h(rems(20.0 / 16.0))
+                                    .flex_none()
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(0.0))
+                                            .top(px(0.0))
+                                            .text_color(TEXT)
+                                            .child(caret_text),
+                                    ),
+                            )
+                            .child(prompt_after)
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        *input_bounds.borrow_mut() = Some(bounds);
+                                    },
+                                    move |bounds, _, window, app| {
+                                        window.handle_input(
+                                            &input_focus,
+                                            ElementInputHandler::new(bounds, input_entity.clone()),
+                                            app,
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .top(rems(0.0 / 16.0))
+                                .right(rems(8.0 / 16.0))
+                                .bottom(rems(0.0 / 16.0))
+                                .left(rems(8.0 / 16.0)),
+                            ),
                     )
                     .child(
                         div()
@@ -15825,6 +16389,7 @@ impl WorkspaceWindow {
             return div();
         }
         let status = self.read_aloud_status_label();
+        let rendering = self.read_aloud.status == PlaybackStatus::Preparing;
         let text = if self.read_aloud.status == PlaybackStatus::Error {
             self.read_aloud
                 .error
@@ -15842,7 +16407,7 @@ impl WorkspaceWindow {
             .as_ref()
             .map_or(0, |plan| plan.segments.len());
         let index = self.read_aloud.index.saturating_add(1).min(count);
-        let button = |id: &'static str, label: &'static str| {
+        let button = |id: &'static str, icon_path: &'static str, icon_color: Hsla| {
             div()
                 .id(id)
                 .size(rems(28.0 / 16.0))
@@ -15852,9 +16417,17 @@ impl WorkspaceWindow {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER))
-                .text_color(TEXT_CHROME)
-                .child(label)
+                .child(icons::icon(icon_path, 15.0, icon_color))
         };
+        let mut buffer_health = div().flex().items_center().gap(rems(5.0 / 16.0));
+        for offset in 0..3 {
+            buffer_health = buffer_health.child(
+                div()
+                    .size(rems(7.0 / 16.0))
+                    .rounded_full()
+                    .bg(self.read_aloud_buffer_state_color(offset)),
+            );
+        }
         div()
             .absolute()
             .left(rems(24.0 / 16.0))
@@ -15864,7 +16437,7 @@ impl WorkspaceWindow {
             .justify_center()
             .child(
                 div()
-                    .w(rems(620.0 / 16.0))
+                    .w(rems(650.0 / 16.0))
                     .max_w_full()
                     .min_h(rems(64.0 / 16.0))
                     .px_3()
@@ -15891,10 +16464,21 @@ impl WorkspaceWindow {
                                     .gap_2()
                                     .text_size(ui_text_px(&self.app.settings, 10.0))
                                     .text_color(TEXT_MUTED)
+                                    .when(rendering, |row| {
+                                        row.child(
+                                            div()
+                                                .w(rems(10.0 / 16.0))
+                                                .flex_none()
+                                                .text_color(WARNING)
+                                                .child("◌"),
+                                        )
+                                    })
+                                    .when(!rendering, |row| row.child(status))
                                     .child(format!(
-                                        "{status} · {index}/{count} · {}",
+                                        "{index}/{count} · {}",
                                         self.read_aloud_backend.display_name(),
                                     ))
+                                    .child(buffer_health)
                                     .child(if self.read_aloud.follow {
                                         "Follow on"
                                     } else {
@@ -15915,40 +16499,97 @@ impl WorkspaceWindow {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(button("read-aloud-previous-paragraph", "¶‹").on_click(
-                                cx.listener(|this, _, _, cx| this.move_read_aloud(-1, true, cx)),
-                            ))
-                            .child(button("read-aloud-previous", "‹").on_click(
-                                cx.listener(|this, _, _, cx| this.move_read_aloud(-1, false, cx)),
-                            ))
+                            .child(
+                                button(
+                                    "read-aloud-previous-paragraph",
+                                    icons::TTS_PREVIOUS_PARAGRAPH,
+                                    ICON_MUTED.into(),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.move_read_aloud(-1, true, cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                button(
+                                    "read-aloud-previous",
+                                    icons::TTS_PREVIOUS,
+                                    ICON_MUTED.into(),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.move_read_aloud(-1, false, cx)
+                                    }),
+                                ),
+                            )
                             .child(
                                 button(
                                     "read-aloud-toggle",
                                     if self.read_aloud.status == PlaybackStatus::Paused {
-                                        "▶"
+                                        icons::TTS_PLAY
                                     } else if self.read_aloud.status == PlaybackStatus::Error {
-                                        "↻"
+                                        icons::TTS_RETRY
                                     } else {
-                                        "Ⅱ"
+                                        icons::TTS_PAUSE
                                     },
+                                    TEXT_CHROME.into(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
                             )
-                            .child(button("read-aloud-next", "›").on_click(
-                                cx.listener(|this, _, _, cx| this.move_read_aloud(1, false, cx)),
-                            ))
-                            .child(button("read-aloud-next-paragraph", "›¶").on_click(
-                                cx.listener(|this, _, _, cx| this.move_read_aloud(1, true, cx)),
-                            ))
-                            .child(button("read-aloud-follow", "◎").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.set_read_aloud_follow(!this.read_aloud.follow, cx);
-                                },
-                            )))
                             .child(
-                                button("read-aloud-stop", "■").on_click(
-                                    cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),
+                                button("read-aloud-next", icons::TTS_NEXT, ICON_MUTED.into())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.move_read_aloud(1, false, cx)
+                                    })),
+                            )
+                            .child(
+                                button(
+                                    "read-aloud-next-paragraph",
+                                    icons::TTS_NEXT_PARAGRAPH,
+                                    ICON_MUTED.into(),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.move_read_aloud(1, true, cx)),
                                 ),
+                            )
+                            .child(
+                                button(
+                                    "read-aloud-follow",
+                                    icons::TTS_FOLLOW,
+                                    if self.read_aloud.follow {
+                                        ACCENT.into()
+                                    } else {
+                                        ICON_MUTED.into()
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_read_aloud_follow(!this.read_aloud.follow, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(
+                                    "read-aloud-record",
+                                    icons::TTS_RECORD,
+                                    if self.read_aloud_recording.status
+                                        == RecordingStatus::Rendering
+                                    {
+                                        WARNING.into()
+                                    } else {
+                                        ICON_MUTED.into()
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| this.toggle_read_aloud_recording(cx),
+                                )),
+                            )
+                            .child(
+                                button("read-aloud-stop", icons::TTS_STOP, ICON_MUTED.into())
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),
+                                    ),
                             ),
                     ),
             )
@@ -15964,6 +16605,10 @@ impl WorkspaceWindow {
             .as_ref()
             .map(|origin| origin.origin.clone())
             .unwrap_or_else(|| "the configured provider".into());
+        let disclosure = match &pending.action {
+            PendingTtsAction::Playback(_) => "the queued speech chunks for playback",
+            PendingTtsAction::Recording(_) => "the complete readable note for background recording",
+        };
         div()
             .absolute()
             .top(rems(0.0 / 16.0))
@@ -16000,7 +16645,7 @@ impl WorkspaceWindow {
                             .line_height(rems(1.15))
                             .text_color(TEXT_MUTED)
                             .child(format!(
-                                "{} wants to send only the speech segments being read to {origin}. The host enforces this manifest origin and keeps configured credentials in the OS credential store.",
+                                "{} wants to send {disclosure} to {origin}. The host enforces this manifest origin and keeps configured credentials in the OS credential store.",
                                 pending.backend.display_name()
                             )),
                     )
@@ -16389,16 +17034,16 @@ impl WorkspaceWindow {
             Some(_) => "Search indexed content…",
             None => "Search commands, files, folders, and content…",
         };
-        let caret_utf16 = self.spotlight_caret_utf16();
+        let caret_utf16 = self.search_input_caret_utf16();
         let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
         let selection = self
-            .normalized_spotlight_utf16_range(&self.search.input_selection_utf16)
+            .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
             .unwrap_or(caret_utf16..caret_utf16);
         let selection_start_byte = utf8_offset_for_utf16_in_str(&query, selection.start, false);
         let selection_end_byte = utf8_offset_for_utf16_in_str(&query, selection.end, true);
         let selection_style = HighlightStyle {
             color: Some(Hsla::from(TEXT)),
-            background_color: Some(Hsla::from(BG_SELECTED)),
+            background_color: Some(Hsla::from(EDITOR_SELECTION_BG)),
             ..Default::default()
         };
         let before_text = query[..caret_byte].to_owned();
@@ -16425,6 +17070,7 @@ impl WorkspaceWindow {
         let caret_text = if self.caret_visible { "▏" } else { "" };
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
+        let input_bounds = self.search_input_bounds.clone();
 
         div()
             .absolute()
@@ -16482,6 +17128,12 @@ impl WorkspaceWindow {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .cursor(CursorStyle::IBeam)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            this.begin_search_input_pointer(event, window, cx);
+                                        }),
+                                    )
                                     .text_size(ui_text_px(&self.app.settings, 14.0))
                                     .text_color(prompt_color)
                                     .child(prompt_before)
@@ -16503,7 +17155,9 @@ impl WorkspaceWindow {
                                     .child(prompt_after)
                                     .child(
                                         canvas(
-                                            |_, _, _| (),
+                                            move |bounds, _, _| {
+                                                *input_bounds.borrow_mut() = Some(bounds);
+                                            },
                                             move |bounds, _, window, app| {
                                                 window.handle_input(
                                                     &input_focus,
@@ -19011,8 +19665,8 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if self.spotlight_accepts_platform_input() {
-            let range = self.normalized_spotlight_utf16_range(&range_utf16)?;
+        if self.search_accepts_platform_input() {
+            let range = self.normalized_search_input_utf16_range(&range_utf16)?;
             adjusted_range.replace(range.clone());
             let start = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
             let end = utf8_offset_for_utf16_in_str(&self.search.query, range.end, true);
@@ -19035,9 +19689,9 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if self.spotlight_accepts_platform_input() {
+        if self.search_accepts_platform_input() {
             let range =
-                self.normalized_spotlight_utf16_range(&self.search.input_selection_utf16)?;
+                self.normalized_search_input_utf16_range(&self.search.input_selection_utf16)?;
             return Some(UTF16Selection {
                 range,
                 reversed: self.search.input_selection_reversed,
@@ -19071,12 +19725,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if self.spotlight_accepts_platform_input() {
+        if self.search_accepts_platform_input() {
             return self
                 .search
                 .input_marked_range_utf16
                 .as_ref()
-                .and_then(|range| self.normalized_spotlight_utf16_range(range));
+                .and_then(|range| self.normalized_search_input_utf16_range(range));
         }
         let document_id = self.vault.active_document?;
         if self.ime_document != Some(document_id) {
@@ -19087,7 +19741,7 @@ impl EntityInputHandler for WorkspaceWindow {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.spotlight_accepts_platform_input() {
+        if self.search_accepts_platform_input() {
             self.search.input_marked_range_utf16 = None;
             cx.notify();
             return;
@@ -19103,8 +19757,8 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.spotlight_accepts_platform_input() {
-            if self.replace_spotlight_text(range_utf16, new_text, None) {
+        if self.search_accepts_platform_input() {
+            if self.replace_search_input_text(range_utf16, new_text, None) {
                 cx.notify();
             }
             return;
@@ -19167,12 +19821,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.spotlight_accepts_platform_input() {
+        if self.search_accepts_platform_input() {
             let marked_selection = new_selected_range_utf16.or_else(|| {
                 let end = new_text.encode_utf16().count();
                 Some(end..end)
             });
-            if self.replace_spotlight_text(range_utf16, new_text, marked_selection) {
+            if self.replace_search_input_text(range_utf16, new_text, marked_selection) {
                 cx.notify();
             }
             return;
@@ -19240,8 +19894,8 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        if self.spotlight_accepts_platform_input() {
-            let range = self.normalized_spotlight_utf16_range(&range_utf16)?;
+        if self.search_accepts_platform_input() {
+            let range = self.normalized_search_input_utf16_range(&range_utf16)?;
             let byte = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
             let prefix = &self.search.query[..byte];
             let ui_font = font(self.app.settings.ui_font_family.clone());
@@ -19270,11 +19924,8 @@ impl EntityInputHandler for WorkspaceWindow {
             .source_to_point(source)
             .ok()?
             .row;
-        let layout = self
-            .editor_block_layouts
-            .borrow()
-            .get(&line_index)
-            .cloned()?;
+        let layouts = self.editor_block_layouts.borrow();
+        let layout = editor_block_layout_for_line(&layouts, line_index)?.clone();
         let visible = editor_block::source_to_visible_byte(layout.block(), source)?;
         if visible < layout.visible_offset {
             return None;
@@ -19292,17 +19943,17 @@ impl EntityInputHandler for WorkspaceWindow {
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if self.spotlight_accepts_platform_input() {
-            return Some(self.spotlight_caret_utf16());
+        if self.search_accepts_platform_input() {
+            return Some(self.search_input_utf16_for_point(point, window));
         }
         let document_id = self.vault.active_document?;
         let layout = self
             .editor_block_layouts
             .borrow()
-            .values()
+            .iter()
             .filter(|entry| {
                 let bounds = entry.layout.bounds();
                 f32::from(point.y) >= f32::from(bounds.top())
@@ -19336,19 +19987,15 @@ impl Focusable for WorkspaceWindow {
 
 fn editor_block_has_dynamic_decorations(
     block: &VisualBlock,
-    decorations: &editor_block::BlockDecorations,
+    caret: Option<SourceOffset>,
+    selection: Option<&Range<SourceOffset>>,
+    search_matches: &[Range<SourceOffset>],
 ) -> bool {
     let block_start = block.source.start.0;
     let block_end = block.source.end.0;
-    decorations
-        .caret
-        .is_some_and(|caret| caret.0 >= block_start && caret.0 <= block_end)
-        || decorations
-            .selection
-            .as_ref()
-            .is_some_and(|range| range.start.0 < block_end && range.end.0 > block_start)
-        || decorations
-            .search_matches
+    caret.is_some_and(|caret| caret.0 >= block_start && caret.0 <= block_end)
+        || selection.is_some_and(|range| range.start.0 < block_end && range.end.0 > block_start)
+        || search_matches
             .iter()
             .any(|range| range.start.0 < block_end && range.end.0 > block_start)
 }
@@ -19656,7 +20303,7 @@ impl Render for EditorSurface {
             && let Some(segment) = workspace.read_aloud.current()
         {
             let mut combined = search_matches.iter().cloned().collect::<Vec<_>>();
-            combined.push(segment.source.clone());
+            combined.extend(segment.source_ranges.iter().cloned());
             search_matches = Arc::from(combined);
         }
         let document_language = workspace.document_language_for_path(&document.relative_path);
@@ -19728,41 +20375,46 @@ impl Render for EditorSurface {
         let editor_list = list(workspace.editor_list.clone(), move |index, window, app| {
             let block = &map_for_list.blocks[index];
             let line_index = block.line_index;
-            let decorations = editor_block::BlockDecorations {
-                selection: selection.clone(),
+            let dynamic_decorations = editor_block_has_dynamic_decorations(
+                block,
                 caret,
-                caret_visible,
-                search_matches: search_matches.clone(),
-            };
-            let (prepared, prepared_key) =
-                if editor_block_has_dynamic_decorations(block, &decorations) {
-                    (
-                        Arc::new(editor_block::prepare_with_document_language(
-                            block,
-                            &decorations,
-                            document_syntax_language.as_deref(),
-                            document_code_like,
-                        )),
-                        None,
-                    )
-                } else {
-                    let key = EditorPreparedBlockKey {
-                        document_id,
-                        revision,
-                        projection_generation,
-                        block_index: index,
-                        theme_generation,
-                    };
-                    let prepared = prepared_blocks.borrow_mut().get_or_insert_with(key, || {
-                        editor_block::prepare_with_document_language(
-                            block,
-                            &editor_block::BlockDecorations::default(),
-                            document_syntax_language.as_deref(),
-                            document_code_like,
-                        )
-                    });
-                    (prepared, Some(key))
+                selection.as_ref(),
+                search_matches.as_ref(),
+            );
+            let (prepared, prepared_key) = if dynamic_decorations {
+                let decorations = editor_block::BlockDecorations {
+                    selection: selection.clone(),
+                    caret,
+                    caret_visible,
+                    search_matches: search_matches.clone(),
                 };
+                (
+                    Arc::new(editor_block::prepare_with_document_language(
+                        block,
+                        &decorations,
+                        document_syntax_language.as_deref(),
+                        document_code_like,
+                    )),
+                    None,
+                )
+            } else {
+                let key = EditorPreparedBlockKey {
+                    document_id,
+                    revision,
+                    projection_generation,
+                    block_index: index,
+                    theme_generation,
+                };
+                let prepared = prepared_blocks.borrow_mut().get_or_insert_with(key, || {
+                    editor_block::prepare_with_document_language(
+                        block,
+                        &editor_block::BlockDecorations::default(),
+                        document_syntax_language.as_deref(),
+                        document_code_like,
+                    )
+                });
+                (prepared, Some(key))
+            };
             let shaped_line = prepared_key
                 .filter(|_| {
                     fast_path_width > 1.0 && editor_block_is_shaped_line_eligible(&prepared)
@@ -19848,10 +20500,10 @@ impl Render for EditorSurface {
                 round_top,
                 round_bottom,
                 copy_range,
-                source_for_list.clone(),
+                &source_for_list,
                 editor_font_size,
-                editor_font_family.clone(),
-                code_font_family.clone(),
+                &editor_font_family,
+                &code_font_family,
                 reading_mode,
                 show_line_numbers,
                 line_number_gutter_width,
@@ -19866,10 +20518,10 @@ impl Render for EditorSurface {
                 inline_title,
                 document_id,
                 revision,
-                inline_image_requests.clone(),
-                inline_image_cache.clone(),
-                row_viewport_scene.clone(),
-                row_workspace_weak.clone(),
+                &inline_image_requests,
+                &inline_image_cache,
+                &row_viewport_scene,
+                &row_workspace_weak,
             );
             let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
             let pointer_visible_offset = text_layout
@@ -19883,26 +20535,23 @@ impl Render for EditorSurface {
             element = element.child(
                 canvas(
                     move |bounds, _, _| {
-                        capture_pointer_rows.borrow_mut().insert(
-                            index,
-                            EditorPointerRowLayout {
+                        capture_pointer_rows
+                            .borrow_mut()
+                            .push(EditorPointerRowLayout {
                                 bounds,
                                 block_index: index,
                                 line_index,
                                 layout: pointer_capture_layout.clone(),
                                 visible_offset: pointer_visible_offset,
-                            },
-                        );
+                            });
                         if let Some(layout) = ready_layout.as_ref() {
-                            capture_layouts.borrow_mut().insert(
+                            capture_layouts.borrow_mut().push(EditorBlockLayout {
+                                map: capture_map.clone(),
+                                block_index: index,
                                 line_index,
-                                EditorBlockLayout {
-                                    map: capture_map.clone(),
-                                    block_index: index,
-                                    layout: layout.clone(),
-                                    visible_offset: pointer_visible_offset,
-                                },
-                            );
+                                layout: layout.clone(),
+                                visible_offset: pointer_visible_offset,
+                            });
                         }
                     },
                     |_, _, _, _| {},
@@ -20222,12 +20871,13 @@ impl Render for WorkspaceWindow {
             .when(self.scrollbar_drag.is_some(), |root| {
                 root.cursor(CursorStyle::ResizeUpDown)
             })
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.update_scrollbar_drag(event, cx);
                 this.update_sidebar_resize(event, cx);
                 this.update_minimap_drag(event, cx);
                 this.update_tree_drag(event);
                 this.update_activity_rail_drag(event);
+                this.update_search_input_drag(event, window, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -20240,6 +20890,7 @@ impl Render for WorkspaceWindow {
                     // consume successful sibling drops before this bubbled root handler runs.
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
+                    this.end_search_input_drag();
                 }),
             )
             .on_mouse_up_out(
@@ -20250,6 +20901,7 @@ impl Render for WorkspaceWindow {
                     this.end_minimap_drag(cx);
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
+                    this.end_search_input_drag();
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
@@ -20483,10 +21135,10 @@ fn render_editor_block(
     round_top: bool,
     round_bottom: bool,
     copy_range: Option<Range<usize>>,
-    source_owner: Arc<str>,
+    source_owner: &Arc<str>,
     editor_font_size: f32,
-    editor_font_family: String,
-    code_font_family: String,
+    editor_font_family: &str,
+    code_font_family: &str,
     reading_mode: bool,
     show_line_numbers: bool,
     line_number_gutter_width: f32,
@@ -20501,18 +21153,18 @@ fn render_editor_block(
     inline_title: Option<gpui::Stateful<gpui::Div>>,
     document_id: DocumentId,
     revision: Revision,
-    inline_image_requests: Sender<InlineImageRequest>,
-    inline_image_cache: Rc<RefCell<InlineImageCache>>,
-    viewport_scene: crate::ui::editor_viewport_paint::ViewportScene,
-    weak: gpui::WeakEntity<WorkspaceWindow>,
+    inline_image_requests: &Sender<InlineImageRequest>,
+    inline_image_cache: &Rc<RefCell<InlineImageCache>>,
+    viewport_scene: &crate::ui::editor_viewport_paint::ViewportScene,
+    weak: &gpui::WeakEntity<WorkspaceWindow>,
 ) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
     let prepared = prepared.as_ref();
     let style = prepared.primary_style;
     let is_code = prepared.is_code;
     let text_font_family = if prepared.use_code_font {
-        code_font_family.clone()
+        code_font_family
     } else {
-        editor_font_family.clone()
+        editor_font_family
     };
     let code_local_gutter = if show_line_numbers && block.code_block.is_some() {
         28.0
@@ -20594,7 +21246,7 @@ fn render_editor_block(
             } else {
                 0.0
             }))
-            .font_family(code_font_family.clone())
+            .font_family(code_font_family.to_owned())
             .text_size(px(
                 editor_block::font_px_for_mode(style, reading_mode) * font_scale
             ))
@@ -20685,7 +21337,8 @@ fn render_editor_block(
         if let Some(copy_range) = copy_range {
             let language = crate::ui::syntax::normalize_language(block.code_language.as_deref())
                 .map(str::to_ascii_uppercase);
-            let copy_source = source_owner.clone();
+            let copy_source = Arc::clone(source_owner);
+            let copy_weak = (*weak).clone();
             row = row.child(
                 div()
                     .absolute()
@@ -20728,7 +21381,7 @@ fn render_editor_block(
                                     .unwrap_or("")
                                     .to_owned();
                                 app.write_to_clipboard(ClipboardItem::new_string(copy_text));
-                                let _ = weak.update(app, |this, cx| {
+                                let _ = copy_weak.update(app, |this, cx| {
                                     this.show_notice("Code copied");
                                     cx.notify();
                                 });
@@ -20783,7 +21436,7 @@ fn render_editor_block(
             InlineImageState::Pending => div()
                 .w_full()
                 .pl(px(indent))
-                .font_family(text_font_family.clone())
+                .font_family(text_font_family.to_owned())
                 .text_size(px(
                     editor_block::font_px_for_mode(style, reading_mode) * font_scale
                 ))
@@ -20797,7 +21450,7 @@ fn render_editor_block(
             InlineImageState::Failed => div()
                 .w_full()
                 .pl(px(indent))
-                .font_family(text_font_family.clone())
+                .font_family(text_font_family.to_owned())
                 .text_size(px(
                     editor_block::font_px_for_mode(style, reading_mode) * font_scale
                 ))
@@ -20881,7 +21534,7 @@ fn render_editor_block(
                 .min_w(rems(0.0 / 16.0))
                 .flex()
                 .items_start()
-                .font_family(text_font_family.clone())
+                .font_family(text_font_family.to_owned())
                 .text_size(px(
                     editor_block::font_px_for_mode(style, reading_mode) * font_scale
                 ))
@@ -20939,7 +21592,7 @@ fn render_editor_block(
                 .relative()
                 .w_full()
                 .min_w(rems(0.0 / 16.0))
-                .font_family(text_font_family.clone())
+                .font_family(text_font_family.to_owned())
                 .text_size(px(
                     editor_block::font_px_for_mode(style, reading_mode) * font_scale
                 ))
@@ -20951,7 +21604,7 @@ fn render_editor_block(
                 let (text, bounds) = crate::ui::editor_viewport_paint::line_placeholder(
                     line.clone(),
                     line_height,
-                    viewport_scene.clone(),
+                    (*viewport_scene).clone(),
                 );
                 text_layout = Some(PendingEditorBlockLayout {
                     layout: EditorTextLayout::Shaped(EditorShapedLineLayout {
@@ -21101,10 +21754,7 @@ fn render_editor_block(
     let content = content.max_w(px(readable_width)).mx_auto();
     let mut row = div()
         .relative()
-        .id(SharedString::from(format!(
-            "editor-block-{}",
-            block.line_index
-        )))
+        .id(("editor-block", block.line_index))
         .w_full()
         .px(px(row_horizontal_padding * ui_zoom))
         .child(content);
@@ -21144,7 +21794,7 @@ fn render_editor_block(
                         number_line,
                         number_line_height,
                         px(0.0),
-                        viewport_scene.clone(),
+                        (*viewport_scene).clone(),
                     )
                     .into_any_element()
                 }),
@@ -21155,10 +21805,10 @@ fn render_editor_block(
 }
 
 fn editor_pointer_row_for_point(
-    rows: &HashMap<usize, EditorPointerRowLayout>,
+    rows: &[EditorPointerRowLayout],
     point: Point<Pixels>,
 ) -> Option<EditorPointerRowLayout> {
-    rows.values()
+    rows.iter()
         .filter(|row| {
             f32::from(point.y) >= f32::from(row.bounds.top())
                 && f32::from(point.y) < f32::from(row.bounds.bottom())

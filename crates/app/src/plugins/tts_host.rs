@@ -1,4 +1,5 @@
 use super::manifest::{PluginNetworkOrigin, PluginSecret, PluginTtsProvider};
+use directories::UserDirs;
 use inkvault_plugin_runtime::{
     PluginRuntime, RuntimeEngine, TtsAudioFormat, TtsHeader, TtsHttpPlan, TtsHttpResponse,
     TtsSynthesisInput, TtsSynthesisOutput, TtsTransportPlan, TtsTransportResponse,
@@ -14,7 +15,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tungstenite::{
@@ -26,6 +27,8 @@ use tungstenite::{
 
 const MAX_SECRET_BYTES: usize = 16 * 1024;
 const MAX_HEADER_FILE_BYTES: usize = 16 * 1024;
+const MAX_RECORDING_BYTES: usize = 512 * 1024 * 1024;
+pub const TTS_MAX_ATTEMPTS: u8 = 3;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const CREDENTIAL_SERVICE: &str = "dev.inkvault.tts";
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -67,6 +70,64 @@ pub enum TtsHostError {
     Network(String),
     #[error("TTS audio playback failed: {0}")]
     Playback(String),
+}
+
+impl TtsHostError {
+    #[must_use]
+    fn is_retryable(&self) -> bool {
+        match self {
+            Self::Network(_) => true,
+            Self::Runtime(message) => message.contains("remote provider:"),
+            Self::Policy(_) | Self::Credential(_) | Self::Playback(_) => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct TtsRetryResult {
+    pub output: TtsSynthesisOutput,
+    pub attempts: u8,
+    pub render_duration: Duration,
+}
+
+/// Synthesize with a small host-owned exponential backoff. Guests remain declarative: they never
+/// decide retry policy, sleep, or gain another transport capability. Policy/credential failures
+/// are intentionally fail-fast; only network failures and guest-declared remote provider errors
+/// are retried.
+pub fn synthesize_with_retry(
+    backend: &PluginTtsBackend,
+    text: String,
+    voice: String,
+    model: String,
+    speed: f32,
+    style: String,
+) -> Result<TtsRetryResult, TtsHostError> {
+    let started = Instant::now();
+    let mut attempt = 1u8;
+    loop {
+        match synthesize(
+            backend,
+            text.clone(),
+            voice.clone(),
+            model.clone(),
+            speed,
+            style.clone(),
+        ) {
+            Ok(output) => {
+                return Ok(TtsRetryResult {
+                    output,
+                    attempts: attempt,
+                    render_duration: started.elapsed(),
+                });
+            }
+            Err(error) if attempt < TTS_MAX_ATTEMPTS && error.is_retryable() => {
+                let delay_ms = 250u64.saturating_mul(1u64 << u32::from(attempt - 1));
+                thread::sleep(Duration::from_millis(delay_ms));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub fn synthesize(
@@ -766,12 +827,396 @@ pub fn spawn_audio(output: TtsSynthesisOutput) -> Result<(Child, PathBuf), TtsHo
     }
 }
 
+#[must_use]
+pub fn audio_duration_seconds(output: &TtsSynthesisOutput) -> Option<f64> {
+    match output.format {
+        TtsAudioFormat::PcmS16Le => {
+            let pcm = output.pcm?;
+            let bytes_per_second = u64::from(pcm.sample_rate_hz)
+                .checked_mul(u64::from(pcm.channels))?
+                .checked_mul(2)?;
+            (bytes_per_second > 0).then(|| output.audio.len() as f64 / bytes_per_second as f64)
+        }
+        TtsAudioFormat::Wav => wav_pcm_info(&output.audio).ok().map(|info| {
+            info.data_len as f64
+                / (u64::from(info.sample_rate) * u64::from(info.channels) * 2) as f64
+        }),
+        TtsAudioFormat::Mp3 => mp3_duration_seconds(&output.audio),
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RecordingAssembler {
+    format: Option<RecordingFormat>,
+    temp_path: Option<PathBuf>,
+    file: Option<File>,
+    bytes_written: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingFormat {
+    Mp3,
+    Pcm { sample_rate: u32, channels: u8 },
+}
+
+impl RecordingAssembler {
+    pub fn append(&mut self, output: TtsSynthesisOutput) -> Result<(), TtsHostError> {
+        match output.format {
+            TtsAudioFormat::Mp3 => {
+                if self
+                    .format
+                    .is_some_and(|format| format != RecordingFormat::Mp3)
+                {
+                    return Err(TtsHostError::Playback(
+                        "TTS provider changed audio format during recording".into(),
+                    ));
+                }
+                self.format = Some(RecordingFormat::Mp3);
+                let frames = strip_mp3_chunk_tags(&output.audio);
+                if frames.is_empty() {
+                    return Err(TtsHostError::Playback(
+                        "TTS provider returned an empty MP3 recording chunk".into(),
+                    ));
+                }
+                self.extend_bounded(frames)?;
+            }
+            TtsAudioFormat::PcmS16Le => {
+                let pcm = output
+                    .pcm
+                    .ok_or_else(|| TtsHostError::Playback("PCM metadata is missing".into()))?;
+                self.append_pcm(pcm.sample_rate_hz, pcm.channels, &output.audio)?;
+            }
+            TtsAudioFormat::Wav => {
+                let info = wav_pcm_info(&output.audio)?;
+                let data = output
+                    .audio
+                    .get(info.data_start..info.data_start + info.data_len)
+                    .ok_or_else(|| TtsHostError::Playback("WAV data chunk is truncated".into()))?;
+                self.append_pcm(info.sample_rate, info.channels, data)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append_pcm(
+        &mut self,
+        sample_rate: u32,
+        channels: u8,
+        bytes: &[u8],
+    ) -> Result<(), TtsHostError> {
+        let format = RecordingFormat::Pcm {
+            sample_rate,
+            channels,
+        };
+        if self.format.is_some_and(|current| current != format) {
+            return Err(TtsHostError::Playback(
+                "TTS provider changed PCM format during recording".into(),
+            ));
+        }
+        if !(8_000..=192_000).contains(&sample_rate)
+            || !(1..=2).contains(&channels)
+            || !bytes.len().is_multiple_of(usize::from(channels) * 2)
+        {
+            return Err(TtsHostError::Playback(
+                "TTS provider returned invalid PCM recording data".into(),
+            ));
+        }
+        self.format = Some(format);
+        self.extend_bounded(bytes)
+    }
+
+    fn extend_bounded(&mut self, bytes: &[u8]) -> Result<(), TtsHostError> {
+        let new_len = self
+            .bytes_written
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| TtsHostError::Playback("recording size overflow".into()))?;
+        if new_len > MAX_RECORDING_BYTES as u64 {
+            return Err(TtsHostError::Playback(format!(
+                "recording exceeds the {} MiB host limit",
+                MAX_RECORDING_BYTES / 1024 / 1024
+            )));
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.file.is_none() {
+            let path = audio_temp_path("recording-part")?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options
+                .open(&path)
+                .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+            self.temp_path = Some(path);
+            self.file = Some(file);
+        }
+        self.file
+            .as_mut()
+            .expect("recording temp file initialized")
+            .write_all(bytes)
+            .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+        self.bytes_written = new_len;
+        Ok(())
+    }
+
+    pub fn finish_to_downloads(mut self) -> Result<PathBuf, TtsHostError> {
+        let format = self
+            .format
+            .ok_or_else(|| TtsHostError::Playback("recording contains no audio".into()))?;
+        if self.bytes_written == 0 {
+            return Err(TtsHostError::Playback("recording contains no audio".into()));
+        }
+        if let Some(mut file) = self.file.take() {
+            file.flush()
+                .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+            file.sync_all()
+                .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+        }
+        let temp_path = self
+            .temp_path
+            .as_ref()
+            .ok_or_else(|| TtsHostError::Playback("recording temp file is missing".into()))?
+            .clone();
+        let extension = match format {
+            RecordingFormat::Mp3 => "mp3",
+            RecordingFormat::Pcm { .. } => "wav",
+        };
+        let downloads = UserDirs::new()
+            .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+            .ok_or_else(|| {
+                TtsHostError::Playback("system Downloads directory is unavailable".into())
+            })?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs());
+        for suffix in 0..100u32 {
+            let suffix = (suffix > 0).then(|| format!("-{suffix}"));
+            let name = format!(
+                "InkVault-Read-Aloud-{timestamp}{}.{}",
+                suffix.as_deref().unwrap_or(""),
+                extension
+            );
+            let path = downloads.join(name);
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut destination = match options.open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(TtsHostError::Playback(error.to_string())),
+            };
+            let copy_result = (|| -> Result<(), TtsHostError> {
+                if let RecordingFormat::Pcm {
+                    sample_rate,
+                    channels,
+                } = format
+                {
+                    let data_len = usize::try_from(self.bytes_written).map_err(|_| {
+                        TtsHostError::Playback("recording payload is too large".into())
+                    })?;
+                    destination
+                        .write_all(&wav_header(sample_rate, channels, data_len)?)
+                        .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+                }
+                let mut source = File::open(&temp_path)
+                    .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+                std::io::copy(&mut source, &mut destination)
+                    .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+                destination
+                    .flush()
+                    .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+                destination
+                    .sync_all()
+                    .map_err(|error| TtsHostError::Playback(error.to_string()))?;
+                Ok(())
+            })();
+            if let Err(error) = copy_result {
+                drop(destination);
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+            return Ok(path);
+        }
+        Err(TtsHostError::Playback(
+            "could not allocate a unique recording file in Downloads".into(),
+        ))
+    }
+}
+
+impl Drop for RecordingAssembler {
+    fn drop(&mut self) {
+        self.file.take();
+        if let Some(path) = self.temp_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WavPcmInfo {
+    sample_rate: u32,
+    channels: u8,
+    data_start: usize,
+    data_len: usize,
+}
+
+fn wav_pcm_info(bytes: &[u8]) -> Result<WavPcmInfo, TtsHostError> {
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(TtsHostError::Playback("invalid WAV container".into()));
+    }
+    let mut cursor = 12usize;
+    let mut sample_rate = None;
+    let mut channels = None;
+    let mut bits = None;
+    let mut pcm_encoding = false;
+    let mut data = None;
+    while cursor.saturating_add(8) <= bytes.len() {
+        let id = &bytes[cursor..cursor + 4];
+        let size =
+            u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().ok().unwrap()) as usize;
+        let start = cursor + 8;
+        let end = start.saturating_add(size);
+        if end > bytes.len() {
+            return Err(TtsHostError::Playback("WAV chunk is truncated".into()));
+        }
+        if id == b"fmt " && size >= 16 {
+            let encoding = u16::from_le_bytes(bytes[start..start + 2].try_into().ok().unwrap());
+            let channel_count =
+                u16::from_le_bytes(bytes[start + 2..start + 4].try_into().ok().unwrap());
+            let rate = u32::from_le_bytes(bytes[start + 4..start + 8].try_into().ok().unwrap());
+            let sample_bits =
+                u16::from_le_bytes(bytes[start + 14..start + 16].try_into().ok().unwrap());
+            pcm_encoding = encoding == 1;
+            channels = u8::try_from(channel_count).ok();
+            sample_rate = Some(rate);
+            bits = Some(sample_bits);
+        } else if id == b"data" {
+            data = Some((start, size));
+        }
+        cursor = end.saturating_add(size & 1);
+    }
+    let (data_start, data_len) =
+        data.ok_or_else(|| TtsHostError::Playback("WAV has no data chunk".into()))?;
+    let sample_rate =
+        sample_rate.ok_or_else(|| TtsHostError::Playback("WAV has no PCM format chunk".into()))?;
+    let channels =
+        channels.ok_or_else(|| TtsHostError::Playback("WAV channel count is invalid".into()))?;
+    if !pcm_encoding
+        || bits != Some(16)
+        || !(1..=2).contains(&channels)
+        || !(8_000..=192_000).contains(&sample_rate)
+        || !data_len.is_multiple_of(usize::from(channels) * 2)
+    {
+        return Err(TtsHostError::Playback(
+            "recording supports PCM 16-bit WAV provider output only".into(),
+        ));
+    }
+    Ok(WavPcmInfo {
+        sample_rate,
+        channels,
+        data_start,
+        data_len,
+    })
+}
+
+fn strip_id3_prefix(bytes: &[u8]) -> &[u8] {
+    if bytes.len() < 10 || &bytes[..3] != b"ID3" {
+        return bytes;
+    }
+    let size = bytes[6..10].iter().fold(0usize, |value, byte| {
+        (value << 7) | usize::from(byte & 0x7f)
+    });
+    bytes.get(10usize.saturating_add(size)..).unwrap_or(bytes)
+}
+
+fn strip_mp3_chunk_tags(bytes: &[u8]) -> &[u8] {
+    let frames = strip_id3_prefix(bytes);
+    if frames.len() >= 128 && &frames[frames.len() - 128..frames.len() - 125] == b"TAG" {
+        &frames[..frames.len() - 128]
+    } else {
+        frames
+    }
+}
+
+fn mp3_duration_seconds(bytes: &[u8]) -> Option<f64> {
+    let bytes = strip_id3_prefix(bytes);
+    let mut cursor = 0usize;
+    let mut seconds = 0.0f64;
+    let mut frames = 0usize;
+    while cursor + 4 <= bytes.len() {
+        let header = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().ok()?);
+        if header & 0xffe0_0000 != 0xffe0_0000 {
+            cursor += 1;
+            continue;
+        }
+        let version = (header >> 19) & 0b11;
+        let layer = (header >> 17) & 0b11;
+        let bitrate_index = ((header >> 12) & 0x0f) as usize;
+        let sample_index = ((header >> 10) & 0x03) as usize;
+        let padding = ((header >> 9) & 1) as usize;
+        if layer != 0b01
+            || matches!(version, 0b01)
+            || bitrate_index == 0
+            || bitrate_index == 15
+            || sample_index == 3
+        {
+            cursor += 1;
+            continue;
+        }
+        let sample_rates = match version {
+            0b11 => [44_100usize, 48_000, 32_000],
+            0b10 => [22_050usize, 24_000, 16_000],
+            0b00 => [11_025usize, 12_000, 8_000],
+            _ => return None,
+        };
+        let bitrates_mpeg1 = [
+            0usize, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+        ];
+        let bitrates_mpeg2 = [
+            0usize, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+        ];
+        let bitrate_kbps = if version == 0b11 {
+            bitrates_mpeg1[bitrate_index]
+        } else {
+            bitrates_mpeg2[bitrate_index]
+        };
+        let sample_rate = sample_rates[sample_index];
+        let samples_per_frame = if version == 0b11 { 1152usize } else { 576usize };
+        let coefficient = if version == 0b11 { 144usize } else { 72usize };
+        let frame_len =
+            coefficient.saturating_mul(bitrate_kbps.saturating_mul(1000)) / sample_rate + padding;
+        if frame_len < 4 || cursor.saturating_add(frame_len) > bytes.len() {
+            break;
+        }
+        seconds += samples_per_frame as f64 / sample_rate as f64;
+        frames += 1;
+        cursor += frame_len;
+    }
+    (frames > 0).then_some(seconds)
+}
+
 pub fn cleanup_audio(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
 fn pcm_to_wav(sample_rate: u32, channels: u8, pcm: Vec<u8>) -> Result<Vec<u8>, TtsHostError> {
-    let data_len = u32::try_from(pcm.len())
+    let header = wav_header(sample_rate, channels, pcm.len())?;
+    let mut wav = Vec::with_capacity(pcm.len() + header.len());
+    wav.extend_from_slice(&header);
+    wav.extend_from_slice(&pcm);
+    Ok(wav)
+}
+
+fn wav_header(sample_rate: u32, channels: u8, data_len: usize) -> Result<Vec<u8>, TtsHostError> {
+    let data_len = u32::try_from(data_len)
         .map_err(|_| TtsHostError::Playback("PCM payload is too large".into()))?;
     let channels = u16::from(channels);
     let block_align = channels
@@ -783,7 +1228,7 @@ fn pcm_to_wav(sample_rate: u32, channels: u8, pcm: Vec<u8>) -> Result<Vec<u8>, T
     let riff_len = data_len
         .checked_add(36)
         .ok_or_else(|| TtsHostError::Playback("PCM payload is too large".into()))?;
-    let mut wav = Vec::with_capacity(pcm.len() + 44);
+    let mut wav = Vec::with_capacity(44);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&riff_len.to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
@@ -796,7 +1241,6 @@ fn pcm_to_wav(sample_rate: u32, channels: u8, pcm: Vec<u8>) -> Result<Vec<u8>, T
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_len.to_le_bytes());
-    wav.extend_from_slice(&pcm);
     Ok(wav)
 }
 
@@ -936,5 +1380,76 @@ mod tests {
         assert_eq!(&wav[..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(&wav[36..40], b"data");
+        let info = wav_pcm_info(&wav).unwrap();
+        assert_eq!(info.sample_rate, 24_000);
+        assert_eq!(info.channels, 1);
+        assert_eq!(info.data_len, 4);
+    }
+
+    #[test]
+    fn recording_assembler_merges_provider_pcm_chunks_without_container_duplication() {
+        let mut assembler = RecordingAssembler::default();
+        assembler
+            .append(TtsSynthesisOutput {
+                format: TtsAudioFormat::PcmS16Le,
+                pcm: Some(inkvault_plugin_runtime::TtsPcmInfo {
+                    sample_rate_hz: 24_000,
+                    channels: 1,
+                }),
+                audio: vec![0, 0, 1, 0],
+            })
+            .unwrap();
+        let wav = pcm_to_wav(24_000, 1, vec![2, 0, 3, 0]).unwrap();
+        assembler
+            .append(TtsSynthesisOutput {
+                format: TtsAudioFormat::Wav,
+                pcm: None,
+                audio: wav,
+            })
+            .unwrap();
+        assert_eq!(
+            assembler.format,
+            Some(RecordingFormat::Pcm {
+                sample_rate: 24_000,
+                channels: 1,
+            })
+        );
+        assert_eq!(assembler.bytes_written, 8);
+        let temp_path = assembler.temp_path.clone().unwrap();
+        assert_eq!(fs::read(&temp_path).unwrap(), vec![0, 0, 1, 0, 2, 0, 3, 0]);
+        drop(assembler);
+        assert!(!temp_path.exists());
+    }
+
+    #[test]
+    fn recording_assembler_rejects_format_change_mid_document() {
+        let mut assembler = RecordingAssembler::default();
+        assembler
+            .append(TtsSynthesisOutput {
+                format: TtsAudioFormat::Mp3,
+                pcm: None,
+                audio: vec![0xff, 0xfb, 0x90, 0x64],
+            })
+            .unwrap();
+        assert!(
+            assembler
+                .append(TtsSynthesisOutput {
+                    format: TtsAudioFormat::PcmS16Le,
+                    pcm: Some(inkvault_plugin_runtime::TtsPcmInfo {
+                        sample_rate_hz: 24_000,
+                        channels: 1,
+                    }),
+                    audio: vec![0, 0],
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn retry_policy_is_transient_only() {
+        assert!(TtsHostError::Network("timeout".into()).is_retryable());
+        assert!(TtsHostError::Runtime("remote provider: overloaded".into()).is_retryable());
+        assert!(!TtsHostError::Policy("denied".into()).is_retryable());
+        assert!(!TtsHostError::Credential("missing".into()).is_retryable());
     }
 }

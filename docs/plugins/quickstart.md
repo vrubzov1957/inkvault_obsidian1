@@ -29,6 +29,20 @@ A non-Rust author can:
    - produce `TransformOutput` with bounded UTF-8 byte edits, summary and warnings.
 4. Package the resulting Wasm component with `plugin.toml`.
 
+## Optional visual metadata
+
+`plugin.toml` may declare a host-rendered illustration without granting the component UI access:
+
+```toml
+icon = "icon.svg"
+color = "#A78BFA"
+```
+
+`icon` is a package-local SVG basename (not a path or URL) and `color` is an optional `#RRGGBB`
+tint. Put the SVG beside `plugin.toml` in the installable package. InkVault validates the bounded
+passive SVG and copies it into its app-owned immutable plugin store; use `currentColor` in SVG
+strokes/fills so the host can apply the declared tint consistently in Settings and Activity Rail.
+
 Language support is intentionally outside InkVault core. The host only depends on the WIT component boundary.
 
 ## v0.1 scope
