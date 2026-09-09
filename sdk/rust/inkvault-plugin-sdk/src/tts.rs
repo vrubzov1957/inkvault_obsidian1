@@ -78,6 +78,9 @@ pub struct WebSocketPlan {
     pub path: String,
     pub headers: Vec<Header>,
     pub messages: Vec<WebSocketMessage>,
+    /// Optional ASCII/UTF-8 marker that terminates a bounded receive loop without waiting for the
+    /// peer to close the socket (Edge Read Aloud uses `Path:turn.end`).
+    pub completion_marker: Option<String>,
     pub max_response_bytes: u32,
     pub timeout_ms: u32,
 }

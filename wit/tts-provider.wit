@@ -10,7 +10,7 @@ interface tts-provider {
   }
   record synthesis-input {
     text: string, language: option<string>, voice-id: string, model: string,
-    speed: option<float32>, style: option<string>,
+    speed: option<f32>, style: option<string>,
   }
   record header { name: string, value: string }
   record secret-header { name: string, secret-slot: string, prefix: string, suffix: string }
@@ -22,7 +22,7 @@ interface tts-provider {
   record websocket-message { binary: bool, data: list<u8> }
   record websocket-plan {
     origin-id: string, path: string, headers: list<header>, messages: list<websocket-message>,
-    max-response-bytes: u32, timeout-ms: u32,
+    completion-marker: option<string>, max-response-bytes: u32, timeout-ms: u32,
   }
   variant transport-plan { local, http(http-plan), websocket(websocket-plan) }
   record continuation { opaque: list<u8> }

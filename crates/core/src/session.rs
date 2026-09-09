@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 5;
+pub const APP_SETTINGS_SCHEMA: u32 = 6;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -147,23 +147,29 @@ impl MinimapMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReadAloudSettings {
+    /// Empty for the built-in system speech backend; otherwise the owning installed plugin id.
+    pub plugin_id: String,
     pub provider: String,
     pub voice: String,
     pub model: String,
     pub speed: f32,
     pub style: String,
     pub follow: bool,
+    /// Provider+origin consent keys. API credentials are stored separately in the OS credential store.
+    pub approved_origins: Vec<String>,
 }
 
 impl Default for ReadAloudSettings {
     fn default() -> Self {
         Self {
+            plugin_id: String::new(),
             provider: "system".into(),
             voice: String::new(),
             model: String::new(),
             speed: 1.0,
             style: String::new(),
             follow: true,
+            approved_origins: Vec::new(),
         }
     }
 }
@@ -244,6 +250,17 @@ impl Default for AppSettings {
     }
 }
 
+fn truncate_utf8(value: &mut String, max_bytes: usize) {
+    if value.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value.truncate(end);
+}
+
 impl AppSettings {
     pub fn normalize(&mut self) {
         if self.schema < APP_SETTINGS_SCHEMA {
@@ -283,6 +300,20 @@ impl AppSettings {
         if self.read_aloud.provider.trim().is_empty() {
             self.read_aloud.provider = "system".into();
         }
+        if self.read_aloud.provider == "system" {
+            self.read_aloud.plugin_id.clear();
+        }
+        truncate_utf8(&mut self.read_aloud.plugin_id, 160);
+        truncate_utf8(&mut self.read_aloud.provider, 128);
+        truncate_utf8(&mut self.read_aloud.voice, 256);
+        truncate_utf8(&mut self.read_aloud.model, 256);
+        truncate_utf8(&mut self.read_aloud.style, 2048);
+        self.read_aloud
+            .approved_origins
+            .retain(|key| !key.trim().is_empty() && key.len() <= 1024);
+        self.read_aloud.approved_origins.sort();
+        self.read_aloud.approved_origins.dedup();
+        self.read_aloud.approved_origins.truncate(64);
         if self.ui_font_family.trim().is_empty() {
             self.ui_font_family = DEFAULT_UI_FONT_FAMILY.into();
         }
@@ -905,6 +936,35 @@ mod tests {
         assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
         assert_eq!(settings.editor_font_family, DEFAULT_EDITOR_FONT_FAMILY);
         assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
+    }
+
+    #[test]
+    fn read_aloud_settings_normalize_utf8_without_splitting_codepoints() {
+        let mut settings = AppSettings::default();
+        settings.read_aloud.plugin_id = "плагин🙂".repeat(64);
+        settings.read_aloud.provider = "провайдер🙂".repeat(32);
+        settings.read_aloud.voice = "голос🙂".repeat(80);
+        settings.read_aloud.model = "модель🙂".repeat(80);
+        settings.read_aloud.style = "тёплый рассказчик 🙂 ".repeat(256);
+        settings.normalize();
+
+        assert!(settings.read_aloud.plugin_id.len() <= 160);
+        assert!(settings.read_aloud.provider.len() <= 128);
+        assert!(settings.read_aloud.voice.len() <= 256);
+        assert!(settings.read_aloud.model.len() <= 256);
+        assert!(settings.read_aloud.style.len() <= 2048);
+        assert!(
+            settings
+                .read_aloud
+                .plugin_id
+                .is_char_boundary(settings.read_aloud.plugin_id.len())
+        );
+        assert!(
+            settings
+                .read_aloud
+                .style
+                .is_char_boundary(settings.read_aloud.style.len())
+        );
     }
 
     #[test]

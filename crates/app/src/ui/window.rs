@@ -21,7 +21,10 @@ use crate::{
     plugins::{
         PluginCatalog, PluginRunRequest, PluginRunResult, PluginStore, PluginWorker,
         TransformInvocation, TransformPlan,
-        read_aloud::{PlaybackStatus, ReadAloudState, ReadAloudWorker, SpeakRequest},
+        read_aloud::{
+            PlaybackStatus, ReadAloudState, ReadAloudWorker, SpeakRequest, SpeechBackend,
+        },
+        tts_host::{self, PluginTtsBackend},
     },
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
     spotlight::{
@@ -1038,6 +1041,61 @@ pub struct SettingsWindow {
     _theme_appearance_subscription: gpui::Subscription,
 }
 
+fn validate_tts_manifest_exports(
+    manifest: &crate::plugins::manifest::PluginManifest,
+    exports: &[inkvault_plugin_runtime::TtsProviderInfo],
+) -> Result<(), String> {
+    if exports.len() != manifest.tts_providers.len() {
+        return Err(format!(
+            "manifest declares {} TTS provider(s) but component exports {}",
+            manifest.tts_providers.len(),
+            exports.len()
+        ));
+    }
+    for declared in &manifest.tts_providers {
+        let exported = exports
+            .iter()
+            .find(|provider| provider.id == declared.id)
+            .ok_or_else(|| format!("component does not export TTS provider `{}`", declared.id))?;
+        let exported_voices = exported
+            .voices
+            .iter()
+            .map(|voice| voice.id.as_str())
+            .collect::<Vec<_>>();
+        let declared_voices = declared
+            .voices
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let exported_models = exported
+            .models
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let declared_models = declared
+            .models
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if exported.name != declared.name
+            || exported.default_voice_id != declared.default_voice
+            || exported.default_model != declared.default_model
+            || exported.requires_network != declared.requires_network
+            || exported.supports_language != declared.supports_language
+            || exported.supports_speed != declared.supports_speed
+            || exported.supports_style != declared.supports_style
+            || exported_voices != declared_voices
+            || exported_models != declared_models
+        {
+            return Err(format!(
+                "component metadata for TTS provider `{}` does not match plugin.toml",
+                declared.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl SettingsWindow {
     #[must_use]
     pub fn new(
@@ -1123,6 +1181,10 @@ impl SettingsWindow {
                 let top_line = workspace.editor_list.logical_scroll_top().item_ix;
                 let top_source_line = workspace.editor.source_line_for_block_index(top_line);
                 workspace.app.settings = settings.clone();
+                workspace.read_aloud.follow = settings.read_aloud.follow;
+                workspace.read_aloud_backend = workspace
+                    .read_aloud_backend_from_settings()
+                    .unwrap_or(SpeechBackend::System);
                 workspace.search.loose_search = settings.loose_search;
                 workspace.app.sidebar_visible = settings.sidebar_visible;
                 workspace.vault.tree_sort = tree_sort;
@@ -1339,6 +1401,148 @@ impl SettingsWindow {
         .detach();
     }
 
+    fn configure_read_aloud_from_settings(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let Some(plugin) = self
+            .plugin_catalog
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id)
+        else {
+            self.plugin_status = Some(format!("Plugin `{plugin_id}` is no longer installed."));
+            cx.notify();
+            return;
+        };
+        if !plugin.enabled {
+            self.plugin_status =
+                Some("Enable the TTS plugin before configuring Read Aloud.".into());
+            cx.notify();
+            return;
+        }
+        let Some(provider) = plugin.manifest.tts_providers.first() else {
+            self.plugin_status = Some("This plugin does not declare a TTS provider.".into());
+            cx.notify();
+            return;
+        };
+        self.settings.read_aloud.plugin_id = plugin_id.clone();
+        self.settings.read_aloud.provider = provider.id.clone();
+        self.settings.read_aloud.voice = provider.default_voice.clone();
+        self.settings.read_aloud.model = provider.default_model.clone();
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            self.plugin_status =
+                Some("Workspace is unavailable; Read Aloud was not configured.".into());
+            cx.notify();
+            return;
+        };
+        self.plugin_status = Some(format!("Read Aloud source: {}.", provider.name));
+        cx.spawn(async move |_, cx| {
+            let _ = target.update(cx, move |workspace, _, cx| {
+                workspace.configure_read_aloud_plugin(&plugin_id, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_read_aloud_consent_for_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let prefix = format!("{plugin_id}|");
+        self.settings
+            .read_aloud
+            .approved_origins
+            .retain(|key| !key.starts_with(&prefix));
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            self.plugin_status = Some("Workspace is unavailable; consent was not changed.".into());
+            cx.notify();
+            return;
+        };
+        self.plugin_status = Some("Read Aloud network consent cleared for this plugin.".into());
+        cx.spawn(async move |_, cx| {
+            let _ = target.update(cx, move |workspace, _, cx| {
+                workspace
+                    .app
+                    .settings
+                    .read_aloud
+                    .approved_origins
+                    .retain(|key| !key.starts_with(&prefix));
+                workspace.persist_app_settings();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn set_plugin_secret_from_clipboard(
+        &mut self,
+        plugin_id: String,
+        slot: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        let Some(secret) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.plugin_status = Some(format!("Clipboard does not contain text for {label}."));
+            cx.notify();
+            return;
+        };
+        let secret = secret.trim_end_matches(['\r', '\n']).to_owned();
+        if secret.is_empty() {
+            self.plugin_status = Some(format!("Clipboard value for {label} is empty."));
+            cx.notify();
+            return;
+        }
+        self.plugin_operation_in_flight = true;
+        self.plugin_status = Some(format!("Storing {label} in the OS credential store…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task = gpui::background_executor().spawn(async move {
+                tts_host::store_secret(&plugin_id, &slot, &secret)
+                    .map_err(|error| error.to_string())
+            });
+            let result = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_status = Some(match result {
+                    Ok(()) => format!("Stored {label} in the OS credential store."),
+                    Err(error) => format!("Could not store {label}: {error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_plugin_secret(
+        &mut self,
+        plugin_id: String,
+        slot: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        self.plugin_operation_in_flight = true;
+        self.plugin_status = Some(format!("Clearing {label}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task = gpui::background_executor().spawn(async move {
+                tts_host::delete_secret(&plugin_id, &slot).map_err(|error| error.to_string())
+            });
+            let result = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_status = Some(match result {
+                    Ok(()) => format!("Cleared {label}."),
+                    Err(error) => format!("Could not clear {label}: {error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn install_local_plugin(&mut self, cx: &mut Context<Self>) {
         if self.plugin_operation_in_flight {
             return;
@@ -1380,7 +1584,7 @@ impl SettingsWindow {
                 settings.plugin_catalog = catalog;
                 settings.plugin_status = Some(match result {
                     Ok(plugin) => format!(
-                        "Installed {} {}. Enable it to expose its commands.",
+                        "Installed {} {}. Enable it to expose its contributions.",
                         plugin.manifest.name, plugin.manifest.version
                     ),
                     Err(error) => format!("Plugin install failed: {error}"),
@@ -1410,23 +1614,29 @@ impl SettingsWindow {
                         .plugins
                         .iter()
                         .find(|plugin| plugin.manifest.id == id_for_task)
-                        .map(|plugin| (plugin.component_path.clone(), plugin.manifest.api.clone()))
+                        .map(|plugin| (plugin.component_path.clone(), plugin.manifest.clone()))
                         .ok_or_else(|| format!("plugin `{id_for_task}` is not installed"));
                     component
-                        .and_then(|(component_path, api)| {
-                            inkvault_plugin_runtime::PluginRuntime::new(
+                        .and_then(|(component_path, manifest)| {
+                            let mut runtime = inkvault_plugin_runtime::PluginRuntime::new(
                                 inkvault_plugin_runtime::RuntimeEngine::Pulley,
                             )
-                            .and_then(|mut runtime| {
-                                if api == inkvault_plugin_runtime::DOCUMENT_TRANSFORM_API {
-                                    runtime.validate_component(&component_path)
-                                } else {
-                                    // TTS components are compiled here; provider world validation
-                                    // occurs on first bounded provider invocation.
-                                    runtime.preload_component(&component_path)
-                                }
-                            })
-                            .map_err(|error| format!("component validation failed: {error}"))
+                            .map_err(|error| format!("component validation failed: {error}"))?;
+                            if manifest.api == inkvault_plugin_runtime::TTS_PROVIDER_API {
+                                let exports =
+                                    runtime.tts_providers(&component_path).map_err(|error| {
+                                        format!("component validation failed: {error}")
+                                    })?;
+                                validate_tts_manifest_exports(&manifest, &exports).map_err(
+                                    |error| format!("component validation failed: {error}"),
+                                )
+                            } else {
+                                runtime
+                                    .validate_component_for_api(&component_path, &manifest.api)
+                                    .map_err(|error| {
+                                        format!("component validation failed: {error}")
+                                    })
+                            }
                         })
                         .and_then(|()| {
                             background_store
@@ -2744,17 +2954,31 @@ impl SettingsWindow {
                         let plugin_id_toggle = plugin.manifest.id.clone();
                         let plugin_id_remove = plugin.manifest.id.clone();
                         let enabled = plugin.enabled;
-                        let commands = plugin
+                        let command_titles = plugin
                             .manifest
                             .commands
                             .iter()
                             .map(|command| command.title.as_str())
                             .collect::<Vec<_>>()
                             .join(" · ");
+                        let provider_titles = plugin
+                            .manifest
+                            .tts_providers
+                            .iter()
+                            .map(|provider| provider.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let surface_summary = if !command_titles.is_empty() {
+                            command_titles
+                        } else if !provider_titles.is_empty() {
+                            format!("TTS: {provider_titles}")
+                        } else {
+                            plugin.manifest.api.clone()
+                        };
                         let toggle = if enabled { "Disable" } else { "Enable" };
-                        card = card.child(div().h(px(1.0)).bg(BORDER)).child(
+                        let mut plugin_card = div().py_4().flex().flex_col().gap_3();
+                        plugin_card = plugin_card.child(
                             div()
-                                .py_4()
                                 .flex()
                                 .items_center()
                                 .gap_4()
@@ -2806,7 +3030,7 @@ impl SettingsWindow {
                                                 .text_color(TEXT_MUTED)
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
-                                                .child(commands),
+                                                .child(surface_summary),
                                         ),
                                 )
                                 .child({
@@ -2826,6 +3050,38 @@ impl SettingsWindow {
                                                     this.run_plugin_command_from_settings(
                                                         plugin_id_run.clone(),
                                                         command_id_run.clone(),
+                                                        cx,
+                                                    )
+                                                }),
+                                            ));
+                                        }
+                                        if !plugin.manifest.tts_providers.is_empty() {
+                                            let plugin_id_configure = plugin.manifest.id.clone();
+                                            controls = controls.child(Self::control_button(
+                                                &self.settings,
+                                                SharedString::from(format!(
+                                                    "settings-plugin-configure-tts-{}",
+                                                    plugin.manifest.id
+                                                )),
+                                                "Configure Read Aloud",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.configure_read_aloud_from_settings(
+                                                        plugin_id_configure.clone(),
+                                                        cx,
+                                                    )
+                                                }),
+                                            ));
+                                            let plugin_id_consent = plugin.manifest.id.clone();
+                                            controls = controls.child(Self::control_button(
+                                                &self.settings,
+                                                SharedString::from(format!(
+                                                    "settings-plugin-clear-tts-consent-{}",
+                                                    plugin.manifest.id
+                                                )),
+                                                "Forget TTS consent",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.clear_read_aloud_consent_for_plugin(
+                                                        plugin_id_consent.clone(),
                                                         cx,
                                                     )
                                                 }),
@@ -2861,6 +3117,110 @@ impl SettingsWindow {
                                         ))
                                 }),
                         );
+
+                        if !plugin.manifest.tts_providers.is_empty() {
+                            let origins = plugin
+                                .manifest
+                                .network_origins
+                                .iter()
+                                .map(|origin| origin.origin.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            plugin_card = plugin_card.child(
+                                div()
+                                    .rounded_md()
+                                    .bg(BG_SELECTED)
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .text_size(ui_text_px(&self.settings, 10.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(if origins.is_empty() {
+                                        "Offline TTS provider — note text is not sent to a network origin."
+                                            .to_owned()
+                                    } else {
+                                        format!("Declared TTS network origin(s): {origins}")
+                                    })
+                                    .child(if enabled {
+                                        "Credentials are stored by the host in the OS credential store; plugin guests do not receive a credential-store handle."
+                                    } else {
+                                        "Enable the plugin before configuring Read Aloud or credentials."
+                                    }),
+                            );
+                            if enabled {
+                                for secret in &plugin.manifest.secrets {
+                                    let plugin_id_store = plugin.manifest.id.clone();
+                                    let slot_store = secret.id.clone();
+                                    let label_store = secret.label.clone();
+                                    let plugin_id_clear = plugin.manifest.id.clone();
+                                    let slot_clear = secret.id.clone();
+                                    let label_clear = secret.label.clone();
+                                    plugin_card = plugin_card.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(ui_text_px(&self.settings, 10.5))
+                                                    .text_color(TEXT)
+                                                    .child(format!(
+                                                        "{}{}",
+                                                        secret.label,
+                                                        if secret.optional {
+                                                            " (optional)"
+                                                        } else {
+                                                            ""
+                                                        }
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(Self::control_button(
+                                                        &self.settings,
+                                                        SharedString::from(format!(
+                                                            "settings-plugin-secret-set-{}-{}",
+                                                            plugin.manifest.id, secret.id
+                                                        )),
+                                                        "Set from clipboard",
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.set_plugin_secret_from_clipboard(
+                                                                plugin_id_store.clone(),
+                                                                slot_store.clone(),
+                                                                label_store.clone(),
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    ))
+                                                    .child(Self::control_button(
+                                                        &self.settings,
+                                                        SharedString::from(format!(
+                                                            "settings-plugin-secret-clear-{}-{}",
+                                                            plugin.manifest.id, secret.id
+                                                        )),
+                                                        "Clear",
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.clear_plugin_secret(
+                                                                plugin_id_clear.clone(),
+                                                                slot_clear.clone(),
+                                                                label_clear.clone(),
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    )),
+                                            ),
+                                    );
+                                }
+                            }
+                        }
+                        card = card.child(div().h(px(1.0)).bg(BORDER)).child(plugin_card);
                     }
                 }
             }
@@ -3452,6 +3812,7 @@ struct EditorSurface {
     prepared_blocks: Rc<RefCell<EditorPreparedBlockCache>>,
     shaped_lines: Rc<RefCell<EditorShapedLineCache>>,
     number_lines: Rc<RefCell<EditorNumberShapeCache>>,
+    viewport_scene: crate::ui::editor_viewport_paint::ViewportScene,
     last_projection: Option<Arc<DisplayMap>>,
     projection_generation: u64,
     typography_signature: Option<EditorTypographySignature>,
@@ -3469,6 +3830,7 @@ impl EditorSurface {
             prepared_blocks: Rc::new(RefCell::new(EditorPreparedBlockCache::default())),
             shaped_lines: Rc::new(RefCell::new(EditorShapedLineCache::default())),
             number_lines: Rc::new(RefCell::new(EditorNumberShapeCache::default())),
+            viewport_scene: crate::ui::editor_viewport_paint::ViewportScene::default(),
             last_projection: None,
             projection_generation: 0,
             typography_signature: None,
@@ -3576,6 +3938,12 @@ fn tree_projection_cache_matches(
         && cache.manual_epoch == manual_epoch
 }
 
+#[derive(Clone)]
+struct PendingTtsConsent {
+    backend: PluginTtsBackend,
+    plan: inkvault_core::speech::SpeechPlan,
+}
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -3599,6 +3967,9 @@ pub struct WorkspaceWindow {
     plugin_worker: PluginWorker,
     read_aloud: ReadAloudState,
     read_aloud_worker: ReadAloudWorker,
+    read_aloud_backend: SpeechBackend,
+    read_aloud_panel_open: bool,
+    pending_tts_consent: Option<PendingTtsConsent>,
     plugin_request_generation: u64,
     plugin_in_flight: Option<u64>,
     plugin_preview_build_in_flight: Option<u64>,
@@ -3768,6 +4139,7 @@ impl WorkspaceWindow {
         let plugin_catalog = plugin_store.discover();
         let plugin_worker = PluginWorker::spawn(64);
         let read_aloud_worker = ReadAloudWorker::spawn();
+        let read_aloud_follow = app.settings.read_aloud.follow;
         for plugin in plugin_catalog
             .plugins
             .iter()
@@ -3811,11 +4183,15 @@ impl WorkspaceWindow {
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
             plugin_catalog,
             plugin_worker,
-            read_aloud: ReadAloudState {
-                follow: true,
-                ..ReadAloudState::default()
+            read_aloud: {
+                let mut read_aloud = ReadAloudState::default();
+                read_aloud.follow = read_aloud_follow;
+                read_aloud
             },
             read_aloud_worker,
+            read_aloud_backend: SpeechBackend::System,
+            read_aloud_panel_open: false,
+            pending_tts_consent: None,
             plugin_request_generation: 0,
             plugin_in_flight: None,
             plugin_preview_build_in_flight: None,
@@ -3940,6 +4316,9 @@ impl WorkspaceWindow {
             workspace.persist_vault_metadata();
         }
         workspace.refresh_external_quick_open_items();
+        workspace.read_aloud_backend = workspace
+            .read_aloud_backend_from_settings()
+            .unwrap_or(SpeechBackend::System);
         // Legacy session tabs are migrated to flow tabs on the first coalesced session flush.
         workspace.mark_session_dirty();
         workspace
@@ -3983,8 +4362,12 @@ impl WorkspaceWindow {
             self.apply_plugin_result(result, cx);
             changed = true;
         }
-        while let Ok(result) = self.read_aloud_worker.results.try_recv() {
-            if let Some((generation, segment)) = self.read_aloud.completed(&result) {
+        while let Ok(event) = self.read_aloud_worker.results.try_recv() {
+            if self.read_aloud.started(&event) {
+                if self.read_aloud.follow {
+                    self.ensure_current_read_aloud_visible();
+                }
+            } else if let Some((generation, segment)) = self.read_aloud.completed(&event) {
                 self.dispatch_read_aloud(generation, segment);
             }
             changed = true;
@@ -4077,6 +4460,237 @@ impl WorkspaceWindow {
         });
     }
 
+    fn plugin_tts_backend(&self, plugin_id: &str, provider_id: &str) -> Option<PluginTtsBackend> {
+        let (plugin, provider) = self
+            .plugin_catalog
+            .enabled_tts_provider(plugin_id, provider_id)?;
+        let origin = provider
+            .origin_id
+            .as_deref()
+            .and_then(|id| plugin.manifest.origin(id))
+            .cloned();
+        let secret = provider
+            .secret_slot
+            .as_deref()
+            .and_then(|id| plugin.manifest.secret(id))
+            .cloned();
+        Some(PluginTtsBackend {
+            plugin_id: plugin.manifest.id.clone(),
+            component_path: plugin.component_path.clone(),
+            provider: provider.clone(),
+            origin,
+            secret,
+        })
+    }
+
+    fn read_aloud_backend_from_settings(&self) -> Result<SpeechBackend, String> {
+        let settings = &self.app.settings.read_aloud;
+        if settings.provider == "system" || settings.plugin_id.is_empty() {
+            return Ok(SpeechBackend::System);
+        }
+        self.plugin_tts_backend(&settings.plugin_id, &settings.provider)
+            .map(SpeechBackend::Plugin)
+            .ok_or_else(|| {
+                format!(
+                    "TTS provider `{}:{}` is not enabled or installed",
+                    settings.plugin_id, settings.provider
+                )
+            })
+    }
+
+    fn select_read_aloud_provider(&mut self, plugin_id: &str, provider_id: &str) -> bool {
+        if plugin_id.is_empty() || provider_id == "system" {
+            self.read_aloud_backend = SpeechBackend::System;
+            self.app.settings.read_aloud.plugin_id.clear();
+            self.app.settings.read_aloud.provider = "system".into();
+            self.app.settings.read_aloud.voice.clear();
+            self.app.settings.read_aloud.model.clear();
+            self.persist_app_settings();
+            return true;
+        }
+        let Some(backend) = self.plugin_tts_backend(plugin_id, provider_id) else {
+            return false;
+        };
+        self.app.settings.read_aloud.plugin_id = plugin_id.to_owned();
+        self.app.settings.read_aloud.provider = provider_id.to_owned();
+        self.app.settings.read_aloud.voice = backend.provider.default_voice.clone();
+        self.app.settings.read_aloud.model = backend.provider.default_model.clone();
+        self.read_aloud_backend = SpeechBackend::Plugin(backend);
+        self.persist_app_settings();
+        true
+    }
+
+    fn cycle_read_aloud_provider(&mut self, cx: &mut Context<Self>) {
+        let mut choices = vec![(String::new(), "system".to_owned())];
+        choices.extend(
+            self.plugin_catalog
+                .enabled_tts_providers()
+                .map(|(plugin, provider)| (plugin.manifest.id.clone(), provider.id.clone())),
+        );
+        let current = choices
+            .iter()
+            .position(|(plugin_id, provider_id)| {
+                plugin_id == &self.app.settings.read_aloud.plugin_id
+                    && provider_id == &self.app.settings.read_aloud.provider
+            })
+            .unwrap_or(0);
+        let (plugin_id, provider_id) = choices[(current + 1) % choices.len()].clone();
+        if !matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished
+        ) {
+            self.stop_read_aloud(cx);
+        }
+        if self.select_read_aloud_provider(&plugin_id, &provider_id) {
+            self.pending_tts_consent = None;
+        }
+        cx.notify();
+    }
+
+    fn cycle_read_aloud_voice(&mut self, cx: &mut Context<Self>) {
+        let Ok(SpeechBackend::Plugin(backend)) = self.read_aloud_backend_from_settings() else {
+            return;
+        };
+        let voices = backend.provider.voices;
+        if voices.is_empty() {
+            return;
+        }
+        let current = voices
+            .iter()
+            .position(|voice| voice == &self.app.settings.read_aloud.voice)
+            .unwrap_or(0);
+        self.app.settings.read_aloud.voice = voices[(current + 1) % voices.len()].clone();
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn cycle_read_aloud_model(&mut self, cx: &mut Context<Self>) {
+        let Ok(SpeechBackend::Plugin(backend)) = self.read_aloud_backend_from_settings() else {
+            return;
+        };
+        let models = backend.provider.models;
+        if models.is_empty() {
+            return;
+        }
+        let current = models
+            .iter()
+            .position(|model| model == &self.app.settings.read_aloud.model)
+            .unwrap_or(0);
+        self.app.settings.read_aloud.model = models[(current + 1) % models.len()].clone();
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn adjust_read_aloud_speed(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.app.settings.read_aloud.speed =
+            (self.app.settings.read_aloud.speed + delta).clamp(0.5, 2.0);
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn set_read_aloud_follow(&mut self, follow: bool, cx: &mut Context<Self>) {
+        self.read_aloud.follow = follow;
+        self.app.settings.read_aloud.follow = follow;
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn disable_read_aloud_follow_for_manual_scroll(&mut self) {
+        let active = !matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
+        );
+        if active && self.read_aloud.follow {
+            self.read_aloud.follow = false;
+            self.app.settings.read_aloud.follow = false;
+            self.persist_app_settings();
+        }
+    }
+
+    fn open_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
+        self.search.mode = SearchMode::None;
+        self.read_aloud_panel_open = true;
+        self.set_sidebar_visible(true, cx);
+    }
+
+    fn configure_read_aloud_plugin(&mut self, plugin_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some((provider_id, _)) = self
+            .plugin_catalog
+            .enabled_tts_providers()
+            .find(|(plugin, _)| plugin.manifest.id == plugin_id)
+            .map(|(_, provider)| (provider.id.clone(), provider.name.clone()))
+        else {
+            self.show_notice("Enable the TTS plugin before configuring it");
+            return false;
+        };
+        if !matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished
+        ) {
+            self.stop_read_aloud(cx);
+        }
+        if !self.select_read_aloud_provider(plugin_id, &provider_id) {
+            return false;
+        }
+        self.open_read_aloud_panel(cx);
+        true
+    }
+
+    fn start_read_aloud_plan(
+        &mut self,
+        plan: inkvault_core::speech::SpeechPlan,
+        backend: SpeechBackend,
+    ) -> bool {
+        self.read_aloud_backend = backend;
+        if let Some((generation, segment)) = self.read_aloud.start(plan) {
+            self.dispatch_read_aloud(generation, segment);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn approve_pending_tts_consent(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_tts_consent.take() else {
+            return;
+        };
+        if let Some(key) = pending.backend.approval_key()
+            && !self.app.settings.read_aloud.approved_origins.contains(&key)
+        {
+            self.app.settings.read_aloud.approved_origins.push(key);
+            self.persist_app_settings();
+        }
+        let backend = SpeechBackend::Plugin(pending.backend);
+        if !self.start_read_aloud_plan(pending.plan, backend) {
+            self.show_notice("No readable text at the caret");
+        }
+        cx.notify();
+    }
+
+    fn cancel_pending_tts_consent(&mut self, cx: &mut Context<Self>) {
+        self.pending_tts_consent = None;
+        cx.notify();
+    }
+
+    fn ensure_current_read_aloud_visible(&mut self) {
+        let Some(plan) = self.read_aloud.plan.as_ref() else {
+            return;
+        };
+        let Some(segment) = self.read_aloud.current() else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&plan.document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        let byte = segment.source.start.0.min(source.len());
+        let line = source[..byte]
+            .bytes()
+            .filter(|value| *value == b'\n')
+            .count();
+        self.editor.pending_scroll_source_line = Some(line);
+    }
+
     fn dispatch_read_aloud(
         &mut self,
         generation: u64,
@@ -4090,29 +4704,37 @@ impl WorkspaceWindow {
         else {
             return;
         };
+        let (voice, model) = match &self.read_aloud_backend {
+            SpeechBackend::System => (String::new(), String::new()),
+            SpeechBackend::Plugin(backend) => (
+                if self.app.settings.read_aloud.voice.is_empty() {
+                    backend.provider.default_voice.clone()
+                } else {
+                    self.app.settings.read_aloud.voice.clone()
+                },
+                if self.app.settings.read_aloud.model.is_empty() {
+                    backend.provider.default_model.clone()
+                } else {
+                    self.app.settings.read_aloud.model.clone()
+                },
+            ),
+        };
         let request = SpeakRequest {
             generation,
             document_id: plan_document_id,
             revision: plan_revision,
             segment_index: self.read_aloud.index,
             text: segment.text,
-            voice: String::new(),
-            speed: 1.0,
+            backend: self.read_aloud_backend.clone(),
+            voice,
+            model,
+            speed: self.app.settings.read_aloud.speed,
+            style: self.app.settings.read_aloud.style.clone(),
         };
         if self.read_aloud_worker.speak(request) {
-            self.read_aloud.status = PlaybackStatus::Playing;
-            if self.read_aloud.follow {
-                let line = self.vault.documents.get(&plan_document_id).map(|document| {
-                    let source = document.editor.source();
-                    source[..segment.source.start.0.min(source.len())]
-                        .bytes()
-                        .filter(|byte| *byte == b'\n')
-                        .count()
-                });
-                if let Some(line) = line {
-                    self.editor.pending_scroll_source_line = Some(line);
-                }
-            }
+            // Stay Preparing until the worker reports that audio actually started. This keeps
+            // highlight/follow synchronized with audible playback rather than synthesis latency.
+            self.read_aloud.status = PlaybackStatus::Preparing;
         } else {
             self.read_aloud.status = PlaybackStatus::Error;
             self.read_aloud.error = Some("speech worker queue is busy".into());
@@ -4145,9 +4767,30 @@ impl WorkspaceWindow {
                     document.editor.cursor_offset(),
                     document.editor.selection(),
                 );
-                if let Some((generation, segment)) = self.read_aloud.start(plan) {
-                    self.dispatch_read_aloud(generation, segment);
-                } else {
+                if plan.segments.is_empty() {
+                    self.show_notice("No readable text at the caret");
+                    return;
+                }
+                let backend = match self.read_aloud_backend_from_settings() {
+                    Ok(backend) => backend,
+                    Err(error) => {
+                        self.show_notice(error);
+                        return;
+                    }
+                };
+                if let SpeechBackend::Plugin(plugin_backend) = &backend
+                    && let Some(key) = plugin_backend.approval_key()
+                    && !self.app.settings.read_aloud.approved_origins.contains(&key)
+                {
+                    self.pending_tts_consent = Some(PendingTtsConsent {
+                        backend: plugin_backend.clone(),
+                        plan,
+                    });
+                    self.open_read_aloud_panel(cx);
+                    self.show_notice("Read Aloud needs permission to send the current speech segments to the selected provider");
+                    return;
+                }
+                if !self.start_read_aloud_plan(plan, backend) {
                     self.show_notice("No readable text at the caret");
                 }
             }
@@ -4217,8 +4860,7 @@ impl WorkspaceWindow {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.read_aloud.follow = !self.read_aloud.follow;
-        cx.notify();
+        self.set_read_aloud_follow(!self.read_aloud.follow, cx);
     }
 
     fn plugin_transform_preflight(&mut self, plugin_id: &str) -> bool {
@@ -4336,6 +4978,21 @@ impl WorkspaceWindow {
             self.show_notice("Plugin changed while a transform was pending; preview discarded");
         }
         self.plugin_catalog = catalog;
+        if self.read_aloud_backend_from_settings().is_err()
+            && self.app.settings.read_aloud.provider != "system"
+        {
+            if !matches!(
+                self.read_aloud.status,
+                PlaybackStatus::Idle | PlaybackStatus::Finished
+            ) {
+                self.stop_read_aloud(cx);
+            }
+            self.pending_tts_consent = None;
+            self.select_read_aloud_provider("", "system");
+            self.show_notice(
+                "Selected TTS provider is unavailable; Read Aloud returned to System voice",
+            );
+        }
         cx.notify();
     }
 
@@ -8551,6 +9208,7 @@ impl WorkspaceWindow {
         if distance.abs() <= 0.5 {
             return;
         }
+        self.disable_read_aloud_follow_for_manual_scroll();
         self.editor_list.scroll_by(px(distance));
         let top = self.editor_list.logical_scroll_top();
         self.editor.top_visible_line = top.item_ix;
@@ -8563,6 +9221,7 @@ impl WorkspaceWindow {
         if !self.minimap_should_reserve() {
             return;
         }
+        self.disable_read_aloud_follow_for_manual_scroll();
         self.minimap_drag_active = true;
         self.update_minimap_pointer(pointer_y, cx);
     }
@@ -10212,6 +10871,7 @@ impl WorkspaceWindow {
 
     fn show_file_tree(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
+        self.read_aloud_panel_open = false;
         self.set_sidebar_visible(true, cx);
     }
 
@@ -10494,7 +11154,10 @@ impl WorkspaceWindow {
         };
         match kind {
             ScrollbarKind::Tree => self.tree_list.scrollbar_drag_started(),
-            ScrollbarKind::Editor => self.editor_list.scrollbar_drag_started(),
+            ScrollbarKind::Editor => {
+                self.disable_read_aloud_follow_for_manual_scroll();
+                self.editor_list.scrollbar_drag_started();
+            }
         }
         self.scrollbar_drag = Some(ScrollbarDrag {
             kind,
@@ -10644,6 +11307,7 @@ impl WorkspaceWindow {
             return;
         }
         self.set_sidebar_visible(true, cx);
+        self.read_aloud_panel_open = false;
         self.invalidate_search_dispatch();
         self.search.mode = SearchMode::Global;
         self.search.input_focused = true;
@@ -12447,6 +13111,7 @@ impl WorkspaceWindow {
             .pt_2()
             .gap_2()
             .child(self.rail_search_button(cx))
+            .child(self.rail_read_aloud_button(cx))
             .child(self.rail_new_note_button(cx))
             .child(self.rail_open_vault_button(cx));
         for (plugin_id, command_id) in plugin_rail_commands {
@@ -12457,7 +13122,9 @@ impl WorkspaceWindow {
             div().w(rems(0.0 / 16.0)).h_full()
         } else {
             let width = self.app.settings.sidebar_width;
-            let body = if self.search.mode == SearchMode::Global {
+            let body = if self.read_aloud_panel_open {
+                self.render_read_aloud_sidebar(cx)
+            } else if self.search.mode == SearchMode::Global {
                 self.render_global_search(cx)
             } else {
                 let vault_name = self
@@ -12632,6 +13299,272 @@ impl WorkspaceWindow {
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .on_click(cx.listener(|this, _, window, cx| this.activate_global_search(window, cx)))
             .child(icons::icon(icons::SEARCH, 17.0, ICON_MUTED))
+    }
+
+    fn rail_read_aloud_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("rail-read-aloud")
+            .size(rems(32.0 / 16.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(ui_text_px(&self.app.settings, 15.0))
+            .text_color(if self.read_aloud_panel_open {
+                ACCENT
+            } else {
+                TEXT_MUTED
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .on_click(cx.listener(|this, _, _, cx| this.open_read_aloud_panel(cx)))
+            .child(icons::icon(
+                icons::BOOK_OPEN,
+                17.0,
+                if self.read_aloud_panel_open {
+                    ACCENT
+                } else {
+                    ICON_MUTED
+                },
+            ))
+    }
+
+    fn render_read_aloud_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let backend = self
+            .read_aloud_backend_from_settings()
+            .unwrap_or(SpeechBackend::System);
+        let backend_name = backend.display_name().to_owned();
+        let plugin_backend = match &backend {
+            SpeechBackend::Plugin(backend) => Some(backend.clone()),
+            SpeechBackend::System => None,
+        };
+        let voice = if self.app.settings.read_aloud.voice.is_empty() {
+            plugin_backend
+                .as_ref()
+                .map(|backend| backend.provider.default_voice.as_str())
+                .unwrap_or("OS default")
+                .to_owned()
+        } else {
+            self.app.settings.read_aloud.voice.clone()
+        };
+        let model = if self.app.settings.read_aloud.model.is_empty() {
+            plugin_backend
+                .as_ref()
+                .map(|backend| backend.provider.default_model.as_str())
+                .unwrap_or("System")
+                .to_owned()
+        } else {
+            self.app.settings.read_aloud.model.clone()
+        };
+        let active = !matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished
+        );
+        let control = |id: &'static str, label: String| {
+            div()
+                .id(id)
+                .h(rems(30.0 / 16.0))
+                .px_3()
+                .rounded_md()
+                .border_1()
+                .border_color(BORDER)
+                .bg(BG_TAB)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .text_size(ui_text_px(&self.app.settings, 10.5))
+                .text_color(TEXT)
+                .child(label)
+        };
+        let setting = |title: &'static str, description: String, value: String| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(ui_text_px(&self.app.settings, 10.0))
+                        .text_color(TEXT_MUTED)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(ui_text_px(&self.app.settings, 11.5))
+                        .text_color(TEXT)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_size(ui_text_px(&self.app.settings, 9.5))
+                        .line_height(rems(1.0))
+                        .text_color(TEXT_MUTED)
+                        .child(description),
+                )
+        };
+        let provider_origin = plugin_backend
+            .as_ref()
+            .and_then(|backend| backend.origin.as_ref())
+            .map(|origin| origin.origin.clone())
+            .unwrap_or_else(|| "No remote origin".into());
+        let mut settings = div().px_3().py_3().flex().flex_col().gap_4().child(
+            setting(
+                "SOURCE",
+                "Click to cycle System and enabled TTS providers.".into(),
+                backend_name,
+            )
+            .id("read-aloud-provider-setting")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.cycle_read_aloud_provider(cx))),
+        );
+        if plugin_backend.is_some() {
+            settings = settings
+                .child(
+                    setting(
+                        "VOICE",
+                        "Click to cycle voices declared by the selected provider.".into(),
+                        voice,
+                    )
+                    .id("read-aloud-voice-setting")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_read_aloud_voice(cx))),
+                )
+                .child(
+                    setting(
+                        "MODEL",
+                        "Click to cycle models declared by the selected provider.".into(),
+                        model,
+                    )
+                    .id("read-aloud-model-setting")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_read_aloud_model(cx))),
+                )
+                .child(setting(
+                    "NETWORK",
+                    "The host enforces the plugin manifest origin; consent is requested before first transmission.".into(),
+                    provider_origin,
+                ));
+        }
+        settings = settings
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(setting(
+                        "SPEED",
+                        "Provider capability is applied when supported.".into(),
+                        format!("{:.2}×", self.app.settings.read_aloud.speed),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(control("read-aloud-speed-down", "−".into()).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.adjust_read_aloud_speed(-0.10, cx)
+                                }),
+                            ))
+                            .child(control("read-aloud-speed-up", "+".into()).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.adjust_read_aloud_speed(0.10, cx)
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                setting(
+                    "FOLLOW",
+                    "Manual editor scrolling disables follow while playback is active.".into(),
+                    if self.read_aloud.follow {
+                        "On".into()
+                    } else {
+                        "Off".into()
+                    },
+                )
+                .id("read-aloud-follow-setting")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_read_aloud_follow(!this.read_aloud.follow, cx)
+                })),
+            );
+
+        div()
+            .size_full()
+            .bg(BG_SIDEBAR)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(rems(SIDEBAR_TOOLBAR_HEIGHT / 16.0))
+                    .flex_none()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 12.5))
+                            .text_color(TEXT)
+                            .child("Read Aloud"),
+                    )
+                    .child(
+                        div()
+                            .id("read-aloud-sidebar-close")
+                            .size(rems(26.0 / 16.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
+                            .child("×"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("read-aloud-settings-scroll")
+                    .flex_1()
+                    .min_h(rems(0.0 / 16.0))
+                    .overflow_y_scroll()
+                    .child(settings),
+            )
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(BORDER)
+                    .px_3()
+                    .py_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        control(
+                            "read-aloud-sidebar-toggle",
+                            if self.read_aloud.status == PlaybackStatus::Paused {
+                                "Resume".into()
+                            } else if active {
+                                "Pause".into()
+                            } else {
+                                "Start".into()
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
+                    )
+                    .child(
+                        control("read-aloud-sidebar-stop", "Stop".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_read_aloud(cx))),
+                    ),
+            )
     }
 
     fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -14560,7 +15493,10 @@ impl WorkspaceWindow {
                                     .gap_2()
                                     .text_size(ui_text_px(&self.app.settings, 10.0))
                                     .text_color(TEXT_MUTED)
-                                    .child(format!("{status} · System voice · {index}/{count}"))
+                                    .child(format!(
+                                        "{status} · {} · {index}/{count}",
+                                        self.read_aloud_backend.display_name()
+                                    ))
                                     .child(if self.read_aloud.follow {
                                         "Follow on"
                                     } else {
@@ -14606,14 +15542,107 @@ impl WorkspaceWindow {
                             ))
                             .child(button("read-aloud-follow", "◎").on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    this.read_aloud.follow = !this.read_aloud.follow;
-                                    cx.notify();
+                                    this.set_read_aloud_follow(!this.read_aloud.follow, cx);
                                 },
                             )))
                             .child(
                                 button("read-aloud-stop", "■").on_click(
                                     cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),
                                 ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_tts_consent_overlay(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(pending) = self.pending_tts_consent.as_ref() else {
+            return div();
+        };
+        let origin = pending
+            .backend
+            .origin
+            .as_ref()
+            .map(|origin| origin.origin.clone())
+            .unwrap_or_else(|| "the configured provider".into());
+        div()
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .bg(BG_ROOT.with_alpha(0.56))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(rems(500.0 / 16.0))
+                    .max_w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(BORDER)
+                    .bg(BG_TAB)
+                    .shadow_lg()
+                    .px_5()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 13.5))
+                            .text_color(TEXT)
+                            .child("Allow Read Aloud network access?"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 11.0))
+                            .line_height(rems(1.15))
+                            .text_color(TEXT_MUTED)
+                            .child(format!(
+                                "{} wants to send only the speech segments being read to {origin}. The host enforces this manifest origin and keeps configured credentials in the OS credential store.",
+                                pending.backend.display_name()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("tts-consent-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_pending_tts_consent(cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("tts-consent-allow")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(ACCENT.with_alpha(0.22))
+                                    .border_1()
+                                    .border_color(ACCENT)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(ACCENT.with_alpha(0.30)))
+                                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                                    .text_color(TEXT)
+                                    .child("Allow for this provider")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.approve_pending_tts_consent(cx)
+                                    })),
                             ),
                     ),
             )
@@ -17928,6 +18957,7 @@ fn editor_block_is_shaped_line_eligible(prepared: &editor_block::PreparedBlock) 
     !prepared.text.is_empty()
         && !prepared.text.contains('\n')
         && !prepared.is_rule
+        && !prepared.is_code
         && !prepared.is_blank
         && !prepared.is_hidden_only
         && prepared.image.is_none()
@@ -18217,11 +19247,12 @@ impl Render for EditorSurface {
         } else {
             Arc::from([])
         };
-        if workspace
-            .read_aloud
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.document_id == document_id && plan.revision == revision)
+        if workspace.read_aloud.is_audible()
+            && workspace
+                .read_aloud
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.document_id == document_id && plan.revision == revision)
             && let Some(segment) = workspace.read_aloud.current()
         {
             let mut combined = search_matches.iter().cloned().collect::<Vec<_>>();
@@ -18280,6 +19311,9 @@ impl Render for EditorSurface {
         let prepared_blocks = self.prepared_blocks.clone();
         let shaped_lines = self.shaped_lines.clone();
         let number_lines = self.number_lines.clone();
+        let viewport_scene = self.viewport_scene.clone();
+        viewport_scene.clear();
+        let row_viewport_scene = viewport_scene.clone();
         let projection_generation = self.projection_generation(&map_for_list);
         let typography_generation = self.typography_generation(
             &editor_font_family,
@@ -18434,6 +19468,7 @@ impl Render for EditorSurface {
                 revision,
                 inline_image_requests.clone(),
                 inline_image_cache.clone(),
+                row_viewport_scene.clone(),
                 row_workspace_weak.clone(),
             );
             let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
@@ -18458,8 +19493,6 @@ impl Render for EditorSurface {
                                 visible_offset: pointer_visible_offset,
                             },
                         );
-                    },
-                    move |_, _, _, _| {
                         if let Some(layout) = ready_layout.as_ref() {
                             capture_layouts.borrow_mut().insert(
                                 line_index,
@@ -18472,6 +19505,7 @@ impl Render for EditorSurface {
                             );
                         }
                     },
+                    |_, _, _, _| {},
                 )
                 .absolute()
                 .top(rems(0.0 / 16.0))
@@ -18542,12 +19576,18 @@ impl Render for EditorSurface {
         let out_weak = workspace_weak.clone();
         let context_weak = workspace_weak.clone();
         let context_focus = focus_handle.clone();
+        let scroll_follow_weak = workspace_weak.clone();
         let mut editor_scroll_surface = div()
             .id("editor-scroll-surface")
             .relative()
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .h_full()
+            .on_scroll_wheel(move |_: &ScrollWheelEvent, _, app| {
+                let _ = scroll_follow_weak.update(app, |workspace, _| {
+                    workspace.disable_read_aloud_follow_for_manual_scroll();
+                });
+            })
             // One viewport interaction surface replaces five mouse handlers allocated for every
             // materialized row. Visible row geometry is captured separately during prepaint.
             .on_mouse_down(
@@ -18650,7 +19690,8 @@ impl Render for EditorSurface {
                     });
                 },
             )
-            .child(editor_list.w_full().h_full());
+            .child(editor_list.w_full().h_full())
+            .child(crate::ui::editor_viewport_paint::overlay(viewport_scene));
         if editor_accepts_platform_input {
             let input_entity = workspace_entity.clone();
             let input_focus = workspace.focus_handle.clone();
@@ -18717,6 +19758,7 @@ impl Render for WorkspaceWindow {
             let quick_open = self.render_spotlight(cx);
             let notice = self.render_notice();
             let read_aloud_overlay = self.render_read_aloud_overlay(cx);
+            let tts_consent_overlay = self.render_tts_consent_overlay(cx);
             let vault_switcher = self.render_vault_switcher(cx);
             let context_menu = self.render_context_menu(window, cx);
             let git_history_popup = self.render_git_history_popup(cx);
@@ -18752,6 +19794,7 @@ impl Render for WorkspaceWindow {
                     .child(quick_open)
                     .child(notice)
                     .child(read_aloud_overlay)
+                    .child(tts_consent_overlay)
                     .child(vault_switcher)
                     .child(git_history_popup)
                     .child(context_menu)
@@ -19057,6 +20100,7 @@ fn render_editor_block(
     revision: Revision,
     inline_image_requests: Sender<InlineImageRequest>,
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
+    viewport_scene: crate::ui::editor_viewport_paint::ViewportScene,
     weak: gpui::WeakEntity<WorkspaceWindow>,
 ) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
     let prepared = prepared.as_ref();
@@ -19501,9 +20545,17 @@ fn render_editor_block(
                 .cursor(CursorStyle::IBeam)
                 .whitespace_normal();
             if let Some(line) = cached_line {
-                let (text, layout) = editor_shaped_line_canvas(line, line_height);
+                let (text, bounds) = crate::ui::editor_viewport_paint::line_placeholder(
+                    line.clone(),
+                    line_height,
+                    viewport_scene.clone(),
+                );
                 text_layout = Some(PendingEditorBlockLayout {
-                    layout,
+                    layout: EditorTextLayout::Shaped(EditorShapedLineLayout {
+                        line,
+                        bounds,
+                        line_height,
+                    }),
                     visible_offset: 0,
                 });
                 row = row.child(text);
@@ -19681,11 +20733,18 @@ fn render_editor_block(
                 .overflow_hidden()
                 .border_b_1()
                 .border_color(BORDER)
-                .child(editor_shaped_number_canvas(
-                    number_line,
-                    number_line_height,
-                    px(0.0),
-                )),
+                .child(if is_code {
+                    editor_shaped_number_canvas(number_line, number_line_height, px(0.0))
+                        .into_any_element()
+                } else {
+                    crate::ui::editor_viewport_paint::number_placeholder(
+                        number_line,
+                        number_line_height,
+                        px(0.0),
+                        viewport_scene.clone(),
+                    )
+                    .into_any_element()
+                }),
         );
     }
 

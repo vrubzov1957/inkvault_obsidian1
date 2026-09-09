@@ -6,9 +6,7 @@
 //! the already-shaped lines during paint. Rich/wrapped/interactive rows remain on their existing
 //! element path.
 
-use gpui::{
-    Bounds, ContentMask, IntoElement, Pixels, Point, ShapedLine, Window, canvas, prelude::*, px,
-};
+use gpui::{Bounds, ContentMask, IntoElement, Pixels, Point, ShapedLine, canvas, prelude::*, px};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[derive(Clone)]
@@ -100,19 +98,19 @@ pub fn overlay(scene: ViewportScene) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |overlay_bounds, _, window, cx| {
-            let rows = scene.rows.borrow().clone();
+            let rows = scene.rows.borrow();
             let clip_bounds = window.content_mask().bounds.intersect(&overlay_bounds);
             window.with_content_mask(
                 Some(ContentMask {
                     bounds: clip_bounds,
                 }),
                 |window| {
-                    for row in rows {
-                        let origin = match row.alignment {
+                    for row in rows.iter() {
+                        let origin = match &row.alignment {
                             Alignment::Left => row.bounds.origin,
                             Alignment::Right { padding } => Point::new(
                                 px((f32::from(row.bounds.right())
-                                    - f32::from(padding)
+                                    - f32::from(*padding)
                                     - f32::from(row.line.width))
                                 .max(f32::from(row.bounds.left()))),
                                 row.bounds.origin.y,

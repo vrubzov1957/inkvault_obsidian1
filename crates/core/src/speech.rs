@@ -158,12 +158,11 @@ fn push_segment(
     let mut chunk = start;
     while chunk < end {
         let mut stop = (chunk + MAX_SPEECH_SEGMENT_CHARS).min(end);
-        if stop < end {
-            if let Some(split) = (chunk..stop).rev().find(|i| chars[*i].0.is_whitespace()) {
-                if split > chunk {
-                    stop = split;
-                }
-            }
+        if stop < end
+            && let Some(split) = (chunk..stop).rev().find(|i| chars[*i].0.is_whitespace())
+            && split > chunk
+        {
+            stop = split;
         }
         let text = chars[chunk..stop]
             .iter()

@@ -61,6 +61,38 @@ impl PluginCatalog {
                     .map(move |command| (plugin, command))
             })
     }
+
+    pub fn enabled_tts_providers(
+        &self,
+    ) -> impl Iterator<Item = (&InstalledPlugin, &super::manifest::PluginTtsProvider)> {
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.enabled)
+            .flat_map(|plugin| {
+                plugin
+                    .manifest
+                    .tts_providers
+                    .iter()
+                    .map(move |provider| (plugin, provider))
+            })
+    }
+
+    pub fn enabled_tts_provider(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+    ) -> Option<(&InstalledPlugin, &super::manifest::PluginTtsProvider)> {
+        let plugin = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.enabled && plugin.manifest.id == plugin_id)?;
+        let provider = plugin
+            .manifest
+            .tts_providers
+            .iter()
+            .find(|provider| provider.id == provider_id)?;
+        Some((plugin, provider))
+    }
 }
 
 #[derive(Clone, Debug)]

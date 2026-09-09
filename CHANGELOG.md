@@ -1,5 +1,16 @@
 # Changelog
 
+## Iteration 30 — viewport paint batching and usable TTS-provider Read Aloud — 2026-09-09
+
+- Moved eligible cached editor text and physical line numbers from per-row paint callbacks into one viewport-level GPUI canvas while keeping `ListState`, row geometry/hit testing, wrapped/code/image and dynamic-decoration paths unchanged. This follows the measured Nexus hot-path pattern without importing its terminal architecture.
+- Activated a dedicated typed `tts-provider-plugin` Wasmtime world alongside `document-transform-plugin`; enablement calls `providers()` and verifies exported provider metadata against `plugin.toml` instead of trusting manifest/API labels alone.
+- Completed the host-owned Read Aloud path: bounded declarative HTTP/WSS transport, exact declared-origin policy, OS credential storage, first-use consent/revocation, provider/voice/model/speed/follow settings, Activity Rail/sidebar launch and floating playback controls. Highlight/follow now starts on audible playback rather than during synthesis.
+- Updated the Read Aloud sample provider for the supplied Edge Read Aloud protocol and current Gemini audio interaction shape, while retaining mock, OpenAI speech and loopback-compatible providers behind the same WIT contract. Edge remains explicitly unofficial/community-grade.
+- Reviewed the staged Obsidian-compatibility API against the Iteration-28 research: the Automation surface remains preview/gated and the prior “demonstration plugin” was not a search plugin, so no speculative SearchProvider plugin was added.
+- Repaired CI/package policy drift: locked metadata preflight, standalone plugin SDK/component tests/builds, manual-only Linux/Windows/macOS package workflow, explicit macOS packager config, and restoration of the real-Unicode Smart Search fixture paths from the supplied archive.
+- Target-host compiler/Clippy follow-up repaired the reported Iteration-30 findings without changing architecture: interactive Read Aloud setting/scroll surfaces now become GPUI stateful elements via stable IDs before `.on_click`/`.overflow_y_scroll`, the viewport painter drops a stale `Window` import, target-specific audio playback consumes its Linux-only extension argument cleanly, and Rust 1.98 lint findings use `is_multiple_of` plus a collapsed let-chain.
+- Native Rust 1.98 fmt/test/clippy/build and target GPUI/TTS performance smokes remain not-run in this artifact environment because Cargo/Rust and the target GUI/platform services are unavailable. Source audit and structural checks are supplementary and do not substitute for those gates.
+
 ## Iteration 28 follow-up — persisted Loose search, fixture cleanup and scroll hot-path guard — 2026-09-08
 
 - Promoted Smart Search's **Loose** switch from session-local UI state into schema-4 `AppSettings`; both Settings surfaces now expose it and Spotlight/sidebar toggles persist the same preference. Strict mode remains literal, while Loose mode keeps typo/layout intelligence.

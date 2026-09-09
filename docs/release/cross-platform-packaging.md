@@ -30,12 +30,12 @@ This intentionally does not rely on config-file autodetection.
 
 ## Manual GitHub workflows
 
-- **Manual CI** — tests/clippy/release build on macOS, Windows and Linux plus plugin WASI checks.
+- **Pull-request CI** — policy, locked workspace tests/clippy/release builds on macOS, Windows and Linux, plus standalone plugin SDK/sample WASIp2 checks.
 - **Manual audit and benchmarks** — policy checks and bounded benchmark fixtures.
-- **Manual cross-platform packages** — x86_64/ARM64 portable packages on Linux, Windows and macOS; macOS also creates `.app` and `.dmg`.
+- **Manual cross-platform packages** — native-runner portable packages on Linux, Windows and macOS; macOS also creates `.app` and `.dmg`. Architecture follows the selected GitHub runner.
 - **Release macOS** — signing/notarization path, still invoked manually.
 
-No workflow in `.github/workflows/` has a `push`, `pull_request`, `schedule` or tag trigger in this iteration.
+Packaging, audit and release workflows remain manual-only. Normal `.github/workflows/ci.yml` runs on pull requests; release/package workflows have no push, tag or schedule trigger.
 
 ## Portable release asset names
 

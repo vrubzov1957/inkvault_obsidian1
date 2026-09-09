@@ -3,6 +3,7 @@ pub mod manifest;
 pub mod read_aloud;
 pub mod store;
 pub mod transform;
+pub mod tts_host;
 pub mod worker;
 
 pub use store::{PluginCatalog, PluginStore};

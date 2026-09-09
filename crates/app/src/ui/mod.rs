@@ -1,6 +1,7 @@
 pub mod conflict_banner;
 pub mod editor;
 pub mod editor_block;
+pub mod editor_viewport_paint;
 pub mod file_tree;
 pub mod icons;
 pub mod minimap;

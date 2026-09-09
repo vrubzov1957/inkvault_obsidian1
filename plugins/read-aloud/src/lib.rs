@@ -188,7 +188,7 @@ fn gemini_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderErro
             format!("{style}\n\n{}", input.text)
         });
     let body = format!(
-        "{{\"model\":\"{}\",\"input\":\"{}\",\"response_format\":{{\"type\":\"audio\",\"speech_config\":{{\"voice\":\"{}\"}}}}}}",
+        "{{\"model\":\"{}\",\"input\":\"{}\",\"response_format\":{{\"type\":\"audio\"}},\"generation_config\":{{\"speech_config\":[{{\"voice\":\"{}\"}}]}}}}",
         json(&input.model),
         json(&prompt),
         json(&input.voice_id),
@@ -217,14 +217,32 @@ fn gemini_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderErro
 }
 
 fn edge_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError> {
+    let timestamp = edge_timestamp();
     let config = format!(
-        "Content-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"true\",\"wordBoundaryEnabled\":\"true\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}"
+        "X-Timestamp:{timestamp}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{{\"context\":{{\"synthesis\":{{\"audio\":{{\"metadataoptions\":{{\"sentenceBoundaryEnabled\":\"true\",\"wordBoundaryEnabled\":\"false\"}},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}}}}}\r\n"
     );
     let rate = ((input.speed.unwrap_or(1.0) - 1.0) * 100.0).round() as i32;
+    let inferred_language = input
+        .voice_id
+        .split('-')
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("-");
+    let language = input
+        .language
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            if inferred_language.len() == 5 {
+                inferred_language.as_str()
+            } else {
+                "en-US"
+            }
+        });
     let ssml = format!(
-        "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nPath:ssml\r\n\r\n<speak version='1.0' xml:lang='{}'><voice name='{}'><prosody rate='{rate:+}%'>{}</prosody></voice></speak>",
+        "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{timestamp}Z\r\nPath:ssml\r\n\r\n<speak version='1.0' xml:lang='{}'><voice name='{}'><prosody rate='{rate:+}%'>{}</prosody></voice></speak>",
         request_id(),
-        xml(input.language.as_deref().unwrap_or("en-US")),
+        xml(language),
         xml(&input.voice_id),
         xml(&input.text)
     );
@@ -239,12 +257,28 @@ fn edge_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError>
             path,
             headers: vec![
                 Header {
+                    name: "pragma".into(),
+                    value: "no-cache".into(),
+                },
+                Header {
+                    name: "cache-control".into(),
+                    value: "no-cache".into(),
+                },
+                Header {
                     name: "origin".into(),
                     value: "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold".into(),
                 },
                 Header {
                     name: "user-agent".into(),
-                    value: format!("Mozilla/5.0 Chrome/{EDGE_VERSION}"),
+                    value: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0".into(),
+                },
+                Header {
+                    name: "accept-language".into(),
+                    value: "en-US,en;q=0.9".into(),
+                },
+                Header {
+                    name: "cookie".into(),
+                    value: format!("muid={};", edge_muid()),
                 },
             ],
             messages: vec![
@@ -257,6 +291,7 @@ fn edge_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError>
                     data: ssml.into_bytes(),
                 },
             ],
+            completion_marker: Some("Path:turn.end".into()),
             max_response_bytes: MAX_RESPONSE_BYTES,
             timeout_ms: DEFAULT_TIMEOUT_MS,
         }),
@@ -319,8 +354,8 @@ fn gemini_finish(response: TransportResponse) -> Result<SynthesisOutput, Provide
         } else {
             let text = std::str::from_utf8(&value.body)
                 .map_err(|_| ProviderError::InvalidResponse("Gemini JSON is not UTF-8".into()))?;
-            base64_decode(json_data(text).ok_or_else(|| {
-                ProviderError::InvalidResponse("Gemini audio data missing".into())
+            base64_decode(gemini_audio_data(text).ok_or_else(|| {
+                ProviderError::InvalidResponse("Gemini output_audio.data missing".into())
             })?)?
         };
     Ok(SynthesisOutput {
@@ -411,6 +446,49 @@ fn request_id() -> String {
     )
 }
 
+fn edge_muid() -> String {
+    let seed = format!("{}:{}:{}", request_id(), EDGE_TOKEN, edge_gec());
+    sha256(seed.as_bytes())[..16]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect()
+}
+
+fn edge_timestamp() -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs()) as i64;
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_unix_days(days);
+    let weekday = WEEKDAYS[(days + 4).rem_euclid(7) as usize];
+    let hour = seconds_of_day / 3_600;
+    let minute = seconds_of_day % 3_600 / 60;
+    let second = seconds_of_day % 60;
+    format!(
+        "{weekday} {} {day:02} {year:04} {hour:02}:{minute:02}:{second:02} GMT+0000 (Coordinated Universal Time)",
+        MONTHS[(month - 1) as usize]
+    )
+}
+
+fn civil_from_unix_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year, month, day)
+}
+
 fn wav(pcm: &[u8]) -> Vec<u8> {
     let n = pcm.len() as u32;
     let mut v = Vec::with_capacity(pcm.len() + 44);
@@ -427,8 +505,9 @@ fn wav(pcm: &[u8]) -> Vec<u8> {
     v
 }
 
-fn json_data(text: &str) -> Option<&str> {
-    let rest = &text[text.find("\"data\"")? + 6..];
+fn gemini_audio_data(text: &str) -> Option<&str> {
+    let audio = &text[text.find("\"output_audio\"")?..];
+    let rest = &audio[audio.find("\"data\"")? + 6..];
     let rest = &rest[rest.find(':')? + 1..].trim_start();
     let rest = rest.strip_prefix('"')?;
     Some(&rest[..rest.find('"')?])
@@ -643,6 +722,7 @@ mod guest {
                 path: p.path,
                 headers: p.headers.into_iter().map(h).collect(),
                 messages: p.messages.into_iter().map(m).collect(),
+                completion_marker: p.completion_marker,
                 max_response_bytes: p.max_response_bytes,
                 timeout_ms: p.timeout_ms,
             }),
@@ -736,6 +816,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&o.audio[..4], b"RIFF");
+    }
+
+    #[test]
+    fn gemini_prepare_uses_interactions_audio_schema() {
+        let input = SynthesisInput {
+            text: "Hello".into(),
+            language: Some("en-US".into()),
+            voice_id: "Kore".into(),
+            model: "gemini-3.1-flash-tts-preview".into(),
+            speed: None,
+            style: Some("Warm narrator".into()),
+        };
+        let prepared = gemini_prepare(input).expect("prepare Gemini request");
+        let TransportPlan::Http(plan) = prepared.transport else {
+            panic!("Gemini must use HTTP");
+        };
+        let body = String::from_utf8(plan.body).expect("JSON body");
+        assert_eq!(plan.path, "/v1beta/interactions");
+        assert!(body.contains("\"response_format\":{\"type\":\"audio\"}"));
+        assert!(body.contains("\"generation_config\":{\"speech_config\":[{\"voice\":\"Kore\"}]}"));
+        assert!(!body.contains("\"response_format\":{\"speech_config\""));
+    }
+
+    #[test]
+    fn gemini_audio_data_is_scoped_to_output_audio() {
+        let json = r#"{"data":"wrong","output_audio":{"data":"AQID"}}"#;
+        assert_eq!(gemini_audio_data(json), Some("AQID"));
+    }
+
+    #[test]
+    fn edge_voice_infers_ssml_language_when_host_does_not_supply_one() {
+        let prepared = edge_prepare(SynthesisInput {
+            text: "Привет".into(),
+            language: None,
+            voice_id: "ru-RU-SvetlanaNeural".into(),
+            model: "edge-read-aloud".into(),
+            speed: Some(1.0),
+            style: None,
+        })
+        .expect("prepare Edge request");
+        let TransportPlan::WebSocket(plan) = prepared.transport else {
+            panic!("expected websocket");
+        };
+        let ssml = String::from_utf8(plan.messages[1].data.clone()).expect("utf8");
+        assert!(ssml.contains("xml:lang='ru-RU'"));
+    }
+
+    #[test]
+    fn edge_calendar_conversion_matches_unix_epoch() {
+        assert_eq!(civil_from_unix_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_unix_days(20_000), (2024, 10, 4));
     }
 
     #[test]

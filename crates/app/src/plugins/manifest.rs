@@ -1,11 +1,15 @@
 use inkvault_plugin_runtime::{DOCUMENT_TRANSFORM_API, TTS_PROVIDER_API};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 pub const PLUGIN_KIND_WASM_COMPONENT: &str = "wasm-component";
 pub const COMMAND_KIND_DOCUMENT_TRANSFORM: &str = "document-transform";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_COMMANDS: usize = 64;
+const MAX_TTS_PROVIDERS: usize = 32;
+const MAX_TTS_ORIGINS: usize = 32;
+const MAX_TTS_SECRETS: usize = 32;
+const MAX_TTS_CHOICES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginCommand {
@@ -16,6 +20,35 @@ pub struct PluginCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginNetworkOrigin {
+    pub id: String,
+    pub origin: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginSecret {
+    pub id: String,
+    pub label: String,
+    pub optional: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginTtsProvider {
+    pub id: String,
+    pub name: String,
+    pub default_voice: String,
+    pub voices: Vec<String>,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub requires_network: bool,
+    pub origin_id: Option<String>,
+    pub secret_slot: Option<String>,
+    pub supports_language: bool,
+    pub supports_speed: bool,
+    pub supports_style: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
     pub id: String,
     pub name: String,
@@ -23,6 +56,9 @@ pub struct PluginManifest {
     pub api: String,
     pub kind: String,
     pub commands: Vec<PluginCommand>,
+    pub network_origins: Vec<PluginNetworkOrigin>,
+    pub secrets: Vec<PluginSecret>,
+    pub tts_providers: Vec<PluginTtsProvider>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -43,8 +79,21 @@ pub enum ManifestError {
     InvalidCommandId(String),
     #[error("duplicate command id `{0}`")]
     DuplicateCommand(String),
+    #[error("duplicate TTS id `{0}`")]
+    DuplicateTtsId(String),
     #[error("manifest contains too many commands")]
     TooManyCommands,
+    #[error("manifest contains too many TTS declarations")]
+    TooManyTtsDeclarations,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionKind {
+    Root,
+    Command,
+    Origin,
+    Secret,
+    Provider,
 }
 
 impl PluginManifest {
@@ -61,9 +110,15 @@ impl PluginManifest {
         let mut version = None;
         let mut api = None;
         let mut kind = None;
-        let mut commands = Vec::<PluginCommand>::new();
-        let mut current_command: Option<PluginCommandDraft> = None;
-        let mut skip_tts_section = false;
+        let mut commands = Vec::new();
+        let mut origins = Vec::new();
+        let mut secrets = Vec::new();
+        let mut providers = Vec::new();
+        let mut section = SectionKind::Root;
+        let mut command = None;
+        let mut origin = None;
+        let mut secret = None;
+        let mut provider = None;
 
         for (index, raw_line) in text.lines().enumerate() {
             let line_number = index + 1;
@@ -71,26 +126,57 @@ impl PluginManifest {
             if line.is_empty() {
                 continue;
             }
-            if line == "[[commands]]" {
-                skip_tts_section = false;
-                if let Some(draft) = current_command.take() {
-                    commands.push(draft.finish(line_number)?);
+            let next_section = match line {
+                "[[commands]]" => Some(SectionKind::Command),
+                "[[network.origins]]" => Some(SectionKind::Origin),
+                "[[secrets]]" => Some(SectionKind::Secret),
+                "[[providers]]" => Some(SectionKind::Provider),
+                _ => None,
+            };
+            if let Some(next) = next_section {
+                finish_manifest_section(
+                    line_number,
+                    section,
+                    &mut command,
+                    &mut origin,
+                    &mut secret,
+                    &mut provider,
+                    &mut commands,
+                    &mut origins,
+                    &mut secrets,
+                    &mut providers,
+                )?;
+                section = next;
+                match next {
+                    SectionKind::Command => {
+                        if commands.len() >= MAX_COMMANDS {
+                            return Err(ManifestError::TooManyCommands);
+                        }
+                        command = Some(PluginCommandDraft::default());
+                    }
+                    SectionKind::Origin => {
+                        if origins.len() >= MAX_TTS_ORIGINS {
+                            return Err(ManifestError::TooManyTtsDeclarations);
+                        }
+                        origin = Some(PluginNetworkOriginDraft::default());
+                    }
+                    SectionKind::Secret => {
+                        if secrets.len() >= MAX_TTS_SECRETS {
+                            return Err(ManifestError::TooManyTtsDeclarations);
+                        }
+                        secret = Some(PluginSecretDraft::default());
+                    }
+                    SectionKind::Provider => {
+                        if providers.len() >= MAX_TTS_PROVIDERS {
+                            return Err(ManifestError::TooManyTtsDeclarations);
+                        }
+                        provider = Some(PluginTtsProviderDraft::default());
+                    }
+                    SectionKind::Root => unreachable!(),
                 }
-                if commands.len() >= MAX_COMMANDS {
-                    return Err(ManifestError::TooManyCommands);
-                }
-                current_command = Some(PluginCommandDraft::default());
                 continue;
             }
-            if matches!(
-                line,
-                "[[providers]]" | "[[network.origins]]" | "[[secrets]]"
-            ) && api.as_deref() == Some(TTS_PROVIDER_API)
-            {
-                skip_tts_section = true;
-                current_command = None;
-                continue;
-            }
+
             let Some((key, value)) = line.split_once('=') else {
                 return Err(ManifestError::Syntax {
                     line: line_number,
@@ -99,46 +185,93 @@ impl PluginManifest {
             };
             let key = key.trim();
             let value = value.trim();
-            if skip_tts_section {
-                // TTS profile/origin/secret details are validated at the dedicated runtime and
-                // transport boundary; this v0.1 catalog parser only owns package identity.
-                continue;
-            }
-            if let Some(command) = current_command.as_mut() {
-                match key {
-                    "id" => command.id = Some(parse_string(value, line_number)?),
-                    "title" => command.title = Some(parse_string(value, line_number)?),
-                    "kind" => command.kind = Some(parse_string(value, line_number)?),
-                    "activity-rail" => {
-                        command.activity_rail = Some(parse_bool(value, line_number)?)
-                    }
-                    other => {
-                        return Err(ManifestError::Syntax {
-                            line: line_number,
-                            message: format!("unknown command field `{other}`"),
-                        });
+            match section {
+                SectionKind::Root => {
+                    let parsed = parse_string(value, line_number)?;
+                    match key {
+                        "id" => id = Some(parsed),
+                        "name" => name = Some(parsed),
+                        "version" => version = Some(parsed),
+                        "api" => api = Some(parsed),
+                        "kind" => kind = Some(parsed),
+                        other => return unknown_field(line_number, "root", other),
                     }
                 }
-            } else {
-                let parsed = parse_string(value, line_number)?;
-                match key {
-                    "id" => id = Some(parsed),
-                    "name" => name = Some(parsed),
-                    "version" => version = Some(parsed),
-                    "api" => api = Some(parsed),
-                    "kind" => kind = Some(parsed),
-                    other => {
-                        return Err(ManifestError::Syntax {
-                            line: line_number,
-                            message: format!("unknown root field `{other}`"),
-                        });
+                SectionKind::Command => {
+                    let current = command.as_mut().expect("command draft");
+                    match key {
+                        "id" => current.id = Some(parse_string(value, line_number)?),
+                        "title" => current.title = Some(parse_string(value, line_number)?),
+                        "kind" => current.kind = Some(parse_string(value, line_number)?),
+                        "activity-rail" => {
+                            current.activity_rail = Some(parse_bool(value, line_number)?)
+                        }
+                        other => return unknown_field(line_number, "command", other),
+                    }
+                }
+                SectionKind::Origin => {
+                    let current = origin.as_mut().expect("origin draft");
+                    match key {
+                        "id" => current.id = Some(parse_string(value, line_number)?),
+                        "origin" => current.origin = Some(parse_string(value, line_number)?),
+                        other => return unknown_field(line_number, "network origin", other),
+                    }
+                }
+                SectionKind::Secret => {
+                    let current = secret.as_mut().expect("secret draft");
+                    match key {
+                        "id" => current.id = Some(parse_string(value, line_number)?),
+                        "label" => current.label = Some(parse_string(value, line_number)?),
+                        "optional" => current.optional = Some(parse_bool(value, line_number)?),
+                        other => return unknown_field(line_number, "secret", other),
+                    }
+                }
+                SectionKind::Provider => {
+                    let current = provider.as_mut().expect("provider draft");
+                    match key {
+                        "id" => current.id = Some(parse_string(value, line_number)?),
+                        "name" => current.name = Some(parse_string(value, line_number)?),
+                        "default-voice" => {
+                            current.default_voice = Some(parse_string(value, line_number)?)
+                        }
+                        "voices" => current.voices = Some(parse_string_array(value, line_number)?),
+                        "default-model" => {
+                            current.default_model = Some(parse_string(value, line_number)?)
+                        }
+                        "models" => current.models = Some(parse_string_array(value, line_number)?),
+                        "requires-network" => {
+                            current.requires_network = Some(parse_bool(value, line_number)?)
+                        }
+                        "origin-id" => current.origin_id = Some(parse_string(value, line_number)?),
+                        "secret-slot" => {
+                            current.secret_slot = Some(parse_string(value, line_number)?)
+                        }
+                        "supports-language" => {
+                            current.supports_language = Some(parse_bool(value, line_number)?)
+                        }
+                        "supports-speed" => {
+                            current.supports_speed = Some(parse_bool(value, line_number)?)
+                        }
+                        "supports-style" => {
+                            current.supports_style = Some(parse_bool(value, line_number)?)
+                        }
+                        other => return unknown_field(line_number, "provider", other),
                     }
                 }
             }
         }
-        if let Some(draft) = current_command.take() {
-            commands.push(draft.finish(text.lines().count().max(1))?);
-        }
+        finish_manifest_section(
+            text.lines().count().max(1),
+            section,
+            &mut command,
+            &mut origin,
+            &mut secret,
+            &mut provider,
+            &mut commands,
+            &mut origins,
+            &mut secrets,
+            &mut providers,
+        )?;
 
         let manifest = Self {
             id: id.ok_or(ManifestError::Missing("id"))?,
@@ -147,6 +280,9 @@ impl PluginManifest {
             api: api.ok_or(ManifestError::Missing("api"))?,
             kind: kind.ok_or(ManifestError::Missing("kind"))?,
             commands,
+            network_origins: origins,
+            secrets,
+            tts_providers: providers,
         };
         manifest.validate()?;
         Ok(manifest)
@@ -168,41 +304,186 @@ impl PluginManifest {
                 message: "name/version is outside v0.1 text policy".into(),
             });
         }
-        let mut seen = HashSet::new();
+
+        let mut seen_commands = HashSet::new();
         for command in &self.commands {
             if !is_identifier(&command.id) || command.id.len() > 256 {
                 return Err(ManifestError::InvalidCommandId(command.id.clone()));
             }
             if !is_bounded_text(&command.title, 160) {
-                return Err(ManifestError::Syntax {
-                    line: 1,
-                    message: format!("command `{}` has an invalid title", command.id),
-                });
+                return invalid("command title is outside policy");
             }
             if command.kind != COMMAND_KIND_DOCUMENT_TRANSFORM {
-                return Err(ManifestError::Syntax {
-                    line: 1,
-                    message: format!("unsupported command kind `{}`", command.kind),
-                });
+                return invalid(&format!("unsupported command kind `{}`", command.kind));
             }
-            if !seen.insert(command.id.clone()) {
+            if !seen_commands.insert(command.id.clone()) {
                 return Err(ManifestError::DuplicateCommand(command.id.clone()));
             }
         }
-        if self.api == DOCUMENT_TRANSFORM_API && self.commands.is_empty() {
-            return Err(ManifestError::Syntax {
-                line: 1,
-                message: "a document-transform plugin must declare at least one command".into(),
-            });
+
+        if self.api == DOCUMENT_TRANSFORM_API {
+            if self.commands.is_empty() {
+                return invalid("a document-transform plugin must declare at least one command");
+            }
+            if !self.network_origins.is_empty()
+                || !self.secrets.is_empty()
+                || !self.tts_providers.is_empty()
+            {
+                return invalid("document-transform v0.1 cannot declare TTS capabilities");
+            }
+            return Ok(());
         }
-        if self.api == TTS_PROVIDER_API && !self.commands.is_empty() {
-            return Err(ManifestError::Syntax {
-                line: 1,
-                message: "a TTS provider plugin cannot declare document-transform commands".into(),
-            });
+
+        if !self.commands.is_empty() {
+            return invalid("a TTS provider plugin cannot declare document-transform commands");
+        }
+        if self.tts_providers.is_empty() {
+            return invalid("a TTS provider plugin must declare at least one provider");
+        }
+
+        let mut origin_map = HashMap::new();
+        for origin in &self.network_origins {
+            if !is_identifier(&origin.id)
+                || origin.id.len() > 128
+                || !is_safe_origin(&origin.origin)
+            {
+                return invalid(&format!("invalid TTS origin `{}`", origin.id));
+            }
+            if origin_map.insert(origin.id.as_str(), origin).is_some() {
+                return Err(ManifestError::DuplicateTtsId(origin.id.clone()));
+            }
+        }
+        let mut secret_ids = HashSet::new();
+        for secret in &self.secrets {
+            if !is_identifier(&secret.id)
+                || secret.id.len() > 128
+                || !is_bounded_text(&secret.label, 160)
+            {
+                return invalid(&format!("invalid TTS secret `{}`", secret.id));
+            }
+            if !secret_ids.insert(secret.id.as_str()) {
+                return Err(ManifestError::DuplicateTtsId(secret.id.clone()));
+            }
+        }
+        let mut provider_ids = HashSet::new();
+        for provider in &self.tts_providers {
+            if !is_identifier(&provider.id)
+                || provider.id.len() > 128
+                || !is_bounded_text(&provider.name, 160)
+                || provider.voices.is_empty()
+                || provider.voices.len() > MAX_TTS_CHOICES
+                || provider.models.is_empty()
+                || provider.models.len() > MAX_TTS_CHOICES
+                || provider
+                    .voices
+                    .iter()
+                    .chain(provider.models.iter())
+                    .any(|value| !is_bounded_text(value, 256))
+            {
+                return invalid(&format!("invalid TTS provider `{}`", provider.id));
+            }
+            if !provider_ids.insert(provider.id.as_str()) {
+                return Err(ManifestError::DuplicateTtsId(provider.id.clone()));
+            }
+            if !provider
+                .voices
+                .iter()
+                .any(|voice| voice == &provider.default_voice)
+            {
+                return invalid(&format!(
+                    "provider `{}` default voice is not declared",
+                    provider.id
+                ));
+            }
+            if !provider
+                .models
+                .iter()
+                .any(|model| model == &provider.default_model)
+            {
+                return invalid(&format!(
+                    "provider `{}` default model is not declared",
+                    provider.id
+                ));
+            }
+            match (&provider.origin_id, provider.requires_network) {
+                (Some(origin_id), true) if origin_map.contains_key(origin_id.as_str()) => {}
+                (Some(_), true) => {
+                    return invalid(&format!(
+                        "provider `{}` references an unknown origin",
+                        provider.id
+                    ));
+                }
+                (None, true) => {
+                    return invalid(&format!(
+                        "provider `{}` requires network but has no origin-id",
+                        provider.id
+                    ));
+                }
+                (Some(_), false) => {
+                    return invalid(&format!(
+                        "offline provider `{}` cannot declare an origin-id",
+                        provider.id
+                    ));
+                }
+                (None, false) => {}
+            }
+            if let Some(slot) = provider.secret_slot.as_deref()
+                && !secret_ids.contains(slot)
+            {
+                return invalid(&format!(
+                    "provider `{}` references an unknown secret slot",
+                    provider.id
+                ));
+            }
         }
         Ok(())
     }
+
+    pub fn origin(&self, id: &str) -> Option<&PluginNetworkOrigin> {
+        self.network_origins.iter().find(|origin| origin.id == id)
+    }
+
+    pub fn secret(&self, id: &str) -> Option<&PluginSecret> {
+        self.secrets.iter().find(|secret| secret.id == id)
+    }
+}
+
+fn finish_manifest_section(
+    line: usize,
+    section: SectionKind,
+    command: &mut Option<PluginCommandDraft>,
+    origin: &mut Option<PluginNetworkOriginDraft>,
+    secret: &mut Option<PluginSecretDraft>,
+    provider: &mut Option<PluginTtsProviderDraft>,
+    commands: &mut Vec<PluginCommand>,
+    origins: &mut Vec<PluginNetworkOrigin>,
+    secrets: &mut Vec<PluginSecret>,
+    providers: &mut Vec<PluginTtsProvider>,
+) -> Result<(), ManifestError> {
+    match section {
+        SectionKind::Root => {}
+        SectionKind::Command => {
+            if let Some(draft) = command.take() {
+                commands.push(draft.finish(line)?);
+            }
+        }
+        SectionKind::Origin => {
+            if let Some(draft) = origin.take() {
+                origins.push(draft.finish(line)?);
+            }
+        }
+        SectionKind::Secret => {
+            if let Some(draft) = secret.take() {
+                secrets.push(draft.finish(line)?);
+            }
+        }
+        SectionKind::Provider => {
+            if let Some(draft) = provider.take() {
+                providers.push(draft.finish(line)?);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -216,21 +497,106 @@ struct PluginCommandDraft {
 impl PluginCommandDraft {
     fn finish(self, line: usize) -> Result<PluginCommand, ManifestError> {
         Ok(PluginCommand {
-            id: self.id.ok_or_else(|| ManifestError::Syntax {
-                line,
-                message: "command is missing `id`".into(),
-            })?,
-            title: self.title.ok_or_else(|| ManifestError::Syntax {
-                line,
-                message: "command is missing `title`".into(),
-            })?,
-            kind: self.kind.ok_or_else(|| ManifestError::Syntax {
-                line,
-                message: "command is missing `kind`".into(),
-            })?,
+            id: required(self.id, line, "command id")?,
+            title: required(self.title, line, "command title")?,
+            kind: required(self.kind, line, "command kind")?,
             activity_rail: self.activity_rail.unwrap_or(false),
         })
     }
+}
+
+#[derive(Default)]
+struct PluginNetworkOriginDraft {
+    id: Option<String>,
+    origin: Option<String>,
+}
+
+impl PluginNetworkOriginDraft {
+    fn finish(self, line: usize) -> Result<PluginNetworkOrigin, ManifestError> {
+        Ok(PluginNetworkOrigin {
+            id: required(self.id, line, "origin id")?,
+            origin: required(self.origin, line, "origin")?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct PluginSecretDraft {
+    id: Option<String>,
+    label: Option<String>,
+    optional: Option<bool>,
+}
+
+impl PluginSecretDraft {
+    fn finish(self, line: usize) -> Result<PluginSecret, ManifestError> {
+        Ok(PluginSecret {
+            id: required(self.id, line, "secret id")?,
+            label: required(self.label, line, "secret label")?,
+            optional: self.optional.unwrap_or(false),
+        })
+    }
+}
+
+#[derive(Default)]
+struct PluginTtsProviderDraft {
+    id: Option<String>,
+    name: Option<String>,
+    default_voice: Option<String>,
+    voices: Option<Vec<String>>,
+    default_model: Option<String>,
+    models: Option<Vec<String>>,
+    requires_network: Option<bool>,
+    origin_id: Option<String>,
+    secret_slot: Option<String>,
+    supports_language: Option<bool>,
+    supports_speed: Option<bool>,
+    supports_style: Option<bool>,
+}
+
+impl PluginTtsProviderDraft {
+    fn finish(self, line: usize) -> Result<PluginTtsProvider, ManifestError> {
+        Ok(PluginTtsProvider {
+            id: required(self.id, line, "provider id")?,
+            name: required(self.name, line, "provider name")?,
+            default_voice: required(self.default_voice, line, "provider default-voice")?,
+            voices: self
+                .voices
+                .ok_or_else(|| syntax(line, "provider is missing `voices`"))?,
+            default_model: required(self.default_model, line, "provider default-model")?,
+            models: self
+                .models
+                .ok_or_else(|| syntax(line, "provider is missing `models`"))?,
+            requires_network: self.requires_network.unwrap_or(false),
+            origin_id: self.origin_id,
+            secret_slot: self.secret_slot,
+            supports_language: self.supports_language.unwrap_or(false),
+            supports_speed: self.supports_speed.unwrap_or(false),
+            supports_style: self.supports_style.unwrap_or(false),
+        })
+    }
+}
+
+fn required(
+    value: Option<String>,
+    line: usize,
+    label: &'static str,
+) -> Result<String, ManifestError> {
+    value.ok_or_else(|| syntax(line, &format!("missing {label}")))
+}
+
+fn syntax(line: usize, message: &str) -> ManifestError {
+    ManifestError::Syntax {
+        line,
+        message: message.to_owned(),
+    }
+}
+
+fn invalid<T>(message: &str) -> Result<T, ManifestError> {
+    Err(syntax(1, message))
+}
+
+fn unknown_field<T>(line: usize, section: &str, field: &str) -> Result<T, ManifestError> {
+    Err(syntax(line, &format!("unknown {section} field `{field}`")))
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -253,10 +619,7 @@ fn strip_comment(line: &str) -> &str {
 
 fn parse_string(value: &str, line: usize) -> Result<String, ManifestError> {
     if value.len() < 2 || !value.starts_with('"') || !value.ends_with('"') {
-        return Err(ManifestError::Syntax {
-            line,
-            message: "expected a quoted string".into(),
-        });
+        return Err(syntax(line, "expected a quoted string"));
     }
     let mut out = String::new();
     let mut chars = value[1..value.len() - 1].chars();
@@ -266,35 +629,62 @@ fn parse_string(value: &str, line: usize) -> Result<String, ManifestError> {
             continue;
         }
         let Some(escaped) = chars.next() else {
-            return Err(ManifestError::Syntax {
-                line,
-                message: "unterminated escape".into(),
-            });
+            return Err(syntax(line, "unterminated escape"));
         };
         out.push(match escaped {
             '\\' => '\\',
             '"' => '"',
             'n' => '\n',
             't' => '\t',
-            _ => {
-                return Err(ManifestError::Syntax {
-                    line,
-                    message: format!("unsupported escape `\\{escaped}`"),
-                });
-            }
+            _ => return Err(syntax(line, &format!("unsupported escape `\\{escaped}`"))),
         });
     }
     Ok(out)
+}
+
+fn parse_string_array(value: &str, line: usize) -> Result<Vec<String>, ManifestError> {
+    let value = value.trim();
+    if !value.starts_with('[') || !value.ends_with(']') {
+        return Err(syntax(line, "expected an array of quoted strings"));
+    }
+    let inner = value[1..value.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut values = Vec::new();
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                values.push(parse_string(inner[start..index].trim(), line)?);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted || escaped {
+        return Err(syntax(line, "unterminated quoted string in array"));
+    }
+    values.push(parse_string(inner[start..].trim(), line)?);
+    if values.len() > MAX_TTS_CHOICES {
+        return Err(ManifestError::TooManyTtsDeclarations);
+    }
+    Ok(values)
 }
 
 fn parse_bool(value: &str, line: usize) -> Result<bool, ManifestError> {
     match value {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => Err(ManifestError::Syntax {
-            line,
-            message: "expected `true` or `false`".into(),
-        }),
+        _ => Err(syntax(line, "expected `true` or `false`")),
     }
 }
 
@@ -320,12 +710,38 @@ fn is_identifier(value: &str) -> bool {
             .all(|byte| is_alnum(byte) || matches!(byte, b'.' | b'_' | b'-'))
 }
 
+fn is_safe_origin(value: &str) -> bool {
+    let Some((scheme, authority)) = value.split_once("://") else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+        || authority.chars().any(char::is_control)
+    {
+        return false;
+    }
+    match scheme {
+        "https" | "wss" => true,
+        "http" | "ws" => {
+            let host = authority
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once(']').map(|(host, _)| host))
+                .unwrap_or_else(|| authority.split(':').next().unwrap_or(authority));
+            matches!(host, "127.0.0.1" | "localhost" | "::1")
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_the_v01_manifest_and_rejects_unknown_fields() {
+    fn parses_document_transform_manifest_and_rejects_unknown_fields() {
         let manifest = PluginManifest::parse(
             br#"id = "example.clean"
 name = "Cleaner"
@@ -342,6 +758,7 @@ activity-rail = true
         .unwrap();
         assert_eq!(manifest.commands.len(), 1);
         assert!(manifest.commands[0].activity_rail);
+        assert!(manifest.tts_providers.is_empty());
 
         let invalid = br#"id = "example.clean"
 name = "Cleaner"
@@ -354,6 +771,29 @@ network = true
             PluginManifest::parse(invalid),
             Err(ManifestError::Syntax { .. })
         ));
+    }
+
+    #[test]
+    fn parses_tts_policy_and_rejects_cleartext_non_loopback_origin() {
+        let manifest =
+            PluginManifest::parse(include_bytes!("../../../../plugins/read-aloud/plugin.toml"))
+                .unwrap();
+        assert_eq!(manifest.api, TTS_PROVIDER_API);
+        assert_eq!(manifest.tts_providers.len(), 5);
+        assert_eq!(manifest.network_origins.len(), 4);
+        assert_eq!(manifest.secrets.len(), 3);
+        assert_eq!(manifest.tts_providers[1].origin_id.as_deref(), Some("edge"));
+
+        let unsafe_manifest = include_str!("../../../../plugins/read-aloud/plugin.toml")
+            .replace("http://127.0.0.1:8000", "http://example.com:8000");
+        assert!(PluginManifest::parse(unsafe_manifest.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn tts_provider_references_must_resolve() {
+        let source = include_str!("../../../../plugins/read-aloud/plugin.toml")
+            .replace("origin-id = \"gemini\"", "origin-id = \"missing\"");
+        assert!(PluginManifest::parse(source.as_bytes()).is_err());
     }
 
     #[test]

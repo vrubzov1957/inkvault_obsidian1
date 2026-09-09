@@ -20,3 +20,6 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0015: Opt-in multi-window vaults; ordinary switching stays in-window](0015-opt-in-multi-window-vaults.md)
 - [ADR-0016: P2A uses bounded per-plugin execution lanes](0016-p2a-per-plugin-execution-lanes.md)
 - [ADR-0017: Persistent search publishes immediate navigation candidates before FTS](0017-progressive-global-search-publication.md)
+- [ADR-0018: Host-owned Read Aloud and viewport paint batching](0018-host-owned-read-aloud-and-viewport-paint-batching.md)
+- [ADR-0019: Host-owned Read Aloud with bounded WASM providers](0019-read-aloud-wasm-provider-boundary.md)
+- [ADR-0020: Activate bounded TTS provider transport and host-owned Read Aloud UI](0020-bounded-tts-provider-transport-and-host-ui.md)

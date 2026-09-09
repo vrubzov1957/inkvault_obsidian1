@@ -35,7 +35,7 @@
 - `wit/tts-provider.wit`, `sdk/wit/tts-provider.wit`
 - `sdk/rust/inkvault-plugin-sdk/src/tts.rs`
 - `plugins/read-aloud/**`
-- `docs/adr/0018-read-aloud-wasm-provider-boundary.md`
+- `docs/adr/0019-read-aloud-wasm-provider-boundary.md`
 - `docs/architecture/inkvault-iteration-29-plugin-api-review.md`
 - `docs/architecture/inkvault-tts-read-aloud-plugin-supplement-v1.md`
 - Unicode search fixtures, `scripts/source-audit.sh`, `CHANGELOG.md`

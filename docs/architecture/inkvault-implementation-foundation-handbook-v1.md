@@ -3976,6 +3976,23 @@ These refinements preserve one filesystem/document/save authority, one lexical F
 
 ---
 
+## 35.9. Iteration 30 viewport paint and bounded Read Aloud amendment
+
+Iteration 30 activates the narrow TTS-provider boundary from ADR-0019 through ADR-0020 and narrows the remaining editor scroll cost using the measured Nexus-style viewport paint boundary. It does not activate the staged Automation ABI or a generic plugin network surface.
+
+- Virtualized editor rows remain owned by the existing GPUI `ListState`; no second scrolling or document-layout authority is introduced. For already-shaped, single-line, non-code rows without dynamic decorations, list items keep layout/hit-test placeholders while one viewport-level canvas paints cached text and physical line numbers. Wrapped/code/image/caret/selection/search/read-aloud rows stay on the existing rich path. The viewport scene is frame-local but retains vector capacity between scroll frames.
+- A TTS component uses the dedicated `tts-provider-plugin` WIT world. `plugin-runtime` generates one private bindgen module per public WIT world, and the manifest `api` selects the exact typed instantiation path. Future public worlds require their own bindings/validator or an explicit versioning ADR; unrelated worlds must not share an unqualified generated namespace.
+- TTS enablement is stronger than component compilation: the host calls the typed `providers()` export and cross-checks provider identities, defaults, model/voice catalogs, capability flags and network requirement against the manifest before the plugin is considered enabled.
+- TTS transport is service-scoped and host-owned. The guest may return only bounded local/HTTP/WebSocket plans referencing manifest-declared origins/secret slots. Remote cleartext is forbidden; HTTP/WS is allowed only for loopback. Redirects are not followed. This does not grant Automation or other plugins generic socket/process/filesystem authority.
+- TTS credentials are host-held in the platform credential facility and are never returned to the guest or persisted in ordinary settings. A provider/origin requires explicit first-use consent before note text is transmitted, and that consent is revocable.
+- Read Aloud launch/configuration/playback UI is host-rendered and independent from document-transform command contributions: Activity Rail entry, provider/voice/model/speed/follow sidebar, Community Plugins credential/consent controls and the floating playback controller. Highlight and follow become active on the worker's audible-start event, not while remote synthesis is still pending; paused audible speech retains its highlight. Manual editor/minimap/scrollbar scrolling disables follow.
+- Provider audio is ephemeral and playback remains host-owned. Document revision changes invalidate the speech generation and prevent late provider work from starting playback. The current bounded HTTP/WSS implementation intentionally avoids introducing a general Tokio runtime; physical cancellation of a blocked WSS helper is best-effort and must be re-evaluated only from measurements.
+- The staged P2A Automation definitions from §35.8 remain preview-only. The Host-Call Topology/lifecycle/cancellation evidence required by `inkvault-obsidian-api-compatibility-research-v2.md` still gates any public Automation host imports, and no SearchProvider plugin is introduced by this iteration.
+
+These refinements preserve one editor/source authority, one GPUI list scroll authority, host-owned safety/UI, explicit public WIT profiles and the existing Search/Automation gates. Target-host Rust checks, packaged credential/audio smokes and scroll profiling remain release evidence rather than assumptions from source inspection.
+
+---
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`

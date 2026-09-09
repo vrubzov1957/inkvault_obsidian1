@@ -1,0 +1,85 @@
+name: Manual packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+            binary: target/release/inkvault
+          - os: windows-2025
+            platform: windows
+            binary: target/release/inkvault.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang pkg-config \
+            libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev libvulkan-dev libasound2-dev
+      - name: Install Rust 1.98.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+      - name: Validate locked dependency graph
+        shell: bash
+        run: cargo metadata --format-version 1 --locked > /dev/null
+      - name: Build release binary
+        shell: bash
+        run: cargo build -p inkvault-app --release --locked
+      - name: Create portable archive
+        shell: bash
+        run: python3 scripts/package_portable.py --platform "${{ matrix.platform }}" --binary "${{ matrix.binary }}"
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: InkVault-${{ matrix.platform }}-portable
+          path: |
+            target/packages/InkVault-*
+
+  macos:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust 1.98.0
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+      - name: Validate locked dependency graph
+        run: cargo metadata --format-version 1 --locked > /dev/null
+      - name: Install Cargo Packager
+        run: cargo install cargo-packager --version 0.11.8 --locked
+      - name: Build macOS app and DMG
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+        run: cargo packager --config packager.json --release
+      - name: Create portable macOS archive and checksums
+        shell: bash
+        run: |
+          APP_PATH="$(find target/packages -maxdepth 2 -name '*.app' -print -quit)"
+          test -n "$APP_PATH"
+          python3 scripts/package_portable.py --platform macos --app "$APP_PATH"
+          for dmg in target/packages/*.dmg; do
+            test -f "$dmg" || continue
+            shasum -a 256 "$dmg" > "$dmg.sha256"
+          done
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: InkVault-macos-packages
+          path: |
+            target/packages/InkVault-*.zip
+            target/packages/InkVault-*.zip.sha256
+            target/packages/*.dmg
+            target/packages/*.dmg.sha256
