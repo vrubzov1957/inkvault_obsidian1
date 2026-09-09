@@ -22,7 +22,8 @@ use crate::{
         PluginCatalog, PluginRunRequest, PluginRunResult, PluginStore, PluginWorker,
         TransformInvocation, TransformPlan,
         read_aloud::{
-            PlaybackStatus, ReadAloudState, ReadAloudWorker, SpeakRequest, SpeechBackend,
+            PlaybackStatus, READ_ALOUD_PREFETCH_AHEAD, ReadAloudState, ReadAloudWorker,
+            SpeakRequest, SpeechBackend,
         },
         tts_host::{self, PluginTtsBackend},
     },
@@ -133,6 +134,9 @@ const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
 const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
 const TREE_DRAG_THRESHOLD_PX: f32 = 5.0;
+const ACTIVITY_RAIL_DRAG_THRESHOLD_PX: f32 = 5.0;
+const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER: [&str; 4] =
+    ["search", "read-aloud", "new-note", "open-vault"];
 const EDITOR_TOOLBAR_HORIZONTAL_PADDING: f32 = 12.0;
 const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
 const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
@@ -162,6 +166,74 @@ const SCROLL_TO_TOP_FRAMES: u8 = 9;
 const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
 const BASE_REM_SIZE: f32 = 16.0;
 const UI_ZOOM_STEP: f32 = 0.10;
+
+fn activity_rail_plugin_key(plugin_id: &str, command_id: &str) -> String {
+    format!("{plugin_id}::{command_id}")
+}
+
+fn ordered_visible_activity_rail_keys(visible: Vec<String>, preferred: &[String]) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(visible.len());
+    for key in preferred {
+        if visible.contains(key) && !ordered.contains(key) {
+            ordered.push(key.clone());
+        }
+    }
+    for key in visible {
+        if !ordered.contains(&key) {
+            ordered.push(key);
+        }
+    }
+    ordered
+}
+
+fn reordered_activity_rail_preference(
+    visible: Vec<String>,
+    preferred: &[String],
+    source: &str,
+    target: &str,
+) -> Vec<String> {
+    let visible_order = ordered_visible_activity_rail_keys(visible.clone(), preferred);
+    let Some(source_index) = visible_order.iter().position(|key| key == source) else {
+        return preferred.to_vec();
+    };
+    let Some(target_index) = visible_order.iter().position(|key| key == target) else {
+        return preferred.to_vec();
+    };
+    if source_index == target_index {
+        return preferred.to_vec();
+    }
+    let moving_down = source_index < target_index;
+
+    // Reorder inside the complete persisted sequence, not a visible-only copy. Disabled plugin
+    // contributions therefore retain their relative slot and reappear where the user left them
+    // instead of being silently pushed to the end when another visible item is moved.
+    let mut complete = Vec::with_capacity(preferred.len().saturating_add(visible.len()));
+    for key in preferred {
+        if !complete.contains(key) {
+            complete.push(key.clone());
+        }
+    }
+    for key in visible {
+        if !complete.contains(&key) {
+            complete.push(key);
+        }
+    }
+
+    let Some(source_full_index) = complete.iter().position(|key| key == source) else {
+        return preferred.to_vec();
+    };
+    let value = complete.remove(source_full_index);
+    let Some(target_full_index) = complete.iter().position(|key| key == target) else {
+        return preferred.to_vec();
+    };
+    let insert_index = if moving_down {
+        target_full_index.saturating_add(1)
+    } else {
+        target_full_index
+    };
+    complete.insert(insert_index.min(complete.len()), value);
+    complete
+}
 
 fn minimap_wheel_scroll_distance(delta_y: f32) -> f32 {
     -delta_y * MINIMAP_WHEEL_SCROLL_MULTIPLIER
@@ -3336,6 +3408,25 @@ struct TreeDragState {
     dragging: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivityRailSection {
+    System,
+    Community,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActivityRailItem {
+    section: ActivityRailSection,
+    key: String,
+}
+
+#[derive(Clone, Debug)]
+struct ActivityRailDragState {
+    item: ActivityRailItem,
+    origin: Point<Pixels>,
+    dragging: bool,
+}
+
 #[derive(Clone, Debug)]
 enum FileOperationKind {
     Rename {
@@ -3994,6 +4085,7 @@ pub struct WorkspaceWindow {
     tree_expanded_epoch: u64,
     tree_manual_epoch: u64,
     tree_drag: Option<TreeDragState>,
+    activity_rail_drag: Option<ActivityRailDragState>,
     editor_surface: Entity<EditorSurface>,
     editor_list: ListState,
     editor_list_document: Option<DocumentId>,
@@ -4183,11 +4275,7 @@ impl WorkspaceWindow {
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
             plugin_catalog,
             plugin_worker,
-            read_aloud: {
-                let mut read_aloud = ReadAloudState::default();
-                read_aloud.follow = read_aloud_follow;
-                read_aloud
-            },
+            read_aloud: ReadAloudState::with_follow(read_aloud_follow),
             read_aloud_worker,
             read_aloud_backend: SpeechBackend::System,
             read_aloud_panel_open: false,
@@ -4222,6 +4310,7 @@ impl WorkspaceWindow {
             tree_expanded_epoch: 0,
             tree_manual_epoch: 0,
             tree_drag: None,
+            activity_rail_drag: None,
             editor_surface,
             editor_list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
             editor_list_document: None,
@@ -4367,8 +4456,11 @@ impl WorkspaceWindow {
                 if self.read_aloud.follow {
                     self.ensure_current_read_aloud_visible();
                 }
-            } else if let Some((generation, segment)) = self.read_aloud.completed(&event) {
-                self.dispatch_read_aloud(generation, segment);
+                // The current segment is now audible. Extend only the following window so
+                // synthesis overlaps playback without re-queueing/relabeling the audible segment.
+                self.prefetch_read_aloud_following(self.read_aloud.generation);
+            } else {
+                let _ = self.read_aloud.completed(&event);
             }
             changed = true;
         }
@@ -4636,14 +4728,33 @@ impl WorkspaceWindow {
         true
     }
 
+    fn read_aloud_status_label(&self) -> String {
+        match self.read_aloud.status {
+            PlaybackStatus::Idle => "Ready".into(),
+            PlaybackStatus::Preparing => match &self.read_aloud_backend {
+                SpeechBackend::Plugin(backend) => {
+                    format!(
+                        "TTS request in progress · waiting for {} synthesis…",
+                        backend.display_name()
+                    )
+                }
+                SpeechBackend::System => "Starting system voice…".into(),
+            },
+            PlaybackStatus::Playing => "Playing".into(),
+            PlaybackStatus::Paused => "Paused".into(),
+            PlaybackStatus::Error => "Error".into(),
+            PlaybackStatus::Finished => "Finished".into(),
+        }
+    }
+
     fn start_read_aloud_plan(
         &mut self,
         plan: inkvault_core::speech::SpeechPlan,
         backend: SpeechBackend,
     ) -> bool {
         self.read_aloud_backend = backend;
-        if let Some((generation, segment)) = self.read_aloud.start(plan) {
-            self.dispatch_read_aloud(generation, segment);
+        if let Some((generation, _)) = self.read_aloud.start(plan) {
+            self.queue_read_aloud_window(generation);
             true
         } else {
             false
@@ -4691,9 +4802,46 @@ impl WorkspaceWindow {
         self.editor.pending_scroll_source_line = Some(line);
     }
 
-    fn dispatch_read_aloud(
+    fn queue_read_aloud_window(&mut self, generation: u64) {
+        let current = self.read_aloud.index;
+        let Some(segment) = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.segments.get(current))
+            .cloned()
+        else {
+            return;
+        };
+        self.dispatch_read_aloud_segment(generation, current, segment);
+        self.prefetch_read_aloud_following(generation);
+    }
+
+    fn prefetch_read_aloud_following(&mut self, generation: u64) {
+        let Some(plan) = self.read_aloud.plan.as_ref() else {
+            return;
+        };
+        let start = self.read_aloud.index.saturating_add(1);
+        let end = start
+            .saturating_add(READ_ALOUD_PREFETCH_AHEAD)
+            .min(plan.segments.len());
+        let segments = (start..end)
+            .filter_map(|index| {
+                plan.segments
+                    .get(index)
+                    .cloned()
+                    .map(|segment| (index, segment))
+            })
+            .collect::<Vec<_>>();
+        for (index, segment) in segments {
+            self.dispatch_read_aloud_segment(generation, index, segment);
+        }
+    }
+
+    fn dispatch_read_aloud_segment(
         &mut self,
         generation: u64,
+        segment_index: usize,
         segment: inkvault_core::speech::SpeechSegment,
     ) {
         let Some((plan_document_id, plan_revision)) = self
@@ -4723,7 +4871,7 @@ impl WorkspaceWindow {
             generation,
             document_id: plan_document_id,
             revision: plan_revision,
-            segment_index: self.read_aloud.index,
+            segment_index,
             text: segment.text,
             backend: self.read_aloud_backend.clone(),
             voice,
@@ -4732,10 +4880,15 @@ impl WorkspaceWindow {
             style: self.app.settings.read_aloud.style.clone(),
         };
         if self.read_aloud_worker.speak(request) {
-            // Stay Preparing until the worker reports that audio actually started. This keeps
-            // highlight/follow synchronized with audible playback rather than synthesis latency.
-            self.read_aloud.status = PlaybackStatus::Preparing;
-        } else {
+            if segment_index == self.read_aloud.index
+                && !self.read_aloud.is_audible()
+                && self.read_aloud.status != PlaybackStatus::Paused
+            {
+                // Stay Preparing until the worker reports that audio actually started. Future
+                // segments are queued for bounded synthesis without changing current playback UI.
+                self.read_aloud.status = PlaybackStatus::Preparing;
+            }
+        } else if segment_index == self.read_aloud.index {
             self.read_aloud.status = PlaybackStatus::Error;
             self.read_aloud.error = Some("speech worker queue is busy".into());
         }
@@ -4743,7 +4896,7 @@ impl WorkspaceWindow {
 
     fn toggle_read_aloud(&mut self, cx: &mut Context<Self>) {
         match self.read_aloud.status {
-            PlaybackStatus::Playing => {
+            PlaybackStatus::Preparing | PlaybackStatus::Playing => {
                 if self.read_aloud.pause() {
                     self.read_aloud_worker.pause();
                 }
@@ -4787,7 +4940,9 @@ impl WorkspaceWindow {
                         plan,
                     });
                     self.open_read_aloud_panel(cx);
-                    self.show_notice("Read Aloud needs permission to send the current speech segments to the selected provider");
+                    self.show_notice(
+                        "Read Aloud needs permission to send the current speech segments to the selected provider",
+                    );
                     return;
                 }
                 if !self.start_read_aloud_plan(plan, backend) {
@@ -4805,8 +4960,8 @@ impl WorkspaceWindow {
         } else {
             self.read_aloud.move_sentence(delta)
         };
-        if let Some((generation, segment)) = next {
-            self.dispatch_read_aloud(generation, segment);
+        if let Some((generation, _)) = next {
+            self.queue_read_aloud_window(generation);
         }
         cx.notify();
     }
@@ -13092,12 +13247,128 @@ impl WorkspaceWindow {
         Some(row)
     }
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let plugin_rail_commands = self
+    fn ordered_activity_rail_system_keys(&self) -> Vec<String> {
+        ordered_visible_activity_rail_keys(
+            ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect(),
+            &self.app.settings.activity_rail_system_order,
+        )
+    }
+
+    fn ordered_activity_rail_plugin_commands(&self) -> Vec<(String, String, String)> {
+        let visible = self
             .plugin_catalog
             .rail_commands()
-            .map(|(plugin, command)| (plugin.manifest.id.clone(), command.id.clone()))
+            .map(|(plugin, command)| {
+                let plugin_id = plugin.manifest.id.clone();
+                let command_id = command.id.clone();
+                (
+                    activity_rail_plugin_key(&plugin_id, &command_id),
+                    plugin_id,
+                    command_id,
+                )
+            })
             .collect::<Vec<_>>();
+        let ordered_keys = ordered_visible_activity_rail_keys(
+            visible.iter().map(|(key, _, _)| key.clone()).collect(),
+            &self.app.settings.activity_rail_plugin_order,
+        );
+        let mut by_key = visible
+            .into_iter()
+            .map(|entry| (entry.0.clone(), entry))
+            .collect::<HashMap<_, _>>();
+        ordered_keys
+            .into_iter()
+            .filter_map(|key| by_key.remove(&key))
+            .collect()
+    }
+
+    fn begin_activity_rail_drag(&mut self, item: ActivityRailItem, origin: Point<Pixels>) {
+        self.activity_rail_drag = Some(ActivityRailDragState {
+            item,
+            origin,
+            dragging: false,
+        });
+    }
+
+    fn update_activity_rail_drag(&mut self, event: &MouseMoveEvent) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(drag) = self.activity_rail_drag.as_mut() else {
+            return;
+        };
+        if drag.dragging {
+            return;
+        }
+        let dx = f32::from(event.position.x) - f32::from(drag.origin.x);
+        let dy = f32::from(event.position.y) - f32::from(drag.origin.y);
+        if dx.mul_add(dx, dy * dy).sqrt() >= ACTIVITY_RAIL_DRAG_THRESHOLD_PX {
+            drag.dragging = true;
+        }
+    }
+
+    /// Finish a rail pointer gesture over `target`. Returns true only for an ordinary click on
+    /// the same item; drag gestures are consumed so releasing after a reorder never launches the
+    /// dragged action.
+    fn finish_activity_rail_gesture(
+        &mut self,
+        target: &ActivityRailItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(drag) = self.activity_rail_drag.take() else {
+            return false;
+        };
+        if drag.item == *target {
+            return !drag.dragging;
+        }
+        if !drag.dragging {
+            return false;
+        }
+        if drag.item.section != target.section {
+            self.show_notice("System and Community Plugin rail sections stay separate");
+            cx.notify();
+            return false;
+        }
+        self.reorder_activity_rail_item(&drag.item, target);
+        self.persist_app_settings();
+        cx.notify();
+        false
+    }
+
+    fn reorder_activity_rail_item(&mut self, source: &ActivityRailItem, target: &ActivityRailItem) {
+        let visible = match source.section {
+            ActivityRailSection::System => ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER
+                .iter()
+                .map(|key| (*key).to_owned())
+                .collect::<Vec<_>>(),
+            ActivityRailSection::Community => self
+                .plugin_catalog
+                .rail_commands()
+                .map(|(plugin, command)| activity_rail_plugin_key(&plugin.manifest.id, &command.id))
+                .collect::<Vec<_>>(),
+        };
+        let preferred = match source.section {
+            ActivityRailSection::System => self.app.settings.activity_rail_system_order.clone(),
+            ActivityRailSection::Community => self.app.settings.activity_rail_plugin_order.clone(),
+        };
+        let reordered =
+            reordered_activity_rail_preference(visible, &preferred, &source.key, &target.key);
+        match source.section {
+            ActivityRailSection::System => {
+                self.app.settings.activity_rail_system_order = reordered;
+            }
+            ActivityRailSection::Community => {
+                self.app.settings.activity_rail_plugin_order = reordered;
+            }
+        }
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let system_rail_keys = self.ordered_activity_rail_system_keys();
+        let plugin_rail_commands = self.ordered_activity_rail_plugin_commands();
         let mut rail = div()
             .w(rems(RAIL_WIDTH / 16.0))
             .h_full()
@@ -13109,12 +13380,24 @@ impl WorkspaceWindow {
             .flex_col()
             .items_center()
             .pt_2()
-            .gap_2()
-            .child(self.rail_search_button(cx))
-            .child(self.rail_read_aloud_button(cx))
-            .child(self.rail_new_note_button(cx))
-            .child(self.rail_open_vault_button(cx));
-        for (plugin_id, command_id) in plugin_rail_commands {
+            .gap_2();
+        for key in system_rail_keys {
+            rail = match key.as_str() {
+                "search" => rail.child(self.rail_search_button(cx)),
+                "read-aloud" => rail.child(self.rail_read_aloud_button(cx)),
+                "new-note" => rail.child(self.rail_new_note_button(cx)),
+                "open-vault" => rail.child(self.rail_open_vault_button(cx)),
+                _ => rail,
+            };
+        }
+        rail = rail.child(
+            div()
+                .w(rems(22.0 / 16.0))
+                .h(px(1.0))
+                .flex_none()
+                .bg(BORDER.with_alpha(0.35)),
+        );
+        for (_, plugin_id, command_id) in plugin_rail_commands {
             rail = rail.child(self.rail_plugin_button(plugin_id, command_id, cx));
         }
 
@@ -13286,6 +13569,12 @@ impl WorkspaceWindow {
     }
 
     fn rail_search_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let item = ActivityRailItem {
+            section: ActivityRailSection::System,
+            key: "search".into(),
+        };
+        let down_item = item.clone();
+        let up_item = item;
         div()
             .id("rail-search")
             .size(rems(32.0 / 16.0))
@@ -13297,11 +13586,30 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(|this, _, window, cx| this.activate_global_search(window, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                    this.begin_activity_rail_drag(down_item.clone(), event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if this.finish_activity_rail_gesture(&up_item, cx) {
+                        this.activate_global_search(window, cx);
+                    }
+                }),
+            )
             .child(icons::icon(icons::SEARCH, 17.0, ICON_MUTED))
     }
 
     fn rail_read_aloud_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let item = ActivityRailItem {
+            section: ActivityRailSection::System,
+            key: "read-aloud".into(),
+        };
+        let down_item = item.clone();
+        let up_item = item;
         div()
             .id("rail-read-aloud")
             .size(rems(32.0 / 16.0))
@@ -13317,7 +13625,20 @@ impl WorkspaceWindow {
             })
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(|this, _, _, cx| this.open_read_aloud_panel(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                    this.begin_activity_rail_drag(down_item.clone(), event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.finish_activity_rail_gesture(&up_item, cx) {
+                        this.open_read_aloud_panel(cx);
+                    }
+                }),
+            )
             .child(icons::icon(
                 icons::BOOK_OPEN,
                 17.0,
@@ -13356,10 +13677,7 @@ impl WorkspaceWindow {
         } else {
             self.app.settings.read_aloud.model.clone()
         };
-        let active = !matches!(
-            self.read_aloud.status,
-            PlaybackStatus::Idle | PlaybackStatus::Finished
-        );
+        let runtime_status = self.read_aloud_status_label();
         let control = |id: &'static str, label: String| {
             div()
                 .id(id)
@@ -13411,16 +13729,32 @@ impl WorkspaceWindow {
             .and_then(|backend| backend.origin.as_ref())
             .map(|origin| origin.origin.clone())
             .unwrap_or_else(|| "No remote origin".into());
-        let mut settings = div().px_3().py_3().flex().flex_col().gap_4().child(
-            setting(
-                "SOURCE",
-                "Click to cycle System and enabled TTS providers.".into(),
-                backend_name,
-            )
-            .id("read-aloud-provider-setting")
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.cycle_read_aloud_provider(cx))),
-        );
+        let mut settings = div()
+            .px_3()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(setting(
+                "STATUS",
+                concat!(
+                    "Provider synthesis runs off the UI thread; up to two following segments are ",
+                    "prefetched so playback can continue without waiting for the previous sentence ",
+                    "to finish."
+                )
+                .into(),
+                runtime_status,
+            ))
+            .child(
+                setting(
+                    "SOURCE",
+                    "Click to cycle System and enabled TTS providers.".into(),
+                    backend_name,
+                )
+                .id("read-aloud-provider-setting")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.cycle_read_aloud_provider(cx))),
+            );
         if plugin_backend.is_some() {
             settings = settings
                 .child(
@@ -13445,7 +13779,9 @@ impl WorkspaceWindow {
                 )
                 .child(setting(
                     "NETWORK",
-                    "The host enforces the plugin manifest origin; consent is requested before first transmission.".into(),
+                    "The host enforces the plugin manifest origin; consent is requested before first \
+                     transmission."
+                        .into(),
                     provider_origin,
                 ));
         }
@@ -13552,7 +13888,10 @@ impl WorkspaceWindow {
                             "read-aloud-sidebar-toggle",
                             if self.read_aloud.status == PlaybackStatus::Paused {
                                 "Resume".into()
-                            } else if active {
+                            } else if matches!(
+                                self.read_aloud.status,
+                                PlaybackStatus::Preparing | PlaybackStatus::Playing
+                            ) {
                                 "Pause".into()
                             } else {
                                 "Start".into()
@@ -13568,6 +13907,12 @@ impl WorkspaceWindow {
     }
 
     fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let item = ActivityRailItem {
+            section: ActivityRailSection::System,
+            key: "open-vault".into(),
+        };
+        let down_item = item.clone();
+        let up_item = item;
         div()
             .id("rail-open-vault")
             .size(rems(32.0 / 16.0))
@@ -13579,7 +13924,20 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                    this.begin_activity_rail_drag(down_item.clone(), event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.finish_activity_rail_gesture(&up_item, cx) {
+                        this.show_file_tree(cx);
+                    }
+                }),
+            )
             .child(icons::icon(icons::FOLDER, 17.0, ICON_MUTED))
     }
 
@@ -13590,6 +13948,14 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let element_id = SharedString::from(format!("rail-plugin-{plugin_id}-{command_id}"));
+        let item = ActivityRailItem {
+            section: ActivityRailSection::Community,
+            key: activity_rail_plugin_key(&plugin_id, &command_id),
+        };
+        let down_item = item.clone();
+        let up_item = item;
+        let run_plugin_id = plugin_id.clone();
+        let run_command_id = command_id.clone();
         div()
             .id(element_id)
             .size(rems(32.0 / 16.0))
@@ -13601,13 +13967,34 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_plugin_command_picker_or_run(plugin_id.clone(), command_id.clone(), cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                    this.begin_activity_rail_drag(down_item.clone(), event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.finish_activity_rail_gesture(&up_item, cx) {
+                        this.open_plugin_command_picker_or_run(
+                            run_plugin_id.clone(),
+                            run_command_id.clone(),
+                            cx,
+                        );
+                    }
+                }),
+            )
             .child(icons::icon(icons::PLAY, 17.0, ICON_MUTED))
     }
 
     fn rail_new_note_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let item = ActivityRailItem {
+            section: ActivityRailSection::System,
+            key: "new-note".into(),
+        };
+        let down_item = item.clone();
+        let up_item = item;
         div()
             .id("rail-new-note")
             .size(rems(32.0 / 16.0))
@@ -13619,11 +14006,22 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.spawn_create(false);
-                this.show_notice("Creating note…");
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                    this.begin_activity_rail_drag(down_item.clone(), event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.finish_activity_rail_gesture(&up_item, cx) {
+                        this.spawn_create(false);
+                        this.show_notice("Creating note…");
+                        cx.notify();
+                    }
+                }),
+            )
             .child(icons::icon(icons::EDIT, 17.0, ICON_MUTED))
     }
 
@@ -15426,18 +15824,18 @@ impl WorkspaceWindow {
         ) {
             return div();
         }
-        let status = match self.read_aloud.status {
-            PlaybackStatus::Preparing => "Preparing",
-            PlaybackStatus::Playing => "Playing",
-            PlaybackStatus::Paused => "Paused",
-            PlaybackStatus::Error => "Error",
-            PlaybackStatus::Idle | PlaybackStatus::Finished => "Finished",
+        let status = self.read_aloud_status_label();
+        let text = if self.read_aloud.status == PlaybackStatus::Error {
+            self.read_aloud
+                .error
+                .clone()
+                .unwrap_or_else(|| "Read Aloud failed".into())
+        } else {
+            self.read_aloud
+                .current()
+                .map(|segment| segment.text.clone())
+                .unwrap_or_default()
         };
-        let text = self
-            .read_aloud
-            .current()
-            .map(|segment| segment.text.clone())
-            .unwrap_or_else(|| self.read_aloud.error.clone().unwrap_or_default());
         let count = self
             .read_aloud
             .plan
@@ -15494,8 +15892,8 @@ impl WorkspaceWindow {
                                     .text_size(ui_text_px(&self.app.settings, 10.0))
                                     .text_color(TEXT_MUTED)
                                     .child(format!(
-                                        "{status} · {} · {index}/{count}",
-                                        self.read_aloud_backend.display_name()
+                                        "{status} · {index}/{count} · {}",
+                                        self.read_aloud_backend.display_name(),
                                     ))
                                     .child(if self.read_aloud.follow {
                                         "Follow on"
@@ -15528,6 +15926,8 @@ impl WorkspaceWindow {
                                     "read-aloud-toggle",
                                     if self.read_aloud.status == PlaybackStatus::Paused {
                                         "▶"
+                                    } else if self.read_aloud.status == PlaybackStatus::Error {
+                                        "↻"
                                     } else {
                                         "Ⅱ"
                                     },
@@ -19827,6 +20227,7 @@ impl Render for WorkspaceWindow {
                 this.update_sidebar_resize(event, cx);
                 this.update_minimap_drag(event, cx);
                 this.update_tree_drag(event);
+                this.update_activity_rail_drag(event);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -19838,6 +20239,7 @@ impl Render for WorkspaceWindow {
                     // drag candidate alive into the next pointer gesture. Row mouse-up handlers
                     // consume successful sibling drops before this bubbled root handler runs.
                     this.tree_drag = None;
+                    this.activity_rail_drag = None;
                 }),
             )
             .on_mouse_up_out(
@@ -19847,6 +20249,7 @@ impl Render for WorkspaceWindow {
                     this.end_sidebar_resize(cx);
                     this.end_minimap_drag(cx);
                     this.tree_drag = None;
+                    this.activity_rail_drag = None;
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
@@ -21429,6 +21832,64 @@ mod tests {
             selected_character_count(source, Some((SourceOffset(start), SourceOffset(start)))),
             None
         );
+    }
+
+    #[test]
+    fn activity_rail_order_keeps_sections_local_and_new_items_stable() {
+        let visible = vec![
+            "plugin-a::one".to_owned(),
+            "plugin-b::one".to_owned(),
+            "plugin-c::one".to_owned(),
+            "plugin-d::one".to_owned(),
+        ];
+        let reordered = reordered_activity_rail_preference(
+            visible.clone(),
+            &[],
+            "plugin-b::one",
+            "plugin-c::one",
+        );
+        assert_eq!(
+            reordered,
+            vec![
+                "plugin-a::one",
+                "plugin-c::one",
+                "plugin-b::one",
+                "plugin-d::one",
+            ]
+        );
+        assert_eq!(
+            ordered_visible_activity_rail_keys(visible, &reordered),
+            reordered
+        );
+    }
+
+    #[test]
+    fn activity_rail_order_retains_hidden_plugin_position_during_visible_reorder() {
+        let visible = vec!["plugin-a::one".to_owned(), "plugin-b::one".to_owned()];
+        let preferred = vec![
+            "disabled::command".to_owned(),
+            "plugin-b::one".to_owned(),
+            "plugin-a::one".to_owned(),
+        ];
+        let reordered = reordered_activity_rail_preference(
+            visible,
+            &preferred,
+            "plugin-b::one",
+            "plugin-a::one",
+        );
+        assert_eq!(
+            reordered,
+            vec!["disabled::command", "plugin-a::one", "plugin-b::one",]
+        );
+        let reenabled = ordered_visible_activity_rail_keys(
+            vec![
+                "plugin-a::one".to_owned(),
+                "plugin-b::one".to_owned(),
+                "disabled::command".to_owned(),
+            ],
+            &reordered,
+        );
+        assert_eq!(reenabled, reordered);
     }
 
     #[test]

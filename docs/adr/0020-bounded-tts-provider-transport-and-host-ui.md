@@ -43,6 +43,10 @@ profiles collision-prone.
 - Audio playback remains host-owned. Provider audio is ephemeral; the host does not create a
   persistent TTS cache. The worker reports an explicit audible-start event, and highlight/follow
   publication begins from that event rather than from request dispatch/synthesis start.
+- Speech synthesis is a bounded ordered pipeline: at most two provider syntheses are in flight and
+  the host keeps the next two sentence segments queued ahead of the audible segment. Playback still
+  advances strictly by segment index; prefetched failures are published only when that segment
+  becomes current, and Stop/new-generation controls invalidate all queued/prepared old work.
 
 ## Transport implementation note
 

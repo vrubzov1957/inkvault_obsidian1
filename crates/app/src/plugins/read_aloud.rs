@@ -4,12 +4,18 @@ use inkvault_core::{
     speech::{SpeechPlan, SpeechSegment},
 };
 use std::{
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     thread,
     time::Duration,
 };
+
+pub const READ_ALOUD_PREFETCH_AHEAD: usize = 2;
+const MAX_SYNTHESIS_IN_FLIGHT: usize = 2;
+const WORKER_QUEUE_CAPACITY: usize = 16;
+const WORKER_RESULT_CAPACITY: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackStatus {
@@ -74,7 +80,7 @@ pub struct SpeakEvent {
 }
 
 enum WorkerRequest {
-    Speak(SpeakRequest),
+    Queue(SpeakRequest),
     Pause,
     Resume,
     Stop,
@@ -89,7 +95,27 @@ struct PlayingChild {
 struct PendingSynthesis {
     request: SpeakRequest,
     receiver: Receiver<Result<inkvault_plugin_runtime::TtsSynthesisOutput, String>>,
+}
+
+enum PreparedPayload {
+    System,
+    Plugin(inkvault_plugin_runtime::TtsSynthesisOutput),
+}
+
+struct PreparedSpeech {
+    request: SpeakRequest,
+    payload: Result<PreparedPayload, String>,
+}
+
+#[derive(Default)]
+struct WorkerState {
+    generation: Option<u64>,
+    next_segment: Option<usize>,
     paused: bool,
+    waiting: VecDeque<SpeakRequest>,
+    synthesis: Vec<PendingSynthesis>,
+    prepared: BTreeMap<usize, PreparedSpeech>,
+    playing: Option<PlayingChild>,
 }
 
 pub struct ReadAloudWorker {
@@ -99,8 +125,8 @@ pub struct ReadAloudWorker {
 
 impl ReadAloudWorker {
     pub fn spawn() -> Self {
-        let (tx, rx) = mpsc::sync_channel(4);
-        let (result_tx, result_rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
+        let (result_tx, result_rx) = mpsc::sync_channel(WORKER_RESULT_CAPACITY);
         thread::Builder::new()
             .name("inkvault-read-aloud".into())
             .spawn(move || worker(rx, result_tx))
@@ -113,7 +139,7 @@ impl ReadAloudWorker {
 
     pub fn speak(&self, request: SpeakRequest) -> bool {
         self.requests
-            .try_send(WorkerRequest::Speak(request))
+            .try_send(WorkerRequest::Queue(request))
             .is_ok()
     }
 
@@ -142,13 +168,25 @@ pub struct ReadAloudState {
 }
 
 impl ReadAloudState {
+    #[must_use]
+    pub fn with_follow(follow: bool) -> Self {
+        Self {
+            follow,
+            ..Self::default()
+        }
+    }
+
     pub fn start(&mut self, plan: SpeechPlan) -> Option<(u64, SpeechSegment)> {
+        // Validate the requested start point before mutating the live session. This keeps a failed
+        // restart (for example an empty selection/projection) from leaving the previous plan in a
+        // misleading `Preparing` state.
+        let index = plan.start_index;
+        let segment = plan.segments.get(index)?.clone();
         self.generation = self.generation.wrapping_add(1).max(1);
-        self.index = plan.start_index;
+        self.index = index;
         self.status = PlaybackStatus::Preparing;
         self.audible = false;
         self.error = None;
-        let segment = plan.segments.get(self.index)?.clone();
         self.plan = Some(plan);
         Some((self.generation, segment))
     }
@@ -223,6 +261,7 @@ impl ReadAloudState {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.status = PlaybackStatus::Preparing;
         self.audible = false;
+        self.error = None;
         Some((self.generation, self.current()?.clone()))
     }
 
@@ -242,39 +281,44 @@ impl ReadAloudState {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.status = PlaybackStatus::Preparing;
         self.audible = false;
+        self.error = None;
         Some((self.generation, self.current()?.clone()))
     }
 
-    pub fn completed(&mut self, event: &SpeakEvent) -> Option<(u64, SpeechSegment)> {
-        let plan = self.plan.as_ref()?;
+    /// Apply a terminal event for the current segment. Automatic completion advances the logical
+    /// segment immediately; the worker may already have the next segment synthesized and can emit
+    /// its `Started` event in the same event-pump tick.
+    pub fn completed(&mut self, event: &SpeakEvent) -> bool {
+        let Some(plan) = self.plan.as_ref() else {
+            return false;
+        };
         if event.generation != self.generation
             || event.document_id != plan.document_id
             || event.revision != plan.revision
             || event.segment_index != self.index
         {
-            return None;
+            return false;
         }
         let SpeakEventKind::Finished(outcome) = &event.kind else {
-            return None;
+            return false;
         };
         self.audible = false;
         match outcome {
             Err(error) => {
                 self.status = PlaybackStatus::Error;
                 self.error = Some(error.clone());
-                None
             }
             Ok(()) => {
+                self.error = None;
                 if self.index + 1 >= plan.segments.len() {
                     self.status = PlaybackStatus::Finished;
-                    None
                 } else {
                     self.index += 1;
                     self.status = PlaybackStatus::Preparing;
-                    Some((self.generation, self.current()?.clone()))
                 }
             }
         }
+        true
     }
 
     pub fn invalidate_if_stale(&mut self, document_id: DocumentId, revision: Revision) -> bool {
@@ -292,112 +336,218 @@ impl ReadAloudState {
 }
 
 fn worker(rx: Receiver<WorkerRequest>, tx: SyncSender<SpeakEvent>) {
-    let mut playing: Option<PlayingChild> = None;
-    let mut pending: Option<PendingSynthesis> = None;
+    let mut state = WorkerState::default();
 
     loop {
-        if poll_playback(&mut playing, &tx) {
-            continue;
+        // Give Stop/Pause/new-generation queue messages priority over late synthesis publication.
+        // This keeps a completed provider request from starting stale audio in the small window
+        // between a user control gesture and the worker's next timed receive.
+        match rx.try_recv() {
+            Ok(request) => {
+                handle_worker_request(&mut state, request);
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {}
         }
-        if poll_synthesis(&mut pending, &mut playing, &tx) {
+
+        let mut progressed = poll_playback(&mut state, &tx);
+        progressed |= poll_synthesis(&mut state);
+        progressed |= launch_synthesis(&mut state);
+        progressed |= start_prepared(&mut state, &tx);
+        if progressed {
             continue;
         }
 
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(WorkerRequest::Speak(request)) => {
-                stop_current(&mut playing, &mut pending);
-                start_request(request, &mut playing, &mut pending, &tx);
-            }
-            Ok(WorkerRequest::Pause) => {
-                if let Some(active) = playing.as_ref() {
-                    signal(&active.child, "-STOP");
-                }
-                if let Some(active) = pending.as_mut() {
-                    active.paused = true;
-                }
-            }
-            Ok(WorkerRequest::Resume) => {
-                if let Some(active) = playing.as_ref() {
-                    signal(&active.child, "-CONT");
-                }
-                if let Some(active) = pending.as_mut() {
-                    active.paused = false;
-                }
-            }
-            Ok(WorkerRequest::Stop) => stop_current(&mut playing, &mut pending),
+            Ok(request) => handle_worker_request(&mut state, request),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    stop_current(&mut playing, &mut pending);
+    reset_worker(&mut state);
 }
 
-fn poll_playback(playing: &mut Option<PlayingChild>, tx: &SyncSender<SpeakEvent>) -> bool {
-    let Some(active) = playing.as_mut() else {
+fn handle_worker_request(state: &mut WorkerState, request: WorkerRequest) {
+    match request {
+        WorkerRequest::Queue(request) => accept_request(state, request),
+        WorkerRequest::Pause => pause_worker(state),
+        WorkerRequest::Resume => resume_worker(state),
+        WorkerRequest::Stop => reset_worker(state),
+    }
+}
+
+fn accept_request(state: &mut WorkerState, request: SpeakRequest) {
+    if state.generation != Some(request.generation) {
+        reset_worker(state);
+        state.generation = Some(request.generation);
+        state.next_segment = Some(request.segment_index);
+    }
+    let expected = *state.next_segment.get_or_insert(request.segment_index);
+    if request.segment_index < expected || request_is_known(state, request.segment_index) {
+        return;
+    }
+    state.waiting.push_back(request);
+}
+
+fn request_is_known(state: &WorkerState, segment_index: usize) -> bool {
+    state
+        .playing
+        .as_ref()
+        .is_some_and(|active| active.request.segment_index == segment_index)
+        || state
+            .waiting
+            .iter()
+            .any(|request| request.segment_index == segment_index)
+        || state
+            .synthesis
+            .iter()
+            .any(|active| active.request.segment_index == segment_index)
+        || state.prepared.contains_key(&segment_index)
+}
+
+fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
+    let Some(active) = state.playing.as_mut() else {
         return false;
     };
     match active.child.try_wait() {
         Ok(Some(status)) => {
-            let result = SpeakEvent {
-                generation: active.request.generation,
-                document_id: active.request.document_id,
-                revision: active.request.revision,
-                segment_index: active.request.segment_index,
-                kind: SpeakEventKind::Finished(
-                    status
-                        .success()
-                        .then_some(())
-                        .ok_or_else(|| format!("speech process exited with {status}")),
-                ),
-            };
+            let request = active.request.clone();
             if let Some(path) = active.audio_path.take() {
                 tts_host::cleanup_audio(&path);
             }
-            *playing = None;
-            let _ = tx.send(result);
+            state.playing = None;
+            if status.success() {
+                state.next_segment = Some(request.segment_index.saturating_add(1));
+                send_finished(tx, &request, Ok(()));
+            } else {
+                send_finished(
+                    tx,
+                    &request,
+                    Err(format!("speech process exited with {status}")),
+                );
+                discard_future(state);
+            }
             true
         }
         Err(error) => {
-            let result = SpeakEvent {
-                generation: active.request.generation,
-                document_id: active.request.document_id,
-                revision: active.request.revision,
-                segment_index: active.request.segment_index,
-                kind: SpeakEventKind::Finished(Err(error.to_string())),
-            };
+            let request = active.request.clone();
             if let Some(path) = active.audio_path.take() {
                 tts_host::cleanup_audio(&path);
             }
-            *playing = None;
-            let _ = tx.send(result);
+            state.playing = None;
+            send_finished(tx, &request, Err(error.to_string()));
+            discard_future(state);
             true
         }
         Ok(None) => false,
     }
 }
 
-fn poll_synthesis(
-    pending: &mut Option<PendingSynthesis>,
-    playing: &mut Option<PlayingChild>,
-    tx: &SyncSender<SpeakEvent>,
-) -> bool {
-    let Some(active) = pending.as_mut() else {
+fn poll_synthesis(state: &mut WorkerState) -> bool {
+    let mut progressed = false;
+    let mut index = 0usize;
+    while index < state.synthesis.len() {
+        let result = match state.synthesis[index].receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("TTS synthesis worker disconnected".into()))
+            }
+        };
+        let Some(result) = result else {
+            index += 1;
+            continue;
+        };
+        let active = state.synthesis.swap_remove(index);
+        state.prepared.insert(
+            active.request.segment_index,
+            PreparedSpeech {
+                request: active.request,
+                payload: result.map(PreparedPayload::Plugin),
+            },
+        );
+        progressed = true;
+    }
+    progressed
+}
+
+fn launch_synthesis(state: &mut WorkerState) -> bool {
+    let mut progressed = false;
+    while state.synthesis.len() < MAX_SYNTHESIS_IN_FLIGHT {
+        let Some(request) = state.waiting.pop_front() else {
+            break;
+        };
+        match request.backend.clone() {
+            SpeechBackend::System => {
+                state.prepared.insert(
+                    request.segment_index,
+                    PreparedSpeech {
+                        request,
+                        payload: Ok(PreparedPayload::System),
+                    },
+                );
+                progressed = true;
+            }
+            SpeechBackend::Plugin(backend) => {
+                let (result_tx, result_rx) = mpsc::sync_channel(1);
+                let text = request.text.clone();
+                let voice = request.voice.clone();
+                let model = request.model.clone();
+                let style = request.style.clone();
+                let speed = request.speed;
+                let spawn_result = thread::Builder::new()
+                    .name("inkvault-tts-synthesis".into())
+                    .spawn(move || {
+                        let result =
+                            tts_host::synthesize(&backend, text, voice, model, speed, style)
+                                .map_err(|error| error.to_string());
+                        let _ = result_tx.send(result);
+                    });
+                match spawn_result {
+                    Ok(_) => state.synthesis.push(PendingSynthesis {
+                        request,
+                        receiver: result_rx,
+                    }),
+                    Err(error) => {
+                        state.prepared.insert(
+                            request.segment_index,
+                            PreparedSpeech {
+                                request,
+                                payload: Err(format!(
+                                    "could not start TTS synthesis worker: {error}"
+                                )),
+                            },
+                        );
+                    }
+                }
+                progressed = true;
+            }
+        }
+    }
+    progressed
+}
+
+fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
+    if state.paused || state.playing.is_some() {
+        return false;
+    }
+    let Some(expected) = state.next_segment else {
         return false;
     };
-    let result = match active.receiver.try_recv() {
-        Ok(result) => result,
-        Err(TryRecvError::Empty) => return false,
-        Err(TryRecvError::Disconnected) => Err("TTS synthesis worker disconnected".into()),
+    let Some(prepared) = state.prepared.remove(&expected) else {
+        return false;
     };
-    let request = active.request.clone();
-    let paused = active.paused;
-    *pending = None;
-    match result.and_then(|output| tts_host::spawn_audio(output).map_err(|error| error.to_string()))
-    {
-        Ok((child, path)) => {
-            if paused {
-                signal(&child, "-STOP");
-            }
+    let request = prepared.request;
+    let playback = match prepared.payload {
+        Err(error) => Err(error),
+        Ok(PreparedPayload::System) => spawn_system_speech(&request).map(|child| (child, None)),
+        Ok(PreparedPayload::Plugin(output)) => tts_host::spawn_audio(output)
+            .map(|(child, path)| (child, Some(path)))
+            .map_err(|error| error.to_string()),
+    };
+    match playback {
+        Ok((child, audio_path)) => {
             let _ = tx.send(SpeakEvent {
                 generation: request.generation,
                 document_id: request.document_id,
@@ -405,106 +555,67 @@ fn poll_synthesis(
                 segment_index: request.segment_index,
                 kind: SpeakEventKind::Started,
             });
-            *playing = Some(PlayingChild {
+            state.playing = Some(PlayingChild {
                 child,
                 request,
-                audio_path: Some(path),
+                audio_path,
             });
         }
         Err(error) => {
-            let _ = tx.send(SpeakEvent {
-                generation: request.generation,
-                document_id: request.document_id,
-                revision: request.revision,
-                segment_index: request.segment_index,
-                kind: SpeakEventKind::Finished(Err(error)),
-            });
+            send_finished(tx, &request, Err(error));
+            discard_future(state);
         }
     }
     true
 }
 
-fn start_request(
-    request: SpeakRequest,
-    playing: &mut Option<PlayingChild>,
-    pending: &mut Option<PendingSynthesis>,
-    tx: &SyncSender<SpeakEvent>,
-) {
-    match request.backend.clone() {
-        SpeechBackend::System => match spawn_system_speech(&request) {
-            Ok(child) => {
-                let _ = tx.send(SpeakEvent {
-                    generation: request.generation,
-                    document_id: request.document_id,
-                    revision: request.revision,
-                    segment_index: request.segment_index,
-                    kind: SpeakEventKind::Started,
-                });
-                *playing = Some(PlayingChild {
-                    child,
-                    request,
-                    audio_path: None,
-                });
-            }
-            Err(error) => {
-                let _ = tx.send(SpeakEvent {
-                    generation: request.generation,
-                    document_id: request.document_id,
-                    revision: request.revision,
-                    segment_index: request.segment_index,
-                    kind: SpeakEventKind::Finished(Err(error)),
-                });
-            }
-        },
-        SpeechBackend::Plugin(backend) => {
-            let (result_tx, result_rx) = mpsc::sync_channel(1);
-            let text = request.text.clone();
-            let voice = request.voice.clone();
-            let model = request.model.clone();
-            let style = request.style.clone();
-            let speed = request.speed;
-            let spawn_result = thread::Builder::new()
-                .name("inkvault-tts-synthesis".into())
-                .spawn(move || {
-                    let result = tts_host::synthesize(&backend, text, voice, model, speed, style)
-                        .map_err(|error| error.to_string());
-                    let _ = result_tx.send(result);
-                });
-            match spawn_result {
-                Ok(_) => {
-                    *pending = Some(PendingSynthesis {
-                        request,
-                        receiver: result_rx,
-                        paused: false,
-                    });
-                }
-                Err(error) => {
-                    let _ = tx.send(SpeakEvent {
-                        generation: request.generation,
-                        document_id: request.document_id,
-                        revision: request.revision,
-                        segment_index: request.segment_index,
-                        kind: SpeakEventKind::Finished(Err(format!(
-                            "could not start TTS synthesis worker: {error}"
-                        ))),
-                    });
-                }
-            }
-        }
+fn pause_worker(state: &mut WorkerState) {
+    state.paused = true;
+    if let Some(active) = state.playing.as_ref() {
+        signal(&active.child, "-STOP");
     }
 }
 
-fn stop_current(playing: &mut Option<PlayingChild>, pending: &mut Option<PendingSynthesis>) {
-    if let Some(mut active) = playing.take() {
+fn resume_worker(state: &mut WorkerState) {
+    state.paused = false;
+    if let Some(active) = state.playing.as_ref() {
+        signal(&active.child, "-CONT");
+    }
+}
+
+fn send_finished(tx: &SyncSender<SpeakEvent>, request: &SpeakRequest, outcome: Result<(), String>) {
+    let _ = tx.send(SpeakEvent {
+        generation: request.generation,
+        document_id: request.document_id,
+        revision: request.revision,
+        segment_index: request.segment_index,
+        kind: SpeakEventKind::Finished(outcome),
+    });
+}
+
+fn discard_future(state: &mut WorkerState) {
+    state.next_segment = None;
+    state.waiting.clear();
+    state.synthesis.clear();
+    state.prepared.clear();
+}
+
+fn reset_worker(state: &mut WorkerState) {
+    if let Some(mut active) = state.playing.take() {
         let _ = active.child.kill();
         let _ = active.child.wait();
         if let Some(path) = active.audio_path.take() {
             tts_host::cleanup_audio(&path);
         }
     }
-    // Dropping the receiver makes a late synthesis result unpublishable. The bounded network call
-    // may still finish in its helper thread, but it cannot start audio after Stop/replacement.
-    *pending = None;
+    state.generation = None;
+    state.next_segment = None;
+    state.paused = false;
+    state.waiting.clear();
+    // Dropping synthesis receivers makes late bounded network results unpublishable. The helper
+    // threads may still run until their transport timeout, but they cannot start audio afterward.
+    state.synthesis.clear();
+    state.prepared.clear();
 }
 
 fn spawn_system_speech(request: &SpeakRequest) -> Result<Child, String> {
@@ -587,21 +698,52 @@ mod tests {
         }
     }
 
+    fn request(generation: u64, segment_index: usize) -> SpeakRequest {
+        SpeakRequest {
+            generation,
+            document_id: DocumentId(1),
+            revision: Revision(2),
+            segment_index,
+            text: format!("segment {segment_index}"),
+            backend: SpeechBackend::System,
+            voice: String::new(),
+            model: String::new(),
+            speed: 1.0,
+            style: String::new(),
+        }
+    }
+
+    #[test]
+    fn state_constructor_keeps_private_audible_invariant() {
+        let state = ReadAloudState::with_follow(false);
+        assert!(!state.follow);
+        assert!(!state.is_audible());
+        assert_eq!(state.status, PlaybackStatus::Idle);
+    }
+
+    #[test]
+    fn failed_start_does_not_leave_session_stuck_preparing() {
+        let mut state = ReadAloudState::default();
+        let mut empty = plan();
+        empty.segments.clear();
+        empty.start_index = 0;
+        assert!(state.start(empty).is_none());
+        assert_eq!(state.status, PlaybackStatus::Idle);
+        assert!(state.plan.is_none());
+        assert_eq!(state.generation, 0);
+    }
+
     #[test]
     fn stale_result_checks_document_and_revision() {
         let mut state = ReadAloudState::default();
         let (generation, _) = state.start(plan()).unwrap();
-        assert!(
-            state
-                .completed(&SpeakEvent {
-                    generation,
-                    document_id: DocumentId(9),
-                    revision: Revision(2),
-                    segment_index: 0,
-                    kind: SpeakEventKind::Finished(Ok(())),
-                })
-                .is_none()
-        );
+        assert!(!state.completed(&SpeakEvent {
+            generation,
+            document_id: DocumentId(9),
+            revision: Revision(2),
+            segment_index: 0,
+            kind: SpeakEventKind::Finished(Ok(())),
+        }));
         assert_eq!(state.index, 0);
     }
 
@@ -609,17 +751,16 @@ mod tests {
     fn sentence_completion_advances_but_keeps_generation() {
         let mut state = ReadAloudState::default();
         let (generation, _) = state.start(plan()).unwrap();
-        let next = state
-            .completed(&SpeakEvent {
-                generation,
-                document_id: DocumentId(1),
-                revision: Revision(2),
-                segment_index: 0,
-                kind: SpeakEventKind::Finished(Ok(())),
-            })
-            .unwrap();
-        assert_eq!(next.0, generation);
+        assert!(state.completed(&SpeakEvent {
+            generation,
+            document_id: DocumentId(1),
+            revision: Revision(2),
+            segment_index: 0,
+            kind: SpeakEventKind::Finished(Ok(())),
+        }));
+        assert_eq!(state.generation, generation);
         assert_eq!(state.index, 1);
+        assert_eq!(state.status, PlaybackStatus::Preparing);
     }
 
     #[test]
@@ -646,5 +787,31 @@ mod tests {
         }));
         assert!(state.is_audible());
         assert_eq!(state.status, PlaybackStatus::Playing);
+    }
+
+    #[test]
+    fn worker_queue_deduplicates_prefetched_segment_indices() {
+        let mut state = WorkerState::default();
+        accept_request(&mut state, request(7, 3));
+        accept_request(&mut state, request(7, 4));
+        accept_request(&mut state, request(7, 4));
+        accept_request(&mut state, request(7, 5));
+        assert_eq!(state.next_segment, Some(3));
+        assert_eq!(state.waiting.len(), 3);
+        assert_eq!(state.waiting[0].segment_index, 3);
+        assert_eq!(state.waiting[1].segment_index, 4);
+        assert_eq!(state.waiting[2].segment_index, 5);
+    }
+
+    #[test]
+    fn new_generation_drops_old_prefetch_window() {
+        let mut state = WorkerState::default();
+        accept_request(&mut state, request(7, 3));
+        accept_request(&mut state, request(7, 4));
+        accept_request(&mut state, request(8, 1));
+        assert_eq!(state.generation, Some(8));
+        assert_eq!(state.next_segment, Some(1));
+        assert_eq!(state.waiting.len(), 1);
+        assert_eq!(state.waiting[0].segment_index, 1);
     }
 }

@@ -1,13 +1,14 @@
 # InkVault — Iteration 30 report
 
 **Date:** 2026-09-09  
-**Status:** **PARTIAL** — the target-host compiler/Clippy diagnostics supplied after the first Iteration-30 package are repaired in this current tree, but this artifact host still has no Rust 1.98/Cargo/rustfmt/Clippy toolchain and cannot run the target GPUI UI. A fresh native rerun, target-platform TTS smoke and scroll-CPU measurement therefore cannot honestly be marked passed here.
+**Status:** **PARTIAL** — all compiler/Clippy diagnostics supplied so far, including the later private `ReadAloudState::audible` construction error, are repaired in this current tree. The reported Edge one-sentence/stalled-session behavior, synthesis-wait visibility, speech cleanup and Activity Rail section/reorder requirements are implemented in source with focused tests/audits. This artifact host still has no Rust 1.98/Cargo/rustfmt/Clippy toolchain and cannot run the target GPUI/audio/network UI, so a fresh native compile/Clippy run and real Edge smoke cannot honestly be marked passed here.
 
 ## Inputs and authority
 
 | Input | Role in this iteration |
 |---|---|
-| `obs_v29.zip` | **Authoritative baseline/current.** All source changes were made from this tree. |
+| `obs_v29.zip` | **Original Iteration-30 baseline.** The first Iteration-30 implementation was derived from this repository. |
+| prior `inkvault-iteration-30-result.zip` | **Current for this same-iteration test/fix pass.** The follow-up changes below amend that artifact rather than starting Iteration 31. |
 | `docs/architecture/inkvault-implementation-foundation-handbook-v1.md`, existing ADRs | **Architecture constitution.** |
 | `docs/architecture/inkvault-foundation-research-v2.md` | Foundation research/reference inside the baseline. |
 | `docs/architecture/inkvault-obsidian-api-compatibility-research-v2.md` | Normative plugin/API compatibility research for the requested review. |
@@ -35,6 +36,19 @@ The user's real Rust 1.98 run exposed issues that the source-only validation in 
 - Speech chunk splitting uses a single let-chain, eliminating both `clippy::collapsible_if` findings without changing the segmentation condition.
 
 No `#[allow]` was added for the reported Clippy findings, no dependency changed, and no unrelated renderer/TTS behavior was rewritten. Because Cargo is still absent from this artifact host, the corrected tree requires a target-host rerun of the native gates; the report does not claim that rerun as passed.
+
+### 0.1. Second target-host/runtime follow-up — Read Aloud and Activity Rail
+
+The next target test exposed one additional compiler error plus product/runtime behavior that source-only validation had not exercised. This same Iteration-30 tree now addresses all of it:
+
+- The `ReadAloudState` construction in `WorkspaceWindow` no longer uses struct update syntax across the module-private `audible` field. A `ReadAloudState::with_follow` constructor preserves that invariant and fixes `E0451` without widening field visibility.
+- `ReadAloudState::start` validates the requested segment before mutating the live session. A failed/empty restart therefore cannot leave an old plan in a false `Preparing` state. Caret-at-end/trailing-blank starts fall back to the last readable sentence rather than producing `start_index == segments.len()`.
+- Root cause of the one-sentence behavior was the old worker contract: every new `Speak` request called `stop_current`, so attempting to queue the next sentence necessarily cancelled the active/pending one. Read Aloud now uses an ordered bounded queue, allows **2 provider syntheses in flight**, and keeps **2 following segments prefetched**. Prepared audio is stored by segment index and only the expected segment may start, so network completion order cannot reorder speech. Stop/new generation discards waiting/prepared work and worker controls are serviced before late synthesis publication.
+- The existing `Preparing` surface is now explicit user feedback: sidebar and floating controls show **“TTS request in progress · waiting for <provider> synthesis…”** until an audio child actually starts. Highlight/follow still starts only from the audible `Started` event. Pausing while synthesis is pending pauses future playback instead of restarting the plan.
+- Speech projection now reuses the existing Reading `DisplayMap` rather than maintaining a second ad-hoc Markdown stripper. YAML, fenced code, hidden link destinations, image syntax and Markdown delimiters are not sent to TTS; escaped formatting markers and simple inline HTML tags are cleaned. List/task/ordered items remain independent speech segments but their visual bullet/number/task markers are not pronounced. Prose colons are normalized to `.` for a clearer pause while clock separators (`12:30`) and URI schemes (`https://`) are preserved.
+- Activity Rail rendering is now structurally split: built-in/System actions render first, then a subtle horizontal separator, then Community Plugin commands. Reordering is drag-based and section-local; a system item can never be dropped into Community Plugins or vice versa. Stable system and `plugin-id::command-id` order keys are stored separately in app settings (schema 7), normalized/deduplicated, and restored after restart; disabled plugin contributions retain their relative persisted slot while other visible items are reordered.
+
+This is a minimal completion of the existing ADR/supplement direction: it does not move playback/UI/network authority into WASM and does not add another parser or async runtime.
 
 ### 1. Editor scroll render hot path: move ordinary shaped rows behind one viewport paint boundary
 
@@ -109,7 +123,7 @@ Remote synthesis is not treated as audible playback. The worker now emits a dist
 - clears highlight on completion/edit invalidation;
 - manual editor/minimap/scrollbar scrolling disables Follow instead of fighting the user.
 
-Persistent Read Aloud settings move the app settings schema from 5 to 6 and store provider/voice/model/speed/style/follow/approved origins. String normalization is UTF-8 boundary-safe.
+Persistent Read Aloud settings originally moved the app settings schema from 5 to 6 for provider/voice/model/speed/style/follow/approved origins. This same-iteration follow-up moves schema 6 to 7 only to persist separate System and Community Plugin Activity Rail order keys. All stored strings/order keys are normalized without splitting UTF-8.
 
 ### 4. CI / packaging repair from the supplied Iteration-29 logs
 
@@ -136,14 +150,14 @@ Changes:
 | `crates/app/Cargo.toml` | Adds bounded `tungstenite` TLS client and macOS `security-framework`. |
 | `crates/app/src/plugins/manifest.rs` | TTS origins/secrets/providers schema + cross-profile validation. |
 | `crates/app/src/plugins/mod.rs` | Registers host TTS integration. |
-| `crates/app/src/plugins/read_aloud.rs` | Plugin backend playback, generation/stale handling, distinct audible-start lifecycle. |
+| `crates/app/src/plugins/read_aloud.rs` | Plugin/system playback state machine; fixes private-state construction via `with_follow`, transactional restart, ordered two-in-flight/two-ahead synthesis prefetch, control priority, stale-generation suppression and distinct audible-start lifecycle. |
 | `crates/app/src/plugins/store.rs` | Enabled TTS-provider discovery/resolution. |
 | `crates/app/src/plugins/tts_host.rs` | New host-owned bounded HTTP/WSS, credentials and ephemeral audio executor; repair pass also removes the target-specific unused `extension` warning without suppressing warnings globally. |
 | `crates/app/src/ui/editor_viewport_paint.rs` | Retained viewport scene, static row/line-number placeholders, single overlay painter; repair pass removes the compiler-reported unused `Window` import. |
 | `crates/app/src/ui/mod.rs` | Exposes the active viewport-paint module. |
-| `crates/app/src/ui/window.rs` | Wires viewport painter; TTS manifest validation; Activity Rail/sidebar/floating controls/settings/consent/credentials/follow integration. Repair pass makes clickable Read Aloud rows and its scroll viewport stateful before GPUI interaction methods. |
-| `crates/core/src/session.rs` | Settings schema 6; persistent Read Aloud provider/follow/consent settings; UTF-8-safe normalization. |
-| `crates/core/src/speech.rs` | Repair pass collapses the long-segment whitespace split condition into a Rust 1.98 let-chain to satisfy `clippy::collapsible_if` without changing segmentation semantics. |
+| `crates/app/src/ui/window.rs` | Wires viewport painter and TTS UI; later repair adds synthesis-wait status, bounded prefetch dispatch, safe repeated start/pause behavior, fixed System/Community Activity Rail sections, drag reorder and persisted section-local order. Also retains the earlier GPUI stateful-element fixes. |
+| `crates/core/src/session.rs` | Settings schema 7; existing Read Aloud preferences plus separate persisted System/Community Activity Rail orders with bounded UTF-8-safe normalization/deduplication. |
+| `crates/core/src/speech.rs` | Replaces the ad-hoc TTS Markdown stripping path with Reading `DisplayMap` semantics; removes non-speakable Markdown/code/link/image syntax, preserves list-item boundaries, cleans escaped markers/inline HTML, normalizes prose colons, adds caret-at-end restart behavior and focused projection tests. Retains the Rust 1.98 clippy-clean chunk split. |
 | `crates/plugin-runtime/src/lib.rs` | Separate document-transform/TTS bindgen worlds; typed TTS provider discovery/prepare/finish and API-aware validation. Repair pass uses `is_multiple_of` for PCM frame alignment per Rust 1.98 Clippy. |
 | `plugins/read-aloud/src/lib.rs` | Mock, Edge, Gemini, OpenAI and loopback provider adapters + focused protocol/schema tests. |
 | `plugins/read-aloud/wit/tts-provider.wit` | Canonical bounded TTS provider transport/profile contract copy. |
@@ -153,14 +167,14 @@ Changes:
 | `docs/adr/README.md` | Correct ADR index and Iteration-30 activation decision. |
 | `docs/adr/0019-read-aloud-wasm-provider-boundary.md` | Renamed from the duplicate-numbered old `0018-read-aloud-wasm-provider-boundary.md`; preserves the Iteration-29 provider-boundary decision under a unique number. |
 | `docs/adr/0020-bounded-tts-provider-transport-and-host-ui.md` | New accepted decision activating bounded TTS transport/credentials/consent/UI/audio and per-world bindings. |
-| `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` | Iteration-30 amendment for viewport paint boundary and bounded Read Aloud authority. |
+| `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` | Iteration-30 amendment for viewport paint boundary, bounded Read Aloud authority and section-local persisted Activity Rail ordering. |
 | `docs/architecture/inkvault-iteration-30-plugin-api-review.md` | Requested Obsidian API / plugin binding review and search-demo conclusion. |
 | `docs/architecture/inkvault-tts-read-aloud-plugin-supplement-v1.md` | **Preserved**, not rewritten; supplied research remains byte-identical and is included in the result archive. |
 | `docs/iteration_reports/inkvault-iteration-29-report.md` | Historical ADR link corrected after resolving duplicate ADR numbering. |
 | `docs/iteration_reports/inkvault-iteration-30-report.md` | This report. |
 | `docs/release/cross-platform-packaging.md` | Aligns documented policy with PR CI + manual packaging/release workflows. |
 | `fixtures/search-eval/corpus/русский/*.md` | Replaces escaped `#Uxxxx` archive paths with the intended Unicode fixture paths. |
-| `scripts/source-audit.sh` | Iteration-30 architecture/UI/WIT/CI guards; fixes stale workflow/schema expectations and now guards the reported GPUI stateful-element/lint repair patterns. |
+| `scripts/source-audit.sh` | Iteration-30 architecture/UI/WIT/CI guards; updates schema/rail expectations and additionally guards private-state restart, bounded TTS prefetch, Reading-based speech cleanup and fixed Activity Rail section ordering. |
 
 Removed/renamed artifacts are limited to the duplicate-numbered ADR path and the invalid escaped Unicode fixture directory; no alternate project archive was mixed into the baseline.
 
@@ -172,15 +186,20 @@ Removed/renamed artifacts are limited to the duplicate-numbered ADR path and the
 4. **Remote note text is consent-gated and origin-scoped.** A plugin cannot return an arbitrary destination outside its approved manifest origin.
 5. **Provider manifest claims are checked against component-exported typed metadata at enable time.** This closes a manifest/component mismatch class without exposing a generic reflection surface.
 6. **Automation/P2A gates stay in force.** TTS does not activate P2B/P2C/P3 or a generic Obsidian API surface. Search stays native.
-7. **Audible state is distinct from synthesis state.** Highlight/follow publication occurs at actual player start, not request dispatch.
-8. **No persistent TTS audio cache in this iteration.** Generated audio remains transient/private.
+7. **Audible state is distinct from synthesis state.** Highlight/follow publication occurs at actual player start, not request dispatch. Preparing is a visible provider-request wait state.
+8. **Sentence synthesis is bounded and ordered, not serial.** Up to two provider requests run concurrently and two following segments are prefetched; only the expected segment may start playback, and generation changes invalidate old queued/prepared results.
+9. **Speech projection reuses Reading semantics.** TTS does not create a second Markdown authority; it derives speakable source ranges from the Reading `DisplayMap` and applies only narrow speech-specific cleanup.
+10. **Activity Rail sections are separate authorities.** System and Community Plugin order is persisted independently and the renderer always places the Community section below a fixed separator, so drag preferences cannot intermix the sections.
+11. **No persistent TTS audio cache in this iteration.** Generated audio remains transient/private.
 
 ## Checks
 
 | Command / check | Status | Reason / result |
 |---|---|---|
-| `bash scripts/source-audit.sh` | **passed** | `PASS=508 FAIL=0`; includes Iteration-30 render, WIT-world, TTS host/UI, API-gate, CI and handbook assertions. |
+| `bash scripts/source-audit.sh` | **passed** | `PASS=513 FAIL=0`; includes Iteration-30 render/WIT/TTS/CI guards plus the later private-state restart, two-ahead prefetch, speech-projection cleanup and Activity Rail section/order invariants. |
 | Target-host `just dev` evidence from supplied `it30errors.md` | **failed on prior Iteration-30 artifact; repaired in current tree** | Reported 5 GPUI E0599 errors plus unused `Window`/target-specific `extension` warnings. The current repair adds required stateful IDs and removes both warnings; rerun is required on the Rust host. |
+| Later target-host `just dev` `E0451` (`ReadAloudState::audible` private) | **failed on prior repair artifact; repaired in current tree** | `WorkspaceWindow` now calls `ReadAloudState::with_follow` instead of cross-module struct-update syntax; `audible` stays private. Native rerun is required. |
+| Reported Edge one-sentence/stalled-session behavior | **source fix implemented; runtime re-smoke not-run here** | Ordered 2-in-flight/2-ahead synthesis queue, transactional restart, control prioritization and explicit Preparing/wait UI are implemented; real Edge/audio verification requires the target app/network. |
 | Target-host `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` evidence from supplied `it30errors.md` | **failed on prior Iteration-30 artifact; repaired in current tree** | Reported `manual_is_multiple_of` and two `collapsible_if` findings. The current tree applies the compiler-suggested idioms without lint suppression; rerun is required on the Rust host. |
 | Python `tomllib` parse of repository TOML | **passed** | 15 TOML files parsed. |
 | PyYAML parse of `.github/workflows/*` | **passed** | 4 workflow YAML files parsed. |
@@ -253,10 +272,20 @@ cargo run -p inkvault-app --locked -- /absolute/path/to/test-vault
 4. Confirm no sentence highlight appears during preparation; highlight/follow begins when audio actually starts.
 5. Pause/resume, next/previous, Stop; edit the note during playback and verify playback/highlight are invalidated.
 6. Scroll manually with editor wheel/trackpad, minimap or scrollbar and verify Follow turns off.
-7. Select Edge. The first outbound use must ask for provider/origin consent before source text is sent; test a Russian voice (`ru-RU-SvetlanaNeural`) and verify failure remains isolated if the unofficial protocol changed.
-8. For Gemini/OpenAI: copy the API key, use **Set from clipboard**, select the provider, approve its explicit origin consent, and run a short note. Verify the secret value is never rendered back in Settings.
-9. Use **Forget TTS consent** and verify the next remote start asks again.
-10. Disable the currently selected TTS plugin and verify reading stops/falls back to System rather than retaining a dead provider identity.
+7. Select Edge. The first outbound use must ask for provider/origin consent before source text is sent; test a Russian voice (`ru-RU-SvetlanaNeural`) on a note containing at least 5 sentences. While the first request is pending, verify the floating panel visibly says that TTS synthesis is in progress rather than looking hung.
+8. During the same Edge run, verify sentence 2 starts automatically after sentence 1 without pressing Next, and that requests for the following two segments are already allowed to synthesize while the current sentence is audible. Let the note finish, then immediately press Start again and verify the session restarts instead of remaining in a stale Finished/Preparing state; repeat with the caret after trailing blank lines at EOF.
+9. Use a Markdown fixture containing a heading, `**bold**`, escaped `\*` punctuation, a Markdown link, fenced code, unordered/ordered/task-list items and prose colons. Verify raw Markdown/code/link destinations are not spoken, a prose colon becomes a sentence-like stop, time/URI colons remain intact, and every list item's text is still present as its own speech unit without speaking the list marker/task box.
+10. For Gemini/OpenAI: copy the API key, use **Set from clipboard**, select the provider, approve its explicit origin consent, and run a short note. Verify the secret value is never rendered back in Settings.
+11. Use **Forget TTS consent** and verify the next remote start asks again.
+12. Disable the currently selected TTS plugin and verify reading stops/falls back to System rather than retaining a dead provider identity.
+
+### Activity Rail
+
+1. Confirm the built-in System controls render above a subtle horizontal separator and every Community Plugin rail contribution renders below it.
+2. Drag two built-in rail controls to reorder them, restart InkVault, and verify the order persists.
+3. Drag two Community Plugin rail controls to reorder them, restart InkVault, and verify that order persists independently of the System order.
+4. Attempt to drag a System control onto a Community Plugin control and vice versa. The drop must be rejected and neither section may cross the separator.
+5. Disable a Community Plugin after reordering it, restart, re-enable it and verify its stable `plugin-id::command-id` preference is retained.
 
 ### Scroll performance
 
@@ -274,7 +303,7 @@ The project target remains the user's ~30–40% reference range; this report doe
 
 - **Native Rust verification is still required after this repair pass.** The supplied target-host run exposed and this tree repairs every compiler/Clippy diagnostic in `it30errors.md`, but this environment still lacks Cargo/Rust 1.98/rustfmt/Clippy, so a fresh target-host run is required before marking native gates passed. The lockfile must still be confirmed by `cargo metadata --locked` first.
 - **Performance target is unmeasured.** The architecture now removes a concrete per-row paint cost, but CPU 30–40% is an acceptance measurement, not a source-code property.
-- **No two-segment remote audio prefetch yet.** Current plugin playback synthesizes the next segment after the previous one finishes, so a network provider can have audible inter-sentence gaps. The supplied TTS supplement's prefetch-ahead recommendation remains a follow-up.
+- **Remote prefetch is implemented but still needs target timing measurement.** The worker now permits two provider syntheses in flight and keeps the next two segments queued, but first-segment provider/Wasmtime/audio startup latency and any remaining inter-sentence gap are real runtime measurements, not something this artifact host can certify. Sentence-by-sentence synthesis can also still expose provider prosody limitations.
 - **Follow positioning is functional but not yet the supplement's 35–45% “comfortable band”.** Manual scroll disables Follow; when following, the current implementation uses the existing source-line scroll request rather than a polished viewport-band controller.
 - **WebSocket physical cancellation is best-effort.** Generation/stale suppression prevents late audio from publishing, but a helper can live until the blocking I/O returns/timeout.
 - **Platform TTS smoke is mandatory.** Linux depends on installed `curl`, `secret-tool` and an available audio player; macOS/Windows use their platform helpers. These paths were not executed here.
@@ -286,7 +315,8 @@ The project target remains the user's ~30–40% reference range; this report doe
 
 1. Rerun `cargo metadata --locked`, `just dev`/release build, fmt, Clippy, workspace tests and both WASIp2 component builds on Rust 1.98 against this repaired package; treat any new diagnostic as a continuation of Iteration 30 rather than suppressing it.
 2. Repeat the exact high-speed editor profile on the user's machine. If CPU is still materially above 30–40%, use the profile to decide whether the remaining cost is rich-row construction, layout/prepaint capture, minimap, shaped-line churn or overlay draw-call density before another optimization.
-3. Add bounded **2-segment TTS prefetch** and continuous queueing to remove remote sentence gaps while preserving generation/revision cancellation.
+3. Run the real Edge multi-sentence smoke above and record first-request latency, synthesis overlap and audible segment-gap timings. If startup remains material, profile provider-runtime/bootstrap cost before considering a persistent provider lane; do not add another runtime speculatively.
 4. Refine Follow to a comfortable viewport band instead of line-to-top behavior.
 5. Target-smoke credential, HTTP, WebSocket and audio adapters on macOS/Windows/Linux; close the Windows pause parity gap if Windows is in the immediate supported acceptance set.
-6. Keep the compatibility API gates intact: only activate further Obsidian-like host calls after the existing topology/lifecycle/conformance gates, not because TTS needed a narrow host capability.
+6. Verify Activity Rail drag persistence and cross-section rejection on the target GPUI build, including disable/re-enable restoration of Community Plugin positions.
+7. Keep the compatibility API gates intact: only activate further Obsidian-like host calls after the existing topology/lifecycle/conformance gates, not because TTS needed a narrow host capability.

@@ -130,6 +130,6 @@ fn rel_path_and_privileged_prefix_are_retrievable_but_body_prefix_is_not() {
         .expect("prefix search");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].relative_path, "architecture/overview.md");
-    assert!(hits[0].rank.path_component_exact == false);
+    assert!(!hits[0].rank.path_component_exact);
     assert!(hits[0].score.is_finite());
 }

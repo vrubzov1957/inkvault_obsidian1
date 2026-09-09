@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 6;
+pub const APP_SETTINGS_SCHEMA: u32 = 7;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -201,6 +201,14 @@ pub struct AppSettings {
     pub loose_search: bool,
     /// Host-rendered Read Aloud provider/voice/model controls; secrets are never serialized here.
     pub read_aloud: ReadAloudSettings,
+    /// Stable activity-rail order for built-in InkVault actions. Unknown values are retained so a
+    /// newer build does not lose preferences when settings are opened by an older compatible
+    /// build; the UI filters to the built-ins it actually knows how to render.
+    pub activity_rail_system_order: Vec<String>,
+    /// Stable activity-rail order for Community Plugin command contributions. Entries use the
+    /// host-owned `plugin-id::command-id` key; disabled plugins remain in the preference so their
+    /// previous position is restored when they are enabled again.
+    pub activity_rail_plugin_order: Vec<String>,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
     /// Keep the editor content centered at the readable-column cap instead of filling the viewport.
@@ -237,6 +245,8 @@ impl Default for AppSettings {
             minimap_mode: MinimapMode::Off,
             loose_search: true,
             read_aloud: ReadAloudSettings::default(),
+            activity_rail_system_order: Vec::new(),
+            activity_rail_plugin_order: Vec::new(),
             show_line_numbers: false,
             limit_editor_width: true,
             show_markdown_source: false,
@@ -314,6 +324,8 @@ impl AppSettings {
         self.read_aloud.approved_origins.sort();
         self.read_aloud.approved_origins.dedup();
         self.read_aloud.approved_origins.truncate(64);
+        normalize_activity_rail_order(&mut self.activity_rail_system_order, 32);
+        normalize_activity_rail_order(&mut self.activity_rail_plugin_order, 512);
         if self.ui_font_family.trim().is_empty() {
             self.ui_font_family = DEFAULT_UI_FONT_FAMILY.into();
         }
@@ -360,6 +372,22 @@ impl AppSettings {
             self.last_vault = self.recent_vaults.first().cloned();
         }
     }
+}
+
+fn normalize_activity_rail_order(order: &mut Vec<String>, max_entries: usize) {
+    let mut normalized = Vec::with_capacity(order.len().min(max_entries));
+    for mut key in order.drain(..) {
+        key = key.trim().to_owned();
+        truncate_utf8(&mut key, 320);
+        if key.is_empty() || normalized.contains(&key) {
+            continue;
+        }
+        normalized.push(key);
+        if normalized.len() >= max_entries {
+            break;
+        }
+    }
+    *order = normalized;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -936,6 +964,31 @@ mod tests {
         assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
         assert_eq!(settings.editor_font_family, DEFAULT_EDITOR_FONT_FAMILY);
         assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
+    }
+
+    #[test]
+    fn activity_rail_preferences_normalize_and_deduplicate_stable_keys() {
+        let mut settings = AppSettings::default();
+        settings.activity_rail_system_order = vec![
+            " search ".into(),
+            "read-aloud".into(),
+            "search".into(),
+            String::new(),
+        ];
+        settings.activity_rail_plugin_order = vec![
+            " plugin.example::run ".into(),
+            "plugin.example::run".into(),
+            "plugin.example::other".into(),
+        ];
+        settings.normalize();
+        assert_eq!(
+            settings.activity_rail_system_order,
+            vec!["search", "read-aloud"]
+        );
+        assert_eq!(
+            settings.activity_rail_plugin_order,
+            vec!["plugin.example::run", "plugin.example::other"]
+        );
     }
 
     #[test]
