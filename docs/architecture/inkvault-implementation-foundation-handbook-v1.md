@@ -4056,6 +4056,45 @@ Target macOS CPU/frame-pacing claims still require Instruments/GPUI runtime meas
 same note, font, window geometry, minimap setting and display refresh rate. Source-level elimination
 of minimap raster/upload work is not a substitute for that gate.
 
+
+## 35.11. Iteration 32 measured wrapped-text hot-path amendment
+
+ADR-0023 narrows the editor performance response using target-host render telemetry rather than a
+second source-only cache hypothesis. It does not change document projection or scroll authority.
+
+- `DisplayMap` remains editor projection authority and GPUI `ListState` remains the sole scroll and
+  virtualization authority. Do not cap scroll repaint cadence, introduce a second scroll model, or
+  make minimap state authoritative merely to lower a CPU number.
+- The retained viewport paint boundary from Iteration 30 is extended to ordinary static wrapped text.
+  One-line text that fits keeps the cached `ShapedLine`; eligible multiline or over-width text may
+  retain GPUI 0.2.2 `WrappedLine` output keyed by prepared content identity, typography generation
+  and exact wrap width. The cache is bounded and derived; content/projection/typography/width changes
+  naturally select a different entry.
+- A retained wrapped row owns only fixed row geometry during list materialization. Its shaped lines
+  paint through the existing viewport-level scene under the current content mask. Hit testing must
+  preserve GPUI explicit-line index accounting and must not create a parallel text/source model.
+- Dynamic caret/selection/search rows, hanging-prefix/list rows, code rows, quotes and other unproven
+  special presentation remain on the high-level `StyledText`/specialized path. Promotion into the
+  retained scene requires correctness evidence for that class, not merely a desire for a higher
+  direct-path percentage.
+- Render telemetry remains opt-in through `INKVAULT_RENDER_TELEMETRY=1` / `just debug-dev`. It must
+  report the path actually used (`direct_single`, `direct_wrapped`, `high_level`) plus typed high-level
+  fallback reasons and wrapped-shape cache misses. A diagnostic build is for locating work; release
+  CPU claims still require an optimized target run and Instruments.
+- Target evidence from the first Iteration-32 trace rejects minimap rasterization and warm editor
+  cache misses as the sustained-scroll root cause: the retained minimap atlas is hit-only while warm
+  prepared/shape/number misses reach zero and process CPU remains about 82-85% near 60 render Hz.
+  Further minimap/cache rewrites without new evidence are prohibited.
+- Nexus v131 remains reference material only. The transferable pattern is normal-display ownership by
+  a retained/direct scene with rich rendering behind explicit complexity/interaction. InkVault does
+  not copy Nexus terminal architecture or introduce a custom renderer backend from that comparison.
+
+The supplied Rust 1.98 Clippy diagnostics in Iteration 32 are compatibility/quality repairs, not
+architecture changes: fix them in source without blanket lint suppression. Native format, Clippy,
+test/build and target macOS performance runs remain release gates.
+
+---
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`

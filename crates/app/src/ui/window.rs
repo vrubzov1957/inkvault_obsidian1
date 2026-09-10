@@ -71,8 +71,8 @@ use gpui::{
     EntityInputHandler, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyDownEvent,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
     Point, Render, Rgba, ScrollWheelEvent, ShapedLine, SharedString, StyledText, TextLayout,
-    TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill, font,
-    img, list, prelude::*, px, rems, size,
+    TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, WrappedLine, canvas,
+    div, fill, font, img, list, prelude::*, px, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -156,6 +156,11 @@ const EDITOR_LIST_OVERDRAW_PX: f32 = 96.0;
 // bounding memory. The more expensive shaped-line cache below remains smaller.
 const EDITOR_PREPARED_BLOCK_CACHE_LIMIT: usize = 2048;
 const EDITOR_SHAPED_LINE_CACHE_LIMIT: usize = 1024;
+// Static paragraphs that exceed one visual row keep GPUI's shaped/wrapped output across list
+// materialization. This is the dominant scroll fixture from the Iteration 31 telemetry: the
+// prepared/shaping caches were already warm while thousands of rows still re-entered StyledText's
+// measured-layout path at display cadence.
+const EDITOR_WRAPPED_TEXT_CACHE_LIMIT: usize = 1024;
 const EDITOR_NUMBER_SHAPE_CACHE_LIMIT: usize = 8192;
 const TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
@@ -3529,9 +3534,18 @@ struct EditorShapedLineLayout {
 }
 
 #[derive(Clone)]
+struct EditorWrappedTextLayout {
+    lines: Arc<[WrappedLine]>,
+    bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    line_height: Pixels,
+    len: usize,
+}
+
+#[derive(Clone)]
 enum EditorTextLayout {
     Rich(TextLayout),
     Shaped(EditorShapedLineLayout),
+    Wrapped(EditorWrappedTextLayout),
 }
 
 impl EditorTextLayout {
@@ -3539,6 +3553,7 @@ impl EditorTextLayout {
         match self {
             Self::Rich(layout) => layout.len(),
             Self::Shaped(layout) => layout.line.len(),
+            Self::Wrapped(layout) => layout.len,
         }
     }
 
@@ -3546,6 +3561,7 @@ impl EditorTextLayout {
         match self {
             Self::Rich(layout) => layout.line_height(),
             Self::Shaped(layout) => layout.line_height,
+            Self::Wrapped(layout) => layout.line_height,
         }
     }
 
@@ -3555,6 +3571,11 @@ impl EditorTextLayout {
             Self::Shaped(layout) => layout.bounds.borrow().as_ref().copied().unwrap_or_else(|| {
                 Bounds::new(Point::new(px(0.0), px(0.0)), size(px(0.0), px(0.0)))
             }),
+            Self::Wrapped(layout) => {
+                layout.bounds.borrow().as_ref().copied().unwrap_or_else(|| {
+                    Bounds::new(Point::new(px(0.0), px(0.0)), size(px(0.0), px(0.0)))
+                })
+            }
         }
     }
 
@@ -3568,6 +3589,27 @@ impl EditorTextLayout {
                     bounds.origin.x + layout.line.x_for_index(index),
                     bounds.origin.y,
                 ))
+            }
+            Self::Wrapped(layout) => {
+                let bounds = layout.bounds.borrow().as_ref().copied()?;
+                let index = index.min(layout.len);
+                let mut line_origin = bounds.origin;
+                let mut line_start_ix = 0usize;
+                for line in layout.lines.iter() {
+                    let line_end_ix = line_start_ix + line.len();
+                    if index < line_start_ix {
+                        break;
+                    } else if index > line_end_ix {
+                        line_origin.y += line.size(layout.line_height).height;
+                        line_start_ix = line_end_ix + 1;
+                    } else {
+                        let index_within_line = index - line_start_ix;
+                        return line
+                            .position_for_index(index_within_line, layout.line_height)
+                            .map(|position| line_origin + position);
+                    }
+                }
+                None
             }
         }
     }
@@ -3590,6 +3632,33 @@ impl EditorTextLayout {
                     .line
                     .index_for_x(x)
                     .ok_or_else(|| layout.line.closest_index_for_x(x))
+            }
+            Self::Wrapped(layout) => {
+                let Some(bounds) = layout.bounds.borrow().as_ref().copied() else {
+                    return Err(0);
+                };
+                if position.y < bounds.top() {
+                    return Err(0);
+                }
+
+                let mut line_origin = bounds.origin;
+                let mut line_start_ix = 0usize;
+                for line in layout.lines.iter() {
+                    let line_bottom = line_origin.y + line.size(layout.line_height).height;
+                    if position.y > line_bottom {
+                        line_origin.y = line_bottom;
+                        line_start_ix += line.len() + 1;
+                    } else {
+                        let position_within_line = position - line_origin;
+                        return match line
+                            .index_for_position(position_within_line, layout.line_height)
+                        {
+                            Ok(index_within_line) => Ok(line_start_ix + index_within_line),
+                            Err(index_within_line) => Err(line_start_ix + index_within_line),
+                        };
+                    }
+                }
+                Err(line_start_ix.saturating_sub(1))
             }
         }
     }
@@ -3705,6 +3774,32 @@ struct EditorShapedLineCacheEntry {
 struct EditorShapedLineCache {
     entries: HashMap<EditorShapedLineKey, EditorShapedLineCacheEntry>,
     lru: VecDeque<(EditorShapedLineKey, u64)>,
+    clock: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct EditorWrappedTextKey {
+    prepared: EditorPreparedBlockKey,
+    typography_generation: u64,
+    wrap_width_bits: u32,
+}
+
+#[derive(Clone)]
+struct EditorWrappedTextShape {
+    lines: Arc<[WrappedLine]>,
+    line_height: Pixels,
+    height: Pixels,
+}
+
+struct EditorWrappedTextCacheEntry {
+    shape: Arc<EditorWrappedTextShape>,
+    stamp: u64,
+}
+
+#[derive(Default)]
+struct EditorWrappedTextCache {
+    entries: HashMap<EditorWrappedTextKey, EditorWrappedTextCacheEntry>,
+    lru: VecDeque<(EditorWrappedTextKey, u64)>,
     clock: u64,
 }
 
@@ -3868,6 +3963,70 @@ impl EditorShapedLineCache {
     }
 }
 
+impl EditorWrappedTextCache {
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1).max(1);
+        self.clock
+    }
+
+    fn get_or_try_insert_with(
+        &mut self,
+        key: EditorWrappedTextKey,
+        build: impl FnOnce() -> Option<EditorWrappedTextShape>,
+    ) -> Option<Arc<EditorWrappedTextShape>> {
+        if self.entries.contains_key(&key) {
+            if self.entries.len() < EDITOR_WRAPPED_TEXT_CACHE_LIMIT {
+                return self.entries.get(&key).map(|entry| entry.shape.clone());
+            }
+            let stamp = self.next_stamp();
+            let entry = self.entries.get_mut(&key).expect("entry checked above");
+            entry.stamp = stamp;
+            let shape = entry.shape.clone();
+            self.lru.push_back((key, stamp));
+            self.compact_lru_if_needed();
+            return Some(shape);
+        }
+
+        let shape = Arc::new(build()?);
+        let stamp = self.next_stamp();
+        self.entries.insert(
+            key,
+            EditorWrappedTextCacheEntry {
+                shape: shape.clone(),
+                stamp,
+            },
+        );
+        self.lru.push_back((key, stamp));
+        self.prune();
+        Some(shape)
+    }
+
+    fn compact_lru_if_needed(&mut self) {
+        if self.lru.len() > EDITOR_WRAPPED_TEXT_CACHE_LIMIT * 4 {
+            let entries = &self.entries;
+            self.lru
+                .retain(|(key, stamp)| entries.get(key).is_some_and(|entry| entry.stamp == *stamp));
+        }
+    }
+
+    fn prune(&mut self) {
+        self.compact_lru_if_needed();
+        while self.entries.len() > EDITOR_WRAPPED_TEXT_CACHE_LIMIT {
+            let Some((key, stamp)) = self.lru.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.stamp == stamp)
+            {
+                self.entries.remove(&key);
+            }
+        }
+    }
+}
+
 impl EditorNumberShapeCache {
     fn next_stamp(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1).max(1);
@@ -3951,6 +4110,7 @@ struct EditorSurface {
     font_metrics_cache: Option<EditorFontMetricsCache>,
     prepared_blocks: Rc<RefCell<EditorPreparedBlockCache>>,
     shaped_lines: Rc<RefCell<EditorShapedLineCache>>,
+    wrapped_text: Rc<RefCell<EditorWrappedTextCache>>,
     number_lines: Rc<RefCell<EditorNumberShapeCache>>,
     viewport_scene: crate::ui::editor_viewport_paint::ViewportScene,
     last_projection: Option<Arc<DisplayMap>>,
@@ -3969,6 +4129,7 @@ impl EditorSurface {
             font_metrics_cache: None,
             prepared_blocks: Rc::new(RefCell::new(EditorPreparedBlockCache::default())),
             shaped_lines: Rc::new(RefCell::new(EditorShapedLineCache::default())),
+            wrapped_text: Rc::new(RefCell::new(EditorWrappedTextCache::default())),
             number_lines: Rc::new(RefCell::new(EditorNumberShapeCache::default())),
             viewport_scene: crate::ui::editor_viewport_paint::ViewportScene::default(),
             last_projection: None,
@@ -4675,7 +4836,7 @@ impl WorkspaceWindow {
             return Ok(SpeechBackend::System);
         }
         self.plugin_tts_backend(&settings.plugin_id, &settings.provider)
-            .map(SpeechBackend::Plugin)
+            .map(SpeechBackend::plugin)
             .ok_or_else(|| {
                 format!(
                     "TTS provider `{}:{}` is not enabled or installed",
@@ -4701,7 +4862,7 @@ impl WorkspaceWindow {
         self.app.settings.read_aloud.provider = provider_id.to_owned();
         self.app.settings.read_aloud.voice = backend.provider.default_voice.clone();
         self.app.settings.read_aloud.model = backend.provider.default_model.clone();
-        self.read_aloud_backend = SpeechBackend::Plugin(backend);
+        self.read_aloud_backend = SpeechBackend::plugin(backend);
         self.persist_app_settings();
         true
     }
@@ -4737,7 +4898,7 @@ impl WorkspaceWindow {
         let Ok(SpeechBackend::Plugin(backend)) = self.read_aloud_backend_from_settings() else {
             return;
         };
-        let voices = backend.provider.voices;
+        let voices = &backend.provider.voices;
         if voices.is_empty() {
             return;
         }
@@ -4754,7 +4915,7 @@ impl WorkspaceWindow {
         let Ok(SpeechBackend::Plugin(backend)) = self.read_aloud_backend_from_settings() else {
             return;
         };
-        let models = backend.provider.models;
+        let models = &backend.provider.models;
         if models.is_empty() {
             return;
         }
@@ -4983,7 +5144,7 @@ impl WorkspaceWindow {
         }
         match pending.action {
             PendingTtsAction::Playback(plan) => {
-                let backend = SpeechBackend::Plugin(pending.backend);
+                let backend = SpeechBackend::plugin(pending.backend);
                 if !self.start_read_aloud_plan(plan, backend) {
                     self.show_notice("No readable text at the caret");
                 }
@@ -5159,7 +5320,7 @@ impl WorkspaceWindow {
                     && !self.app.settings.read_aloud.approved_origins.contains(&key)
                 {
                     self.pending_tts_consent = Some(PendingTtsConsent {
-                        backend: plugin_backend.clone(),
+                        backend: plugin_backend.as_ref().clone(),
                         action: PendingTtsAction::Playback(plan),
                     });
                     self.open_read_aloud_panel(cx);
@@ -5234,7 +5395,7 @@ impl WorkspaceWindow {
             return;
         }
         let backend = match self.read_aloud_backend_from_settings() {
-            Ok(SpeechBackend::Plugin(backend)) => backend,
+            Ok(SpeechBackend::Plugin(backend)) => *backend,
             Ok(SpeechBackend::System) => {
                 self.show_notice("Recording requires an enabled TTS provider (MP3/WAV output)");
                 return;
@@ -20003,9 +20164,8 @@ fn editor_block_has_dynamic_decorations(
             .any(|range| range.start.0 < block_end && range.end.0 > block_start)
 }
 
-fn editor_block_is_shaped_line_eligible(prepared: &editor_block::PreparedBlock) -> bool {
+fn editor_block_is_retained_text_eligible(prepared: &editor_block::PreparedBlock) -> bool {
     !prepared.text.is_empty()
-        && !prepared.text.contains('\n')
         && !prepared.is_rule
         && !prepared.is_code
         && !prepared.is_blank
@@ -20017,6 +20177,10 @@ fn editor_block_is_shaped_line_eligible(prepared: &editor_block::PreparedBlock) 
             .highlights
             .iter()
             .all(|(_, style)| style.fade_out.is_none())
+}
+
+fn editor_block_is_shaped_line_eligible(prepared: &editor_block::PreparedBlock) -> bool {
+    editor_block_is_retained_text_eligible(prepared) && !prepared.text.contains('\n')
 }
 
 fn editor_shaped_text_runs(
@@ -20098,6 +20262,48 @@ fn shape_editor_static_line(
         &runs,
         None,
     )
+}
+
+fn shape_editor_static_wrapped(
+    prepared: &editor_block::PreparedBlock,
+    font_family: &str,
+    editor_font_size: f32,
+    ui_zoom: f32,
+    reading_mode: bool,
+    wrap_width: f32,
+    window: &mut Window,
+) -> Option<EditorWrappedTextShape> {
+    if wrap_width <= 1.0 {
+        return None;
+    }
+    let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
+    let line_height = px(editor_block::line_height_px_for_mode(
+        prepared.primary_style,
+        reading_mode,
+    ) * font_scale);
+    let text: SharedString = prepared.text.clone().into();
+    let runs = editor_shaped_text_runs(prepared, font_family);
+    let lines = window
+        .text_system()
+        .shape_text(
+            text,
+            px(editor_block::font_px_for_mode(prepared.primary_style, reading_mode) * font_scale),
+            &runs,
+            Some(px(wrap_width)),
+            None,
+        )
+        .ok()?;
+    if lines.is_empty() {
+        return None;
+    }
+    let height = lines.iter().fold(px(0.0), |height, line| {
+        height + line.size(line_height).height
+    });
+    Some(EditorWrappedTextShape {
+        lines: Arc::from(lines.into_vec()),
+        line_height,
+        height,
+    })
 }
 
 fn shape_editor_number(
@@ -20362,6 +20568,7 @@ impl Render for EditorSurface {
         let editor_pointer_rows = workspace.editor_pointer_rows.clone();
         let prepared_blocks = self.prepared_blocks.clone();
         let shaped_lines = self.shaped_lines.clone();
+        let wrapped_text = self.wrapped_text.clone();
         let number_lines = self.number_lines.clone();
         let viewport_scene = self.viewport_scene.clone();
         viewport_scene.clear();
@@ -20428,10 +20635,11 @@ impl Render for EditorSurface {
                 });
                 (prepared, Some(key))
             };
-            let shaped_line = prepared_key
-                .filter(|_| {
-                    fast_path_width > 1.0 && editor_block_is_shaped_line_eligible(&prepared)
-                })
+            let retained_text_key = prepared_key.filter(|_| {
+                fast_path_width > 1.0 && editor_block_is_retained_text_eligible(&prepared)
+            });
+            let shaped_line = retained_text_key
+                .filter(|_| editor_block_is_shaped_line_eligible(&prepared))
                 .map(|prepared_key| {
                     let font_family = if prepared.use_code_font {
                         code_font_family.as_str()
@@ -20458,6 +20666,44 @@ impl Render for EditorSurface {
                         },
                     )
                 });
+            let needs_wrapped_shape = retained_text_key.is_some_and(|_| {
+                prepared.text.contains('\n')
+                    || shaped_line
+                        .as_ref()
+                        .is_some_and(|line| f32::from(line.width) > fast_path_width)
+            });
+            let wrapped_shape =
+                retained_text_key
+                    .filter(|_| needs_wrapped_shape)
+                    .and_then(|prepared_key| {
+                        let font_family = if prepared.use_code_font {
+                            code_font_family.as_str()
+                        } else {
+                            editor_font_family.as_str()
+                        };
+                        render_telemetry::increment(Counter::EditorWrappedShapeLookups);
+                        wrapped_text.borrow_mut().get_or_try_insert_with(
+                            EditorWrappedTextKey {
+                                prepared: prepared_key,
+                                typography_generation,
+                                wrap_width_bits: fast_path_width.to_bits(),
+                            },
+                            || {
+                                render_telemetry::increment(Counter::EditorWrappedShapeMisses);
+                                let _shape_scope =
+                                    render_telemetry::scope(Stage::EditorWrappedShapeCacheMiss);
+                                shape_editor_static_wrapped(
+                                    &prepared,
+                                    font_family,
+                                    editor_font_size,
+                                    ui_zoom,
+                                    reading_mode,
+                                    fast_path_width,
+                                    window,
+                                )
+                            },
+                        )
+                    });
             let outer_number_line = show_line_numbers.then(|| {
                 let value = block.line_index.saturating_add(1);
                 render_telemetry::increment(Counter::EditorNumberShapeLookups);
@@ -20507,10 +20753,24 @@ impl Render for EditorSurface {
             } else {
                 None
             };
-            if shaped_line.is_some() {
+            if shaped_line
+                .as_ref()
+                .is_some_and(|line| f32::from(line.width) <= fast_path_width)
+            {
                 render_telemetry::increment(Counter::EditorRowsFastShaped);
+            } else if wrapped_shape.is_some() {
+                render_telemetry::increment(Counter::EditorRowsWrappedDirect);
             } else {
                 render_telemetry::increment(Counter::EditorRowsRich);
+                if dynamic_decorations {
+                    render_telemetry::increment(Counter::EditorRowsRichDynamic);
+                } else if prepared.hanging_prefix_byte.is_some() {
+                    render_telemetry::increment(Counter::EditorRowsRichHanging);
+                } else if prepared.is_code {
+                    render_telemetry::increment(Counter::EditorRowsRichCode);
+                } else {
+                    render_telemetry::increment(Counter::EditorRowsRichOther);
+                }
             }
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
@@ -20540,6 +20800,7 @@ impl Render for EditorSurface {
                 code_number_line,
                 row_horizontal_padding,
                 shaped_line,
+                wrapped_shape,
                 fast_path_width,
                 ui_zoom,
                 indent_space_advance,
@@ -21179,6 +21440,7 @@ fn render_editor_block(
     code_number_line: Option<Arc<ShapedLine>>,
     row_horizontal_padding: f32,
     shaped_line: Option<Arc<ShapedLine>>,
+    wrapped_shape: Option<Arc<EditorWrappedTextShape>>,
     fast_path_width: f32,
     ui_zoom: f32,
     indent_space_advance: f32,
@@ -21621,18 +21883,22 @@ fn render_editor_block(
                 .as_ref()
                 .filter(|line| f32::from(line.width) <= fast_path_width)
                 .cloned();
+            let direct_text = cached_line.is_some() || wrapped_shape.is_some();
             let mut row = div()
                 .relative()
                 .w_full()
                 .min_w(rems(0.0 / 16.0))
-                .font_family(text_font_family.to_owned())
-                .text_size(px(
-                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
-                ))
-                .line_height(line_height)
-                .text_color(editor_block::color(style))
-                .cursor(CursorStyle::IBeam)
-                .whitespace_normal();
+                .cursor(CursorStyle::IBeam);
+            if !direct_text {
+                row = row
+                    .font_family(text_font_family.to_owned())
+                    .text_size(px(
+                        editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                    ))
+                    .line_height(line_height)
+                    .text_color(editor_block::color(style))
+                    .whitespace_normal();
+            }
             if let Some(line) = cached_line {
                 let (text, bounds) = crate::ui::editor_viewport_paint::line_placeholder(
                     line.clone(),
@@ -21644,6 +21910,23 @@ fn render_editor_block(
                         line,
                         bounds,
                         line_height,
+                    }),
+                    visible_offset: 0,
+                });
+                row = row.child(text);
+            } else if let Some(shape) = wrapped_shape {
+                let (text, bounds) = crate::ui::editor_viewport_paint::wrapped_placeholder(
+                    shape.lines.clone(),
+                    shape.line_height,
+                    shape.height,
+                    (*viewport_scene).clone(),
+                );
+                text_layout = Some(PendingEditorBlockLayout {
+                    layout: EditorTextLayout::Wrapped(EditorWrappedTextLayout {
+                        lines: shape.lines.clone(),
+                        bounds,
+                        line_height: shape.line_height,
+                        len: prepared.text.len(),
                     }),
                     visible_offset: 0,
                 });

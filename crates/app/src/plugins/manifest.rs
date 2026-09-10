@@ -145,14 +145,18 @@ impl PluginManifest {
                 finish_manifest_section(
                     line_number,
                     section,
-                    &mut command,
-                    &mut origin,
-                    &mut secret,
-                    &mut provider,
-                    &mut commands,
-                    &mut origins,
-                    &mut secrets,
-                    &mut providers,
+                    ManifestSectionDrafts {
+                        command: &mut command,
+                        origin: &mut origin,
+                        secret: &mut secret,
+                        provider: &mut provider,
+                    },
+                    ManifestSectionOutput {
+                        commands: &mut commands,
+                        origins: &mut origins,
+                        secrets: &mut secrets,
+                        providers: &mut providers,
+                    },
                 )?;
                 section = next;
                 match next {
@@ -273,14 +277,18 @@ impl PluginManifest {
         finish_manifest_section(
             text.lines().count().max(1),
             section,
-            &mut command,
-            &mut origin,
-            &mut secret,
-            &mut provider,
-            &mut commands,
-            &mut origins,
-            &mut secrets,
-            &mut providers,
+            ManifestSectionDrafts {
+                command: &mut command,
+                origin: &mut origin,
+                secret: &mut secret,
+                provider: &mut provider,
+            },
+            ManifestSectionOutput {
+                commands: &mut commands,
+                origins: &mut origins,
+                secrets: &mut secrets,
+                providers: &mut providers,
+            },
         )?;
 
         let manifest = Self {
@@ -317,15 +325,15 @@ impl PluginManifest {
             });
         }
 
-        if let Some(icon) = self.icon.as_deref() {
-            if !is_safe_svg_basename(icon) {
-                return Err(ManifestError::InvalidIcon(icon.to_owned()));
-            }
+        if let Some(icon) = self.icon.as_deref()
+            && !is_safe_svg_basename(icon)
+        {
+            return Err(ManifestError::InvalidIcon(icon.to_owned()));
         }
-        if let Some(color) = self.color.as_deref() {
-            if !is_hex_color(color) {
-                return Err(ManifestError::InvalidColor(color.to_owned()));
-            }
+        if let Some(color) = self.color.as_deref()
+            && !is_hex_color(color)
+        {
+            return Err(ManifestError::InvalidColor(color.to_owned()));
         }
 
         let mut seen_commands = HashSet::new();
@@ -471,38 +479,46 @@ impl PluginManifest {
     }
 }
 
+struct ManifestSectionDrafts<'a> {
+    command: &'a mut Option<PluginCommandDraft>,
+    origin: &'a mut Option<PluginNetworkOriginDraft>,
+    secret: &'a mut Option<PluginSecretDraft>,
+    provider: &'a mut Option<PluginTtsProviderDraft>,
+}
+
+struct ManifestSectionOutput<'a> {
+    commands: &'a mut Vec<PluginCommand>,
+    origins: &'a mut Vec<PluginNetworkOrigin>,
+    secrets: &'a mut Vec<PluginSecret>,
+    providers: &'a mut Vec<PluginTtsProvider>,
+}
+
 fn finish_manifest_section(
     line: usize,
     section: SectionKind,
-    command: &mut Option<PluginCommandDraft>,
-    origin: &mut Option<PluginNetworkOriginDraft>,
-    secret: &mut Option<PluginSecretDraft>,
-    provider: &mut Option<PluginTtsProviderDraft>,
-    commands: &mut Vec<PluginCommand>,
-    origins: &mut Vec<PluginNetworkOrigin>,
-    secrets: &mut Vec<PluginSecret>,
-    providers: &mut Vec<PluginTtsProvider>,
+    drafts: ManifestSectionDrafts<'_>,
+    output: ManifestSectionOutput<'_>,
 ) -> Result<(), ManifestError> {
     match section {
         SectionKind::Root => {}
         SectionKind::Command => {
-            if let Some(draft) = command.take() {
-                commands.push(draft.finish(line)?);
+            if let Some(draft) = drafts.command.take() {
+                output.commands.push(draft.finish(line)?);
             }
         }
         SectionKind::Origin => {
-            if let Some(draft) = origin.take() {
-                origins.push(draft.finish(line)?);
+            if let Some(draft) = drafts.origin.take() {
+                output.origins.push(draft.finish(line)?);
             }
         }
         SectionKind::Secret => {
-            if let Some(draft) = secret.take() {
-                secrets.push(draft.finish(line)?);
+            if let Some(draft) = drafts.secret.take() {
+                output.secrets.push(draft.finish(line)?);
             }
         }
         SectionKind::Provider => {
-            if let Some(draft) = provider.take() {
-                providers.push(draft.finish(line)?);
+            if let Some(draft) = drafts.provider.take() {
+                output.providers.push(draft.finish(line)?);
             }
         }
     }

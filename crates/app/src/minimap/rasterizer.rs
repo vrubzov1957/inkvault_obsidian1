@@ -267,6 +267,7 @@ impl MinimapPalette {
 mod tests {
     use super::*;
     use crate::minimap::worker::build_snapshot;
+    use std::sync::Arc;
 
     fn palette() -> MinimapPalette {
         MinimapPalette {

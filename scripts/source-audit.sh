@@ -617,7 +617,7 @@ check "Iteration 22 font-catalog contract survives the Iteration 25 PT default r
 check "Iteration 22 standalone Settings has clickable virtualized font selector and default resets" bash -c 'grep -q "fn render_standalone_font_picker" crates/app/src/ui/window.rs && grep -q "settings-font-open-" crates/app/src/ui/window.rs && grep -q "font_picker_list: ListState" crates/app/src/ui/window.rs && grep -q "reset_font_family" crates/app/src/ui/window.rs && grep -q "reset_font_size" crates/app/src/ui/window.rs && grep -q "settings-font-reset-" crates/app/src/ui/window.rs && grep -q "settings-size-reset-" crates/app/src/ui/window.rs'
 check "Iteration 22 Settings remembers its last category across windows" bash -c 'grep -q "pub last_settings_section: SettingsSectionPreference" crates/core/src/session.rs && grep -q "SettingsSection::from_preference(settings.last_settings_section)" crates/app/src/ui/window.rs && grep -q "fn remember_section" crates/app/src/ui/window.rs && grep -q "this.app.settings.last_settings_section = section.preference()" crates/app/src/ui/window.rs'
 check "Iteration 22 implementation note and report are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-22-performance-settings-note.md && test -f docs/iteration_reports/inkvault-iteration-22-report.md && grep -q "35.2. Iteration 22" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
-check "Iteration 22 compile correction preserves weak handle after row closure and stateful picker scrolling" bash -c 'grep -q "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window.rs && grep -A180 "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window.rs | grep -q "row_workspace_weak.clone()" && grep -q "render_editor_surface_scrollbar(workspace, workspace_weak.clone())" crates/app/src/ui/window.rs && grep -A8 "let mut commands = div()" crates/app/src/ui/window.rs | grep -q "id(\"plugin-command-picker-scroll\")"'
+check "Iteration 22 compile correction preserves weak handle after row closure and stateful picker scrolling" bash -c 'grep -q "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window.rs && grep -A280 "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window.rs | grep -q "row_workspace_weak.clone()" && grep -q "render_editor_surface_scrollbar(workspace, workspace_weak.clone())" crates/app/src/ui/window.rs && grep -A8 "let mut commands = div()" crates/app/src/ui/window.rs | grep -q "id(\"plugin-command-picker-scroll\")"'
 
 check "Iteration 25 bundled font payloads restore PT while retaining Inter/JetBrains alternatives" bash -c 'python3 - <<"PY2"
 from pathlib import Path
@@ -824,7 +824,7 @@ check "Iteration 28 minimap scrolling reuses retained raster content across smal
 
 # Iteration 30: viewport paint boundary, typed TTS world, host-owned provider UI/transport and CI.
 check "Iteration 30 editor static rows use one viewport paint boundary" bash -c 'test -f crates/app/src/ui/editor_viewport_paint.rs && grep -q "pub struct ViewportScene" crates/app/src/ui/editor_viewport_paint.rs && grep -q "editor_viewport_paint::line_placeholder" crates/app/src/ui/window.rs && grep -q "editor_viewport_paint::number_placeholder" crates/app/src/ui/window.rs && grep -q "editor_viewport_paint::overlay(viewport_scene)" crates/app/src/ui/window.rs'
-check "Iteration 30 keeps rich code/dynamic editor rows outside static viewport paint" bash -c 'grep -q "editor_block_has_dynamic_decorations" crates/app/src/ui/window.rs && grep -q "editor_block_is_shaped_line_eligible" crates/app/src/ui/window.rs && grep -A60 "fn editor_block_is_shaped_line_eligible" crates/app/src/ui/window.rs | grep -q "!prepared.is_code"'
+check "Iteration 30 keeps code/dynamic editor rows outside retained viewport text paint" bash -c 'grep -q "editor_block_has_dynamic_decorations" crates/app/src/ui/window.rs && grep -q "editor_block_is_retained_text_eligible" crates/app/src/ui/window.rs && grep -A20 "fn editor_block_is_retained_text_eligible" crates/app/src/ui/window.rs | grep -q "!prepared.is_code" && grep -q "if dynamic_decorations" crates/app/src/ui/window.rs'
 check "Iteration 30 plugin runtime binds document transform and TTS as separate WIT worlds" bash -c 'grep -q "mod document_transform_bindings" crates/plugin-runtime/src/lib.rs && grep -q "world: \"document-transform-plugin\"" crates/plugin-runtime/src/lib.rs && grep -q "mod tts_provider_bindings" crates/plugin-runtime/src/lib.rs && grep -q "world: \"tts-provider-plugin\"" crates/plugin-runtime/src/lib.rs && grep -q "pub fn validate_component_for_api" crates/plugin-runtime/src/lib.rs && grep -q "pub fn tts_prepare" crates/plugin-runtime/src/lib.rs && grep -q "pub fn tts_finish" crates/plugin-runtime/src/lib.rs'
 check "Iteration 30 TTS manifest is bounded and cross-profile validated" bash -c 'grep -q "PluginNetworkOrigin" crates/app/src/plugins/manifest.rs && grep -q "PluginTtsProvider" crates/app/src/plugins/manifest.rs && grep -q "document-transform v0.1 cannot declare TTS capabilities" crates/app/src/plugins/manifest.rs && grep -q "a TTS provider plugin cannot declare document-transform commands" crates/app/src/plugins/manifest.rs'
 check "Iteration 30 host owns bounded TTS transport credentials and ephemeral audio" bash -c 'test -f crates/app/src/plugins/tts_host.rs && grep -q "fn execute_http" crates/app/src/plugins/tts_host.rs && grep -q "fn execute_websocket" crates/app/src/plugins/tts_host.rs && grep -q "pub fn store_secret" crates/app/src/plugins/tts_host.rs && grep -q "pub fn spawn_audio" crates/app/src/plugins/tts_host.rs && grep -q -- "--noproxy" crates/app/src/plugins/tts_host.rs'
@@ -913,6 +913,49 @@ PY2'
 check "Iteration 31 correction gives Spotlight and global search shared native selection input semantics" bash -c 'grep -q "fn begin_search_input_pointer" crates/app/src/ui/window.rs && grep -q "fn update_search_input_drag" crates/app/src/ui/window.rs && grep -q "fn apply_search_input_history" crates/app/src/ui/window.rs && test "$(grep -c "background_color: Some(Hsla::from(EDITOR_SELECTION_BG))" crates/app/src/ui/window.rs)" -ge 2 && grep -q "SearchInputSnapshot" crates/app/src/models/search_state.rs && grep -q "search_input_history_restores_query_and_utf16_selection" crates/app/src/models/search_state.rs'
 check "Iteration 31 architecture spike ADRs and handbook amendment are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-31-editor-hot-path-spike.md && test -f docs/adr/0021-adaptive-read-aloud-recording-and-plugin-visuals.md && test -f docs/adr/0022-content-addressed-minimap-atlas-and-scroll-hot-path.md && grep -q "ADR-0021" docs/adr/README.md && grep -q "ADR-0022" docs/adr/README.md && grep -q "ADR-0022" docs/architecture/inkvault-iteration-31-editor-hot-path-spike.md && grep -q "ADR-0022 supersedes the interim fixed-tile minimap attempt" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && grep -q "35.10. Iteration 31" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
 check "Iteration 31 report is bundled" test -f docs/iteration_reports/inkvault-iteration-31-report.md
+
+
+
+# Iteration 32: target telemetry-driven retained wrapped-text path and supplied Rust 1.98 Clippy repair.
+check "Iteration 32 keeps render telemetry opt-in while exposing actual direct and fallback paths" bash -c 'grep -q "debug-dev \*args:" Justfile && grep -q "INKVAULT_RENDER_TELEMETRY" Justfile crates/app/src/render_telemetry.rs && grep -q "direct_wrapped" crates/app/src/render_telemetry.rs && grep -q "high-level reasons" crates/app/src/render_telemetry.rs && grep -q "editor.wrap_shape_miss" crates/app/src/render_telemetry.rs'
+check "Iteration 32 retains wrapped GPUI text in a bounded content-addressed editor cache" bash -c 'grep -q "EDITOR_WRAPPED_TEXT_CACHE_LIMIT: usize = 1024" crates/app/src/ui/window.rs && grep -q "struct EditorWrappedTextKey" crates/app/src/ui/window.rs && grep -q "wrap_width_bits: fast_path_width.to_bits()" crates/app/src/ui/window.rs && grep -q "shape_editor_static_wrapped" crates/app/src/ui/window.rs && grep -q "text_system().*shape_text\|\.shape_text(" crates/app/src/ui/window.rs && grep -q "wrapped_placeholder" crates/app/src/ui/window.rs crates/app/src/ui/editor_viewport_paint.rs'
+check "Iteration 32 wrapped direct scene preserves GPUI explicit-line hit testing and one paint boundary" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+w=Path("crates/app/src/ui/window.rs").read_text()
+p=Path("crates/app/src/ui/editor_viewport_paint.rs").read_text()
+assert "Wrapped(EditorWrappedTextLayout)" in w
+assert "line_start_ix = line_end_ix + 1" in w
+assert "line_start_ix += line.len() + 1" in w
+assert "PreparedRow::Wrapped" in p
+assert "TextAlign::Left" in p
+assert "line.paint_background(" in p and "line.paint(" in p
+assert "ViewportScene" in p
+PY2'
+check "Iteration 32 supplied Clippy findings are repaired without blanket lint suppression" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+session=Path("crates/core/src/session.rs").read_text()
+raster=Path("crates/app/src/minimap/rasterizer.rs").read_text()
+front=Path("crates/app/src/plugins/automation/frontmatter.rs").read_text()
+manifest=Path("crates/app/src/plugins/manifest.rs").read_text()
+read=Path("crates/app/src/plugins/read_aloud.rs").read_text()
+tts=Path("crates/app/src/plugins/tts_host.rs").read_text()
+assert "let mut settings = AppSettings {" in session
+assert "activity_rail_system_order: vec![" in session
+assert "use std::sync::Arc;" in raster
+assert "fn logical_text<" not in front and "fn line_ending<" not in front
+assert "struct ManifestSectionDrafts<" in manifest and "struct ManifestSectionOutput<" in manifest
+assert "icon) = self.icon.as_deref()\n            && !is_safe_svg_basename(icon)" in manifest
+assert "color) = self.color.as_deref()\n            && !is_hex_color(color)" in manifest
+assert "Plugin(Box<PluginTtsBackend>)" in read
+assert "#[derive(Clone, Debug, Default)]\npub enum SpeechBackend" in read
+assert "#[default]\n    System" in read
+assert "Queue(Box<SpeakRequest>)" in read
+assert "plan.timeout_ms.div_ceil(1000)" in tts
+for text in (session, raster, front, manifest, read, tts):
+    assert "allow(clippy::" not in text
+PY2'
+check "Iteration 32 evidence spike ADR and handbook amendment are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-32-scroll-hot-path-evidence.md && test -f docs/adr/0023-retained-wrapped-editor-scene.md && grep -q "ADR-0023" docs/adr/README.md && grep -q "35.11. Iteration 32" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
+check "Iteration 32 report is bundled" test -f docs/iteration_reports/inkvault-iteration-32-report.md
 
 printf '\nSUMMARY: PASS=%d FAIL=%d\n' "$pass" "$fail"
 (( fail == 0 ))

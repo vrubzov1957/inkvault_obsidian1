@@ -34,19 +34,19 @@ pub enum PlaybackStatus {
     Finished,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum SpeechBackend {
+    #[default]
     System,
-    Plugin(PluginTtsBackend),
-}
-
-impl Default for SpeechBackend {
-    fn default() -> Self {
-        Self::System
-    }
+    Plugin(Box<PluginTtsBackend>),
 }
 
 impl SpeechBackend {
+    #[must_use]
+    pub fn plugin(backend: PluginTtsBackend) -> Self {
+        Self::Plugin(Box::new(backend))
+    }
+
     #[must_use]
     pub fn display_name(&self) -> &str {
         match self {
@@ -126,7 +126,7 @@ pub struct SpeakEvent {
 }
 
 enum WorkerRequest {
-    Queue(SpeakRequest),
+    Queue(Box<SpeakRequest>),
     Pause,
     Resume,
     Stop,
@@ -185,7 +185,7 @@ impl ReadAloudWorker {
 
     pub fn speak(&self, request: SpeakRequest) -> bool {
         self.requests
-            .try_send(WorkerRequest::Queue(request))
+            .try_send(WorkerRequest::Queue(Box::new(request)))
             .is_ok()
     }
 
@@ -491,6 +491,7 @@ fn handle_worker_request(
 ) {
     match request {
         WorkerRequest::Queue(request) => {
+            let request = *request;
             if accept_request(state, request.clone()) {
                 send_event(tx, &request, SpeakEventKind::Queued);
             }

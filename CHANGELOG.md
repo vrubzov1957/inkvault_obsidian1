@@ -1,5 +1,14 @@
 # Changelog
 
+## Iteration 32 — measured wrapped-text scroll path and Rust 1.98 Clippy repair — 2026-09-10
+
+- Used the opt-in Iteration-31 target telemetry to move the editor performance diagnosis away from minimap/cache speculation: sustained ~60 Hz scrolling remains ~82-85% CPU even with warm prepared/shape/number caches, while the retained minimap atlas is hit-only and its app-owned paint scope is negligible.
+- Extended the existing viewport paint scene to eligible static wrapped text. GPUI 0.2.2 `WrappedLine` results are retained in a bounded content/typography/wrap-width cache, list rows materialize fixed-height placeholders, and one viewport canvas replays cached text instead of recreating high-level `StyledText` measured layouts on every warm scroll frame.
+- Corrected render telemetry so direct counters describe the path actually used, added `direct_wrapped`, wrapped-shape cache miss timing, and typed high-level fallback reasons. The `INKVAULT_RENDER_TELEMETRY` / `just debug-dev` path remains opt-in and unchanged for normal development runs.
+- Kept dynamic selection/caret/search, hanging-prefix/list, code, quote and other special rows on the existing rich path; `DisplayMap` and GPUI `ListState` remain projection/scroll authorities. ADR-0023 records the boundary and the Nexus v131 evidence used as reference.
+- Repaired every source diagnostic in the supplied Rust 1.98 Clippy report without blanket suppressions: struct-literal test initialization, rasterizer test `Arc`, lifetime elision, manifest validation/helper shape, boxed TTS enum/worker payloads with derived default, and `div_ceil`.
+- Native Rust fmt/Clippy/test/build and target macOS performance verification remain required because this artifact host has no Rust toolchain or GPUI target runtime.
+
 ## Iteration 30 — viewport paint batching and usable TTS-provider Read Aloud — 2026-09-09
 
 - Moved eligible cached editor text and physical line numbers from per-row paint callbacks into one viewport-level GPUI canvas while keeping `ListState`, row geometry/hit testing, wrapped/code/image and dynamic-decoration paths unchanged. This follows the measured Nexus hot-path pattern without importing its terminal architecture.

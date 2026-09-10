@@ -24,6 +24,7 @@ pub enum Stage {
     EditorDynamicPrepare,
     EditorPreparedCacheMiss,
     EditorShapeCacheMiss,
+    EditorWrappedShapeCacheMiss,
     EditorNumberShapeCacheMiss,
     EditorPointerPrepaint,
     EditorStaticPrepaint,
@@ -33,7 +34,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::WorkspaceBuild,
         Self::EditorHostBuild,
         Self::EditorPrepareSurface,
@@ -42,6 +43,7 @@ impl Stage {
         Self::EditorDynamicPrepare,
         Self::EditorPreparedCacheMiss,
         Self::EditorShapeCacheMiss,
+        Self::EditorWrappedShapeCacheMiss,
         Self::EditorNumberShapeCacheMiss,
         Self::EditorPointerPrepaint,
         Self::EditorStaticPrepaint,
@@ -64,6 +66,7 @@ impl Stage {
             Self::EditorDynamicPrepare => "editor.dynamic_prepare",
             Self::EditorPreparedCacheMiss => "editor.prepare_miss",
             Self::EditorShapeCacheMiss => "editor.shape_miss",
+            Self::EditorWrappedShapeCacheMiss => "editor.wrap_shape_miss",
             Self::EditorNumberShapeCacheMiss => "editor.number_shape_miss",
             Self::EditorPointerPrepaint => "editor.pointer_prepaint",
             Self::EditorStaticPrepaint => "editor.static_prepaint",
@@ -82,11 +85,18 @@ pub enum Counter {
     EditorRowsDynamic,
     EditorRowsStatic,
     EditorRowsFastShaped,
+    EditorRowsWrappedDirect,
     EditorRowsRich,
+    EditorRowsRichDynamic,
+    EditorRowsRichHanging,
+    EditorRowsRichCode,
+    EditorRowsRichOther,
     EditorPreparedLookups,
     EditorPreparedMisses,
     EditorShapeLookups,
     EditorShapeMisses,
+    EditorWrappedShapeLookups,
+    EditorWrappedShapeMisses,
     EditorNumberShapeLookups,
     EditorNumberShapeMisses,
     EditorPointerRows,
@@ -101,18 +111,25 @@ pub enum Counter {
 }
 
 impl Counter {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 29] = [
         Self::WorkspaceFrames,
         Self::EditorSurfaceFrames,
         Self::EditorRowsMaterialized,
         Self::EditorRowsDynamic,
         Self::EditorRowsStatic,
         Self::EditorRowsFastShaped,
+        Self::EditorRowsWrappedDirect,
         Self::EditorRowsRich,
+        Self::EditorRowsRichDynamic,
+        Self::EditorRowsRichHanging,
+        Self::EditorRowsRichCode,
+        Self::EditorRowsRichOther,
         Self::EditorPreparedLookups,
         Self::EditorPreparedMisses,
         Self::EditorShapeLookups,
         Self::EditorShapeMisses,
+        Self::EditorWrappedShapeLookups,
+        Self::EditorWrappedShapeMisses,
         Self::EditorNumberShapeLookups,
         Self::EditorNumberShapeMisses,
         Self::EditorPointerRows,
@@ -310,6 +327,8 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
     let prepare_misses = value(Counter::EditorPreparedMisses);
     let shape_lookups = value(Counter::EditorShapeLookups);
     let shape_misses = value(Counter::EditorShapeMisses);
+    let wrapped_shape_lookups = value(Counter::EditorWrappedShapeLookups);
+    let wrapped_shape_misses = value(Counter::EditorWrappedShapeMisses);
     let number_lookups = value(Counter::EditorNumberShapeLookups);
     let number_misses = value(Counter::EditorNumberShapeMisses);
 
@@ -320,18 +339,27 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
         editor_frames as f64 / interval_secs,
     );
     eprintln!(
-        "  editor rows: static={} dynamic={} fast_shaped={} rich={} pointer={} viewport_painted={}",
+        "  editor rows: static={} dynamic={} direct_single={} direct_wrapped={} high_level={} pointer={} viewport_painted={}",
         value(Counter::EditorRowsStatic),
         value(Counter::EditorRowsDynamic),
         value(Counter::EditorRowsFastShaped),
+        value(Counter::EditorRowsWrappedDirect),
         value(Counter::EditorRowsRich),
         value(Counter::EditorPointerRows),
         value(Counter::EditorViewportRowsPainted),
     );
     eprintln!(
-        "  caches: prepare miss={prepare_misses}/{prepare_lookups} ({:.1}%) shape miss={shape_misses}/{shape_lookups} ({:.1}%) number miss={number_misses}/{number_lookups} ({:.1}%)",
+        "  high-level reasons: dynamic={} hanging={} code={} other={}",
+        value(Counter::EditorRowsRichDynamic),
+        value(Counter::EditorRowsRichHanging),
+        value(Counter::EditorRowsRichCode),
+        value(Counter::EditorRowsRichOther),
+    );
+    eprintln!(
+        "  caches: prepare miss={prepare_misses}/{prepare_lookups} ({:.1}%) shape miss={shape_misses}/{shape_lookups} ({:.1}%) wrap miss={wrapped_shape_misses}/{wrapped_shape_lookups} ({:.1}%) number miss={number_misses}/{number_lookups} ({:.1}%)",
         miss_percent(prepare_misses, prepare_lookups),
         miss_percent(shape_misses, shape_lookups),
+        miss_percent(wrapped_shape_misses, wrapped_shape_lookups),
         miss_percent(number_misses, number_lookups),
     );
     eprintln!(
