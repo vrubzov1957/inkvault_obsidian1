@@ -802,7 +802,21 @@ fn delete_secret_platform(plugin_id: &str, slot: &str) -> Result<(), TtsHostErro
     }
 }
 
-pub fn spawn_audio(output: TtsSynthesisOutput) -> Result<(Child, PathBuf), TtsHostError> {
+/// Playback-ready TTS artifact. Conversion and private temp-file I/O happen while the previous
+/// chunk is still playing; the audible boundary only has to spawn the platform player.
+#[derive(Debug)]
+pub struct PreparedAudio {
+    path: PathBuf,
+    extension: &'static str,
+}
+
+impl Drop for PreparedAudio {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn prepare_audio(output: TtsSynthesisOutput) -> Result<PreparedAudio, TtsHostError> {
     let (extension, bytes) = match output.format {
         TtsAudioFormat::Wav => ("wav", output.audio),
         TtsAudioFormat::Mp3 => ("mp3", output.audio),
@@ -816,15 +830,16 @@ pub fn spawn_audio(output: TtsSynthesisOutput) -> Result<(Child, PathBuf), TtsHo
             )
         }
     };
-    let temp = audio_temp_path(extension)?;
-    write_private(&temp, &bytes).map_err(|error| TtsHostError::Playback(error.to_string()))?;
-    match spawn_audio_player(&temp, extension) {
-        Ok(child) => Ok((child, temp)),
-        Err(error) => {
-            let _ = fs::remove_file(&temp);
-            Err(error)
-        }
+    let path = audio_temp_path(extension)?;
+    if let Err(error) = write_private(&path, &bytes) {
+        let _ = fs::remove_file(&path);
+        return Err(TtsHostError::Playback(error.to_string()));
     }
+    Ok(PreparedAudio { path, extension })
+}
+
+pub fn spawn_prepared_audio(audio: &PreparedAudio) -> Result<Child, TtsHostError> {
+    spawn_audio_player(&audio.path, audio.extension)
 }
 
 #[must_use]
@@ -1201,10 +1216,6 @@ fn mp3_duration_seconds(bytes: &[u8]) -> Option<f64> {
         cursor += frame_len;
     }
     (frames > 0).then_some(seconds)
-}
-
-pub fn cleanup_audio(path: &Path) {
-    let _ = fs::remove_file(path);
 }
 
 fn pcm_to_wav(sample_rate: u32, channels: u8, pcm: Vec<u8>) -> Result<Vec<u8>, TtsHostError> {

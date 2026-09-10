@@ -51,7 +51,10 @@ pub enum SpotlightItem {
 pub enum SpotlightItemKey {
     Command(&'static str),
     Path(String),
-    Content(String),
+    Content {
+        relative_path: String,
+        match_start: Option<usize>,
+    },
     RecentQuery(String),
 }
 
@@ -61,7 +64,10 @@ impl SpotlightItem {
         match self {
             Self::Command(command) => SpotlightItemKey::Command(command.spec.id),
             Self::Path(item) => SpotlightItemKey::Path(item.relative_path.0.to_string()),
-            Self::Content(hit) => SpotlightItemKey::Content(hit.relative_path.clone()),
+            Self::Content(hit) => SpotlightItemKey::Content {
+                relative_path: hit.relative_path.clone(),
+                match_start: hit.match_range.as_ref().map(|range| range.start),
+            },
             Self::RecentQuery(query) => SpotlightItemKey::RecentQuery(query.clone()),
         }
     }

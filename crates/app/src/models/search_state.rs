@@ -17,6 +17,9 @@ pub enum SearchMode {
 pub struct PendingSearchJump {
     pub relative_path: String,
     pub terms: Arc<[String]>,
+    /// Fast-path exact indexed-body occurrence captured with a content result. Revalidated
+    /// against the current document before use because the index may lag an edit.
+    pub range_hint: Option<Range<usize>>,
 }
 
 #[derive(Clone, Debug)]
@@ -351,6 +354,9 @@ mod tests {
                 title: None,
                 snippet: "needle".into(),
                 terms: Arc::from(vec!["needle".to_owned()]),
+                match_range: None,
+                match_index: None,
+                match_count: None,
                 score: 0.0,
                 rank: Default::default(),
             }],
@@ -383,6 +389,9 @@ mod tests {
             title: None,
             snippet: "note".into(),
             terms: Arc::from(vec!["note".to_owned()]),
+            match_range: None,
+            match_index: None,
+            match_count: None,
             score: 0.0,
             rank: Default::default(),
         });

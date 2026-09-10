@@ -4056,6 +4056,62 @@ Target macOS CPU/frame-pacing claims still require Instruments/GPUI runtime meas
 same note, font, window geometry, minimap setting and display refresh rate. Source-level elimination
 of minimap raster/upload work is not a substitute for that gate.
 
+## 35.11. Iteration 32 semantic tables, occurrence-aware Spotlight, playback-ready TTS and scroll correction amendment
+
+ADR-0023 records the narrow authority changes required by target-observed Iteration-32 correctness
+issues. The underlying source/editor, FTS5, GPUI `ListState` and host/plugin trust boundaries remain
+unchanged.
+
+- Markdown pipe tables are one semantic Live Preview block group. A conservative header + delimiter
+  recognizer may project inactive rows into rendered cells (including delimiter alignment), but when
+  the caret enters any row the whole table group reveals source. Escaped pipes and inline-code pipes
+  do not form cell boundaries. This is intentionally smaller than current Obsidian's richer table
+  manipulation UI: row/column controls, cell navigation and WYSIWYG structural mutation remain a
+  dedicated future editor feature rather than a second hidden document model.
+- Newline caret reveal is a post-mutation/post-projection action. Enter queues the updated physical
+  source line and only asks `ListState::scroll_to_reveal_item` after the new `DisplayMap` and item
+  count are synchronized; editing code must not scroll against the stale pre-edit virtual list.
+- Search-index schema/ranking remains one FTS5 row per note. Global/folder content search stays one
+  ranked candidate per file and may annotate that row with the first literal body range plus total
+  occurrence count. Exact file scope may expand the confirmed file hit host-side into source-ordered
+  occurrence candidates, each with exact byte range/index/count. Spotlight presents the filename
+  once, count badge at the top-right and one-line highlighted context beneath; the unscoped result
+  tranche remains bounded.
+- Speech planning has one provider-agnostic chunk policy shared by playback and recording: target
+  1000 Unicode scalar values, preferred minimum 800 and hard planning cap 1200. Packing prefers a
+  nearby complete paragraph when it fits, avoids starting a long next paragraph merely to consume
+  its short opening sentence, and still honors hard exclusion/caret boundaries. The Rust TTS guest
+  SDK hard input cap is raised from the stale 600 to 1200 so the provider boundary accepts every
+  host-planned segment; this is the root cause of the observed internal `1..=600` recording error.
+  If target testing later proves a *remote upstream* lower cap, that provider must expose/negotiate
+  its capability; recording must not quietly fork a private chunker and recreate playback/record
+  drift.
+- In the host Read Aloud pipeline, `Prepared` means playback-ready host audio. Provider output
+  conversion (including PCM-to-WAV) and private temporary-file materialization finish before a
+  prepared item is published. Audible handoff starts only the platform player, and the prepared
+  artifact is deleted by RAII after playback/cancellation/error. This removes known conversion/file
+  work from the chunk boundary but does not claim provider silence or per-process player startup has
+  disappeared; target audio/CPU traces remain the evidence gate.
+- Floating Read Aloud preview text is whitespace-flattened and height-bounded; host controls may use
+  larger SVGs and tooltips. Turning Follow from off to on during active playback immediately reveals
+  the current chunk. macOS Now Playing/remote-command integration remains deferred under the
+  cheap/simple gate because supported integration requires a native MediaPlayer
+  `MPNowPlayingInfoCenter`/`MPRemoteCommandCenter` lifecycle rather than an `afplay` option.
+- Header filename rename reuses the existing UTF-8-safe `RenameEdit.selection_anchor` for mouse drag
+  selection. It does not introduce a separate header text buffer or rename transaction.
+- GPUI `ListState` remains the only editor scroll authority. Stable source-line estimates still own
+  scrollbar visibility and thumb **extent** so selection/wrapping prepaint cannot resize the thumb.
+  Previous completed materialized-row bounds may be sampled only to correct thumb **progress** from
+  the genuinely visible source overlap; they are observational, one-frame-late geometry and must not
+  become minimap geometry or a second scroll model. A terminal thumb drag targets the final list
+  item and lets `ListState` perform its real bottom clamp.
+
+These refinements preserve the existing safety/performance gates: no new dependency or unsafe Rust,
+no FTS schema migration, no new plugin authority, and no claim of native correctness/performance
+without target Rust checks and macOS runtime verification.
+
+---
+
 # 36. Source basis and implementation choices
 
 ## 36.1. Source-locked decisions inherited from `inkvault-foundation-research-v2.md`

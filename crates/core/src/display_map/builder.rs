@@ -1,5 +1,6 @@
 use super::{
-    CodeBlockPart, DisplayMap, EmbeddedImageContentKey, TextStyleId, VisualBlock, VisualRun,
+    CodeBlockPart, DisplayMap, EmbeddedImageContentKey, MarkdownTableAlignment, MarkdownTableCell,
+    MarkdownTableRow, MarkdownTableRowKind, TextStyleId, VisualBlock, VisualRun,
 };
 use crate::{
     Revision, SourceOffset,
@@ -20,6 +21,13 @@ struct SourceLine<'a> {
     code_block: Option<(usize, CodeBlockPart)>,
     code_line_number: Option<usize>,
     code_language: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct TableLineInfo {
+    group: usize,
+    kind: MarkdownTableRowKind,
+    alignments: Vec<MarkdownTableAlignment>,
 }
 
 #[must_use]
@@ -52,9 +60,13 @@ pub fn build_display_map_with_source_mode(
     let mut lines = source_lines(source);
     classify_fenced_code(&mut lines);
     let source_line_count = lines.len().max(1);
+    let table_lines = classify_markdown_tables(&lines);
     let active_code_group = lines
         .get(reveal_line)
         .and_then(|line| line.code_block.map(|(group, _)| group));
+    let active_table_group = table_lines
+        .get(reveal_line)
+        .and_then(|info| info.as_ref().map(|info| info.group));
 
     let mut blocks = Vec::with_capacity(lines.len().max(1));
     for (line_index, line) in lines.iter().enumerate() {
@@ -64,6 +76,8 @@ pub fn build_display_map_with_source_mode(
             reveal_line,
             reveal_cursor,
             active_code_group,
+            table_lines.get(line_index).and_then(Option::as_ref),
+            active_table_group,
             show_source,
         ));
     }
@@ -78,6 +92,7 @@ pub fn build_display_map_with_source_mode(
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Body,
             runs: Vec::new(),
         });
@@ -111,6 +126,7 @@ pub fn build_plain_display_map(source: &str, revision: Revision) -> DisplayMap {
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Body,
             runs: if line.raw.is_empty() {
                 Vec::new()
@@ -133,6 +149,7 @@ pub fn build_plain_display_map(source: &str, revision: Revision) -> DisplayMap {
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Body,
             runs: Vec::new(),
         });
@@ -158,6 +175,7 @@ pub fn build_plain_display_map(source: &str, revision: Revision) -> DisplayMap {
 pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap {
     let mut lines = source_lines(source);
     classify_fenced_code(&mut lines);
+    let table_lines = classify_markdown_tables(&lines);
     let source_line_count = lines.len().max(1);
 
     if source.is_empty() {
@@ -174,6 +192,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                 code_language: None,
                 list_content_start: None,
                 task_marker: None,
+                table_row: None,
                 block_style: TextStyleId::Body,
                 runs: Vec::new(),
             }],
@@ -187,6 +206,24 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
     while line_index < lines.len() {
         let line = &lines[line_index];
 
+        // Tables are semantic blocks too: Reading mode keeps one projected row per source row
+        // instead of collapsing their newlines as paragraph soft breaks.
+        if let Some(table_info) = table_lines.get(line_index).and_then(Option::as_ref) {
+            blocks.push(build_visual_block(
+                line_index,
+                line,
+                usize::MAX,
+                None,
+                None,
+                Some(table_info),
+                None,
+                false,
+            ));
+            line_index += 1;
+            strip_leading_from_hard_break = false;
+            continue;
+        }
+
         // Fenced code keeps exact physical rows. Soft/hard Markdown break rules do not apply
         // inside code blocks, and preserving per-row blocks keeps syntax highlighting/code chrome
         // identical between editing and Reading mode.
@@ -195,6 +232,8 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                 line_index,
                 line,
                 usize::MAX,
+                None,
+                None,
                 None,
                 None,
                 false,
@@ -271,6 +310,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
             code_language: None,
             list_content_start,
             task_marker,
+            table_row: None,
             block_style,
             runs,
         });
@@ -291,9 +331,15 @@ fn build_visual_block(
     reveal_line: usize,
     reveal_cursor: Option<SourceOffset>,
     active_code_group: Option<usize>,
+    table_info: Option<&TableLineInfo>,
+    active_table_group: Option<usize>,
     show_source: bool,
 ) -> VisualBlock {
-    let raw_reveal = show_source || line_index == reveal_line;
+    // Obsidian Live Preview treats a Markdown table as one semantic source block: when the caret
+    // enters any table row the complete table source is exposed. Outside it, rows are projected.
+    let raw_reveal = show_source
+        || line_index == reveal_line
+        || table_info.is_some_and(|info| active_table_group == Some(info.group));
     let code_block = line.code_block.map(|(_, part)| part);
     let code_language = line.code_language.clone();
     let list_prefix = code_block
@@ -348,9 +394,242 @@ fn build_visual_block(
         code_language,
         list_content_start,
         task_marker,
+        table_row: table_info
+            .filter(|_| !raw_reveal && code_block.is_none())
+            .map(|info| build_markdown_table_row(line, info)),
         block_style,
         runs,
     }
+}
+
+fn classify_markdown_tables(lines: &[SourceLine<'_>]) -> Vec<Option<TableLineInfo>> {
+    let mut output = vec![None; lines.len()];
+    let mut line_index = 0usize;
+    let mut group = 0usize;
+
+    while line_index + 1 < lines.len() {
+        let header = &lines[line_index];
+        let separator = &lines[line_index + 1];
+        if header.code_block.is_some() || separator.code_block.is_some() {
+            line_index += 1;
+            continue;
+        }
+        let Some(header_cells) = split_table_cells(header.raw) else {
+            line_index += 1;
+            continue;
+        };
+        let Some(separator_cells) = split_table_cells(separator.raw) else {
+            line_index += 1;
+            continue;
+        };
+        if header_cells.len() != separator_cells.len() || header_cells.is_empty() {
+            line_index += 1;
+            continue;
+        }
+        let alignments = separator_cells
+            .iter()
+            .map(|range| table_separator_alignment(&separator.raw[range.clone()]))
+            .collect::<Option<Vec<_>>>();
+        let Some(alignments) = alignments else {
+            line_index += 1;
+            continue;
+        };
+
+        output[line_index] = Some(TableLineInfo {
+            group,
+            kind: MarkdownTableRowKind::Header,
+            alignments: alignments.clone(),
+        });
+        output[line_index + 1] = Some(TableLineInfo {
+            group,
+            kind: MarkdownTableRowKind::Separator,
+            alignments: alignments.clone(),
+        });
+
+        let mut next = line_index + 2;
+        while next < lines.len()
+            && lines[next].code_block.is_none()
+            && !lines[next].raw.trim().is_empty()
+            && split_table_cells(lines[next].raw).is_some()
+        {
+            output[next] = Some(TableLineInfo {
+                group,
+                kind: MarkdownTableRowKind::Body,
+                alignments: alignments.clone(),
+            });
+            next += 1;
+        }
+        group += 1;
+        line_index = next;
+    }
+
+    output
+}
+
+/// Split a pipe-table row while ignoring escaped pipes and pipes inside inline code spans. The
+/// returned byte ranges are trimmed cell contents and exclude optional outer pipes.
+fn split_table_cells(line: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut escaped = false;
+    let mut code_ticks = 0usize;
+    let bytes = line.as_bytes();
+    let mut index = 0usize;
+    let mut saw_pipe = false;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if !escaped => {
+                escaped = true;
+                index += 1;
+                continue;
+            }
+            b'`' if !escaped => {
+                let width = bytes[index..]
+                    .iter()
+                    .take_while(|byte| **byte == b'`')
+                    .count();
+                if code_ticks == 0 {
+                    code_ticks = width;
+                } else if code_ticks == width {
+                    code_ticks = 0;
+                }
+                index += width;
+                escaped = false;
+                continue;
+            }
+            b'|' if !escaped && code_ticks == 0 => {
+                segments.push(start..index);
+                start = index + 1;
+                saw_pipe = true;
+            }
+            _ => {}
+        }
+        escaped = false;
+        index += 1;
+    }
+    if !saw_pipe {
+        return None;
+    }
+    segments.push(start..line.len());
+
+    if segments
+        .first()
+        .is_some_and(|range| line[range.clone()].trim().is_empty())
+    {
+        segments.remove(0);
+    }
+    if segments
+        .last()
+        .is_some_and(|range| line[range.clone()].trim().is_empty())
+    {
+        segments.pop();
+    }
+    if segments.is_empty() {
+        return None;
+    }
+
+    Some(
+        segments
+            .into_iter()
+            .map(|range| trim_table_cell_range(line, range))
+            .collect(),
+    )
+}
+
+fn trim_table_cell_range(line: &str, mut range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    while range.start < range.end
+        && line[range.start..range.end]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+    {
+        range.start += line[range.start..range.end]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+    }
+    while range.start < range.end
+        && line[range.start..range.end]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+    {
+        range.end -= line[range.start..range.end]
+            .chars()
+            .next_back()
+            .map_or(1, char::len_utf8);
+    }
+    range
+}
+
+fn table_separator_alignment(cell: &str) -> Option<MarkdownTableAlignment> {
+    let cell = cell.trim();
+    let left = cell.starts_with(':');
+    let right = cell.ends_with(':');
+    let core = cell.trim_matches(':');
+    if core.len() < 3 || !core.bytes().all(|byte| byte == b'-') {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => MarkdownTableAlignment::Center,
+        (true, false) => MarkdownTableAlignment::Left,
+        (false, true) => MarkdownTableAlignment::Right,
+        (false, false) => MarkdownTableAlignment::Default,
+    })
+}
+
+fn build_markdown_table_row(line: &SourceLine<'_>, info: &TableLineInfo) -> MarkdownTableRow {
+    let ranges = split_table_cells(line.raw).unwrap_or_default();
+    let cells = info
+        .alignments
+        .iter()
+        .enumerate()
+        .map(|(index, alignment)| {
+            let relative = ranges
+                .get(index)
+                .cloned()
+                .unwrap_or(line.raw.len()..line.raw.len());
+            let source =
+                SourceOffset(line.start + relative.start)..SourceOffset(line.start + relative.end);
+            let text = line
+                .raw
+                .get(relative.clone())
+                .map(|cell| {
+                    visible_run_text(&project_inline(
+                        cell,
+                        line.start + relative.start,
+                        TextStyleId::Body,
+                        RevealMode::inactive(),
+                    ))
+                    .replace("\\|", "|")
+                })
+                .unwrap_or_default();
+            MarkdownTableCell {
+                source,
+                text,
+                alignment: *alignment,
+            }
+        })
+        .collect();
+    MarkdownTableRow {
+        kind: info.kind,
+        cells,
+    }
+}
+
+fn visible_run_text(runs: &[VisualRun]) -> String {
+    let mut output = String::new();
+    for run in runs {
+        match run {
+            VisualRun::Text { text, .. } => output.push_str(text),
+            VisualRun::Replacement { label, .. } | VisualRun::Image { label, .. } => {
+                output.push_str(label);
+            }
+            VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => {}
+        }
+    }
+    output
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

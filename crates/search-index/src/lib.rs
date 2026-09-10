@@ -21,6 +21,7 @@ pub use reader::SearchWorker;
 pub use writer::IndexWriter;
 
 use inkvault_core::QueryGeneration;
+use regex::RegexBuilder;
 use rusqlite::{Connection, Row, params};
 use std::{
     path::{Path, PathBuf},
@@ -205,7 +206,8 @@ impl SearchDatabase {
         let terms: Arc<[String]> = Arc::from(query::terms(user_query));
         let select = "SELECT f.id,f.rel_path,f.file_name,f.title,\
                       snippet(notes_fts,3,'','', ' … ', 18),\
-                      bm25(notes_fts,8.0,4.0,2.0,1.0) AS bm25_score\n\
+                      bm25(notes_fts,8.0,4.0,2.0,1.0) AS bm25_score,\
+                      notes_fts.body\n\
                       FROM notes_fts JOIN files f ON f.id=notes_fts.rowid\n\
                       WHERE notes_fts MATCH ?1";
         let order = " ORDER BY bm25_score LIMIT 50";
@@ -214,18 +216,46 @@ impl SearchDatabase {
             None => {
                 let mut statement = self.connection.prepare(&format!("{select}{order}"))?;
                 let rows = statement.query_map([expression], |row| {
-                    hit_from_row(row, generation, terms.clone())
+                    let mut hit = hit_from_row(row, generation, terms.clone())?;
+                    let body = row.get::<_, String>(6)?;
+                    summarize_body_occurrences(&mut hit, &body);
+                    Ok(hit)
                 })?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
             }
             Some(SearchScope::File(path)) => {
-                let mut statement = self
-                    .connection
-                    .prepare(&format!("{select} AND f.rel_path = ?2{order}"))?;
+                // FTS ranks one row per indexed note. Spotlight's file scope is an occurrence
+                // picker, however, so expand that confirmed file match into stable source-order
+                // literal occurrences. Keeping the FTS gate preserves query semantics/ranking;
+                // the host-side expansion gives every candidate an exact jump range.
+                let mut statement = self.connection.prepare(&format!(
+                    "{select} AND f.rel_path = ?2 ORDER BY bm25_score LIMIT 1"
+                ))?;
                 let rows = statement.query_map(params![expression, path], |row| {
-                    hit_from_row(row, generation, terms.clone())
+                    Ok((
+                        hit_from_row(row, generation, terms.clone())?,
+                        row.get::<_, String>(6)?,
+                    ))
                 })?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+                let mut output = Vec::new();
+                for row in rows {
+                    let (base, body) = row?;
+                    let ranges = literal_match_ranges(&body, &terms);
+                    let match_count = ranges.len();
+                    if match_count == 0 {
+                        output.push(base);
+                        continue;
+                    }
+                    for (match_index, match_range) in ranges.into_iter().enumerate() {
+                        let mut hit = base.clone();
+                        hit.snippet = snippet_around_match(&body, &match_range);
+                        hit.match_range = Some(match_range);
+                        hit.match_index = Some(match_index + 1);
+                        hit.match_count = Some(match_count);
+                        output.push(hit);
+                    }
+                }
+                Ok(output)
             }
             Some(SearchScope::Folder(path)) => {
                 let prefix = format!("{}/%", escape_like(path.trim_end_matches('/')));
@@ -233,7 +263,10 @@ impl SearchDatabase {
                     "{select} AND f.rel_path LIKE ?2 ESCAPE '^'{order}"
                 ))?;
                 let rows = statement.query_map(params![expression, prefix], |row| {
-                    hit_from_row(row, generation, terms.clone())
+                    let mut hit = hit_from_row(row, generation, terms.clone())?;
+                    let body = row.get::<_, String>(6)?;
+                    summarize_body_occurrences(&mut hit, &body);
+                    Ok(hit)
                 })?;
                 rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
             }
@@ -264,9 +297,67 @@ fn hit_from_row(
         title,
         snippet: row.get(4)?,
         terms,
+        match_range: None,
+        match_index: None,
+        match_count: None,
         score: -bm25,
         rank,
     })
+}
+
+fn summarize_body_occurrences(hit: &mut SearchHit, body: &str) {
+    let ranges = literal_match_ranges(body, &hit.terms);
+    if let Some(first) = ranges.first().cloned() {
+        hit.snippet = snippet_around_match(body, &first);
+        hit.match_range = Some(first);
+        hit.match_count = Some(ranges.len());
+    }
+}
+
+fn literal_match_ranges(body: &str, terms: &[String]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    for term in terms.iter().filter(|term| !term.is_empty()) {
+        let Ok(regex) = RegexBuilder::new(&regex::escape(term))
+            .case_insensitive(true)
+            .build()
+        else {
+            continue;
+        };
+        ranges.extend(regex.find_iter(body).map(|found| found.range()));
+    }
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(previous) = merged.last_mut()
+            && range.start < previous.end
+        {
+            previous.end = previous.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+fn snippet_around_match(body: &str, range: &std::ops::Range<usize>) -> String {
+    const CONTEXT_BYTES: usize = 96;
+    let mut start = range.start.saturating_sub(CONTEXT_BYTES);
+    while start > 0 && !body.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = range.end.saturating_add(CONTEXT_BYTES).min(body.len());
+    while end < body.len() && !body.is_char_boundary(end) {
+        end += 1;
+    }
+    let prefix = (start > 0).then_some("… ").unwrap_or("");
+    let suffix = (end < body.len()).then_some(" …").unwrap_or("");
+    format!(
+        "{prefix}{}{suffix}",
+        body[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
 }
 
 fn escape_like(value: &str) -> String {

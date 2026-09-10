@@ -133,3 +133,71 @@ fn rel_path_and_privileged_prefix_are_retrievable_but_body_prefix_is_not() {
     assert!(!hits[0].rank.path_component_exact);
     assert!(hits[0].score.is_finite());
 }
+
+#[test]
+fn global_search_reports_file_occurrence_count_but_keeps_one_ranked_row() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db = SearchDatabase::open(temp.path().join("index.sqlite")).expect("db");
+    db.upsert(&IndexDocument {
+        relative_path: "notes/repeated.md".into(),
+        file_name: "repeated.md".into(),
+        title: None,
+        body: "needle first\nother text\nNeedle second\nneedle third".into(),
+        mtime_ns: 1,
+        size_bytes: 49,
+        content_hash: None,
+    })
+    .expect("upsert");
+
+    let hits = db.search(QueryGeneration(30), "needle").expect("search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].match_count, Some(3));
+    assert_eq!(hits[0].match_index, None);
+    assert_eq!(
+        hits[0].match_range.as_ref().map(|range| range.start),
+        Some(0)
+    );
+    assert!(hits[0].snippet.to_lowercase().contains("needle"));
+}
+
+#[test]
+fn file_scoped_search_expands_every_occurrence_into_a_stable_candidate() {
+    use inkvault_search_index::SearchScope;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db = SearchDatabase::open(temp.path().join("index.sqlite")).expect("db");
+    let body = "alpha needle one\nneedle two\nlast NEEDLE three";
+    db.upsert(&IndexDocument {
+        relative_path: "notes/repeated.md".into(),
+        file_name: "repeated.md".into(),
+        title: None,
+        body: body.into(),
+        mtime_ns: 1,
+        size_bytes: body.len() as i64,
+        content_hash: None,
+    })
+    .expect("upsert");
+
+    let hits = db
+        .search_scoped(
+            QueryGeneration(31),
+            "needle",
+            Some(&SearchScope::File("notes/repeated.md".into())),
+        )
+        .expect("file search");
+    assert_eq!(hits.len(), 3);
+    assert_eq!(
+        hits.iter().map(|hit| hit.match_index).collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3)]
+    );
+    assert!(hits.iter().all(|hit| hit.match_count == Some(3)));
+    let starts = hits
+        .iter()
+        .map(|hit| hit.match_range.as_ref().expect("exact occurrence").start)
+        .collect::<Vec<_>>();
+    assert!(starts.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(
+        hits.iter()
+            .all(|hit| hit.snippet.to_lowercase().contains("needle"))
+    );
+}

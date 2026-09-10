@@ -1,8 +1,8 @@
 use inkvault_core::{
     Revision, SourceOffset,
     display_map::{
-        CodeBlockPart, TextStyleId, VisualRun, build_display_map,
-        build_display_map_with_source_mode, build_reading_display_map,
+        CodeBlockPart, MarkdownTableAlignment, MarkdownTableRowKind, TextStyleId, VisualRun,
+        build_display_map, build_display_map_with_source_mode, build_reading_display_map,
     },
 };
 
@@ -462,4 +462,48 @@ fn data_image_collapses_until_caret_enters_its_exact_source_range() {
             .any(|run| matches!(run, VisualRun::Image { .. }))
     );
     assert_eq!(revealed.blocks[0].visible_text(), source);
+}
+
+#[test]
+fn inactive_markdown_table_projects_cells_and_alignment_metadata() {
+    let source = "| Name | Count |\n| :--- | ---: |\n| **Vault** | 2 |\n";
+    let map = build_display_map(source, Revision(40), usize::MAX);
+
+    let header = map.blocks[0].table_row.as_ref().expect("rendered header");
+    assert_eq!(header.kind, MarkdownTableRowKind::Header);
+    assert_eq!(header.cells.len(), 2);
+    assert_eq!(header.cells[0].text, "Name");
+    assert_eq!(header.cells[0].alignment, MarkdownTableAlignment::Left);
+    assert_eq!(header.cells[1].alignment, MarkdownTableAlignment::Right);
+
+    let separator = map.blocks[1].table_row.as_ref().expect("separator row");
+    assert_eq!(separator.kind, MarkdownTableRowKind::Separator);
+    let body = map.blocks[2].table_row.as_ref().expect("rendered body");
+    assert_eq!(body.kind, MarkdownTableRowKind::Body);
+    assert_eq!(body.cells[0].text, "Vault");
+    assert_eq!(body.cells[1].text, "2");
+}
+
+#[test]
+fn caret_inside_table_reveals_the_whole_semantic_table_source() {
+    let source = "before\n| A | B |\n| --- | --- |\n| one | two |\nafter\n";
+    let map = build_display_map(source, Revision(41), 3);
+
+    for block in &map.blocks[1..=3] {
+        assert!(block.raw_reveal);
+        assert!(block.table_row.is_none());
+        assert!(block.visible_text().contains('|'));
+    }
+    assert!(!map.blocks[0].raw_reveal);
+    assert!(!map.blocks[4].raw_reveal);
+}
+
+#[test]
+fn table_parser_ignores_escaped_and_inline_code_pipes() {
+    let source = "| left\\|pipe | `code|pipe` |\n| --- | --- |\n| x | y |\n";
+    let map = build_display_map(source, Revision(42), usize::MAX);
+    let header = map.blocks[0].table_row.as_ref().expect("rendered header");
+    assert_eq!(header.cells.len(), 2);
+    assert_eq!(header.cells[0].text, "left|pipe");
+    assert_eq!(header.cells[1].text, "code|pipe");
 }

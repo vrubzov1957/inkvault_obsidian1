@@ -64,6 +64,34 @@ pub enum VisualRun {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownTableAlignment {
+    Default,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownTableRowKind {
+    Header,
+    Separator,
+    Body,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownTableCell {
+    pub source: Range<SourceOffset>,
+    pub text: String,
+    pub alignment: MarkdownTableAlignment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownTableRow {
+    pub kind: MarkdownTableRowKind,
+    pub cells: Vec<MarkdownTableCell>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisualBlock {
     pub source: Range<SourceOffset>,
@@ -79,6 +107,9 @@ pub struct VisualBlock {
     pub list_content_start: Option<SourceOffset>,
     /// Source range of `[ ]` / `[x]` / `[X]` for task-list rows.
     pub task_marker: Option<Range<SourceOffset>>,
+    /// Parsed table-row metadata for rendered Markdown tables. Editing mode exposes this only
+    /// while the caret is outside the table; entering any row reveals the whole table as source.
+    pub table_row: Option<MarkdownTableRow>,
     pub block_style: TextStyleId,
     pub runs: Vec<VisualRun>,
 }

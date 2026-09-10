@@ -1,6 +1,6 @@
 use crate::ranking::RankComponents;
 use inkvault_core::QueryGeneration;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct IndexDocument {
@@ -21,6 +21,14 @@ pub struct SearchHit {
     pub title: Option<String>,
     pub snippet: String,
     pub terms: Arc<[String]>,
+    /// Exact indexed-body occurrence used as a jump hint. Global/folder search records the first
+    /// literal body occurrence while keeping one ranked row per file; file scope expands every
+    /// occurrence into its own candidate.
+    pub match_range: Option<Range<usize>>,
+    /// One-based occurrence ordinal only when file-scoped search is expanded.
+    pub match_index: Option<usize>,
+    /// Number of literal indexed-body occurrences represented by this file result.
+    pub match_count: Option<usize>,
     /// Search-index-normalized lexical score. Higher is better.
     pub score: f64,
     pub rank: RankComponents,

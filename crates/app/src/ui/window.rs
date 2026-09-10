@@ -67,17 +67,18 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    AnyWindowHandle, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    Point, Render, Rgba, ScrollWheelEvent, ShapedLine, SharedString, StyledText, TextLayout,
-    TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill, font,
-    img, list, prelude::*, px, rems, size,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent, ShapedLine,
+    SharedString, StyledText, TextLayout, TextRun, Timer, UTF16Selection, WeakEntity, Window,
+    WindowControlArea, canvas, div, fill, font, img, list, prelude::*, px, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
     display_map::{
-        CodeBlockPart, DisplayMap, VisualBlock, inline_reveal_spans_at, visible_byte_to_source,
+        CodeBlockPart, DisplayMap, MarkdownTableAlignment, MarkdownTableRowKind, VisualBlock,
+        inline_reveal_spans_at, visible_byte_to_source,
     },
     document::{CoordinateMapper, Document, EditorAdapter, encode_utf8, load_note_file},
     external_workspace::{
@@ -115,7 +116,7 @@ use inkvault_search_index::{
     title_from_source,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     rc::Rc,
@@ -4078,6 +4079,26 @@ fn tree_projection_cache_matches(
         && cache.manual_epoch == manual_epoch
 }
 
+struct TtsControlTooltip {
+    text: SharedString,
+}
+
+impl Render for TtsControlTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .text_size(px(11.0))
+            .text_color(TEXT_CHROME)
+            .child(self.text.clone())
+    }
+}
+
 #[derive(Clone)]
 struct PendingTtsConsent {
     backend: PluginTtsBackend,
@@ -4775,8 +4796,17 @@ impl WorkspaceWindow {
     }
 
     fn set_read_aloud_follow(&mut self, follow: bool, cx: &mut Context<Self>) {
+        let reveal_current = follow
+            && !self.read_aloud.follow
+            && !matches!(
+                self.read_aloud.status,
+                PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
+            );
         self.read_aloud.follow = follow;
         self.app.settings.read_aloud.follow = follow;
+        if reveal_current {
+            self.ensure_current_read_aloud_visible();
+        }
         self.persist_app_settings();
         cx.notify();
     }
@@ -6930,7 +6960,12 @@ impl WorkspaceWindow {
         }
         if edited || moved {
             self.sync_reveal_to_active_cursor();
-            if moved {
+            if edited && key == "enter" {
+                // `insert_markdown_newline` can add a visual-list item. Reveal only after the
+                // next projection/list sync; querying the old ListState here leaves a new tail
+                // caret below the viewport.
+                self.queue_active_caret_reveal_after_layout();
+            } else if moved {
                 self.ensure_active_caret_visible();
             }
             cx.notify();
@@ -6995,6 +7030,22 @@ impl WorkspaceWindow {
             self.editor.reveal_line = line;
             self.editor.invalidate_projection();
         }
+    }
+
+    fn queue_active_caret_reveal_after_layout(&mut self) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        let cursor = document.editor.cursor_offset().0.min(source.len());
+        let line = source[..cursor]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        self.editor.pending_caret_reveal_source_line = Some(line);
     }
 
     /// Keep keyboard-driven caret navigation inside the editor viewport. The paint-ready
@@ -8740,6 +8791,7 @@ impl WorkspaceWindow {
                         self.search.pending_jump = Some(PendingSearchJump {
                             relative_path: hit.relative_path,
                             terms: hit.terms,
+                            range_hint: hit.match_range,
                         });
                         self.close_spotlight();
                         self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
@@ -8796,6 +8848,7 @@ impl WorkspaceWindow {
                 self.search.pending_jump = file_id.map(|_| PendingSearchJump {
                     relative_path: hit.relative_path,
                     terms: hit.terms,
+                    range_hint: hit.match_range,
                 });
                 if let Some(file_id) = file_id {
                     if self
@@ -8825,7 +8878,14 @@ impl WorkspaceWindow {
                 return;
             }
             let source = document.editor.source();
-            if let Some(range) = locate_current_match(&source, &pending.terms) {
+            let hinted = pending.range_hint.clone().filter(|range| {
+                range.start < range.end
+                    && range.end <= source.len()
+                    && source.is_char_boundary(range.start)
+                    && source.is_char_boundary(range.end)
+                    && !snippet_highlights(&source[range.clone()], &pending.terms).is_empty()
+            });
+            if let Some(range) = hinted.or_else(|| locate_current_match(&source, &pending.terms)) {
                 let _ = document
                     .editor
                     .select(SourceOffset(range.start), SourceOffset(range.end));
@@ -11567,6 +11627,70 @@ impl WorkspaceWindow {
         )
     }
 
+    fn editor_scrollbar_observed_units(&self, item_count: usize) -> Option<(f32, f32, bool)> {
+        let map = self
+            .editor
+            .current_projection()
+            .filter(|map| map.blocks.len() == item_count)?;
+        let viewport = self.editor_list.viewport_bounds();
+        let viewport_top = f32::from(viewport.origin.y);
+        let viewport_bottom = viewport_top + f32::from(viewport.size.height);
+        if viewport_bottom <= viewport_top + 0.5 {
+            return None;
+        }
+
+        // These bounds are from the previous completed prepaint. Keeping them for one render is
+        // deliberate: GPUI only supplies the real shaped-row heights after the scrollbar element
+        // has already been built. The stable source-unit thumb extent remains unchanged; observed
+        // geometry is used only to map the thumb's *position* to the genuinely visible content.
+        let rows = self.editor_pointer_rows.borrow();
+        let mut seen = HashSet::new();
+        let mut visible_units = 0.0_f32;
+        let mut top_candidate: Option<(f32, f32)> = None;
+        let mut last_item_fully_visible = false;
+
+        for row in rows.iter() {
+            if row.block_index >= item_count || !seen.insert(row.block_index) {
+                continue;
+            }
+            let row_top = f32::from(row.bounds.origin.y);
+            let row_height = f32::from(row.bounds.size.height).max(1.0);
+            let row_bottom = row_top + row_height;
+            let overlap = (row_bottom.min(viewport_bottom) - row_top.max(viewport_top)).max(0.0);
+            if overlap <= 0.0 {
+                continue;
+            }
+            let Some(range) = map.source_line_range_for_block(row.block_index) else {
+                continue;
+            };
+            let span = range.end.saturating_sub(range.start).max(1) as f32;
+            let visible_fraction = (overlap / row_height).clamp(0.0, 1.0);
+            visible_units += span * visible_fraction;
+
+            let hidden_above = ((viewport_top - row_top) / row_height).clamp(0.0, 1.0);
+            let observed_top = range.start as f32 + span * hidden_above;
+            match top_candidate {
+                Some((candidate_y, _)) if candidate_y <= row_top => {}
+                _ => top_candidate = Some((row_top, observed_top)),
+            }
+
+            if row.block_index + 1 == item_count && row_bottom <= viewport_bottom + 1.0 {
+                last_item_fully_visible = true;
+            }
+        }
+
+        let (_, top_units) = top_candidate?;
+        if visible_units <= f32::EPSILON {
+            return None;
+        }
+        let total_units = map.source_line_count.max(1) as f32;
+        Some((
+            top_units.clamp(0.0, total_units),
+            visible_units.clamp(1.0, total_units),
+            last_item_fully_visible,
+        ))
+    }
+
     fn editor_scrollbar_target_offset(
         &self,
         target_progress: f32,
@@ -11576,6 +11700,15 @@ impl WorkspaceWindow {
         if item_count == 0 {
             return ListOffset {
                 item_ix: 0,
+                offset_in_item: px(0.0),
+            };
+        }
+        if target_progress >= 0.999 {
+            // Let ListState perform its own bottom clamp from the final item. Source-unit estimates
+            // cannot know the cold row's final wrapped height, and using them here used to stop a
+            // scrollbar drag before the document's real bottom.
+            return ListOffset {
+                item_ix: item_count.saturating_sub(1),
                 offset_in_item: px(0.0),
             };
         }
@@ -11653,20 +11786,27 @@ impl WorkspaceWindow {
                 if viewport_height <= 0.5 || item_count == 0 {
                     return None;
                 }
-                let (total_units, visible_units, top_units) =
+                let (total_units, stable_visible_units, stable_top_units) =
                     self.editor_scrollbar_units(viewport_height, item_count);
-                if visible_units >= total_units {
+                if stable_visible_units >= total_units {
                     return None;
                 }
-                let max_top_units = total_units - visible_units;
+                let max_top_units = total_units - stable_visible_units;
                 if max_top_units <= f32::EPSILON {
                     return None;
                 }
-                let progress = scrollbar_progress_from_units(top_units, total_units, visible_units);
+                let (top_units, progress_visible_units, at_real_bottom) = self
+                    .editor_scrollbar_observed_units(item_count)
+                    .unwrap_or((stable_top_units, stable_visible_units, false));
+                let progress = if at_real_bottom {
+                    1.0
+                } else {
+                    scrollbar_progress_from_units(top_units, total_units, progress_visible_units)
+                };
                 Some((
                     origin_y,
                     viewport_height,
-                    (visible_units / total_units).clamp(0.0, 1.0),
+                    (stable_visible_units / total_units).clamp(0.0, 1.0),
                     progress,
                 ))
             }
@@ -14800,6 +14940,7 @@ impl WorkspaceWindow {
             let pending = PendingSearchJump {
                 relative_path: hit.relative_path.clone(),
                 terms: hit.terms.clone(),
+                range_hint: hit.match_range.clone(),
             };
             row = row.on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(file_id) = file_id {
@@ -16069,6 +16210,19 @@ impl WorkspaceWindow {
                 self.editor.top_visible_line = line;
                 self.editor.scrolled_from_top = line > 0;
             }
+        } else if let Some(source_line) = self.editor.pending_caret_reveal_source_line.take() {
+            let item_count = self.editor_list.item_count();
+            if item_count > 0 {
+                let item_ix = map
+                    .block_index_for_source_line(source_line)
+                    .unwrap_or(0)
+                    .min(item_count - 1);
+                self.editor_list.scroll_to_reveal_item(item_ix);
+                let top = self.editor_list.logical_scroll_top();
+                self.editor.top_visible_line = top.item_ix;
+                self.editor.scrolled_from_top =
+                    top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
+            }
         }
     }
 
@@ -16393,35 +16547,45 @@ impl WorkspaceWindow {
         }
         let status = self.read_aloud_status_label();
         let rendering = self.read_aloud.status == PlaybackStatus::Preparing;
-        let text = if self.read_aloud.status == PlaybackStatus::Error {
-            self.read_aloud
-                .error
-                .clone()
-                .unwrap_or_else(|| "Read Aloud failed".into())
-        } else {
-            self.read_aloud
-                .current()
-                .map(|segment| segment.text.clone())
-                .unwrap_or_default()
-        };
+        let text = compact_single_line_preview(
+            &if self.read_aloud.status == PlaybackStatus::Error {
+                self.read_aloud
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Read Aloud failed".into())
+            } else {
+                self.read_aloud
+                    .current()
+                    .map(|segment| segment.text.clone())
+                    .unwrap_or_default()
+            },
+            180,
+        );
         let count = self
             .read_aloud
             .plan
             .as_ref()
             .map_or(0, |plan| plan.segments.len());
         let index = self.read_aloud.index.saturating_add(1).min(count);
-        let button = |id: &'static str, icon_path: &'static str, icon_color: Hsla| {
-            div()
-                .id(id)
-                .size(rems(28.0 / 16.0))
-                .rounded_sm()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
-                .child(icons::icon(icon_path, 15.0, icon_color))
-        };
+        let button =
+            |id: &'static str, icon_path: &'static str, icon_color: Hsla, tooltip: &'static str| {
+                div()
+                    .id(id)
+                    .size(rems(30.0 / 16.0))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .tooltip(move |_, app| {
+                        app.new(|_| TtsControlTooltip {
+                            text: SharedString::from(tooltip),
+                        })
+                        .into()
+                    })
+                    .child(icons::icon(icon_path, 18.0, icon_color))
+            };
         let mut buffer_health = div().flex().items_center().gap(rems(5.0 / 16.0));
         for offset in 0..3 {
             buffer_health = buffer_health.child(
@@ -16442,7 +16606,8 @@ impl WorkspaceWindow {
                 div()
                     .w(rems(650.0 / 16.0))
                     .max_w_full()
-                    .min_h(rems(64.0 / 16.0))
+                    .h(rems(64.0 / 16.0))
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -16507,6 +16672,7 @@ impl WorkspaceWindow {
                                     "read-aloud-previous-paragraph",
                                     icons::TTS_PREVIOUS_PARAGRAPH,
                                     ICON_MUTED.into(),
+                                    "Previous paragraph",
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| {
@@ -16519,6 +16685,7 @@ impl WorkspaceWindow {
                                     "read-aloud-previous",
                                     icons::TTS_PREVIOUS,
                                     ICON_MUTED.into(),
+                                    "Previous chunk",
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| {
@@ -16537,20 +16704,35 @@ impl WorkspaceWindow {
                                         icons::TTS_PAUSE
                                     },
                                     TEXT_CHROME.into(),
+                                    if self.read_aloud.status == PlaybackStatus::Paused {
+                                        "Resume"
+                                    } else if self.read_aloud.status == PlaybackStatus::Error {
+                                        "Retry current chunk"
+                                    } else {
+                                        "Pause"
+                                    },
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
                             )
                             .child(
-                                button("read-aloud-next", icons::TTS_NEXT, ICON_MUTED.into())
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                button(
+                                    "read-aloud-next",
+                                    icons::TTS_NEXT,
+                                    ICON_MUTED.into(),
+                                    "Next chunk",
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.move_read_aloud(1, false, cx)
-                                    })),
+                                    }),
+                                ),
                             )
                             .child(
                                 button(
                                     "read-aloud-next-paragraph",
                                     icons::TTS_NEXT_PARAGRAPH,
                                     ICON_MUTED.into(),
+                                    "Next paragraph",
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.move_read_aloud(1, true, cx)),
@@ -16565,6 +16747,7 @@ impl WorkspaceWindow {
                                     } else {
                                         ICON_MUTED.into()
                                     },
+                                    "Toggle follow current chunk",
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
@@ -16583,16 +16766,26 @@ impl WorkspaceWindow {
                                     } else {
                                         ICON_MUTED.into()
                                     },
+                                    if self.read_aloud_recording.status
+                                        == RecordingStatus::Rendering
+                                    {
+                                        "Stop recording"
+                                    } else {
+                                        "Record speech to file"
+                                    },
                                 )
                                 .on_click(cx.listener(
                                     |this, _, _, cx| this.toggle_read_aloud_recording(cx),
                                 )),
                             )
                             .child(
-                                button("read-aloud-stop", icons::TTS_STOP, ICON_MUTED.into())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),
-                                    ),
+                                button(
+                                    "read-aloud-stop",
+                                    icons::TTS_STOP,
+                                    ICON_MUTED.into(),
+                                    "Stop playback",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_read_aloud(cx))),
                             ),
                     ),
             )
@@ -16827,6 +17020,97 @@ impl WorkspaceWindow {
         row
     }
 
+    fn render_spotlight_content_row(
+        &self,
+        index: usize,
+        hit: &inkvault_search_index::SearchHit,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selected = index == self.search.selected;
+        let snippet_text = single_line_snippet(&hit.snippet);
+        let highlights = snippet_highlights(&snippet_text, &hit.terms)
+            .into_iter()
+            .map(|range| {
+                (
+                    range,
+                    HighlightStyle {
+                        color: Some(Hsla::from(TEXT)),
+                        background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let snippet = StyledText::new(snippet_text).with_highlights(highlights);
+        let occurrence_badge = match (hit.match_index, hit.match_count) {
+            (Some(current), Some(total)) => Some(format!("{current} / {total}")),
+            (None, Some(total)) => Some(total.to_string()),
+            _ => None,
+        };
+        let mut row = div()
+            .id(("spotlight-content-row", index))
+            .min_h(rems(50.0 / 16.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .hover(|style| style.bg(BG_HOVER))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.search.selected = index;
+                this.activate_search_selection(window, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w(rems(0.0 / 16.0))
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(ui_text_px(&self.app.settings, 12.5))
+                            .text_color(TEXT)
+                            .child(self.display_name_for_search_path(&hit.relative_path)),
+                    )
+                    .when_some(occurrence_badge, |top, badge| {
+                        top.child(
+                            div()
+                                .flex_none()
+                                .rounded_sm()
+                                .bg(BG_SELECTED)
+                                .px_2()
+                                .pt(px(1.0))
+                                .pb(px(1.0))
+                                .text_size(ui_text_px(&self.app.settings, 9.5))
+                                .text_color(TEXT_MUTED)
+                                .child(badge),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(rems(0.0 / 16.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                    .text_color(TEXT_MUTED)
+                    .child(snippet),
+            );
+        if selected {
+            row = row.bg(BG_SELECTED);
+        }
+        row
+    }
+
     fn render_spotlight_section_header(&self, label: String) -> gpui::Div {
         div()
             .h(rems(26.0 / 16.0))
@@ -16852,7 +17136,7 @@ impl WorkspaceWindow {
         let mut flat_index = 0usize;
         let mut results = div()
             .id("spotlight-results")
-            .max_h(rems(520.0 / 16.0))
+            .max_h(rems(360.0 / 16.0))
             .overflow_y_scroll()
             .p_2();
         if let Some(strip) = self.render_search_correction_strip(cx) {
@@ -16887,15 +17171,8 @@ impl WorkspaceWindow {
                         "CONTENT IN {}",
                         scope.display_name
                     )));
-                for hit in content.iter().take(MAX_VISIBLE_RESULTS) {
-                    let detail = single_line_snippet(&hit.snippet);
-                    results = results.child(self.render_spotlight_row(
-                        flat_index,
-                        self.display_name_for_search_path(&hit.relative_path),
-                        detail,
-                        self.display_search_path_detail(&hit.relative_path),
-                        cx,
-                    ));
+                for hit in &content {
+                    results = results.child(self.render_spotlight_content_row(flat_index, hit, cx));
                     flat_index += 1;
                 }
                 if content.is_empty() && !query.trim().is_empty() {
@@ -17012,13 +17289,7 @@ impl WorkspaceWindow {
                 );
             } else {
                 for hit in content.iter().take(12) {
-                    results = results.child(self.render_spotlight_row(
-                        flat_index,
-                        self.display_name_for_search_path(&hit.relative_path),
-                        single_line_snippet(&hit.snippet),
-                        self.display_search_path_detail(&hit.relative_path),
-                        cx,
-                    ));
+                    results = results.child(self.render_spotlight_content_row(flat_index, hit, cx));
                     flat_index += 1;
                 }
             }
@@ -17087,8 +17358,8 @@ impl WorkspaceWindow {
             }))
             .flex()
             .justify_center()
-            .items_start()
-            .pt(rems(58.0 / 16.0))
+            .items_center()
+            .pb(rems(72.0 / 16.0))
             .child(
                 div()
                     .w(rems(MODAL_WIDTH / 16.0))
@@ -20357,9 +20628,11 @@ impl Render for EditorSurface {
             0.0
         };
         workspace.editor_block_layouts.borrow_mut().clear();
-        workspace.editor_pointer_rows.borrow_mut().clear();
-        let editor_block_layouts = workspace.editor_block_layouts.clone();
+        // Keep the previous prepaint rows alive until scrollbar geometry has been calculated for
+        // this render. The first newly prepainted row below atomically starts the next snapshot.
         let editor_pointer_rows = workspace.editor_pointer_rows.clone();
+        let editor_pointer_rows_reset = Rc::new(Cell::new(false));
+        let editor_block_layouts = workspace.editor_block_layouts.clone();
         let prepared_blocks = self.prepared_blocks.clone();
         let shaped_lines = self.shaped_lines.clone();
         let number_lines = self.number_lines.clone();
@@ -20561,20 +20834,23 @@ impl Render for EditorSurface {
             let capture_map = map_for_list.clone();
             let capture_layouts = editor_block_layouts.clone();
             let capture_pointer_rows = editor_pointer_rows.clone();
+            let capture_pointer_rows_reset = editor_pointer_rows_reset.clone();
             element = element.child(
                 canvas(
                     move |bounds, _, _| {
                         let _prepaint_scope = render_telemetry::scope(Stage::EditorPointerPrepaint);
                         render_telemetry::increment(Counter::EditorPointerRows);
-                        capture_pointer_rows
-                            .borrow_mut()
-                            .push(EditorPointerRowLayout {
-                                bounds,
-                                block_index: index,
-                                line_index,
-                                layout: pointer_capture_layout.clone(),
-                                visible_offset: pointer_visible_offset,
-                            });
+                        let mut pointer_rows = capture_pointer_rows.borrow_mut();
+                        if !capture_pointer_rows_reset.replace(true) {
+                            pointer_rows.clear();
+                        }
+                        pointer_rows.push(EditorPointerRowLayout {
+                            bounds,
+                            block_index: index,
+                            line_index,
+                            layout: pointer_capture_layout.clone(),
+                            visible_offset: pointer_visible_offset,
+                        });
                         if let Some(layout) = ready_layout.as_ref() {
                             capture_layouts.borrow_mut().push(EditorBlockLayout {
                                 map: capture_map.clone(),
@@ -20987,6 +21263,19 @@ impl Render for WorkspaceWindow {
     }
 }
 
+fn compact_single_line_preview(value: &str, max_chars: usize) -> String {
+    let normalized = single_line_snippet(value);
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let mut preview = normalized
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    preview.push('…');
+    preview
+}
+
 fn inline_title_styled_text(value: String, selection: Option<Range<usize>>) -> StyledText {
     let len = value.len();
     let mut highlights = Vec::new();
@@ -21067,8 +21356,12 @@ fn render_inline_title_block(
         let text = inline_title_styled_text(edit.value.clone(), rename_selection_range(edit));
         let layout = text.layout().clone();
         let caret_layout = layout.clone();
-        let click_layout = layout;
+        let click_layout = layout.clone();
+        let drag_layout = layout;
         let rename_weak = weak.clone();
+        let drag_weak = weak.clone();
+        let release_weak = weak.clone();
+        let release_out_weak = weak.clone();
         let outside_weak = weak;
         let caret = workspace.caret_visible.then(|| {
             canvas(
@@ -21102,13 +21395,19 @@ fn render_inline_title_block(
                         if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
                             edit.file_id == file_id && edit.surface == RenameSurface::Header
                         }) {
-                            if event.modifiers.shift && edit.selection_anchor.is_none() {
-                                edit.selection_anchor = Some(edit.cursor);
-                            } else if !event.modifiers.shift {
-                                edit.selection_anchor = None;
+                            let previous_cursor = clamp_char_boundary(&edit.value, edit.cursor);
+                            if event.modifiers.shift {
+                                if edit.selection_anchor.is_none() {
+                                    edit.selection_anchor = Some(previous_cursor);
+                                }
+                            } else {
+                                // Keep an anchor for the duration of the pointer gesture. A plain
+                                // click collapses it again on mouse-up, while a drag turns it into
+                                // the same editable selection model used by keyboard Shift+Arrow.
+                                edit.selection_anchor =
+                                    Some(clamp_char_boundary(&edit.value, cursor));
                             }
                             edit.cursor = clamp_char_boundary(&edit.value, cursor);
-                            rename_finish_selection(edit, event.modifiers.shift);
                             this.reset_caret_blink();
                         }
                         window.focus(&this.focus_handle);
@@ -21116,6 +21415,44 @@ fn render_inline_title_block(
                     });
                 },
             )
+            .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let cursor = drag_layout
+                    .index_for_position(event.position)
+                    .unwrap_or_else(|nearest| nearest)
+                    .min(drag_layout.len());
+                let _ = drag_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        edit.cursor = clamp_char_boundary(&edit.value, cursor);
+                        this.reset_caret_blink();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                let _ = release_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        rename_finish_pointer_selection(edit);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                let _ = release_out_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        rename_finish_pointer_selection(edit);
+                        cx.notify();
+                    }
+                });
+            })
             .on_mouse_down_out(move |_, _, app| {
                 let _ = outside_weak.update(app, |this, cx| {
                     let _ = this.commit_rename();
@@ -21127,7 +21464,11 @@ fn render_inline_title_block(
     } else {
         let click_text = inline_title_styled_text(filename.clone(), None);
         let click_layout = click_text.layout().clone();
-        let click_weak = weak;
+        let drag_layout = click_layout.clone();
+        let click_weak = weak.clone();
+        let drag_weak = weak.clone();
+        let release_weak = weak.clone();
+        let release_out_weak = weak;
         title = title
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
@@ -21144,7 +21485,9 @@ fn render_inline_title_block(
                             edit.file_id == file_id && edit.surface == RenameSurface::Header
                         }) {
                             edit.cursor = clamp_char_boundary(&edit.value, cursor);
-                            edit.selection_anchor = None;
+                            // Preserve the press point so this same pointer gesture can immediately
+                            // extend the selection even before the active rename element repaints.
+                            edit.selection_anchor = Some(edit.cursor);
                         }
                         this.reset_caret_blink();
                         window.focus(&this.focus_handle);
@@ -21152,6 +21495,44 @@ fn render_inline_title_block(
                     });
                 },
             )
+            .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let cursor = drag_layout
+                    .index_for_position(event.position)
+                    .unwrap_or_else(|nearest| nearest)
+                    .min(drag_layout.len());
+                let _ = drag_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        edit.cursor = clamp_char_boundary(&edit.value, cursor);
+                        this.reset_caret_blink();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                let _ = release_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        rename_finish_pointer_selection(edit);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                let _ = release_out_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        rename_finish_pointer_selection(edit);
+                        cx.notify();
+                    }
+                });
+            })
             .child(click_text);
     }
 
@@ -21248,7 +21629,76 @@ fn render_editor_block(
     } else {
         editor_block::indent_guide_count(source_line)
     };
-    let inner = if is_code {
+    let inner = if let Some(table) = block.table_row.as_ref() {
+        if table.kind == MarkdownTableRowKind::Separator {
+            // The Markdown delimiter row is structural syntax. Keep it represented by a compact
+            // rule so source-line mapping remains stable without displaying raw `---` markers.
+            div()
+                .w_full()
+                .h(px(1.0 * ui_zoom))
+                .bg(BORDER)
+                .cursor(CursorStyle::IBeam)
+        } else {
+            let is_header = table.kind == MarkdownTableRowKind::Header;
+            let mut row = div()
+                .w_full()
+                .min_w(rems(0.0 / 16.0))
+                .min_h(px(editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale))
+                .flex()
+                .border_l_1()
+                .border_r_1()
+                .border_b_1()
+                .border_color(BORDER)
+                .font_family(text_font_family.to_owned())
+                .text_size(px(editor_block::font_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale))
+                .text_color(TEXT)
+                .cursor(CursorStyle::IBeam);
+            if is_header {
+                row = row.border_t_1().bg(BG_SELECTED.with_alpha(0.35));
+            }
+            for (cell_index, cell) in table.cells.iter().enumerate() {
+                let mut cell_view = div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .px_2()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center();
+                cell_view = match cell.alignment {
+                    MarkdownTableAlignment::Center => cell_view.justify_center(),
+                    MarkdownTableAlignment::Right => cell_view.justify_end(),
+                    MarkdownTableAlignment::Default | MarkdownTableAlignment::Left => cell_view,
+                };
+                if cell_index > 0 {
+                    cell_view = cell_view.border_l_1().border_color(BORDER);
+                }
+                let content = if is_header && !cell.text.is_empty() {
+                    StyledText::new(cell.text.clone()).with_highlights(vec![(
+                        0..cell.text.len(),
+                        HighlightStyle {
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        },
+                    )])
+                } else {
+                    StyledText::new(cell.text.clone())
+                };
+                row = row.child(cell_view.child(content));
+            }
+            row
+        }
+    } else if is_code {
         let line_height =
             px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
         let code_available_width =
@@ -21927,6 +22377,14 @@ fn rename_finish_selection(edit: &mut RenameEdit, extend: bool) {
             .selection_anchor
             .is_some_and(|anchor| anchor == edit.cursor)
     {
+        edit.selection_anchor = None;
+    }
+}
+
+fn rename_finish_pointer_selection(edit: &mut RenameEdit) {
+    if edit.selection_anchor.is_some_and(|anchor| {
+        clamp_char_boundary(&edit.value, anchor) == clamp_char_boundary(&edit.value, edit.cursor)
+    }) {
         edit.selection_anchor = None;
     }
 }

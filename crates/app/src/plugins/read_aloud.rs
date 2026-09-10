@@ -135,17 +135,25 @@ enum WorkerRequest {
 struct PlayingChild {
     child: Child,
     request: SpeakRequest,
-    audio_path: Option<PathBuf>,
+    /// Keeps the private prepared file alive until the platform player has finished.
+    _prepared_audio: Option<tts_host::PreparedAudio>,
+}
+
+struct PreparedPluginSynthesis {
+    audio: tts_host::PreparedAudio,
+    attempts: u8,
+    render_duration: Duration,
+    audio_seconds: Option<f64>,
 }
 
 struct PendingSynthesis {
     request: SpeakRequest,
-    receiver: Receiver<Result<tts_host::TtsRetryResult, String>>,
+    receiver: Receiver<Result<PreparedPluginSynthesis, String>>,
 }
 
 enum PreparedPayload {
     System,
-    Plugin(inkvault_plugin_runtime::TtsSynthesisOutput),
+    Plugin(tts_host::PreparedAudio),
 }
 
 struct PreparedSpeech {
@@ -538,9 +546,7 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
     match active.child.try_wait() {
         Ok(Some(status)) => {
             let request = active.request.clone();
-            if let Some(path) = active.audio_path.take() {
-                tts_host::cleanup_audio(&path);
-            }
+            // Dropping `PlayingChild` drops its PreparedAudio and removes the private temp file.
             state.playing = None;
             if status.success() {
                 state.next_segment = Some(request.segment_index.saturating_add(1));
@@ -557,9 +563,6 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
         }
         Err(error) => {
             let request = active.request.clone();
-            if let Some(path) = active.audio_path.take() {
-                tts_host::cleanup_audio(&path);
-            }
             state.playing = None;
             send_finished(tx, &request, Err(error.to_string()));
             discard_future(state);
@@ -590,11 +593,11 @@ fn poll_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
                 let metrics = SynthesisMetrics {
                     characters: active.request.text.chars().count(),
                     render_seconds: rendered.render_duration.as_secs_f64(),
-                    audio_seconds: tts_host::audio_duration_seconds(&rendered.output),
+                    audio_seconds: rendered.audio_seconds,
                     attempts: rendered.attempts,
                 };
                 send_event(tx, &active.request, SpeakEventKind::Prepared(metrics));
-                Ok(PreparedPayload::Plugin(rendered.output))
+                Ok(PreparedPayload::Plugin(rendered.audio))
             }
             Err(error) => Err(error),
         };
@@ -646,6 +649,18 @@ fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> boo
                         let result = tts_host::synthesize_with_retry(
                             &backend, text, voice, model, speed, style,
                         )
+                        .and_then(|rendered| {
+                            // Do conversion + private temp write here, while earlier audio can
+                            // still be playing. `start_prepared` must stay boundary-cheap.
+                            let audio_seconds = tts_host::audio_duration_seconds(&rendered.output);
+                            let audio = tts_host::prepare_audio(rendered.output)?;
+                            Ok(PreparedPluginSynthesis {
+                                audio,
+                                attempts: rendered.attempts,
+                                render_duration: rendered.render_duration,
+                                audio_seconds,
+                            })
+                        })
                         .map_err(|error| error.to_string());
                         let _ = result_tx.send(result);
                     });
@@ -686,18 +701,20 @@ fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
     let request = prepared.request;
     let playback = match prepared.payload {
         Err(error) => Err(error),
-        Ok(PreparedPayload::System) => spawn_system_speech(&request).map(|child| (child, None)),
-        Ok(PreparedPayload::Plugin(output)) => tts_host::spawn_audio(output)
-            .map(|(child, path)| (child, Some(path)))
+        Ok(PreparedPayload::System) => spawn_system_speech(&request)
+            .map(|child| (child, None))
+            .map_err(|error| error.to_string()),
+        Ok(PreparedPayload::Plugin(audio)) => tts_host::spawn_prepared_audio(&audio)
+            .map(|child| (child, Some(audio)))
             .map_err(|error| error.to_string()),
     };
     match playback {
-        Ok((child, audio_path)) => {
+        Ok((child, prepared_audio)) => {
             send_event(tx, &request, SpeakEventKind::Started);
             state.playing = Some(PlayingChild {
                 child,
                 request,
-                audio_path,
+                _prepared_audio: prepared_audio,
             });
         }
         Err(error) => {
@@ -747,9 +764,7 @@ fn reset_worker(state: &mut WorkerState) {
     if let Some(mut active) = state.playing.take() {
         let _ = active.child.kill();
         let _ = active.child.wait();
-        if let Some(path) = active.audio_path.take() {
-            tts_host::cleanup_audio(&path);
-        }
+        // PreparedAudio cleanup is RAII and also covers buffered-but-never-played chunks.
     }
     state.generation = None;
     state.next_segment = None;

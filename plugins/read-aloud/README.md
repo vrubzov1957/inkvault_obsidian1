@@ -22,6 +22,12 @@ origin/secret disclosure, enable it, then select a profile under **Settings → 
 Secrets are entered in host UI and stored in OS credentials, never in plugin memory or settings
 JSON. Edge uses a private, unsupported service and may break; Gemini uses
 `POST /v1beta/interactions` with `gemini-3.1-flash-tts-preview`; OpenAI and local servers use
-`POST /v1/audio/speech`. Clear HTTP is accepted only for loopback. Speech projection targets about
-500 Unicode characters per provider chunk and caps a chunk at 650; transport limits remain 4 MiB
-per response, 16 MiB queued audio, two requests in flight, 20 s default/60 s hard.
+`POST /v1/audio/speech`. Clear HTTP is accepted only for loopback. Speech projection is planned centrally by the host at roughly 1,000 Unicode characters per
+provider chunk, with an 800-character preferred minimum and a 1,200-character hard planning cap.
+Playback and background recording consume the same `SpeechPlan`, so they cannot drift into separate
+chunking rules. A provider that advertises or enforces a lower text limit is not silently given a
+different recording splitter; that provider must expose a compatible limit/capability before larger
+chunks can be used safely. Transport limits remain 4 MiB per response, 16 MiB queued audio, two
+requests in flight, 20 s default/60 s hard.
+
+The provider guest SDK hard cap is **1200 Unicode characters**, matching the host planner's hard maximum so playback and background recording cannot diverge at the plugin boundary.

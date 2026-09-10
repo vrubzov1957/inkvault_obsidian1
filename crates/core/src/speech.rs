@@ -8,9 +8,11 @@ use std::ops::Range;
 /// Read-aloud requests are deliberately medium sized. Very small sentence-per-request chunks
 /// amplify provider latency and make the playback buffer fragile, while very large requests are
 /// slower to retry and exceed the practical limits of several hosted TTS APIs.
-pub const TARGET_SPEECH_SEGMENT_CHARS: usize = 500;
-pub const MIN_SPEECH_SEGMENT_CHARS: usize = 280;
-pub const MAX_SPEECH_SEGMENT_CHARS: usize = 650;
+/// Central provider-agnostic TTS chunking policy. Playback and file recording both consume the
+/// same `SpeechPlan`, so one future tuning point cannot silently drift between the two paths.
+pub const TARGET_SPEECH_SEGMENT_CHARS: usize = 1_000;
+pub const MIN_SPEECH_SEGMENT_CHARS: usize = 800;
+pub const MAX_SPEECH_SEGMENT_CHARS: usize = 1_200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechScope {
@@ -158,7 +160,7 @@ fn project_segments(
     {
         // "Read from caret" starts at the first readable sentence at/after the caret. Force a
         // provider chunk boundary here so coalescing preceding paragraphs never makes playback
-        // jump backwards merely to reach the ~500-character target.
+        // jump backwards merely to reach the provider-sized target.
         units[index].force_chunk_start = true;
     }
 
@@ -420,52 +422,26 @@ fn pack_speech_units(units: &[SpeechUnit]) -> Vec<SpeechSegment> {
         pending.unit_count = 0;
     }
 
-    let mut output = Vec::new();
-    let mut pending = PendingChunk::default();
-    for (index, unit) in units.iter().enumerate() {
-        if (unit.hard_break_before || unit.force_chunk_start) && !pending.text.is_empty() {
-            flush(&mut output, &mut pending);
-        }
+    fn pending_len(pending: &PendingChunk) -> usize {
+        pending.text.chars().count()
+    }
 
-        let separator = if pending.text.is_empty() {
-            ""
-        } else if pending.paragraph_end != unit.paragraph {
-            // Preserve structural pauses for providers that understand multiline text. This is
-            // intentionally not whitespace-normalized away: short paragraphs/list items can now
-            // share one request without becoming one run-on sentence.
-            "\n\n"
-        } else {
-            " "
-        };
-        let current_len = pending.text.chars().count();
-        let candidate_len = current_len
-            .saturating_add(separator.chars().count())
-            .saturating_add(unit.text.chars().count());
-        let remaining_after = units[index + 1..]
+    fn units_len(units: &[SpeechUnit]) -> usize {
+        units
             .iter()
-            .take_while(|next| !next.hard_break_before && !next.force_chunk_start)
-            .map(|next| next.text.chars().count().saturating_add(1))
-            .sum::<usize>();
-        let split_near_target = !pending.text.is_empty()
-            && current_len >= MIN_SPEECH_SEGMENT_CHARS
-            && candidate_len > TARGET_SPEECH_SEGMENT_CHARS
-            && remaining_after >= MIN_SPEECH_SEGMENT_CHARS
-            && TARGET_SPEECH_SEGMENT_CHARS.saturating_sub(current_len)
-                <= candidate_len.saturating_sub(TARGET_SPEECH_SEGMENT_CHARS);
-        if !pending.text.is_empty()
-            && (candidate_len > MAX_SPEECH_SEGMENT_CHARS || split_near_target)
-        {
-            flush(&mut output, &mut pending);
-        }
+            .enumerate()
+            .map(|(index, unit)| unit.text.chars().count() + usize::from(index > 0))
+            .sum()
+    }
 
-        let separator = if pending.text.is_empty() {
-            ""
-        } else if pending.paragraph_end != unit.paragraph {
-            "\n\n"
-        } else {
-            " "
-        };
-        pending.text.push_str(separator);
+    fn append_unit(pending: &mut PendingChunk, unit: &SpeechUnit) {
+        if !pending.text.is_empty() {
+            if pending.paragraph_end == unit.paragraph {
+                pending.text.push(' ');
+            } else {
+                pending.text.push_str("\n\n");
+            }
+        }
         pending.text.push_str(&unit.text);
         pending.source_ranges.push(unit.source.clone());
         pending.paragraph.get_or_insert(unit.paragraph);
@@ -473,6 +449,90 @@ fn pack_speech_units(units: &[SpeechUnit]) -> Vec<SpeechSegment> {
         pending.natural_sentence_count += usize::from(unit.natural_sentence);
         pending.unit_count = pending.unit_count.saturating_add(1);
     }
+
+    fn append_group(pending: &mut PendingChunk, group: &[SpeechUnit]) {
+        for unit in group {
+            append_unit(pending, unit);
+        }
+    }
+
+    fn distance_to_target(length: usize) -> usize {
+        length.abs_diff(TARGET_SPEECH_SEGMENT_CHARS)
+    }
+
+    let mut output = Vec::new();
+    let mut pending = PendingChunk::default();
+    let mut index = 0usize;
+
+    while index < units.len() {
+        let first = &units[index];
+        if (first.hard_break_before || first.force_chunk_start) && !pending.text.is_empty() {
+            flush(&mut output, &mut pending);
+        }
+
+        // Treat a paragraph slice as an atomic preference. If the complete next paragraph fits
+        // and brings us closer to the target, absorb it. If it is a long paragraph, flush before
+        // entering it rather than taking only its short first sentence to pad the prior chunk.
+        let mut group_end = index + 1;
+        while group_end < units.len()
+            && units[group_end].paragraph == first.paragraph
+            && !units[group_end].hard_break_before
+            && !units[group_end].force_chunk_start
+        {
+            group_end += 1;
+        }
+        let group = &units[index..group_end];
+        let group_len = units_len(group);
+
+        if group_len <= MAX_SPEECH_SEGMENT_CHARS {
+            if pending.text.is_empty() {
+                append_group(&mut pending, group);
+            } else {
+                let current_len = pending_len(&pending);
+                let candidate_len = current_len.saturating_add(2).saturating_add(group_len);
+                let improves_target =
+                    distance_to_target(candidate_len) < distance_to_target(current_len);
+                if candidate_len <= MAX_SPEECH_SEGMENT_CHARS
+                    && (current_len < MIN_SPEECH_SEGMENT_CHARS || improves_target)
+                {
+                    append_group(&mut pending, group);
+                } else {
+                    flush(&mut output, &mut pending);
+                    append_group(&mut pending, group);
+                }
+            }
+            index = group_end;
+            continue;
+        }
+
+        // Oversized paragraph: do not contaminate the preceding paragraph just to hit the target.
+        // Split inside this paragraph at sentence/word units, still preferring a nearby boundary
+        // that does not leave a tiny remainder.
+        if !pending.text.is_empty() {
+            flush(&mut output, &mut pending);
+        }
+        for (relative, unit) in group.iter().enumerate() {
+            let current_len = pending_len(&pending);
+            let separator_len = usize::from(!pending.text.is_empty());
+            let candidate_len = current_len
+                .saturating_add(separator_len)
+                .saturating_add(unit.text.chars().count());
+            let remaining_after = units_len(&group[relative + 1..]);
+            let split_near_target = !pending.text.is_empty()
+                && current_len >= MIN_SPEECH_SEGMENT_CHARS
+                && candidate_len > TARGET_SPEECH_SEGMENT_CHARS
+                && remaining_after >= MIN_SPEECH_SEGMENT_CHARS
+                && distance_to_target(current_len) <= distance_to_target(candidate_len);
+            if !pending.text.is_empty()
+                && (candidate_len > MAX_SPEECH_SEGMENT_CHARS || split_near_target)
+            {
+                flush(&mut output, &mut pending);
+            }
+            append_unit(&mut pending, unit);
+        }
+        index = group_end;
+    }
+
     flush(&mut output, &mut pending);
     output
 }
@@ -715,5 +775,38 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert_eq!(text, "Hello world. next");
+    }
+    #[test]
+    fn configured_tts_chunk_policy_matches_iteration_target() {
+        assert!((800..=1_200).contains(&TARGET_SPEECH_SEGMENT_CHARS));
+        assert_eq!(MIN_SPEECH_SEGMENT_CHARS, 800);
+        assert_eq!(MAX_SPEECH_SEGMENT_CHARS, 1_200);
+    }
+
+    #[test]
+    fn nearby_short_paragraph_is_preferred_over_early_sentence_cut() {
+        let first = format!("{}.", "alpha ".repeat(140));
+        let second = format!("{}.", "beta ".repeat(26));
+        let source = format!("{first}\n\n{second}");
+        let plan = build_speech_plan(&snap(&source), SourceOffset(0), None);
+        assert_eq!(plan.segments.len(), 1, "segments: {:?}", plan.segments);
+        assert!(plan.segments[0].text.contains("\n\n"));
+        assert!(plan.segments[0].text.chars().count() <= MAX_SPEECH_SEGMENT_CHARS);
+    }
+
+    #[test]
+    fn long_next_paragraph_starts_in_a_fresh_chunk() {
+        let first = format!("{}.", "alpha ".repeat(120));
+        let long = format!("{}. {}.", "beta ".repeat(45), "gamma ".repeat(150));
+        let source = format!("{first}\n\n{long}");
+        let plan = build_speech_plan(&snap(&source), SourceOffset(0), None);
+        assert!(plan.segments.len() >= 2, "segments: {:?}", plan.segments);
+        assert!(!plan.segments[0].text.contains("beta"));
+        assert!(plan.segments[1].text.starts_with("beta"));
+        assert!(
+            plan.segments
+                .iter()
+                .all(|segment| segment.text.chars().count() <= MAX_SPEECH_SEGMENT_CHARS)
+        );
     }
 }

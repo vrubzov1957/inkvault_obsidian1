@@ -372,7 +372,7 @@ unicode-segmentation 1.13.3
 V1 heuristics:
 
 - merge very short fragment с соседним, если результат остаётся ≤ 400 chars;
-- hard max segment around 400–600 Unicode chars;
+- historical v1 estimate: hard max segment around 400–600 Unicode chars; **Iteration 32 / ADR-0023 current cap: 1200**, with host target 1000 and preferred minimum 800;
 - long no-punctuation segment split on word boundary;
 - never split inside grapheme/UTF-8 boundary;
 - paragraph boundary = natural maximum segment boundary.
@@ -532,7 +532,7 @@ prefetch ahead:          2 segments
 max synthesis in-flight: 2
 max audio response:      4 MiB / segment
 max queued audio bytes:  16 MiB
-max segment text:        600 Unicode chars
+max segment text:        1200 Unicode chars (ADR-0023; host target 1000, preferred min 800)
 HTTP timeout:            20 s default, 60 s hard cap
 ```
 

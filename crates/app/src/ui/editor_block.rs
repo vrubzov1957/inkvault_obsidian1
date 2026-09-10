@@ -502,6 +502,7 @@ mod tests {
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Body,
             runs: vec![
                 VisualRun::Text {
@@ -538,6 +539,7 @@ mod tests {
             code_language: Some("yaml".into()),
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(9),
@@ -562,6 +564,7 @@ mod tests {
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Heading1,
             runs: vec![
                 VisualRun::Text {
@@ -592,6 +595,7 @@ mod tests {
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(5),
@@ -627,6 +631,7 @@ mod tests {
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),
@@ -656,6 +661,7 @@ mod tests {
             code_language: Some("rust".into()),
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),
@@ -678,6 +684,7 @@ mod tests {
             code_language: Some("rust".into()),
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(19),
@@ -713,6 +720,7 @@ mod tests {
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),

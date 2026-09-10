@@ -3,6 +3,8 @@
 **Status:** Accepted (Iteration 29)  
 **Date:** 2026-09-09
 
+> **Iteration 32 amendment:** the 600-character segment limit below is historical. ADR-0023 raises the current guest/host hard segment cap to 1200 Unicode characters and centralizes normal speech planning at target 1000 / preferred minimum 800 / hard maximum 1200.
+
 ## Decision
 
 InkVault owns speech projection, caret/selection scope, session generation, highlight/follow UI,

@@ -3,7 +3,7 @@
 //! receives editor, filesystem, process, socket, secret, GPUI or audio-device handles.
 
 pub const API_VERSION: &str = "inkvault:tts-provider@0.1.0";
-pub const MAX_SEGMENT_CHARS: usize = 600;
+pub const MAX_SEGMENT_CHARS: usize = 1_200;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: u32 = 4 * 1024 * 1024;
 pub const MAX_CONTINUATION_BYTES: usize = 64 * 1024;
@@ -194,4 +194,28 @@ pub fn validate_output(value: &SynthesisOutput) -> Result<(), ProviderError> {
         ));
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input_with_chars(count: usize) -> SynthesisInput {
+        SynthesisInput {
+            text: "x".repeat(count),
+            language: None,
+            voice_id: "voice".into(),
+            model: "model".into(),
+            speed: Some(1.0),
+            style: None,
+        }
+    }
+
+    #[test]
+    fn guest_tts_segment_limit_matches_host_hard_cap() {
+        assert_eq!(MAX_SEGMENT_CHARS, 1_200);
+        assert!(validate_input(&input_with_chars(MAX_SEGMENT_CHARS)).is_ok());
+        assert!(validate_input(&input_with_chars(MAX_SEGMENT_CHARS + 1)).is_err());
+    }
 }

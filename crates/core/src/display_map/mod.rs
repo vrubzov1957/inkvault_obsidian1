@@ -9,5 +9,6 @@ pub use builder::{
 };
 pub use hit_test::visible_byte_to_source;
 pub use model::{
-    CodeBlockPart, DisplayMap, EmbeddedImageContentKey, TextStyleId, VisualBlock, VisualRun,
+    CodeBlockPart, DisplayMap, EmbeddedImageContentKey, MarkdownTableAlignment, MarkdownTableCell,
+    MarkdownTableRow, MarkdownTableRowKind, TextStyleId, VisualBlock, VisualRun,
 };

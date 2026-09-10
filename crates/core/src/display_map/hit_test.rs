@@ -58,6 +58,7 @@ mod tests {
             code_language: None,
             list_content_start: None,
             task_marker: None,
+            table_row: None,
             block_style: TextStyleId::Body,
             runs,
         }

@@ -43,6 +43,9 @@ pub struct EditorViewState {
     /// Physical source-line anchor used when switching between editing and Reading mode, where
     /// several source lines can collapse into one visual paragraph block.
     pub pending_scroll_source_line: Option<usize>,
+    /// Source-line caret reveal deferred until the post-edit DisplayMap/ListState is rebuilt.
+    /// Enter can create a new tail row that the pre-edit virtual list does not know yet.
+    pub pending_caret_reveal_source_line: Option<usize>,
     pub top_visible_line: usize,
     pub scrolled_from_top: bool,
     source_snapshot: Option<SourceSnapshotCache>,

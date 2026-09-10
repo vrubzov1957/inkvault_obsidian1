@@ -25,3 +25,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0020: Activate bounded TTS provider transport and host-owned Read Aloud UI](0020-bounded-tts-provider-transport-and-host-ui.md)
 - [ADR-0021: Adaptive Read Aloud buffering, background recording and bounded plugin visuals](0021-adaptive-read-aloud-recording-and-plugin-visuals.md)
 - [ADR-0022: Content-addressed minimap atlas and bounded editor scroll hot path](0022-content-addressed-minimap-atlas-and-scroll-hot-path.md)
+- [ADR-0023: Playback-ready TTS preparation and Iteration-32 editor/search corrections](0023-playback-ready-tts-and-iteration-32-editor-corrections.md)
