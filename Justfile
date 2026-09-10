@@ -14,6 +14,13 @@ bootstrap:
 dev *args:
     cargo run -p inkvault-app --locked -- {{args}}
 
+# Target-only render profiling path. Telemetry is dormant in normal `just dev` and becomes active
+# only when INKVAULT_RENDER_TELEMETRY is truthy. The reporter prints one aggregate to stderr every
+# 3-5 seconds (4 seconds by default), including process CPU/RSS, render-stage timings, cache misses,
+# materialized rows and InkVault-owned paint submissions.
+debug-dev *args:
+    INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" cargo run -p inkvault-app --locked -- --diagnostics {{args}}
+
 fmt:
     cargo fmt --all
 

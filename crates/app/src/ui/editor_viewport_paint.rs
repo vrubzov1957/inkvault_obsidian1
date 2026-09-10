@@ -6,6 +6,7 @@
 //! the already-shaped lines during paint. Rich/wrapped/interactive rows remain on their existing
 //! element path.
 
+use crate::render_telemetry::{self, Counter, Stage};
 use gpui::{Bounds, ContentMask, IntoElement, Pixels, Point, ShapedLine, canvas, prelude::*, px};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -52,6 +53,7 @@ pub fn line_placeholder(
     let prepared_line = line.clone();
     let element = canvas(
         move |bounds, _, _| {
+            let _telemetry_scope = render_telemetry::scope(Stage::EditorStaticPrepaint);
             *prepaint_bounds.borrow_mut() = Some(bounds);
             scene.record(PreparedRow {
                 line: prepared_line.clone(),
@@ -77,6 +79,7 @@ pub fn number_placeholder(
 ) -> impl IntoElement {
     canvas(
         move |bounds, _, _| {
+            let _telemetry_scope = render_telemetry::scope(Stage::EditorStaticPrepaint);
             scene.record(PreparedRow {
                 line: line.clone(),
                 bounds,
@@ -98,7 +101,12 @@ pub fn overlay(scene: ViewportScene) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |overlay_bounds, _, window, cx| {
+            let _telemetry_scope = render_telemetry::scope(Stage::EditorViewportPaint);
             let rows = scene.rows.borrow();
+            let row_count = rows.len() as u64;
+            render_telemetry::add(Counter::EditorViewportRowsPainted, row_count);
+            render_telemetry::add(Counter::EditorViewportPaintOps, row_count.saturating_mul(2));
+            render_telemetry::add(Counter::KnownPaintOps, row_count.saturating_mul(2));
             let clip_bounds = window.content_mask().bounds.intersect(&overlay_bounds);
             window.with_content_mask(
                 Some(ContentMask {

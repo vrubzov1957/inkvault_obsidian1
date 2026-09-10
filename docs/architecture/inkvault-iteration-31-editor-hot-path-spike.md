@@ -129,8 +129,11 @@ virtual fixed-pitch document height. During ordinary scrolling the minimap perfo
 No bitmap allocation, rasterization, `RenderImage::new`, upload/drop, or tile eviction is keyed by
 scroll position. Revision/theme/width/scale changes still correctly rebuild the atlas.
 
-The old focused-window `rasterize(...)` helper is retained for bounded tests/future non-interactive
-uses, but the interactive paint path does not call it.
+The old focused-window `rasterize(...)` helper has no production caller after the retained-atlas
+migration and produced a target `dead_code` warning. It is now a private `#[cfg(test)]` helper because
+focused rasterizer tests still exercise it; production builds compile only
+`rasterize_sampled_atlas(...)`. This removes the warning without an allow attribute and without
+throwing away useful test coverage.
 
 ### B. Keep the source-stable minimap marker geometry from the first correction
 
@@ -202,3 +205,42 @@ On the same Mac and note used for the ~80% / ~100% observations:
 The expected direction is lower scroll CPU because the newly introduced tile-miss work is eliminated
 and row-local allocation/hash work is reduced. A specific 30-40% result remains a target-host
 measurement, not a source-level claim.
+
+## Target debug telemetry path added after the third Iteration-31 test pass
+
+The remaining scroll-CPU problem should no longer be attacked by source inspection alone. InkVault
+now has an opt-in render telemetry path whose ordinary `just dev` probes stop at a cheap disabled gate; no timers, atomic updates, process sampling or reporter thread run unless it is enabled.
+Set `INKVAULT_RENDER_TELEMETRY=1`, or use the repository recipe:
+
+```bash
+just debug-dev /absolute/path/to/vault
+```
+
+`debug-dev` also enables the existing diagnostics flag and defaults
+`INKVAULT_RENDER_TELEMETRY_INTERVAL_MS` to 4000. The interval is clamped to 3000-5000 ms so console
+output is useful without turning stdout/stderr into a new hot path.
+
+The telemetry aggregates with atomics and a background reporter thread. Once per interval it prints:
+
+- process CPU percentage and RSS sampled by `ps` on the target host;
+- Workspace and EditorSurface render cadence per second;
+- number of materialized editor rows, static/dynamic split, fast-shaped/rich split;
+- prepared-block, shaped-line and line-number cache lookup/miss ratios;
+- wall-clock total/average/max time for editor preparation, row materialization, cache-miss shaping,
+  row prepaint, viewport paint, minimap paint and minimap atlas rebuilds;
+- minimap atlas hit/rebuild/byte counts;
+- InkVault-owned explicit paint submissions (`ShapedLine::paint_background`, `ShapedLine::paint`,
+  minimap `paint_image`, minimap viewport `paint_quad`).
+
+The last counter is deliberately named `known_paint_ops`: GPUI 0.2.2 does not expose the renderer's
+internal primitive count through the app-level API. Inventing a fake "exact primitive" metric would
+be worse than admitting the boundary. Comparing process CPU with the measured InkVault scopes is the
+important diagnostic: if CPU remains high while row materialization/prepaint/paint totals are low,
+the next target is GPUI layout/compositor/event invalidation rather than another editor cache rewrite.
+
+Telemetry scopes are wall-clock and can overlap; they are diagnostic slices, not a CPU accounting
+ledger. The reporter runs off the foreground render thread so the 4-second console formatting and
+`ps` process sampling do not stall normal frame work. The debug path itself still adds `Instant`
+reads and relaxed atomic updates, so CPU percentages from it should be used to locate relative hot
+areas, then verified against a normal release/Instruments run before changing architecture.
+

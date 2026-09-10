@@ -12,6 +12,7 @@ mod minimap;
 mod models;
 mod platform;
 mod plugins;
+mod render_telemetry;
 mod rich_clipboard;
 mod search_highlight;
 mod spotlight;
@@ -38,6 +39,7 @@ fn main() {
         }
     }
     let _diagnostics_guard = diagnostics::init(diagnostics_enabled);
+    render_telemetry::init_from_env();
     Application::new()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {

@@ -4,6 +4,7 @@ use crate::{
         model::MINIMAP_VISUAL_ROW_PITCH_PX,
         rasterizer::{MinimapPalette, rasterize_sampled_atlas},
     },
+    render_telemetry::{self, Counter, Stage},
     ui::shell::{ACCENT, BG_EDITOR, CODE, EDITOR_TEXT, LINK, MINIMAP_CODE_BG, TEXT_MUTED},
 };
 use gpui::{ContentMask, RenderImage, Rgba, canvas, fill, prelude::*, px, size};
@@ -53,15 +54,19 @@ impl MinimapTextureCache {
         if self.identity == Some(identity)
             && let Some(image) = self.image.as_ref()
         {
+            render_telemetry::increment(Counter::MinimapAtlasCacheHits);
             return Some(image.clone());
         }
 
+        let _telemetry_scope = render_telemetry::scope(Stage::MinimapAtlasBuild);
+        render_telemetry::increment(Counter::MinimapAtlasRebuilds);
         // Content/theme/device identity changed. Build one bounded atlas once, then retain it for
         // every scroll frame of this snapshot. This is deliberately the only raster/upload site in
         // the minimap painter.
         let bitmap = rasterize_sampled_atlas(snapshot, width, palette);
         debug_assert_eq!(bitmap.document_id, snapshot.document_id);
         debug_assert_eq!(bitmap.revision, snapshot.revision);
+        render_telemetry::add(Counter::MinimapAtlasBytes, bitmap.pixels.len() as u64);
         let buffer = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.pixels)?;
         let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
         if let Some(previous) = self.image.replace(image.clone()) {
@@ -94,6 +99,8 @@ pub fn render(
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
+            let _telemetry_scope = render_telemetry::scope(Stage::MinimapPaint);
+            render_telemetry::increment(Counter::MinimapFrames);
             let scale_factor = window.scale_factor().max(1.0);
             let logical_width = f32::from(bounds.size.width).max(1.0);
             let logical_height = f32::from(bounds.size.height).max(1.0);
@@ -148,6 +155,8 @@ pub fn render(
                         );
                         let _ =
                             window.paint_image(image_bounds, Default::default(), image, 0, false);
+                        render_telemetry::increment(Counter::MinimapPaintOps);
+                        render_telemetry::increment(Counter::KnownPaintOps);
                     },
                 );
             }
@@ -175,6 +184,8 @@ pub fn render(
                 )
                 .corner_radii(px(3.0)),
             );
+            render_telemetry::increment(Counter::MinimapPaintOps);
+            render_telemetry::increment(Counter::KnownPaintOps);
         },
     )
     .size_full()

@@ -89,8 +89,9 @@ pub fn rasterize_sampled_atlas(
 
 /// Rasterize a requested visual-row window. This remains useful for focused raster tests and for
 /// any future bounded export path, but the interactive minimap no longer calls it while scrolling.
+#[cfg(test)]
 #[must_use]
-pub fn rasterize(
+fn rasterize(
     snapshot: &MinimapSnapshot,
     width: u32,
     height: u32,

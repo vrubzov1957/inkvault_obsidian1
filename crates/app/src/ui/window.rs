@@ -29,6 +29,7 @@ use crate::{
         },
         tts_host::{self, PluginTtsBackend},
     },
+    render_telemetry::{self, Counter, Stage},
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
     spotlight::{
         commands::{SpotlightCommandAction, SpotlightCommandMatch},
@@ -15988,6 +15989,7 @@ impl WorkspaceWindow {
     }
 
     fn prepare_editor_surface(&mut self) {
+        let _telemetry_scope = render_telemetry::scope(Stage::EditorPrepareSurface);
         let Some(document_id) = self.vault.active_document else {
             return;
         };
@@ -16071,6 +16073,7 @@ impl WorkspaceWindow {
     }
 
     fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let _telemetry_scope = render_telemetry::scope(Stage::EditorHostBuild);
         let Some(document_id) = self.vault.active_document else {
             return div()
                 .flex_1()
@@ -20213,6 +20216,8 @@ fn render_editor_surface_scrollbar(
 
 impl Render for EditorSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _telemetry_scope = render_telemetry::scope(Stage::EditorSurfaceBuild);
+        render_telemetry::increment(Counter::EditorSurfaceFrames);
         let Some(workspace_entity) = self.workspace.upgrade() else {
             return div().size_full().bg(BG_EDITOR);
         };
@@ -20373,6 +20378,8 @@ impl Render for EditorSurface {
         let row_workspace_weak = workspace_weak.clone();
         let row_workspace_entity = workspace_entity.clone();
         let editor_list = list(workspace.editor_list.clone(), move |index, window, app| {
+            let _telemetry_scope = render_telemetry::scope(Stage::EditorRowMaterialize);
+            render_telemetry::increment(Counter::EditorRowsMaterialized);
             let block = &map_for_list.blocks[index];
             let line_index = block.line_index;
             let dynamic_decorations = editor_block_has_dynamic_decorations(
@@ -20382,22 +20389,25 @@ impl Render for EditorSurface {
                 search_matches.as_ref(),
             );
             let (prepared, prepared_key) = if dynamic_decorations {
+                render_telemetry::increment(Counter::EditorRowsDynamic);
                 let decorations = editor_block::BlockDecorations {
                     selection: selection.clone(),
                     caret,
                     caret_visible,
                     search_matches: search_matches.clone(),
                 };
-                (
-                    Arc::new(editor_block::prepare_with_document_language(
+                let prepared = {
+                    let _prepare_scope = render_telemetry::scope(Stage::EditorDynamicPrepare);
+                    editor_block::prepare_with_document_language(
                         block,
                         &decorations,
                         document_syntax_language.as_deref(),
                         document_code_like,
-                    )),
-                    None,
-                )
+                    )
+                };
+                (Arc::new(prepared), None)
             } else {
+                render_telemetry::increment(Counter::EditorRowsStatic);
                 let key = EditorPreparedBlockKey {
                     document_id,
                     revision,
@@ -20405,7 +20415,10 @@ impl Render for EditorSurface {
                     block_index: index,
                     theme_generation,
                 };
+                render_telemetry::increment(Counter::EditorPreparedLookups);
                 let prepared = prepared_blocks.borrow_mut().get_or_insert_with(key, || {
+                    render_telemetry::increment(Counter::EditorPreparedMisses);
+                    let _prepare_scope = render_telemetry::scope(Stage::EditorPreparedCacheMiss);
                     editor_block::prepare_with_document_language(
                         block,
                         &editor_block::BlockDecorations::default(),
@@ -20425,12 +20438,15 @@ impl Render for EditorSurface {
                     } else {
                         editor_font_family.as_str()
                     };
+                    render_telemetry::increment(Counter::EditorShapeLookups);
                     shaped_lines.borrow_mut().get_or_insert_with(
                         EditorShapedLineKey {
                             prepared: prepared_key,
                             typography_generation,
                         },
                         || {
+                            render_telemetry::increment(Counter::EditorShapeMisses);
+                            let _shape_scope = render_telemetry::scope(Stage::EditorShapeCacheMiss);
                             shape_editor_static_line(
                                 &prepared,
                                 font_family,
@@ -20444,6 +20460,7 @@ impl Render for EditorSurface {
                 });
             let outer_number_line = show_line_numbers.then(|| {
                 let value = block.line_index.saturating_add(1);
+                render_telemetry::increment(Counter::EditorNumberShapeLookups);
                 number_lines.borrow_mut().get_or_insert_with(
                     EditorNumberShapeKey {
                         value,
@@ -20451,6 +20468,9 @@ impl Render for EditorSurface {
                         theme_generation,
                     },
                     || {
+                        render_telemetry::increment(Counter::EditorNumberShapeMisses);
+                        let _shape_scope =
+                            render_telemetry::scope(Stage::EditorNumberShapeCacheMiss);
                         shape_editor_number(
                             value,
                             &code_font_family,
@@ -20463,6 +20483,7 @@ impl Render for EditorSurface {
             });
             let code_number_line = if show_line_numbers {
                 block.code_line_number.map(|value| {
+                    render_telemetry::increment(Counter::EditorNumberShapeLookups);
                     number_lines.borrow_mut().get_or_insert_with(
                         EditorNumberShapeKey {
                             value,
@@ -20470,6 +20491,9 @@ impl Render for EditorSurface {
                             theme_generation,
                         },
                         || {
+                            render_telemetry::increment(Counter::EditorNumberShapeMisses);
+                            let _shape_scope =
+                                render_telemetry::scope(Stage::EditorNumberShapeCacheMiss);
                             shape_editor_number(
                                 value,
                                 &code_font_family,
@@ -20483,6 +20507,11 @@ impl Render for EditorSurface {
             } else {
                 None
             };
+            if shaped_line.is_some() {
+                render_telemetry::increment(Counter::EditorRowsFastShaped);
+            } else {
+                render_telemetry::increment(Counter::EditorRowsRich);
+            }
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
             let inline_title = (index == 0).then(|| {
@@ -20535,6 +20564,8 @@ impl Render for EditorSurface {
             element = element.child(
                 canvas(
                     move |bounds, _, _| {
+                        let _prepaint_scope = render_telemetry::scope(Stage::EditorPointerPrepaint);
+                        render_telemetry::increment(Counter::EditorPointerRows);
                         capture_pointer_rows
                             .borrow_mut()
                             .push(EditorPointerRowLayout {
@@ -20781,6 +20812,8 @@ impl Render for EditorSurface {
 
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _telemetry_scope = render_telemetry::scope(Stage::WorkspaceBuild);
+        render_telemetry::increment(Counter::WorkspaceFrames);
         theme::sync_selection_color_tokens(cx, &self.app.settings.theme);
         for image in self.inline_image_cache.borrow_mut().take_evicted_images() {
             let _ = window.drop_image(image);

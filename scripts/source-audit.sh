@@ -892,6 +892,12 @@ assert "MINIMAP_TILE_VISUAL_ROWS" not in ui
 assert "fill(bounds, BG_EDITOR)" not in ui
 assert "long_minimap_follows_smoothly_without_quantized_texture_jumps" in ui
 PY2'
+check "Iteration 31 target telemetry gates dead minimap raster helper and adds opt-in render diagnostics" bash -c 'test -f crates/app/src/render_telemetry.rs && grep -q "INKVAULT_RENDER_TELEMETRY" crates/app/src/render_telemetry.rs Justfile && grep -q "debug-dev \*args:" Justfile && grep -q "render_telemetry::init_from_env" crates/app/src/main.rs && grep -q "Stage::EditorRowMaterialize" crates/app/src/ui/window.rs && grep -q "Stage::EditorViewportPaint" crates/app/src/ui/editor_viewport_paint.rs && grep -q "Stage::MinimapPaint" crates/app/src/ui/minimap.rs && grep -q "known_paint_ops" crates/app/src/render_telemetry.rs && python3 - <<"PY2"
+from pathlib import Path
+s = Path("crates/app/src/minimap/rasterizer.rs").read_text()
+assert "#[cfg(test)]\n#[must_use]\nfn rasterize(" in s
+assert "pub fn rasterize(" not in s
+PY2'
 check "Iteration 31 correction batches TTS across paragraphs while preserving hard exclusion boundaries" bash -c 'grep -q "source_ranges: Vec<Range<SourceOffset>>" crates/core/src/speech.rs && grep -q "paragraph_end: usize" crates/core/src/speech.rs && grep -q "pending.text.push_str(separator)" crates/core/src/speech.rs && grep -q "short_paragraphs_batch_across_block_boundaries_toward_provider_target" crates/core/src/speech.rs && grep -q "excluded_code_is_a_hard_batch_boundary_and_never_part_of_highlight_ranges" crates/core/src/speech.rs'
 check "Iteration 31 correction gives floating TTS traffic-light health without verbose preparing text" bash -c 'python3 - <<"PY2"
 from pathlib import Path
