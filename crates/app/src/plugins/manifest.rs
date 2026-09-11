@@ -118,15 +118,8 @@ impl PluginManifest {
         let mut color = None;
         let mut api = None;
         let mut kind = None;
-        let mut commands = Vec::new();
-        let mut origins = Vec::new();
-        let mut secrets = Vec::new();
-        let mut providers = Vec::new();
+        let mut sections = ManifestSections::default();
         let mut section = SectionKind::Root;
-        let mut command = None;
-        let mut origin = None;
-        let mut secret = None;
-        let mut provider = None;
 
         for (index, raw_line) in text.lines().enumerate() {
             let line_number = index + 1;
@@ -142,46 +135,9 @@ impl PluginManifest {
                 _ => None,
             };
             if let Some(next) = next_section {
-                finish_manifest_section(
-                    line_number,
-                    section,
-                    &mut command,
-                    &mut origin,
-                    &mut secret,
-                    &mut provider,
-                    &mut commands,
-                    &mut origins,
-                    &mut secrets,
-                    &mut providers,
-                )?;
+                sections.finish_section(line_number, section)?;
                 section = next;
-                match next {
-                    SectionKind::Command => {
-                        if commands.len() >= MAX_COMMANDS {
-                            return Err(ManifestError::TooManyCommands);
-                        }
-                        command = Some(PluginCommandDraft::default());
-                    }
-                    SectionKind::Origin => {
-                        if origins.len() >= MAX_TTS_ORIGINS {
-                            return Err(ManifestError::TooManyTtsDeclarations);
-                        }
-                        origin = Some(PluginNetworkOriginDraft::default());
-                    }
-                    SectionKind::Secret => {
-                        if secrets.len() >= MAX_TTS_SECRETS {
-                            return Err(ManifestError::TooManyTtsDeclarations);
-                        }
-                        secret = Some(PluginSecretDraft::default());
-                    }
-                    SectionKind::Provider => {
-                        if providers.len() >= MAX_TTS_PROVIDERS {
-                            return Err(ManifestError::TooManyTtsDeclarations);
-                        }
-                        provider = Some(PluginTtsProviderDraft::default());
-                    }
-                    SectionKind::Root => unreachable!(),
-                }
+                sections.begin_section(next)?;
                 continue;
             }
 
@@ -208,7 +164,7 @@ impl PluginManifest {
                     }
                 }
                 SectionKind::Command => {
-                    let current = command.as_mut().expect("command draft");
+                    let current = sections.command.as_mut().expect("command draft");
                     match key {
                         "id" => current.id = Some(parse_string(value, line_number)?),
                         "title" => current.title = Some(parse_string(value, line_number)?),
@@ -220,7 +176,7 @@ impl PluginManifest {
                     }
                 }
                 SectionKind::Origin => {
-                    let current = origin.as_mut().expect("origin draft");
+                    let current = sections.origin.as_mut().expect("origin draft");
                     match key {
                         "id" => current.id = Some(parse_string(value, line_number)?),
                         "origin" => current.origin = Some(parse_string(value, line_number)?),
@@ -228,7 +184,7 @@ impl PluginManifest {
                     }
                 }
                 SectionKind::Secret => {
-                    let current = secret.as_mut().expect("secret draft");
+                    let current = sections.secret.as_mut().expect("secret draft");
                     match key {
                         "id" => current.id = Some(parse_string(value, line_number)?),
                         "label" => current.label = Some(parse_string(value, line_number)?),
@@ -237,7 +193,7 @@ impl PluginManifest {
                     }
                 }
                 SectionKind::Provider => {
-                    let current = provider.as_mut().expect("provider draft");
+                    let current = sections.provider.as_mut().expect("provider draft");
                     match key {
                         "id" => current.id = Some(parse_string(value, line_number)?),
                         "name" => current.name = Some(parse_string(value, line_number)?),
@@ -270,19 +226,15 @@ impl PluginManifest {
                 }
             }
         }
-        finish_manifest_section(
-            text.lines().count().max(1),
-            section,
-            &mut command,
-            &mut origin,
-            &mut secret,
-            &mut provider,
-            &mut commands,
-            &mut origins,
-            &mut secrets,
-            &mut providers,
-        )?;
+        sections.finish_section(text.lines().count().max(1), section)?;
 
+        let ManifestSections {
+            commands,
+            origins,
+            secrets,
+            providers,
+            ..
+        } = sections;
         let manifest = Self {
             id: id.ok_or(ManifestError::Missing("id"))?,
             name: name.ok_or(ManifestError::Missing("name"))?,
@@ -317,15 +269,15 @@ impl PluginManifest {
             });
         }
 
-        if let Some(icon) = self.icon.as_deref() {
-            if !is_safe_svg_basename(icon) {
-                return Err(ManifestError::InvalidIcon(icon.to_owned()));
-            }
+        if let Some(icon) = self.icon.as_deref()
+            && !is_safe_svg_basename(icon)
+        {
+            return Err(ManifestError::InvalidIcon(icon.to_owned()));
         }
-        if let Some(color) = self.color.as_deref() {
-            if !is_hex_color(color) {
-                return Err(ManifestError::InvalidColor(color.to_owned()));
-            }
+        if let Some(color) = self.color.as_deref()
+            && !is_hex_color(color)
+        {
+            return Err(ManifestError::InvalidColor(color.to_owned()));
         }
 
         let mut seen_commands = HashSet::new();
@@ -471,42 +423,84 @@ impl PluginManifest {
     }
 }
 
-fn finish_manifest_section(
-    line: usize,
-    section: SectionKind,
-    command: &mut Option<PluginCommandDraft>,
-    origin: &mut Option<PluginNetworkOriginDraft>,
-    secret: &mut Option<PluginSecretDraft>,
-    provider: &mut Option<PluginTtsProviderDraft>,
-    commands: &mut Vec<PluginCommand>,
-    origins: &mut Vec<PluginNetworkOrigin>,
-    secrets: &mut Vec<PluginSecret>,
-    providers: &mut Vec<PluginTtsProvider>,
-) -> Result<(), ManifestError> {
-    match section {
-        SectionKind::Root => {}
-        SectionKind::Command => {
-            if let Some(draft) = command.take() {
-                commands.push(draft.finish(line)?);
+/// Draft slots and finished sections for one manifest parse.
+///
+/// A section header flushes the draft the previous section was filling, so the drafts and the
+/// collections they feed have to travel together. Keeping them in one value also stops
+/// `finish_section` from growing a parameter per section kind as the manifest schema expands.
+#[derive(Default)]
+struct ManifestSections {
+    commands: Vec<PluginCommand>,
+    origins: Vec<PluginNetworkOrigin>,
+    secrets: Vec<PluginSecret>,
+    providers: Vec<PluginTtsProvider>,
+    command: Option<PluginCommandDraft>,
+    origin: Option<PluginNetworkOriginDraft>,
+    secret: Option<PluginSecretDraft>,
+    provider: Option<PluginTtsProviderDraft>,
+}
+
+impl ManifestSections {
+    /// Flush the draft belonging to `section` into its collection. Called when a new section header
+    /// is reached and once more at end of input.
+    fn finish_section(&mut self, line: usize, section: SectionKind) -> Result<(), ManifestError> {
+        match section {
+            SectionKind::Root => {}
+            SectionKind::Command => {
+                if let Some(draft) = self.command.take() {
+                    self.commands.push(draft.finish(line)?);
+                }
+            }
+            SectionKind::Origin => {
+                if let Some(draft) = self.origin.take() {
+                    self.origins.push(draft.finish(line)?);
+                }
+            }
+            SectionKind::Secret => {
+                if let Some(draft) = self.secret.take() {
+                    self.secrets.push(draft.finish(line)?);
+                }
+            }
+            SectionKind::Provider => {
+                if let Some(draft) = self.provider.take() {
+                    self.providers.push(draft.finish(line)?);
+                }
             }
         }
-        SectionKind::Origin => {
-            if let Some(draft) = origin.take() {
-                origins.push(draft.finish(line)?);
-            }
-        }
-        SectionKind::Secret => {
-            if let Some(draft) = secret.take() {
-                secrets.push(draft.finish(line)?);
-            }
-        }
-        SectionKind::Provider => {
-            if let Some(draft) = provider.take() {
-                providers.push(draft.finish(line)?);
-            }
-        }
+        Ok(())
     }
-    Ok(())
+
+    /// Open the draft for a freshly announced section, enforcing that section's declaration cap.
+    fn begin_section(&mut self, section: SectionKind) -> Result<(), ManifestError> {
+        match section {
+            SectionKind::Root => {}
+            SectionKind::Command => {
+                if self.commands.len() >= MAX_COMMANDS {
+                    return Err(ManifestError::TooManyCommands);
+                }
+                self.command = Some(PluginCommandDraft::default());
+            }
+            SectionKind::Origin => {
+                if self.origins.len() >= MAX_TTS_ORIGINS {
+                    return Err(ManifestError::TooManyTtsDeclarations);
+                }
+                self.origin = Some(PluginNetworkOriginDraft::default());
+            }
+            SectionKind::Secret => {
+                if self.secrets.len() >= MAX_TTS_SECRETS {
+                    return Err(ManifestError::TooManyTtsDeclarations);
+                }
+                self.secret = Some(PluginSecretDraft::default());
+            }
+            SectionKind::Provider => {
+                if self.providers.len() >= MAX_TTS_PROVIDERS {
+                    return Err(ManifestError::TooManyTtsDeclarations);
+                }
+                self.provider = Some(PluginTtsProviderDraft::default());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]

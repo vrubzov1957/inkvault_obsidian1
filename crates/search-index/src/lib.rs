@@ -349,8 +349,8 @@ fn snippet_around_match(body: &str, range: &std::ops::Range<usize>) -> String {
     while end < body.len() && !body.is_char_boundary(end) {
         end += 1;
     }
-    let prefix = (start > 0).then_some("… ").unwrap_or("");
-    let suffix = (end < body.len()).then_some(" …").unwrap_or("");
+    let prefix = if start > 0 { "… " } else { "" };
+    let suffix = if end < body.len() { " …" } else { "" };
     format!(
         "{prefix}{}{suffix}",
         body[start..end]
@@ -369,7 +369,14 @@ fn escape_like(value: &str) -> String {
 
 #[must_use]
 pub fn title_from_source(source: &str, file_name: &str) -> String {
-    let prefix = &source[..source.len().min(65_536)];
+    // The scan budget is expressed in bytes, but Markdown is UTF-8.  Clamp the budget to the
+    // preceding scalar boundary instead of slicing directly; large Cyrillic/emoji-heavy notes
+    // used to panic the background indexer exactly at the 64 KiB boundary.
+    let mut prefix_end = source.len().min(65_536);
+    while prefix_end > 0 && !source.is_char_boundary(prefix_end) {
+        prefix_end -= 1;
+    }
+    let prefix = &source[..prefix_end];
     let mut fence: Option<char> = None;
     for line in prefix.lines() {
         let trimmed = line.trim_start();
@@ -398,4 +405,21 @@ pub fn title_from_source(source: &str, file_name: &str) -> String {
         .and_then(|value| value.to_str())
         .unwrap_or(file_name)
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_from_source;
+
+    #[test]
+    fn title_scan_budget_never_slices_inside_utf8_character() {
+        let source = format!("{}\n# Заголовок", "я".repeat(32_769));
+        assert_eq!(title_from_source(&source, "fallback.md"), "fallback");
+    }
+
+    #[test]
+    fn title_before_utf8_budget_is_still_found() {
+        let source = format!("# Заголовок\n{}", "я".repeat(32_769));
+        assert_eq!(title_from_source(&source, "fallback.md"), "Заголовок");
+    }
 }

@@ -98,10 +98,13 @@ pub enum Counter {
     MinimapAtlasRebuilds,
     MinimapAtlasBytes,
     KnownPaintOps,
+    EditorSourceBytes,
+    EditorProjectionBlocks,
+    EditorScrollDistancePx,
 }
 
 impl Counter {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 25] = [
         Self::WorkspaceFrames,
         Self::EditorSurfaceFrames,
         Self::EditorRowsMaterialized,
@@ -124,6 +127,9 @@ impl Counter {
         Self::MinimapAtlasRebuilds,
         Self::MinimapAtlasBytes,
         Self::KnownPaintOps,
+        Self::EditorSourceBytes,
+        Self::EditorProjectionBlocks,
+        Self::EditorScrollDistancePx,
     ];
 
     const fn index(self) -> usize {
@@ -312,6 +318,9 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
     let shape_misses = value(Counter::EditorShapeMisses);
     let number_lookups = value(Counter::EditorNumberShapeLookups);
     let number_misses = value(Counter::EditorNumberShapeMisses);
+    let source_bytes = value(Counter::EditorSourceBytes);
+    let projection_blocks = value(Counter::EditorProjectionBlocks);
+    let scroll_distance_px = value(Counter::EditorScrollDistancePx);
 
     eprintln!(
         "[render-telemetry] {:.2}s {process_label} | workspace={workspace_frames} ({:.1}/s) editor={editor_frames} ({:.1}/s) rows={rows} ({rows_per_editor_frame:.1}/editor-frame)",
@@ -333,6 +342,9 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
         miss_percent(prepare_misses, prepare_lookups),
         miss_percent(shape_misses, shape_lookups),
         miss_percent(number_misses, number_lookups),
+    );
+    eprintln!(
+        "  workload: source_bytes={source_bytes} projection_blocks={projection_blocks} scroll_distance_px={scroll_distance_px}"
     );
     eprintln!(
         "  paint: known_ops={} editor_ops={} minimap_ops={} minimap_frames={} atlas_hit={} atlas_rebuild={} atlas_bytes={}",

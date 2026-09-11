@@ -28,6 +28,7 @@ pub const TTS_NEXT_PARAGRAPH: &str = "icons/tts-next-paragraph.svg";
 pub const TTS_FOLLOW: &str = "icons/tts-follow.svg";
 pub const TTS_RECORD: &str = "icons/tts-record.svg";
 pub const BOOK_OPEN: &str = "icons/book-open.svg";
+pub const TTS_SPEAKER: &str = "icons/tts-speaker.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
 pub const MORE: &str = "icons/more.svg";
 pub const CHECK: &str = "icons/check.svg";

@@ -46,6 +46,15 @@ pub struct EditorViewState {
     /// Source-line caret reveal deferred until the post-edit DisplayMap/ListState is rebuilt.
     /// Enter can create a new tail row that the pre-edit virtual list does not know yet.
     pub pending_caret_reveal_source_line: Option<usize>,
+    /// Frames left for the pixel-accurate caret reveal that finishes an edit-driven scroll.
+    ///
+    /// `ListState::scroll_to_reveal_item` measures with the row heights the virtual list already
+    /// knows, and the block created by the current edit is still unmeasured at that point. The
+    /// reveal therefore only bottom-aligns the *previous* row and leaves the caret one or two rows
+    /// below the viewport. This budget keeps the request alive until the new block has been laid out
+    /// and the shaped-cache pass can place the caret exactly, then expires so a document that never
+    /// produces the layout cannot keep requesting frames.
+    pub pending_caret_reveal_precise: u8,
     pub top_visible_line: usize,
     pub scrolled_from_top: bool,
     source_snapshot: Option<SourceSnapshotCache>,
@@ -217,6 +226,16 @@ impl EditorViewState {
     #[must_use]
     pub fn current_projection(&self) -> Option<&DisplayMap> {
         self.projection.as_ref().map(|cache| cache.map.as_ref())
+    }
+
+    /// Whether `map` is still the projection cached for the active revision. Painted row geometry
+    /// carries its owning map, so this distinguishes current shaped layouts from ones captured
+    /// before an edit re-projected the document.
+    #[must_use]
+    pub fn is_current_projection(&self, map: &Arc<DisplayMap>) -> bool {
+        self.projection
+            .as_ref()
+            .is_some_and(|cache| Arc::ptr_eq(&cache.map, map))
     }
 
     #[must_use]

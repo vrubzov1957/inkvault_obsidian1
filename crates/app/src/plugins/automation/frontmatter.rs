@@ -211,11 +211,11 @@ struct SourceLine {
 }
 
 impl SourceLine {
-    fn logical_text<'a>(self, source: &'a str) -> &'a str {
+    fn logical_text(self, source: &str) -> &str {
         source[self.start..self.end].trim_end_matches(['\r', '\n'])
     }
 
-    fn line_ending<'a>(self, source: &'a str) -> &'a str {
+    fn line_ending(self, source: &str) -> &str {
         let line = &source[self.start..self.end];
         if line.ends_with("\r\n") {
             "\r\n"

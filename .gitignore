@@ -7,3 +7,5 @@
 *.sqlite-wal
 *.sqlite-shm
 THIRD_PARTY_NOTICES.html
+
+.current_iteration_assets/

@@ -653,7 +653,23 @@ mod tests {
         let p = build_speech_plan(&s, SourceOffset(s.source.len()), None);
         assert!(!p.segments.is_empty());
         assert_eq!(p.start_index, p.segments.len() - 1);
-        assert_eq!(p.segments[p.start_index].text, "Last sentence!");
+        // The trailing blank lines must not become their own (empty) trailing segment. How the
+        // last readable sentence is packed depends on the shared chunk policy: short sentences are
+        // coalesced into one provider-sized segment, so assert on the invariant the test exists
+        // for -- the caret lands on the segment that carries the last readable text -- instead of
+        // hard-coding a split boundary that the 1000/800/1200 policy is allowed to move.
+        assert!(
+            p.segments[p.start_index].text.ends_with("Last sentence!"),
+            "segments: {:?}",
+            p.segments
+        );
+        assert!(
+            p.segments
+                .iter()
+                .all(|segment| !segment.text.trim().is_empty()),
+            "trailing blank lines produced an empty segment: {:?}",
+            p.segments
+        );
     }
 
     #[test]

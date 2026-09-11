@@ -12,8 +12,8 @@ use crate::{
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
         ActiveGitFileStatus, AppModel, EditorViewState, FindOptions, FindState, GitUiState,
-        HistoricalPreview, PendingGitCommit, PendingSearchJump, SearchMode, SearchState, TabId,
-        VaultModel, WorkspaceBlockTarget,
+        HistoricalPreview, PendingGitCommit, PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode,
+        SearchState, TabId, VaultModel, WorkspaceBlockTarget, spotlight_results_surface_height,
     },
     platform::paths::{
         move_prompt_options, plugin_prompt_options, theme_prompt_options, vault_prompt_options,
@@ -67,7 +67,7 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle,
+    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, DefiniteLength,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
     HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent, ShapedLine,
@@ -130,6 +130,11 @@ const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 const SEARCH_DELAY: Duration = Duration::from_millis(75);
 const SPOTLIGHT_CONTENT_DELAY: Duration = Duration::from_millis(75);
 const CARET_BLINK: Duration = Duration::from_millis(530);
+// Follow-up frames allowed for the pixel-accurate caret reveal that finishes an edit-driven scroll.
+// The new block is normally laid out on the very next frame; the small budget covers a frame that
+// was spent on an unrelated re-projection without ever letting a broken state request frames
+// forever.
+const CARET_REVEAL_PRECISE_FRAMES: u8 = 4;
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const LIVE_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const SCROLLBAR_INSET: f32 = 4.0;
@@ -4174,6 +4179,14 @@ pub struct WorkspaceWindow {
     vertical_caret_x: Option<f32>,
     editor_block_layouts: Rc<RefCell<Vec<EditorBlockLayout>>>,
     editor_pointer_rows: Rc<RefCell<Vec<EditorPointerRowLayout>>>,
+    /// Logical list offset at the moment `editor_pointer_rows` was captured. The rows are read one
+    /// render later, so a "document end is visible" observation only holds if the list has not
+    /// moved since; otherwise a stale tail would snap the scrollbar thumb to the track end while
+    /// the document still has scrollable distance left.
+    editor_pointer_rows_offset: Rc<RefCell<Option<ListOffset>>>,
+    /// Intrinsic height of the Spotlight result rows, in CSS pixels, captured from the previous
+    /// prepaint. Zero until the surface has been laid out once.
+    spotlight_results_content_height: Rc<Cell<f32>>,
     ime_document: Option<DocumentId>,
     ime_marked_range: Option<Range<SourceOffset>>,
     /// Geometry/drag authority for whichever one-line search field is currently active. Only one
@@ -4406,6 +4419,8 @@ impl WorkspaceWindow {
             vertical_caret_x: None,
             editor_block_layouts: Rc::new(RefCell::new(Vec::new())),
             editor_pointer_rows: Rc::new(RefCell::new(Vec::new())),
+            editor_pointer_rows_offset: Rc::new(RefCell::new(None)),
+            spotlight_results_content_height: Rc::new(Cell::new(0.0)),
             ime_document: None,
             ime_marked_range: None,
             search_input_bounds: Rc::new(RefCell::new(None)),
@@ -4696,7 +4711,7 @@ impl WorkspaceWindow {
             return Ok(SpeechBackend::System);
         }
         self.plugin_tts_backend(&settings.plugin_id, &settings.provider)
-            .map(SpeechBackend::Plugin)
+            .map(|backend| SpeechBackend::Plugin(Box::new(backend)))
             .ok_or_else(|| {
                 format!(
                     "TTS provider `{}:{}` is not enabled or installed",
@@ -4722,7 +4737,7 @@ impl WorkspaceWindow {
         self.app.settings.read_aloud.provider = provider_id.to_owned();
         self.app.settings.read_aloud.voice = backend.provider.default_voice.clone();
         self.app.settings.read_aloud.model = backend.provider.default_model.clone();
-        self.read_aloud_backend = SpeechBackend::Plugin(backend);
+        self.read_aloud_backend = SpeechBackend::Plugin(Box::new(backend));
         self.persist_app_settings();
         true
     }
@@ -5013,7 +5028,7 @@ impl WorkspaceWindow {
         }
         match pending.action {
             PendingTtsAction::Playback(plan) => {
-                let backend = SpeechBackend::Plugin(pending.backend);
+                let backend = SpeechBackend::Plugin(Box::new(pending.backend));
                 if !self.start_read_aloud_plan(plan, backend) {
                     self.show_notice("No readable text at the caret");
                 }
@@ -5189,7 +5204,7 @@ impl WorkspaceWindow {
                     && !self.app.settings.read_aloud.approved_origins.contains(&key)
                 {
                     self.pending_tts_consent = Some(PendingTtsConsent {
-                        backend: plugin_backend.clone(),
+                        backend: (**plugin_backend).clone(),
                         action: PendingTtsAction::Playback(plan),
                     });
                     self.open_read_aloud_panel(cx);
@@ -5264,7 +5279,7 @@ impl WorkspaceWindow {
             return;
         }
         let backend = match self.read_aloud_backend_from_settings() {
-            Ok(SpeechBackend::Plugin(backend)) => backend,
+            Ok(SpeechBackend::Plugin(backend)) => *backend,
             Ok(SpeechBackend::System) => {
                 self.show_notice("Recording requires an enabled TTS provider (MP3/WAV output)");
                 return;
@@ -7046,6 +7061,9 @@ impl WorkspaceWindow {
             .filter(|byte| *byte == b'\n')
             .count();
         self.editor.pending_caret_reveal_source_line = Some(line);
+        // The coarse reveal below runs in the same frame that created the row, so the block is still
+        // unmeasured. Budget a few follow-up frames for the shaped-cache pass that finishes the job.
+        self.editor.pending_caret_reveal_precise = CARET_REVEAL_PRECISE_FRAMES;
     }
 
     /// Keep keyboard-driven caret navigation inside the editor viewport. The paint-ready
@@ -7053,12 +7071,29 @@ impl WorkspaceWindow {
     /// When the target block has not been painted yet, fall back to revealing its virtual-list
     /// item; the next key event can then use the shaped cache without synchronously laying out the
     /// document.
-    fn ensure_active_caret_visible(&mut self) {
+    ///
+    /// Returns `true` when the pixel-accurate shaped path was used, so callers can tell a finished
+    /// reveal apart from the coarse fallback that still needs a follow-up frame.
+    fn ensure_active_caret_visible(&mut self) -> bool {
+        self.reveal_active_caret(false)
+    }
+
+    /// Deferred finish for an edit-driven reveal.
+    ///
+    /// Unlike plain caret navigation this requires the shaped geometry to belong to the projection
+    /// that is still current. `Enter` shifts every following row index, so a stale layout can match
+    /// the caret's line while describing different text; rejecting it leaves the coarse reveal in
+    /// place until the next frame, when the new block has genuinely been laid out.
+    fn ensure_active_caret_visible_after_edit(&mut self) -> bool {
+        self.reveal_active_caret(true)
+    }
+
+    fn reveal_active_caret(&mut self, require_current_projection: bool) -> bool {
         let Some(document_id) = self.vault.active_document else {
-            return;
+            return false;
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
-            return;
+            return false;
         };
         let source = document.editor.source();
         let cursor = document.editor.cursor_offset();
@@ -7075,6 +7110,9 @@ impl WorkspaceWindow {
         let scroll_delta = viewport_ready.then(|| {
             let layouts = self.editor_block_layouts.borrow();
             editor_block_layout_for_line(&layouts, line).and_then(|current| {
+                if require_current_projection && !self.editor.is_current_projection(&current.map) {
+                    return None;
+                }
                 let visible = editor_block::source_to_visible_byte(current.block(), cursor)?;
                 if visible < current.visible_offset {
                     return None;
@@ -7093,19 +7131,27 @@ impl WorkspaceWindow {
             })
         });
 
+        let precise = scroll_delta.is_some();
         match scroll_delta.flatten() {
             Some(delta) if delta.abs() > 0.5 => self.editor_list.scroll_by(px(delta)),
             Some(_) => {}
-            None if line < self.editor_list.item_count() => {
-                self.editor_list.scroll_to_reveal_item(line);
+            None => {
+                let item_ix = self
+                    .editor
+                    .current_projection()
+                    .and_then(|map| map.block_index_for_source_line(line))
+                    .unwrap_or(line);
+                if item_ix < self.editor_list.item_count() {
+                    self.editor_list.scroll_to_reveal_item(item_ix);
+                }
             }
-            None => {}
         }
 
         let top = self.editor_list.logical_scroll_top();
         self.editor.top_visible_line = top.item_ix;
         self.editor.scrolled_from_top =
             top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
+        precise
     }
 
     /// Move the caret by one *shaped visual row*, rather than one source line. The cache is
@@ -8419,15 +8465,6 @@ impl WorkspaceWindow {
         self.external_display_name_for_path(&path)
             .map(str::to_owned)
             .unwrap_or_else(|| result_file_name(relative_path).to_owned())
-    }
-
-    fn display_search_path_detail(&self, relative_path: &str) -> String {
-        let path = VaultRelativePath(relative_path.into());
-        if self.external_display_name_for_path(&path).is_some() {
-            String::new()
-        } else {
-            relative_path.to_owned()
-        }
     }
 
     fn display_path_item_detail(&self, item: &PathItem) -> String {
@@ -11643,6 +11680,21 @@ impl WorkspaceWindow {
         // deliberate: GPUI only supplies the real shaped-row heights after the scrollbar element
         // has already been built. The stable source-unit thumb extent remains unchanged; observed
         // geometry is used only to map the thumb's *position* to the genuinely visible content.
+        //
+        // Because they are one frame old, a "document end is visible" observation is only meaningful
+        // while the list has not moved since the capture. During a scroll gesture the rows describe
+        // where the viewport *was*, so trusting them would snap the thumb to the track end while the
+        // document still has scrollable distance left.
+        let rows_are_current = self
+            .editor_pointer_rows_offset
+            .borrow()
+            .is_some_and(|captured| {
+                let current = self.editor_list.logical_scroll_top();
+                captured.item_ix == current.item_ix
+                    && (f32::from(captured.offset_in_item) - f32::from(current.offset_in_item))
+                        .abs()
+                        < 0.5
+            });
         let rows = self.editor_pointer_rows.borrow();
         let mut seen = HashSet::new();
         let mut visible_units = 0.0_f32;
@@ -11674,7 +11726,10 @@ impl WorkspaceWindow {
                 _ => top_candidate = Some((row_top, observed_top)),
             }
 
-            if row.block_index + 1 == item_count && row_bottom <= viewport_bottom + 1.0 {
+            if rows_are_current
+                && row.block_index + 1 == item_count
+                && row_bottom <= viewport_bottom + 1.0
+            {
                 last_item_fully_visible = true;
             }
         }
@@ -11798,6 +11853,10 @@ impl WorkspaceWindow {
                 let (top_units, progress_visible_units, at_real_bottom) = self
                     .editor_scrollbar_observed_units(item_count)
                     .unwrap_or((stable_top_units, stable_visible_units, false));
+                // `at_real_bottom` is derived from the previous prepaint's painted rows, so during fast
+                // scrolling it can still describe the tail of an earlier frame. `editor_scrollbar_observed_units`
+                // only reports it while the list has not moved since that capture, which keeps the thumb from
+                // resting against the track end while the document still has scrollable distance left.
                 let progress = if at_real_bottom {
                     1.0
                 } else {
@@ -14180,7 +14239,7 @@ impl WorkspaceWindow {
                 }),
             )
             .child(icons::icon(
-                icons::BOOK_OPEN,
+                icons::TTS_SPEAKER,
                 17.0,
                 if self.read_aloud_panel_open {
                     ACCENT
@@ -14196,7 +14255,7 @@ impl WorkspaceWindow {
             .unwrap_or(SpeechBackend::System);
         let backend_name = backend.display_name().to_owned();
         let plugin_backend = match &backend {
-            SpeechBackend::Plugin(backend) => Some(backend.clone()),
+            SpeechBackend::Plugin(backend) => Some((**backend).clone()),
             SpeechBackend::System => None,
         };
         let voice = if self.app.settings.read_aloud.voice.is_empty() {
@@ -16129,7 +16188,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn prepare_editor_surface(&mut self) {
+    fn prepare_editor_surface(&mut self, cx: &mut Context<Self>) {
         let _telemetry_scope = render_telemetry::scope(Stage::EditorPrepareSurface);
         let Some(document_id) = self.vault.active_document else {
             return;
@@ -16178,6 +16237,8 @@ impl WorkspaceWindow {
             self.app.settings.show_markdown_source,
             &language,
         );
+        render_telemetry::add(Counter::EditorSourceBytes, source.len() as u64);
+        render_telemetry::add(Counter::EditorProjectionBlocks, map.blocks.len() as u64);
         self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
         if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
             let item_count = self.editor_list.item_count();
@@ -16217,11 +16278,27 @@ impl WorkspaceWindow {
                     .block_index_for_source_line(source_line)
                     .unwrap_or(0)
                     .min(item_count - 1);
+                // The virtual list measures with the row heights it already knows, and the block
+                // created by this very edit is still unmeasured, so this pass only bottom-aligns the
+                // *previous* row. The shaped-cache pass below finishes the reveal once the new block
+                // has been laid out.
                 self.editor_list.scroll_to_reveal_item(item_ix);
                 let top = self.editor_list.logical_scroll_top();
                 self.editor.top_visible_line = top.item_ix;
                 self.editor.scrolled_from_top =
                     top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
+            }
+        }
+
+        if self.editor.pending_caret_reveal_precise > 0 {
+            if self.ensure_active_caret_visible_after_edit() {
+                self.editor.pending_caret_reveal_precise = 0;
+            } else {
+                self.editor.pending_caret_reveal_precise -= 1;
+                if self.editor.pending_caret_reveal_precise > 0 {
+                    // Guarantee the follow-up frame in which the new block has been laid out.
+                    cx.notify();
+                }
             }
         }
     }
@@ -16241,7 +16318,7 @@ impl WorkspaceWindow {
                 .child("Open a Markdown note from the file tree or press Cmd/Ctrl+P");
         };
 
-        self.prepare_editor_surface();
+        self.prepare_editor_surface(cx);
         let conflict = self
             .vault
             .documents
@@ -17134,9 +17211,20 @@ impl WorkspaceWindow {
         let recent_files = self.search.spotlight_recent_files.clone();
         let recent_queries = self.search.spotlight_recent_queries.clone();
         let mut flat_index = 0usize;
+        let measured_results_height = self.spotlight_results_content_height.clone();
         let mut results = div()
+            .on_children_prepainted(move |bounds, _window, _cx| {
+                // `overflow_y_scroll` lays the rows out at their intrinsic height, so this is the
+                // true content height even while the surface itself is mid-transition. Measuring it
+                // lets the height tween target the exact size instead of guessing at row metrics.
+                let height = bounds
+                    .iter()
+                    .map(|bounds| f32::from(bounds.size.height))
+                    .sum::<f32>();
+                measured_results_height.set(height);
+            })
             .id("spotlight-results")
-            .max_h(rems(360.0 / 16.0))
+            .w_full()
             .overflow_y_scroll()
             .p_2();
         if let Some(strip) = self.render_search_correction_strip(cx) {
@@ -17295,6 +17383,25 @@ impl WorkspaceWindow {
             }
         }
 
+        // Spotlight keeps the search field anchored while only the result surface changes size. The
+        // target height comes from the rows measured during the previous prepaint, and the tween
+        // eases from the height currently on screen, so a burst of asynchronous FTS rows grows the
+        // background smoothly instead of snapping between sizes.
+        let target_results_height = spotlight_results_surface_height(
+            self.spotlight_results_content_height.get(),
+            flat_index,
+        );
+        if self
+            .search
+            .spotlight_results_height
+            .advance(target_results_height)
+        {
+            // GPUI has no framework animation for a height that depends on freshly measured
+            // children, so the view drives its own frames while the surface is easing.
+            cx.notify();
+        }
+        let results = results.h(rems(self.search.spotlight_results_height.current() / 16.0));
+
         let scope_badge = scope.as_ref().map(|scope| {
             let kind = match scope.kind {
                 SpotlightScopeKind::File => "FILE",
@@ -17357,12 +17464,22 @@ impl WorkspaceWindow {
                 0.0
             }))
             .flex()
-            .justify_center()
+            .flex_col()
+            .justify_start()
             .items_center()
-            .pb(rems(72.0 / 16.0))
+            .child(
+                // macOS Spotlight pins the query field at roughly a third of the window height and
+                // grows the result surface downwards. A fractional spacer does that here: percentage
+                // padding would resolve against the container's *width*, so the field would drift
+                // sideways-relative instead of staying put vertically.
+                div()
+                    .flex_none()
+                    .h(DefiniteLength::Fraction(SPOTLIGHT_FIELD_ANCHOR)),
+            )
             .child(
                 div()
                     .w(rems(MODAL_WIDTH / 16.0))
+                    .flex_none()
                     .rounded_lg()
                     .bg(BG_TAB)
                     .occlude()
@@ -20632,6 +20749,14 @@ impl Render for EditorSurface {
         // this render. The first newly prepainted row below atomically starts the next snapshot.
         let editor_pointer_rows = workspace.editor_pointer_rows.clone();
         let editor_pointer_rows_reset = Rc::new(Cell::new(false));
+        let editor_pointer_rows_offset = workspace.editor_pointer_rows_offset.clone();
+        // Sample the scroll offset here, during render, while the list state is not borrowed.
+        // `ListState` is an `Rc<RefCell<_>>`, and GPUI holds a *mutable* borrow of that cell for the
+        // whole of `List::prepaint` — which is exactly when the row canvas prepaint closure below
+        // runs. Calling `logical_scroll_top()` there would re-enter the borrowed cell and panic.
+        // Reading it now is equivalent: prepaint only rewrites `logical_scroll_top` after
+        // `prepaint_items` returns an autoscroll request, so both moments observe the same value.
+        let capture_scroll_offset = workspace.editor_list.logical_scroll_top();
         let editor_block_layouts = workspace.editor_block_layouts.clone();
         let prepared_blocks = self.prepared_blocks.clone();
         let shaped_lines = self.shaped_lines.clone();
@@ -20835,6 +20960,8 @@ impl Render for EditorSurface {
             let capture_layouts = editor_block_layouts.clone();
             let capture_pointer_rows = editor_pointer_rows.clone();
             let capture_pointer_rows_reset = editor_pointer_rows_reset.clone();
+            let capture_pointer_rows_offset = editor_pointer_rows_offset.clone();
+            let row_capture_scroll_offset = capture_scroll_offset;
             element = element.child(
                 canvas(
                     move |bounds, _, _| {
@@ -20843,6 +20970,11 @@ impl Render for EditorSurface {
                         let mut pointer_rows = capture_pointer_rows.borrow_mut();
                         if !capture_pointer_rows_reset.replace(true) {
                             pointer_rows.clear();
+                            // Record which scroll position this row snapshot belongs to. The
+                            // scrollbar reads the rows one render later, so it must be able to tell
+                            // an observation of the current frame from a stale one.
+                            *capture_pointer_rows_offset.borrow_mut() =
+                                Some(row_capture_scroll_offset);
                         }
                         pointer_rows.push(EditorPointerRowLayout {
                             bounds,

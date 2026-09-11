@@ -4,7 +4,28 @@ use crate::spotlight::{
 };
 use inkvault_core::{DocumentId, QueryGeneration, Revision, SourceOffset, quick_open::PathItem};
 use inkvault_search_index::{QueryInterpretation, SearchHit, SearchScope};
-use std::{ops::Range, sync::Arc, time::Instant};
+use std::{
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// Duration of the Spotlight result-surface height transition. macOS Spotlight eases the result
+/// background over a short interval; 180 ms sits inside the same perceptual band and stays short
+/// enough that a fast typist never waits for the surface to catch up.
+pub const SPOTLIGHT_RESULTS_ANIMATION: Duration = Duration::from_millis(180);
+
+/// Bounds of the animated Spotlight result surface, in CSS pixels.
+pub const SPOTLIGHT_RESULTS_MIN_HEIGHT: f32 = 96.0;
+pub const SPOTLIGHT_RESULTS_MAX_HEIGHT: f32 = 360.0;
+
+/// Vertical padding contributed by the result surface's `p_2`, in CSS pixels.
+pub const SPOTLIGHT_RESULTS_PADDING: f32 = 16.0;
+
+/// Fraction of the window height at which the Spotlight query field is pinned. macOS Spotlight
+/// keeps the field fixed slightly above the middle and grows the result surface downwards, so the
+/// row the user is typing into never moves while results stream in.
+pub const SPOTLIGHT_FIELD_ANCHOR: f32 = 0.3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchMode {
@@ -30,6 +51,102 @@ struct SearchInputSnapshot {
 }
 
 const SEARCH_INPUT_HISTORY_LIMIT: usize = 100;
+
+/// Height interpolation for the Spotlight result surface.
+///
+/// macOS Spotlight pins the query field and eases the result background whenever the number of
+/// rows changes. GPUI's keyed `with_animation` cannot express that: it restarts only when the
+/// element id changes and always eases away from the element's own initial state, so a height that
+/// depends on freshly measured children either never re-animates or collapses towards zero first.
+/// The view therefore owns the interpolator and asks for another frame while the tween is running.
+#[derive(Clone, Debug)]
+pub struct SpotlightResultsHeight {
+    current: f32,
+    target: f32,
+    from: f32,
+    started_at: Instant,
+    running: bool,
+}
+
+impl Default for SpotlightResultsHeight {
+    fn default() -> Self {
+        Self {
+            current: SPOTLIGHT_RESULTS_MIN_HEIGHT,
+            target: SPOTLIGHT_RESULTS_MIN_HEIGHT,
+            from: SPOTLIGHT_RESULTS_MIN_HEIGHT,
+            started_at: Instant::now(),
+            running: false,
+        }
+    }
+}
+
+impl SpotlightResultsHeight {
+    /// Height currently applied to the result surface, in CSS pixels.
+    #[must_use]
+    pub fn current(&self) -> f32 {
+        self.current
+    }
+
+    /// Retarget the tween at `target` (CSS pixels, already clamped) and advance it to now.
+    ///
+    /// Returns `true` while the surface still needs another frame. Retargeting always starts from
+    /// the height currently on screen, so a burst of asynchronous results eases continuously
+    /// instead of jumping back to the top of the curve for every update.
+    pub fn advance(&mut self, target: f32) -> bool {
+        self.advance_at(target, Instant::now())
+    }
+
+    /// Time-injected form of [`Self::advance`]. Kept separate so the easing can be exercised
+    /// deterministically instead of racing the wall clock.
+    fn advance_at(&mut self, target: f32, now: Instant) -> bool {
+        if (target - self.target).abs() > 0.5 {
+            self.from = self.current;
+            self.target = target;
+            self.started_at = now;
+            self.running = true;
+        }
+        if !self.running {
+            self.current = self.target;
+            return false;
+        }
+        let progress = now.saturating_duration_since(self.started_at).as_secs_f32()
+            / SPOTLIGHT_RESULTS_ANIMATION.as_secs_f32();
+        if progress >= 1.0 {
+            self.current = self.target;
+            self.running = false;
+            return false;
+        }
+        self.current = self.from + (self.target - self.from) * spotlight_ease_in_out(progress);
+        true
+    }
+}
+
+/// Quadratic ease-in-out. Mirrors `gpui::ease_in_out` so the surface stays on the framework's
+/// curve without making the model layer depend on the UI crate.
+fn spotlight_ease_in_out(delta: f32) -> f32 {
+    if delta < 0.5 {
+        2.0 * delta * delta
+    } else {
+        let x = -2.0 * delta + 2.0;
+        1.0 - x * x / 2.0
+    }
+}
+
+/// Resolve the target height of the Spotlight result surface, in CSS pixels.
+///
+/// `measured_content_height` is the intrinsic height of the emitted rows, captured during the
+/// previous prepaint. Before the first measurement it is zero, so the row estimate keeps the
+/// surface from opening at a visibly wrong size on the frame Spotlight appears.
+#[must_use]
+pub fn spotlight_results_surface_height(measured_content_height: f32, row_count: usize) -> f32 {
+    let content = if measured_content_height > 0.5 {
+        measured_content_height
+    } else {
+        row_count as f32 * 50.0
+    };
+    (content + SPOTLIGHT_RESULTS_PADDING)
+        .clamp(SPOTLIGHT_RESULTS_MIN_HEIGHT, SPOTLIGHT_RESULTS_MAX_HEIGHT)
+}
 
 pub struct SearchState {
     pub mode: SearchMode,
@@ -76,6 +193,8 @@ pub struct SearchState {
     pub highlight_revision: Option<Revision>,
     pub highlight_query: String,
     pub highlight_ranges: Arc<[Range<SourceOffset>]>,
+    /// Animated height of the Spotlight result surface. See [`SpotlightResultsHeight`].
+    pub spotlight_results_height: SpotlightResultsHeight,
 }
 
 impl SearchState {
@@ -274,6 +393,7 @@ impl Default for SearchState {
             highlight_revision: None,
             highlight_query: String::new(),
             highlight_ranges: Arc::from([]),
+            spotlight_results_height: SpotlightResultsHeight::default(),
         }
     }
 }
@@ -401,5 +521,69 @@ mod tests {
             state.spotlight_item_at(0),
             Some(SpotlightItem::Path(_))
         ));
+    }
+
+    #[test]
+    fn spotlight_surface_height_uses_measurement_and_falls_back_to_row_estimate() {
+        // Before the first prepaint there is no measurement, so the row estimate sizes the surface
+        // on the frame Spotlight opens.
+        assert_eq!(spotlight_results_surface_height(0.0, 1), 96.0);
+        assert_eq!(spotlight_results_surface_height(0.0, 3), 166.0);
+        // A measurement wins, including its share of the surface padding.
+        assert_eq!(spotlight_results_surface_height(120.0, 3), 136.0);
+        // Both inputs stay inside the documented bounds.
+        assert_eq!(
+            spotlight_results_surface_height(0.0, 100),
+            SPOTLIGHT_RESULTS_MAX_HEIGHT
+        );
+        assert_eq!(
+            spotlight_results_surface_height(4.0, 0),
+            SPOTLIGHT_RESULTS_MIN_HEIGHT
+        );
+    }
+
+    #[test]
+    fn spotlight_surface_height_eases_from_the_visible_height_and_settles() {
+        let mut height = SpotlightResultsHeight::default();
+        let start = Instant::now();
+        assert_eq!(height.current(), SPOTLIGHT_RESULTS_MIN_HEIGHT);
+
+        // Settled at its initial target: nothing to animate.
+        assert!(!height.advance_at(SPOTLIGHT_RESULTS_MIN_HEIGHT, start));
+        assert_eq!(height.current(), SPOTLIGHT_RESULTS_MIN_HEIGHT);
+
+        // A new target starts a tween that reports that another frame is needed, and the first frame
+        // still shows the height the surface already had instead of collapsing towards zero.
+        assert!(height.advance_at(300.0, start));
+        assert_eq!(height.current(), SPOTLIGHT_RESULTS_MIN_HEIGHT);
+
+        // Halfway along the ease-in-out curve the surface sits strictly between the two heights.
+        let halfway = start + SPOTLIGHT_RESULTS_ANIMATION / 2;
+        assert!(height.advance_at(300.0, halfway));
+        let mid = height.current();
+        assert!(mid > SPOTLIGHT_RESULTS_MIN_HEIGHT && mid < 300.0);
+
+        // Retargeting mid-flight resumes from the height currently on screen, never from a jump.
+        let retarget = halfway + SPOTLIGHT_RESULTS_ANIMATION / 4;
+        assert!(height.advance_at(200.0, retarget));
+        let resumed = height.current();
+        assert!(resumed >= mid.min(200.0) - 1.0);
+        assert!(resumed <= mid.max(200.0) + 1.0);
+
+        // The tween lands exactly on its target once the duration has elapsed, and stops asking for
+        // more frames.
+        let settled = retarget + SPOTLIGHT_RESULTS_ANIMATION;
+        assert!(!height.advance_at(200.0, settled));
+        assert!((height.current() - 200.0).abs() < 0.5);
+        assert!(!height.advance_at(200.0, settled));
+    }
+
+    #[test]
+    fn spotlight_easing_matches_the_framework_curve() {
+        assert_eq!(spotlight_ease_in_out(0.0), 0.0);
+        assert_eq!(spotlight_ease_in_out(1.0), 1.0);
+        assert!((spotlight_ease_in_out(0.5) - 0.5).abs() < f32::EPSILON);
+        assert!(spotlight_ease_in_out(0.25) < 0.25);
+        assert!(spotlight_ease_in_out(0.75) > 0.75);
     }
 }

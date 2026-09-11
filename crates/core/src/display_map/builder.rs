@@ -30,6 +30,15 @@ struct TableLineInfo {
     alignments: Vec<MarkdownTableAlignment>,
 }
 
+#[derive(Clone, Copy)]
+struct VisualBlockContext {
+    reveal_line: usize,
+    reveal_cursor: Option<SourceOffset>,
+    active_code_group: Option<usize>,
+    active_table_group: Option<usize>,
+    show_source: bool,
+}
+
 #[must_use]
 pub fn build_display_map(source: &str, revision: Revision, reveal_line: usize) -> DisplayMap {
     build_display_map_with_cursor(source, revision, reveal_line, None)
@@ -69,16 +78,19 @@ pub fn build_display_map_with_source_mode(
         .and_then(|info| info.as_ref().map(|info| info.group));
 
     let mut blocks = Vec::with_capacity(lines.len().max(1));
+    let context = VisualBlockContext {
+        reveal_line,
+        reveal_cursor,
+        active_code_group,
+        active_table_group,
+        show_source,
+    };
     for (line_index, line) in lines.iter().enumerate() {
         blocks.push(build_visual_block(
             line_index,
             line,
-            reveal_line,
-            reveal_cursor,
-            active_code_group,
             table_lines.get(line_index).and_then(Option::as_ref),
-            active_table_group,
-            show_source,
+            context,
         ));
     }
 
@@ -212,12 +224,14 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
             blocks.push(build_visual_block(
                 line_index,
                 line,
-                usize::MAX,
-                None,
-                None,
                 Some(table_info),
-                None,
-                false,
+                VisualBlockContext {
+                    reveal_line: usize::MAX,
+                    reveal_cursor: None,
+                    active_code_group: None,
+                    active_table_group: None,
+                    show_source: false,
+                },
             ));
             line_index += 1;
             strip_leading_from_hard_break = false;
@@ -231,12 +245,14 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
             blocks.push(build_visual_block(
                 line_index,
                 line,
-                usize::MAX,
                 None,
-                None,
-                None,
-                None,
-                false,
+                VisualBlockContext {
+                    reveal_line: usize::MAX,
+                    reveal_cursor: None,
+                    active_code_group: None,
+                    active_table_group: None,
+                    show_source: false,
+                },
             ));
             line_index += 1;
             strip_leading_from_hard_break = false;
@@ -328,13 +344,16 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
 fn build_visual_block(
     line_index: usize,
     line: &SourceLine<'_>,
-    reveal_line: usize,
-    reveal_cursor: Option<SourceOffset>,
-    active_code_group: Option<usize>,
     table_info: Option<&TableLineInfo>,
-    active_table_group: Option<usize>,
-    show_source: bool,
+    context: VisualBlockContext,
 ) -> VisualBlock {
+    let VisualBlockContext {
+        reveal_line,
+        reveal_cursor,
+        active_code_group,
+        active_table_group,
+        show_source,
+    } = context;
     // Obsidian Live Preview treats a Markdown table as one semantic source block: when the caret
     // enters any table row the complete table source is exposed. Outside it, rows are projected.
     let raw_reveal = show_source

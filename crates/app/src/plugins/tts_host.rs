@@ -346,7 +346,7 @@ fn execute_http(
     } else {
         "=http"
     };
-    let max_time = ((plan.timeout_ms + 999) / 1000).max(1).to_string();
+    let max_time = plan.timeout_ms.div_ceil(1000).max(1).to_string();
     let max_size = plan.max_response_bytes.to_string();
     let mut child = Command::new("curl")
         .args([

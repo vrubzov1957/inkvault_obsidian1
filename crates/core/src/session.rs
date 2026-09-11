@@ -968,18 +968,20 @@ mod tests {
 
     #[test]
     fn activity_rail_preferences_normalize_and_deduplicate_stable_keys() {
-        let mut settings = AppSettings::default();
-        settings.activity_rail_system_order = vec![
-            " search ".into(),
-            "read-aloud".into(),
-            "search".into(),
-            String::new(),
-        ];
-        settings.activity_rail_plugin_order = vec![
-            " plugin.example::run ".into(),
-            "plugin.example::run".into(),
-            "plugin.example::other".into(),
-        ];
+        let mut settings = AppSettings {
+            activity_rail_system_order: vec![
+                " search ".into(),
+                "read-aloud".into(),
+                "search".into(),
+                String::new(),
+            ],
+            activity_rail_plugin_order: vec![
+                " plugin.example::run ".into(),
+                "plugin.example::run".into(),
+                "plugin.example::other".into(),
+            ],
+            ..AppSettings::default()
+        };
         settings.normalize();
         assert_eq!(
             settings.activity_rail_system_order,

@@ -265,6 +265,8 @@ impl MinimapPalette {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::minimap::worker::build_snapshot;
 

@@ -34,16 +34,15 @@ pub enum PlaybackStatus {
     Finished,
 }
 
-#[derive(Clone, Debug)]
+/// Which speech engine a playback request is routed to.
+///
+/// The plugin variant owns a full provider descriptor (voices, models, origins), which is hundreds
+/// of bytes. Boxing it keeps `SpeechBackend` cheap to store and clone on the playback path.
+#[derive(Clone, Debug, Default)]
 pub enum SpeechBackend {
+    #[default]
     System,
-    Plugin(PluginTtsBackend),
-}
-
-impl Default for SpeechBackend {
-    fn default() -> Self {
-        Self::System
-    }
+    Plugin(Box<PluginTtsBackend>),
 }
 
 impl SpeechBackend {
@@ -125,8 +124,10 @@ pub struct SpeakEvent {
     pub kind: SpeakEventKind,
 }
 
+/// Worker mailbox message. `Queue` carries a full speak request; boxing it keeps the message small
+/// so the control messages (`Pause`/`Resume`/`Stop`) stay cheap to send.
 enum WorkerRequest {
-    Queue(SpeakRequest),
+    Queue(Box<SpeakRequest>),
     Pause,
     Resume,
     Stop,
@@ -193,7 +194,7 @@ impl ReadAloudWorker {
 
     pub fn speak(&self, request: SpeakRequest) -> bool {
         self.requests
-            .try_send(WorkerRequest::Queue(request))
+            .try_send(WorkerRequest::Queue(Box::new(request)))
             .is_ok()
     }
 
@@ -499,7 +500,7 @@ fn handle_worker_request(
 ) {
     match request {
         WorkerRequest::Queue(request) => {
-            if accept_request(state, request.clone()) {
+            if accept_request(state, (*request).clone()) {
                 send_event(tx, &request, SpeakEventKind::Queued);
             }
         }
