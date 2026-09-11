@@ -78,6 +78,8 @@ cargo build -p inkvault-app --locked
 
 `source-audit.sh` is deliberately only a source/package consistency check. It does not prove that Rust compiles or that GUI/runtime gates pass.
 
+`just clean` resets this workspace's own crate artifacts while keeping the compiled dependency graph (gpui, wasmtime, objc2, …), which is the cheap way to force the five members to rebuild from scratch. `just clean-full` also removes the whole `target/` tree, including all dependency artifacts and the standalone plugin and SDK build trees.
+
 See `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` for architectural authority, `docs/architecture/inkvault-foundation-research-v2.md` for supporting research, `docs/architecture/inkvault-git-integration-research-v1.md` for the Git integration design and safety contract, `docs/architecture/inkvault-minimap-research-v1.md` for the VS Code-like minimap research/implementation plan, and `docs/build/verification.md` for the current gate/check status.
 
 For packaging and checksum-verified portable GitHub installation, see `docs/release/cross-platform-packaging.md`. Opening one or more regular file paths on the command line uses the managed external-file workspace from ADR-0010; opening a directory keeps the ordinary vault flow.

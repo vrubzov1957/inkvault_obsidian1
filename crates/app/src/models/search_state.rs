@@ -59,6 +59,15 @@ const SEARCH_INPUT_HISTORY_LIMIT: usize = 100;
 /// element id changes and always eases away from the element's own initial state, so a height that
 /// depends on freshly measured children either never re-animates or collapses towards zero first.
 /// The view therefore owns the interpolator and asks for another frame while the tween is running.
+///
+/// **Frame demand is part of the contract.** [`Self::advance`] reports whether the surface still
+/// needs another frame; the view must answer that by calling `Window::request_animation_frame`
+/// from inside its render, which is what GPUI's own `AnimationElement` does. Calling `cx.notify()`
+/// there instead silently does nothing: `Window::draw` sets a draw phase before rendering views,
+/// and `WindowInvalidator::invalidate_view` refuses to mark the window dirty while a draw phase is
+/// active. A `cx.notify()`-driven tween therefore advances only when some unrelated event happens
+/// to redraw the window, which by then is past the 180 ms budget and reads as a delayed snap
+/// instead of an animation.
 #[derive(Clone, Debug)]
 pub struct SpotlightResultsHeight {
     current: f32,
@@ -85,6 +94,26 @@ impl SpotlightResultsHeight {
     #[must_use]
     pub fn current(&self) -> f32 {
         self.current
+    }
+
+    /// Collapse the tween back to its settled opening size.
+    ///
+    /// The result surface is rebuilt from scratch every time Spotlight opens, so a height that
+    /// survived from the previous session would size the first frame after the stale row count:
+    /// opening a one-row query after a twelve-row one would flash the surface at the twelve-row
+    /// height before easing down. Resetting on open (and on close, so a torn-down surface cannot
+    /// leak its size into the next one) keeps the opening frame at [`SPOTLIGHT_RESULTS_MIN_HEIGHT`].
+    pub fn reset(&mut self) {
+        self.reset_at(Instant::now());
+    }
+
+    /// Time-injected form of [`Self::reset`].
+    fn reset_at(&mut self, now: Instant) {
+        self.current = SPOTLIGHT_RESULTS_MIN_HEIGHT;
+        self.from = SPOTLIGHT_RESULTS_MIN_HEIGHT;
+        self.target = SPOTLIGHT_RESULTS_MIN_HEIGHT;
+        self.started_at = now;
+        self.running = false;
     }
 
     /// Retarget the tween at `target` (CSS pixels, already clamped) and advance it to now.
@@ -585,5 +614,80 @@ mod tests {
         assert!((spotlight_ease_in_out(0.5) - 0.5).abs() < f32::EPSILON);
         assert!(spotlight_ease_in_out(0.25) < 0.25);
         assert!(spotlight_ease_in_out(0.75) > 0.75);
+    }
+
+    #[test]
+    fn spotlight_surface_height_reset_returns_to_the_settled_opening_size() {
+        let mut height = SpotlightResultsHeight::default();
+        let start = Instant::now();
+
+        // A finished tween leaves the surface at the previous session's size.
+        assert!(height.advance_at(320.0, start));
+        assert!(!height.advance_at(320.0, start + SPOTLIGHT_RESULTS_ANIMATION));
+        assert!((height.current() - 320.0).abs() < 0.5);
+
+        // Reopening Spotlight must not open at that size: the next frame has to be the minimum, and
+        // the tween must be idle so a stale retarget cannot animate away from a leaked height.
+        height.reset_at(start + SPOTLIGHT_RESULTS_ANIMATION * 2);
+        assert_eq!(height.current(), SPOTLIGHT_RESULTS_MIN_HEIGHT);
+        assert!(!height.advance_at(
+            SPOTLIGHT_RESULTS_MIN_HEIGHT,
+            start + SPOTLIGHT_RESULTS_ANIMATION * 3
+        ));
+        assert_eq!(height.current(), SPOTLIGHT_RESULTS_MIN_HEIGHT);
+
+        // And a fresh target still eases from the minimum rather than from the leaked size.
+        let reopened = start + SPOTLIGHT_RESULTS_ANIMATION * 4;
+        assert!(height.advance_at(300.0, reopened));
+        assert_eq!(height.current(), SPOTLIGHT_RESULTS_MIN_HEIGHT);
+        assert!(height.advance_at(300.0, reopened + SPOTLIGHT_RESULTS_ANIMATION / 2));
+        assert!(height.current() > SPOTLIGHT_RESULTS_MIN_HEIGHT);
+        assert!(height.current() < 300.0);
+    }
+
+    #[test]
+    fn spotlight_surface_height_animates_across_many_frames_instead_of_snapping() {
+        // A tween that snapped would need a single frame, or would jump straight to the target on
+        // the second one. Drive it at 60 Hz and require a long, strictly monotonic ramp: that is
+        // the property the view depends on when it keeps requesting animation frames.
+        let mut height = SpotlightResultsHeight::default();
+        let mut now = Instant::now();
+        let frame = Duration::from_micros(16_667);
+
+        assert!(height.advance_at(300.0, now));
+        let mut heights = vec![height.current()];
+        let mut frames = 1usize;
+        loop {
+            now += frame;
+            let running = height.advance_at(300.0, now);
+            heights.push(height.current());
+            frames += 1;
+            if !running {
+                break;
+            }
+            assert!(frames < 120, "the tween never settled; heights={heights:?}");
+        }
+
+        // 180 ms at 60 Hz is about eleven frames; require a healthy fraction of that so a shortened
+        // or instant transition fails here instead of shipping as a visible snap.
+        assert!(
+            frames >= 8,
+            "the transition only spanned {frames} frames: {heights:?}"
+        );
+        assert!(
+            (heights.last().copied().unwrap() - 300.0).abs() < 0.5,
+            "the tween did not land on its target: {heights:?}"
+        );
+        // Every intermediate frame moved forward, and no single frame covered the whole distance.
+        for window in heights.windows(2) {
+            assert!(
+                window[1] >= window[0] - f32::EPSILON,
+                "the surface moved backwards: {heights:?}"
+            );
+            assert!(
+                window[1] - window[0] < 300.0 - SPOTLIGHT_RESULTS_MIN_HEIGHT,
+                "a single frame covered the whole transition: {heights:?}"
+            );
+        }
     }
 }

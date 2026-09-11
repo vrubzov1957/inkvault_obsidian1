@@ -58,6 +58,38 @@ check:
 build-release:
     cargo build --workspace --release --locked
 
+# Remove the build artifacts of this workspace's own crates while keeping the dependency artifacts
+# (gpui, wasmtime, objc2, tree-sitter, …). Rebuilding the dependencies costs far more than rebuilding
+# the five members, so this is the everyday reset when only our own crates need to compile from
+# scratch. It frees roughly 7 GiB of the 17 GiB target tree; cargo prints the exact summary. Use
+# `clean-full` when the dependency artifacts have to go as well.
+clean:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo clean --workspace --locked || {
+        printf 'cargo clean failed. If the host refused to unlink a stale\n' >&2
+        printf 'target/**/build-script-build (Operation not permitted), delete those first:\n' >&2
+        printf '  find target -name build-script-build -type f -delete\n' >&2
+        exit 1
+    }
+
+# Remove every cargo artifact this repository generated: the whole `target/` tree including all
+# dependency artifacts, plus the standalone plugin and SDK build trees, which are separate cargo
+# projects outside the workspace and therefore have their own `target`. A `target` directory that
+# survives `cargo clean` is deleted afterwards, because a stale `build-script-build` the host refuses
+# to unlink is a known cause of cargo clean not finishing the job.
+clean-full:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test -f Cargo.toml || { printf 'clean-full must run from the repository root\n' >&2; exit 1; }
+    cargo clean --locked
+    for tree in target plugins/markdown-cleanup/target plugins/read-aloud/target sdk/rust/inkvault-plugin-sdk/target; do
+        if [ -e "$tree" ]; then
+            rm -rf "$tree"
+            printf 'removed leftover %s\n' "$tree"
+        fi
+    done
+
 bench-core:
     cargo run -p inkvault-core --release --locked --example bench_editor -- fixtures/benchmark-vault
 

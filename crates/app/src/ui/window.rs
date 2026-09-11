@@ -8368,6 +8368,9 @@ impl WorkspaceWindow {
         self.search.spotlight_recent_files.clear();
         self.search.spotlight_recent_queries.clear();
         self.search.selected = 0;
+        // Tear the surface size down with the surface itself so a later open cannot inherit it.
+        self.search.spotlight_results_height.reset();
+        self.spotlight_results_content_height.set(0.0);
     }
 
     fn invalidate_search_dispatch(&mut self) {
@@ -12037,6 +12040,11 @@ impl WorkspaceWindow {
         self.search.spotlight_scope = None;
         self.search.selected = 0;
         self.search.clear_spotlight_async_results();
+        // The result surface is rebuilt from scratch, so drop both the height the previous session
+        // left on screen and its content measurement. Without this the first frame sizes the surface
+        // from the stale row count and the opening animation starts from the wrong height.
+        self.search.spotlight_results_height.reset();
+        self.spotlight_results_content_height.set(0.0);
         self.refresh_spotlight_fast();
         window.focus(&self.focus_handle);
         cx.notify();
@@ -17198,7 +17206,7 @@ impl WorkspaceWindow {
             .child(label)
     }
 
-    fn render_spotlight(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_spotlight(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         if self.search.mode != SearchMode::Spotlight {
             return div();
         }
@@ -17398,7 +17406,22 @@ impl WorkspaceWindow {
         {
             // GPUI has no framework animation for a height that depends on freshly measured
             // children, so the view drives its own frames while the surface is easing.
-            cx.notify();
+            //
+            // `request_animation_frame` is the only call that works here, and it is what GPUI's own
+            // `AnimationElement` and `examples/opacity.rs` use. A plain `cx.notify()` from inside
+            // `render` is a silent no-op: `Window::draw` sets a draw phase before rendering views and
+            // `WindowInvalidator::invalidate_view` refuses to mark the window dirty while a draw
+            // phase is active, so the notification is dropped and no follow-up frame is scheduled.
+            // The tween then only advances when some unrelated event happens to redraw the window —
+            // by which point the 180 ms budget has elapsed, which shows up as a delayed snap rather
+            // than an animation. `request_animation_frame` defers the notification to
+            // `Window::on_next_frame`, which runs before the next draw *outside* any draw phase, so
+            // the window is marked dirty and the tween gets its next frame.
+            //
+            // This is safe from a view's `render` because the window root is an `AnyView`, which
+            // renders inside `with_rendered_view`; the entity the request resolves to is this
+            // workspace, so the next frame re-renders it and the tween continues.
+            window.request_animation_frame();
         }
         let results = results.h(rems(self.search.spotlight_results_height.current() / 16.0));
 
@@ -21245,7 +21268,7 @@ impl Render for WorkspaceWindow {
                 (!editor_focus_active && self.app.sidebar_visible).then(|| self.render_sidebar(cx));
             let editor = self.render_editor(cx);
             let status = (!editor_focus_active).then(|| self.render_status());
-            let quick_open = self.render_spotlight(cx);
+            let quick_open = self.render_spotlight(window, cx);
             let notice = self.render_notice();
             let read_aloud_overlay = self.render_read_aloud_overlay(cx);
             let tts_consent_overlay = self.render_tts_consent_overlay(cx);

@@ -1161,6 +1161,40 @@ check "Iteration 33 scrollbar trusts a document-end observation only from the cu
 check "Iteration 33 render telemetry reports source and projection workload volume" bash -c 'gq -q "EditorSourceBytes" crates/app/src/render_telemetry.rs && gq -q "EditorProjectionBlocks" crates/app/src/render_telemetry.rs'
 check "Iteration 33 report is bundled" bash -c 'test -f docs/iteration_reports/inkvault-iteration-33-report.md'
 
+# The Spotlight result surface drives its own tween, so the view must answer the model's
+# "another frame needed" with `Window::request_animation_frame`. GPUI ignores a notification
+# raised during a draw phase (`Window::draw` sets one before rendering views, and
+# `WindowInvalidator::invalidate_view` refuses to dirty the window while it is active), so a
+# `cx.notify()`-driven tween silently advances only when an unrelated event redraws the window and
+# reads as a delayed snap instead of an animation. Pin the call, not the prose: the explanatory
+# comment names `cx.notify()` deliberately, so only the statement form is rejected here.
+check "Iteration 33 Spotlight surface tween requests animation frames instead of notifying mid-render" bash -c '
+  gq -q "fn render_spotlight(&mut self, window: &mut Window, cx: &mut Context<Self>)" crates/app/src/ui/window.rs &&
+  gq -A20 "advance(target_results_height)" crates/app/src/ui/window.rs | grep -q "window.request_animation_frame();" &&
+  ! gq -A20 "advance(target_results_height)" crates/app/src/ui/window.rs | grep -q "cx.notify();"
+'
+check "Iteration 33 Spotlight surface height resets between sessions and pins its frame budget" bash -c '
+  gq -q "pub fn reset(&mut self)" crates/app/src/models/search_state.rs &&
+  gq -q "spotlight_results_height.reset()" crates/app/src/ui/window.rs &&
+  gq -q "spotlight_results_content_height.set(0.0)" crates/app/src/ui/window.rs &&
+  gq -q "spotlight_surface_height_reset_returns_to_the_settled_opening_size" crates/app/src/models/search_state.rs &&
+  gq -q "spotlight_surface_height_animates_across_many_frames_instead_of_snapping" crates/app/src/models/search_state.rs
+'
+
+# `just clean` must stay scoped to the workspace members, and `just clean-full` must be the one that
+# takes the whole target tree plus the standalone plugin/SDK build trees. Both are easy to collapse
+# into a single `cargo clean` by accident, which would silently turn the everyday reset into a
+# 17 GiB dependency rebuild.
+check "Iteration 33 repository clean recipes separate workspace artifacts from a full target wipe" bash -c '
+  gq -q "^clean:" Justfile &&
+  gq -q "cargo clean --workspace --locked" Justfile &&
+  gq -q "^clean-full:" Justfile &&
+  gq -q "cargo clean --locked" Justfile &&
+  gq -q "plugins/read-aloud/target" Justfile &&
+  gq -q "sdk/rust/inkvault-plugin-sdk/target" Justfile &&
+  gq -q "build-script-build" Justfile
+'
+
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))
 total_ms=$((audit_end_ms - audit_start_ms))
