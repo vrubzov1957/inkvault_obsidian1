@@ -22,7 +22,8 @@ origin/secret disclosure, enable it, then select a profile under **Settings → 
 Secrets are entered in host UI and stored in OS credentials, never in plugin memory or settings
 JSON. Edge uses a private, unsupported service and may break; Gemini uses
 `POST /v1beta/interactions` with `gemini-3.1-flash-tts-preview`; OpenAI and local servers use
-`POST /v1/audio/speech`. Clear HTTP is accepted only for loopback. Speech projection is planned centrally by the host at roughly 1,000 Unicode characters per
+`POST /v1/audio/speech`. Clear HTTP is accepted only for loopback and private local-network hosts.
+Speech projection is planned centrally by the host at roughly 1,000 Unicode characters per
 provider chunk, with an 800-character preferred minimum and a 1,200-character hard planning cap.
 Playback and background recording consume the same `SpeechPlan`, so they cannot drift into separate
 chunking rules. A provider that advertises or enforces a lower text limit is not silently given a
@@ -31,3 +32,22 @@ chunks can be used safely. Transport limits remain 4 MiB per response, 16 MiB qu
 requests in flight, 20 s default/60 s hard.
 
 The provider guest SDK hard cap is **1200 Unicode characters**, matching the host planner's hard maximum so playback and background recording cannot diverge at the plugin boundary.
+
+## Pointing a profile at a TTS server on the local network
+
+The `loopback-openai` profile talks to a local OpenAI-compatible server through the `loopback`
+origin declared in `plugin.toml` (looped back to `http://127.0.0.1:8000` by default). It uses
+`POST /v1/audio/speech` with an optional `loopback-api-key` bearer secret. To use a server running
+on another machine on your LAN, change the origin there and rebuild/reinstall the plugin:
+
+```toml
+[[network.origins]]
+id = "loopback"
+origin = "http://192.168.1.50:8000"
+```
+
+The host accepts cleartext HTTP/WS only for loopback and private LAN hosts
+(`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, and IPv6 unique-local `fc00::/7`); any other
+host must be served over HTTPS/WSS. Update `[[providers]]` voices/models for the server if it uses
+different names than the defaults (`model = "current"`, `voice = "default"` fit a Higgs Audio v3
+Studio instance).

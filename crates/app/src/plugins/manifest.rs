@@ -767,10 +767,24 @@ fn is_safe_origin(value: &str) -> bool {
                 .strip_prefix('[')
                 .and_then(|rest| rest.split_once(']').map(|(host, _)| host))
                 .unwrap_or_else(|| authority.split(':').next().unwrap_or(authority));
-            matches!(host, "127.0.0.1" | "localhost" | "::1")
+            matches!(host, "127.0.0.1" | "localhost" | "::1") || is_private_lan_host(host)
         }
         _ => false,
     }
+}
+
+fn is_private_lan_host(host: &str) -> bool {
+    if let Ok(octets) = host
+        .split('.')
+        .map(|octet| octet.parse::<u8>())
+        .collect::<Result<Vec<_>, _>>()
+        && octets.len() == 4
+    {
+        return (octets[0] == 10)
+            || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+            || (octets[0] == 192 && octets[1] == 168);
+    }
+    host.starts_with("fc") || host.starts_with("fd")
 }
 
 #[cfg(test)]
@@ -846,6 +860,26 @@ network = true
 
         let unsafe_manifest = include_str!("../../../../plugins/read-aloud/plugin.toml")
             .replace("http://127.0.0.1:8000", "http://example.com:8000");
+        assert!(PluginManifest::parse(unsafe_manifest.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn accepts_cleartext_origins_for_private_lan_hosts() {
+        for origin in [
+            "http://192.168.1.50:8000",
+            "http://10.0.0.7:8000",
+            "http://172.16.4.2:8000",
+            "http://[fd00::1]:8000",
+        ] {
+            let manifest = include_str!("../../../../plugins/read-aloud/plugin.toml")
+                .replace("http://127.0.0.1:8000", origin);
+            assert!(
+                PluginManifest::parse(manifest.as_bytes()).is_ok(),
+                "{origin} should be accepted"
+            );
+        }
+        let unsafe_manifest = include_str!("../../../../plugins/read-aloud/plugin.toml")
+            .replace("http://127.0.0.1:8000", "http://172.32.1.9:8000");
         assert!(PluginManifest::parse(unsafe_manifest.as_bytes()).is_err());
     }
 
