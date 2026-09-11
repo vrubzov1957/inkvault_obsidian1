@@ -14,6 +14,42 @@ pub const TARGET_SPEECH_SEGMENT_CHARS: usize = 1_000;
 pub const MIN_SPEECH_SEGMENT_CHARS: usize = 800;
 pub const MAX_SPEECH_SEGMENT_CHARS: usize = 1_200;
 
+/// Hard provider-side text cap enforced by the WASM plugin SDK (`validate_input`). The host
+/// planner must never exceed this even when the user increases the target chunk size.
+pub const PROVIDER_MAX_SEGMENT_CHARS: usize = 1_200;
+
+/// Permissible offset range for the automatic min/max derivation around the user-selected target.
+pub const CHUNK_TARGET_MIN_CHARS: usize = 400;
+pub const CHUNK_TARGET_MAX_CHARS: usize = 1_000;
+pub const CHUNK_MIN_OFFSET: usize = 200;
+pub const CHUNK_MAX_OFFSET: usize = 200;
+
+/// Configurable chunk-size policy supplied to the speech planner. The target drives UI controls;
+/// min/max are derived automatically so the planner never overshoots the SDK segment cap while
+/// still delivering meaningfully sized chunks to the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechChunkPolicy {
+    pub target: usize,
+    pub min: usize,
+    pub max: usize,
+}
+
+impl Default for SpeechChunkPolicy {
+    fn default() -> Self {
+        Self::from_target(TARGET_SPEECH_SEGMENT_CHARS)
+    }
+}
+
+impl SpeechChunkPolicy {
+    #[must_use]
+    pub fn from_target(target: usize) -> Self {
+        let target = target.clamp(CHUNK_TARGET_MIN_CHARS, CHUNK_TARGET_MAX_CHARS);
+        let max = (target + CHUNK_MAX_OFFSET).min(PROVIDER_MAX_SEGMENT_CHARS);
+        let min = target.saturating_sub(CHUNK_MIN_OFFSET).min(max);
+        Self { target, min, max }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpeechScope {
     Selection,
@@ -62,11 +98,24 @@ struct SpeechUnit {
     natural_sentence: bool,
 }
 
+/// Convenience entry point used by UI callers that haven't adopted a configurable chunk policy yet.
 #[must_use]
 pub fn build_speech_plan(
     snapshot: &DocumentSnapshot,
     cursor: SourceOffset,
     selection: Option<(SourceOffset, SourceOffset)>,
+) -> SpeechPlan {
+    build_speech_plan_with_policy(snapshot, cursor, selection, SpeechChunkPolicy::default())
+}
+
+/// Policy-aware speech planner. Playback and file recording share this path; the policy drives
+/// chunk sizing so one future tuning point cannot silently drift between the two.
+#[must_use]
+pub fn build_speech_plan_with_policy(
+    snapshot: &DocumentSnapshot,
+    cursor: SourceOffset,
+    selection: Option<(SourceOffset, SourceOffset)>,
+    policy: SpeechChunkPolicy,
 ) -> SpeechPlan {
     let source_len = snapshot.source.len();
     let cursor = SourceOffset(clamp_boundary(&snapshot.source, cursor.0.min(source_len)));
@@ -86,6 +135,7 @@ pub fn build_speech_plan(
         snapshot.revision,
         range,
         selected.is_none().then_some(cursor.0),
+        policy,
     );
     let start_index = if selected.is_some() {
         0
@@ -109,6 +159,7 @@ fn project_segments(
     revision: Revision,
     range: Range<usize>,
     cursor: Option<usize>,
+    policy: SpeechChunkPolicy,
 ) -> Vec<SpeechSegment> {
     let display = build_reading_display_map(source, revision);
     let frontmatter = yaml_frontmatter_range(source);
@@ -147,7 +198,7 @@ fn project_segments(
             continue;
         }
         let first = units.len();
-        project_block_units(&mut units, &chars, paragraph);
+        project_block_units(&mut units, &chars, paragraph, policy);
         if units.len() > first {
             units[first].hard_break_before = hard_break_pending;
             hard_break_pending = false;
@@ -164,7 +215,7 @@ fn project_segments(
         units[index].force_chunk_start = true;
     }
 
-    pack_speech_units(&units)
+    pack_speech_units(&units, policy)
 }
 
 fn collect_run_chars(
@@ -315,7 +366,12 @@ fn html_tag_end(chars: &[ProjectedChar], start: usize) -> Option<usize> {
     None
 }
 
-fn project_block_units(output: &mut Vec<SpeechUnit>, chars: &[ProjectedChar], paragraph: usize) {
+fn project_block_units(
+    output: &mut Vec<SpeechUnit>,
+    chars: &[ProjectedChar],
+    paragraph: usize,
+    policy: SpeechChunkPolicy,
+) {
     let mut sentence_start = 0usize;
     for index in 0..chars.len() {
         let boundary = matches!(chars[index].ch, '.' | '!' | '?' | '。' | '！' | '？')
@@ -323,7 +379,7 @@ fn project_block_units(output: &mut Vec<SpeechUnit>, chars: &[ProjectedChar], pa
                 .get(index + 1)
                 .is_none_or(|next| next.ch.is_whitespace());
         if boundary || index + 1 == chars.len() {
-            push_unit_slices(output, chars, sentence_start, index + 1, paragraph);
+            push_unit_slices(output, chars, sentence_start, index + 1, paragraph, policy);
             sentence_start = index + 1;
         }
     }
@@ -335,15 +391,16 @@ fn push_unit_slices(
     mut start: usize,
     end: usize,
     paragraph: usize,
+    policy: SpeechChunkPolicy,
 ) {
     start = trim_char_start(chars, start, end);
     if start >= end {
         return;
     }
-    let whole_sentence = end.saturating_sub(start) <= MAX_SPEECH_SEGMENT_CHARS;
+    let whole_sentence = end.saturating_sub(start) <= policy.max;
     let mut chunk = start;
     while chunk < end {
-        let mut stop = (chunk + MAX_SPEECH_SEGMENT_CHARS).min(end);
+        let mut stop = (chunk + policy.max).min(end);
         if stop < end
             && let Some(split) = (chunk..stop)
                 .rev()
@@ -379,7 +436,7 @@ fn push_unit_slices(
     }
 }
 
-fn pack_speech_units(units: &[SpeechUnit]) -> Vec<SpeechSegment> {
+fn pack_speech_units(units: &[SpeechUnit], policy: SpeechChunkPolicy) -> Vec<SpeechSegment> {
     #[derive(Default)]
     struct PendingChunk {
         text: String,
@@ -456,10 +513,6 @@ fn pack_speech_units(units: &[SpeechUnit]) -> Vec<SpeechSegment> {
         }
     }
 
-    fn distance_to_target(length: usize) -> usize {
-        length.abs_diff(TARGET_SPEECH_SEGMENT_CHARS)
-    }
-
     let mut output = Vec::new();
     let mut pending = PendingChunk::default();
     let mut index = 0usize;
@@ -484,17 +537,15 @@ fn pack_speech_units(units: &[SpeechUnit]) -> Vec<SpeechSegment> {
         let group = &units[index..group_end];
         let group_len = units_len(group);
 
-        if group_len <= MAX_SPEECH_SEGMENT_CHARS {
+        if group_len <= policy.max {
             if pending.text.is_empty() {
                 append_group(&mut pending, group);
             } else {
                 let current_len = pending_len(&pending);
                 let candidate_len = current_len.saturating_add(2).saturating_add(group_len);
                 let improves_target =
-                    distance_to_target(candidate_len) < distance_to_target(current_len);
-                if candidate_len <= MAX_SPEECH_SEGMENT_CHARS
-                    && (current_len < MIN_SPEECH_SEGMENT_CHARS || improves_target)
-                {
+                    candidate_len.abs_diff(policy.target) < current_len.abs_diff(policy.target);
+                if candidate_len <= policy.max && (current_len < policy.min || improves_target) {
                     append_group(&mut pending, group);
                 } else {
                     flush(&mut output, &mut pending);
@@ -519,13 +570,11 @@ fn pack_speech_units(units: &[SpeechUnit]) -> Vec<SpeechSegment> {
                 .saturating_add(unit.text.chars().count());
             let remaining_after = units_len(&group[relative + 1..]);
             let split_near_target = !pending.text.is_empty()
-                && current_len >= MIN_SPEECH_SEGMENT_CHARS
-                && candidate_len > TARGET_SPEECH_SEGMENT_CHARS
-                && remaining_after >= MIN_SPEECH_SEGMENT_CHARS
-                && distance_to_target(current_len) <= distance_to_target(candidate_len);
-            if !pending.text.is_empty()
-                && (candidate_len > MAX_SPEECH_SEGMENT_CHARS || split_near_target)
-            {
+                && current_len >= policy.min
+                && candidate_len > policy.target
+                && remaining_after >= policy.min
+                && current_len.abs_diff(policy.target) <= candidate_len.abs_diff(policy.target);
+            if !pending.text.is_empty() && (candidate_len > policy.max || split_near_target) {
                 flush(&mut output, &mut pending);
             }
             append_unit(&mut pending, unit);
@@ -586,7 +635,7 @@ mod tests {
     #[test]
     fn starts_at_sentence_containing_unicode_caret() {
         let s = snap("# Title\n\nПривет мир. Второе предложение!\n");
-        let p = build_speech_plan(&s, SourceOffset(30), None);
+        let p = build_speech_plan_with_policy(&s, SourceOffset(30), None, SpeechChunkPolicy::default());
         assert!(p.segments[p.start_index].text.starts_with("Второе"));
         assert!(
             p.segments
@@ -598,10 +647,11 @@ mod tests {
     #[test]
     fn selection_limits_scope() {
         let s = snap("Before. Selected words. After.");
-        let p = build_speech_plan(
+        let p = build_speech_plan_with_policy(
             &s,
             SourceOffset(0),
             Some((SourceOffset(8), SourceOffset(23))),
+            SpeechChunkPolicy::default(),
         );
         assert_eq!(p.scope, SpeechScope::Selection);
         assert_eq!(p.segments.len(), 1);
@@ -611,7 +661,7 @@ mod tests {
     #[test]
     fn caps_long_unicode_segments() {
         let s = snap(&"ж".repeat(1400));
-        let p = build_speech_plan(&s, SourceOffset(0), None);
+        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         assert!(
             p.segments
                 .iter()
@@ -623,7 +673,7 @@ mod tests {
     fn short_sentences_are_coalesced_into_provider_sized_chunks() {
         let sentence = "A compact sentence with enough words to exercise batching. ";
         let s = snap(&sentence.repeat(18));
-        let p = build_speech_plan(&s, SourceOffset(0), None);
+        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         assert!(p.segments.len() < 8, "segments: {:?}", p.segments);
         assert!(
             p.segments
@@ -643,14 +693,19 @@ mod tests {
         let source = "First short sentence. Second short sentence. Third short sentence. Fourth short sentence.";
         let s = snap(source);
         let cursor = SourceOffset(source.find("Third").unwrap());
-        let p = build_speech_plan(&s, cursor, None);
+        let p = build_speech_plan_with_policy(&s, cursor, None, SpeechChunkPolicy::default());
         assert!(p.segments[p.start_index].text.starts_with("Third"));
     }
 
     #[test]
     fn caret_after_trailing_blank_lines_falls_back_to_last_readable_segment() {
         let s = snap("First sentence. Last sentence!\n\n\n");
-        let p = build_speech_plan(&s, SourceOffset(s.source.len()), None);
+        let p = build_speech_plan_with_policy(
+            &s,
+            SourceOffset(s.source.len()),
+            None,
+            SpeechChunkPolicy::default(),
+        );
         assert!(!p.segments.is_empty());
         assert_eq!(p.start_index, p.segments.len() - 1);
         // The trailing blank lines must not become their own (empty) trailing segment. How the
@@ -677,7 +732,7 @@ mod tests {
         let s = snap(
             "---\ntitle: hidden\n---\n# Heading: intro\n\nA **bold** [label](https://example.com) and \\*escaped\\* word.\n\n```rust\nlet hidden = true;\n```\n",
         );
-        let p = build_speech_plan(&s, SourceOffset(0), None);
+        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         let text = p
             .segments
             .iter()
@@ -699,7 +754,7 @@ mod tests {
         let s = snap(
             "Features:\n- First item\n* Second **bold** item\n1. Third item\n- [x] Done item\n",
         );
-        let p = build_speech_plan(&s, SourceOffset(0), None);
+        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         assert_eq!(p.segments.len(), 1);
         assert_eq!(
             p.segments[0].text,
@@ -720,7 +775,12 @@ mod tests {
             .map(|index| format!("{paragraph} Number {index}."))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let p = build_speech_plan(&snap(&source), SourceOffset(0), None);
+        let p = build_speech_plan_with_policy(
+            &snap(&source),
+            SourceOffset(0),
+            None,
+            SpeechChunkPolicy::default(),
+        );
         assert!(p.segments.len() < 12, "segments: {:?}", p.segments);
         assert!(
             p.segments
@@ -747,7 +807,12 @@ mod tests {
         let source = format!("{before}\n\n```rust\nlet secret = 42;\n```\n\n{after}");
         let code_start = source.find("```rust").unwrap();
         let code_end = source.rfind("```").unwrap() + 3;
-        let p = build_speech_plan(&snap(&source), SourceOffset(0), None);
+        let p = build_speech_plan_with_policy(
+            &snap(&source),
+            SourceOffset(0),
+            None,
+            SpeechChunkPolicy::default(),
+        );
         assert!(p.segments.len() >= 2);
         assert!(
             p.segments
@@ -768,7 +833,7 @@ mod tests {
     #[test]
     fn colon_cleanup_creates_sentence_pause_without_mangling_time_or_uri_scheme() {
         let s = snap("Topic:value at 12:30. Visit https://example.com");
-        let p = build_speech_plan(&s, SourceOffset(0), None);
+        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         let text = p
             .segments
             .iter()
@@ -783,7 +848,7 @@ mod tests {
     #[test]
     fn inline_html_tags_are_not_sent_to_tts() {
         let s = snap("Hello <span class=\"x\">world</span>: next");
-        let p = build_speech_plan(&s, SourceOffset(0), None);
+        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         let text = p
             .segments
             .iter()
@@ -794,9 +859,12 @@ mod tests {
     }
     #[test]
     fn configured_tts_chunk_policy_matches_iteration_target() {
-        assert!((800..=1_200).contains(&TARGET_SPEECH_SEGMENT_CHARS));
-        assert_eq!(MIN_SPEECH_SEGMENT_CHARS, 800);
-        assert_eq!(MAX_SPEECH_SEGMENT_CHARS, 1_200);
+        let policy = SpeechChunkPolicy::default();
+        assert_eq!(policy.target, TARGET_SPEECH_SEGMENT_CHARS);
+        assert_eq!(policy.min, MIN_SPEECH_SEGMENT_CHARS);
+        assert_eq!(policy.max, MAX_SPEECH_SEGMENT_CHARS);
+        assert!(policy.min <= policy.target && policy.target <= policy.max);
+        assert!(policy.max <= MAX_SPEECH_SEGMENT_CHARS);
     }
 
     #[test]
@@ -804,7 +872,12 @@ mod tests {
         let first = format!("{}.", "alpha ".repeat(140));
         let second = format!("{}.", "beta ".repeat(26));
         let source = format!("{first}\n\n{second}");
-        let plan = build_speech_plan(&snap(&source), SourceOffset(0), None);
+        let plan = build_speech_plan_with_policy(
+            &snap(&source),
+            SourceOffset(0),
+            None,
+            SpeechChunkPolicy::default(),
+        );
         assert_eq!(plan.segments.len(), 1, "segments: {:?}", plan.segments);
         assert!(plan.segments[0].text.contains("\n\n"));
         assert!(plan.segments[0].text.chars().count() <= MAX_SPEECH_SEGMENT_CHARS);
@@ -815,7 +888,12 @@ mod tests {
         let first = format!("{}.", "alpha ".repeat(120));
         let long = format!("{}. {}.", "beta ".repeat(45), "gamma ".repeat(150));
         let source = format!("{first}\n\n{long}");
-        let plan = build_speech_plan(&snap(&source), SourceOffset(0), None);
+        let plan = build_speech_plan_with_policy(
+            &snap(&source),
+            SourceOffset(0),
+            None,
+            SpeechChunkPolicy::default(),
+        );
         assert!(plan.segments.len() >= 2, "segments: {:?}", plan.segments);
         assert!(!plan.segments[0].text.contains("beta"));
         assert!(plan.segments[1].text.starts_with("beta"));
