@@ -2,6 +2,7 @@ pub mod builder;
 pub mod cache;
 pub mod hit_test;
 pub mod model;
+pub mod table;
 
 pub use builder::{
     build_display_map, build_display_map_with_cursor, build_display_map_with_source_mode,
@@ -10,5 +11,7 @@ pub use builder::{
 pub use hit_test::visible_byte_to_source;
 pub use model::{
     CodeBlockPart, DisplayMap, EmbeddedImageContentKey, MarkdownTableAlignment, MarkdownTableCell,
-    MarkdownTableRow, MarkdownTableRowKind, TextStyleId, VisualBlock, VisualRun,
+    MarkdownTableColumn, MarkdownTableColumns, MarkdownTableRow, MarkdownTableRowKind, TextStyleId,
+    VisualBlock, VisualRun,
 };
+pub use table::{display_width_proxy, distribute_table_column_widths, longest_unbreakable_token};

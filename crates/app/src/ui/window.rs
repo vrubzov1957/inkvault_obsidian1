@@ -71,14 +71,15 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
     HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent, ShapedLine,
-    SharedString, StyledText, TextLayout, TextRun, Timer, UTF16Selection, WeakEntity, Window,
-    WindowControlArea, canvas, div, fill, font, img, list, prelude::*, px, rems, size,
+    SharedString, StyledText, TextAlign, TextLayout, TextRun, Timer, UTF16Selection, WeakEntity,
+    Window, WindowControlArea, canvas, div, fill, font, img, list, prelude::*, px, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
     display_map::{
-        CodeBlockPart, DisplayMap, MarkdownTableAlignment, MarkdownTableRowKind, VisualBlock,
-        inline_reveal_spans_at, visible_byte_to_source,
+        CodeBlockPart, DisplayMap, MarkdownTableAlignment, MarkdownTableColumns,
+        MarkdownTableRowKind, VisualBlock, distribute_table_column_widths, inline_reveal_spans_at,
+        visible_byte_to_source,
     },
     document::{CoordinateMapper, Document, EditorAdapter, encode_utf8, load_note_file},
     external_workspace::{
@@ -163,6 +164,15 @@ const EDITOR_LIST_OVERDRAW_PX: f32 = 96.0;
 const EDITOR_PREPARED_BLOCK_CACHE_LIMIT: usize = 2048;
 const EDITOR_SHAPED_LINE_CACHE_LIMIT: usize = 1024;
 const EDITOR_NUMBER_SHAPE_CACHE_LIMIT: usize = 8192;
+/// How many tables keep their measured column widths between frames. Entries are tiny and a hit is
+/// a pointer comparison, so the limit only bounds the memory of a document with very many tables.
+const EDITOR_TABLE_METRICS_CACHE_LIMIT: usize = 256;
+/// Horizontal padding inside a rendered table cell, in logical pixels at 100% zoom.
+const TABLE_CELL_PADDING_X: f32 = 8.0;
+/// Width of the vertical rule drawn between two rendered table cells, in logical pixels.
+const TABLE_CELL_RULE_WIDTH: f32 = 1.0;
+/// Width of the border a table row draws along its own left and right edge, in logical pixels.
+const TABLE_ROW_EDGE_WIDTH: f32 = 1.0;
 const TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
 const GIT_HISTORY_LIMIT: usize = 100;
@@ -3733,6 +3743,65 @@ struct EditorNumberShapeCache {
     clock: u64,
 }
 
+/// Measured pixel widths of one table's columns: the CSS *min-content* and *max-content* width of
+/// every column, obtained by shaping the representative strings the projection selected.
+struct EditorTableMetrics {
+    min: Vec<f32>,
+    max: Vec<f32>,
+}
+
+struct EditorTableMetricsEntry {
+    columns: Arc<MarkdownTableColumns>,
+    typography_generation: u64,
+    metrics: Arc<EditorTableMetrics>,
+}
+
+/// Caches [`EditorTableMetrics`] per table and per typography.
+///
+/// The key is the `Arc<MarkdownTableColumns>` the projection attached to the rows, compared by
+/// pointer. Every row of one table shares that allocation and a re-projection replaces it, so
+/// pointer identity is exactly "same table, same content". Measuring is the expensive half of table
+/// layout — two shaped lines per representative string — and a table stays on screen for many
+/// frames, so this cache is what keeps column widths off the frame budget.
+#[derive(Default)]
+struct EditorTableMetricsCache {
+    entries: Vec<EditorTableMetricsEntry>,
+}
+
+impl EditorTableMetricsCache {
+    fn get(
+        &self,
+        columns: &Arc<MarkdownTableColumns>,
+        typography_generation: u64,
+    ) -> Option<Arc<EditorTableMetrics>> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.typography_generation == typography_generation
+                    && Arc::ptr_eq(&entry.columns, columns)
+            })
+            .map(|entry| entry.metrics.clone())
+    }
+
+    fn insert(
+        &mut self,
+        columns: Arc<MarkdownTableColumns>,
+        typography_generation: u64,
+        metrics: Arc<EditorTableMetrics>,
+    ) {
+        if self.entries.len() >= EDITOR_TABLE_METRICS_CACHE_LIMIT {
+            // A plain FIFO is enough: evicting the oldest table only costs one re-measure the next
+            // time that table is on screen, and this keeps the hot path free of LRU bookkeeping.
+            self.entries.remove(0);
+        }
+        self.entries.push(EditorTableMetricsEntry {
+            columns,
+            typography_generation,
+            metrics,
+        });
+    }
+}
+
 impl EditorPreparedBlockCache {
     fn next_stamp(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1).max(1);
@@ -3958,6 +4027,7 @@ struct EditorSurface {
     prepared_blocks: Rc<RefCell<EditorPreparedBlockCache>>,
     shaped_lines: Rc<RefCell<EditorShapedLineCache>>,
     number_lines: Rc<RefCell<EditorNumberShapeCache>>,
+    table_metrics: Rc<RefCell<EditorTableMetricsCache>>,
     viewport_scene: crate::ui::editor_viewport_paint::ViewportScene,
     last_projection: Option<Arc<DisplayMap>>,
     projection_generation: u64,
@@ -3976,6 +4046,7 @@ impl EditorSurface {
             prepared_blocks: Rc::new(RefCell::new(EditorPreparedBlockCache::default())),
             shaped_lines: Rc::new(RefCell::new(EditorShapedLineCache::default())),
             number_lines: Rc::new(RefCell::new(EditorNumberShapeCache::default())),
+            table_metrics: Rc::new(RefCell::new(EditorTableMetricsCache::default())),
             viewport_scene: crate::ui::editor_viewport_paint::ViewportScene::default(),
             last_projection: None,
             projection_generation: 0,
@@ -20537,6 +20608,142 @@ fn shape_editor_number(
     )
 }
 
+/// Shape `text` as a single unwrapped line and return its width in pixels.
+///
+/// A table's column widths have to be exact for the typography that is actually on screen, so the
+/// representative strings the projection selected are measured with the real text system instead of
+/// estimated from character counts. `weight` matters: header cells render bold, and a bold run is
+/// wider than the regular one it would otherwise be measured with.
+fn measure_table_text(
+    text: &str,
+    font_family: &str,
+    font_size: f32,
+    weight: FontWeight,
+    window: &mut Window,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let mut base = font(font_family.to_owned());
+    base.weight = weight;
+    let mut widest = 0.0f32;
+    // A table cell is parsed from a single source line and therefore cannot contain a newline, but
+    // `shape_line` panics on one, so split defensively and keep the widest line.
+    for line in text.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let runs = [TextRun {
+            len: line.len(),
+            font: base.clone(),
+            color: Hsla::from(TEXT),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let shaped =
+            window
+                .text_system()
+                .shape_line(line.to_owned().into(), px(font_size), &runs, None);
+        widest = widest.max(f32::from(shaped.width));
+    }
+    widest
+}
+
+/// Measure — or reuse — the min-content and max-content pixel width of every column of one table.
+///
+/// The result is cached on the table's shared `Arc<MarkdownTableColumns>` plus the typography
+/// generation, so every row of the table resolves the same widths and only the first row of the
+/// first frame pays for shaping.
+fn table_column_metrics_px(
+    columns: &Arc<MarkdownTableColumns>,
+    cache: &Rc<RefCell<EditorTableMetricsCache>>,
+    typography_generation: u64,
+    font_family: &str,
+    font_size: f32,
+    window: &mut Window,
+) -> Arc<EditorTableMetrics> {
+    if let Some(metrics) = cache.borrow().get(columns, typography_generation) {
+        return metrics;
+    }
+    let mut min = Vec::with_capacity(columns.columns.len());
+    let mut max = Vec::with_capacity(columns.columns.len());
+    for column in &columns.columns {
+        // The header row renders bold and body rows render regular, and a representative string does
+        // not record which row it came from, so measure both weights and keep the wider. A column
+        // then never clips whichever of its rows happens to be the widest.
+        let min_width = measure_table_text(
+            &column.longest_token,
+            font_family,
+            font_size,
+            FontWeight::NORMAL,
+            window,
+        )
+        .max(measure_table_text(
+            &column.longest_token,
+            font_family,
+            font_size,
+            FontWeight::BOLD,
+            window,
+        ));
+        let max_width = measure_table_text(
+            &column.longest_cell,
+            font_family,
+            font_size,
+            FontWeight::NORMAL,
+            window,
+        )
+        .max(measure_table_text(
+            &column.longest_cell,
+            font_family,
+            font_size,
+            FontWeight::BOLD,
+            window,
+        ));
+        min.push(min_width);
+        max.push(max_width.max(min_width));
+    }
+    let metrics = Arc::new(EditorTableMetrics { min, max });
+    cache
+        .borrow_mut()
+        .insert(columns.clone(), typography_generation, metrics.clone());
+    metrics
+}
+
+/// Split the width a table row has to fill into one border-box width per cell.
+///
+/// `readable_width` is the row's own border-box width. The row spends its left and right edge on
+/// chrome, every cell spends its horizontal padding, and every cell past the first also spends the
+/// vertical rule that separates it from its neighbour. Only what remains of the row can hold text,
+/// so the CSS automatic table layout runs on that remainder and each cell gets its own chrome added
+/// back afterwards.
+///
+/// Whenever the content fits, the result sums to exactly `readable_width - 2 * TABLE_ROW_EDGE_WIDTH`.
+/// That is what keeps the right edge of the last column flush with the rest of the text column
+/// instead of drifting by a padding or a border per cell.
+fn table_cell_box_widths(
+    min: &[f32],
+    max: &[f32],
+    readable_width: f32,
+    cell_padding: f32,
+) -> Vec<f32> {
+    let overhead = |cell_index: usize| {
+        2.0 * cell_padding
+            + if cell_index > 0 {
+                TABLE_CELL_RULE_WIDTH
+            } else {
+                0.0
+            }
+    };
+    let total_overhead: f32 = (0..min.len().max(max.len())).map(overhead).sum();
+    let available_content = (readable_width - 2.0 * TABLE_ROW_EDGE_WIDTH - total_overhead).max(1.0);
+    distribute_table_column_widths(min, max, available_content)
+        .into_iter()
+        .enumerate()
+        .map(|(cell_index, content_width)| content_width + overhead(cell_index))
+        .collect()
+}
+
 fn editor_shaped_number_canvas(
     line: Arc<ShapedLine>,
     line_height: Pixels,
@@ -20784,6 +20991,7 @@ impl Render for EditorSurface {
         let prepared_blocks = self.prepared_blocks.clone();
         let shaped_lines = self.shaped_lines.clone();
         let number_lines = self.number_lines.clone();
+        let table_metrics = self.table_metrics.clone();
         let viewport_scene = self.viewport_scene.clone();
         viewport_scene.clear();
         let row_viewport_scene = viewport_scene.clone();
@@ -20965,6 +21173,8 @@ impl Render for EditorSurface {
                 ui_zoom,
                 indent_space_advance,
                 readable_width,
+                &table_metrics,
+                typography_generation,
                 inline_title,
                 document_id,
                 revision,
@@ -20972,6 +21182,7 @@ impl Render for EditorSurface {
                 &inline_image_cache,
                 &row_viewport_scene,
                 &row_workspace_weak,
+                window,
             );
             let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
             let pointer_visible_offset = text_layout
@@ -21719,6 +21930,8 @@ fn render_editor_block(
     ui_zoom: f32,
     indent_space_advance: f32,
     readable_width: f32,
+    table_metrics: &Rc<RefCell<EditorTableMetricsCache>>,
+    typography_generation: u64,
     inline_title: Option<gpui::Stateful<gpui::Div>>,
     document_id: DocumentId,
     revision: Revision,
@@ -21726,6 +21939,7 @@ fn render_editor_block(
     inline_image_cache: &Rc<RefCell<InlineImageCache>>,
     viewport_scene: &crate::ui::editor_viewport_paint::ViewportScene,
     weak: &gpui::WeakEntity<WorkspaceWindow>,
+    window: &mut Window,
 ) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
     let prepared = prepared.as_ref();
     let style = prepared.primary_style;
@@ -21821,20 +22035,47 @@ fn render_editor_block(
             if is_header {
                 row = row.border_t_1().bg(BG_SELECTED.with_alpha(0.35));
             }
+            // Column widths belong to the whole table, not to this row: the projection measured the
+            // widest cell and the longest unbreakable word of every column, and every row of a table
+            // carries the same shared metrics, so a table scrolled to its body still lines up with
+            // the same table rendered with its header on screen.
+            let metrics = table_column_metrics_px(
+                &table.columns,
+                table_metrics,
+                typography_generation,
+                text_font_family,
+                editor_block::font_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale,
+                window,
+            );
+            let cell_padding = TABLE_CELL_PADDING_X * ui_zoom;
+            // Only what is left of the row after its own edge and every cell's chrome can hold text.
+            let box_widths =
+                table_cell_box_widths(&metrics.min, &metrics.max, readable_width, cell_padding);
             for (cell_index, cell) in table.cells.iter().enumerate() {
+                // Text now wraps instead of being clipped, so alignment has to be expressed on the
+                // text itself: `justify_*` can only place the whole text block, which would leave
+                // every wrapped line left-aligned. A column stack with `justify_center` centres the
+                // text vertically (the row stretches every cell to its full height, so the cell
+                // borders still meet), and its default `align-items: stretch` gives the text the
+                // cell's full width, which is what `text_align` needs to align individual lines.
                 let mut cell_view = div()
-                    .flex_1()
-                    .min_w(rems(0.0 / 16.0))
-                    .px_2()
+                    .w(px(box_widths.get(cell_index).copied().unwrap_or(0.0)))
+                    .flex_shrink_0()
+                    .px(px(cell_padding))
                     .overflow_hidden()
-                    .whitespace_nowrap()
                     .flex()
-                    .items_center();
-                cell_view = match cell.alignment {
-                    MarkdownTableAlignment::Center => cell_view.justify_center(),
-                    MarkdownTableAlignment::Right => cell_view.justify_end(),
-                    MarkdownTableAlignment::Default | MarkdownTableAlignment::Left => cell_view,
-                };
+                    .flex_col()
+                    .justify_center()
+                    .text_align(match cell.alignment {
+                        MarkdownTableAlignment::Center => TextAlign::Center,
+                        MarkdownTableAlignment::Right => TextAlign::Right,
+                        MarkdownTableAlignment::Default | MarkdownTableAlignment::Left => {
+                            TextAlign::Left
+                        }
+                    });
                 if cell_index > 0 {
                     cell_view = cell_view.border_l_1().border_color(BORDER);
                 }
@@ -23265,6 +23506,172 @@ mod tests {
             inactive_rounding,
             vec![(true, false), (false, false), (false, true)]
         );
+    }
+}
+
+#[cfg(test)]
+mod iteration33_table_layout_tests {
+    use super::*;
+
+    fn close(left: f32, right: f32) -> bool {
+        (left - right).abs() < 0.01
+    }
+
+    /// The chrome a cell adds around its text, which is what the width arithmetic has to account
+    /// for: padding on both sides, plus the vertical rule every cell past the first draws.
+    fn chrome(cell_index: usize, padding: f32) -> f32 {
+        2.0 * padding
+            + if cell_index > 0 {
+                TABLE_CELL_RULE_WIDTH
+            } else {
+                0.0
+            }
+    }
+
+    #[test]
+    fn table_row_box_widths_fill_the_readable_column_exactly() {
+        // A row that fits must end flush with the readable column: the only width the row keeps for
+        // itself is its own left/right border. An off-by-one in the padding or rule bookkeeping
+        // shows up here as a table whose right edge drifts away from the rest of the text.
+        for columns in 1..=6usize {
+            let min = vec![20.0; columns];
+            let max = vec![60.0; columns];
+            let widths = table_cell_box_widths(&min, &max, 700.0, TABLE_CELL_PADDING_X);
+            assert_eq!(widths.len(), columns);
+            let expected = 700.0 - 2.0 * TABLE_ROW_EDGE_WIDTH;
+            assert!(
+                close(widths.iter().sum::<f32>(), expected),
+                "columns={columns} sum={} expected={expected}",
+                widths.iter().sum::<f32>()
+            );
+        }
+    }
+
+    #[test]
+    fn table_row_box_widths_never_squeeze_text_below_min_content() {
+        // Every cell must still hold its min-content text plus its own chrome, and a column may only
+        // exceed max-content by the share of surplus the distribution handed it.
+        let min = [48.0, 120.0, 16.0];
+        let max = [90.0, 260.0, 16.0];
+        for step in 0..=200 {
+            let readable = 200.0 + step as f32 * 4.0;
+            let widths = table_cell_box_widths(&min, &max, readable, TABLE_CELL_PADDING_X);
+            for (index, width) in widths.iter().enumerate() {
+                let floor = min[index] + chrome(index, TABLE_CELL_PADDING_X);
+                assert!(
+                    *width >= floor - 0.01,
+                    "readable={readable} column={index} width={width} below its min-content floor {floor}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn table_row_box_widths_keep_the_columns_in_proportion() {
+        // Replacing equal-width `flex_1` cells with a real automatic table layout is the point of
+        // this iteration: a column holding a sentence has to end up far wider than one holding a
+        // number. Equal cells would both have received 300 px in the roomy case below.
+        let min = [40.0, 40.0];
+        let max = [300.0, 40.0];
+        let widths = table_cell_box_widths(&min, &max, 600.0, TABLE_CELL_PADDING_X);
+        assert!(widths[0] > widths[1] * 2.0, "{widths:?}");
+        assert!(widths[0] > 300.0 + chrome(0, TABLE_CELL_PADDING_X));
+        assert!(widths[1] >= 40.0 + chrome(1, TABLE_CELL_PADDING_X));
+        // Squeezed, the CSS rule hands the narrow column exactly its max-content width and nothing
+        // more, while the wide column absorbs every remaining pixel.
+        let widths = table_cell_box_widths(&min, &max, 200.0, TABLE_CELL_PADDING_X);
+        assert!(
+            close(widths[1], 40.0 + chrome(1, TABLE_CELL_PADDING_X)),
+            "{widths:?}"
+        );
+        assert!(widths[0] > widths[1], "{widths:?}");
+        assert!(close(
+            widths.iter().sum::<f32>(),
+            200.0 - 2.0 * TABLE_ROW_EDGE_WIDTH
+        ));
+    }
+
+    #[test]
+    fn table_row_box_widths_degrade_honestly_when_nothing_fits() {
+        // An unbreakable token wider than the whole column cannot be made to fit. The row is allowed
+        // to overflow rather than clip the word, but every width must stay finite and at least the
+        // min-content floor.
+        let widths = table_cell_box_widths(
+            &[400.0, 300.0],
+            &[400.0, 300.0],
+            120.0,
+            TABLE_CELL_PADDING_X,
+        );
+        assert!(widths.iter().all(|width| width.is_finite()));
+        assert!(widths[0] >= 400.0);
+        assert!(widths[1] >= 300.0);
+        // Degenerate inputs must not produce NaN or a negative width.
+        let widths = table_cell_box_widths(&[], &[], 0.0, TABLE_CELL_PADDING_X);
+        assert!(widths.is_empty());
+        let widths = table_cell_box_widths(&[0.0], &[0.0], 0.0, TABLE_CELL_PADDING_X);
+        assert_eq!(widths.len(), 1);
+        assert!(widths[0] > 0.0 && widths[0].is_finite());
+    }
+
+    #[test]
+    fn table_cells_wrap_and_align_on_the_text_instead_of_the_block() {
+        // The rendering contract this iteration established. `whitespace_nowrap` is what clipped long
+        // cells, and `justify_*` can only move the whole text block, which would leave every wrapped
+        // line left-aligned — so alignment has to be expressed as `text_align`, and the cell must be
+        // a column stack whose default `align-items: stretch` gives the text the full cell width.
+        let source = include_str!("window.rs");
+        let branch = source
+            .split_once("if table.kind == MarkdownTableRowKind::Separator {")
+            .expect("table renderer branch present")
+            .1;
+        let branch = branch
+            .split_once("} else if is_code {")
+            .expect("table branch ends before the code branch")
+            .0;
+        assert!(!branch.contains("whitespace_nowrap"));
+        assert!(branch.contains("text_align(match cell.alignment"));
+        assert!(branch.contains("flex_col()"));
+        assert!(branch.contains("justify_center()"));
+        assert!(branch.contains("distribute_table_column_widths") || branch.contains("box_widths"));
+        // Every alignment the parser can produce maps to a distinct text alignment.
+        assert!(branch.contains("TextAlign::Center"));
+        assert!(branch.contains("TextAlign::Right"));
+        assert!(branch.contains("TextAlign::Left"));
+    }
+
+    #[test]
+    fn table_column_metrics_are_cached_per_table_and_typography() {
+        // The cache is what keeps shaping off the frame budget, and its key has to distinguish both
+        // a different table and a different typography — otherwise a font change would silently keep
+        // the old widths.
+        let mut cache = EditorTableMetricsCache::default();
+        let first = Arc::new(MarkdownTableColumns {
+            columns: vec![inkvault_core::display_map::MarkdownTableColumn {
+                longest_token: "token".into(),
+                longest_cell: "a much longer cell".into(),
+            }],
+        });
+        let second = Arc::new(MarkdownTableColumns {
+            columns: vec![inkvault_core::display_map::MarkdownTableColumn {
+                longest_token: "other".into(),
+                longest_cell: "another cell".into(),
+            }],
+        });
+        assert!(cache.get(&first, 1).is_none());
+        cache.insert(
+            first.clone(),
+            1,
+            Arc::new(EditorTableMetrics {
+                min: vec![10.0],
+                max: vec![90.0],
+            }),
+        );
+        let hit = cache.get(&first, 1).expect("same table, same typography");
+        assert!(close(hit.min[0], 10.0) && close(hit.max[0], 90.0));
+        // Same table, new typography: a miss, so the widths get re-measured for the new font.
+        assert!(cache.get(&first, 2).is_none());
+        // A different table is never served the first table's widths.
+        assert!(cache.get(&second, 1).is_none());
     }
 }
 

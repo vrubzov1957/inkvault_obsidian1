@@ -507,3 +507,85 @@ fn table_parser_ignores_escaped_and_inline_code_pipes() {
     assert_eq!(header.cells[0].text, "left|pipe");
     assert_eq!(header.cells[1].text, "code|pipe");
 }
+
+#[test]
+fn rendered_table_carries_table_level_column_metrics_shared_by_every_row() {
+    // The widest cell of column 0 is the body row and the widest min-content run is `2026-09-11`;
+    // column 1 is dominated by its header. Metrics must come from the whole table, not one row.
+    let source = "| Status | Note |\n| --- | --- |\n| ok | a short note |\n| archived 2026-09-11 | longer body text here |\n";
+    let map = build_display_map(source, Revision(43), usize::MAX);
+
+    let header = map.blocks[0].table_row.as_ref().expect("rendered header");
+    let body = map.blocks[2].table_row.as_ref().expect("rendered body");
+    let last = map.blocks[3].table_row.as_ref().expect("rendered body");
+
+    assert_eq!(header.columns.columns.len(), 2);
+    // Column 0: the longest cell is the archived row, and its longest unbreakable run is the date
+    // (the space before it is a break opportunity, the dashes are not).
+    assert_eq!(
+        header.columns.columns[0].longest_cell,
+        "archived 2026-09-11"
+    );
+    assert_eq!(header.columns.columns[0].longest_token, "2026-09-11");
+    // Column 1: `longer body text here` is longer than the header `Note`.
+    assert_eq!(
+        header.columns.columns[1].longest_cell,
+        "longer body text here"
+    );
+    assert_eq!(header.columns.columns[1].longest_token, "longer");
+
+    // Every row of one table shares one allocation, so the renderer can key its measurement cache on
+    // it and a partially materialized table still lays out identically.
+    assert!(std::sync::Arc::ptr_eq(&header.columns, &body.columns));
+    assert!(std::sync::Arc::ptr_eq(&header.columns, &last.columns));
+}
+
+#[test]
+fn rendered_table_column_metrics_ignore_the_separator_row() {
+    // The delimiter row is chrome. Its long `---` runs must not become the column's max-content
+    // width, or every table would reserve room for syntax it never renders.
+    let source = "| a | b |\n| :-------- | --------: |\n| 1 | 2 |\n";
+    let map = build_display_map(source, Revision(44), usize::MAX);
+    let header = map.blocks[0].table_row.as_ref().expect("rendered header");
+    assert_eq!(header.columns.columns[0].longest_cell, "a");
+    assert_eq!(header.columns.columns[1].longest_cell, "b");
+    assert_eq!(header.columns.columns[0].longest_token, "a");
+}
+
+#[test]
+fn rendered_table_column_metrics_treat_cjk_min_content_as_one_character() {
+    // CJK breaks between characters, so a full-width cell must not reserve the width of the whole
+    // run; the Latin column next to it still reports its longest word.
+    let source = "| 日本語のテキスト | name |\n| --- | --- |\n| あ | verylongword |\n";
+    let map = build_display_map(source, Revision(45), usize::MAX);
+    let header = map.blocks[0].table_row.as_ref().expect("rendered header");
+    assert_eq!(header.columns.columns[0].longest_token, "日");
+    assert_eq!(header.columns.columns[0].longest_cell, "日本語のテキスト");
+    assert_eq!(header.columns.columns[1].longest_token, "verylongword");
+}
+
+#[test]
+fn separate_tables_do_not_share_column_metrics() {
+    let source = "| a |\n| --- |\n\n| a much wider cell |\n| --- |\n";
+    let map = build_display_map(source, Revision(46), usize::MAX);
+    let first = map.blocks[0].table_row.as_ref().expect("first header");
+    let second = map.blocks[3].table_row.as_ref().expect("second header");
+    assert_ne!(first.group, second.group);
+    assert_eq!(first.columns.columns[0].longest_cell, "a");
+    assert_eq!(second.columns.columns[0].longest_cell, "a much wider cell");
+    assert!(!std::sync::Arc::ptr_eq(&first.columns, &second.columns));
+}
+
+#[test]
+fn reading_mode_tables_carry_the_same_column_metrics() {
+    let source = "| Status | Note |\n| --- | --- |\n| ok | a much longer body note |\n";
+    let map = build_reading_display_map(source, Revision(47));
+    let header = map.blocks[0].table_row.as_ref().expect("rendered header");
+    assert_eq!(header.columns.columns.len(), 2);
+    assert_eq!(
+        header.columns.columns[1].longest_cell,
+        "a much longer body note"
+    );
+    let body = map.blocks[2].table_row.as_ref().expect("rendered body");
+    assert!(std::sync::Arc::ptr_eq(&header.columns, &body.columns));
+}

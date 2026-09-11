@@ -1,5 +1,6 @@
 use crate::{Revision, SourceOffset};
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextStyleId {
@@ -86,10 +87,42 @@ pub struct MarkdownTableCell {
     pub alignment: MarkdownTableAlignment,
 }
 
+/// The two content widths one column contributes to the automatic table layout, expressed as the
+/// strings that represent them.
+///
+/// They are kept as text rather than as pixels because the projection has no font: the renderer
+/// measures each string once with the active text system, which keeps the result exact for the
+/// user's typography instead of guessing from character counts. See
+/// [`crate::display_map::table`] for how the measured pair turns into a width.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MarkdownTableColumn {
+    /// Longest run the cell cannot break inside — the CSS *min-content* proxy.
+    pub longest_token: String,
+    /// Widest cell in the column — the CSS *max-content* proxy.
+    pub longest_cell: String,
+}
+
+/// Table-level column metrics shared by every row of one rendered Markdown table.
+///
+/// Column widths are a property of the whole table: all rows must agree, so no single row's
+/// projection can decide them, and the renderer cannot derive them from the rows it happens to have
+/// materialized either — a table scrolled so that only its body is visible must still lay out
+/// exactly like the same table with its header on screen. The projection therefore computes these
+/// once per table and every row of that table carries a clone of the same `Arc`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MarkdownTableColumns {
+    pub columns: Vec<MarkdownTableColumn>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkdownTableRow {
     pub kind: MarkdownTableRowKind,
+    /// Identity of the semantic table this row belongs to. Rows of one table share it, which is what
+    /// lets the projection group them when resolving [`Self::columns`].
+    pub group: usize,
     pub cells: Vec<MarkdownTableCell>,
+    /// Column metrics for the whole table. Shared with every other row of the same table.
+    pub columns: Arc<MarkdownTableColumns>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1195,6 +1195,51 @@ check "Iteration 33 repository clean recipes separate workspace artifacts from a
   gq -q "build-script-build" Justfile
 '
 
+# Long table cells used to be clipped: every cell forced `whitespace_nowrap`, so text that did not
+# fit simply disappeared, and every column was an equal-width `flex_1`, so a column holding a
+# sentence was as wide as one holding a number. Column widths now come from the CSS automatic table
+# layout over measured min-content/max-content widths, and alignment moved from `justify_*` — which
+# can only move the whole text block and therefore leaves every wrapped line left-aligned — to
+# `text_align`, which needs the cell to hand the text its full width (a column stack does, through
+# the default `align-items: stretch`). The absence check is scoped with `-B20` to the cell's own
+# style chain so the many unrelated `whitespace_nowrap` call sites in this file cannot mask a
+# regression that re-adds it to the cell.
+# `git grep` refuses a pattern whose escaped parentheses do not balance, and the cell's
+# `.text_align(match …` line never closes its parenthesis on the same line, so the region is anchored
+# on the paren-free `box_widths.get` and read forwards with `-A8`: that window is exactly the cell's
+# own style chain, which is what makes the absence check below meaningful.
+check "Iteration 33 rendered table cells wrap and columns use the automatic table layout" bash -c '
+  gq -q "fn table_cell_box_widths" crates/app/src/ui/window.rs &&
+  gq -q "fn table_column_metrics_px" crates/app/src/ui/window.rs &&
+  gq -q "fn measure_table_text" crates/app/src/ui/window.rs &&
+  gq -q "distribute_table_column_widths(min, max, available_content)" crates/app/src/ui/window.rs &&
+  gq -q "box_widths\.get" crates/app/src/ui/window.rs &&
+  gq -A8 "box_widths\.get" crates/app/src/ui/window.rs | grep -q "text_align" &&
+  gq -A8 "box_widths\.get" crates/app/src/ui/window.rs | grep -q "flex_col()" &&
+  gq -A8 "box_widths\.get" crates/app/src/ui/window.rs | grep -q "justify_center()" &&
+  ! gq -A8 "box_widths\.get" crates/app/src/ui/window.rs | grep -q "whitespace_nowrap"
+'
+# `table.rs` is the newest file in the tree, so it may still be untracked when this audit runs on a
+# working copy: `git grep` silently reports "no match" for a path outside the index, which would make
+# these guards fail on a correct tree. `tree_grep_q -u` searches untracked paths as well.
+check "Iteration 33 table columns are resolved once per table and shared by every row" bash -c '
+  tree_grep_q -u "pub fn distribute_table_column_widths" crates/core/src/display_map/table.rs &&
+  tree_grep_q -u "pub fn longest_unbreakable_token" crates/core/src/display_map/table.rs &&
+  tree_grep_q -u "pub fn display_width_proxy" crates/core/src/display_map/table.rs &&
+  gq -q "pub struct MarkdownTableColumn" crates/core/src/display_map/model.rs &&
+  gq -q "pub columns: Arc<MarkdownTableColumns>" crates/core/src/display_map/model.rs &&
+  gq -q "fn attach_table_column_metrics" crates/core/src/display_map/builder.rs &&
+  gq -q "attach_table_column_metrics(&mut blocks);" crates/core/src/display_map/builder.rs &&
+  gq -q "rendered_table_carries_table_level_column_metrics_shared_by_every_row" crates/core/tests/display_map_golden.rs
+'
+check "Iteration 33 table layout arithmetic is pinned by tests" bash -c '
+  gq -q "mod iteration33_table_layout_tests" crates/app/src/ui/window.rs &&
+  gq -q "table_row_box_widths_fill_the_readable_column_exactly" crates/app/src/ui/window.rs &&
+  gq -q "table_row_box_widths_never_squeeze_text_below_min_content" crates/app/src/ui/window.rs &&
+  gq -q "table_column_metrics_are_cached_per_table_and_typography" crates/app/src/ui/window.rs &&
+  tree_grep_q -u "distribution_fills_the_row_when_content_already_fits" crates/core/src/display_map/table.rs
+'
+
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))
 total_ms=$((audit_end_ms - audit_start_ms))

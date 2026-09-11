@@ -1,11 +1,13 @@
 use super::{
     CodeBlockPart, DisplayMap, EmbeddedImageContentKey, MarkdownTableAlignment, MarkdownTableCell,
-    MarkdownTableRow, MarkdownTableRowKind, TextStyleId, VisualBlock, VisualRun,
+    MarkdownTableColumn, MarkdownTableColumns, MarkdownTableRow, MarkdownTableRowKind, TextStyleId,
+    VisualBlock, VisualRun, display_width_proxy, longest_unbreakable_token,
 };
 use crate::{
     Revision, SourceOffset,
     markdown::{LineStyle, classify_line, projection::markdown_list_prefix},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 struct FenceMarker {
@@ -109,6 +111,7 @@ pub fn build_display_map_with_source_mode(
             runs: Vec::new(),
         });
     }
+    attach_table_column_metrics(&mut blocks);
     DisplayMap {
         revision,
         reveal_line,
@@ -333,6 +336,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
         line_index += 1;
     }
 
+    attach_table_column_metrics(&mut blocks);
     DisplayMap {
         revision,
         reveal_line: usize::MAX,
@@ -633,7 +637,120 @@ fn build_markdown_table_row(line: &SourceLine<'_>, info: &TableLineInfo) -> Mark
         .collect();
     MarkdownTableRow {
         kind: info.kind,
+        group: info.group,
         cells,
+        // Filled in by `attach_table_column_metrics` once every row of every table exists.
+        columns: Arc::new(MarkdownTableColumns::default()),
+    }
+}
+
+/// Resolve table-level column metrics and share them across the rows of each table.
+///
+/// A row cannot know its siblings' widths, and the renderer must not derive them from whichever
+/// rows happen to be materialized, so this runs once per projection after all blocks exist. Rows of
+/// one table then hold clones of a single `Arc`, which also means the renderer can cache its
+/// measurements on that allocation instead of on the row.
+///
+/// The separator row is skipped: it is rendered as table chrome, so its `---` cells are syntax and
+/// would otherwise dominate every column's max-content width.
+fn attach_table_column_metrics(blocks: &mut [VisualBlock]) {
+    let group_count = blocks
+        .iter()
+        .filter_map(|block| block.table_row.as_ref())
+        .map(|row| row.group.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    if group_count == 0 {
+        return;
+    }
+
+    let mut per_group: Vec<Vec<Option<TableColumnMetrics>>> = vec![Vec::new(); group_count];
+    for block in blocks.iter() {
+        let Some(row) = block.table_row.as_ref() else {
+            continue;
+        };
+        if row.kind == MarkdownTableRowKind::Separator {
+            continue;
+        }
+        let Some(columns) = per_group.get_mut(row.group) else {
+            continue;
+        };
+        for (index, cell) in row.cells.iter().enumerate() {
+            if index >= columns.len() {
+                columns.resize_with(index + 1, || None);
+            }
+            if let Some(metrics) = columns[index].as_mut() {
+                metrics.observe(&cell.text);
+            } else {
+                columns[index] = Some(TableColumnMetrics::from_cell(&cell.text));
+            }
+        }
+    }
+
+    let shared = per_group
+        .into_iter()
+        .map(|columns| {
+            Arc::new(MarkdownTableColumns {
+                columns: columns
+                    .into_iter()
+                    .map(|metrics| metrics.unwrap_or_default().into_column())
+                    .collect(),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for block in blocks.iter_mut() {
+        let Some(row) = block.table_row.as_mut() else {
+            continue;
+        };
+        if let Some(columns) = shared.get(row.group) {
+            row.columns = columns.clone();
+        }
+    }
+}
+
+/// Accumulator for one column while the projection walks the table's rows.
+#[derive(Clone, Debug, Default)]
+struct TableColumnMetrics {
+    longest_token: String,
+    longest_token_width: usize,
+    longest_cell: String,
+    longest_cell_width: usize,
+}
+
+impl TableColumnMetrics {
+    fn from_cell(text: &str) -> Self {
+        let mut metrics = Self::default();
+        metrics.observe(text);
+        metrics
+    }
+
+    /// Fold one cell into the column's min-content and max-content candidates.
+    ///
+    /// Candidates are ranked by [`display_width_proxy`] rather than by `char` count, because the
+    /// winner is later measured exactly: a full-width CJK cell of eight characters is wider than ten
+    /// Latin ones, and picking the Latin cell would reserve a column that is too narrow.
+    fn observe(&mut self, text: &str) {
+        let token = longest_unbreakable_token(text);
+        let token_width = display_width_proxy(token);
+        if token_width > self.longest_token_width {
+            self.longest_token.clear();
+            self.longest_token.push_str(token);
+            self.longest_token_width = token_width;
+        }
+        let cell_width = display_width_proxy(text);
+        if cell_width > self.longest_cell_width {
+            self.longest_cell.clear();
+            self.longest_cell.push_str(text);
+            self.longest_cell_width = cell_width;
+        }
+    }
+
+    fn into_column(self) -> MarkdownTableColumn {
+        MarkdownTableColumn {
+            longest_token: self.longest_token,
+            longest_cell: self.longest_cell,
+        }
     }
 }
 
