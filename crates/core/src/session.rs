@@ -199,8 +199,8 @@ pub struct AppSettings {
     pub show_status_bar: bool,
     /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
     pub reading_mode: bool,
-    /// Use the host operating system spelling dictionaries for editor typo decoration. The first
-    /// native implementation is macOS; other platforms keep the preference but do no native work.
+    /// Use the host operating system spelling dictionaries for editor typo decoration. Supported
+    /// platform adapters are macOS AppKit and the Windows Spell Checking API.
     pub spellcheck: bool,
     pub minimap_mode: MinimapMode,
     /// Enable typo and keyboard-layout correction in global/Spotlight search.
@@ -253,7 +253,7 @@ impl Default for AppSettings {
             sidebar_visible: true,
             show_status_bar: true,
             reading_mode: false,
-            spellcheck: cfg!(target_os = "macos"),
+            spellcheck: cfg!(any(target_os = "macos", target_os = "windows")),
             minimap_mode: MinimapMode::Off,
             loose_search: true,
             read_aloud: ReadAloudSettings::default(),
@@ -500,6 +500,9 @@ pub struct VaultSession {
     pub flat_file_sort: TreeSortMode,
     /// Reveal the active note in whichever Files view is currently selected.
     pub sidebar_follow_active_file: bool,
+    /// Top visible item restored independently for the hierarchical and flat Files views.
+    pub sidebar_tree_top_path: Option<VaultRelativePath>,
+    pub sidebar_flat_top_path: Option<VaultRelativePath>,
     pub per_file_cursor_and_scroll_lru: Vec<FileCursorScrollState>,
     /// Derived launcher history. These live in the app-support session cache, never in vault Markdown.
     pub spotlight_files: Vec<FrecencyEntry>,
@@ -521,6 +524,8 @@ impl Default for VaultSession {
             tree_sort: TreeSortMode::default(),
             flat_file_sort: TreeSortMode::default(),
             sidebar_follow_active_file: false,
+            sidebar_tree_top_path: None,
+            sidebar_flat_top_path: None,
             per_file_cursor_and_scroll_lru: Vec::new(),
             spotlight_files: Vec::new(),
             spotlight_commands: Vec::new(),
@@ -599,6 +604,12 @@ impl VaultSession {
             rewrite_path(path, from, to);
         }
         for path in &mut self.expanded_folders {
+            rewrite_path(path, from, to);
+        }
+        if let Some(path) = self.sidebar_tree_top_path.as_mut() {
+            rewrite_path(path, from, to);
+        }
+        if let Some(path) = self.sidebar_flat_top_path.as_mut() {
             rewrite_path(path, from, to);
         }
         for tab in &mut self.tab_flows {
@@ -856,6 +867,8 @@ mod tests {
         assert_eq!(state.top_line, 4);
         assert_eq!(session.flat_file_sort, TreeSortMode::NameAscending);
         assert!(!session.sidebar_follow_active_file);
+        assert_eq!(session.sidebar_tree_top_path, None);
+        assert_eq!(session.sidebar_flat_top_path, None);
     }
 
     #[test]
@@ -919,7 +932,10 @@ mod tests {
             legacy.last_settings_section,
             SettingsSectionPreference::General
         );
-        assert_eq!(legacy.spellcheck, cfg!(target_os = "macos"));
+        assert_eq!(
+            legacy.spellcheck,
+            cfg!(any(target_os = "macos", target_os = "windows"))
+        );
     }
 
     #[test]
@@ -1164,6 +1180,8 @@ mod tests {
                 selection_anchor_offset: None,
                 top_line: 2,
             }],
+            sidebar_tree_top_path: Some(path("docs/older.md")),
+            sidebar_flat_top_path: Some(path("docs/a.md")),
             ..VaultSession::default()
         };
 
@@ -1174,5 +1192,10 @@ mod tests {
             session.per_file_cursor_and_scroll_lru[0].path,
             path("archive/a.md")
         );
+        assert_eq!(
+            session.sidebar_tree_top_path,
+            Some(path("archive/older.md"))
+        );
+        assert_eq!(session.sidebar_flat_top_path, Some(path("archive/a.md")));
     }
 }

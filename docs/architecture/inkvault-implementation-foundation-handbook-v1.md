@@ -4394,3 +4394,69 @@ caret, rename, minimap and platform-spelling ownership explicit.
 - OS media-key / Control Center TTS control is deferred until a safe native bridge can own persistent
   `MPRemoteCommandCenter` target/action lifetime. A scripting or unverified unsafe shim is not an
   acceptable substitute for that lifecycle.
+
+## 35.17. Iteration 39 editor-scroll, minimap, platform-spellcheck and search-consistency amendment
+
+ADR-0030 tightens delayed-work ownership and platform/index boundaries without changing the single
+editor model, GPUI list scroll authority or disposable-search-index architecture.
+
+- Deferred caret reveal is valid only for the exact `DocumentId + Revision + cursor` that queued it.
+  Keyboard navigation and manual scrolling cancel older reveal work before it can reclaim viewport
+  ownership. A precise reveal is complete only when current shaped caret geometry exists.
+- Markdown list/task hanging prefixes are not editor body columns. Source positions inside a
+  separately-shaped prefix map to body visual column zero for vertical movement, caret bounds and
+  viewport reveal; raw Markdown marker bytes never become the preferred vertical x-position.
+- Editor hit surfaces explicitly use the text I-beam cursor. Overlay/input surfaces must not rely on
+  incidental cursor inheritance when they cover the text viewport.
+- Minimap pointer coordinates come from the painted minimap interaction bounds, not editor viewport
+  bounds. Down/move/up share the same interaction surface; root handlers are release-out fallback
+  only. Click easing and marker drag both continue to drive the sole editor `ListState`.
+- System spellcheck is a revision-bound decoration service. macOS uses AppKit `NSSpellChecker` via
+  the background platform adapter; Windows uses the Windows Spell Checking API through a safe
+  process-hosted COM adapter. Both return UTF-16 ranges to the common worker, which converts them to
+  canonical UTF-8 source offsets. GPUI owns only wavy underline rendering. The persisted setting is
+  discoverable under **Settings -> Editor -> System spell checking** and defaults on for supported
+  macOS/Windows targets.
+- Search startup completion is a committed-data boundary: `IndexFinished` follows
+  `IndexWriter::flush()`, and a successful barrier publishes `IndexChanged`. Incremental indexing
+  retries bounded transient file-read failures and also publishes only after flush.
+- Managed external mirror metadata must be registered before reconciliation schedules indexing. A
+  missing friendly display name is never sufficient reason to skip the file body from FTS.
+- Diagnostic search runs report vault Markdown cardinality, committed index cardinality, generation,
+  scope and hit count so missing-index reports can distinguish reconciliation, writer and query
+  failures without changing normal search behavior.
+
+## 35.18. Iteration 40 stable edit-scroll, multilingual spelling and index-health amendment
+
+ADR-0031 refines the Iteration-38/39 input and consistency work without changing the single-editor,
+single-scroll-authority or disposable-index architecture.
+
+- Edit-driven caret reveal is edge-follow only. Enter, ordinary typing and soft-wrap creation MUST
+  NOT recenter a caret that remains inside the safe editor viewport. Deferred reveal remains bound
+  to the current document/revision/cursor and is cancelled by newer keyboard/manual navigation.
+- Small line-local edits preserve the editor list's logical top anchor and invalidate only affected
+  virtual rows. A first typed character MUST NOT reconstruct scroll state merely to repaint the
+  inline filename/title row that the user already scrolled away.
+- Native text input MUST replace InkVault's non-empty selection even when the platform reports a
+  collapsed replacement range. An active IME marked range is the exception and remains composition
+  authority. Clipboard paste is a document edit only when a text representation exists.
+- Minimap track click, viewport-marker drag and accelerated wheel scrolling are separate gestures.
+  Track click keeps a short eased transition; marker drag retains its grab offset and maps pointer
+  position directly through minimap projection; wheel acceleration MUST NOT scale marker dragging.
+- System spellcheck derives dictionaries from platform state. macOS uses
+  `userPreferredLanguages`/`availableLanguages`; Windows uses the user language list intersected with
+  Spell Checking API supported providers. For each supported script run, a range is misspelled only
+  if every participating configured dictionary reports it, permitting mixed-language notes without
+  bundled dictionaries.
+- Search health is checked from writer-serialized metadata and FTS path presence, not by rereading
+  every note on every query. Missing/outdated paths are reread and upserted, stale paths are deleted,
+  the writer is flushed, and a second audit reports remaining degradation. Health work is delayed,
+  single-flight and event-driven after startup/reconcile.
+- Diagnostic runs that already expose render telemetry MUST also expose `[search-telemetry]` on
+  stderr with vault/index cardinality, query lifecycle, health/repair counts and bounded samples.
+- Tree and Flat Files persist independent top-visible `VaultRelativePath` anchors. Follow active file
+  has a dedicated toolbar control: activation expands parents as required and centers the current
+  editor file; deactivation stops following without changing selection.
+- Tree folder disclosure is presentation-only; one shared row click owns toggle behavior. The vault
+  footer uses the closed-folder triangle, and the switcher remains compact, icon/path-free and
+  searchable by vault folder name.

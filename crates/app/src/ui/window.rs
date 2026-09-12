@@ -115,9 +115,9 @@ use inkvault_core::{
     },
 };
 use inkvault_search_index::{
-    IndexCommand, IndexDocument, IndexWriter, QueryInterpretationKind, SearchRequest, SearchScope,
-    SearchWorker, SearchWorkerResult, keyboard_layout_alternative, query::locate_current_match,
-    title_from_source,
+    IndexCommand, IndexDocument, IndexExpectedDocument, IndexWriter, QueryInterpretationKind,
+    SearchRequest, SearchScope, SearchWorker, SearchWorkerResult, keyboard_layout_alternative,
+    query::locate_current_match, title_from_source,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -141,6 +141,8 @@ const CARET_BLINK: Duration = Duration::from_millis(530);
 const CARET_REVEAL_PRECISE_FRAMES: u8 = 4;
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const LIVE_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
+const SIDEBAR_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
+const INDEX_HEALTH_RECHECK_DELAY: Duration = Duration::from_millis(180);
 const SCROLLBAR_INSET: f32 = 4.0;
 const SCROLLBAR_WIDTH: f32 = 7.0;
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
@@ -3005,8 +3007,8 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Spell check",
-                            "Use the macOS system spelling dictionaries and draw red wavy underlines for misspelled editor words.",
+                            "System spell checking",
+                            "Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline.",
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -3648,9 +3650,8 @@ struct ScrollbarDrag {
 #[derive(Clone, Copy, Debug)]
 struct MinimapPointerGesture {
     press_y: f32,
-    initial_scroll_progress: f32,
     marker_height_fraction: f32,
-    pressed_on_marker: bool,
+    grab_offset_fraction: f32,
     dragging: bool,
 }
 
@@ -4539,6 +4540,9 @@ pub struct WorkspaceWindow {
     minimap_dispatch_due: Option<Instant>,
     minimap_snapshot: Option<Arc<MinimapSnapshot>>,
     minimap_texture_cache: Rc<RefCell<crate::ui::minimap::MinimapTextureCache>>,
+    /// Exact painted hit surface. Minimap gestures must not borrow editor-list bounds because the
+    /// status row, borders and minimap inset make those coordinate systems subtly different.
+    minimap_interaction_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     minimap_pointer_gesture: Option<MinimapPointerGesture>,
     minimap_scroll_generation: u64,
     font_catalog: FontCatalogWorker,
@@ -4553,6 +4557,12 @@ pub struct WorkspaceWindow {
     flat_list: ListState,
     flat_list_ids: Vec<FileId>,
     pending_sidebar_reveal: Option<FileId>,
+    pending_sidebar_reveal_center: bool,
+    pending_tree_scroll_restore: Option<VaultRelativePath>,
+    pending_flat_scroll_restore: Option<VaultRelativePath>,
+    last_sidebar_view_state_capture: Option<Instant>,
+    index_health_in_flight: bool,
+    index_health_due: Option<Instant>,
     tree_drag: Option<TreeDragState>,
     activity_rail_drag: Option<ActivityRailDragState>,
     editor_surface: Entity<EditorSurface>,
@@ -4590,6 +4600,12 @@ pub struct WorkspaceWindow {
     mouse_selection_anchor: Option<SourceOffset>,
     context_menu: Option<ContextMenuState>,
     vault_switcher_open: bool,
+    vault_switcher_query: String,
+    vault_switcher_input_selection_utf16: Range<usize>,
+    vault_switcher_input_selection_reversed: bool,
+    vault_switcher_input_marked_range_utf16: Option<Range<usize>>,
+    vault_switcher_input_focused: bool,
+    vault_switcher_input_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     settings_open: bool,
     settings_section: SettingsSection,
     font_picker: Option<FontSettingTarget>,
@@ -4666,8 +4682,9 @@ impl WorkspaceWindow {
             init.root.clone(),
             init.tree.clone(),
             external_index_names,
-            init.index_writer.commands.clone(),
+            init.index_writer.clone(),
             events_tx.clone(),
+            app.diagnostics || render_telemetry::enabled(),
         );
 
         let focus_handle = cx.focus_handle();
@@ -4696,6 +4713,8 @@ impl WorkspaceWindow {
         .detach();
 
         let last_persisted_session = init.session.clone();
+        let initial_tree_scroll_restore = init.session.sidebar_tree_top_path.clone();
+        let initial_flat_scroll_restore = init.session.sidebar_flat_top_path.clone();
         let last_persisted_decorations = init.decorations.clone();
         let available_fonts = with_recommended_fonts(vec![
             app.settings.ui_font_family.clone(),
@@ -4795,6 +4814,7 @@ impl WorkspaceWindow {
             minimap_texture_cache: Rc::new(RefCell::new(
                 crate::ui::minimap::MinimapTextureCache::default(),
             )),
+            minimap_interaction_bounds: Rc::new(RefCell::new(None)),
             minimap_pointer_gesture: None,
             minimap_scroll_generation: 0,
             font_catalog,
@@ -4809,6 +4829,12 @@ impl WorkspaceWindow {
             flat_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             flat_list_ids: Vec::new(),
             pending_sidebar_reveal: None,
+            pending_sidebar_reveal_center: false,
+            pending_tree_scroll_restore: initial_tree_scroll_restore,
+            pending_flat_scroll_restore: initial_flat_scroll_restore,
+            last_sidebar_view_state_capture: None,
+            index_health_in_flight: false,
+            index_health_due: Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY),
             tree_drag: None,
             activity_rail_drag: None,
             editor_surface,
@@ -4838,6 +4864,12 @@ impl WorkspaceWindow {
             mouse_selection_anchor: None,
             context_menu: None,
             vault_switcher_open: false,
+            vault_switcher_query: String::new(),
+            vault_switcher_input_selection_utf16: 0..0,
+            vault_switcher_input_selection_reversed: false,
+            vault_switcher_input_marked_range_utf16: None,
+            vault_switcher_input_focused: false,
+            vault_switcher_input_bounds: Rc::new(RefCell::new(None)),
             settings_open: false,
             settings_section,
             font_picker: None,
@@ -5069,6 +5101,7 @@ impl WorkspaceWindow {
             changed = true;
         }
         changed |= self.maybe_autosave();
+        changed |= self.maybe_reconcile_index_health();
         changed |= self.maybe_dispatch_search();
         changed |= self.maybe_dispatch_search_highlights();
         changed |= self.maybe_dispatch_spellcheck();
@@ -5078,6 +5111,7 @@ impl WorkspaceWindow {
         changed |= self.maybe_auto_commit_git();
         changed |= self.maybe_dispatch_minimap();
         changed |= self.capture_live_view_state_if_changed();
+        changed |= self.capture_sidebar_view_state_if_changed();
         changed |= self.maybe_persist_session();
         changed |= self.maybe_persist_decorations();
         if (self.vault.active_document.is_some()
@@ -5283,6 +5317,10 @@ impl WorkspaceWindow {
     }
 
     fn disable_read_aloud_follow_for_manual_scroll(&mut self) {
+        // A user-owned scroll must win over a deferred edit reveal. Otherwise a post-layout
+        // callback from an earlier Enter/soft-wrap can snap the viewport back after the user has
+        // already moved it manually.
+        self.cancel_pending_caret_reveal();
         let active = !matches!(
             self.read_aloud.status,
             PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
@@ -6379,6 +6417,7 @@ impl WorkspaceWindow {
                 }
                 self.mark_session_dirty();
                 self.schedule_git_status_refresh();
+                self.index_health_due = Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY);
             }
             AppEvent::NoteLoaded {
                 file_id,
@@ -6486,12 +6525,15 @@ impl WorkspaceWindow {
                 };
                 if let Some(message) = persist_error {
                     self.show_notice(message);
-                } else if self
-                    .vault_metadata
-                    .set_document_language(entry_path, entry_language)
-                {
-                    self.persist_vault_metadata();
-                    self.editor.invalidate_projection();
+                } else {
+                    if self
+                        .vault_metadata
+                        .set_document_language(entry_path, entry_language)
+                    {
+                        self.persist_vault_metadata();
+                        self.editor.invalidate_projection();
+                    }
+                    self.index_health_due = Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY);
                 }
             }
             AppEvent::ExternalObserved {
@@ -6553,6 +6595,63 @@ impl WorkspaceWindow {
                 } else {
                     format!("Indexed {indexed}/{total} notes · {failed} unreadable")
                 });
+                self.index_health_due = Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY);
+            }
+            AppEvent::IndexHealthFinished {
+                expected,
+                indexed_before,
+                fts_indexed_before,
+                missing_before,
+                outdated_before,
+                stale_before,
+                repaired,
+                removed,
+                failed,
+                remaining_missing,
+                remaining_outdated,
+                remaining_stale,
+                error,
+            } => {
+                self.index_health_in_flight = false;
+                if let Some(error) = error {
+                    tracing::warn!(
+                        target: "inkvault::search",
+                        %error,
+                        expected,
+                        indexed_before,
+                        fts_indexed_before,
+                        "search index health audit failed"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "inkvault::search",
+                        expected,
+                        indexed_before,
+                        fts_indexed_before,
+                        missing_before,
+                        outdated_before,
+                        stale_before,
+                        repaired,
+                        removed,
+                        failed,
+                        remaining_missing,
+                        remaining_outdated,
+                        remaining_stale,
+                        "search index health audit finished"
+                    );
+                }
+                if remaining_missing > 0 || remaining_outdated > 0 || remaining_stale > 0 {
+                    // Do not spin on permanently unreadable notes. A later vault reconcile, save,
+                    // or application restart schedules another bounded audit.
+                    tracing::warn!(
+                        target: "inkvault::search",
+                        remaining_missing,
+                        remaining_outdated,
+                        remaining_stale,
+                        failed,
+                        "search index health remains degraded"
+                    );
+                }
             }
             AppEvent::IndexChanged => {
                 // Watcher reconciliation and index writing are asynchronous. Re-dispatch the
@@ -6806,6 +6905,7 @@ impl WorkspaceWindow {
         let root = self.vault.root.clone();
         let index_writer = self.index_writer.clone();
         let events = self.events_tx.clone();
+        let diagnostics = self.app.diagnostics || render_telemetry::enabled();
         let external_index_names = self.external_workspace.as_ref().map(|session| {
             session
                 .entries
@@ -6819,22 +6919,82 @@ impl WorkspaceWindow {
                 .collect::<HashMap<_, _>>()
         });
         thread::spawn(move || {
+            let delete_count = deletes.len();
+            let upsert_count = upserts.len();
+            if diagnostics {
+                tracing::debug!(
+                    target: "inkvault::search",
+                    delete_count,
+                    upsert_count,
+                    "incremental search indexing started"
+                );
+                eprintln!(
+                    "[search-telemetry] incremental-index start deletes={} upserts={}",
+                    delete_count, upsert_count
+                );
+            }
             for path in deletes {
-                let _ = index_writer
+                if let Err(error) = index_writer
                     .commands
-                    .send_blocking(IndexCommand::DeleteByPath(path.0.to_string()));
+                    .send_blocking(IndexCommand::DeleteByPath(path.0.to_string()))
+                {
+                    tracing::warn!(
+                        target: "inkvault::search",
+                        path = %path.0,
+                        %error,
+                        "could not queue search index delete"
+                    );
+                }
             }
             for relative_path in upserts {
                 let native_path = root.resolve(&relative_path);
-                let Ok(loaded) = load_note_file(&native_path) else {
+                // Reconcile notifications can arrive while another process is still completing
+                // a newly-created file. A one-shot read loses that note until another watcher
+                // event happens, which is not guaranteed after coalescing. Retry a few bounded
+                // times before giving up; the index writer remains off the UI thread.
+                let loaded = {
+                    let mut attempt = 0u32;
+                    loop {
+                        match load_note_file(&native_path) {
+                            Ok(loaded) => break Some(loaded),
+                            Err(error) => {
+                                attempt += 1;
+                                if attempt >= 4 {
+                                    tracing::warn!(
+                                        target: "inkvault::search",
+                                        path = %native_path.display(),
+                                        attempts = attempt,
+                                        %error,
+                                        "incremental search indexing skipped unreadable note after retry"
+                                    );
+                                    break None;
+                                }
+                                thread::sleep(Duration::from_millis(40 * (1u64 << (attempt - 1))));
+                            }
+                        }
+                    }
+                };
+                let Some(loaded) = loaded else {
                     continue;
                 };
                 let file_name = match external_index_names.as_ref() {
                     Some(names) => {
-                        let Some(name) = names.get(&relative_path) else {
-                            continue;
-                        };
-                        name.clone()
+                        // A filesystem watcher may observe a managed mirror before its metadata
+                        // event reaches the UI. Never make the body unsearchable solely because
+                        // the friendly display name is momentarily unavailable; app-owned create
+                        // sends metadata first, while external races fall back to the cache name.
+                        if let Some(name) = names.get(&relative_path) {
+                            name.clone()
+                        } else {
+                            if diagnostics {
+                                tracing::debug!(
+                                    target: "inkvault::search",
+                                    path = %relative_path.0,
+                                    "managed search entry has no display-name metadata yet; indexing with cache filename"
+                                );
+                            }
+                            relative_path.file_name().to_owned()
+                        }
                     }
                     None => relative_path.file_name().to_owned(),
                 };
@@ -6854,14 +7014,321 @@ impl WorkspaceWindow {
                     size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
                     content_hash: Some(loaded.fingerprint.blake3.to_vec()),
                 };
-                let _ = index_writer.upsert_latest(index_document);
+                if let Err(error) = index_writer.upsert_latest(index_document) {
+                    tracing::warn!(
+                        target: "inkvault::search",
+                        path = %relative_path.0,
+                        %error,
+                        "could not queue incremental search index upsert"
+                    );
+                } else if diagnostics {
+                    tracing::debug!(
+                        target: "inkvault::search",
+                        path = %relative_path.0,
+                        bytes = loaded.raw_len,
+                        "incremental search index upsert queued"
+                    );
+                }
             }
-            if index_writer.flush().is_ok() {
-                let _ = events.try_send(AppEvent::IndexChanged);
+            match index_writer.flush() {
+                Ok(()) => {
+                    if diagnostics {
+                        tracing::debug!(
+                            target: "inkvault::search",
+                            delete_count,
+                            upsert_count,
+                            "incremental search indexing committed"
+                        );
+                        eprintln!(
+                            "[search-telemetry] incremental-index committed deletes={} upserts={}",
+                            delete_count, upsert_count
+                        );
+                    }
+                    let _ = events.try_send(AppEvent::IndexChanged);
+                }
+                Err(error) => {
+                    tracing::error!(
+                        target: "inkvault::search",
+                        %error,
+                        "incremental search index flush failed"
+                    );
+                    let _ = events.try_send(AppEvent::OperationFailed {
+                        message: format!("Search index update failed: {error}"),
+                    });
+                }
             }
         });
         self.search.last_dispatched_query.clear();
         self.search.last_dispatched_scope = None;
+    }
+
+    fn expected_search_index_files(&self) -> Vec<(VaultRelativePath, String, i64, i64)> {
+        let external_names = self.external_workspace.as_ref().map(|session| {
+            session
+                .entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.cache_relative_path.clone(),
+                        entry.display_name.clone(),
+                    )
+                })
+                .collect::<HashMap<_, _>>()
+        });
+        self.vault
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
+            .filter_map(|node| {
+                let file_name = match external_names.as_ref() {
+                    Some(names) => names.get(&node.relative_path)?.clone(),
+                    None => node.name.clone(),
+                };
+                let mtime_ns = node
+                    .modified
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |duration| {
+                        duration.as_nanos().min(i64::MAX as u128) as i64
+                    });
+                Some((
+                    node.relative_path.clone(),
+                    file_name,
+                    mtime_ns,
+                    node.size.min(i64::MAX as u64) as i64,
+                ))
+            })
+            .collect()
+    }
+
+    fn maybe_reconcile_index_health(&mut self) -> bool {
+        if self.index_health_in_flight
+            || !self
+                .index_health_due
+                .is_some_and(|due| Instant::now() >= due)
+        {
+            return false;
+        }
+        self.index_health_due = None;
+        self.index_health_in_flight = true;
+
+        let expected = self.expected_search_index_files();
+        let expected_count = expected.len();
+        let expected_names = expected
+            .iter()
+            .map(|(path, name, _, _)| (path.0.to_string(), name.clone()))
+            .collect::<HashMap<_, _>>();
+        let expected_documents = expected
+            .iter()
+            .map(|(path, _, mtime_ns, size_bytes)| IndexExpectedDocument {
+                relative_path: path.0.to_string(),
+                mtime_ns: *mtime_ns,
+                size_bytes: *size_bytes,
+            })
+            .collect::<Vec<_>>();
+        let root = self.vault.root.clone();
+        let index_writer = self.index_writer.clone();
+        let events = self.events_tx.clone();
+        let diagnostics = self.app.diagnostics || render_telemetry::enabled();
+        thread::Builder::new()
+            .name("inkvault-index-health".into())
+            .spawn(move || {
+                let first = match index_writer.audit_documents(expected_documents.clone()) {
+                    Ok(audit) => audit,
+                    Err(error) => {
+                        let message = error.to_string();
+                        if diagnostics {
+                            eprintln!(
+                                "[search-telemetry] health-audit failed expected={} error={}",
+                                expected_count, message
+                            );
+                        }
+                        let _ = events.send_blocking(AppEvent::IndexHealthFinished {
+                            expected: expected_count,
+                            indexed_before: 0,
+                            fts_indexed_before: 0,
+                            missing_before: 0,
+                            outdated_before: 0,
+                            stale_before: 0,
+                            repaired: 0,
+                            removed: 0,
+                            failed: 0,
+                            remaining_missing: 0,
+                            remaining_outdated: 0,
+                            remaining_stale: 0,
+                            error: Some(message),
+                        });
+                        return;
+                    }
+                };
+                if diagnostics {
+                    eprintln!(
+                        "[search-telemetry] health-audit expected={} files={} fts={} missing={} outdated={} stale={} missing_sample={:?} outdated_sample={:?} stale_sample={:?}",
+                        expected_count,
+                        first.indexed_documents,
+                        first.indexed_fts_documents,
+                        first.missing_paths.len(),
+                        first.outdated_paths.len(),
+                        first.stale_paths.len(),
+                        first.missing_paths.iter().take(6).collect::<Vec<_>>(),
+                        first.outdated_paths.iter().take(6).collect::<Vec<_>>(),
+                        first.stale_paths.iter().take(6).collect::<Vec<_>>()
+                    );
+                }
+
+                let missing_before = first.missing_paths.len();
+                let outdated_before = first.outdated_paths.len();
+                let stale_before = first.stale_paths.len();
+                let indexed_before = first.indexed_documents;
+                let fts_indexed_before = first.indexed_fts_documents;
+                let mut repaired = 0usize;
+                let mut removed = 0usize;
+                let mut failed = 0usize;
+
+                for path in &first.stale_paths {
+                    match index_writer
+                        .commands
+                        .send_blocking(IndexCommand::DeleteByPath(path.clone()))
+                    {
+                        Ok(()) => removed += 1,
+                        Err(error) => {
+                            failed += 1;
+                            tracing::warn!(
+                                target: "inkvault::search",
+                                %path,
+                                %error,
+                                "search index health repair could not queue stale path delete"
+                            );
+                        }
+                    }
+                }
+
+                let mut repair_paths = first.missing_paths.clone();
+                repair_paths.extend(first.outdated_paths.iter().cloned());
+                repair_paths.sort();
+                repair_paths.dedup();
+                for path in &repair_paths {
+                    let Some(file_name) = expected_names.get(path).cloned() else {
+                        // The audit compares the same expected snapshot, so this is defensive only.
+                        failed += 1;
+                        continue;
+                    };
+                    let relative_path = VaultRelativePath(path.as_str().into());
+                    let native_path = root.resolve(&relative_path);
+                    let loaded = {
+                        let mut attempt = 0u32;
+                        loop {
+                            match load_note_file(&native_path) {
+                                Ok(loaded) => break Some(loaded),
+                                Err(error) => {
+                                    attempt += 1;
+                                    if attempt >= 4 {
+                                        failed += 1;
+                                        tracing::warn!(
+                                            target: "inkvault::search",
+                                            path = %native_path.display(),
+                                            attempts = attempt,
+                                            %error,
+                                            "search index health repair skipped unreadable note"
+                                        );
+                                        break None;
+                                    }
+                                    thread::sleep(Duration::from_millis(
+                                        40 * (1u64 << (attempt - 1)),
+                                    ));
+                                }
+                            }
+                        }
+                    };
+                    let Some(loaded) = loaded else {
+                        continue;
+                    };
+                    let title = title_from_source(&loaded.decoded.text, &file_name);
+                    let mtime_ns = loaded
+                        .modified
+                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |duration| {
+                            duration.as_nanos().min(i64::MAX as u128) as i64
+                        });
+                    let document = IndexDocument {
+                        relative_path: path.clone(),
+                        file_name,
+                        title: Some(title),
+                        body: loaded.decoded.text,
+                        mtime_ns,
+                        size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
+                        content_hash: Some(loaded.fingerprint.blake3.to_vec()),
+                    };
+                    match index_writer.upsert_latest(document) {
+                        Ok(()) => repaired += 1,
+                        Err(error) => {
+                            failed += 1;
+                            tracing::warn!(
+                                target: "inkvault::search",
+                                %path,
+                                %error,
+                                "search index health repair could not queue note upsert"
+                            );
+                        }
+                    }
+                }
+
+                let mut flush_error = None;
+                if repaired > 0 || removed > 0 {
+                    if let Err(error) = index_writer.flush() {
+                        failed += 1;
+                        flush_error = Some(error.to_string());
+                    } else {
+                        let _ = events.try_send(AppEvent::IndexChanged);
+                    }
+                }
+                let second = index_writer.audit_documents(expected_documents);
+                let (remaining_missing, remaining_outdated, remaining_stale, audit_error) =
+                    match second {
+                        Ok(audit) => (
+                            audit.missing_paths.len(),
+                            audit.outdated_paths.len(),
+                            audit.stale_paths.len(),
+                            None,
+                        ),
+                        Err(error) => (
+                            missing_before,
+                            outdated_before,
+                            stale_before,
+                            Some(error.to_string()),
+                        ),
+                    };
+                let error = flush_error.or(audit_error);
+                if diagnostics {
+                    eprintln!(
+                        "[search-telemetry] health-repair repaired={} removed={} failed={} remaining_missing={} remaining_outdated={} remaining_stale={} error={:?}",
+                        repaired,
+                        removed,
+                        failed,
+                        remaining_missing,
+                        remaining_outdated,
+                        remaining_stale,
+                        error
+                    );
+                }
+                let _ = events.send_blocking(AppEvent::IndexHealthFinished {
+                    expected: expected_count,
+                    indexed_before,
+                    fts_indexed_before,
+                    missing_before,
+                    outdated_before,
+                    stale_before,
+                    repaired,
+                    removed,
+                    failed,
+                    remaining_missing,
+                    remaining_outdated,
+                    remaining_stale,
+                    error,
+                });
+            })
+            .expect("failed to start search index health thread");
+        true
     }
 
     fn ensure_note_loaded(&mut self, file_id: FileId) {
@@ -7213,7 +7680,10 @@ impl WorkspaceWindow {
             return;
         };
         match node.kind {
-            VaultNodeKind::Folder => self.toggle_tree_folder(file_id),
+            // Folder state is owned by the shared row's first click. A second click in the same
+            // double-click sequence must not toggle it back immediately; only files use the
+            // double-click gesture for rename.
+            VaultNodeKind::Folder => {}
             VaultNodeKind::Markdown => self.begin_rename_on(file_id, RenameSurface::Tree),
             VaultNodeKind::Image(_) => {
                 cx.open_with_system(&self.vault.root.resolve(&node.relative_path))
@@ -7416,6 +7886,8 @@ impl WorkspaceWindow {
             }
             if self.vault_switcher_open {
                 self.vault_switcher_open = false;
+                self.vault_switcher_input_focused = false;
+                *self.vault_switcher_input_bounds.borrow_mut() = None;
                 cx.notify();
                 return;
             }
@@ -7423,6 +7895,13 @@ impl WorkspaceWindow {
                 cx.notify();
                 return;
             }
+        }
+        if self.vault_switcher_accepts_platform_input() {
+            if self.handle_vault_switcher_key(event) {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
         }
         if self.rename_edit.is_some() {
             self.handle_rename_key(event, cx);
@@ -7592,12 +8071,18 @@ impl WorkspaceWindow {
             self.editor.invalidate_projection();
         }
         if edited || moved {
+            if moved {
+                // Keyboard navigation takes ownership of the viewport immediately. Any deferred
+                // reveal queued by an earlier Enter/platform edit describes an older cursor and
+                // must not run one frame later and pull the document back upward.
+                self.cancel_pending_caret_reveal();
+            }
             self.sync_reveal_to_active_cursor();
             if edited && key == "enter" {
                 // `insert_markdown_newline` can add a visual-list item. Reveal only after the
                 // next projection/list sync; querying the old ListState here leaves a new tail
                 // caret below the viewport.
-                self.queue_active_caret_reveal_after_layout(true);
+                self.queue_active_caret_reveal_after_layout();
             } else if moved {
                 self.ensure_active_caret_visible();
             }
@@ -7646,7 +8131,7 @@ impl WorkspaceWindow {
         // Platform text input can change soft-wrap geometry without creating a new source line.
         // Defer reveal until the post-edit TextLayout is available so a wrapped caret at the
         // viewport bottom never disappears below the editor.
-        self.queue_active_caret_reveal_after_layout(false);
+        self.queue_active_caret_reveal_after_layout();
         cx.notify();
     }
 
@@ -7669,7 +8154,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn queue_active_caret_reveal_after_layout(&mut self, center_when_low: bool) {
+    fn queue_active_caret_reveal_after_layout(&mut self) {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
@@ -7683,10 +8168,20 @@ impl WorkspaceWindow {
             .filter(|byte| *byte == b'\n')
             .count();
         self.editor.pending_caret_reveal_source_line = Some(line);
+        self.editor.pending_caret_reveal_document = Some(document_id);
+        self.editor.pending_caret_reveal_revision = Some(document.editor.revision());
+        self.editor.pending_caret_reveal_cursor = Some(document.editor.cursor_offset());
         // The coarse reveal below runs in the same frame that created the row, so the block is still
         // unmeasured. Budget a few follow-up frames for the shaped-cache pass that finishes the job.
         self.editor.pending_caret_reveal_precise = CARET_REVEAL_PRECISE_FRAMES;
-        self.editor.pending_caret_reveal_center_when_low = center_when_low;
+    }
+
+    fn cancel_pending_caret_reveal(&mut self) {
+        self.editor.pending_caret_reveal_source_line = None;
+        self.editor.pending_caret_reveal_document = None;
+        self.editor.pending_caret_reveal_revision = None;
+        self.editor.pending_caret_reveal_cursor = None;
+        self.editor.pending_caret_reveal_precise = 0;
     }
 
     /// Keep keyboard-driven caret navigation inside the editor viewport. The paint-ready
@@ -7698,7 +8193,7 @@ impl WorkspaceWindow {
     /// Returns `true` when the pixel-accurate shaped path was used, so callers can tell a finished
     /// reveal apart from the coarse fallback that still needs a follow-up frame.
     fn ensure_active_caret_visible(&mut self) -> bool {
-        self.reveal_active_caret(false, false)
+        self.reveal_active_caret(false)
     }
 
     /// Deferred finish for an edit-driven reveal.
@@ -7708,14 +8203,10 @@ impl WorkspaceWindow {
     /// the caret's line while describing different text; rejecting it leaves the coarse reveal in
     /// place until the next frame, when the new block has genuinely been laid out.
     fn ensure_active_caret_visible_after_edit(&mut self) -> bool {
-        self.reveal_active_caret(true, self.editor.pending_caret_reveal_center_when_low)
+        self.reveal_active_caret(true)
     }
 
-    fn reveal_active_caret(
-        &mut self,
-        require_current_projection: bool,
-        center_when_low: bool,
-    ) -> bool {
+    fn reveal_active_caret(&mut self, require_current_projection: bool) -> bool {
         let Some(document_id) = self.vault.active_document else {
             return false;
         };
@@ -7734,33 +8225,36 @@ impl WorkspaceWindow {
         let viewport_top = f32::from(viewport.top());
         let viewport_bottom = f32::from(viewport.bottom());
         let viewport_ready = viewport_bottom - viewport_top > 0.5;
-        let scroll_delta = viewport_ready.then(|| {
+        let scroll_delta = if viewport_ready {
             let layouts = self.editor_block_layouts.borrow();
             editor_block_layout_for_line(&layouts, line).and_then(|current| {
                 if require_current_projection && !self.editor.is_current_projection(&current.map) {
                     return None;
                 }
                 let visible = editor_block::source_to_visible_byte(current.block(), cursor)?;
-                if visible < current.visible_offset {
-                    return None;
-                }
-                let local = visible
-                    .saturating_sub(current.visible_offset)
-                    .min(current.layout.len());
+                // Hanging-list markers are shaped separately from the body. Treat a caret inside
+                // that prefix as body column zero for viewport geometry instead of abandoning the
+                // shaped path and falling back to source-column movement.
+                let local = editor_body_layout_local_byte(
+                    visible,
+                    current.visible_offset,
+                    current.layout.len(),
+                );
                 let position = current.layout.position_for_index(local)?;
                 let line_height = f32::from(current.layout.line_height()).max(1.0);
-                Some(caret_visibility_scroll_delta_with_policy(
+                Some(caret_visibility_scroll_delta(
                     f32::from(position.y),
                     line_height,
                     viewport_top,
-                    viewport_bottom,
-                    center_when_low,
+                    viewport_bottom - 4.0 * self.app.settings.ui_zoom,
                 ))
             })
-        });
+        } else {
+            None
+        };
 
         let precise = scroll_delta.is_some();
-        match scroll_delta.flatten() {
+        match scroll_delta {
             Some(delta) if delta.abs() > 0.5 => self.editor_list.scroll_by(px(delta)),
             Some(_) => {}
             None => {
@@ -7784,12 +8278,13 @@ impl WorkspaceWindow {
                         } else if row_bottom > viewport_bottom {
                             self.editor_list.scroll_by(px(row_bottom - viewport_bottom));
                         }
-                    } else if require_current_projection {
-                        // Edit-created rows can be absent from the previous prepaint snapshot.
-                        // A one-shot coarse reveal gets them materialized; keyboard navigation
-                        // deliberately avoids this snapping path to prevent reverse-scroll jerks.
-                        self.editor_list.scroll_to_reveal_item(item_ix);
                     } else {
+                        // The target row may not have participated in the previous prepaint yet
+                        // (most commonly a newly-created line just below the viewport). Never ask
+                        // ListState to reveal the whole item here: after a projection revision that
+                        // coarse operation can reclaim the viewport and expose the inline title.
+                        // Nudge by one estimated row instead; the next shaped frame supplies the
+                        // exact caret y and performs only the remaining minimal correction.
                         let top = self.editor_list.logical_scroll_top().item_ix;
                         let direction = if item_ix < top { -1.0 } else { 1.0 };
                         self.editor_list.scroll_by(px(direction
@@ -7824,12 +8319,11 @@ impl WorkspaceWindow {
         let layouts = self.editor_block_layouts.borrow();
         let current = editor_block_layout_for_line(&layouts, self.editor.reveal_line)?.clone();
         let visible = editor_block::source_to_visible_byte(current.block(), cursor)?;
-        if visible < current.visible_offset {
-            return None;
-        }
-        let local = visible
-            .saturating_sub(current.visible_offset)
-            .min(current.layout.len());
+        // Markdown list/task markers live in a separately shaped hanging prefix. Navigation uses
+        // the body layout, so a caret in the marker maps to visual column zero instead of falling
+        // back to raw source columns (which include the hidden Markdown marker bytes).
+        let local =
+            editor_body_layout_local_byte(visible, current.visible_offset, current.layout.len());
         let position = current.layout.position_for_index(local)?;
         let preferred_x = self.vertical_caret_x.unwrap_or(f32::from(position.x));
         let line_height = f32::from(current.layout.line_height()).max(1.0);
@@ -8651,6 +9145,186 @@ impl WorkspaceWindow {
                 && !event.keystroke.modifiers.alt =>
             {
                 // Printable text and IME are platform input, exactly like Spotlight/editor input.
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn vault_switcher_accepts_platform_input(&self) -> bool {
+        self.vault_switcher_open && self.vault_switcher_input_focused
+    }
+
+    fn normalized_vault_switcher_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let total = self.vault_switcher_query.encode_utf16().count();
+        if range.start > total || range.end > total {
+            return None;
+        }
+        Some(range.start.min(range.end)..range.start.max(range.end))
+    }
+
+    fn vault_switcher_caret_utf16(&self) -> usize {
+        let range = self
+            .normalized_vault_switcher_utf16_range(&self.vault_switcher_input_selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.vault_switcher_query.encode_utf16().count();
+                end..end
+            });
+        if self.vault_switcher_input_selection_reversed {
+            range.start
+        } else {
+            range.end
+        }
+    }
+
+    fn set_vault_switcher_selection(&mut self, anchor: usize, caret: usize) {
+        let total = self.vault_switcher_query.encode_utf16().count();
+        let anchor = anchor.min(total);
+        let caret = caret.min(total);
+        self.vault_switcher_input_selection_utf16 = anchor.min(caret)..anchor.max(caret);
+        self.vault_switcher_input_selection_reversed = caret < anchor;
+        self.vault_switcher_input_marked_range_utf16 = None;
+    }
+
+    fn replace_vault_switcher_text(
+        &mut self,
+        requested: Option<Range<usize>>,
+        new_text: &str,
+        marked_selection: Option<Range<usize>>,
+    ) -> bool {
+        let mut replacement = self
+            .normalized_vault_switcher_utf16_range(&self.vault_switcher_input_selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.vault_switcher_query.encode_utf16().count();
+                end..end
+            });
+        if let Some(marked) = self.vault_switcher_input_marked_range_utf16.clone() {
+            if let Some(normalized) = self.normalized_vault_switcher_utf16_range(&marked) {
+                replacement = normalized;
+            }
+        } else if replacement.is_empty()
+            && let Some(requested) = requested
+            && let Some(normalized) = self.normalized_vault_switcher_utf16_range(&requested)
+        {
+            replacement = normalized;
+        }
+        let start =
+            utf8_offset_for_utf16_in_str(&self.vault_switcher_query, replacement.start, false);
+        let end = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, replacement.end, true);
+        let text = new_text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        self.vault_switcher_query.replace_range(start..end, &text);
+        let inserted = text.encode_utf16().count();
+        let inserted_range = replacement.start..replacement.start.saturating_add(inserted);
+        if let Some(relative) = marked_selection {
+            self.vault_switcher_input_marked_range_utf16 = Some(inserted_range.clone());
+            let anchor = inserted_range
+                .start
+                .saturating_add(relative.start.min(inserted));
+            let caret = inserted_range
+                .start
+                .saturating_add(relative.end.min(inserted));
+            self.vault_switcher_input_selection_utf16 = anchor.min(caret)..anchor.max(caret);
+            self.vault_switcher_input_selection_reversed = caret < anchor;
+        } else {
+            self.vault_switcher_input_marked_range_utf16 = None;
+            let caret = inserted_range.end;
+            self.vault_switcher_input_selection_utf16 = caret..caret;
+            self.vault_switcher_input_selection_reversed = false;
+        }
+        self.reset_caret_blink();
+        true
+    }
+
+    fn handle_vault_switcher_key(&mut self, event: &KeyDownEvent) -> bool {
+        let key = event.keystroke.key.as_str();
+        let selection = self
+            .normalized_vault_switcher_utf16_range(&self.vault_switcher_input_selection_utf16)
+            .unwrap_or_else(|| {
+                let caret = self.vault_switcher_caret_utf16();
+                caret..caret
+            });
+        match key {
+            "backspace" | "delete" => {
+                if !selection.is_empty() {
+                    return self.replace_vault_switcher_text(Some(selection), "", None);
+                }
+                let caret = self.vault_switcher_caret_utf16();
+                if key == "backspace" && caret > 0 {
+                    let byte =
+                        utf8_offset_for_utf16_in_str(&self.vault_switcher_query, caret, false);
+                    let previous = self.vault_switcher_query[..byte]
+                        .chars()
+                        .next_back()
+                        .map(|ch| caret.saturating_sub(ch.len_utf16()))
+                        .unwrap_or(0);
+                    return self.replace_vault_switcher_text(Some(previous..caret), "", None);
+                }
+                let total = self.vault_switcher_query.encode_utf16().count();
+                if key == "delete" && caret < total {
+                    let byte =
+                        utf8_offset_for_utf16_in_str(&self.vault_switcher_query, caret, false);
+                    let next = self.vault_switcher_query[byte..]
+                        .chars()
+                        .next()
+                        .map(|ch| caret.saturating_add(ch.len_utf16()).min(total))
+                        .unwrap_or(total);
+                    return self.replace_vault_switcher_text(Some(caret..next), "", None);
+                }
+                true
+            }
+            "left" | "right" | "home" | "end" => {
+                let total = self.vault_switcher_query.encode_utf16().count();
+                let caret = if !selection.is_empty() && !event.keystroke.modifiers.shift {
+                    if key == "left" {
+                        selection.start
+                    } else {
+                        selection.end
+                    }
+                } else if key == "home" {
+                    0
+                } else if key == "end" {
+                    total
+                } else {
+                    let current = self.vault_switcher_caret_utf16();
+                    let byte =
+                        utf8_offset_for_utf16_in_str(&self.vault_switcher_query, current, false);
+                    if key == "left" {
+                        self.vault_switcher_query[..byte]
+                            .chars()
+                            .next_back()
+                            .map(|ch| current.saturating_sub(ch.len_utf16()))
+                            .unwrap_or(0)
+                    } else {
+                        self.vault_switcher_query[byte..]
+                            .chars()
+                            .next()
+                            .map(|ch| current.saturating_add(ch.len_utf16()).min(total))
+                            .unwrap_or(total)
+                    }
+                };
+                if event.keystroke.modifiers.shift {
+                    let anchor = if self.vault_switcher_input_selection_reversed {
+                        selection.end
+                    } else {
+                        selection.start
+                    };
+                    self.set_vault_switcher_selection(anchor, caret);
+                } else {
+                    self.set_vault_switcher_selection(caret, caret);
+                }
+                true
+            }
+            "enter" => true,
+            "a" | "c" | "v" | "x"
+                if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+                    && !event.keystroke.modifiers.alt =>
+            {
+                false
+            }
+            _ if !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt =>
+            {
                 false
             }
             _ => true,
@@ -9717,11 +10391,41 @@ impl WorkspaceWindow {
 
         self.search_worker.interrupt.interrupt();
         self.search.generation.0 = self.search.generation.0.wrapping_add(1);
+        let search_diagnostics = self.app.diagnostics || render_telemetry::enabled();
+        if search_diagnostics {
+            let vault_markdown_files = self
+                .vault
+                .tree
+                .nodes
+                .iter()
+                .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
+                .count();
+            tracing::debug!(
+                target: "inkvault::search",
+                generation = self.search.generation.0,
+                query = %self.search.query,
+                scope = ?scope,
+                forced_raw,
+                vault_markdown_files,
+                indexing = ?self.search.indexing,
+                "search UI dispatch"
+            );
+            eprintln!(
+                "[search-telemetry] dispatch generation={} query={:?} scope={:?} raw={} vault_markdown_files={} indexing={:?}",
+                self.search.generation.0,
+                self.search.query,
+                scope,
+                forced_raw,
+                vault_markdown_files,
+                self.search.indexing
+            );
+        }
         let request = SearchRequest {
             generation: self.search.generation,
             user_query: self.search.query.clone(),
             scope: scope.clone(),
             forced_raw,
+            diagnostics: search_diagnostics,
         };
         if self.search_worker.requests.try_send(request).is_ok() {
             self.search.last_dispatched_query = self.search.query.clone();
@@ -9738,7 +10442,32 @@ impl WorkspaceWindow {
                 generation,
                 hits,
                 interpretation,
+                indexed_documents,
             } if generation == self.search.generation => {
+                if self.app.diagnostics || render_telemetry::enabled() {
+                    let vault_markdown_files = self
+                        .vault
+                        .tree
+                        .nodes
+                        .iter()
+                        .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
+                        .count();
+                    tracing::debug!(
+                        target: "inkvault::search",
+                        generation = generation.0,
+                        hits = hits.len(),
+                        indexed_documents,
+                        vault_markdown_files,
+                        "search UI result"
+                    );
+                    eprintln!(
+                        "[search-telemetry] result generation={} hits={} indexed_documents={} vault_markdown_files={}",
+                        generation.0,
+                        hits.len(),
+                        indexed_documents,
+                        vault_markdown_files
+                    );
+                }
                 self.search.interpretation = Some(interpretation);
                 match self.search.mode {
                     SearchMode::Global => {
@@ -9927,12 +10656,23 @@ impl WorkspaceWindow {
         if self.spellcheck_requested == Some((document_id, revision)) {
             return false;
         }
+        let source = document.editor.source();
+        let source_bytes = source.len();
         let request = SpellcheckRequest {
             document_id,
             revision,
-            source: Arc::<str>::from(document.editor.source()),
+            source: Arc::<str>::from(source),
         };
         if self.spellcheck_worker.requests.try_send(request).is_ok() {
+            if self.app.diagnostics {
+                tracing::debug!(
+                    target: "inkvault::spellcheck",
+                    document_id = ?document_id,
+                    revision = revision.0,
+                    bytes = source_bytes,
+                    "system spellcheck request queued"
+                );
+            }
             self.spellcheck_requested = Some((document_id, revision));
             true
         } else {
@@ -9959,6 +10699,15 @@ impl WorkspaceWindow {
             self.spellcheck_revision = Some(result.revision);
             self.spellcheck_ranges = Arc::from([]);
             return true;
+        }
+        if self.app.diagnostics {
+            tracing::debug!(
+                target: "inkvault::spellcheck",
+                document_id = ?result.document_id,
+                revision = result.revision.0,
+                misspellings = result.ranges.len(),
+                "system spellcheck result applied"
+            );
         }
         self.spellcheck_last_error = None;
         self.spellcheck_document = Some(result.document_id);
@@ -10630,29 +11379,17 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn scroll_editor_to_progress(&mut self, progress: f32, cx: &mut Context<Self>) {
-        let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
-        let item_count = self.editor_list.item_count();
-        if viewport_height <= 0.5 || item_count == 0 {
-            return;
-        }
-        self.minimap_scroll_generation = self.minimap_scroll_generation.wrapping_add(1).max(1);
-        self.scroll_to_top_generation = self.scroll_to_top_generation.wrapping_add(1);
-        let target = self.editor_scrollbar_target_offset(progress, viewport_height, item_count);
-        self.editor_list.scroll_to(target);
-        let top = self.editor_list.logical_scroll_top();
-        self.editor.top_visible_line = top.item_ix;
-        self.editor.scrolled_from_top =
-            top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
-        cx.notify();
-    }
-
     fn scroll_editor_from_minimap_wheel(
         &mut self,
         event: &ScrollWheelEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.vault.active_document.is_none() || self.editor_is_historical_preview() {
+        if self.vault.active_document.is_none()
+            || self.editor_is_historical_preview()
+            || self
+                .minimap_pointer_gesture
+                .is_some_and(|gesture| gesture.dragging)
+        {
             return;
         }
         let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
@@ -10670,17 +11407,32 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    fn minimap_pointer_ratio(&self, pointer_y: f32) -> Option<f32> {
+        let bounds = self.minimap_interaction_bounds.borrow().as_ref().copied()?;
+        let height = f32::from(bounds.size.height);
+        (height > 1.0).then(|| ((pointer_y - f32::from(bounds.origin.y)) / height).clamp(0.0, 1.0))
+    }
+
+    fn minimap_interaction_height(&self) -> Option<f32> {
+        let bounds = self.minimap_interaction_bounds.borrow().as_ref().copied()?;
+        let height = f32::from(bounds.size.height);
+        (height > 1.0).then_some(height)
+    }
+
     fn begin_minimap_gesture(&mut self, pointer_y: f32, cx: &mut Context<Self>) {
         if !self.minimap_should_reserve() || self.editor_is_historical_preview() {
             return;
         }
-        let bounds = self.editor_list.viewport_bounds();
-        let origin_y = f32::from(bounds.origin.y);
-        let height = f32::from(bounds.size.height);
-        if height <= 1.0 {
+        let Some(local_ratio) = self.minimap_pointer_ratio(pointer_y) else {
             return;
-        }
-        let local_ratio = ((pointer_y - origin_y) / height).clamp(0.0, 1.0);
+        };
+        // A new pointer gesture owns editor scrolling immediately. Cancel any click animation or
+        // deferred edit-driven caret reveal before measuring the marker; otherwise an older async
+        // animation can move the list between mouse-down and the drag threshold and make the
+        // marker feel as if it jumps away from the pointer.
+        self.minimap_scroll_generation = self.minimap_scroll_generation.wrapping_add(1).max(1);
+        self.scroll_to_top_generation = self.scroll_to_top_generation.wrapping_add(1);
+        self.cancel_pending_caret_reveal();
         let (marker_start, marker_end) = self
             .editor
             .current_projection()
@@ -10693,14 +11445,22 @@ impl WorkspaceWindow {
                 })
             })
             .unwrap_or((0.0, 0.0));
-        let initial_scroll_progress = self
-            .scrollbar_metrics(ScrollbarKind::Editor)
-            .map_or(0.0, |(_, _, _, progress)| progress);
+        let pressed_on_marker = local_ratio >= marker_start && local_ratio <= marker_end;
+        if !pressed_on_marker {
+            // Track clicks are navigation, not latent drag gestures. Dispatch on mouse-down so a
+            // plain click cannot be lost when the pointer-up lands on an overlay/root fallback.
+            // Marker drags remain thresholded below, matching a normal scrollbar interaction.
+            self.minimap_pointer_gesture = None;
+            self.animate_editor_to_minimap_ratio(local_ratio, cx);
+            return;
+        }
+        let marker_height_fraction = (marker_end - marker_start).clamp(0.0, 1.0);
+        let grab_offset_fraction =
+            (local_ratio - marker_start).clamp(0.0, marker_height_fraction.max(0.0));
         self.minimap_pointer_gesture = Some(MinimapPointerGesture {
             press_y: pointer_y,
-            initial_scroll_progress,
-            marker_height_fraction: (marker_end - marker_start).clamp(0.0, 1.0),
-            pressed_on_marker: local_ratio >= marker_start && local_ratio <= marker_end,
+            marker_height_fraction,
+            grab_offset_fraction,
             dragging: false,
         });
         cx.notify();
@@ -10714,9 +11474,6 @@ impl WorkspaceWindow {
             self.finish_minimap_gesture(None, cx);
             return;
         }
-        if !gesture.pressed_on_marker {
-            return;
-        }
         let pointer_y = f32::from(event.position.y);
         let delta = pointer_y - gesture.press_y;
         if !gesture.dragging && delta.abs() < MINIMAP_DRAG_THRESHOLD_PX {
@@ -10728,10 +11485,18 @@ impl WorkspaceWindow {
             self.disable_read_aloud_follow_for_manual_scroll();
         }
         self.minimap_pointer_gesture = Some(gesture);
-        let height = f32::from(self.editor_list.viewport_bounds().size.height).max(1.0);
-        let travel = (height * (1.0 - gesture.marker_height_fraction)).max(1.0);
-        let target_progress = (gesture.initial_scroll_progress + delta / travel).clamp(0.0, 1.0);
-        self.scroll_editor_to_progress(target_progress, cx);
+        let Some(pointer_ratio) = self.minimap_pointer_ratio(pointer_y) else {
+            return;
+        };
+        // Dragging follows the minimap's own visual/source projection directly. The accelerated
+        // wheel path is deliberately not involved: the grab point remains under the pointer while
+        // the marker top is clamped to the overview track.
+        let max_marker_start = (1.0 - gesture.marker_height_fraction).max(0.0);
+        let target_marker_start =
+            (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, max_marker_start);
+        if let Some(source_line) = self.minimap_target_source_line(target_marker_start) {
+            self.scroll_editor_to_source_line(source_line, cx);
+        }
     }
 
     fn finish_minimap_gesture(&mut self, pointer_y: Option<f32>, cx: &mut Context<Self>) {
@@ -10743,17 +11508,11 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let Some(pointer_y) = pointer_y else {
-            cx.notify();
-            return;
-        };
-        let bounds = self.editor_list.viewport_bounds();
-        let height = f32::from(bounds.size.height);
-        if height <= 1.0 {
-            return;
-        }
-        let ratio = ((pointer_y - f32::from(bounds.origin.y)) / height).clamp(0.0, 1.0);
-        self.animate_editor_to_minimap_ratio(ratio, cx);
+        // A stationary press on the viewport marker is intentionally a no-op. Track clicks are
+        // already dispatched on mouse-down in `begin_minimap_gesture`, so mouse-up never starts a
+        // second animation that can race the drag lifecycle.
+        let _ = pointer_y;
+        cx.notify();
     }
 
     fn editor_is_historical_preview(&self) -> bool {
@@ -12791,6 +13550,14 @@ impl WorkspaceWindow {
         self.context_menu = None;
         self.settings_open = false;
         self.vault_switcher_open = !self.vault_switcher_open;
+        self.vault_switcher_input_focused = self.vault_switcher_open;
+        self.vault_switcher_input_marked_range_utf16 = None;
+        if self.vault_switcher_open {
+            self.vault_switcher_query.clear();
+            self.vault_switcher_input_selection_utf16 = 0..0;
+            self.vault_switcher_input_selection_reversed = false;
+            self.reset_caret_blink();
+        }
         cx.notify();
     }
 
@@ -12805,6 +13572,7 @@ impl WorkspaceWindow {
 
     fn open_vault_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.vault_switcher_open = false;
+        self.vault_switcher_input_focused = false;
         let settings = self.app.settings.clone();
         let diagnostics = self.app.diagnostics;
         let target_workspace = window.window_handle();
@@ -13633,6 +14401,55 @@ impl WorkspaceWindow {
         true
     }
 
+    fn vault_switcher_selected_text(&self) -> Option<String> {
+        let range =
+            self.normalized_vault_switcher_utf16_range(&self.vault_switcher_input_selection_utf16)?;
+        if range.is_empty() {
+            return None;
+        }
+        let start = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.start, false);
+        let end = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.end, true);
+        self.vault_switcher_query.get(start..end).map(str::to_owned)
+    }
+
+    fn copy_vault_switcher_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.vault_switcher_selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn cut_vault_switcher_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.vault_switcher_selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.replace_vault_switcher_text(
+            Some(self.vault_switcher_input_selection_utf16.clone()),
+            "",
+            None,
+        )
+    }
+
+    fn paste_vault_switcher_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        self.replace_vault_switcher_text(None, &text, None)
+    }
+
+    fn select_all_vault_switcher(&mut self) -> bool {
+        let end = self.vault_switcher_query.encode_utf16().count();
+        self.vault_switcher_input_selection_utf16 = 0..end;
+        self.vault_switcher_input_selection_reversed = false;
+        self.vault_switcher_input_marked_range_utf16 = None;
+        true
+    }
+
     fn search_input_selected_text(&self) -> Option<String> {
         let range = self.normalized_search_input_utf16_range(&self.search.input_selection_utf16)?;
         if range.is_empty() {
@@ -13684,23 +14501,25 @@ impl WorkspaceWindow {
         let Some(plain_text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return false;
         };
+        if plain_text.is_empty() {
+            return false;
+        }
         let text =
             crate::rich_clipboard::markdown_from_rich_clipboard(&plain_text).unwrap_or(plain_text);
         let Some(id) = self.vault.active_document else {
             return false;
         };
-        let Some(document) = self.vault.documents.get_mut(&id) else {
-            return false;
-        };
-        if document.editor.insert(&text).is_err() {
+        let edited = self.vault.documents.get_mut(&id).is_some_and(|document| {
+            if document.editor.insert(&text).is_err() {
+                return false;
+            }
+            document.mark_edited();
+            true
+        });
+        if !edited {
             return false;
         }
-        document.mark_edited();
-        self.vertical_caret_column = None;
-        self.vertical_caret_x = None;
-        self.editor.dirty_since.insert(id, Instant::now());
-        self.editor.invalidate_projection();
-        self.sync_reveal_to_active_cursor();
+        self.platform_edit_applied(id, cx);
         true
     }
 
@@ -13724,6 +14543,8 @@ impl WorkspaceWindow {
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let changed = if self.rename_edit.is_some() {
             self.copy_rename_selection(cx)
+        } else if self.vault_switcher_accepts_platform_input() {
+            self.copy_vault_switcher_selection(cx)
         } else if self.search_accepts_platform_input() {
             self.copy_search_input_selection(cx)
         } else {
@@ -13736,6 +14557,8 @@ impl WorkspaceWindow {
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
         let changed = if self.rename_edit.is_some() {
             self.cut_rename_selection(cx)
+        } else if self.vault_switcher_accepts_platform_input() {
+            self.cut_vault_switcher_selection(cx)
         } else if self.search_accepts_platform_input() {
             self.cut_search_input_selection(cx)
         } else {
@@ -13748,6 +14571,8 @@ impl WorkspaceWindow {
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
         let changed = if self.rename_edit.is_some() {
             self.paste_rename_clipboard(cx)
+        } else if self.vault_switcher_accepts_platform_input() {
+            self.paste_vault_switcher_clipboard(cx)
         } else if self.search_accepts_platform_input() {
             self.paste_search_input_clipboard(cx)
         } else {
@@ -13760,6 +14585,8 @@ impl WorkspaceWindow {
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         let changed = if self.rename_edit.is_some() {
             self.select_all_rename()
+        } else if self.vault_switcher_accepts_platform_input() {
+            self.select_all_vault_switcher()
         } else if self.search_accepts_platform_input() {
             self.select_all_search_input()
         } else {
@@ -13937,12 +14764,16 @@ impl WorkspaceWindow {
                     };
                     match (root.relative_utf8(&path), full_reconcile(&root, &baseline)) {
                         (Ok(relative_path), Ok((tree, deltas))) => {
-                            let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                            // Register managed-mirror metadata before reconciliation. The
+                            // reconciliation handler immediately schedules search indexing and
+                            // needs the display-name map to already contain this newly-created
+                            // entry; the old ordering silently skipped the file from the index.
                             if let Some(entry) = created_external_entry {
                                 let _ = tx.send_blocking(AppEvent::ExternalWorkspaceEntryCreated {
                                     entry,
                                 });
                             }
+                            let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
                             let _ = tx.send_blocking(AppEvent::ItemCreated {
                                 relative_path,
                                 open_note: !folder,
@@ -14103,6 +14934,7 @@ impl WorkspaceWindow {
     fn sync_session_model(&mut self) {
         self.vault.session.schema = 1;
         self.vault.sync_session_navigation();
+        self.capture_sidebar_view_state_model();
         let mut expanded = self
             .vault
             .expanded
@@ -14356,40 +15188,70 @@ impl WorkspaceWindow {
         self.flat_list_ids = next_ids;
     }
 
+    fn expand_tree_ancestors_for_file(&mut self, file_id: FileId) -> bool {
+        let mut parent = self.vault.tree.node(file_id).and_then(|node| node.parent);
+        let mut changed = false;
+        while let Some(parent_id) = parent {
+            let Some((is_folder, relative_path, next_parent)) =
+                self.vault.tree.node(parent_id).map(|node| {
+                    (
+                        matches!(&node.kind, VaultNodeKind::Folder),
+                        node.relative_path.0.to_string(),
+                        node.parent,
+                    )
+                })
+            else {
+                break;
+            };
+            if is_folder && self.vault.expanded.insert(relative_path) {
+                changed = true;
+            }
+            parent = next_parent;
+        }
+        if changed {
+            self.tree_expanded_epoch = self.tree_expanded_epoch.wrapping_add(1);
+            self.mark_session_dirty();
+        }
+        changed
+    }
+
     fn request_sidebar_reveal_for_active_file(&mut self) {
         let Some(file_id) = self.vault.active_file() else {
             self.pending_sidebar_reveal = None;
+            self.pending_sidebar_reveal_center = false;
             return;
         };
         if !self.vault.session.sidebar_follow_active_file {
             return;
         }
         if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
-            let mut parent = self.vault.tree.node(file_id).and_then(|node| node.parent);
-            let mut changed = false;
-            while let Some(parent_id) = parent {
-                let Some((is_folder, relative_path, next_parent)) =
-                    self.vault.tree.node(parent_id).map(|node| {
-                        (
-                            matches!(&node.kind, VaultNodeKind::Folder),
-                            node.relative_path.0.to_string(),
-                            node.parent,
-                        )
-                    })
-                else {
-                    break;
-                };
-                if is_folder && self.vault.expanded.insert(relative_path) {
-                    changed = true;
-                }
-                parent = next_parent;
-            }
-            if changed {
-                self.tree_expanded_epoch = self.tree_expanded_epoch.wrapping_add(1);
-                self.mark_session_dirty();
-            }
+            self.expand_tree_ancestors_for_file(file_id);
         }
         self.pending_sidebar_reveal = Some(file_id);
+        self.pending_sidebar_reveal_center = false;
+    }
+
+    fn toggle_sidebar_follow_active(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.vault.session.sidebar_follow_active_file;
+        self.vault.session.sidebar_follow_active_file = enabled;
+        if enabled {
+            if let Some(file_id) = self.vault.active_file() {
+                if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
+                    self.expand_tree_ancestors_for_file(file_id);
+                }
+                self.pending_sidebar_reveal = Some(file_id);
+                self.pending_sidebar_reveal_center = true;
+                self.show_notice("Follow active file enabled");
+            } else {
+                self.show_notice("Follow active file enabled · no active file");
+            }
+        } else {
+            self.pending_sidebar_reveal = None;
+            self.pending_sidebar_reveal_center = false;
+            self.show_notice("Follow active file disabled");
+        }
+        self.mark_session_dirty();
+        cx.notify();
     }
 
     fn reveal_pending_tree_file(&mut self, rows: &[VisibleTreeRow]) {
@@ -14400,8 +15262,17 @@ impl WorkspaceWindow {
             return;
         };
         if let Some(index) = rows.iter().position(|row| row.node.id == file_id) {
-            self.tree_list.scroll_to_reveal_item(index);
+            if self.pending_sidebar_reveal_center {
+                center_fixed_row_list_item(
+                    &self.tree_list,
+                    index,
+                    TREE_ROW_HEIGHT * self.app.settings.ui_zoom,
+                );
+            } else {
+                self.tree_list.scroll_to_reveal_item(index);
+            }
             self.pending_sidebar_reveal = None;
+            self.pending_sidebar_reveal_center = false;
         }
     }
 
@@ -14413,9 +15284,95 @@ impl WorkspaceWindow {
             return;
         };
         if let Some(index) = rows.iter().position(|row| row.id == file_id) {
-            self.flat_list.scroll_to_reveal_item(index);
+            if self.pending_sidebar_reveal_center {
+                center_fixed_row_list_item(
+                    &self.flat_list,
+                    index,
+                    TREE_ROW_HEIGHT * self.app.settings.ui_zoom,
+                );
+            } else {
+                self.flat_list.scroll_to_reveal_item(index);
+            }
             self.pending_sidebar_reveal = None;
+            self.pending_sidebar_reveal_center = false;
         }
+    }
+
+    fn restore_pending_tree_scroll(&mut self, rows: &[VisibleTreeRow]) {
+        let Some(path) = self.pending_tree_scroll_restore.take() else {
+            return;
+        };
+        if let Some(index) = rows.iter().position(|row| row.node.relative_path == path) {
+            self.tree_list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.0),
+            });
+        }
+    }
+
+    fn restore_pending_flat_scroll(&mut self, rows: &[VaultNode]) {
+        let Some(path) = self.pending_flat_scroll_restore.take() else {
+            return;
+        };
+        if let Some(index) = rows.iter().position(|row| row.relative_path == path) {
+            self.flat_list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: px(0.0),
+            });
+        }
+    }
+
+    fn capture_sidebar_view_state_model(&mut self) -> bool {
+        let mut changed = false;
+        if self.pending_tree_scroll_restore.is_none() && !self.tree_list_ids.is_empty() {
+            let index = self
+                .tree_list
+                .logical_scroll_top()
+                .item_ix
+                .min(self.tree_list_ids.len().saturating_sub(1));
+            if let Some(path) = self
+                .tree_list_ids
+                .get(index)
+                .and_then(|id| self.vault.tree.node(*id))
+                .map(|node| node.relative_path.clone())
+                && self.vault.session.sidebar_tree_top_path.as_ref() != Some(&path)
+            {
+                self.vault.session.sidebar_tree_top_path = Some(path);
+                changed = true;
+            }
+        }
+        if self.pending_flat_scroll_restore.is_none() && !self.flat_list_ids.is_empty() {
+            let index = self
+                .flat_list
+                .logical_scroll_top()
+                .item_ix
+                .min(self.flat_list_ids.len().saturating_sub(1));
+            if let Some(path) = self
+                .flat_list_ids
+                .get(index)
+                .and_then(|id| self.vault.tree.node(*id))
+                .map(|node| node.relative_path.clone())
+                && self.vault.session.sidebar_flat_top_path.as_ref() != Some(&path)
+            {
+                self.vault.session.sidebar_flat_top_path = Some(path);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn capture_sidebar_view_state_if_changed(&mut self) -> bool {
+        if self
+            .last_sidebar_view_state_capture
+            .is_some_and(|last| last.elapsed() < SIDEBAR_VIEW_STATE_CAPTURE_INTERVAL)
+        {
+            return false;
+        }
+        self.last_sidebar_view_state_capture = Some(Instant::now());
+        if self.capture_sidebar_view_state_model() {
+            self.schedule_session_write();
+        }
+        false
     }
 
     fn document_id_for_relative_path(&self, relative: &VaultRelativePath) -> Option<DocumentId> {
@@ -14748,6 +15705,7 @@ impl WorkspaceWindow {
         if self.tree_list.item_count() != rows.len() {
             self.sync_tree_list_rows(&rows);
         }
+        self.restore_pending_tree_scroll(&rows);
         self.reveal_pending_tree_file(&rows);
 
         let weak = cx.weak_entity();
@@ -14855,7 +15813,6 @@ impl WorkspaceWindow {
             let external_status = external_entry.map(|(status, _)| *status);
 
             let disclosure = if is_folder {
-                let disclosure_weak = weak.clone();
                 div()
                     .id(SharedString::from(format!("tree-disclosure-{}", id.0)))
                     .size(rems(18.0 / 16.0))
@@ -14875,14 +15832,6 @@ impl WorkspaceWindow {
                         14.0,
                         TEXT_MUTED,
                     ))
-                    .on_click(move |_, _, app| {
-                        app.stop_propagation();
-                        let _ = disclosure_weak.update(app, |this, cx| {
-                            this.vault.selected_node = Some(id);
-                            this.toggle_tree_folder(id);
-                            cx.notify();
-                        });
-                    })
             } else {
                 div()
                     .size(rems(18.0 / 16.0))
@@ -15238,6 +16187,7 @@ impl WorkspaceWindow {
         )
         .into();
         self.sync_flat_list_rows(&rows);
+        self.restore_pending_flat_scroll(&rows);
         self.reveal_pending_flat_file(&rows);
 
         let weak = cx.weak_entity();
@@ -15929,6 +16879,7 @@ impl WorkspaceWindow {
                                 },
                             )
                             .child(self.tree_sort_button(cx))
+                            .child(self.sidebar_follow_button(cx))
                             .when(
                                 self.sidebar_panel_mode == SidebarPanelMode::Tree,
                                 |toolbar| toolbar.child(self.collapse_tree_button(cx)),
@@ -15967,11 +16918,7 @@ impl WorkspaceWindow {
                                     .whitespace_nowrap()
                                     .child(vault_name),
                             )
-                            .child(
-                                div()
-                                    .text_size(ui_text_px(&self.app.settings, 12.0))
-                                    .child("⌃"),
-                            ),
+                            .child(icons::icon(icons::TRIANGLE_RIGHT, 11.0, ICON_MUTED)),
                     )
                     .child(
                         div()
@@ -16027,6 +16974,36 @@ impl WorkspaceWindow {
                 )
         };
         div().h_full().flex().child(rail).child(content)
+    }
+
+    fn sidebar_follow_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let enabled = self.vault.session.sidebar_follow_active_file;
+        let tooltip = if enabled {
+            "Stop following active file"
+        } else {
+            "Follow and center active file"
+        };
+        div()
+            .id("sidebar-follow-active")
+            .size(rems(26.0 / 16.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tooltip),
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar_follow_active(cx)))
+            .child(icons::icon(
+                icons::FOCUS_EXPAND,
+                15.0,
+                if enabled { ACCENT } else { ICON_MUTED },
+            ))
     }
 
     fn tree_sort_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -18383,6 +19360,15 @@ impl WorkspaceWindow {
         render_telemetry::set(Counter::EditorSourceBytes, source.len() as u64);
         render_telemetry::set(Counter::EditorProjectionBlocks, map.blocks.len() as u64);
         self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
+        if self.editor.pending_caret_reveal_source_line.is_some()
+            && !(self.editor.pending_caret_reveal_document == Some(document_id)
+                && self.editor.pending_caret_reveal_revision == Some(revision)
+                && self.editor.pending_caret_reveal_cursor == caret)
+        {
+            // The reveal belongs to an older edit/cursor position. Never let stale virtual-list
+            // geometry reclaim scroll ownership after navigation or another edit.
+            self.cancel_pending_caret_reveal();
+        }
         if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
             let item_count = self.editor_list.item_count();
             if item_count == 0 {
@@ -18414,36 +19400,23 @@ impl WorkspaceWindow {
                 self.editor.top_visible_line = line;
                 self.editor.scrolled_from_top = line > 0;
             }
-        } else if let Some(source_line) = self.editor.pending_caret_reveal_source_line.take() {
-            let item_count = self.editor_list.item_count();
-            if item_count > 0 {
-                let item_ix = map
-                    .block_index_for_source_line(source_line)
-                    .unwrap_or(0)
-                    .min(item_count - 1);
-                // The virtual list measures with the row heights it already knows, and the block
-                // created by this very edit is still unmeasured, so this pass only bottom-aligns the
-                // *previous* row. The shaped-cache pass below finishes the reveal once the new block
-                // has been laid out.
-                self.editor_list.scroll_to_reveal_item(item_ix);
-                let top = self.editor_list.logical_scroll_top();
-                self.editor.top_visible_line = top.item_ix;
-                self.editor.scrolled_from_top =
-                    top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
-            }
         }
 
+        // Edit-driven caret reveal is intentionally precise-only. The old coarse
+        // `scroll_to_reveal_item` pass ran against previous-frame row measurements and could pull
+        // the inline filename/title back into view on the first typed character after navigation.
+        // `reveal_active_caret` below either uses current shaped geometry or nudges one estimated
+        // row to materialize a newly-created tail row, then finishes on the following frame.
         if self.editor.pending_caret_reveal_precise > 0 {
             if self.ensure_active_caret_visible_after_edit() {
-                self.editor.pending_caret_reveal_precise = 0;
-                self.editor.pending_caret_reveal_center_when_low = false;
+                self.cancel_pending_caret_reveal();
             } else {
                 self.editor.pending_caret_reveal_precise -= 1;
                 if self.editor.pending_caret_reveal_precise > 0 {
                     // Guarantee the follow-up frame in which the new block has been laid out.
                     cx.notify();
                 } else {
-                    self.editor.pending_caret_reveal_center_when_low = false;
+                    self.cancel_pending_caret_reveal();
                 }
             }
         }
@@ -19894,6 +20867,7 @@ impl WorkspaceWindow {
 
     fn render_vault_switcher(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         if !self.vault_switcher_open {
+            *self.vault_switcher_input_bounds.borrow_mut() = None;
             return div().id("vault-switcher-empty");
         }
         let current = self.vault.root.native.clone();
@@ -19902,53 +20876,66 @@ impl WorkspaceWindow {
             .settings
             .sidebar_width
             .clamp(240.0, SIDEBAR_MAX_WIDTH);
-        let mut entries = div().flex().flex_col().gap_1();
-        if let Ok(path) = external_workspace_root() {
+        let query_folded = self.vault_switcher_query.trim().to_lowercase();
+        let system_temporary = external_workspace_root().ok();
+        let mut paths = Vec::<std::path::PathBuf>::new();
+        if !self
+            .app
+            .settings
+            .recent_vaults
+            .iter()
+            .any(|path| path == &current)
+        {
+            paths.push(current.clone());
+        }
+        for path in self.app.settings.recent_vaults.iter().cloned() {
+            if !paths.iter().any(|known| known == &path) {
+                paths.push(path);
+            }
+        }
+        if let Some(path) = system_temporary.as_ref()
+            && !paths.iter().any(|known| known == path)
+        {
+            paths.push(path.clone());
+        }
+
+        let mut entries = div().flex().flex_col();
+        let mut visible_count = 0usize;
+        for (index, path) in paths.into_iter().enumerate() {
+            let is_system_temporary = system_temporary.as_ref().is_some_and(|root| root == &path);
+            let name = if is_system_temporary {
+                "Temporary files".to_owned()
+            } else {
+                path.file_name()
+                    .and_then(|value| value.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Vault")
+                    .to_owned()
+            };
+            if !query_folded.is_empty() && !name.to_lowercase().contains(&query_folded) {
+                continue;
+            }
+            visible_count += 1;
             let active = path == current;
-            let path_text = path.to_string_lossy().to_string();
             let mut row = div()
-                .id("vault-switcher-system-temporary")
+                .id(if is_system_temporary {
+                    SharedString::from("vault-switcher-system-temporary")
+                } else {
+                    SharedString::from(format!("vault-switcher-item-{index}"))
+                })
                 .w_full()
-                .px_3()
-                .py_2()
+                .h(rems(27.0 / 16.0))
+                .px_2()
                 .rounded_sm()
                 .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
+                .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
                 .flex()
                 .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(rems(1.0))
-                        .flex_none()
-                        .text_size(ui_text_px(&self.app.settings, 11.0))
-                        .text_color(TEXT_MUTED)
-                        .child(if active { "✓" } else { "" }),
-                )
-                .child(
-                    div()
-                        .min_w(rems(0.0 / 16.0))
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(ui_text_px(&self.app.settings, 12.5))
-                                .text_color(if active { TEXT } else { TEXT_CHROME })
-                                .child("Temporary files"),
-                        )
-                        .child(
-                            div()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(ui_text_px(&self.app.settings, 9.5))
-                                .text_color(TEXT_MUTED)
-                                .child(path_text),
-                        ),
-                );
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(ui_text_px(&self.app.settings, 10.75))
+                .text_color(if active { ACCENT } else { TEXT_CHROME })
+                .child(name);
             if !active {
                 row = row.on_click(cx.listener(move |this, _, window, cx| {
                     this.open_known_vault(path.clone(), window, cx)
@@ -19956,90 +20943,49 @@ impl WorkspaceWindow {
             }
             entries = entries.child(row);
         }
-        for (index, path) in self.app.settings.recent_vaults.iter().cloned().enumerate() {
-            let name = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or("Vault")
-                .to_owned();
-            let path_text = path.to_string_lossy().to_string();
-            let active = path == current;
-            let mut row = div()
-                .id(SharedString::from(format!("vault-switcher-item-{index}")))
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(rems(1.0))
-                        .flex_none()
-                        .text_size(ui_text_px(&self.app.settings, 11.0))
-                        .text_color(TEXT_MUTED)
-                        .child(if active { "✓" } else { "" }),
-                )
-                .child(
-                    div()
-                        .min_w(rems(0.0 / 16.0))
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(rems(0.0 / 16.0))
-                                .overflow_hidden()
-                                .text_size(ui_text_px(&self.app.settings, 12.5))
-                                .text_color(if active { TEXT } else { TEXT_CHROME })
-                                .whitespace_nowrap()
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w(rems(0.0 / 16.0))
-                                .overflow_hidden()
-                                .text_size(ui_text_px(&self.app.settings, 9.5))
-                                .text_color(TEXT_MUTED)
-                                .whitespace_nowrap()
-                                .child(path_text),
-                        ),
-                );
-            if !active {
-                row = row.on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_known_vault(path.clone(), window, cx)
-                }));
-            }
-            entries = entries.child(row);
-        }
-        if self.app.settings.recent_vaults.is_empty() {
+        if visible_count == 0 {
             entries = entries.child(
                 div()
-                    .px_3()
-                    .py_3()
-                    .text_size(ui_text_px(&self.app.settings, 11.0))
+                    .h(rems(28.0 / 16.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_size(ui_text_px(&self.app.settings, 10.5))
                     .text_color(TEXT_MUTED)
-                    .child("No regular recent vaults yet"),
+                    .child("No matching vaults"),
             );
         }
+
+        let query = self.vault_switcher_query.clone();
+        let caret_utf16 = self.vault_switcher_caret_utf16();
+        let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
+        let before = query[..caret_byte].to_owned();
+        let after = if query.is_empty() {
+            "Search vaults…".to_owned()
+        } else {
+            query[caret_byte..].to_owned()
+        };
+        let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
+        let caret = if self.vault_switcher_input_focused && self.caret_visible {
+            "▏"
+        } else {
+            ""
+        };
+        let input_bounds = self.vault_switcher_input_bounds.clone();
+        let input_entity = cx.entity();
+        let input_focus = self.focus_handle.clone();
 
         div()
             .id("vault-switcher")
             .absolute()
             .left(rems((RAIL_WIDTH + 6.0) / 16.0))
             .bottom(rems(if self.app.settings.show_status_bar {
-                64.0 / 16.0
+                46.0 / 16.0
             } else {
-                40.0 / 16.0
+                22.0 / 16.0
             }))
             .w(rems(width / 16.0))
-            .max_h(rems(430.0 / 16.0))
+            .max_h(rems(360.0 / 16.0))
             .p_1()
             .rounded_lg()
             .bg(BG_TAB)
@@ -20050,44 +20996,106 @@ impl WorkspaceWindow {
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if this.vault_switcher_open {
                     this.vault_switcher_open = false;
+                    this.vault_switcher_input_focused = false;
+                    *this.vault_switcher_input_bounds.borrow_mut() = None;
                     cx.notify();
                 }
             }))
             .child(
                 div()
-                    .px_3()
-                    .pt_2()
-                    .pb_1()
-                    .text_size(ui_text_px(&self.app.settings, 10.0))
-                    .text_color(TEXT_MUTED)
-                    .child("VAULTS"),
-            )
-            .child(
-                div()
                     .id("vault-switcher-scroll")
-                    .max_h(rems(320.0 / 16.0))
+                    .max_h(rems(230.0 / 16.0))
                     .overflow_y_scroll()
                     .child(entries),
             )
-            .child(div().my_1().h(rems(1.0 / 16.0)).bg(BORDER))
+            .child(div().my_1().h(px(1.0)).bg(BORDER))
             .child(
                 div()
-                    .id("vault-manager-open")
-                    .h(rems(34.0 / 16.0))
-                    .px_3()
+                    .id("vault-switcher-open-local")
+                    .h(rems(27.0 / 16.0))
+                    .px_2()
                     .rounded_sm()
                     .cursor_pointer()
                     .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                    .text_size(ui_text_px(&self.app.settings, 10.75))
+                    .text_color(TEXT_CHROME)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.vault_switcher_open = false;
+                        this.vault_switcher_input_focused = false;
+                        this.begin_open_vault(window, cx);
+                    }))
+                    .child("Открыть локальную папку"),
+            )
+            .child(
+                div()
+                    .id("vault-manager-open")
+                    .h(rems(27.0 / 16.0))
+                    .px_2()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                    .flex()
+                    .items_center()
+                    .text_size(ui_text_px(&self.app.settings, 10.75))
                     .text_color(TEXT_CHROME)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_vault_manager(window, cx)),
                     )
-                    .child(icons::icon(icons::FOLDER, 15.0, ICON_MUTED))
-                    .child("Управление хранилищем…"),
+                    .child("Управление Хранилищем"),
+            )
+            .child(
+                div()
+                    .id("vault-switcher-search")
+                    .relative()
+                    .h(rems(29.0 / 16.0))
+                    .mt_1()
+                    .px_2()
+                    .rounded_sm()
+                    .bg(BG_SIDEBAR)
+                    .border_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .cursor(CursorStyle::IBeam)
+                    .text_size(ui_text_px(&self.app.settings, 10.75))
+                    .text_color(input_color)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.vault_switcher_input_focused = true;
+                            let end = this.vault_switcher_query.encode_utf16().count();
+                            this.set_vault_switcher_selection(end, end);
+                            this.reset_caret_blink();
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }),
+                    )
+                    .child(before)
+                    .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+                    .child(after)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                *input_bounds.borrow_mut() = Some(bounds);
+                            },
+                            move |bounds, _, window, app| {
+                                window.handle_input(
+                                    &input_focus,
+                                    ElementInputHandler::new(bounds, input_entity.clone()),
+                                    app,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .top(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(0.0)),
+                    ),
             )
     }
 
@@ -20860,8 +21868,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Spell check",
-                                "Use macOS system spelling dictionaries and mark misspelled words with a red wavy underline.",
+                                "System spell checking",
+                                "Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline.",
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -21944,25 +22952,7 @@ impl WorkspaceWindow {
                                 this.set_sidebar_sort(view, TreeSortMode::Manual);
                                 cx.notify();
                             })),
-                    )
-                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
-                let follow = self.vault.session.sidebar_follow_active_file;
-                panel = panel.child(
-                    item_base("context-sort-follow-active")
-                        .child(if follow {
-                            "✓ Follow active file"
-                        } else {
-                            "  Follow active file"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.vault.session.sidebar_follow_active_file =
-                                !this.vault.session.sidebar_follow_active_file;
-                            this.context_menu = None;
-                            this.request_sidebar_reveal_for_active_file();
-                            this.mark_session_dirty();
-                            cx.notify();
-                        })),
-                );
+                    );
             }
             ContextMenuTarget::Tree(file_id) => {
                 let create_parent = self.context_create_parent(file_id);
@@ -22484,6 +23474,14 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if self.vault_switcher_accepts_platform_input() {
+            let range = self.normalized_vault_switcher_utf16_range(&range_utf16)?;
+            adjusted_range.replace(range.clone());
+            let start =
+                utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.start, false);
+            let end = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.end, true);
+            return self.vault_switcher_query.get(start..end).map(str::to_owned);
+        }
         if self.search_accepts_platform_input() {
             let range = self.normalized_search_input_utf16_range(&range_utf16)?;
             adjusted_range.replace(range.clone());
@@ -22508,6 +23506,15 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.vault_switcher_accepts_platform_input() {
+            let range = self.normalized_vault_switcher_utf16_range(
+                &self.vault_switcher_input_selection_utf16,
+            )?;
+            return Some(UTF16Selection {
+                range,
+                reversed: self.vault_switcher_input_selection_reversed,
+            });
+        }
         if self.search_accepts_platform_input() {
             let range =
                 self.normalized_search_input_utf16_range(&self.search.input_selection_utf16)?;
@@ -22544,6 +23551,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.vault_switcher_accepts_platform_input() {
+            return self
+                .vault_switcher_input_marked_range_utf16
+                .as_ref()
+                .and_then(|range| self.normalized_vault_switcher_utf16_range(range));
+        }
         if self.search_accepts_platform_input() {
             return self
                 .search
@@ -22560,6 +23573,11 @@ impl EntityInputHandler for WorkspaceWindow {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_switcher_accepts_platform_input() {
+            self.vault_switcher_input_marked_range_utf16 = None;
+            cx.notify();
+            return;
+        }
         if self.search_accepts_platform_input() {
             self.search.input_marked_range_utf16 = None;
             cx.notify();
@@ -22576,6 +23594,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.vault_switcher_accepts_platform_input() {
+            if self.replace_vault_switcher_text(range_utf16, new_text, None) {
+                cx.notify();
+            }
+            return;
+        }
         if self.search_accepts_platform_input() {
             if self.replace_search_input_text(range_utf16, new_text, None) {
                 cx.notify();
@@ -22590,22 +23614,17 @@ impl EntityInputHandler for WorkspaceWindow {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
+        let composing = self.ime_document == Some(document_id) && self.ime_marked_range.is_some();
         let range = {
             let Some(document) = self.vault.documents.get(&document_id) else {
                 return;
             };
-            range_utf16
-                .as_ref()
-                .and_then(|range| editor_source_range_from_utf16(&document.editor, range))
-                .or_else(|| {
-                    (self.ime_document == Some(document_id))
-                        .then(|| self.ime_marked_range.clone())
-                        .flatten()
-                        .map(|range| range.start.0..range.end.0)
-                })
-                .unwrap_or_else(|| editor_current_selection_range(&document.editor))
+            editor_platform_replacement_range(
+                &document.editor,
+                range_utf16.as_ref(),
+                composing.then(|| self.ime_marked_range.clone()).flatten(),
+            )
         };
-        let composing = self.ime_document == Some(document_id) && self.ime_marked_range.is_some();
         let edited = self
             .vault
             .documents
@@ -22640,6 +23659,16 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.vault_switcher_accepts_platform_input() {
+            let marked_selection = new_selected_range_utf16.or_else(|| {
+                let end = new_text.encode_utf16().count();
+                Some(end..end)
+            });
+            if self.replace_vault_switcher_text(range_utf16, new_text, marked_selection) {
+                cx.notify();
+            }
+            return;
+        }
         if self.search_accepts_platform_input() {
             let marked_selection = new_selected_range_utf16.or_else(|| {
                 let end = new_text.encode_utf16().count();
@@ -22658,20 +23687,16 @@ impl EntityInputHandler for WorkspaceWindow {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
+        let composing = self.ime_document == Some(document_id) && self.ime_marked_range.is_some();
         let range = {
             let Some(document) = self.vault.documents.get(&document_id) else {
                 return;
             };
-            range_utf16
-                .as_ref()
-                .and_then(|range| editor_source_range_from_utf16(&document.editor, range))
-                .or_else(|| {
-                    (self.ime_document == Some(document_id))
-                        .then(|| self.ime_marked_range.clone())
-                        .flatten()
-                        .map(|range| range.start.0..range.end.0)
-                })
-                .unwrap_or_else(|| editor_current_selection_range(&document.editor))
+            editor_platform_replacement_range(
+                &document.editor,
+                range_utf16.as_ref(),
+                composing.then(|| self.ime_marked_range.clone()).flatten(),
+            )
         };
 
         let marked_range = {
@@ -22713,6 +23738,29 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.vault_switcher_accepts_platform_input() {
+            let range = self.normalized_vault_switcher_utf16_range(&range_utf16)?;
+            let byte = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.start, false);
+            let prefix = &self.vault_switcher_query[..byte];
+            let ui_font = font(self.app.settings.ui_font_family.clone());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            let font_size = ui_text_px(&self.app.settings, 11.0);
+            let prefix_width = prefix.chars().fold(0.0_f32, |width, ch| {
+                width
+                    + window
+                        .text_system()
+                        .advance(font_id, font_size, ch)
+                        .map(|advance| f32::from(advance.width))
+                        .unwrap_or(f32::from(font_size) * 0.5)
+            });
+            return Some(Bounds::new(
+                Point::new(
+                    px(f32::from(element_bounds.origin.x) + prefix_width),
+                    element_bounds.origin.y,
+                ),
+                size(px(1.0), element_bounds.size.height),
+            ));
+        }
         if self.search_accepts_platform_input() {
             let range = self.normalized_search_input_utf16_range(&range_utf16)?;
             let byte = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
@@ -22746,12 +23794,8 @@ impl EntityInputHandler for WorkspaceWindow {
         let layouts = self.editor_block_layouts.borrow();
         let layout = editor_block_layout_for_line(&layouts, line_index)?.clone();
         let visible = editor_block::source_to_visible_byte(layout.block(), source)?;
-        if visible < layout.visible_offset {
-            return None;
-        }
-        let local = visible
-            .saturating_sub(layout.visible_offset)
-            .min(layout.layout.len());
+        let local =
+            editor_body_layout_local_byte(visible, layout.visible_offset, layout.layout.len());
         let position = layout.layout.position_for_index(local)?;
         Some(Bounds::new(
             position,
@@ -22765,6 +23809,30 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.vault_switcher_accepts_platform_input() {
+            let Some(bounds) = self.vault_switcher_input_bounds.borrow().as_ref().cloned() else {
+                return Some(self.vault_switcher_caret_utf16());
+            };
+            let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
+            let ui_font = font(self.app.settings.ui_font_family.clone());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            let font_size = ui_text_px(&self.app.settings, 11.0);
+            let mut width = 0.0_f32;
+            let mut utf16 = 0usize;
+            for ch in self.vault_switcher_query.chars() {
+                let advance = window
+                    .text_system()
+                    .advance(font_id, font_size, ch)
+                    .map(|advance| f32::from(advance.width))
+                    .unwrap_or(f32::from(font_size) * 0.5);
+                if x < width + advance * 0.5 {
+                    return Some(utf16);
+                }
+                width += advance;
+                utf16 = utf16.saturating_add(ch.len_utf16());
+            }
+            return Some(utf16);
+        }
         if self.search_accepts_platform_input() {
             return Some(self.search_input_utf16_for_point(point, window));
         }
@@ -23592,6 +24660,21 @@ impl Render for EditorSurface {
         let minimap_panel = minimap_visible.then(|| {
             let scroll_weak = workspace_weak.clone();
             let drag_weak = workspace_weak.clone();
+            let move_weak = workspace_weak.clone();
+            let up_weak = workspace_weak.clone();
+            let out_weak = workspace_weak.clone();
+            let bounds_slot = workspace.minimap_interaction_bounds.clone();
+            let bounds_capture = canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    *bounds_slot.borrow_mut() = Some(bounds);
+                },
+            )
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0));
             let interaction = div()
                 .id("editor-minimap-interaction")
                 .absolute()
@@ -23612,6 +24695,26 @@ impl Render for EditorSurface {
                     let pointer_y = f32::from(event.position.y);
                     let _ = drag_weak.update(app, |workspace, cx| {
                         workspace.begin_minimap_gesture(pointer_y, cx);
+                    });
+                })
+                .on_mouse_move(move |event: &MouseMoveEvent, _, app| {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        app.stop_propagation();
+                        let _ = move_weak.update(app, |workspace, cx| {
+                            workspace.update_minimap_drag(event, cx);
+                        });
+                    }
+                })
+                .on_mouse_up(MouseButton::Left, move |event: &MouseUpEvent, _, app| {
+                    app.stop_propagation();
+                    let pointer_y = f32::from(event.position.y);
+                    let _ = up_weak.update(app, |workspace, cx| {
+                        workspace.finish_minimap_gesture(Some(pointer_y), cx);
+                    });
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                    let _ = out_weak.update(app, |workspace, cx| {
+                        workspace.finish_minimap_gesture(None, cx);
                     });
                 });
             div()
@@ -23634,6 +24737,7 @@ impl Render for EditorSurface {
                         minimap_texture_cache.clone(),
                     ))
                 })
+                .child(bounds_capture)
                 .child(interaction)
         });
         let editor_accepts_platform_input = workspace.editor_accepts_platform_input();
@@ -23655,6 +24759,7 @@ impl Render for EditorSurface {
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .h_full()
+            .cursor(CursorStyle::IBeam)
             .on_scroll_wheel(move |event: &ScrollWheelEvent, _, app| {
                 let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
                 render_telemetry::add(
@@ -23783,6 +24888,7 @@ impl Render for EditorSurface {
                         );
                     },
                 )
+                .cursor(CursorStyle::IBeam)
                 .absolute()
                 .top(rems(0.0 / 16.0))
                 .right(rems(0.0 / 16.0))
@@ -23866,7 +24972,18 @@ impl Render for WorkspaceWindow {
                                     .h_full()
                                     .flex()
                                     .flex_col()
-                                    .child(editor)
+                                    // Give the editor an explicit flex remainder instead of a
+                                    // 100%-height sibling next to the status bar. This makes the
+                                    // ListState viewport stop above the status bar, so bottom-line
+                                    // caret reveal geometry cannot be hidden underneath it.
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h(rems(0.0 / 16.0))
+                                            .min_w(rems(0.0 / 16.0))
+                                            .w_full()
+                                            .child(editor),
+                                    )
                                     .when_some(status, |column, status| column.child(status)),
                             ),
                     )
@@ -25271,31 +26388,11 @@ fn caret_visibility_scroll_delta(
     viewport_top: f32,
     viewport_bottom: f32,
 ) -> f32 {
-    caret_visibility_scroll_delta_with_policy(
-        caret_top,
-        caret_height,
-        viewport_top,
-        viewport_bottom,
-        false,
-    )
-}
-
-fn caret_visibility_scroll_delta_with_policy(
-    caret_top: f32,
-    caret_height: f32,
-    viewport_top: f32,
-    viewport_bottom: f32,
-    center_when_low: bool,
-) -> f32 {
     let viewport_height = (viewport_bottom - viewport_top).max(0.0);
     if viewport_height <= 0.5 {
         return 0.0;
     }
     let caret_height = caret_height.max(1.0).min(viewport_height);
-    if center_when_low && caret_top > viewport_top + viewport_height * 0.68 {
-        let target_top = viewport_top + viewport_height * 0.56;
-        return caret_top - target_top;
-    }
     let margin = (caret_height * 0.35)
         .min(8.0)
         .min(((viewport_height - caret_height) * 0.5).max(0.0));
@@ -25309,6 +26406,43 @@ fn caret_visibility_scroll_delta_with_policy(
     } else {
         0.0
     }
+}
+
+/// Resolve GPUI's platform replacement range without letting a collapsed native range discard an
+/// InkVault selection. Cocoa/Windows text systems may report the insertion point as a collapsed
+/// replacement range even while the editor owns a non-empty selection; ordinary typing/paste must
+/// replace that selection. Active IME marked text remains authoritative for composition updates.
+fn editor_platform_replacement_range(
+    editor: &EditorAdapter,
+    requested_utf16: Option<&Range<usize>>,
+    ime_marked: Option<Range<SourceOffset>>,
+) -> Range<usize> {
+    if let Some(marked) = ime_marked {
+        return requested_utf16
+            .and_then(|range| editor_source_range_from_utf16(editor, range))
+            .unwrap_or(marked.start.0..marked.end.0);
+    }
+    let selection = editor_current_selection_range(editor);
+    if selection.start != selection.end {
+        return selection;
+    }
+    requested_utf16
+        .and_then(|range| editor_source_range_from_utf16(editor, range))
+        .unwrap_or(selection)
+}
+
+/// Convert a visible-text byte into the byte space of the shaped body layout. Markdown list/task
+/// prefixes are laid out separately, so source positions inside a bullet/checkbox prefix must map
+/// to visual body column zero instead of leaking raw Markdown marker bytes into vertical movement.
+fn editor_body_layout_local_byte(
+    visible_byte: usize,
+    visible_offset: usize,
+    layout_len: usize,
+) -> usize {
+    visible_byte
+        .max(visible_offset)
+        .saturating_sub(visible_offset)
+        .min(layout_len)
 }
 
 fn code_block_rounding(map: &DisplayMap, index: usize) -> (bool, bool) {
@@ -25482,6 +26616,15 @@ fn scrollbar_progress_from_units(top_units: f32, total_units: f32, visible_units
     (top_units / max_top_units).clamp(0.0, 1.0)
 }
 
+fn center_fixed_row_list_item(list: &ListState, index: usize, row_height: f32) {
+    let viewport_height = f32::from(list.viewport_bounds().size.height).max(row_height.max(1.0));
+    let visible_rows = (viewport_height / row_height.max(1.0)).floor().max(1.0) as usize;
+    list.scroll_to(ListOffset {
+        item_ix: index.saturating_sub(visible_rows / 2),
+        offset_in_item: px(0.0),
+    });
+}
+
 fn vertical_scrollbar_geometry(
     viewport_height: f32,
     visible_fraction: f32,
@@ -25555,8 +26698,9 @@ fn start_initial_index(
     root: inkvault_core::VaultRoot,
     tree: inkvault_core::vault::VaultTreeSnapshot,
     external_display_names: Option<HashMap<VaultRelativePath, String>>,
-    commands: Sender<IndexCommand>,
+    index_writer: IndexWriter,
     tx: Sender<AppEvent>,
+    diagnostics: bool,
 ) {
     thread::Builder::new().name("inkvault-initial-index".into()).spawn(move || {
         let notes = tree
@@ -25573,6 +26717,19 @@ fn start_initial_index(
         let total = notes.len();
         let mut indexed = 0usize;
         let mut failed = 0usize;
+        if diagnostics {
+            tracing::debug!(
+                target: "inkvault::search",
+                total,
+                root = %root.native.display(),
+                "initial search indexing started"
+            );
+            eprintln!(
+                "[search-telemetry] initial-index start root={} total_files={}",
+                root.native.display(),
+                total
+            );
+        }
         for (position, node) in notes.into_iter().enumerate() {
             let path = root.resolve(&node.relative_path);
             let loaded = match load_note_file(&path) {
@@ -25607,14 +26764,52 @@ fn start_initial_index(
                 size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
                 content_hash: Some(loaded.fingerprint.blake3.to_vec()),
             };
-            if commands.send_blocking(IndexCommand::Upsert(document)).is_ok() {
-                indexed += 1;
-            } else {
-                failed += 1;
+            match index_writer.upsert_latest(document) {
+                Ok(()) => indexed += 1,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(
+                        target: "inkvault::search",
+                        path = %node.relative_path.0,
+                        %error,
+                        "could not queue initial search index upsert"
+                    );
+                }
             }
             let processed = position + 1;
             if processed % 32 == 0 || processed == total {
                 let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
+            }
+        }
+        // IndexFinished must mean "visible to a reader", not merely "commands queued". Without
+        // this barrier the tail of a large startup index can be absent from a query issued after
+        // the UI announces completion, and no later query invalidation is guaranteed.
+        match index_writer.flush() {
+            Ok(()) => {
+                if diagnostics {
+                    tracing::debug!(
+                        target: "inkvault::search",
+                        indexed,
+                        total,
+                        failed,
+                        "initial search indexing committed"
+                    );
+                    eprintln!(
+                        "[search-telemetry] initial-index committed indexed={} total={} failed={}",
+                        indexed, total, failed
+                    );
+                }
+                let _ = tx.send_blocking(AppEvent::IndexChanged);
+            }
+            Err(error) => {
+                tracing::error!(
+                    target: "inkvault::search",
+                    %error,
+                    "initial search index flush failed"
+                );
+                let _ = tx.try_send(AppEvent::OperationFailed {
+                    message: format!("Search index flush failed: {error}"),
+                });
             }
         }
         let _ = tx.send_blocking(AppEvent::IndexFinished { indexed, total, failed });
@@ -25908,12 +27103,29 @@ mod tests {
     }
 
     #[test]
-    fn enter_reveal_centers_a_low_caret_but_plain_typing_only_follows_the_edge() {
+    fn edit_reveal_never_recenters_a_caret_that_is_already_visible() {
+        assert_eq!(caret_visibility_scroll_delta(70.0, 18.0, 0.0, 100.0), 0.0);
+        assert!(caret_visibility_scroll_delta(88.0, 18.0, 0.0, 100.0) > 0.0);
+    }
+
+    #[test]
+    fn platform_text_input_prefers_nonempty_editor_selection_over_collapsed_native_range() {
+        let mut editor = EditorAdapter::new("alpha beta");
+        editor
+            .select(SourceOffset(0), SourceOffset(5))
+            .expect("selection");
         assert_eq!(
-            caret_visibility_scroll_delta_with_policy(70.0, 18.0, 0.0, 100.0, false),
-            0.0
+            editor_platform_replacement_range(&editor, Some(&(5..5)), None),
+            0..5
         );
-        assert!(caret_visibility_scroll_delta_with_policy(70.0, 18.0, 0.0, 100.0, true) > 10.0);
+    }
+
+    #[test]
+    fn list_prefix_source_positions_map_to_body_visual_column_zero() {
+        assert_eq!(editor_body_layout_local_byte(0, 6, 18), 0);
+        assert_eq!(editor_body_layout_local_byte(5, 6, 18), 0);
+        assert_eq!(editor_body_layout_local_byte(9, 6, 18), 3);
+        assert_eq!(editor_body_layout_local_byte(99, 6, 18), 18);
     }
 
     #[test]

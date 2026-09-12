@@ -420,30 +420,6 @@ impl VaultModel {
         self.session.flat_file_sort = self.flat_file_sort;
     }
 
-    #[must_use]
-    pub fn create_parent(&self) -> Option<VaultRelativePath> {
-        if let Some(selected) = self.selected_node
-            && let Some(node) = self.tree.node(selected)
-        {
-            return match &node.kind {
-                VaultNodeKind::Folder => Some(node.relative_path.clone()),
-                VaultNodeKind::Markdown | VaultNodeKind::Image(_) => node
-                    .parent
-                    .and_then(|parent_id| self.tree.node(parent_id))
-                    .filter(|parent| matches!(&parent.kind, VaultNodeKind::Folder))
-                    .map(|parent| parent.relative_path.clone()),
-            };
-        }
-
-        self.active_file()
-            .and_then(|file_id| self.path_for_file(file_id))
-            .and_then(|path| {
-                path.parent()
-                    .filter(|parent| !parent.as_str().is_empty())
-                    .map(|parent| VaultRelativePath(parent.to_path_buf()))
-            })
-    }
-
     fn sync_active_document(&mut self) {
         self.active_document = self
             .active_file()

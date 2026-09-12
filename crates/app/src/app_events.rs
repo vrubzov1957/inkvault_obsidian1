@@ -52,6 +52,24 @@ pub enum AppEvent {
         total: usize,
         failed: usize,
     },
+    /// Result of a lightweight metadata/cardinality audit against the current vault snapshot.
+    /// Healthy audits read only committed index metadata; note bodies are read only for targeted
+    /// missing/outdated repairs.
+    IndexHealthFinished {
+        expected: usize,
+        indexed_before: usize,
+        fts_indexed_before: usize,
+        missing_before: usize,
+        outdated_before: usize,
+        stale_before: usize,
+        repaired: usize,
+        removed: usize,
+        failed: usize,
+        remaining_missing: usize,
+        remaining_outdated: usize,
+        remaining_stale: usize,
+        error: Option<String>,
+    },
     /// The index writer committed a filesystem/save delta. Active FTS queries must be
     /// dispatched again because the previous generation may have raced the commit.
     IndexChanged,

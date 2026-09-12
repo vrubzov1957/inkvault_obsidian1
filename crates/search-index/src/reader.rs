@@ -113,6 +113,19 @@ fn worker_loop(
         }
 
         let generation = request.generation;
+        let indexed_documents = database.document_count().unwrap_or(0);
+        if request.diagnostics {
+            tracing::debug!(
+                target: "inkvault::search",
+                generation = generation.0,
+                query = %request.user_query,
+                scope = ?request.scope,
+                forced_raw = request.forced_raw,
+                indexed_documents,
+                data_version = observed_data_version,
+                "search worker dispatch"
+            );
+        }
         let mut plan =
             query_intelligence::plan(&request.user_query, request.forced_raw, snapshot.as_deref());
         let result = match database.search_scoped(
@@ -166,10 +179,22 @@ fn worker_loop(
                         }
                     }
                 }
+                if request.diagnostics {
+                    tracing::debug!(
+                        target: "inkvault::search",
+                        generation = generation.0,
+                        hits = hits.len(),
+                        indexed_documents,
+                        effective_query = %plan.interpretation.effective_query,
+                        interpretation = ?plan.interpretation.kind,
+                        "search worker result"
+                    );
+                }
                 SearchWorkerResult::Results {
                     generation,
                     hits,
                     interpretation: plan.interpretation,
+                    indexed_documents,
                 }
             }
             Err(SearchError::QueryTooLong) => SearchWorkerResult::InvalidQuery {

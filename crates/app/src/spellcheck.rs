@@ -76,9 +76,14 @@ fn platform_spellcheck(source: &str) -> Result<Vec<Range<usize>>, String> {
     crate::platform::macos::spellcheck_utf16_ranges(source)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn platform_spellcheck(source: &str) -> Result<Vec<Range<usize>>, String> {
+    crate::platform::windows::spellcheck_utf16_ranges(source)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn platform_spellcheck(_source: &str) -> Result<Vec<Range<usize>>, String> {
-    Err("system spell checking is currently available on macOS only".into())
+    Err("system spell checking is available on macOS and Windows".into())
 }
 
 fn utf16_range_to_source(source: &str, range: Range<usize>) -> Option<Range<SourceOffset>> {

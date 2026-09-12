@@ -1,1 +1,313 @@
-// Platform-specific hooks are intentionally empty until the generic GPUI API has a proven gap.
+use std::{
+    fs,
+    ops::Range,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static SPELLCHECK_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+// Windows' Spell Checking API is an IUnknown COM surface rather than Automation/IDispatch. Keep
+// the Rust workspace free of unsafe FFI by hosting the small COM adapter in the system PowerShell
+// process. The C# declarations mirror spellcheck.h; the worker remains off the GPUI thread.
+const SPELLCHECK_SCRIPT: &str = r##"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+try {
+    $env:INKVAULT_SPELLCHECK_LANGUAGES = ((Get-WinUserLanguageList | ForEach-Object { $_.LanguageTag }) -join ';')
+} catch {
+    $env:INKVAULT_SPELLCHECK_LANGUAGES = ''
+}
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Runtime.InteropServices;
+
+namespace InkVaultSpellcheck {
+    [ComImport, Guid("00000101-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IEnumString {
+        [PreserveSig] int Next(uint celt, [MarshalAs(UnmanagedType.LPWStr)] out string value, IntPtr fetched);
+    }
+
+    [ComImport, Guid("8E018A9D-2415-4677-BF08-794EA61F94BB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISpellCheckerFactory {
+        [PreserveSig] int get_SupportedLanguages(out IEnumString value);
+        [PreserveSig] int IsSupported([MarshalAs(UnmanagedType.LPWStr)] string languageTag, [MarshalAs(UnmanagedType.Bool)] out bool value);
+        [PreserveSig] int CreateSpellChecker([MarshalAs(UnmanagedType.LPWStr)] string languageTag, out ISpellChecker value);
+    }
+
+    [ComImport, Guid("B6FD0B71-E2BC-4653-8D05-F197E412770B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISpellChecker {
+        [PreserveSig] int get_LanguageTag(out IntPtr value);
+        [PreserveSig] int Check([MarshalAs(UnmanagedType.LPWStr)] string text, out IEnumSpellingError value);
+    }
+
+    [ComImport, Guid("803E3BD4-2828-4410-8290-418D1D73C762"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IEnumSpellingError {
+        [PreserveSig] int Next(out ISpellingError value);
+    }
+
+    [ComImport, Guid("B7C82D61-FBE8-4B47-9B27-6C0D2E0DE0A3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface ISpellingError {
+        [PreserveSig] int get_StartIndex(out uint value);
+        [PreserveSig] int get_Length(out uint value);
+    }
+
+    sealed class ScriptRun {
+        public int Start;
+        public int End;
+        public bool Cyrillic;
+    }
+
+    public static class Bridge {
+        static string PrimaryLanguage(string tag) {
+            if (String.IsNullOrWhiteSpace(tag)) return String.Empty;
+            int split = tag.IndexOfAny(new char[] {'-', '_'});
+            return (split < 0 ? tag : tag.Substring(0, split)).ToLowerInvariant();
+        }
+
+        static bool IsCyrillicLanguage(string tag) {
+            string primary = PrimaryLanguage(tag);
+            switch (primary) {
+                case "ru": case "uk": case "be": case "bg": case "mk": case "sr":
+                case "kk": case "ky": case "tt": case "mn": return true;
+                default: return false;
+            }
+        }
+
+        static int ScriptOf(char ch) {
+            int code = (int)ch;
+            if ((code >= 0x0400 && code <= 0x052f) ||
+                (code >= 0x2de0 && code <= 0x2dff) ||
+                (code >= 0xa640 && code <= 0xa69f)) return 2;
+            if ((code >= 0x0041 && code <= 0x005a) ||
+                (code >= 0x0061 && code <= 0x007a) ||
+                (code >= 0x00c0 && code <= 0x024f) ||
+                (code >= 0x1e00 && code <= 0x1eff)) return 1;
+            return 0;
+        }
+
+        static List<ScriptRun> Runs(string text) {
+            var runs = new List<ScriptRun>();
+            int active = 0;
+            int start = 0;
+            for (int index = 0; index < text.Length; index++) {
+                int script = ScriptOf(text[index]);
+                if (script == 0) continue;
+                if (active == 0) {
+                    active = script;
+                    start = index;
+                } else if (script != active) {
+                    runs.Add(new ScriptRun { Start = start, End = index, Cyrillic = active == 2 });
+                    active = script;
+                    start = index;
+                }
+            }
+            if (active != 0) runs.Add(new ScriptRun { Start = start, End = text.Length, Cyrillic = active == 2 });
+            return runs;
+        }
+
+        static List<string> UserPreferredLanguages() {
+            var outLanguages = new List<string>();
+            string env = Environment.GetEnvironmentVariable("INKVAULT_SPELLCHECK_LANGUAGES") ?? String.Empty;
+            foreach (string raw in env.Split(new char[] {';'}, StringSplitOptions.RemoveEmptyEntries)) {
+                string language = raw.Trim();
+                if (language.Length > 0 && !outLanguages.Exists(delegate(string item) { return String.Equals(item, language, StringComparison.OrdinalIgnoreCase); }))
+                    outLanguages.Add(language);
+            }
+            string[] cultures = new string[] { CultureInfo.CurrentUICulture.Name, CultureInfo.CurrentCulture.Name };
+            foreach (string language in cultures) {
+                if (!String.IsNullOrWhiteSpace(language) && !outLanguages.Exists(delegate(string item) { return String.Equals(item, language, StringComparison.OrdinalIgnoreCase); }))
+                    outLanguages.Add(language);
+            }
+            return outLanguages;
+        }
+
+        static List<string> SupportedLanguages(ISpellCheckerFactory factory) {
+            var languages = new List<string>();
+            IEnumString values = null;
+            try {
+                int hr = factory.get_SupportedLanguages(out values);
+                if (hr != 0 || values == null) return languages;
+                while (languages.Count < 256) {
+                    string language;
+                    hr = values.Next(1, out language, IntPtr.Zero);
+                    if (hr != 0 || String.IsNullOrWhiteSpace(language)) break;
+                    languages.Add(language);
+                }
+            } finally {
+                if (values != null) Marshal.FinalReleaseComObject(values);
+            }
+            return languages;
+        }
+
+        static List<string> LanguagesForScript(bool cyrillic, List<string> preferred, List<string> supported) {
+            var languages = new List<string>();
+            foreach (string language in preferred) {
+                if (supported.Exists(delegate(string item) { return String.Equals(item, language, StringComparison.OrdinalIgnoreCase); }) &&
+                    IsCyrillicLanguage(language) == cyrillic &&
+                    !languages.Exists(delegate(string item) { return String.Equals(item, language, StringComparison.OrdinalIgnoreCase); }))
+                    languages.Add(language);
+            }
+            if (languages.Count > 0) return languages;
+            foreach (string language in supported) {
+                if (IsCyrillicLanguage(language) == cyrillic &&
+                    !languages.Exists(delegate(string item) { return String.Equals(item, language, StringComparison.OrdinalIgnoreCase); }))
+                    languages.Add(language);
+            }
+            return languages;
+        }
+
+        static ISpellChecker CheckerFor(ISpellCheckerFactory factory, string language, Dictionary<string, ISpellChecker> cache) {
+            ISpellChecker checker;
+            if (cache.TryGetValue(language, out checker)) return checker;
+            bool supported;
+            if (factory.IsSupported(language, out supported) != 0 || !supported) return null;
+            if (factory.CreateSpellChecker(language, out checker) != 0 || checker == null) return null;
+            cache.Add(language, checker);
+            return checker;
+        }
+
+        static HashSet<string> CheckRun(ISpellChecker checker, string text, ScriptRun run) {
+            string segment = text.Substring(run.Start, run.End - run.Start);
+            var ranges = new HashSet<string>(StringComparer.Ordinal);
+            IEnumSpellingError errors = null;
+            try {
+                int hr = checker.Check(segment, out errors);
+                if (hr != 0) Marshal.ThrowExceptionForHR(hr);
+                while (ranges.Count < 4096 && errors != null) {
+                    ISpellingError error;
+                    hr = errors.Next(out error);
+                    if (hr != 0 || error == null) break;
+                    try {
+                        uint start, length;
+                        if (error.get_StartIndex(out start) == 0 && error.get_Length(out length) == 0 && length > 0) {
+                            ulong absolute = (ulong)run.Start + (ulong)start;
+                            ranges.Add(absolute.ToString(CultureInfo.InvariantCulture) + ":" + length.ToString(CultureInfo.InvariantCulture));
+                        }
+                    } finally { Marshal.FinalReleaseComObject(error); }
+                }
+            } finally {
+                if (errors != null) Marshal.FinalReleaseComObject(errors);
+            }
+            return ranges;
+        }
+
+        public static string CheckFile(string path) {
+            string text = System.IO.File.ReadAllText(path, System.Text.Encoding.UTF8);
+            if (text.Length == 0) return String.Empty;
+            Type factoryType = Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC"), true);
+            object rawFactory = Activator.CreateInstance(factoryType);
+            var factory = (ISpellCheckerFactory)rawFactory;
+            var checkers = new Dictionary<string, ISpellChecker>(StringComparer.OrdinalIgnoreCase);
+            try {
+                List<string> preferred = UserPreferredLanguages();
+                List<string> supported = SupportedLanguages(factory);
+                var used = new List<string>();
+                var ranges = new List<string>();
+                foreach (ScriptRun run in Runs(text)) {
+                    if (ranges.Count >= 2048) break;
+                    List<string> languages = LanguagesForScript(run.Cyrillic, preferred, supported);
+                    HashSet<string> common = null;
+                    foreach (string language in languages) {
+                        ISpellChecker checker = CheckerFor(factory, language, checkers);
+                        if (checker == null) continue;
+                        if (!used.Exists(delegate(string item) { return String.Equals(item, language, StringComparison.OrdinalIgnoreCase); })) used.Add(language);
+                        HashSet<string> misses = CheckRun(checker, text, run);
+                        if (common == null) common = misses;
+                        else common.IntersectWith(misses);
+                        if (common.Count == 0) break;
+                    }
+                    if (common != null) {
+                        foreach (string range in common) {
+                            if (ranges.Count >= 2048) break;
+                            ranges.Add(range);
+                        }
+                    }
+                }
+                var lines = new List<string>();
+                lines.Add("#preferred=" + String.Join(";", preferred.ToArray()));
+                lines.Add("#supported=" + String.Join(";", supported.ToArray()));
+                lines.Add("#used=" + String.Join(";", used.ToArray()));
+                lines.AddRange(ranges);
+                return String.Join("\n", lines.ToArray());
+            } finally {
+                foreach (ISpellChecker checker in checkers.Values) Marshal.FinalReleaseComObject(checker);
+                if (rawFactory != null) Marshal.FinalReleaseComObject(rawFactory);
+            }
+        }
+    }
+}
+'@
+[InkVaultSpellcheck.Bridge]::CheckFile($env:INKVAULT_SPELLCHECK_PATH)
+"##;
+
+/// Ask Windows' system Spell Checking API for misspelled UTF-16 ranges. The API is available from
+/// Windows 8 onward and returns StartIndex/Length in UTF-16 code units, matching the conversion
+/// performed by InkVault's platform-neutral spellcheck worker.
+pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let request_id = SPELLCHECK_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "inkvault-spellcheck-{}-{request_id}.txt",
+        std::process::id()
+    ));
+    fs::write(&path, text)
+        .map_err(|error| format!("could not prepare Windows spell-check input: {error}"))?;
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Sta",
+            "-Command",
+            SPELLCHECK_SCRIPT,
+        ])
+        .env("INKVAULT_SPELLCHECK_PATH", &path)
+        .output();
+    let _ = fs::remove_file(&path);
+    let output =
+        output.map_err(|error| format!("could not launch Windows spell checker: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("Windows spell checker exited with {}", output.status)
+        } else {
+            format!("Windows spell checker failed: {stderr}")
+        });
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|error| format!("Windows spell checker returned non-UTF-8 output: {error}"))?;
+    let mut ranges = Vec::new();
+    for line in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if let Some(value) = line.strip_prefix("#preferred=") {
+            tracing::debug!(target: "inkvault::spellcheck", languages = %value, "Windows preferred spell-check languages");
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("#supported=") {
+            tracing::debug!(target: "inkvault::spellcheck", languages = %value, "Windows supported spell-check languages");
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("#used=") {
+            tracing::debug!(target: "inkvault::spellcheck", languages = %value, "Windows spell-check languages used");
+            continue;
+        }
+        let (start, length) = line
+            .split_once(':')
+            .ok_or_else(|| format!("invalid Windows spell-check range: {line}"))?;
+        let start = start
+            .parse::<usize>()
+            .map_err(|error| format!("invalid Windows spell-check start: {error}"))?;
+        let length = length
+            .parse::<usize>()
+            .map_err(|error| format!("invalid Windows spell-check length: {error}"))?;
+        ranges.push(start..start.saturating_add(length));
+    }
+    Ok(ranges)
+}

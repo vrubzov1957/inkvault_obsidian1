@@ -1,5 +1,47 @@
 # Changelog
 
+## Iteration 40 — stable editing, minimap gestures, multilingual spelling and index health — 2026-09-12
+
+- Removed edit-time caret recentering and preserved the logical editor top across small row
+  invalidations, so Enter/soft-wrap only reveal beyond the viewport edge and a first typed character
+  cannot pull the scrolled-away inline filename back into view.
+- Fixed native selection replacement for typing/IME/paste and made clipboard paste conditional on a
+  real text representation.
+- Separated minimap track click, viewport-marker drag and accelerated wheel paths: track clicks ease
+  to the target, marker drag retains its grab offset and maps directly through minimap projection,
+  and wheel acceleration is ignored during a drag.
+- Extended system spellcheck language discovery. macOS uses preferred + available `NSSpellChecker`
+  languages; Windows combines the user language list with registered Spell Checking providers.
+  Matching dictionaries are combined conservatively so mixed English/Russian notes can be checked.
+- Added a writer-serialized search-index health audit over files/FTS/mtime/size, targeted repair of
+  missing or outdated notes, stale-row cleanup, post-repair verification and stderr
+  `[search-telemetry]` when diagnostics/render telemetry are enabled.
+- Added a dedicated Follow active file toolbar control with centered reveal/ancestor expansion and
+  persisted independent Tree/Flat top-visible path anchors.
+- Removed disclosure-specific folder toggling and the double-click re-toggle, and compacted the vault
+  switcher around folder-name-only recent rows, icon-free actions and a bottom search field.
+
+## Iteration 39 — caret/minimap ownership, system spelling and search consistency — 2026-09-12
+
+- Cleared the supplied Iteration-38 warnings by removing the obsolete selected-parent helper and
+  compiling the caret-scroll helper only for its unit tests.
+- Made deferred caret reveal revision/cursor-bound and cancellable when keyboard/manual navigation
+  takes scroll ownership. List/task hanging prefixes now map into the shaped body coordinate space,
+  the full editor input surface advertises an I-beam cursor, and the editor receives an explicit
+  flex remainder above the status bar so the bottom caret cannot hide behind chrome.
+- Repaired minimap input around the minimap's own captured bounds, colocated move/up lifecycle with
+  the interaction surface, and cancels older minimap/caret scroll work at pointer-down before a new
+  click animation or viewport-marker drag begins.
+- Reworked native spelling adapters around documented host APIs: macOS uses AppKit `NSSpellChecker`
+  automatic language identification and the compact spelling selector; Windows uses the system
+  Spell Checking COM API through a background PowerShell/C# host. The Editor setting is explicitly
+  named `System spell checking`; both adapters feed the existing red wavy GPUI decoration path.
+- Closed search-index visibility races: startup now flushes before reporting reader-visible index
+  completion, incremental reconcile reads retry briefly and flush before `IndexChanged`, managed
+  external-file metadata is published before reconcile, and a missing friendly mirror name no
+  longer makes the file body unsearchable. Diagnostic mode now logs vault Markdown count, committed
+  index row count, query generation/scope and hit count.
+
 ## Iteration 38 — editor input, macOS spellcheck and minimap gestures — 2026-09-12
 
 - Repaired the supplied Iteration-37 target diagnostics: Arc-backed vault nodes are iterated through

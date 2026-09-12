@@ -1,6 +1,12 @@
-use crate::{IndexCommand, IndexDocument, IndexResult, SearchDatabase};
+use crate::{
+    IndexAudit, IndexCommand, IndexDocument, IndexExpectedDocument, IndexResult, SearchDatabase,
+};
 use async_channel::{Receiver, Sender};
-use std::{collections::HashMap, path::PathBuf, thread};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    thread,
+};
 
 #[derive(Clone)]
 pub struct IndexWriter {
@@ -33,6 +39,29 @@ impl IndexWriter {
             .send_blocking(IndexCommand::Flush(ack_tx))
             .map_err(|_| crate::SearchError::ChannelClosed)?;
         ack_rx.recv().map_err(|_| crate::SearchError::ChannelClosed)
+    }
+
+    /// Compare writer-visible file + FTS metadata with the current vault snapshot. The command is
+    /// serialized behind queued mutations, so the returned audit observes queued index work without
+    /// opening another writer connection or reading document bodies on the healthy path.
+    pub fn audit_documents(
+        &self,
+        expected_documents: Vec<IndexExpectedDocument>,
+    ) -> IndexResult<IndexAudit> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send_blocking(IndexCommand::AuditDocuments {
+                expected_documents,
+                reply: reply_tx,
+            })
+            .map_err(|_| crate::SearchError::ChannelClosed)?;
+        match reply_rx
+            .recv()
+            .map_err(|_| crate::SearchError::ChannelClosed)?
+        {
+            Ok(audit) => Ok(audit),
+            Err(message) => Err(crate::SearchError::WorkerInit(message)),
+        }
     }
 
     pub fn shutdown(&self) {
@@ -68,6 +97,7 @@ fn writer_loop(
         }
         let mut latest_upserts: HashMap<String, IndexDocument> = HashMap::new();
         let mut flush_acks = Vec::new();
+        let mut audit_requests = Vec::new();
         for command in commands {
             match command {
                 IndexCommand::Upsert(doc) => {
@@ -97,6 +127,10 @@ fn writer_loop(
                     }
                 }
                 IndexCommand::Flush(ack) => flush_acks.push(ack),
+                IndexCommand::AuditDocuments {
+                    expected_documents,
+                    reply,
+                } => audit_requests.push((expected_documents, reply)),
                 IndexCommand::Shutdown => return,
             }
         }
@@ -105,9 +139,71 @@ fn writer_loop(
                 tracing::error!(%error, path = %doc.relative_path, "search index upsert failed");
             }
         }
+        for (expected_documents, reply) in audit_requests {
+            let audit = database
+                .document_audit_rows()
+                .and_then(|file_rows| {
+                    database
+                        .fts_document_paths()
+                        .map(|fts_paths| build_audit(expected_documents, file_rows, fts_paths))
+                })
+                .map_err(|error| error.to_string());
+            let _ = reply.send(audit);
+        }
         for ack in flush_acks {
             let _ = ack.send(());
         }
+    }
+}
+
+fn build_audit(
+    expected_documents: Vec<IndexExpectedDocument>,
+    file_rows: Vec<(String, i64, i64)>,
+    fts_paths: Vec<String>,
+) -> IndexAudit {
+    let expected = expected_documents
+        .into_iter()
+        .map(|doc| (doc.relative_path, (doc.mtime_ns, doc.size_bytes)))
+        .collect::<HashMap<_, _>>();
+    let files = file_rows
+        .into_iter()
+        .map(|(path, mtime_ns, size_bytes)| (path, (mtime_ns, size_bytes)))
+        .collect::<HashMap<_, _>>();
+    let fts = fts_paths.into_iter().collect::<HashSet<_>>();
+    let expected_paths = expected.keys().cloned().collect::<HashSet<_>>();
+    let file_paths = files.keys().cloned().collect::<HashSet<_>>();
+    let indexed_paths = file_paths.union(&fts).cloned().collect::<HashSet<_>>();
+
+    let mut missing_paths = expected_paths
+        .iter()
+        .filter(|path| !files.contains_key(*path) || !fts.contains(*path))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut outdated_paths = expected
+        .iter()
+        .filter_map(|(path, expected_meta)| {
+            files
+                .get(path)
+                .filter(|indexed_meta| *indexed_meta != expected_meta)
+                .map(|_| path.clone())
+        })
+        .collect::<Vec<_>>();
+    let mut stale_paths = indexed_paths
+        .difference(&expected_paths)
+        .cloned()
+        .collect::<Vec<_>>();
+    missing_paths.sort();
+    missing_paths.dedup();
+    outdated_paths.sort();
+    outdated_paths.dedup();
+    stale_paths.sort();
+    stale_paths.dedup();
+    IndexAudit {
+        indexed_documents: files.len(),
+        indexed_fts_documents: fts.len(),
+        missing_paths,
+        outdated_paths,
+        stale_paths,
     }
 }
 
@@ -156,6 +252,82 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].relative_path, "new-note.md");
 
+        writer.shutdown();
+    }
+
+    #[test]
+    fn flush_exposes_committed_document_cardinality_for_diagnostics() {
+        let temp = tempdir().expect("temporary index directory");
+        let path = temp.path().join("search.sqlite3");
+        let writer = IndexWriter::spawn(path.clone(), 8).expect("index writer");
+
+        writer
+            .upsert_latest(document("one.md", "first body"))
+            .expect("queue first upsert");
+        writer
+            .upsert_latest(document("two.md", "second body"))
+            .expect("queue second upsert");
+        writer.flush().expect("flush index writer");
+
+        let reader = SearchDatabase::open(&path).expect("fresh reader");
+        assert_eq!(reader.document_count().expect("document count"), 2);
+
+        writer.shutdown();
+    }
+    #[test]
+    fn audit_reports_missing_and_stale_paths_after_flush() {
+        let temp = tempdir().expect("temporary index directory");
+        let path = temp.path().join("search.sqlite3");
+        let writer = IndexWriter::spawn(path, 8).expect("index writer");
+        writer
+            .upsert_latest(document("one.md", "first body"))
+            .expect("queue first upsert");
+        writer
+            .upsert_latest(document("stale.md", "old body"))
+            .expect("queue stale upsert");
+        writer.flush().expect("flush index writer");
+
+        let audit = writer
+            .audit_documents(vec![
+                IndexExpectedDocument {
+                    relative_path: "one.md".into(),
+                    mtime_ns: 1,
+                    size_bytes: "first body".len() as i64,
+                },
+                IndexExpectedDocument {
+                    relative_path: "missing.md".into(),
+                    mtime_ns: 1,
+                    size_bytes: 7,
+                },
+            ])
+            .expect("audit index");
+        assert_eq!(audit.indexed_documents, 2);
+        assert_eq!(audit.indexed_fts_documents, 2);
+        assert_eq!(audit.missing_paths, vec!["missing.md"]);
+        assert!(audit.outdated_paths.is_empty());
+        assert_eq!(audit.stale_paths, vec!["stale.md"]);
+        writer.shutdown();
+    }
+
+    #[test]
+    fn audit_marks_metadata_mismatch_for_targeted_reindex() {
+        let temp = tempdir().expect("temporary index directory");
+        let path = temp.path().join("search.sqlite3");
+        let writer = IndexWriter::spawn(path, 8).expect("index writer");
+        writer
+            .upsert_latest(document("changed.md", "old body"))
+            .expect("queue upsert");
+        writer.flush().expect("flush index writer");
+
+        let audit = writer
+            .audit_documents(vec![IndexExpectedDocument {
+                relative_path: "changed.md".into(),
+                mtime_ns: 2,
+                size_bytes: 99,
+            }])
+            .expect("audit index");
+        assert_eq!(audit.missing_paths, Vec::<String>::new());
+        assert_eq!(audit.outdated_paths, vec!["changed.md"]);
         writer.shutdown();
     }
 }

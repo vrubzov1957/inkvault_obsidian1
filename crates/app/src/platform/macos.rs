@@ -11,28 +11,127 @@ const SPELLCHECK_SCRIPT: &str = r#"
 ObjC.import('AppKit');
 ObjC.import('Foundation');
 
+function strings(value) {
+    const unwrapped = ObjC.deepUnwrap(value);
+    if (!Array.isArray(unwrapped)) return [];
+    return unwrapped.map(function (item) { return String(item); });
+}
+
+function primaryLanguage(tag) {
+    return String(tag || '').toLowerCase().split(/[-_]/)[0];
+}
+
+function isCyrillicLanguage(tag) {
+    const primary = primaryLanguage(tag);
+    return ['ru', 'uk', 'be', 'bg', 'mk', 'sr', 'kk', 'ky', 'tt', 'mn'].indexOf(primary) >= 0;
+}
+
+function scriptForCodeUnit(code) {
+    if ((code >= 0x0400 && code <= 0x052f) ||
+        (code >= 0x2de0 && code <= 0x2dff) ||
+        (code >= 0xa640 && code <= 0xa69f)) return 'cyrillic';
+    if ((code >= 0x0041 && code <= 0x005a) ||
+        (code >= 0x0061 && code <= 0x007a) ||
+        (code >= 0x00c0 && code <= 0x024f) ||
+        (code >= 0x1e00 && code <= 0x1eff)) return 'latin';
+    return null;
+}
+
+function scriptRuns(text) {
+    const out = [];
+    let activeScript = null;
+    let runStart = 0;
+    for (let index = 0; index < text.length; index++) {
+        const script = scriptForCodeUnit(text.charCodeAt(index));
+        if (script === null) continue;
+        if (activeScript === null) {
+            activeScript = script;
+            runStart = index;
+        } else if (script !== activeScript) {
+            out.push({ start: runStart, end: index, script: activeScript });
+            activeScript = script;
+            runStart = index;
+        }
+    }
+    if (activeScript !== null) out.push({ start: runStart, end: text.length, script: activeScript });
+    return out;
+}
+
+function languagesForScript(script, preferred, available) {
+    function matches(language) {
+        return script === 'cyrillic' ? isCyrillicLanguage(language) : !isCyrillicLanguage(language);
+    }
+    const preferredMatching = preferred.filter(matches);
+    const source = preferredMatching.length > 0 ? preferredMatching : available.filter(matches);
+    const out = [];
+    for (const language of source) {
+        if (out.indexOf(language) < 0) out.push(language);
+    }
+    return out;
+}
+
+function checkRun(checker, text, run, language) {
+    if (!checker.setLanguage($(language))) return null;
+    const segmentText = text.slice(run.start, run.end);
+    if (segmentText.length === 0) return [];
+    const segment = $(segmentText);
+    const out = [];
+    let start = 0;
+    while (start < segmentText.length && out.length < 4096) {
+        const range = checker.checkSpellingOfStringStartingAt(segment, start);
+        const location = Number(range.location);
+        const length = Number(range.length);
+        if (!Number.isFinite(location) || !Number.isFinite(length) ||
+            location < start || location >= segmentText.length || length <= 0) break;
+        out.push([run.start + location, length]);
+        start = location + Math.max(length, 1);
+    }
+    return out;
+}
+
 function run() {
     const env = $.NSProcessInfo.processInfo.environment;
     const path = ObjC.unwrap(env.objectForKey('INKVAULT_SPELLCHECK_PATH'));
-    const text = $.NSString.stringWithContentsOfFileEncodingError($(path), $.NSUTF8StringEncoding, null);
-    if (!text) throw new Error('could not read spell-check input');
+    const nativeText = $.NSString.stringWithContentsOfFileEncodingError($(path), $.NSUTF8StringEncoding, null);
+    if (!nativeText) throw new Error('could not read spell-check input');
+    const text = ObjC.unwrap(nativeText);
     const checker = $.NSSpellChecker.sharedSpellChecker;
+    const preferred = strings(checker.userPreferredLanguages);
+    const available = strings(checker.availableLanguages);
     const out = [];
-    const textLength = Number(text.length);
-    let start = 0;
-    while (start < textLength && out.length < 2048) {
-        const range = checker.checkSpellingOfStringStartingAtLanguageWrapInSpellDocumentWithTagWordCount(
-            text, start, null, false, 0, null
-        );
-        const location = Number(range.location);
-        const length = Number(range.length);
-        if (!Number.isFinite(location) || !Number.isFinite(length) || location < start || location >= textLength || length <= 0) {
-            break;
+    const used = [];
+
+    // AppKit's whole-document automatic language identification can settle on one dominant
+    // language. InkVault keeps system dictionaries authoritative, partitions only at Unicode
+    // script changes, and treats a token as misspelled only when every configured dictionary for
+    // that script reports the same range. This supports mixed-language notes without bundling data.
+    checker.automaticallyIdentifiesLanguages = false;
+    for (const scriptRun of scriptRuns(text)) {
+        if (out.length >= 2048) break;
+        const languages = languagesForScript(scriptRun.script, preferred, available);
+        let common = null;
+        for (const language of languages) {
+            const misses = checkRun(checker, text, scriptRun, language);
+            if (misses === null) continue;
+            if (used.indexOf(language) < 0) used.push(language);
+            const keys = misses.map(function (pair) { return pair[0] + ':' + pair[1]; });
+            if (common === null) {
+                common = keys;
+            } else {
+                common = common.filter(function (key) { return keys.indexOf(key) >= 0; });
+            }
+            if (common.length === 0) break;
         }
-        out.push([location, length]);
-        start = location + Math.max(length, 1);
+        if (common !== null) {
+            for (const key of common) {
+                if (out.length >= 2048) break;
+                const parts = key.split(':');
+                out.push([Number(parts[0]), Number(parts[1])]);
+            }
+        }
     }
-    return JSON.stringify(out);
+
+    return JSON.stringify({ ranges: out, preferred: preferred, available: available, used: used });
 }
 "#;
 
@@ -41,6 +140,9 @@ function run() {
 /// The Objective-C bridge is hosted by macOS' JXA process so the Rust workspace can keep its
 /// `unsafe_code = "forbid"` invariant and avoid adding a native FFI dependency for one platform hook.
 pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
     let request_id = SPELLCHECK_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
         "inkvault-spellcheck-{}-{request_id}.txt",
@@ -65,11 +167,49 @@ pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> 
     }
     let stdout = String::from_utf8(output.stdout)
         .map_err(|error| format!("macOS spell checker returned non-UTF-8 output: {error}"))?;
-    let encoded = serde_json::from_str::<Vec<[usize; 2]>>(stdout.trim())
+    let encoded = serde_json::from_str::<serde_json::Value>(stdout.trim())
         .map_err(|error| format!("could not decode macOS spell-check ranges: {error}"))?;
-    Ok(encoded
-        .into_iter()
-        .filter_map(|[location, length]| {
+    let preferred = encoded
+        .get("preferred")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let available = encoded
+        .get("available")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let used = encoded
+        .get("used")
+        .and_then(serde_json::Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    tracing::debug!(
+        target: "inkvault::spellcheck",
+        ?preferred,
+        available,
+        ?used,
+        "macOS system spell-check languages"
+    );
+    let ranges = encoded
+        .get("ranges")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "macOS spell checker returned no ranges array".to_owned())?;
+    Ok(ranges
+        .iter()
+        .filter_map(|value| {
+            let pair = value.as_array()?;
+            let location = usize::try_from(pair.first()?.as_u64()?).ok()?;
+            let length = usize::try_from(pair.get(1)?.as_u64()?).ok()?;
             (length > 0).then_some(location..location.saturating_add(length))
         })
         .collect())

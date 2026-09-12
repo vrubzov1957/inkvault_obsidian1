@@ -12,8 +12,8 @@ pub mod writer;
 
 pub use error::{SearchError, SearchResult as IndexResult};
 pub use model::{
-    IndexCommand, IndexDocument, QueryInterpretation, QueryInterpretationKind, SearchHit,
-    SearchRequest, SearchScope, SearchWorkerResult,
+    IndexAudit, IndexCommand, IndexDocument, IndexExpectedDocument, QueryInterpretation,
+    QueryInterpretationKind, SearchHit, SearchRequest, SearchScope, SearchWorkerResult,
 };
 pub use query_intelligence::{QueryTokenClass, keyboard_layout_alternative};
 pub use ranking::RankComponents;
@@ -61,6 +61,42 @@ impl SearchDatabase {
         self.connection
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .map_err(Into::into)
+    }
+
+    /// Number of committed file rows visible to this connection. Used for diagnostics and
+    /// consistency checks; FTS remains the retrieval authority.
+    pub fn document_count(&self) -> IndexResult<usize> {
+        self.connection
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get::<_, i64>(0))
+            .map(|count| count.max(0) as usize)
+            .map_err(Into::into)
+    }
+
+    /// Committed file metadata visible to this connection. The health audit compares only path,
+    /// mtime and byte size on the healthy path, so it does not read note bodies merely to prove
+    /// that the disposable index is complete.
+    pub(crate) fn document_audit_rows(&self) -> IndexResult<Vec<(String, i64, i64)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT rel_path,mtime_ns,size_bytes FROM files ORDER BY rel_path")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// FTS is the retrieval authority, so a file-table row alone is not sufficient health. This
+    /// compact projection catches a partially missing/orphaned FTS row without reading `body`.
+    pub(crate) fn fts_document_paths(&self) -> IndexResult<Vec<String>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT rel_path FROM notes_fts ORDER BY rel_path")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn open(path: impl AsRef<Path>) -> IndexResult<Self> {
@@ -161,14 +197,13 @@ impl SearchDatabase {
     }
 
     pub fn delete_by_path(&self, path: &str) -> IndexResult<()> {
-        if let Ok(id) =
-            self.connection
-                .query_row("SELECT id FROM files WHERE rel_path=?1", [path], |row| {
-                    row.get::<_, i64>(0)
-                })
-        {
-            self.delete(id)?;
-        }
+        // Delete by logical path on both sides rather than requiring a `files` row first. That also
+        // repairs the rare partial state where an orphan FTS row survived a previous interrupted
+        // disposable-index update.
+        let tx = self.connection.unchecked_transaction()?;
+        tx.execute("DELETE FROM notes_fts WHERE rel_path=?1", [path])?;
+        tx.execute("DELETE FROM files WHERE rel_path=?1", [path])?;
+        tx.commit()?;
         Ok(())
     }
 

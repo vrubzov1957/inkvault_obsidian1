@@ -46,6 +46,9 @@ pub struct EditorViewState {
     /// Source-line caret reveal deferred until the post-edit DisplayMap/ListState is rebuilt.
     /// Enter can create a new tail row that the pre-edit virtual list does not know yet.
     pub pending_caret_reveal_source_line: Option<usize>,
+    pub pending_caret_reveal_document: Option<DocumentId>,
+    pub pending_caret_reveal_revision: Option<Revision>,
+    pub pending_caret_reveal_cursor: Option<SourceOffset>,
     /// Frames left for the pixel-accurate caret reveal that finishes an edit-driven scroll.
     ///
     /// `ListState::scroll_to_reveal_item` measures with the row heights the virtual list already
@@ -55,9 +58,6 @@ pub struct EditorViewState {
     /// and the shaped-cache pass can place the caret exactly, then expires so a document that never
     /// produces the layout cannot keep requesting frames.
     pub pending_caret_reveal_precise: u8,
-    /// Edit-driven reveal policy. Enter near the bottom centers the new caret row once shaped;
-    /// ordinary typing only follows the viewport edge so continuous text entry stays stable.
-    pub pending_caret_reveal_center_when_low: bool,
     pub top_visible_line: usize,
     pub scrolled_from_top: bool,
     source_snapshot: Option<SourceSnapshotCache>,

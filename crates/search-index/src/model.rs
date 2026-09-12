@@ -13,6 +13,22 @@ pub struct IndexDocument {
     pub content_hash: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexExpectedDocument {
+    pub relative_path: String,
+    pub mtime_ns: i64,
+    pub size_bytes: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexAudit {
+    pub indexed_documents: usize,
+    pub indexed_fts_documents: usize,
+    pub missing_paths: Vec<String>,
+    pub outdated_paths: Vec<String>,
+    pub stale_paths: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchHit {
     pub generation: QueryGeneration,
@@ -45,6 +61,10 @@ pub enum IndexCommand {
         title: Option<String>,
     },
     Flush(std::sync::mpsc::SyncSender<()>),
+    AuditDocuments {
+        expected_documents: Vec<IndexExpectedDocument>,
+        reply: std::sync::mpsc::SyncSender<Result<IndexAudit, String>>,
+    },
     Shutdown,
 }
 
@@ -78,6 +98,8 @@ pub struct SearchRequest {
     pub user_query: String,
     pub scope: Option<SearchScope>,
     pub forced_raw: bool,
+    /// Emit detailed index/query cardinality diagnostics for an explicitly diagnostic app run.
+    pub diagnostics: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +108,8 @@ pub enum SearchWorkerResult {
         generation: QueryGeneration,
         hits: Vec<SearchHit>,
         interpretation: QueryInterpretation,
+        /// Number of committed file rows visible to the reader connection for this query.
+        indexed_documents: usize,
     },
     InvalidQuery {
         generation: QueryGeneration,
