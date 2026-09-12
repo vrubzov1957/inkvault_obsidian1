@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 7;
+pub const APP_SETTINGS_SCHEMA: u32 = 8;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -209,6 +209,10 @@ pub struct AppSettings {
     /// host-owned `plugin-id::command-id` key; disabled plugins remain in the preference so their
     /// previous position is restored when they are enabled again.
     pub activity_rail_plugin_order: Vec<String>,
+    /// Automatically commit all Git-reported changes in the active vault. Zero disables it.
+    /// The worker uses only `git status` output; InkVault never scans arbitrary files to infer
+    /// changes for this feature.
+    pub git_auto_commit_interval_minutes: u32,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
     /// Keep the editor content centered at the readable-column cap instead of filling the viewport.
@@ -247,6 +251,7 @@ impl Default for AppSettings {
             read_aloud: ReadAloudSettings::default(),
             activity_rail_system_order: Vec::new(),
             activity_rail_plugin_order: Vec::new(),
+            git_auto_commit_interval_minutes: 0,
             show_line_numbers: false,
             limit_editor_width: true,
             show_markdown_source: false,
@@ -324,8 +329,20 @@ impl AppSettings {
         self.read_aloud.approved_origins.sort();
         self.read_aloud.approved_origins.dedup();
         self.read_aloud.approved_origins.truncate(64);
+        // Iteration 34 renames the old folder/open-vault rail key to the explicit Tree view key.
+        // Preserve the user's rail position instead of silently dropping the old stable key and
+        // appending the Tree button at the end of the visible defaults.
+        for key in &mut self.activity_rail_system_order {
+            if key.trim() == "open-vault" {
+                *key = "files-tree".into();
+            }
+        }
         normalize_activity_rail_order(&mut self.activity_rail_system_order, 32);
         normalize_activity_rail_order(&mut self.activity_rail_plugin_order, 512);
+        self.git_auto_commit_interval_minutes = match self.git_auto_commit_interval_minutes {
+            0 => 0,
+            minutes => minutes.clamp(5, 24 * 60),
+        };
         if self.ui_font_family.trim().is_empty() {
             self.ui_font_family = DEFAULT_UI_FONT_FAMILY.into();
         }
@@ -398,6 +415,8 @@ pub enum TreeSortMode {
     NameDescending,
     ModifiedNewest,
     ModifiedOldest,
+    CreatedNewest,
+    CreatedOldest,
     Manual,
 }
 
@@ -408,7 +427,9 @@ impl TreeSortMode {
             Self::NameAscending => Self::NameDescending,
             Self::NameDescending => Self::ModifiedNewest,
             Self::ModifiedNewest => Self::ModifiedOldest,
-            Self::ModifiedOldest | Self::Manual => Self::NameAscending,
+            Self::ModifiedOldest => Self::CreatedNewest,
+            Self::CreatedNewest => Self::CreatedOldest,
+            Self::CreatedOldest | Self::Manual => Self::NameAscending,
         }
     }
 
@@ -419,6 +440,8 @@ impl TreeSortMode {
             Self::NameDescending => "Name Z-A",
             Self::ModifiedNewest => "Modified newest",
             Self::ModifiedOldest => "Modified oldest",
+            Self::CreatedNewest => "Created newest",
+            Self::CreatedOldest => "Created oldest",
             Self::Manual => "Manual",
         }
     }
@@ -462,6 +485,10 @@ pub struct VaultSession {
     pub tab_flows: Vec<SessionTab>,
     pub active_tab_index: Option<usize>,
     pub tree_sort: TreeSortMode,
+    /// Independent ordering for the one-level Files view.
+    pub flat_file_sort: TreeSortMode,
+    /// Reveal the active note in whichever Files view is currently selected.
+    pub sidebar_follow_active_file: bool,
     pub per_file_cursor_and_scroll_lru: Vec<FileCursorScrollState>,
     /// Derived launcher history. These live in the app-support session cache, never in vault Markdown.
     pub spotlight_files: Vec<FrecencyEntry>,
@@ -481,6 +508,8 @@ impl Default for VaultSession {
             tab_flows: Vec::new(),
             active_tab_index: None,
             tree_sort: TreeSortMode::default(),
+            flat_file_sort: TreeSortMode::default(),
+            sidebar_follow_active_file: false,
             per_file_cursor_and_scroll_lru: Vec::new(),
             spotlight_files: Vec::new(),
             spotlight_commands: Vec::new(),
@@ -814,6 +843,8 @@ mod tests {
         assert_eq!(state.cursor_offset, 9);
         assert_eq!(state.selection_anchor_offset, None);
         assert_eq!(state.top_line, 4);
+        assert_eq!(session.flat_file_sort, TreeSortMode::NameAscending);
+        assert!(!session.sidebar_follow_active_file);
     }
 
     #[test]
@@ -964,6 +995,19 @@ mod tests {
         assert_eq!(settings.tree_font_family, DEFAULT_TREE_FONT_FAMILY);
         assert_eq!(settings.editor_font_family, DEFAULT_EDITOR_FONT_FAMILY);
         assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
+        assert_eq!(settings.git_auto_commit_interval_minutes, 0);
+    }
+
+    #[test]
+    fn git_auto_commit_interval_defaults_off_and_clamps_enabled_values() {
+        let mut settings = AppSettings::default();
+        assert_eq!(settings.git_auto_commit_interval_minutes, 0);
+        settings.git_auto_commit_interval_minutes = 1;
+        settings.normalize();
+        assert_eq!(settings.git_auto_commit_interval_minutes, 5);
+        settings.git_auto_commit_interval_minutes = 10_000;
+        settings.normalize();
+        assert_eq!(settings.git_auto_commit_interval_minutes, 24 * 60);
     }
 
     #[test]
@@ -971,6 +1015,7 @@ mod tests {
         let mut settings = AppSettings {
             activity_rail_system_order: vec![
                 " search ".into(),
+                "open-vault".into(),
                 "read-aloud".into(),
                 "search".into(),
                 String::new(),
@@ -985,7 +1030,7 @@ mod tests {
         settings.normalize();
         assert_eq!(
             settings.activity_rail_system_order,
-            vec!["search", "read-aloud"]
+            vec!["search", "files-tree", "read-aloud"]
         );
         assert_eq!(
             settings.activity_rail_plugin_order,

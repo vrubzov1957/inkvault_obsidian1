@@ -19,6 +19,13 @@ use std::{
 pub const READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 1;
 pub const READ_ALOUD_SLOW_PREFETCH_AHEAD: usize = 2;
 const MAX_SYNTHESIS_IN_FLIGHT: usize = 2;
+// A 20 ms worker sleep used to sit directly on every segment boundary: the child could finish
+// immediately after a poll and the prepared successor would not be launched until the next
+// timeout. Poll an active process tightly enough that stitching latency stays below an audible
+// scheduling gap while retaining the coarse idle wait when nothing is playing.
+const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const SYNTHESIS_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const IDLE_WORKER_WAIT: Duration = Duration::from_millis(20);
 const WORKER_QUEUE_CAPACITY: usize = 16;
 const WORKER_RESULT_CAPACITY: usize = 64;
 const RECORD_RESULT_CAPACITY: usize = 32;
@@ -484,13 +491,23 @@ fn worker(rx: Receiver<WorkerRequest>, tx: SyncSender<SpeakEvent>) {
             continue;
         }
 
-        match rx.recv_timeout(Duration::from_millis(20)) {
+        match rx.recv_timeout(worker_wait_timeout(&state)) {
             Ok(request) => handle_worker_request(&mut state, request, &tx),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     reset_worker(&mut state);
+}
+
+fn worker_wait_timeout(state: &WorkerState) -> Duration {
+    if state.playing.is_some() {
+        PLAYBACK_POLL_INTERVAL
+    } else if !state.synthesis.is_empty() {
+        SYNTHESIS_POLL_INTERVAL
+    } else {
+        IDLE_WORKER_WAIT
+    }
 }
 
 fn handle_worker_request(
@@ -1318,6 +1335,22 @@ mod tests {
         }));
         assert!(state.is_audible());
         assert_eq!(state.status, PlaybackStatus::Playing);
+    }
+
+    #[test]
+    fn worker_waits_are_short_only_when_work_is_active() {
+        assert!(PLAYBACK_POLL_INTERVAL < SYNTHESIS_POLL_INTERVAL);
+        assert!(SYNTHESIS_POLL_INTERVAL < IDLE_WORKER_WAIT);
+        let mut state = WorkerState::default();
+        assert_eq!(worker_wait_timeout(&state), IDLE_WORKER_WAIT);
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        state.synthesis.push(PendingSynthesis {
+            request: request(7, 0),
+            receiver: rx,
+        });
+        assert_eq!(worker_wait_timeout(&state), SYNTHESIS_POLL_INTERVAL);
+        drop(tx);
     }
 
     #[test]

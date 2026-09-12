@@ -156,9 +156,13 @@ fn diff_snapshots(
             continue;
         }
         if let Some(old_node) = old.get(path) {
-            if old_node.modified != node.modified || old_node.size != node.size {
+            if old_node.created != node.created
+                || old_node.modified != node.modified
+                || old_node.size != node.size
+            {
                 deltas.push(VaultDelta::Changed(super::model::FileObservation {
                     path: path.clone(),
+                    created: node.created,
                     modified: node.modified,
                     size: node.size,
                 }));
@@ -166,6 +170,7 @@ fn diff_snapshots(
         } else {
             deltas.push(VaultDelta::Created(super::model::FileObservation {
                 path: path.clone(),
+                created: node.created,
                 modified: node.modified,
                 size: node.size,
             }));
@@ -199,6 +204,7 @@ mod known_rename_tests {
             relative_path: VaultRelativePath(path.into()),
             kind: VaultNodeKind::Markdown,
             flags: VaultNodeFlags::None,
+            created: None,
             modified: None,
             size: 1,
         }

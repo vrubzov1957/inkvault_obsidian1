@@ -21,6 +21,15 @@ pub struct FileStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitChange {
+    pub path: String,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub untracked: bool,
+    pub renamed_from: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitHistoryEntry {
     pub oid: String,
     pub committed_at: String,
@@ -76,6 +85,27 @@ pub enum GitRequest {
         from: String,
         to: String,
     },
+    RefreshChanges {
+        generation: u64,
+    },
+    SetStaged {
+        generation: u64,
+        path: String,
+        staged: bool,
+    },
+    CommitStaged {
+        generation: u64,
+        message: String,
+    },
+    CommitAll {
+        generation: u64,
+        message: String,
+    },
+    CommitChange {
+        generation: u64,
+        path: String,
+        message: String,
+    },
     Shutdown,
 }
 
@@ -122,6 +152,11 @@ pub enum GitResult {
         from: String,
         to: String,
         result: Result<(), String>,
+    },
+    Changes {
+        generation: u64,
+        result: Result<Vec<GitChange>, String>,
+        notice: Option<String>,
     },
 }
 
@@ -250,6 +285,70 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             from,
             to,
         },
+        GitRequest::RefreshChanges { generation } => GitResult::Changes {
+            generation,
+            result: command::status_all(root),
+            notice: None,
+        },
+        GitRequest::SetStaged {
+            generation,
+            path,
+            staged,
+        } => {
+            let result =
+                command::set_staged(root, &path, staged).and_then(|()| command::status_all(root));
+            GitResult::Changes {
+                generation,
+                result,
+                notice: Some(if staged {
+                    format!("Staged {path}")
+                } else {
+                    format!("Unstaged {path}")
+                }),
+            }
+        }
+        GitRequest::CommitStaged {
+            generation,
+            message,
+        } => {
+            let result =
+                command::commit_staged(root, &message).and_then(|()| command::status_all(root));
+            GitResult::Changes {
+                generation,
+                result,
+                notice: Some("Committed staged changes".into()),
+            }
+        }
+        GitRequest::CommitAll {
+            generation,
+            message,
+        } => {
+            let (result, notice) = match command::commit_all(root, &message) {
+                Ok(committed) => (
+                    command::status_all(root),
+                    committed.then(|| "Committed all Git changes".into()),
+                ),
+                Err(message) => (Err(message), None),
+            };
+            GitResult::Changes {
+                generation,
+                result,
+                notice,
+            }
+        }
+        GitRequest::CommitChange {
+            generation,
+            path,
+            message,
+        } => {
+            let result = command::commit_change(root, &path, &message)
+                .and_then(|()| command::status_all(root));
+            GitResult::Changes {
+                generation,
+                result,
+                notice: Some(format!("Committed {path}")),
+            }
+        }
         GitRequest::Shutdown => return,
     };
     let _ = tx.send_blocking(result);

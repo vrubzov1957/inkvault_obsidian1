@@ -28,12 +28,20 @@ pub enum Stage {
     EditorPointerPrepaint,
     EditorStaticPrepaint,
     EditorViewportPaint,
+    SidebarTreeBuild,
+    SidebarTreeRowMaterialize,
+    SidebarFlatBuild,
+    SidebarFlatRowMaterialize,
+    GlobalSearchBuild,
+    GlobalSearchRowMaterialize,
+    SpotlightBuild,
+    SpotlightRowMaterialize,
     MinimapPaint,
     MinimapAtlasBuild,
 }
 
 impl Stage {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 22] = [
         Self::WorkspaceBuild,
         Self::EditorHostBuild,
         Self::EditorPrepareSurface,
@@ -46,6 +54,14 @@ impl Stage {
         Self::EditorPointerPrepaint,
         Self::EditorStaticPrepaint,
         Self::EditorViewportPaint,
+        Self::SidebarTreeBuild,
+        Self::SidebarTreeRowMaterialize,
+        Self::SidebarFlatBuild,
+        Self::SidebarFlatRowMaterialize,
+        Self::GlobalSearchBuild,
+        Self::GlobalSearchRowMaterialize,
+        Self::SpotlightBuild,
+        Self::SpotlightRowMaterialize,
         Self::MinimapPaint,
         Self::MinimapAtlasBuild,
     ];
@@ -68,6 +84,14 @@ impl Stage {
             Self::EditorPointerPrepaint => "editor.pointer_prepaint",
             Self::EditorStaticPrepaint => "editor.static_prepaint",
             Self::EditorViewportPaint => "editor.viewport_paint",
+            Self::SidebarTreeBuild => "sidebar.tree_build",
+            Self::SidebarTreeRowMaterialize => "sidebar.tree_row",
+            Self::SidebarFlatBuild => "sidebar.flat_build",
+            Self::SidebarFlatRowMaterialize => "sidebar.flat_row",
+            Self::GlobalSearchBuild => "search.global_build",
+            Self::GlobalSearchRowMaterialize => "search.global_row",
+            Self::SpotlightBuild => "spotlight.build",
+            Self::SpotlightRowMaterialize => "spotlight.row",
             Self::MinimapPaint => "minimap.paint",
             Self::MinimapAtlasBuild => "minimap.atlas_build",
         }
@@ -101,10 +125,16 @@ pub enum Counter {
     EditorSourceBytes,
     EditorProjectionBlocks,
     EditorScrollDistancePx,
+    SidebarTreeRowsMaterialized,
+    SidebarFlatRowsMaterialized,
+    GlobalSearchRowsMaterialized,
+    SpotlightRowsMaterialized,
+    GlobalSearchScrollDistancePx,
+    SpotlightScrollDistancePx,
 }
 
 impl Counter {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 31] = [
         Self::WorkspaceFrames,
         Self::EditorSurfaceFrames,
         Self::EditorRowsMaterialized,
@@ -130,6 +160,12 @@ impl Counter {
         Self::EditorSourceBytes,
         Self::EditorProjectionBlocks,
         Self::EditorScrollDistancePx,
+        Self::SidebarTreeRowsMaterialized,
+        Self::SidebarFlatRowsMaterialized,
+        Self::GlobalSearchRowsMaterialized,
+        Self::SpotlightRowsMaterialized,
+        Self::GlobalSearchScrollDistancePx,
+        Self::SpotlightScrollDistancePx,
     ];
 
     const fn index(self) -> usize {
@@ -207,6 +243,10 @@ impl RenderTelemetry {
     fn add(&self, counter: Counter, value: u64) {
         self.counters[counter.index()].fetch_add(value, Ordering::Relaxed);
     }
+
+    fn set(&self, counter: Counter, value: u64) {
+        self.counters[counter.index()].store(value, Ordering::Relaxed);
+    }
 }
 
 static TELEMETRY: OnceLock<RenderTelemetry> = OnceLock::new();
@@ -244,6 +284,15 @@ pub fn add(counter: Counter, value: u64) {
 #[inline]
 pub fn increment(counter: Counter) {
     add(counter, 1);
+}
+
+/// Set an interval gauge. Unlike event counters, document/projection size should describe the
+/// current workload once rather than being multiplied by the number of frames rendered.
+#[inline]
+pub fn set(counter: Counter, value: u64) {
+    if let Some(telemetry) = TELEMETRY.get().filter(|telemetry| telemetry.enabled) {
+        telemetry.set(counter, value);
+    }
 }
 
 #[must_use]
@@ -344,7 +393,16 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
         miss_percent(number_misses, number_lookups),
     );
     eprintln!(
-        "  workload: source_bytes={source_bytes} projection_blocks={projection_blocks} scroll_distance_px={scroll_distance_px}"
+        "  workload: current_source_bytes={source_bytes} current_projection_blocks={projection_blocks} editor_scroll_px={scroll_distance_px}"
+    );
+    eprintln!(
+        "  sidebar/search: tree_rows={} flat_rows={} global_rows={} spotlight_rows={} global_scroll_px={} spotlight_scroll_px={}",
+        value(Counter::SidebarTreeRowsMaterialized),
+        value(Counter::SidebarFlatRowsMaterialized),
+        value(Counter::GlobalSearchRowsMaterialized),
+        value(Counter::SpotlightRowsMaterialized),
+        value(Counter::GlobalSearchScrollDistancePx),
+        value(Counter::SpotlightScrollDistancePx),
     );
     eprintln!(
         "  paint: known_ops={} editor_ops={} minimap_ops={} minimap_frames={} atlas_hit={} atlas_rebuild={} atlas_bytes={}",
@@ -374,7 +432,10 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
             max_ms,
         );
         printed += 1;
-        if printed >= 8 {
+        // Keep enough stage rows to make sidebar/search diagnostics visible even while editor
+        // scopes dominate the same interval. Twenty-two stages exist in total, so sixteen still
+        // keeps the report compact while avoiding the old top-8 blind spot.
+        if printed >= 16 {
             break;
         }
     }
