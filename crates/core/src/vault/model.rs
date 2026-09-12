@@ -32,6 +32,7 @@ pub struct VaultNode {
     pub relative_path: VaultRelativePath,
     pub kind: VaultNodeKind,
     pub flags: VaultNodeFlags,
+    pub created: Option<SystemTime>,
     pub modified: Option<SystemTime>,
     pub size: u64,
 }
@@ -74,6 +75,7 @@ impl VaultTreeSnapshot {
 #[derive(Clone, Debug)]
 pub struct FileObservation {
     pub path: VaultRelativePath,
+    pub created: Option<SystemTime>,
     pub modified: Option<SystemTime>,
     pub size: u64,
 }

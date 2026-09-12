@@ -4110,6 +4110,38 @@ These refinements preserve the existing safety/performance gates: no new depende
 no FTS schema migration, no new plugin authority, and no claim of native correctness/performance
 without target Rust checks and macOS runtime verification.
 
+## 35.12. Iteration 34 file projections, Source Control and render-observability amendment
+
+ADR-0025 records the narrow additions required by the Iteration-34 sidebar and TTS/performance work.
+They do not create a second vault model, Git authority or audio engine.
+
+- The sidebar may expose both the hierarchical tree and a one-level Files projection. Both read the
+  same `VaultTreeSnapshot`; folders exist only in the tree. Sort mode is session state and is
+  independent per projection. Manual tree and flat-file orders are separate non-authoritative
+  sequences in `.inkvault/vault.json`, so drag ordering never renames or moves filesystem entries.
+- Creation time joins modification time as optional observed filesystem metadata. Unsupported
+  creation timestamps remain unknown; they are not synthesized from modification time or vault
+  metadata. Creation-time sorting and hover details must therefore tolerate missing values.
+- “Follow active file” is one persisted session preference shared by the two Files projections.
+  Navigation may expand tree ancestors and reveal the active row, but `ListState` remains the only
+  scroll authority for either list.
+- Source Control is host-owned and is exposed only when Git proves the vault root is the exact
+  repository root. Change rows come from porcelain-v2 status, stage/unstage/commit actions remain
+  serialized through the existing Git worker, and an individual detected rename commits both path
+  sides together. Timed auto-commit is explicitly opt-in, defaults off, and may stage only paths
+  present in the status snapshot used for that operation.
+- Read Aloud removes the previous fixed 20 ms worker sleep from active segment handoff. Active
+  process polling is 2 ms, synthesis-only polling is 5 ms and idle wait remains 20 ms. This removes
+  InkVault-owned deterministic stitch delay without claiming that platform `say`/audio-player
+  process startup is physically gapless; target-host audio traces remain the proof gate.
+- Render telemetry treats current source/projection size as interval gauges, records editor/search
+  scroll distance, and adds tree/flat/global-search/Spotlight build and row-materialization scopes.
+  When high process CPU is not represented by those scopes, optimization must move to the measured
+  GPUI/layout/composition/invalidation boundary rather than rewriting editor caches speculatively.
+
+These changes preserve the existing no-new-dependency, filesystem-authority, `ListState` scroll and
+single-worker Git/TTS boundaries.
+
 ---
 
 # 36. Source basis and implementation choices

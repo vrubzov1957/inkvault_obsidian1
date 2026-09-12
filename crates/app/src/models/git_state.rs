@@ -1,4 +1,4 @@
-use crate::git::{FileStatus, GitHistoryEntry, GitRepoState};
+use crate::git::{FileStatus, GitChange, GitHistoryEntry, GitRepoState};
 use inkvault_core::{DocumentId, Revision};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
@@ -35,6 +35,11 @@ pub struct GitUiState {
     pub history_generation: u64,
     pub preview_generation: u64,
     pub operation_generation: u64,
+    pub changes_generation: u64,
+    pub changes_loading: bool,
+    pub changes: Arc<[GitChange]>,
+    pub changes_refresh_due: Option<Instant>,
+    pub next_auto_commit_due: Option<Instant>,
     pub last_status_signature: Option<(DocumentId, Revision, String)>,
     pub active_status: Option<ActiveGitFileStatus>,
     pub status_refresh_due: Option<Instant>,
@@ -63,6 +68,11 @@ impl Default for GitUiState {
             history_generation: 0,
             preview_generation: 0,
             operation_generation: 0,
+            changes_generation: 0,
+            changes_loading: false,
+            changes: Arc::from([]),
+            changes_refresh_due: None,
+            next_auto_commit_due: None,
             last_status_signature: None,
             active_status: None,
             status_refresh_due: Some(Instant::now()),
@@ -108,5 +118,10 @@ impl GitUiState {
         self.history_generation = 0;
         self.preview_generation = 0;
         self.operation_generation = 0;
+        self.changes_generation = 0;
+        self.changes_loading = false;
+        self.changes = Arc::from([]);
+        self.changes_refresh_due = None;
+        self.next_auto_commit_due = None;
     }
 }

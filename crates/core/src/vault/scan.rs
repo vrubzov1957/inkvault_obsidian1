@@ -119,6 +119,7 @@ pub(crate) fn scan_vault_preserving_ids(
                     relative_path,
                     kind: VaultNodeKind::Folder,
                     flags: VaultNodeFlags::None,
+                    created: metadata.as_ref().and_then(|value| value.created().ok()),
                     modified: metadata.as_ref().and_then(|value| value.modified().ok()),
                     size: 0,
                 });
@@ -144,6 +145,7 @@ pub(crate) fn scan_vault_preserving_ids(
                 relative_path,
                 kind,
                 flags: VaultNodeFlags::None,
+                created: metadata.as_ref().and_then(|value| value.created().ok()),
                 modified: metadata.as_ref().and_then(|value| value.modified().ok()),
                 size: metadata.map_or(0, |value| value.len()),
             });

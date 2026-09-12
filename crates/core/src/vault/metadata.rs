@@ -16,7 +16,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const VAULT_METADATA_SCHEMA: u32 = 2;
+pub const VAULT_METADATA_SCHEMA: u32 = 3;
 
 /// Presentation state that belongs to one vault rather than to the application installation.
 /// Theme definitions themselves remain in the application registry; the vault stores only the
@@ -127,6 +127,10 @@ pub struct VaultMetadata {
     /// directory may coexist here; sibling comparison simply uses their relative ranks.
     #[serde(default)]
     pub manual_tree_order: Vec<VaultRelativePath>,
+    /// Independent manual order for the flat one-level Files view. Directory hierarchy is not
+    /// represented in this sequence; folders are omitted.
+    #[serde(default)]
+    pub manual_flat_file_order: Vec<VaultRelativePath>,
     /// Per-note source language. Normal Markdown notes may omit an entry; managed external mirrors
     /// persist the original source language here so their opaque `.md` cache extension never
     /// changes rendering semantics.
@@ -251,6 +255,7 @@ pub fn ensure_metadata(root: &Path, app_version: &str) -> CoreResult<VaultMetada
         last_opened_with: app_version.to_owned(),
         presentation: None,
         manual_tree_order: Vec::new(),
+        manual_flat_file_order: Vec::new(),
         documents: Vec::new(),
     };
     write_metadata(&path, &metadata)?;
@@ -304,6 +309,7 @@ mod tests {
         assert_eq!(metadata.schema, VAULT_METADATA_SCHEMA);
         assert!(metadata.presentation.is_none());
         assert!(metadata.manual_tree_order.is_empty());
+        assert!(metadata.manual_flat_file_order.is_empty());
     }
 
     #[test]

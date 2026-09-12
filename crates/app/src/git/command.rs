@@ -1,6 +1,6 @@
 use super::{
     parse,
-    worker::{FileStatus, GitHistoryEntry, GitRepoState},
+    worker::{FileStatus, GitChange, GitHistoryEntry, GitRepoState},
 };
 use std::{
     io::Read,
@@ -167,6 +167,167 @@ pub fn status_file(root: &Path, path: &str) -> Result<FileStatus, String> {
     Ok(parse::parse_porcelain_v2(&output.stdout))
 }
 
+pub fn status_all(root: &Path) -> Result<Vec<GitChange>, String> {
+    let mut command = git_command(root);
+    command.args([
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+    ]);
+    let output = run(command)?;
+    if !output.status.success() {
+        return Err(stderr_message(&output));
+    }
+    parse_status_changes(&output.stdout)
+}
+
+fn parse_status_changes(bytes: &[u8]) -> Result<Vec<GitChange>, String> {
+    let mut records = bytes.split(|byte| *byte == 0).peekable();
+    let mut changes = Vec::new();
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(record)
+            .map_err(|_| "Git status path is not valid UTF-8".to_owned())?;
+        let kind = text.as_bytes()[0];
+        let (xy, path, renamed_from) = match kind {
+            b'1' => {
+                let mut fields = text.splitn(9, ' ');
+                let _kind = fields.next();
+                let xy = fields.next().unwrap_or_default();
+                for _ in 0..6 {
+                    let _ = fields.next();
+                }
+                let path = fields.next().unwrap_or_default();
+                (xy, path, None)
+            }
+            b'2' => {
+                let mut fields = text.splitn(10, ' ');
+                let _kind = fields.next();
+                let xy = fields.next().unwrap_or_default();
+                for _ in 0..7 {
+                    let _ = fields.next();
+                }
+                let path = fields.next().unwrap_or_default();
+                let original = records
+                    .next()
+                    .ok_or_else(|| "Git rename status is missing its original path".to_owned())?;
+                let original = std::str::from_utf8(original)
+                    .map_err(|_| "Git rename source path is not valid UTF-8".to_owned())?;
+                (xy, path, Some(original.to_owned()))
+            }
+            b'?' => ("??", text.strip_prefix("? ").unwrap_or_default(), None),
+            b'!' => continue,
+            _ => continue,
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let mut chars = xy.chars();
+        let x = chars.next().unwrap_or('.');
+        let y = chars.next().unwrap_or('.');
+        changes.push(GitChange {
+            path: path.to_owned(),
+            staged: x != '.' && x != '?',
+            unstaged: y != '.' || xy == "??",
+            untracked: xy == "??",
+            renamed_from,
+        });
+    }
+    changes.sort_by(|a, b| {
+        a.path
+            .to_lowercase()
+            .cmp(&b.path.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(changes)
+}
+
+pub fn set_staged(root: &Path, path: &str, staged: bool) -> Result<(), String> {
+    let status_paths = status_all(root)?
+        .into_iter()
+        .find(|change| change.path == path)
+        .map(|change| {
+            let mut paths = vec![change.path];
+            if let Some(original) = change.renamed_from {
+                paths.push(original);
+            }
+            paths
+        })
+        .unwrap_or_else(|| vec![path.to_owned()]);
+    let mut command = git_command(root);
+    if staged {
+        command.args(["add", "-A", "--"]);
+    } else {
+        command.args(["reset", "--"]);
+    }
+    command.args(&status_paths);
+    let output = run(command)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    if !staged {
+        // `git reset -- <path>` needs HEAD. A repository with staged files before its first
+        // commit has no HEAD yet; removing only this path from the index is the safe equivalent.
+        let mut fallback = git_command(root);
+        fallback.args(["rm", "--cached", "--ignore-unmatch", "--"]);
+        fallback.args(&status_paths);
+        let fallback_output = run(fallback)?;
+        if fallback_output.status.success() {
+            return Ok(());
+        }
+    }
+    Err(stderr_message(&output))
+}
+
+fn ensure_staged_changes(root: &Path) -> Result<(), String> {
+    let mut command = git_command(root);
+    command.args(["diff", "--cached", "--quiet", "--exit-code"]);
+    let output = run(command)?;
+    match output.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => Err("There are no staged changes to commit".into()),
+        _ => Err(stderr_message(&output)),
+    }
+}
+
+pub fn commit_staged(root: &Path, message: &str) -> Result<(), String> {
+    ensure_staged_changes(root)?;
+    let mut command = git_command(root);
+    command.args(["commit", "-m"]);
+    command.arg(message);
+    let output = run(command)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(stderr_message(&output))
+    }
+}
+
+pub fn commit_all(root: &Path, message: &str) -> Result<bool, String> {
+    let changes = status_all(root)?;
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    let mut add = git_command(root);
+    add.args(["add", "-A", "--"]);
+    for change in &changes {
+        add.arg(&change.path);
+        if let Some(original) = &change.renamed_from {
+            add.arg(original);
+        }
+    }
+    let output = run(add)?;
+    if !output.status.success() {
+        return Err(stderr_message(&output));
+    }
+    commit_staged(root, message)?;
+    Ok(true)
+}
+
 pub fn commit_file(root: &Path, path: &str, message: &str) -> Result<FileStatus, String> {
     let status = status_file(root, path)?;
     if !status.changed {
@@ -213,6 +374,32 @@ pub fn commit_file(root: &Path, path: &str, message: &str) -> Result<FileStatus,
         return Err(message);
     }
     status_file(root, path)
+}
+
+/// Commit one row from the workspace change list without absorbing unrelated staged work.
+/// Porcelain-v2 reports a detected rename as one destination row plus its source path, so both
+/// pathspecs must participate in the path-limited commit or Git would split the rename into an
+/// addition/deletion pair across separate commits.
+pub fn commit_change(root: &Path, path: &str, message: &str) -> Result<(), String> {
+    let change = status_all(root)?
+        .into_iter()
+        .find(|change| change.path == path);
+    let Some(original) = change.and_then(|change| change.renamed_from) else {
+        return commit_file(root, path, message).map(|_| ());
+    };
+
+    let mut commit = git_command(root);
+    commit.args(["commit", "--only", "-m"]);
+    commit.arg(message);
+    commit.arg("--");
+    commit.arg(&original);
+    commit.arg(path);
+    let output = run(commit)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(stderr_message(&output))
+    }
 }
 
 pub fn has_history(root: &Path, path: &str) -> Result<bool, String> {
@@ -411,6 +598,86 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         output
+    }
+
+    #[test]
+    fn parses_workspace_status_with_staged_unstaged_and_rename() {
+        let bytes = b"1 M. N... 100644 100644 100644 abc def staged.md\0\
+1 .M N... 100644 100644 100644 abc def dirty name.md\0\
+? new.md\0\
+2 R. N... 100644 100644 100644 abc def R100 renamed.md\0old.md\0";
+        let changes = parse_status_changes(bytes).expect("status parse");
+        assert_eq!(changes.len(), 4);
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.path == "staged.md" && change.staged && !change.unstaged)
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.path == "dirty name.md" && !change.staged && change.unstaged)
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.path == "new.md" && change.untracked)
+        );
+        assert!(changes.iter().any(|change| change.path == "renamed.md"
+            && change.renamed_from.as_deref() == Some("old.md")));
+    }
+
+    #[test]
+    fn committing_one_detected_rename_keeps_unrelated_staged_work() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        fs::create_dir_all(&root).expect("create repo dir");
+        assert_git_ok(&root, &["init", "--initial-branch=main"]);
+        assert_git_ok(&root, &["config", "user.name", "InkVault Test"]);
+        assert_git_ok(
+            &root,
+            &["config", "user.email", "inkvault-test@example.invalid"],
+        );
+
+        fs::write(root.join("old.md"), "rename me\n").expect("write rename source");
+        fs::write(root.join("unrelated.md"), "base\n").expect("write unrelated baseline");
+        assert_git_ok(&root, &["add", "--", "old.md", "unrelated.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        assert_git_ok(&root, &["mv", "--", "old.md", "new.md"]);
+        fs::write(root.join("unrelated.md"), "staged unrelated\n").expect("change unrelated");
+        assert_git_ok(&root, &["add", "--", "unrelated.md"]);
+
+        commit_change(&root, "new.md", "rename only").expect("commit detected rename");
+        let committed = String::from_utf8_lossy(
+            &assert_git_ok(
+                &root,
+                &[
+                    "show",
+                    "--format=",
+                    "--name-status",
+                    "--find-renames",
+                    "HEAD",
+                ],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert!(
+            committed
+                .lines()
+                .any(|line| line.starts_with('R') && line.contains("\told.md\tnew.md")),
+            "individual change commit should keep the rename atomic: {committed:?}"
+        );
+        let still_staged = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["diff", "--cached", "--name-only"]).stdout,
+        )
+        .to_string();
+        assert_eq!(still_staged.trim(), "unrelated.md");
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

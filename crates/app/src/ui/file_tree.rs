@@ -58,6 +58,42 @@ pub fn ordered_paths(
     paths
 }
 
+/// Project every supported file into a one-level list. Folder hierarchy remains filesystem
+/// authority; this view intentionally omits folders and owns an independent manual order.
+#[must_use]
+pub fn flat_files_with_manual_order(
+    tree: &VaultTreeSnapshot,
+    sort_mode: TreeSortMode,
+    manual_order: &[VaultRelativePath],
+) -> Vec<VaultNode> {
+    let manual_rank = manual_order
+        .iter()
+        .enumerate()
+        .map(|(rank, path)| (path.0.as_str(), rank))
+        .collect::<HashMap<_, _>>();
+    let mut files = tree
+        .nodes
+        .iter()
+        .filter(|node| !matches!(&node.kind, VaultNodeKind::Folder))
+        .cloned()
+        .collect::<Vec<_>>();
+    files.sort_by(|a, b| compare_flat_nodes(a, b, sort_mode, &manual_rank));
+    files
+}
+
+/// Stable one-level path order used to seed flat Manual mode before the first drag.
+#[must_use]
+pub fn ordered_flat_file_paths(
+    tree: &VaultTreeSnapshot,
+    sort_mode: TreeSortMode,
+    manual_order: &[VaultRelativePath],
+) -> Vec<VaultRelativePath> {
+    flat_files_with_manual_order(tree, sort_mode, manual_order)
+        .into_iter()
+        .map(|node| node.relative_path)
+        .collect()
+}
+
 /// Move one already-ranked path immediately before another path.
 ///
 /// Drag targets represent a visible insertion position, not a direction-dependent swap. Adjust
@@ -210,6 +246,56 @@ fn compare_nodes(
                 .then_with(|| a.modified.cmp(&b.modified))
                 .then_with(name_ascending)
         }
+        TreeSortMode::CreatedNewest => {
+            let a_folder = matches!(&a.kind, VaultNodeKind::Folder);
+            let b_folder = matches!(&b.kind, VaultNodeKind::Folder);
+            b_folder
+                .cmp(&a_folder)
+                .then_with(|| b.created.cmp(&a.created))
+                .then_with(name_ascending)
+        }
+        TreeSortMode::CreatedOldest => {
+            let a_folder = matches!(&a.kind, VaultNodeKind::Folder);
+            let b_folder = matches!(&b.kind, VaultNodeKind::Folder);
+            b_folder
+                .cmp(&a_folder)
+                .then_with(|| a.created.cmp(&b.created))
+                .then_with(name_ascending)
+        }
+    }
+}
+
+fn compare_flat_nodes(
+    a: &VaultNode,
+    b: &VaultNode,
+    sort_mode: TreeSortMode,
+    manual_rank: &HashMap<&str, usize>,
+) -> Ordering {
+    let name_ascending = || {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.relative_path.0.cmp(&b.relative_path.0))
+    };
+    match sort_mode {
+        TreeSortMode::Manual => manual_rank
+            .get(a.relative_path.0.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+            .cmp(
+                &manual_rank
+                    .get(b.relative_path.0.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            )
+            .then_with(name_ascending),
+        TreeSortMode::NameAscending => name_ascending(),
+        TreeSortMode::NameDescending => name_ascending().reverse(),
+        TreeSortMode::ModifiedNewest => b.modified.cmp(&a.modified).then_with(name_ascending),
+        TreeSortMode::ModifiedOldest => a.modified.cmp(&b.modified).then_with(name_ascending),
+        TreeSortMode::CreatedNewest => b.created.cmp(&a.created).then_with(name_ascending),
+        TreeSortMode::CreatedOldest => a.created.cmp(&b.created).then_with(name_ascending),
     }
 }
 
@@ -230,6 +316,7 @@ mod tests {
                 VaultNodeKind::Markdown
             },
             flags: inkvault_core::vault::VaultNodeFlags::None,
+            created: None,
             modified,
             size: 0,
         }
@@ -320,6 +407,58 @@ mod tests {
         );
         assert_eq!(
             ordered_paths(&tree, TreeSortMode::Manual, &manual),
+            manual.to_vec()
+        );
+    }
+
+    #[test]
+    fn created_time_sorting_is_available_to_tree_and_flat_views() {
+        let mut older = node(1, "older.md", false, None);
+        older.created = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10));
+        let mut newer = node(2, "newer.md", false, None);
+        newer.created = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(20));
+        let tree = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from([older, newer]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        };
+
+        let tree_rows = visible_rows(&tree, &HashSet::new(), TreeSortMode::CreatedNewest);
+        assert_eq!(
+            tree_rows
+                .iter()
+                .map(|row| row.node.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["newer.md", "older.md"]
+        );
+        assert_eq!(
+            ordered_flat_file_paths(&tree, TreeSortMode::CreatedOldest, &[]),
+            vec![
+                VaultRelativePath("older.md".into()),
+                VaultRelativePath("newer.md".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn flat_files_ignore_folders_and_have_independent_manual_order() {
+        let tree = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from([
+                node(1, "folder", true, None),
+                node(2, "a.md", false, None),
+                node(3, "b.md", false, None),
+            ]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        };
+        let manual = [
+            VaultRelativePath("b.md".into()),
+            VaultRelativePath("a.md".into()),
+        ];
+        assert_eq!(
+            ordered_flat_file_paths(&tree, TreeSortMode::Manual, &manual),
             manual.to_vec()
         );
     }

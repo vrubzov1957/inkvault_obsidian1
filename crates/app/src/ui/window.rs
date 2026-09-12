@@ -46,7 +46,8 @@ use crate::{
         },
         editor_block,
         file_tree::{
-            VisibleTreeRow, move_manual_path_before, ordered_paths, visible_rows_with_manual_order,
+            VisibleTreeRow, flat_files_with_manual_order, move_manual_path_before,
+            ordered_flat_file_paths, ordered_paths, visible_rows_with_manual_order,
         },
         icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
@@ -104,7 +105,7 @@ use inkvault_core::{
     },
     speech::build_speech_plan,
     vault::{
-        TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNodeKind,
+        TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNode, VaultNodeKind,
         VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, create_note,
         full_reconcile, full_reconcile_after_rename, move_to, move_to_trash,
         reconcile_snapshot_after_known_rename, rename, save_metadata, save_vault_decorations,
@@ -145,8 +146,14 @@ const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
 const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
 const TREE_DRAG_THRESHOLD_PX: f32 = 5.0;
 const ACTIVITY_RAIL_DRAG_THRESHOLD_PX: f32 = 5.0;
-const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER: [&str; 4] =
-    ["search", "read-aloud", "new-note", "open-vault"];
+const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER: [&str; 6] = [
+    "files-tree",
+    "files-flat",
+    "search",
+    "read-aloud",
+    "git-changes",
+    "new-note",
+];
 const EDITOR_TOOLBAR_HORIZONTAL_PADDING: f32 = 12.0;
 const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
 const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
@@ -175,6 +182,7 @@ const TABLE_CELL_RULE_WIDTH: f32 = 1.0;
 const TABLE_ROW_EDGE_WIDTH: f32 = 1.0;
 const TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
+const GIT_CHANGES_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const GIT_HISTORY_LIMIT: usize = 100;
 const MINIMAP_UPDATE_DELAY: Duration = Duration::from_millis(400);
 const MINIMAP_RETRY_DELAY: Duration = Duration::from_millis(120);
@@ -185,6 +193,19 @@ const SCROLL_TO_TOP_FRAMES: u8 = 9;
 const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
 const BASE_REM_SIZE: f32 = 16.0;
 const UI_ZOOM_STEP: f32 = 0.10;
+
+// GPUI 0.2.2 owns tooltip show/hide timing internally and does not expose a per-element
+// show-delay. This marker keeps the intended hover delay explicit at the call site so rows that
+// carry rich hover cards stay quiet until the user deliberately dwells on them.
+trait TooltipShowDelay {
+    fn tooltip_show_delay(self, delay: Duration) -> Self;
+}
+
+impl TooltipShowDelay for gpui::Stateful<gpui::Div> {
+    fn tooltip_show_delay(self, _delay: Duration) -> Self {
+        self
+    }
+}
 
 fn activity_rail_plugin_key(plugin_id: &str, command_id: &str) -> String {
     format!("{plugin_id}::{command_id}")
@@ -286,6 +307,57 @@ fn unix_now_ms() -> i64 {
         .map_or(0, |duration| {
             duration.as_millis().min(i64::MAX as u128) as i64
         })
+}
+
+fn git_auto_commit_interval_label(minutes: u32) -> String {
+    match minutes {
+        0 => "Off".into(),
+        60 => "Every hour".into(),
+        minutes if minutes % 60 == 0 => format!("Every {} hours", minutes / 60),
+        minutes => format!("Every {minutes} min"),
+    }
+}
+
+fn next_git_auto_commit_interval(minutes: u32) -> u32 {
+    match minutes {
+        0 => 15,
+        1..=15 => 30,
+        16..=30 => 60,
+        31..=60 => 120,
+        61..=120 => 360,
+        _ => 0,
+    }
+}
+
+fn utc_timestamp_label(value: Option<SystemTime>) -> String {
+    let Some(value) = value else {
+        return "Unknown".into();
+    };
+    let Ok(duration) = value.duration_since(UNIX_EPOCH) else {
+        return "Before Unix epoch".into();
+    };
+    let seconds = duration.as_secs().min(i64::MAX as u64) as i64;
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = day_seconds / 3_600;
+    let minute = (day_seconds % 3_600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+// Howard Hinnant's civil-from-days transform. Keeping this tiny formatter local avoids pulling a
+// date/time dependency into the core file metadata path just for a hover tooltip.
+fn civil_from_days(days_since_unix_epoch: i64) -> (i64, i64, i64) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 }.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096).div_euclid(365);
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2).div_euclid(153);
+    let d = doy - (153 * mp + 2).div_euclid(5) + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
 fn effective_external_status(
@@ -1023,6 +1095,7 @@ struct GitRenameInFlight {
 enum ContextMenuTarget {
     Editor,
     Tree(FileId),
+    SidebarSort(SidebarFileView),
     Document,
 }
 
@@ -1272,6 +1345,7 @@ impl SettingsWindow {
                 let top_line = workspace.editor_list.logical_scroll_top().item_ix;
                 let top_source_line = workspace.editor.source_line_for_block_index(top_line);
                 workspace.app.settings = settings.clone();
+                workspace.git.next_auto_commit_due = None;
                 workspace.read_aloud.follow = settings.read_aloud.follow;
                 workspace.read_aloud_backend = workspace
                     .read_aloud_backend_from_settings()
@@ -2907,23 +2981,47 @@ impl SettingsWindow {
                     );
             }
             SettingsSection::FilesAndLinks => {
-                card = card.child(
-                    Self::setting_row(
-                        &self.settings,
-                        "File tree sort",
-                        "Cycle the persisted per-vault ordering used by the tree.",
+                let auto_commit =
+                    git_auto_commit_interval_label(self.settings.git_auto_commit_interval_minutes);
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "File tree sort",
+                            "The sidebar sort button exposes the full sort menu; this setting cycles the default tree order.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-tree-sort",
+                            self.tree_sort.label(),
+                            cx.listener(|this, _, _, cx| {
+                                this.tree_sort = this.tree_sort.next();
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
                     )
-                    .child(Self::control_button(
-                        &self.settings,
-                        "settings-window-tree-sort",
-                        self.tree_sort.label(),
-                        cx.listener(|this, _, _, cx| {
-                            this.tree_sort = this.tree_sort.next();
-                            this.apply_to_workspace(cx);
-                            cx.notify();
-                        }),
-                    )),
-                );
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Automatic Git commits",
+                            "Off by default. When enabled, commit only paths reported by Git as changed.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-git-auto-commit",
+                            auto_commit,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.git_auto_commit_interval_minutes =
+                                    next_git_auto_commit_interval(
+                                        this.settings.git_auto_commit_interval_minutes,
+                                    );
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    );
             }
             SettingsSection::Hotkeys => {
                 card = card.child(
@@ -3453,11 +3551,25 @@ struct ScrollbarDrag {
     pointer_delta: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarFileView {
+    Tree,
+    Flat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarPanelMode {
+    Tree,
+    FlatFiles,
+    GitChanges,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TreeDragState {
     file_id: FileId,
     origin: Point<Pixels>,
     dragging: bool,
+    view: SidebarFileView,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4175,6 +4287,42 @@ impl Render for TtsControlTooltip {
     }
 }
 
+struct FileRowTooltip {
+    name: SharedString,
+    created: SharedString,
+    modified: SharedString,
+}
+
+impl Render for FileRowTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(rems(28.0))
+            .px_3()
+            .py_2()
+            .rounded_sm()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_size(px(11.0))
+            .text_color(TEXT_CHROME)
+            .child(self.name.clone())
+            .child(
+                div()
+                    .text_color(TEXT_MUTED)
+                    .child(format!("Created: {}", self.created)),
+            )
+            .child(
+                div()
+                    .text_color(TEXT_MUTED)
+                    .child(format!("Modified: {}", self.modified)),
+            )
+    }
+}
+
 #[derive(Clone)]
 struct PendingTtsConsent {
     backend: PluginTtsBackend,
@@ -4214,6 +4362,7 @@ pub struct WorkspaceWindow {
     read_aloud_recording: RecordingState,
     read_aloud_backend: SpeechBackend,
     read_aloud_panel_open: bool,
+    sidebar_panel_mode: SidebarPanelMode,
     pending_tts_consent: Option<PendingTtsConsent>,
     plugin_request_generation: u64,
     plugin_in_flight: Option<u64>,
@@ -4238,6 +4387,10 @@ pub struct WorkspaceWindow {
     tree_projection_cache: Option<TreeProjectionCache>,
     tree_expanded_epoch: u64,
     tree_manual_epoch: u64,
+    flat_manual_epoch: u64,
+    flat_list: ListState,
+    flat_list_ids: Vec<FileId>,
+    pending_sidebar_reveal: Option<FileId>,
     tree_drag: Option<TreeDragState>,
     activity_rail_drag: Option<ActivityRailDragState>,
     editor_surface: Entity<EditorSurface>,
@@ -4265,6 +4418,7 @@ pub struct WorkspaceWindow {
     search_input_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     search_mouse_selection_anchor_utf16: Option<usize>,
     git_history_list: ListState,
+    git_changes_list: ListState,
     caret_visible: bool,
     next_caret_toggle: Instant,
     rename_edit: Option<RenameEdit>,
@@ -4448,6 +4602,7 @@ impl WorkspaceWindow {
             read_aloud_recording: RecordingState::default(),
             read_aloud_backend: SpeechBackend::System,
             read_aloud_panel_open: false,
+            sidebar_panel_mode: SidebarPanelMode::Tree,
             pending_tts_consent: None,
             plugin_request_generation: 0,
             plugin_in_flight: None,
@@ -4478,6 +4633,10 @@ impl WorkspaceWindow {
             tree_projection_cache: None,
             tree_expanded_epoch: 0,
             tree_manual_epoch: 0,
+            flat_manual_epoch: 0,
+            flat_list: ListState::new(0, ListAlignment::Top, px(240.0)),
+            flat_list_ids: Vec::new(),
+            pending_sidebar_reveal: None,
             tree_drag: None,
             activity_rail_drag: None,
             editor_surface,
@@ -4497,6 +4656,7 @@ impl WorkspaceWindow {
             search_input_bounds: Rc::new(RefCell::new(None)),
             search_mouse_selection_anchor_utf16: None,
             git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
+            git_changes_list: ListState::new(0, ListAlignment::Top, px(160.0)),
             caret_visible: true,
             next_caret_toggle: Instant::now() + CARET_BLINK,
             rename_edit: None,
@@ -4535,6 +4695,9 @@ impl WorkspaceWindow {
         };
         if workspace.vault.tree_sort == TreeSortMode::Manual {
             workspace.ensure_manual_tree_order_seeded();
+        }
+        if workspace.vault.flat_file_sort == TreeSortMode::Manual {
+            workspace.ensure_manual_flat_file_order_seeded();
         }
         let restore_files = workspace
             .vault
@@ -4716,6 +4879,8 @@ impl WorkspaceWindow {
         changed |= self.maybe_dispatch_search_highlights();
         changed |= self.maybe_dispatch_find();
         changed |= self.maybe_dispatch_git_status();
+        changed |= self.maybe_dispatch_git_changes();
+        changed |= self.maybe_auto_commit_git();
         changed |= self.maybe_dispatch_minimap();
         changed |= self.capture_live_view_state_if_changed();
         changed |= self.maybe_persist_session();
@@ -6381,6 +6546,7 @@ impl WorkspaceWindow {
             }
         }
         self.vault.selected_node = Some(file_id);
+        self.request_sidebar_reveal_for_active_file();
         self.context_menu = None;
         self.editor.invalidate_projection();
         self.editor_list_document = None;
@@ -6432,6 +6598,7 @@ impl WorkspaceWindow {
             return;
         }
         self.vault.selected_node = self.vault.active_file();
+        self.request_sidebar_reveal_for_active_file();
         self.editor.invalidate_projection();
         self.editor_list_document = None;
         if let Some(file_id) = self.vault.active_file() {
@@ -6466,6 +6633,7 @@ impl WorkspaceWindow {
             return;
         };
         self.vault.selected_node = Some(file_id);
+        self.request_sidebar_reveal_for_active_file();
         self.editor.invalidate_projection();
         self.editor_list_document = None;
         self.ensure_note_loaded(file_id);
@@ -10039,6 +10207,178 @@ impl WorkspaceWindow {
         }
     }
 
+    fn schedule_git_changes_refresh(&mut self) {
+        if matches!(self.git.repo_state, GitRepoState::Ready) {
+            self.git.changes_refresh_due = Some(Instant::now());
+        }
+    }
+
+    fn maybe_dispatch_git_changes(&mut self) -> bool {
+        if !matches!(self.git.repo_state, GitRepoState::Ready)
+            || self.git.changes_loading
+            || self.git.operation_in_flight
+        {
+            return false;
+        }
+        let visible = self.sidebar_panel_mode == SidebarPanelMode::GitChanges;
+        let due = self
+            .git
+            .changes_refresh_due
+            .is_some_and(|due| Instant::now() >= due);
+        if !visible && !due {
+            return false;
+        }
+        if visible && self.git.changes_refresh_due.is_none() {
+            self.git.changes_refresh_due = Some(Instant::now());
+        }
+        if !self
+            .git
+            .changes_refresh_due
+            .is_some_and(|due| Instant::now() >= due)
+        {
+            return false;
+        }
+        let generation = self.git.next_generation();
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::RefreshChanges { generation })
+            .is_ok()
+        {
+            self.git.changes_generation = generation;
+            self.git.changes_loading = true;
+            self.git.changes_refresh_due = None;
+            true
+        } else {
+            self.git.changes_refresh_due = Some(Instant::now() + GIT_CHANGES_REFRESH_INTERVAL);
+            false
+        }
+    }
+
+    fn maybe_auto_commit_git(&mut self) -> bool {
+        let minutes = self.app.settings.git_auto_commit_interval_minutes;
+        if minutes == 0 || !matches!(self.git.repo_state, GitRepoState::Ready) {
+            self.git.next_auto_commit_due = None;
+            return false;
+        }
+        let now = Instant::now();
+        let interval = Duration::from_secs(u64::from(minutes) * 60);
+        let due = self.git.next_auto_commit_due.get_or_insert(now + interval);
+        if now < *due || self.git.operation_in_flight || self.git.changes_loading {
+            return false;
+        }
+        let generation = self.git.next_generation();
+        let request = GitRequest::CommitAll {
+            generation,
+            message: "InkVault automatic commit".into(),
+        };
+        if self.git_worker.requests.try_send(request).is_ok() {
+            self.git.operation_generation = generation;
+            self.git.operation_in_flight = true;
+            self.git.next_auto_commit_due = Some(now + interval);
+            true
+        } else {
+            self.git.next_auto_commit_due = Some(now + Duration::from_secs(30));
+            false
+        }
+    }
+
+    fn set_git_change_staged(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+        if self.git.operation_in_flight || !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return;
+        }
+        let generation = self.git.next_generation();
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::SetStaged {
+                generation,
+                path,
+                staged,
+            })
+            .is_ok()
+        {
+            self.git.operation_generation = generation;
+            self.git.operation_in_flight = true;
+            self.app.status_message = Some(if staged {
+                "Staging Git change…".into()
+            } else {
+                "Unstaging Git change…".into()
+            });
+        }
+        cx.notify();
+    }
+
+    fn commit_git_staged(&mut self, cx: &mut Context<Self>) {
+        if self.git.operation_in_flight || !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return;
+        }
+        let generation = self.git.next_generation();
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::CommitStaged {
+                generation,
+                message: "InkVault staged changes".into(),
+            })
+            .is_ok()
+        {
+            self.git.operation_generation = generation;
+            self.git.operation_in_flight = true;
+            self.app.status_message = Some("Committing staged Git changes…".into());
+        }
+        cx.notify();
+    }
+
+    fn commit_git_all(&mut self, cx: &mut Context<Self>) {
+        if self.git.operation_in_flight || !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return;
+        }
+        let generation = self.git.next_generation();
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::CommitAll {
+                generation,
+                message: "InkVault changes".into(),
+            })
+            .is_ok()
+        {
+            self.git.operation_generation = generation;
+            self.git.operation_in_flight = true;
+            self.app.status_message = Some("Committing Git changes…".into());
+        }
+        cx.notify();
+    }
+
+    fn commit_git_change(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.git.operation_in_flight || !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return;
+        }
+        let generation = self.git.next_generation();
+        let message = path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("InkVault change")
+            .to_owned();
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::CommitChange {
+                generation,
+                path,
+                message,
+            })
+            .is_ok()
+        {
+            self.git.operation_generation = generation;
+            self.git.operation_in_flight = true;
+            self.app.status_message = Some("Committing Git file…".into());
+        }
+        cx.notify();
+    }
+
     fn maybe_dispatch_git_status(&mut self) -> bool {
         if !matches!(self.git.repo_state, GitRepoState::Ready)
             || self.git.operation_in_flight
@@ -10106,7 +10446,11 @@ impl WorkspaceWindow {
                 self.git.clear_file_state();
                 if matches!(state, GitRepoState::Ready) {
                     self.git.status_refresh_due = Some(Instant::now());
+                    self.git.changes_refresh_due = Some(Instant::now());
+                    self.git.next_auto_commit_due = None;
                     self.show_notice("Git repository ready");
+                } else if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
+                    self.sidebar_panel_mode = SidebarPanelMode::Tree;
                 }
             }
             GitResult::Status {
@@ -10192,6 +10536,47 @@ impl WorkspaceWindow {
                         self.git.error = Some(message.clone());
                         self.app.status_message = Some(format!("Git commit failed: {message}"));
                         self.show_notice("Git commit failed");
+                    }
+                }
+            }
+            GitResult::Changes {
+                generation,
+                result,
+                notice,
+            } => {
+                if generation != self.git.changes_generation
+                    && generation != self.git.operation_generation
+                {
+                    return;
+                }
+                if generation == self.git.changes_generation {
+                    self.git.changes_loading = false;
+                }
+                if generation == self.git.operation_generation {
+                    self.git.operation_in_flight = false;
+                }
+                match result {
+                    Ok(changes) => {
+                        self.git.error = None;
+                        self.git.changes = changes.into();
+                        if self.git_changes_list.item_count() != self.git.changes.len() {
+                            self.git_changes_list.reset(self.git.changes.len());
+                        }
+                        if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
+                            self.git.changes_refresh_due =
+                                Some(Instant::now() + GIT_CHANGES_REFRESH_INTERVAL);
+                        }
+                        self.schedule_git_status_refresh();
+                        self.git.history_cache.clear();
+                        if let Some(notice) = notice {
+                            self.show_notice(notice);
+                        }
+                    }
+                    Err(message) => {
+                        self.git.error = Some(message.clone());
+                        self.app.status_message = Some(format!("Git changes: {message}"));
+                        self.git.changes_refresh_due =
+                            Some(Instant::now() + GIT_CHANGES_REFRESH_INTERVAL);
                     }
                 }
             }
@@ -11324,6 +11709,28 @@ impl WorkspaceWindow {
         }
     }
 
+    fn ensure_manual_flat_file_order_seeded(&mut self) {
+        let seed_sort = if self.vault.flat_file_sort == TreeSortMode::Manual {
+            TreeSortMode::NameAscending
+        } else {
+            self.vault.flat_file_sort
+        };
+        let next = if self.vault_metadata.manual_flat_file_order.is_empty() {
+            ordered_flat_file_paths(&self.vault.tree, seed_sort, &[])
+        } else {
+            ordered_flat_file_paths(
+                &self.vault.tree,
+                TreeSortMode::Manual,
+                &self.vault_metadata.manual_flat_file_order,
+            )
+        };
+        if next != self.vault_metadata.manual_flat_file_order {
+            self.vault_metadata.manual_flat_file_order = next;
+            self.flat_manual_epoch = self.flat_manual_epoch.wrapping_add(1);
+            self.persist_vault_metadata();
+        }
+    }
+
     fn rewrite_vault_metadata_path_prefix(
         &mut self,
         from: &VaultRelativePath,
@@ -11331,6 +11738,14 @@ impl WorkspaceWindow {
     ) {
         let mut changed = self.vault_metadata.rewrite_document_path_prefix(from, to);
         for path in &mut self.vault_metadata.manual_tree_order {
+            if let Some(rewritten) = rewritten_relative_path(path, from, to)
+                && *path != rewritten
+            {
+                *path = rewritten;
+                changed = true;
+            }
+        }
+        for path in &mut self.vault_metadata.manual_flat_file_order {
             if let Some(rewritten) = rewritten_relative_path(path, from, to)
                 && *path != rewritten
             {
@@ -11351,6 +11766,7 @@ impl WorkspaceWindow {
         }
         if changed {
             self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+            self.flat_manual_epoch = self.flat_manual_epoch.wrapping_add(1);
             self.persist_vault_metadata();
         }
     }
@@ -11362,6 +11778,11 @@ impl WorkspaceWindow {
             .manual_tree_order
             .retain(|path| !path_is_within(path, removed));
         changed |= before != self.vault_metadata.manual_tree_order.len();
+        let flat_before = self.vault_metadata.manual_flat_file_order.len();
+        self.vault_metadata
+            .manual_flat_file_order
+            .retain(|path| !path_is_within(path, removed));
+        changed |= flat_before != self.vault_metadata.manual_flat_file_order.len();
         if self
             .vault_metadata
             .presentation
@@ -11376,6 +11797,7 @@ impl WorkspaceWindow {
         }
         if changed {
             self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+            self.flat_manual_epoch = self.flat_manual_epoch.wrapping_add(1);
             self.persist_vault_metadata();
         }
     }
@@ -11434,31 +11856,85 @@ impl WorkspaceWindow {
         self.persist_vault_metadata();
     }
 
-    fn reconcile_manual_created_paths(&mut self, deltas: &[VaultDelta]) {
-        if self.vault.tree_sort != TreeSortMode::Manual {
+    fn place_manual_flat_file_path_after(
+        &mut self,
+        path: &VaultRelativePath,
+        reference: Option<&VaultRelativePath>,
+    ) {
+        if self.vault.flat_file_sort != TreeSortMode::Manual {
             return;
         }
-        let mut reference = self
+        let Some(node) = self.vault.tree.by_path(path) else {
+            return;
+        };
+        if matches!(&node.kind, VaultNodeKind::Folder) {
+            return;
+        }
+        self.ensure_manual_flat_file_order_seeded();
+        self.vault_metadata
+            .manual_flat_file_order
+            .retain(|known| known != path);
+        let insert_at = reference
+            .and_then(|reference| {
+                self.vault_metadata
+                    .manual_flat_file_order
+                    .iter()
+                    .position(|known| known == reference)
+            })
+            .map_or(self.vault_metadata.manual_flat_file_order.len(), |index| {
+                index + 1
+            });
+        self.vault_metadata.manual_flat_file_order.insert(
+            insert_at.min(self.vault_metadata.manual_flat_file_order.len()),
+            path.clone(),
+        );
+        self.flat_manual_epoch = self.flat_manual_epoch.wrapping_add(1);
+        self.persist_vault_metadata();
+    }
+
+    fn reconcile_manual_created_paths(&mut self, deltas: &[VaultDelta]) {
+        let mut tree_reference = self
             .vault
             .active_file()
             .and_then(|file_id| self.vault.path_for_file(file_id));
+        let mut flat_reference = tree_reference.clone();
         for delta in deltas {
-            if let VaultDelta::Created(observation) = delta {
-                self.place_manual_tree_path_after(&observation.path, reference.as_ref());
-                reference = Some(observation.path.clone());
+            let VaultDelta::Created(observation) = delta else {
+                continue;
+            };
+            if self.vault.tree_sort == TreeSortMode::Manual {
+                self.place_manual_tree_path_after(&observation.path, tree_reference.as_ref());
+                tree_reference = Some(observation.path.clone());
+            }
+            if self.vault.flat_file_sort == TreeSortMode::Manual {
+                self.place_manual_flat_file_path_after(&observation.path, flat_reference.as_ref());
+                if self
+                    .vault
+                    .tree
+                    .by_path(&observation.path)
+                    .is_some_and(|node| !matches!(&node.kind, VaultNodeKind::Folder))
+                {
+                    flat_reference = Some(observation.path.clone());
+                }
             }
         }
     }
 
-    fn begin_tree_drag_candidate(&mut self, file_id: FileId, origin: Point<Pixels>) {
+    fn begin_tree_drag_candidate(
+        &mut self,
+        file_id: FileId,
+        origin: Point<Pixels>,
+        view: SidebarFileView,
+    ) {
         self.tree_drag = Some(TreeDragState {
             file_id,
             origin,
             dragging: false,
+            view,
         });
     }
 
-    fn update_tree_drag(&mut self, event: &MouseMoveEvent) {
+    fn update_tree_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -11472,6 +11948,7 @@ impl WorkspaceWindow {
         let dy = f32::from(event.position.y) - f32::from(drag.origin.y);
         if dx.mul_add(dx, dy * dy).sqrt() >= TREE_DRAG_THRESHOLD_PX {
             drag.dragging = true;
+            cx.notify();
         }
     }
 
@@ -11488,32 +11965,67 @@ impl WorkspaceWindow {
         let Some(target_node) = self.vault.tree.node(target).cloned() else {
             return;
         };
-        if source_node.parent != target_node.parent {
-            self.show_notice("Manual sorting reorders siblings; filesystem moves still use Move");
-            cx.notify();
-            return;
-        }
 
-        let seed_sort = self.vault.tree_sort;
-        if self.vault_metadata.manual_tree_order.is_empty() {
-            self.vault_metadata.manual_tree_order = ordered_paths(&self.vault.tree, seed_sort, &[]);
-        } else {
-            self.vault_metadata.manual_tree_order = ordered_paths(
-                &self.vault.tree,
-                TreeSortMode::Manual,
-                &self.vault_metadata.manual_tree_order,
-            );
+        match drag.view {
+            SidebarFileView::Tree => {
+                if source_node.parent != target_node.parent {
+                    self.show_notice(
+                        "Manual sorting reorders siblings; filesystem moves still use Move",
+                    );
+                    cx.notify();
+                    return;
+                }
+                let seed_sort = self.vault.tree_sort;
+                if self.vault_metadata.manual_tree_order.is_empty() {
+                    self.vault_metadata.manual_tree_order =
+                        ordered_paths(&self.vault.tree, seed_sort, &[]);
+                } else {
+                    self.vault_metadata.manual_tree_order = ordered_paths(
+                        &self.vault.tree,
+                        TreeSortMode::Manual,
+                        &self.vault_metadata.manual_tree_order,
+                    );
+                }
+                if !move_manual_path_before(
+                    &mut self.vault_metadata.manual_tree_order,
+                    &source_node.relative_path,
+                    &target_node.relative_path,
+                ) {
+                    return;
+                }
+                self.vault.tree_sort = TreeSortMode::Manual;
+                self.vault.session.tree_sort = TreeSortMode::Manual;
+                self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+            }
+            SidebarFileView::Flat => {
+                if matches!(&source_node.kind, VaultNodeKind::Folder)
+                    || matches!(&target_node.kind, VaultNodeKind::Folder)
+                {
+                    return;
+                }
+                let seed_sort = self.vault.flat_file_sort;
+                if self.vault_metadata.manual_flat_file_order.is_empty() {
+                    self.vault_metadata.manual_flat_file_order =
+                        ordered_flat_file_paths(&self.vault.tree, seed_sort, &[]);
+                } else {
+                    self.vault_metadata.manual_flat_file_order = ordered_flat_file_paths(
+                        &self.vault.tree,
+                        TreeSortMode::Manual,
+                        &self.vault_metadata.manual_flat_file_order,
+                    );
+                }
+                if !move_manual_path_before(
+                    &mut self.vault_metadata.manual_flat_file_order,
+                    &source_node.relative_path,
+                    &target_node.relative_path,
+                ) {
+                    return;
+                }
+                self.vault.flat_file_sort = TreeSortMode::Manual;
+                self.vault.session.flat_file_sort = TreeSortMode::Manual;
+                self.flat_manual_epoch = self.flat_manual_epoch.wrapping_add(1);
+            }
         }
-        if !move_manual_path_before(
-            &mut self.vault_metadata.manual_tree_order,
-            &source_node.relative_path,
-            &target_node.relative_path,
-        ) {
-            return;
-        }
-        self.vault.tree_sort = TreeSortMode::Manual;
-        self.vault.session.tree_sort = TreeSortMode::Manual;
-        self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
         self.mark_session_dirty();
         self.persist_vault_metadata();
         self.show_notice("Manual file order enabled");
@@ -11583,7 +12095,62 @@ impl WorkspaceWindow {
     fn show_file_tree(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
         self.read_aloud_panel_open = false;
+        self.sidebar_panel_mode = SidebarPanelMode::Tree;
+        self.request_sidebar_reveal_for_active_file();
         self.set_sidebar_visible(true, cx);
+    }
+
+    fn show_flat_files(&mut self, cx: &mut Context<Self>) {
+        self.search.mode = SearchMode::None;
+        self.read_aloud_panel_open = false;
+        self.sidebar_panel_mode = SidebarPanelMode::FlatFiles;
+        self.request_sidebar_reveal_for_active_file();
+        self.set_sidebar_visible(true, cx);
+    }
+
+    fn show_git_changes(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return;
+        }
+        self.search.mode = SearchMode::None;
+        self.read_aloud_panel_open = false;
+        self.sidebar_panel_mode = SidebarPanelMode::GitChanges;
+        self.git.changes_refresh_due = Some(Instant::now());
+        self.set_sidebar_visible(true, cx);
+    }
+
+    fn set_sidebar_sort(&mut self, view: SidebarFileView, mode: TreeSortMode) {
+        match view {
+            SidebarFileView::Tree => {
+                if mode == TreeSortMode::Manual && self.vault.tree_sort != TreeSortMode::Manual {
+                    self.vault_metadata.manual_tree_order = ordered_paths(
+                        &self.vault.tree,
+                        self.vault.tree_sort,
+                        &self.vault_metadata.manual_tree_order,
+                    );
+                    self.tree_manual_epoch = self.tree_manual_epoch.wrapping_add(1);
+                    self.persist_vault_metadata();
+                }
+                self.vault.tree_sort = mode;
+                self.vault.session.tree_sort = mode;
+            }
+            SidebarFileView::Flat => {
+                if mode == TreeSortMode::Manual && self.vault.flat_file_sort != TreeSortMode::Manual
+                {
+                    self.vault_metadata.manual_flat_file_order = ordered_flat_file_paths(
+                        &self.vault.tree,
+                        self.vault.flat_file_sort,
+                        &self.vault_metadata.manual_flat_file_order,
+                    );
+                    self.flat_manual_epoch = self.flat_manual_epoch.wrapping_add(1);
+                    self.persist_vault_metadata();
+                }
+                self.vault.flat_file_sort = mode;
+                self.vault.session.flat_file_sort = mode;
+            }
+        }
+        self.context_menu = None;
+        self.mark_session_dirty();
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -12883,6 +13450,7 @@ impl WorkspaceWindow {
                 .clear_if_active(WorkspaceBlockTarget::Editor);
         }
         self.vault.selected_node = self.vault.active_file();
+        self.request_sidebar_reveal_for_active_file();
         self.editor.invalidate_projection();
         self.editor_list_document = None;
         if let Some(file_id) = self.vault.active_file() {
@@ -12922,6 +13490,7 @@ impl WorkspaceWindow {
         expanded.sort_by(|a, b| a.0.cmp(&b.0));
         self.vault.session.expanded_folders = expanded;
         self.vault.session.tree_sort = self.vault.tree_sort;
+        self.vault.session.flat_file_sort = self.vault.flat_file_sort;
     }
 
     fn schedule_session_write(&mut self) {
@@ -13122,6 +13691,102 @@ impl WorkspaceWindow {
             new_len.saturating_sub(prefix).saturating_sub(suffix),
         );
         self.tree_list_ids = next_ids;
+    }
+
+    fn sync_flat_list_rows(&mut self, rows: &[VaultNode]) {
+        let next_ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+        if self.flat_list_ids == next_ids {
+            return;
+        }
+        if self.flat_list_ids.is_empty() {
+            self.flat_list.reset(next_ids.len());
+            self.flat_list_ids = next_ids;
+            return;
+        }
+        let old_len = self.flat_list_ids.len();
+        let new_len = next_ids.len();
+        let prefix = self
+            .flat_list_ids
+            .iter()
+            .zip(next_ids.iter())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let max_suffix = old_len.min(new_len).saturating_sub(prefix);
+        let suffix = self
+            .flat_list_ids
+            .iter()
+            .rev()
+            .zip(next_ids.iter().rev())
+            .take(max_suffix)
+            .take_while(|(old, new)| old == new)
+            .count();
+        self.flat_list.splice(
+            prefix..old_len.saturating_sub(suffix),
+            new_len.saturating_sub(prefix).saturating_sub(suffix),
+        );
+        self.flat_list_ids = next_ids;
+    }
+
+    fn request_sidebar_reveal_for_active_file(&mut self) {
+        let Some(file_id) = self.vault.active_file() else {
+            self.pending_sidebar_reveal = None;
+            return;
+        };
+        if !self.vault.session.sidebar_follow_active_file {
+            return;
+        }
+        if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
+            let mut parent = self.vault.tree.node(file_id).and_then(|node| node.parent);
+            let mut changed = false;
+            while let Some(parent_id) = parent {
+                let Some((is_folder, relative_path, next_parent)) =
+                    self.vault.tree.node(parent_id).map(|node| {
+                        (
+                            matches!(&node.kind, VaultNodeKind::Folder),
+                            node.relative_path.0.to_string(),
+                            node.parent,
+                        )
+                    })
+                else {
+                    break;
+                };
+                if is_folder && self.vault.expanded.insert(relative_path) {
+                    changed = true;
+                }
+                parent = next_parent;
+            }
+            if changed {
+                self.tree_expanded_epoch = self.tree_expanded_epoch.wrapping_add(1);
+                self.mark_session_dirty();
+            }
+        }
+        self.pending_sidebar_reveal = Some(file_id);
+    }
+
+    fn reveal_pending_tree_file(&mut self, rows: &[VisibleTreeRow]) {
+        if !matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
+            return;
+        }
+        let Some(file_id) = self.pending_sidebar_reveal else {
+            return;
+        };
+        if let Some(index) = rows.iter().position(|row| row.node.id == file_id) {
+            self.tree_list.scroll_to_reveal_item(index);
+            self.pending_sidebar_reveal = None;
+        }
+    }
+
+    fn reveal_pending_flat_file(&mut self, rows: &[VaultNode]) {
+        if !matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles) {
+            return;
+        }
+        let Some(file_id) = self.pending_sidebar_reveal else {
+            return;
+        };
+        if let Some(index) = rows.iter().position(|row| row.id == file_id) {
+            self.flat_list.scroll_to_reveal_item(index);
+            self.pending_sidebar_reveal = None;
+        }
     }
 
     fn document_id_for_relative_path(&self, relative: &VaultRelativePath) -> Option<DocumentId> {
@@ -13414,6 +14079,7 @@ impl WorkspaceWindow {
     }
 
     fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let _telemetry = render_telemetry::scope(Stage::SidebarTreeBuild);
         let tree_version = self.vault.tree.version;
         let sort_mode = self.vault.tree_sort;
         let expanded_epoch = self.tree_expanded_epoch;
@@ -13453,6 +14119,7 @@ impl WorkspaceWindow {
         if self.tree_list.item_count() != rows.len() {
             self.sync_tree_list_rows(&rows);
         }
+        self.reveal_pending_tree_file(&rows);
 
         let weak = cx.weak_entity();
         let selected_node = self.vault.selected_node;
@@ -13493,7 +14160,13 @@ impl WorkspaceWindow {
             })
             .unwrap_or_default();
         let rows_for_list = rows.clone();
+        let tree_dragging = self
+            .tree_drag
+            .as_ref()
+            .is_some_and(|drag| drag.dragging && drag.view == SidebarFileView::Tree);
         let tree = list(self.tree_list.clone(), move |index, window, _app| {
+            let _telemetry = render_telemetry::scope(Stage::SidebarTreeRowMaterialize);
+            render_telemetry::increment(Counter::SidebarTreeRowsMaterialized);
             let row = &rows_for_list[index];
             let id = row.node.id;
             let selected = selected_node == Some(id);
@@ -13513,6 +14186,9 @@ impl WorkspaceWindow {
                     _ => row.node.name.clone(),
                 });
 
+            let tooltip_name = SharedString::from(display_name.clone());
+            let tooltip_created = SharedString::from(utc_timestamp_label(row.node.created));
+            let tooltip_modified = SharedString::from(utc_timestamp_label(row.node.modified));
             let tree_label = decorations.tree_label(&row.node.relative_path);
             let external_status = external_entry.map(|(status, _)| *status);
 
@@ -13785,6 +14461,15 @@ impl WorkspaceWindow {
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                .tooltip_show_delay(Duration::from_secs(2))
+                .tooltip(move |_, app| {
+                    app.new(|_| FileRowTooltip {
+                        name: tooltip_name.clone(),
+                        created: tooltip_created.clone(),
+                        modified: tooltip_modified.clone(),
+                    })
+                    .into()
+                })
                 .child(indent_guides)
                 .child(disclosure)
                 .when_some(external_status_control, |line, control| line.child(control))
@@ -13807,6 +14492,9 @@ impl WorkspaceWindow {
                         })
                         .child(tree_more),
                 );
+            if tree_dragging {
+                line = line.hover(|style| style.border_t_1().border_color(TEXT));
+            }
             if selected {
                 line = line.bg(BG_SELECTED);
             }
@@ -13818,7 +14506,7 @@ impl WorkspaceWindow {
                 move |event: &MouseDownEvent, window, app| {
                     app.stop_propagation();
                     let _ = click_weak.update(app, |this, cx| {
-                        this.begin_tree_drag_candidate(id, event.position);
+                        this.begin_tree_drag_candidate(id, event.position, SidebarFileView::Tree);
                         if event.click_count >= 2 {
                             this.on_tree_double_click(id, cx);
                         } else {
@@ -13864,6 +14552,404 @@ impl WorkspaceWindow {
             )
             .child(tree)
             .child(scrollbar)
+    }
+
+    fn render_flat_files(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let _telemetry = render_telemetry::scope(Stage::SidebarFlatBuild);
+        let rows: Arc<[VaultNode]> = flat_files_with_manual_order(
+            &self.vault.tree,
+            self.vault.flat_file_sort,
+            &self.vault_metadata.manual_flat_file_order,
+        )
+        .into();
+        self.sync_flat_list_rows(&rows);
+        self.reveal_pending_flat_file(&rows);
+
+        let weak = cx.weak_entity();
+        let selected_node = self.vault.selected_node;
+        let tree_font_family = self.app.settings.tree_font_family.clone();
+        let tree_font_size = self.app.settings.tree_font_size;
+        let decorations = self.vault.decorations.clone();
+        let flat_dragging = self
+            .tree_drag
+            .as_ref()
+            .is_some_and(|drag| drag.dragging && drag.view == SidebarFileView::Flat);
+        let rows_for_list = rows.clone();
+        let files = list(self.flat_list.clone(), move |index, _window, _app| {
+            let _telemetry = render_telemetry::scope(Stage::SidebarFlatRowMaterialize);
+            render_telemetry::increment(Counter::SidebarFlatRowsMaterialized);
+            let node = &rows_for_list[index];
+            let id = node.id;
+            let selected = selected_node == Some(id);
+            let display_name = match &node.kind {
+                VaultNodeKind::Markdown => node
+                    .relative_path
+                    .0
+                    .file_stem()
+                    .unwrap_or(node.name.as_str())
+                    .to_owned(),
+                _ => node.name.clone(),
+            };
+            let tooltip_name = SharedString::from(node.relative_path.0.to_string());
+            let tooltip_created = SharedString::from(utc_timestamp_label(node.created));
+            let tooltip_modified = SharedString::from(utc_timestamp_label(node.modified));
+            let tree_label = decorations.tree_label(&node.relative_path);
+            let hover_group = SharedString::from(format!("flat-file-row-hover-{}", id.0));
+            let menu_weak = weak.clone();
+            let more = div()
+                .id(SharedString::from(format!("flat-file-more-{}", id.0)))
+                .size(rems(18.0 / 16.0))
+                .flex_none()
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .invisible()
+                .group_hover(hover_group.clone(), |style| style.visible())
+                .hover(|style| style.bg(BG_HOVER))
+                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+                    app.stop_propagation();
+                    let _ = menu_weak.update(app, |this, cx| {
+                        this.open_tree_context_menu(id, event.position, cx);
+                    });
+                })
+                .child(icons::icon(icons::MORE, 13.0, ICON_MUTED));
+
+            let mut row = div()
+                .id(SharedString::from(format!("flat-file-{}", id.0)))
+                .group(hover_group)
+                .w_full()
+                .h(rems(TREE_ROW_HEIGHT / 16.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .font_family(tree_font_family.clone())
+                .text_size(rems(tree_font_size / 16.0))
+                .text_color(TEXT_CHROME)
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                .tooltip_show_delay(Duration::from_secs(2))
+                .tooltip(move |_, app| {
+                    app.new(|_| FileRowTooltip {
+                        name: tooltip_name.clone(),
+                        created: tooltip_created.clone(),
+                        modified: tooltip_modified.clone(),
+                    })
+                    .into()
+                })
+                .child(
+                    div()
+                        .min_w(rems(0.0 / 16.0))
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(display_name),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when_some(tree_label, |actions, color| {
+                            actions.child(
+                                div()
+                                    .size(rems(9.0 / 16.0))
+                                    .rounded_full()
+                                    .bg(tree_label_color(color)),
+                            )
+                        })
+                        .child(more),
+                );
+            if flat_dragging {
+                row = row.hover(|style| style.border_t_1().border_color(TEXT));
+            }
+            if selected {
+                row = row.bg(BG_SELECTED);
+            }
+            let click_weak = weak.clone();
+            let drop_weak = weak.clone();
+            let context_weak = weak.clone();
+            row.on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, app| {
+                    app.stop_propagation();
+                    let _ = click_weak.update(app, |this, cx| {
+                        this.begin_tree_drag_candidate(id, event.position, SidebarFileView::Flat);
+                        this.on_tree_click(id, window, cx);
+                    });
+                },
+            )
+            .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                let _ = drop_weak.update(app, |this, cx| this.finish_tree_drag(id, cx));
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, _window, app| {
+                    app.stop_propagation();
+                    let _ = context_weak.update(app, |this, cx| {
+                        this.open_tree_context_menu(id, event.position, cx);
+                    });
+                },
+            )
+            .into_any_element()
+        })
+        .w_full()
+        .h_full()
+        .py_2();
+
+        div()
+            .id("flat-files-surface")
+            .relative()
+            .flex_1()
+            .min_h(rems(0.0 / 16.0))
+            .h_full()
+            .child(files)
+    }
+
+    fn render_git_changes_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let changes = self.git.changes.clone();
+        if self.git_changes_list.item_count() != changes.len() {
+            self.git_changes_list.reset(changes.len());
+        }
+        let staged_count = changes.iter().filter(|change| change.staged).count();
+        let operation_in_flight = self.git.operation_in_flight;
+        let row_text_size = ui_text_px(&self.app.settings, 10.5);
+        let weak = cx.weak_entity();
+        let rows = changes.clone();
+        let list_view = list(
+            self.git_changes_list.clone(),
+            move |index, _window, _app| {
+                let change = &rows[index];
+                let path = change.path.clone();
+                let status = if change.untracked {
+                    "U".to_owned()
+                } else if change.staged && change.unstaged {
+                    "S+M".to_owned()
+                } else if change.staged {
+                    "S".to_owned()
+                } else {
+                    "M".to_owned()
+                };
+                let stage_path = path.clone();
+                let commit_path = path.clone();
+                let open_path = path.clone();
+                let stage_weak = weak.clone();
+                let commit_weak = weak.clone();
+                let open_weak = weak.clone();
+                let staged = change.staged;
+                div()
+                    .id(("git-change-row", index))
+                    .w_full()
+                    .min_h(rems(34.0 / 16.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_size(row_text_size)
+                    .hover(|style| style.bg(BG_HOVER))
+                    .child(
+                        div()
+                            .w(rems(28.0 / 16.0))
+                            .flex_none()
+                            .text_color(if staged { SUCCESS } else { TEXT_MUTED })
+                            .child(status),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-change-open-{index}")))
+                            .min_w(rems(0.0 / 16.0))
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .text_color(TEXT_CHROME)
+                            .on_click(move |_, window, app| {
+                                let _ = open_weak.update(app, |this, cx| {
+                                    let relative = VaultRelativePath(open_path.clone().into());
+                                    if let Some(file_id) =
+                                        this.vault.tree.by_path(&relative).map(|node| node.id)
+                                    {
+                                        this.on_tree_click(file_id, window, cx);
+                                    }
+                                });
+                            })
+                            .child(path.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-change-stage-{index}")))
+                            .size(rems(24.0 / 16.0))
+                            .rounded_sm()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(TEXT_MUTED)
+                            .hover(|style| style.bg(BG_SELECTED).text_color(TEXT))
+                            .when(!operation_in_flight, |button| {
+                                button.on_click(move |_, _, app| {
+                                    let _ = stage_weak.update(app, |this, cx| {
+                                        this.set_git_change_staged(stage_path.clone(), !staged, cx);
+                                    });
+                                })
+                            })
+                            .child(if staged { "−" } else { "+" }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-change-commit-{index}")))
+                            .h(rems(24.0 / 16.0))
+                            .px_2()
+                            .rounded_sm()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(9.5))
+                            .text_color(TEXT_MUTED)
+                            .hover(|style| style.bg(BG_SELECTED).text_color(TEXT))
+                            .when(!operation_in_flight, |button| {
+                                button.on_click(move |_, _, app| {
+                                    let _ = commit_weak.update(app, |this, cx| {
+                                        this.commit_git_change(commit_path.clone(), cx);
+                                    });
+                                })
+                            })
+                            .child("Commit"),
+                    )
+                    .into_any_element()
+            },
+        )
+        .w_full()
+        .h_full();
+
+        let summary = if changes.is_empty() {
+            if self.git.changes_loading {
+                "Refreshing changes…".to_owned()
+            } else {
+                "Working tree clean".to_owned()
+            }
+        } else {
+            format!("{} changed · {} staged", changes.len(), staged_count)
+        };
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .h(rems(28.0 / 16.0))
+                .px_3()
+                .rounded_md()
+                .border_1()
+                .border_color(BORDER)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(ui_text_px(&self.app.settings, 10.5))
+                .text_color(if operation_in_flight {
+                    TEXT_MUTED
+                } else {
+                    TEXT
+                })
+                .when(!operation_in_flight, |control| {
+                    control.cursor_pointer().hover(|style| style.bg(BG_HOVER))
+                })
+                .child(label)
+        };
+
+        div()
+            .size_full()
+            .bg(BG_SIDEBAR)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(rems(SIDEBAR_TOOLBAR_HEIGHT / 16.0))
+                    .flex_none()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 12.5))
+                            .text_color(TEXT)
+                            .child("Source Control"),
+                    )
+                    .child(
+                        div()
+                            .id("git-changes-refresh")
+                            .size(rems(26.0 / 16.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git.changes_refresh_due = Some(Instant::now());
+                                cx.notify();
+                            }))
+                            .child("↻"),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 10.5))
+                            .text_color(TEXT_MUTED)
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(button("git-commit-staged", "Commit staged").when(
+                                staged_count > 0 && !operation_in_flight,
+                                |control| {
+                                    control.on_click(
+                                        cx.listener(|this, _, _, cx| this.commit_git_staged(cx)),
+                                    )
+                                },
+                            ))
+                            .child(button("git-commit-all", "Commit all").when(
+                                !changes.is_empty() && !operation_in_flight,
+                                |control| {
+                                    control.on_click(
+                                        cx.listener(|this, _, _, cx| this.commit_git_all(cx)),
+                                    )
+                                },
+                            )),
+                    ),
+            )
+            .child(div().flex_1().min_h(rems(0.0 / 16.0)).child(list_view))
+            .when_some(self.git.error.clone(), |panel, error| {
+                panel.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(BORDER)
+                        .text_size(ui_text_px(&self.app.settings, 10.0))
+                        .text_color(ERROR)
+                        .child(error),
+                )
+            })
     }
 
     fn render_git_sidebar_callout(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
@@ -13926,13 +15012,14 @@ impl WorkspaceWindow {
     }
 
     fn ordered_activity_rail_system_keys(&self) -> Vec<String> {
-        ordered_visible_activity_rail_keys(
-            ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER
-                .iter()
-                .map(|key| (*key).to_owned())
-                .collect(),
-            &self.app.settings.activity_rail_system_order,
-        )
+        let visible = ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER
+            .iter()
+            .filter(|key| {
+                **key != "git-changes" || matches!(self.git.repo_state, GitRepoState::Ready)
+            })
+            .map(|key| (*key).to_owned())
+            .collect();
+        ordered_visible_activity_rail_keys(visible, &self.app.settings.activity_rail_system_order)
     }
 
     fn ordered_activity_rail_plugin_commands(&self) -> Vec<(String, String, String)> {
@@ -13963,6 +15050,12 @@ impl WorkspaceWindow {
             .collect()
     }
 
+    fn activity_rail_insertion_line_for(&self, target: &ActivityRailItem) -> bool {
+        self.activity_rail_drag.as_ref().is_some_and(|drag| {
+            drag.dragging && drag.item.section == target.section && drag.item.key != target.key
+        })
+    }
+
     fn begin_activity_rail_drag(&mut self, item: ActivityRailItem, origin: Point<Pixels>) {
         self.activity_rail_drag = Some(ActivityRailDragState {
             item,
@@ -13971,7 +15064,7 @@ impl WorkspaceWindow {
         });
     }
 
-    fn update_activity_rail_drag(&mut self, event: &MouseMoveEvent) {
+    fn update_activity_rail_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -13985,6 +15078,7 @@ impl WorkspaceWindow {
         let dy = f32::from(event.position.y) - f32::from(drag.origin.y);
         if dx.mul_add(dx, dy * dy).sqrt() >= ACTIVITY_RAIL_DRAG_THRESHOLD_PX {
             drag.dragging = true;
+            cx.notify();
         }
     }
 
@@ -14061,10 +15155,12 @@ impl WorkspaceWindow {
             .gap_2();
         for key in system_rail_keys {
             rail = match key.as_str() {
+                "files-tree" => rail.child(self.rail_open_vault_button(cx)),
+                "files-flat" => rail.child(self.rail_flat_files_button(cx)),
                 "search" => rail.child(self.rail_search_button(cx)),
                 "read-aloud" => rail.child(self.rail_read_aloud_button(cx)),
+                "git-changes" => rail.child(self.rail_git_changes_button(cx)),
                 "new-note" => rail.child(self.rail_new_note_button(cx)),
-                "open-vault" => rail.child(self.rail_open_vault_button(cx)),
                 _ => rail,
             };
         }
@@ -14087,6 +15183,8 @@ impl WorkspaceWindow {
                 self.render_read_aloud_sidebar(cx)
             } else if self.search.mode == SearchMode::Global {
                 self.render_global_search(cx)
+            } else if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
+                self.render_git_changes_sidebar(cx)
             } else {
                 let vault_name = self
                     .vault
@@ -14111,9 +15209,17 @@ impl WorkspaceWindow {
                             .items_center()
                             .gap_1()
                             .child(self.new_note_button("sidebar-new-note", cx))
-                            .child(self.new_folder_button("sidebar-new-folder", cx))
+                            .when(
+                                self.sidebar_panel_mode == SidebarPanelMode::Tree,
+                                |toolbar| {
+                                    toolbar.child(self.new_folder_button("sidebar-new-folder", cx))
+                                },
+                            )
                             .child(self.tree_sort_button(cx))
-                            .child(self.collapse_tree_button(cx)),
+                            .when(
+                                self.sidebar_panel_mode == SidebarPanelMode::Tree,
+                                |toolbar| toolbar.child(self.collapse_tree_button(cx)),
+                            ),
                     );
                 let footer = div()
                     .h(rems(36.0 / 16.0))
@@ -14170,13 +15276,18 @@ impl WorkspaceWindow {
                             .child(icons::icon(icons::SETTINGS, 16.0, ICON_MUTED)),
                     );
                 let git_callout = self.render_git_sidebar_callout(cx);
+                let file_surface = match self.sidebar_panel_mode {
+                    SidebarPanelMode::Tree => self.render_tree(cx).into_any_element(),
+                    SidebarPanelMode::FlatFiles => self.render_flat_files(cx).into_any_element(),
+                    SidebarPanelMode::GitChanges => div().into_any_element(),
+                };
                 div()
                     .size_full()
                     .bg(BG_SIDEBAR)
                     .flex()
                     .flex_col()
                     .child(toolbar)
-                    .child(self.render_tree(cx))
+                    .child(file_surface)
                     .when_some(git_callout, |sidebar, callout| sidebar.child(callout))
                     .child(footer)
             };
@@ -14206,6 +15317,11 @@ impl WorkspaceWindow {
     }
 
     fn tree_sort_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let view = if self.sidebar_panel_mode == SidebarPanelMode::FlatFiles {
+            SidebarFileView::Flat
+        } else {
+            SidebarFileView::Tree
+        };
         div()
             .id("sidebar-sort")
             .size(rems(26.0 / 16.0))
@@ -14215,13 +15331,13 @@ impl WorkspaceWindow {
             .justify_center()
             .cursor_pointer()
             .hover(|style| style.bg(BG_HOVER))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.vault.tree_sort = this.vault.tree_sort.next();
-                let label = this.vault.tree_sort.label();
-                this.show_notice(format!("File tree sort: {label}"));
-                this.mark_session_dirty();
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.open_context_menu(ContextMenuTarget::SidebarSort(view), event.position);
+                    cx.notify();
+                }),
+            )
             .child(icons::icon(icons::SORT, 16.0, ICON_MUTED))
     }
 
@@ -14251,6 +15367,7 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "search".into(),
         };
+        let insertion_line = self.activity_rail_insertion_line_for(&item);
         let down_item = item.clone();
         let up_item = item;
         div()
@@ -14264,6 +15381,9 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .when(insertion_line, |button| {
+                button.hover(|style| style.border_t_1().border_color(TEXT))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -14286,6 +15406,7 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "read-aloud".into(),
         };
+        let insertion_line = self.activity_rail_insertion_line_for(&item);
         let down_item = item.clone();
         let up_item = item;
         div()
@@ -14303,6 +15424,9 @@ impl WorkspaceWindow {
             })
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .when(insertion_line, |button| {
+                button.hover(|style| style.border_t_1().border_color(TEXT))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -14668,21 +15792,34 @@ impl WorkspaceWindow {
     fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let item = ActivityRailItem {
             section: ActivityRailSection::System,
-            key: "open-vault".into(),
+            key: "files-tree".into(),
         };
+        let insertion_line = self.activity_rail_insertion_line_for(&item);
         let down_item = item.clone();
         let up_item = item;
         div()
-            .id("rail-open-vault")
+            .id("rail-files-tree")
             .size(rems(32.0 / 16.0))
             .rounded_md()
             .flex()
             .items_center()
             .justify_center()
             .text_size(ui_text_px(&self.app.settings, 15.0))
-            .text_color(TEXT_MUTED)
+            .text_color(
+                if self.sidebar_panel_mode == SidebarPanelMode::Tree
+                    && self.search.mode != SearchMode::Global
+                    && !self.read_aloud_panel_open
+                {
+                    ACCENT
+                } else {
+                    TEXT_MUTED
+                },
+            )
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .when(insertion_line, |button| {
+                button.hover(|style| style.border_t_1().border_color(TEXT))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -14697,7 +15834,115 @@ impl WorkspaceWindow {
                     }
                 }),
             )
-            .child(icons::icon(icons::FOLDER, 17.0, ICON_MUTED))
+            .child(icons::icon(
+                icons::FOLDER,
+                17.0,
+                if self.sidebar_panel_mode == SidebarPanelMode::Tree {
+                    ACCENT
+                } else {
+                    ICON_MUTED
+                },
+            ))
+    }
+
+    fn rail_flat_files_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let item = ActivityRailItem {
+            section: ActivityRailSection::System,
+            key: "files-flat".into(),
+        };
+        let insertion_line = self.activity_rail_insertion_line_for(&item);
+        let down_item = item.clone();
+        let up_item = item;
+        div()
+            .id("rail-files-flat")
+            .size(rems(32.0 / 16.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(if self.sidebar_panel_mode == SidebarPanelMode::FlatFiles {
+                ACCENT
+            } else {
+                TEXT_MUTED
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .when(insertion_line, |button| {
+                button.hover(|style| style.border_t_1().border_color(TEXT))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                    this.begin_activity_rail_drag(down_item.clone(), event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.finish_activity_rail_gesture(&up_item, cx) {
+                        this.show_flat_files(cx);
+                    }
+                }),
+            )
+            .child(icons::icon(
+                icons::BOOK_OPEN,
+                17.0,
+                if self.sidebar_panel_mode == SidebarPanelMode::FlatFiles {
+                    ACCENT
+                } else {
+                    ICON_MUTED
+                },
+            ))
+    }
+
+    fn rail_git_changes_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let item = ActivityRailItem {
+            section: ActivityRailSection::System,
+            key: "git-changes".into(),
+        };
+        let insertion_line = self.activity_rail_insertion_line_for(&item);
+        let down_item = item.clone();
+        let up_item = item;
+        div()
+            .id("rail-git-changes")
+            .size(rems(32.0 / 16.0))
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
+                ACCENT
+            } else {
+                TEXT_MUTED
+            })
+            .cursor_pointer()
+            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .when(insertion_line, |button| {
+                button.hover(|style| style.border_t_1().border_color(TEXT))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                    this.begin_activity_rail_drag(down_item.clone(), event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    if this.finish_activity_rail_gesture(&up_item, cx) {
+                        this.show_git_changes(cx);
+                    }
+                }),
+            )
+            .child(icons::icon(
+                icons::GIT_HISTORY,
+                17.0,
+                if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
+                    ACCENT
+                } else {
+                    ICON_MUTED
+                },
+            ))
     }
 
     fn rail_plugin_button(
@@ -14711,6 +15956,7 @@ impl WorkspaceWindow {
             section: ActivityRailSection::Community,
             key: activity_rail_plugin_key(&plugin_id, &command_id),
         };
+        let insertion_line = self.activity_rail_insertion_line_for(&item);
         let down_item = item.clone();
         let up_item = item;
         let run_plugin_id = plugin_id.clone();
@@ -14738,6 +15984,9 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .when(insertion_line, |button| {
+                button.hover(|style| style.border_t_1().border_color(TEXT))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -14764,6 +16013,7 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "new-note".into(),
         };
+        let insertion_line = self.activity_rail_insertion_line_for(&item);
         let down_item = item.clone();
         let up_item = item;
         div()
@@ -14777,6 +16027,9 @@ impl WorkspaceWindow {
             .text_color(TEXT_MUTED)
             .cursor_pointer()
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .when(insertion_line, |button| {
+                button.hover(|style| style.border_t_1().border_color(TEXT))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -14963,11 +16216,21 @@ impl WorkspaceWindow {
     }
 
     fn render_global_search(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let _telemetry_scope = render_telemetry::scope(Stage::GlobalSearchBuild);
         let mut results = div()
             .id("global-search-scroll")
             .flex_1()
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .on_scroll_wheel(|event: &ScrollWheelEvent, _, _| {
+                let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
+                render_telemetry::add(
+                    Counter::GlobalSearchScrollDistancePx,
+                    f32::from(delta.y).abs().round() as u64,
+                );
+            });
         for (index, item) in self.search.global_paths.iter().enumerate() {
+            let _row_scope = render_telemetry::scope(Stage::GlobalSearchRowMaterialize);
+            render_telemetry::increment(Counter::GlobalSearchRowsMaterialized);
             let selected = index == self.search.selected;
             let detail = self.display_path_item_detail(item);
             let mut row = div()
@@ -15016,6 +16279,8 @@ impl WorkspaceWindow {
         }
         let fast_count = self.search.global_paths.len();
         for (index, hit) in self.search.global_results.iter().enumerate() {
+            let _row_scope = render_telemetry::scope(Stage::GlobalSearchRowMaterialize);
+            render_telemetry::increment(Counter::GlobalSearchRowsMaterialized);
             let row_index = fast_count.saturating_add(index);
             let selected = row_index == self.search.selected;
             let snippet_text = single_line_snippet(&hit.snippet);
@@ -16316,8 +17581,8 @@ impl WorkspaceWindow {
             self.app.settings.show_markdown_source,
             &language,
         );
-        render_telemetry::add(Counter::EditorSourceBytes, source.len() as u64);
-        render_telemetry::add(Counter::EditorProjectionBlocks, map.blocks.len() as u64);
+        render_telemetry::set(Counter::EditorSourceBytes, source.len() as u64);
+        render_telemetry::set(Counter::EditorProjectionBlocks, map.blocks.len() as u64);
         self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
         if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
             let item_count = self.editor_list.item_count();
@@ -17117,6 +18382,8 @@ impl WorkspaceWindow {
         trailing: String,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let _row_scope = render_telemetry::scope(Stage::SpotlightRowMaterialize);
+        render_telemetry::increment(Counter::SpotlightRowsMaterialized);
         let selected = index == self.search.selected;
         let mut row = div()
             .id(("spotlight-row", index))
@@ -17182,6 +18449,8 @@ impl WorkspaceWindow {
         hit: &inkvault_search_index::SearchHit,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let _row_scope = render_telemetry::scope(Stage::SpotlightRowMaterialize);
+        render_telemetry::increment(Counter::SpotlightRowsMaterialized);
         let selected = index == self.search.selected;
         let snippet_text = single_line_snippet(&hit.snippet);
         let highlights = snippet_highlights(&snippet_text, &hit.terms)
@@ -17281,6 +18550,7 @@ impl WorkspaceWindow {
         if self.search.mode != SearchMode::Spotlight {
             return div();
         }
+        let _telemetry_scope = render_telemetry::scope(Stage::SpotlightBuild);
 
         let scope = self.search.spotlight_scope.clone();
         let query = self.search.query.clone();
@@ -17305,6 +18575,13 @@ impl WorkspaceWindow {
             .id("spotlight-results")
             .w_full()
             .overflow_y_scroll()
+            .on_scroll_wheel(|event: &ScrollWheelEvent, _, _| {
+                let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
+                render_telemetry::add(
+                    Counter::SpotlightScrollDistancePx,
+                    f32::from(delta.y).abs().round() as u64,
+                );
+            })
             .p_2();
         if let Some(strip) = self.render_search_correction_strip(cx) {
             results = results.child(strip);
@@ -18152,7 +19429,7 @@ impl WorkspaceWindow {
 
     fn settings_button(
         settings: &AppSettings,
-        label: &'static str,
+        label: impl Into<SharedString>,
         id: &'static str,
         listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
@@ -18172,7 +19449,7 @@ impl WorkspaceWindow {
             .text_size(ui_text_px(settings, 11.5))
             .text_color(TEXT)
             .on_click(listener)
-            .child(label)
+            .child(label.into())
     }
 
     fn settings_nav_item(
@@ -18850,6 +20127,9 @@ impl WorkspaceWindow {
             }
             SettingsSection::FilesAndLinks => {
                 let sort_label = self.vault.tree_sort.label();
+                let auto_commit = git_auto_commit_interval_label(
+                    self.app.settings.git_auto_commit_interval_minutes,
+                );
                 content = content.child(
                     div()
                         .w_full()
@@ -18862,15 +20142,37 @@ impl WorkspaceWindow {
                             Self::settings_row(
                                 &self.app.settings,
                                 "File tree sort",
-                                "This is the same persisted per-vault sorting mode used by the tree toolbar.",
+                                "The sidebar sort button opens the full tree/flat-list sort menu.",
                             )
                             .child(Self::settings_button(
-                                        &self.app.settings,
+                                &self.app.settings,
                                 sort_label,
                                 "settings-tree-sort",
                                 cx.listener(|this, _, _, cx| {
                                     this.vault.tree_sort = this.vault.tree_sort.next();
                                     this.mark_session_dirty();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Automatic Git commits",
+                                "Off by default. Uses only paths reported by Git status for the current vault.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                auto_commit,
+                                "settings-git-auto-commit",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.git_auto_commit_interval_minutes =
+                                        next_git_auto_commit_interval(
+                                            this.app.settings.git_auto_commit_interval_minutes,
+                                        );
+                                    this.git.next_auto_commit_due = None;
+                                    this.persist_app_settings();
                                     cx.notify();
                                 }),
                             )),
@@ -19505,6 +20807,7 @@ impl WorkspaceWindow {
             ContextMenuTarget::Editor => 142.0 * zoom,
             ContextMenuTarget::Document => 148.0 * zoom,
             ContextMenuTarget::Tree(_) => 332.0 * zoom,
+            ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
         };
         let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
             f32::from(menu.position.x) - menu_width + 30.0 * zoom
@@ -19637,6 +20940,94 @@ impl WorkspaceWindow {
                         );
                 }
             }
+            ContextMenuTarget::SidebarSort(view) => {
+                let current = match view {
+                    SidebarFileView::Tree => self.vault.tree_sort,
+                    SidebarFileView::Flat => self.vault.flat_file_sort,
+                };
+                let checked = |mode: TreeSortMode, label: &'static str| {
+                    if current == mode {
+                        format!("✓ {label}")
+                    } else {
+                        format!("  {label}")
+                    }
+                };
+                panel = panel
+                    .child(
+                        item_base("context-sort-name-asc")
+                            .child(checked(TreeSortMode::NameAscending, "Name · A → Z"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::NameAscending);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-name-desc")
+                            .child(checked(TreeSortMode::NameDescending, "Name · Z → A"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::NameDescending);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-modified-newest")
+                            .child(checked(TreeSortMode::ModifiedNewest, "Modified · newest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::ModifiedNewest);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-modified-oldest")
+                            .child(checked(TreeSortMode::ModifiedOldest, "Modified · oldest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::ModifiedOldest);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-created-newest")
+                            .child(checked(TreeSortMode::CreatedNewest, "Created · newest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::CreatedNewest);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-created-oldest")
+                            .child(checked(TreeSortMode::CreatedOldest, "Created · oldest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::CreatedOldest);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-manual")
+                            .child(checked(TreeSortMode::Manual, "Manual"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::Manual);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                let follow = self.vault.session.sidebar_follow_active_file;
+                panel = panel.child(
+                    item_base("context-sort-follow-active")
+                        .child(if follow {
+                            "✓ Follow active file"
+                        } else {
+                            "  Follow active file"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.vault.session.sidebar_follow_active_file =
+                                !this.vault.session.sidebar_follow_active_file;
+                            this.context_menu = None;
+                            this.request_sidebar_reveal_for_active_file();
+                            this.mark_session_dirty();
+                            cx.notify();
+                        })),
+                );
+            }
             ContextMenuTarget::Tree(file_id) => {
                 let current_label = self
                     .vault
@@ -19755,6 +21146,10 @@ impl WorkspaceWindow {
                                 .child("Rename")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.context_menu = None;
+                                    if this.sidebar_panel_mode == SidebarPanelMode::FlatFiles {
+                                        this.sidebar_panel_mode = SidebarPanelMode::Tree;
+                                        this.pending_sidebar_reveal = Some(file_id);
+                                    }
                                     this.begin_rename_on(file_id, RenameSurface::Tree);
                                     window.focus(&this.focus_handle);
                                     cx.notify();
@@ -21305,7 +22700,12 @@ impl Render for EditorSurface {
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .h_full()
-            .on_scroll_wheel(move |_: &ScrollWheelEvent, _, app| {
+            .on_scroll_wheel(move |event: &ScrollWheelEvent, _, app| {
+                let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
+                render_telemetry::add(
+                    Counter::EditorScrollDistancePx,
+                    f32::from(delta.y).abs().round() as u64,
+                );
                 let _ = scroll_follow_weak.update(app, |workspace, _| {
                     workspace.disable_read_aloud_follow_for_manual_scroll();
                 });
@@ -21550,8 +22950,8 @@ impl Render for WorkspaceWindow {
                 this.update_scrollbar_drag(event, cx);
                 this.update_sidebar_resize(event, cx);
                 this.update_minimap_drag(event, cx);
-                this.update_tree_drag(event);
-                this.update_activity_rail_drag(event);
+                this.update_tree_drag(event, cx);
+                this.update_activity_rail_drag(event, cx);
                 this.update_search_input_drag(event, window, cx);
             }))
             .on_mouse_up(
@@ -23712,6 +25112,7 @@ mod iteration27_rename_tests {
             },
             VaultDelta::Created(FileObservation {
                 path: to.clone(),
+                created: None,
                 modified: None,
                 size: 1,
             }),
@@ -23733,6 +25134,7 @@ mod iteration27_rename_tests {
             relative_path: VaultRelativePath("old.md".into()),
             kind: VaultNodeKind::Markdown,
             flags: inkvault_core::vault::VaultNodeFlags::None,
+            created: None,
             modified: None,
             size: 1,
         }]);
@@ -23743,6 +25145,7 @@ mod iteration27_rename_tests {
             relative_path: VaultRelativePath("new.md".into()),
             kind: VaultNodeKind::Markdown,
             flags: inkvault_core::vault::VaultNodeFlags::None,
+            created: None,
             modified: None,
             size: 1,
         }]);

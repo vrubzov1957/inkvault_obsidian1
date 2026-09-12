@@ -36,6 +36,7 @@ pub struct VaultModel {
     pub selected_node: Option<FileId>,
     pub expanded: HashSet<String>,
     pub tree_sort: TreeSortMode,
+    pub flat_file_sort: TreeSortMode,
     pub quick_open: QuickOpenMatcher,
     next_tab_id: u64,
 }
@@ -60,6 +61,7 @@ impl VaultModel {
             tree,
             _instance_lock: lock,
             tree_sort: session.tree_sort,
+            flat_file_sort: session.flat_file_sort,
             session,
             decorations,
             documents: HashMap::new(),
@@ -415,6 +417,7 @@ impl VaultModel {
             .and_then(|index| self.session.tab_flows.get(index))
             .map(|tab| tab.current_path.clone());
         self.session.tree_sort = self.tree_sort;
+        self.session.flat_file_sort = self.flat_file_sort;
     }
 
     #[must_use]

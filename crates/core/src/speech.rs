@@ -635,7 +635,8 @@ mod tests {
     #[test]
     fn starts_at_sentence_containing_unicode_caret() {
         let s = snap("# Title\n\nПривет мир. Второе предложение!\n");
-        let p = build_speech_plan_with_policy(&s, SourceOffset(30), None, SpeechChunkPolicy::default());
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(30), None, SpeechChunkPolicy::default());
         assert!(p.segments[p.start_index].text.starts_with("Второе"));
         assert!(
             p.segments
@@ -661,7 +662,8 @@ mod tests {
     #[test]
     fn caps_long_unicode_segments() {
         let s = snap(&"ж".repeat(1400));
-        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         assert!(
             p.segments
                 .iter()
@@ -673,7 +675,8 @@ mod tests {
     fn short_sentences_are_coalesced_into_provider_sized_chunks() {
         let sentence = "A compact sentence with enough words to exercise batching. ";
         let s = snap(&sentence.repeat(18));
-        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         assert!(p.segments.len() < 8, "segments: {:?}", p.segments);
         assert!(
             p.segments
@@ -732,7 +735,8 @@ mod tests {
         let s = snap(
             "---\ntitle: hidden\n---\n# Heading: intro\n\nA **bold** [label](https://example.com) and \\*escaped\\* word.\n\n```rust\nlet hidden = true;\n```\n",
         );
-        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         let text = p
             .segments
             .iter()
@@ -754,7 +758,8 @@ mod tests {
         let s = snap(
             "Features:\n- First item\n* Second **bold** item\n1. Third item\n- [x] Done item\n",
         );
-        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         assert_eq!(p.segments.len(), 1);
         assert_eq!(
             p.segments[0].text,
@@ -833,7 +838,8 @@ mod tests {
     #[test]
     fn colon_cleanup_creates_sentence_pause_without_mangling_time_or_uri_scheme() {
         let s = snap("Topic:value at 12:30. Visit https://example.com");
-        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         let text = p
             .segments
             .iter()
@@ -848,7 +854,8 @@ mod tests {
     #[test]
     fn inline_html_tags_are_not_sent_to_tts() {
         let s = snap("Hello <span class=\"x\">world</span>: next");
-        let p = build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
         let text = p
             .segments
             .iter()

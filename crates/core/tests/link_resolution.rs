@@ -13,6 +13,7 @@ fn note(id: u64, path: &str) -> VaultNode {
         relative_path: VaultRelativePath(path.into()),
         kind: VaultNodeKind::Markdown,
         flags: VaultNodeFlags::None,
+        created: None,
         modified: None,
         size: 0,
     }

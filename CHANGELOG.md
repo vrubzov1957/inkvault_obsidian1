@@ -1,5 +1,30 @@
 # Changelog
 
+## Iteration 34 — flat Files, Source Control, TTS seam and render diagnostics — 2026-09-12
+
+- Added a one-level Files sidebar mode beside the hierarchical tree. It has an independent sort
+  order and Manual ordering, while both projections keep the filesystem-backed vault tree as their
+  single model. Tree/flat sort controls now open an explicit menu for name, modified, created and
+  manual order; optional follow-active-file reveal works in both modes.
+- Added filesystem creation time to vault observations/model, two-second file hover details with
+  full path + created/modified timestamps, and text-colored insertion lines for file/manual-order
+  drags and Activity Rail reordering.
+- Added an exact-vault Source Control panel backed by porcelain-v2 Git status: refresh, stage/
+  unstage, commit staged, commit all, and path-limited individual commits (including atomic detected
+  renames). Added opt-in timed auto-commit settings, default off; automated staging is limited to
+  paths actually reported by Git as changed.
+- Removed the Read Aloud worker's fixed 20 ms active boundary wait. Playback now polls at 2 ms,
+  synthesis-only work at 5 ms, and retains the coarse 20 ms wait only while idle. This removes the
+  deterministic worker-side pause; platform player/process startup still requires target macOS
+  measurement before claiming physically gapless audio.
+- Extended opt-in render telemetry instead of applying an unmeasured renderer rewrite. Source/
+  projection size is now a gauge, editor/search scroll distance is recorded, and tree/flat/global
+  search/Spotlight build + row scopes are reported with a wider stage window so their cost remains
+  visible beside editor stages.
+- No new dependency or second filesystem/Git/audio authority was introduced. Native Rust/GPUI
+  compile, test, Clippy and target audio/performance verification remain required on a Rust/macOS
+  host; the artifact environment does not provide that toolchain/runtime.
+
 ## Iteration 30 — viewport paint batching and usable TTS-provider Read Aloud — 2026-09-09
 
 - Moved eligible cached editor text and physical line numbers from per-row paint callbacks into one viewport-level GPUI canvas while keeping `ListState`, row geometry/hit testing, wrapped/code/image and dynamic-decoration paths unchanged. This follows the measured Nexus hot-path pattern without importing its terminal architecture.
