@@ -234,6 +234,27 @@ fn vertical_line_movement_preserves_preferred_grapheme_column() {
 }
 
 #[test]
+fn vertical_line_movement_uses_document_edges_when_there_is_no_adjacent_row() {
+    let mut editor = EditorAdapter::new("first\nlast row");
+    editor
+        .set_cursor(SourceOffset("first\nla".len()), false)
+        .expect("cursor on final row");
+    let column = editor
+        .move_vertical_line(true, None, false)
+        .expect("down at final row");
+    assert_eq!(column, 2);
+    assert_eq!(editor.cursor_offset(), SourceOffset(editor.source().len()));
+
+    editor
+        .set_cursor(SourceOffset(3), false)
+        .expect("cursor on first row");
+    editor
+        .move_vertical_line(false, None, false)
+        .expect("up at first row");
+    assert_eq!(editor.cursor_offset(), SourceOffset(0));
+}
+
+#[test]
 fn vertical_line_movement_never_splits_emoji_graphemes() {
     let mut editor = EditorAdapter::new("a👩‍💻b\nxy👩‍💻z");
     editor

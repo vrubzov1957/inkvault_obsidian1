@@ -224,11 +224,16 @@ impl EditorAdapter {
         let column = preferred_column.unwrap_or_else(|| self.grapheme_column_at(current));
         let target_row = if down {
             if row >= last_row {
+                // Editors conventionally make a terminal Down useful: when there is no visual
+                // row below, land at the end of the final logical row instead of becoming a
+                // no-op. The symmetric Up behavior below lands at the start of the first row.
+                self.cursor.set_offset(self.rope.len(), modify, false);
                 return Ok(column);
             }
             row + 1
         } else {
             if row == 0 {
+                self.cursor.set_offset(0, modify, false);
                 return Ok(column);
             }
             row - 1

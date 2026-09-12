@@ -55,6 +55,9 @@ pub struct EditorViewState {
     /// and the shaped-cache pass can place the caret exactly, then expires so a document that never
     /// produces the layout cannot keep requesting frames.
     pub pending_caret_reveal_precise: u8,
+    /// Edit-driven reveal policy. Enter near the bottom centers the new caret row once shaped;
+    /// ordinary typing only follows the viewport edge so continuous text entry stays stable.
+    pub pending_caret_reveal_center_when_low: bool,
     pub top_visible_line: usize,
     pub scrolled_from_top: bool,
     source_snapshot: Option<SourceSnapshotCache>,

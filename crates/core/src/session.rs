@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 9;
+pub const APP_SETTINGS_SCHEMA: u32 = 10;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -199,6 +199,9 @@ pub struct AppSettings {
     pub show_status_bar: bool,
     /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
     pub reading_mode: bool,
+    /// Use the host operating system spelling dictionaries for editor typo decoration. The first
+    /// native implementation is macOS; other platforms keep the preference but do no native work.
+    pub spellcheck: bool,
     pub minimap_mode: MinimapMode,
     /// Enable typo and keyboard-layout correction in global/Spotlight search.
     /// When disabled, search remains strictly literal as typed.
@@ -250,6 +253,7 @@ impl Default for AppSettings {
             sidebar_visible: true,
             show_status_bar: true,
             reading_mode: false,
+            spellcheck: cfg!(target_os = "macos"),
             minimap_mode: MinimapMode::Off,
             loose_search: true,
             read_aloud: ReadAloudSettings::default(),
@@ -915,6 +919,7 @@ mod tests {
             legacy.last_settings_section,
             SettingsSectionPreference::General
         );
+        assert_eq!(legacy.spellcheck, cfg!(target_os = "macos"));
     }
 
     #[test]

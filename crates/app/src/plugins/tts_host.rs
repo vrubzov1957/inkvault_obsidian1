@@ -516,8 +516,7 @@ fn execute_websocket_inner(
             _ => continue,
         };
         total = total.saturating_add(data.len());
-        if total > plan.max_response_bytes as usize
-            || messages.len() >= MAX_TTS_WEBSOCKET_MESSAGES
+        if total > plan.max_response_bytes as usize || messages.len() >= MAX_TTS_WEBSOCKET_MESSAGES
         {
             return Err(TtsHostError::Network(
                 "WebSocket response exceeded the bounded host cap".into(),
@@ -1208,8 +1207,7 @@ fn sanitize_recording_filename(value: &str) -> String {
         .trim()
         .chars()
         .map(|ch| {
-            if ch.is_control()
-                || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             {
                 '_'
             } else {
@@ -1615,10 +1613,18 @@ mod tests {
 
     #[test]
     fn recording_filename_components_are_sanitized_and_bounded() {
-        assert_eq!(sanitize_recording_filename("  note: one.md  "), "note_ one.md");
+        assert_eq!(
+            sanitize_recording_filename("  note: one.md  "),
+            "note_ one.md"
+        );
         assert_eq!(sanitize_recording_filename("edge"), "edge");
         assert_eq!(sanitize_recording_filename(""), "");
-        assert!(sanitize_recording_filename(&"x".repeat(120)).chars().count() <= 96);
+        assert!(
+            sanitize_recording_filename(&"x".repeat(120))
+                .chars()
+                .count()
+                <= 96
+        );
     }
 
     #[test]

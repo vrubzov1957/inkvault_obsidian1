@@ -1,11 +1,11 @@
 use crate::ui::{
     shell::{
-        BG_CODE, EDITOR_SELECTION_BG, EDITOR_TEXT, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS,
+        BG_CODE, EDITOR_SELECTION_BG, EDITOR_TEXT, ERROR, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS,
         MARKDOWN_HEADING, MARKDOWN_HIGHLIGHT_BG, MARKDOWN_LINK, MARKDOWN_STRONG, SEARCH_MATCH_BG,
     },
     syntax,
 };
-use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, Rgba};
+use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, Rgba, UnderlineStyle, px};
 use inkvault_core::{
     SourceOffset,
     display_map::{CodeBlockPart, EmbeddedImageContentKey, TextStyleId, VisualBlock, VisualRun},
@@ -18,6 +18,7 @@ pub struct BlockDecorations {
     pub caret: Option<SourceOffset>,
     pub caret_visible: bool,
     pub search_matches: Arc<[Range<SourceOffset>]>,
+    pub misspellings: Arc<[Range<SourceOffset>]>,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +221,30 @@ pub fn prepare_with_document_language(
                 })
                 .collect::<Vec<_>>()
         });
+        let visible_misspellings = if replacement
+            || style == TextStyleId::Code
+            || document_code_like
+        {
+            Vec::new()
+        } else {
+            source_range.as_ref().map_or_else(Vec::new, |source_range| {
+                decorations
+                    .misspellings
+                    .iter()
+                    .filter_map(|misspelling| {
+                        let match_start = misspelling.start.0.max(source_range.start.0);
+                        let match_end = misspelling.end.0.min(source_range.end.0);
+                        if match_start >= match_end
+                            || source_range.end.0.saturating_sub(source_range.start.0)
+                                != value.len()
+                        {
+                            return None;
+                        }
+                        Some(match_start - source_range.start.0..match_end - source_range.start.0)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
 
         let mut base = base_highlight(style, all_visible_text_is_code);
         if markdown_highlight_active {
@@ -232,6 +257,7 @@ pub fn prepare_with_document_language(
             base,
             &syntax_spans,
             &visible_search_matches,
+            &visible_misspellings,
             visible_selection.as_ref(),
         );
 
@@ -420,11 +446,15 @@ fn push_composed_highlights(
     base: HighlightStyle,
     syntax_spans: &[syntax::SyntaxHighlight],
     search_matches: &[Range<usize>],
+    misspellings: &[Range<usize>],
     selection: Option<&Range<usize>>,
 ) {
     let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
     let mut boundaries = Vec::with_capacity(
-        2 + syntax_spans.len() * 2 + search_matches.len() * 2 + selection_boundary_count,
+        2 + syntax_spans.len() * 2
+            + search_matches.len() * 2
+            + misspellings.len() * 2
+            + selection_boundary_count,
     );
     boundaries.push(0);
     boundaries.push(len);
@@ -435,6 +465,10 @@ fn push_composed_highlights(
     for search in search_matches {
         boundaries.push(search.start.min(len));
         boundaries.push(search.end.min(len));
+    }
+    for misspelling in misspellings {
+        boundaries.push(misspelling.start.min(len));
+        boundaries.push(misspelling.end.min(len));
     }
     if let Some(selection) = selection {
         boundaries.push(selection.start.min(len));
@@ -461,6 +495,16 @@ fn push_composed_highlights(
             .any(|search| search.start <= start && end <= search.end)
         {
             highlight.background_color = Some(Hsla::from(SEARCH_MATCH_BG));
+        }
+        if misspellings
+            .iter()
+            .any(|misspelling| misspelling.start <= start && end <= misspelling.end)
+        {
+            highlight.underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(Hsla::from(ERROR)),
+                wavy: true,
+            });
         }
         if selection.is_some_and(|selection| selection.start <= start && end <= selection.end) {
             highlight.background_color = Some(Hsla::from(EDITOR_SELECTION_BG));
@@ -608,6 +652,7 @@ mod tests {
             caret: Some(SourceOffset(4)),
             caret_visible: true,
             search_matches: Arc::from([]),
+            misspellings: Arc::from([]),
         };
         let prepared = prepare(&block, &decorations);
         assert_eq!(prepared.text, "hello");
@@ -699,6 +744,7 @@ mod tests {
                 caret: None,
                 caret_visible: false,
                 search_matches: Arc::from([]),
+                misspellings: Arc::from([]),
             },
         );
         let mut cursor = 0;
@@ -735,6 +781,7 @@ mod tests {
                 caret: None,
                 caret_visible: false,
                 search_matches: Arc::from([SourceOffset(0)..SourceOffset(5)]),
+                misspellings: Arc::from([]),
             },
         );
         assert!(prepared.highlights.iter().any(|(range, style)| {
@@ -742,6 +789,42 @@ mod tests {
         }));
         assert!(prepared.highlights.iter().any(|(range, style)| {
             range == &(6..11) && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
+        }));
+    }
+
+    #[test]
+    fn misspelling_uses_wavy_system_style_without_replacing_selection_background() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(11),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(11),
+                text: "hello wrldx".into(),
+                style: TextStyleId::Body,
+            }],
+        };
+        let prepared = prepare(
+            &block,
+            &BlockDecorations {
+                selection: Some(SourceOffset(6)..SourceOffset(11)),
+                caret: None,
+                caret_visible: false,
+                search_matches: Arc::from([]),
+                misspellings: Arc::from([SourceOffset(6)..SourceOffset(11)]),
+            },
+        );
+        assert!(prepared.highlights.iter().any(|(range, style)| {
+            range == &(6..11)
+                && style.underline.is_some_and(|underline| underline.wavy)
+                && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
         }));
     }
 

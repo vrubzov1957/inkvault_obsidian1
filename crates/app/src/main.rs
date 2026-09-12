@@ -15,6 +15,7 @@ mod plugins;
 mod render_telemetry;
 mod rich_clipboard;
 mod search_highlight;
+mod spellcheck;
 mod spotlight;
 mod theme;
 mod ui;

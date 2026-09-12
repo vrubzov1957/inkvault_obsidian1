@@ -1,0 +1,127 @@
+use async_channel::{Receiver, Sender};
+use inkvault_core::{DocumentId, Revision, SourceOffset};
+use std::{ops::Range, sync::Arc, thread, time::Duration};
+
+const SPELLCHECK_DEBOUNCE: Duration = Duration::from_millis(180);
+const MAX_MISSPELLINGS: usize = 2_048;
+
+#[derive(Clone, Debug)]
+pub struct SpellcheckRequest {
+    pub document_id: DocumentId,
+    pub revision: Revision,
+    pub source: Arc<str>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpellcheckResult {
+    pub document_id: DocumentId,
+    pub revision: Revision,
+    pub ranges: Arc<[Range<SourceOffset>]>,
+    pub error: Option<String>,
+}
+
+pub struct SpellcheckWorker {
+    pub requests: Sender<SpellcheckRequest>,
+    pub results: Receiver<SpellcheckResult>,
+}
+
+impl SpellcheckWorker {
+    #[must_use]
+    pub fn spawn() -> Self {
+        let (request_tx, request_rx) = async_channel::bounded(2);
+        let (result_tx, result_rx) = async_channel::bounded(4);
+        thread::Builder::new()
+            .name("inkvault-spellcheck".into())
+            .spawn(move || worker_loop(request_rx, result_tx))
+            .expect("failed to start spellcheck worker");
+        Self {
+            requests: request_tx,
+            results: result_rx,
+        }
+    }
+}
+
+fn worker_loop(rx: Receiver<SpellcheckRequest>, tx: Sender<SpellcheckResult>) {
+    while let Ok(mut request) = rx.recv_blocking() {
+        // Debounce keyboard bursts without ever blocking the GPUI thread. After the quiet period,
+        // drain to the newest revision so stale native spell-check work is intentionally lossy.
+        thread::sleep(SPELLCHECK_DEBOUNCE);
+        while let Ok(newer) = rx.try_recv() {
+            request = newer;
+        }
+        let outcome = platform_spellcheck(&request.source);
+        let (ranges, error) = match outcome {
+            Ok(utf16_ranges) => (
+                utf16_ranges
+                    .into_iter()
+                    .take(MAX_MISSPELLINGS)
+                    .filter_map(|range| utf16_range_to_source(&request.source, range))
+                    .collect::<Vec<_>>()
+                    .into(),
+                None,
+            ),
+            Err(error) => (Arc::from([]), Some(error)),
+        };
+        let _ = tx.send_blocking(SpellcheckResult {
+            document_id: request.document_id,
+            revision: request.revision,
+            ranges,
+            error,
+        });
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_spellcheck(source: &str) -> Result<Vec<Range<usize>>, String> {
+    crate::platform::macos::spellcheck_utf16_ranges(source)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_spellcheck(_source: &str) -> Result<Vec<Range<usize>>, String> {
+    Err("system spell checking is currently available on macOS only".into())
+}
+
+fn utf16_range_to_source(source: &str, range: Range<usize>) -> Option<Range<SourceOffset>> {
+    let start = utf16_offset_to_byte(source, range.start)?;
+    let end = utf16_offset_to_byte(source, range.end)?;
+    (start < end).then_some(SourceOffset(start)..SourceOffset(end))
+}
+
+fn utf16_offset_to_byte(source: &str, target: usize) -> Option<usize> {
+    if target == 0 {
+        return Some(0);
+    }
+    let mut utf16 = 0usize;
+    for (byte, ch) in source.char_indices() {
+        if utf16 == target {
+            return Some(byte);
+        }
+        utf16 = utf16.saturating_add(ch.len_utf16());
+        if utf16 == target {
+            return Some(byte + ch.len_utf8());
+        }
+        if utf16 > target {
+            return None;
+        }
+    }
+    (utf16 == target).then_some(source.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_ranges_map_to_utf8_after_surrogate_pairs() {
+        let source = "😀 typo";
+        assert_eq!(
+            utf16_range_to_source(source, 3..7),
+            Some(SourceOffset(5)..SourceOffset(9))
+        );
+    }
+
+    #[test]
+    fn split_surrogate_offsets_are_rejected() {
+        assert_eq!(utf16_offset_to_byte("😀", 1), None);
+    }
+}

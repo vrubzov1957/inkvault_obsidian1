@@ -4360,3 +4360,37 @@ bounded Edge transport without crossing the plugin boundary.
   cadence remains around display rate in active scroll windows and measured InkVault-owned scopes
   remain small relative to total process CPU. Further renderer changes still require attributable
   frame/jank evidence.
+
+## 35.16. Iteration 38 editor input, macOS spellcheck and minimap-gesture amendment
+
+ADR-0029 keeps the single editor model and single GPUI `ListState` scroll authority while making
+caret, rename, minimap and platform-spelling ownership explicit.
+
+- Terminal vertical movement is useful rather than a no-op: Down without an adjacent row lands at
+  the document end and Up without a row above lands at byte zero. Shaped visual navigation may fall
+  back to the rope logical-row mover when an adjacent visual hit maps to the same source byte.
+- Edit-driven caret reveal is post-layout. Enter may center a low caret; ordinary typing follows only
+  the viewport edge, including soft-wrap creation. Keyboard navigation avoids coarse virtual-list
+  reveal snapping when shaped geometry is unavailable and instead follows known row bounds or one
+  bounded directional fallback row.
+- The virtual filename continues to use `RenameEdit`. While it is active, the content caret is not
+  painted. Empty commit chooses a collision-free default name; double click selects a word, triple
+  click selects the full name, and shaped hit testing clamps reverse drag to byte zero.
+- Global create actions target the vault root. Nested creation is explicit and is supplied only by a
+  clicked tree context-menu parent; selected-node state is not an implicit create destination.
+- File-tree toolbar controls expose tooltips. The aggregate folder action collapses all when any
+  folder is expanded and expands all when none are expanded, with a tooltip that describes the next
+  action. File/breadcrumb metadata tooltips remain GPUI-native and are offset away from the hovered
+  text rather than replaced by a custom hover window.
+- macOS spelling is a revision-bound background decoration using system `NSSpellChecker` results.
+  AppKit UTF-16 ranges convert to canonical UTF-8 source offsets; GPUI paints an error-color wavy
+  underline that composes with selection/search/syntax decoration. Code/replacement surfaces are not
+  spell-decorated. The JXA bridge is chosen to preserve `unsafe_code = "forbid"` and avoid a new FFI
+  dependency in the absence of a target Rust/macOS toolchain.
+- Minimap click and drag are one explicit pointer state machine. A stationary click animates toward
+  its source target; dragging starts only after a threshold and only from the painted viewport
+  marker, whose hit fraction comes from the retained minimap window. Direct drag continues to drive
+  the existing editor `ListState` rather than creating a second scroll model.
+- OS media-key / Control Center TTS control is deferred until a safe native bridge can own persistent
+  `MPRemoteCommandCenter` target/action lifetime. A scripting or unverified unsafe shim is not an
+  acceptable substitute for that lifecycle.

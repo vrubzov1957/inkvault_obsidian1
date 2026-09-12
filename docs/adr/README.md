@@ -32,3 +32,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0027: Iteration-36 continuity, search commit visibility and workspace chrome](0027-iteration-36-continuity-search-and-workspace-chrome.md)
 
 - [ADR-0028: Iteration 37 TTS continuity, file hover and active-file state](0028-iteration-37-tts-continuity-file-hover-and-active-file.md)
+- [ADR-0029: Iteration 38 editor input, macOS spellcheck and minimap gesture ownership](0029-iteration-38-editor-input-spellcheck-and-minimap-gesture.md)

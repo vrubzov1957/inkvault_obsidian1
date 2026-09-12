@@ -469,19 +469,6 @@ impl ReadAloudState {
         }
         true
     }
-
-    pub fn invalidate_if_stale(&mut self, document_id: DocumentId, revision: Revision) -> bool {
-        if self
-            .plan
-            .as_ref()
-            .is_some_and(|p| p.document_id != document_id || p.revision != revision)
-        {
-            self.stop();
-            true
-        } else {
-            false
-        }
-    }
 }
 
 fn worker(rx: Receiver<WorkerRequest>, tx: SyncSender<SpeakEvent>) {
@@ -1057,15 +1044,6 @@ impl ReadAloudRecorder {
             .spawn(move || record_worker(generation, generation_guard, request, tx))
             .map_err(|error| format!("could not start TTS recording worker: {error}"))?;
         Ok(generation)
-    }
-
-    pub fn cancel(&self) {
-        let next = self
-            .generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1)
-            .max(1);
-        self.generation.store(next, Ordering::Release);
     }
 }
 

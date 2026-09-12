@@ -43,6 +43,26 @@ impl MinimapTextureCache {
             .clamp(0.0, snapshot.visual_row_count.saturating_sub(1) as f32)
     }
 
+    /// Return the currently painted viewport marker in local minimap fractions. The retained
+    /// minimap follows a sliding visual-row window for very large documents, so hit testing the
+    /// scrollbar-like marker must use this exact window rather than a whole-document ratio.
+    #[must_use]
+    pub fn viewport_marker_fraction(
+        &self,
+        snapshot: &MinimapSnapshot,
+        viewport_start_row: f32,
+        viewport_end_row: f32,
+    ) -> (f32, f32) {
+        let visible = self.visible_visual_rows.max(1) as f32;
+        let window_start = self.window_start_visual_row as f32;
+        let total = snapshot.visual_row_count.max(1) as f32;
+        let viewport_start = viewport_start_row.clamp(0.0, total);
+        let viewport_end = viewport_end_row.clamp(viewport_start, total);
+        let start = ((viewport_start - window_start) / visible).clamp(0.0, 1.0);
+        let end = ((viewport_end - window_start) / visible).clamp(start, 1.0);
+        (start, end.max((start + 1.0 / visible).min(1.0)))
+    }
+
     fn image_for_snapshot(
         &mut self,
         snapshot: &MinimapSnapshot,
@@ -295,7 +315,8 @@ fn bgra(color: impl Into<Rgba>) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::{
-        follow_window_start, palette, stable_viewport_visual_span, visual_row_for_source_units,
+        MinimapTextureCache, follow_window_start, palette, stable_viewport_visual_span,
+        visual_row_for_source_units,
     };
     use crate::minimap::MinimapSnapshot;
     use inkvault_core::{DocumentId, Revision};
@@ -330,6 +351,28 @@ mod tests {
 
         let at_bottom = stable_viewport_visual_span(&snapshot, 4.0, 1.0, 3.0);
         assert!((at_bottom - 1.0).abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn viewport_marker_fraction_uses_the_retained_minimap_window() {
+        let snapshot = MinimapSnapshot {
+            document_id: DocumentId(1),
+            revision: Revision(1),
+            source_line_count: 1_000,
+            visual_row_count: 1_000,
+            max_columns: 83,
+            source_visual_starts: Arc::from([]),
+            sampled_rows: Arc::from([]),
+        };
+        let cache = MinimapTextureCache {
+            identity: None,
+            image: None,
+            window_start_visual_row: 100,
+            visible_visual_rows: 200,
+        };
+        let (start, end) = cache.viewport_marker_fraction(&snapshot, 150.0, 190.0);
+        assert!((start - 0.25).abs() < 0.001);
+        assert!((end - 0.45).abs() < 0.001);
     }
 
     #[test]

@@ -1,5 +1,31 @@
 # Changelog
 
+## Iteration 38 — editor input, macOS spellcheck and minimap gestures — 2026-09-12
+
+- Repaired the supplied Iteration-37 target diagnostics: Arc-backed vault nodes are iterated through
+  the slice, image nodes participate in immediate child counts, breadcrumb tooltip branches keep a
+  stable element type, and the two newly dead Read Aloud methods are removed.
+- Corrected vertical caret edge behavior and same-byte shaped-row dead ends. Enter now gets a
+  post-layout low-caret centering policy, ordinary typing follows soft wraps at the viewport edge,
+  and keyboard reveal avoids the coarse reverse-scroll snap path.
+- Tightened virtual filename editing: empty commit receives a collision-free default name, content
+  and rename never paint two carets, double-click selects a word, triple-click selects the whole
+  name, and reverse mouse selection can reach the first byte.
+- Offset file/breadcrumb metadata tooltips away from the hovered label while keeping the supported
+  GPUI tooltip API.
+- Added a settings-controlled macOS spelling integration. A bounded background worker queries
+  AppKit `NSSpellChecker`, converts UTF-16 ranges to source bytes and composes red wavy GPUI
+  underlines with existing selection/search/syntax decorations.
+- Global `Cmd/Ctrl+N` and toolbar creation now target the vault root; tree context-menu creation
+  derives an explicit parent from the clicked node.
+- File-tree toolbar controls now carry tooltips. The aggregate folder button collapses all when any
+  folder is open and expands all when none are open, with a dynamic action tooltip.
+- Minimap interaction now separates click from drag: click-to-target is animated, while dragging the
+  painted viewport marker starts only after a movement threshold and uses the editor's existing
+  `ListState` scrollbar lifecycle.
+- OS media/Control Center TTS commands remain intentionally deferred until a safe persistent native
+  `MPRemoteCommandCenter` target/action bridge can be built and verified on macOS.
+
 ## Iteration 37 — TTS continuity, render queue and active-file polish — 2026-09-12
 
 - Repaired the supplied target diagnostics: breadcrumb conditional text colors now stay type-stable
