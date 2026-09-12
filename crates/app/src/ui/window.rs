@@ -4355,14 +4355,53 @@ impl Render for TtsControlTooltip {
 }
 
 struct FileRowTooltip {
-    name: SharedString,
-    created: SharedString,
-    modified: SharedString,
+    headline: SharedString,
+    details: Vec<SharedString>,
 }
 
 impl Render for FileRowTooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let mut tooltip = div()
+            .max_w(rems(26.0))
+            .px_3()
+            .py_2()
+            .rounded_sm()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .text_size(px(11.0))
+            .text_color(TEXT_CHROME)
+            .child(
+                div()
+                    .max_w(rems(24.0))
+                    .whitespace_normal()
+                    .child(self.headline.clone()),
+            );
+        for detail in self.details.iter().cloned() {
+            tooltip = tooltip.child(
+                div()
+                    .max_w(rems(24.0))
+                    .whitespace_normal()
+                    .text_color(TEXT_MUTED)
+                    .child(detail),
+            );
+        }
+        tooltip
+    }
+}
+
+struct TtsRenderQueueTooltip {
+    lines: Vec<SharedString>,
+}
+
+impl Render for TtsRenderQueueTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div()
             .max_w(rems(28.0))
             .px_3()
             .py_2()
@@ -4373,35 +4412,22 @@ impl Render for FileRowTooltip {
             .shadow_sm()
             .flex()
             .flex_col()
-            .items_center()
+            .items_start()
             .gap_1()
             .text_size(px(11.0))
-            .text_color(TEXT_CHROME)
-            .text_center()
-            .child(
-                div()
-                    .w_full()
-                    .min_w(rems(0.0 / 16.0))
-                    .overflow_hidden()
-                    .whitespace_normal()
-                    .text_center()
-                    .child(self.name.clone()),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_center()
-                    .text_color(TEXT_MUTED)
-                    .child(format!("Created: {}", self.created)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_center()
-                    .text_color(TEXT_MUTED)
-                    .child(format!("Modified: {}", self.modified)),
-            )
+            .text_color(TEXT_CHROME);
+        for line in self.lines.iter().cloned() {
+            root = root.child(div().max_w(rems(26.0)).whitespace_nowrap().child(line));
+        }
+        root
     }
+}
+
+#[derive(Clone, Debug)]
+struct QueuedTtsRender {
+    file_name: String,
+    total: usize,
+    request: RecordingRequest,
 }
 
 #[derive(Clone)]
@@ -4413,7 +4439,10 @@ struct PendingTtsConsent {
 #[derive(Clone)]
 enum PendingTtsAction {
     Playback(inkvault_core::speech::SpeechPlan),
-    Recording(inkvault_core::speech::SpeechPlan),
+    Recording {
+        plan: inkvault_core::speech::SpeechPlan,
+        file_name: String,
+    },
 }
 
 pub struct WorkspaceWindow {
@@ -4441,6 +4470,8 @@ pub struct WorkspaceWindow {
     read_aloud_worker: ReadAloudWorker,
     read_aloud_recorder: ReadAloudRecorder,
     read_aloud_recording: RecordingState,
+    read_aloud_recording_name: Option<String>,
+    read_aloud_render_queue: VecDeque<QueuedTtsRender>,
     read_aloud_backend: SpeechBackend,
     /// Central floating Read Aloud launch/control palette opened from the activity rail.
     read_aloud_panel_open: bool,
@@ -4684,6 +4715,8 @@ impl WorkspaceWindow {
             read_aloud_worker,
             read_aloud_recorder,
             read_aloud_recording: RecordingState::default(),
+            read_aloud_recording_name: None,
+            read_aloud_render_queue: VecDeque::new(),
             read_aloud_backend: SpeechBackend::System,
             read_aloud_panel_open: false,
             read_aloud_settings_open: false,
@@ -4897,12 +4930,18 @@ impl WorkspaceWindow {
             changed = true;
         }
         while let Ok(event) = self.read_aloud_recorder.results.try_recv() {
+            let terminal = matches!(
+                &event.kind,
+                crate::plugins::read_aloud::RecordingEventKind::Finished { .. }
+                    | crate::plugins::read_aloud::RecordingEventKind::Failed { .. }
+                    | crate::plugins::read_aloud::RecordingEventKind::Canceled
+            );
             let terminal_notice = match &event.kind {
                 crate::plugins::read_aloud::RecordingEventKind::Finished { path, .. } => {
-                    Some(format!("TTS recording saved to {}", path.display()))
+                    Some(format!("TTS render saved to {}", path.display()))
                 }
                 crate::plugins::read_aloud::RecordingEventKind::Failed { error, .. } => {
-                    Some(format!("TTS recording failed: {error}"))
+                    Some(format!("TTS render failed: {error}"))
                 }
                 _ => None,
             };
@@ -4910,17 +4949,30 @@ impl WorkspaceWindow {
                 if let Some(message) = terminal_notice {
                     self.show_notice(message);
                 }
+                if terminal {
+                    self.read_aloud_recording_name = None;
+                    self.start_next_read_aloud_render();
+                }
                 changed = true;
             }
         }
-        if let Some(document_id) = self.vault.active_document
-            && let Some(document) = self.vault.documents.get(&document_id)
+        if let Some(plan) = self.read_aloud.plan.as_ref()
+            && let Some(document) = self.vault.documents.get(&plan.document_id)
+            && document.editor.revision() != plan.revision
+        {
+            self.read_aloud.stop();
+            self.read_aloud_worker.stop();
+            self.show_notice("Read Aloud stopped because the spoken document changed");
+            changed = true;
+        } else if self.read_aloud.follow
             && self
                 .read_aloud
-                .invalidate_if_stale(document_id, document.editor.revision())
+                .plan
+                .as_ref()
+                .is_some_and(|plan| self.vault.active_document != Some(plan.document_id))
         {
-            self.read_aloud_worker.stop();
-            self.show_notice("Read Aloud stopped because the document changed");
+            self.read_aloud.follow = false;
+            self.app.settings.read_aloud.follow = false;
             changed = true;
         }
         while let Ok(result) = self.minimap_worker.results.try_recv() {
@@ -5206,6 +5258,17 @@ impl WorkspaceWindow {
     }
 
     fn jump_to_current_read_aloud_chunk(&mut self, cx: &mut Context<Self>) {
+        let spoken_file = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .and_then(|plan| self.vault.documents.get(&plan.document_id))
+            .map(|document| document.file_id);
+        if let Some(file_id) = spoken_file
+            && self.vault.active_file() != Some(file_id)
+        {
+            self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+        }
         if self.read_aloud.current().is_some() {
             self.ensure_current_read_aloud_visible();
             cx.notify();
@@ -5419,8 +5482,10 @@ impl WorkspaceWindow {
                     self.show_notice("No readable text at the caret");
                 }
             }
-            PendingTtsAction::Recording(plan) => {
-                if let Err(error) = self.start_read_aloud_recording(plan, pending.backend) {
+            PendingTtsAction::Recording { plan, file_name } => {
+                if let Err(error) =
+                    self.enqueue_read_aloud_recording(plan, pending.backend, file_name)
+                {
                     self.show_notice(error);
                 }
             }
@@ -5608,14 +5673,15 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn start_read_aloud_recording(
-        &mut self,
+    fn build_read_aloud_recording_request(
+        &self,
         plan: inkvault_core::speech::SpeechPlan,
         backend: PluginTtsBackend,
-    ) -> Result<(), String> {
+        file_name: &str,
+    ) -> Result<QueuedTtsRender, String> {
         let total = plan.segments.len();
         if total == 0 {
-            return Err("No readable text to record".into());
+            return Err("No readable text to render".into());
         }
         let voice = if self.app.settings.read_aloud.voice.is_empty() {
             backend.provider.default_voice.clone()
@@ -5627,38 +5693,114 @@ impl WorkspaceWindow {
         } else {
             self.app.settings.read_aloud.model.clone()
         };
-        let request = RecordingRequest {
-            segments: plan
-                .segments
-                .into_iter()
-                .map(|segment| segment.text)
-                .collect(),
-            backend,
-            voice,
-            model,
-            speed: self.app.settings.read_aloud.speed,
-            style: self.app.settings.read_aloud.style.clone(),
-        };
-        let generation = self.read_aloud_recorder.start(request)?;
-        self.read_aloud_recording.begin(generation, total);
+        let provider_suffix = backend.provider.id.clone();
+        let output_stem = std::path::Path::new(file_name)
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or(file_name)
+            .to_owned();
+        Ok(QueuedTtsRender {
+            file_name: file_name.to_owned(),
+            total,
+            request: RecordingRequest {
+                segments: plan
+                    .segments
+                    .into_iter()
+                    .map(|segment| segment.text)
+                    .collect(),
+                output_stem,
+                provider_suffix,
+                backend,
+                voice,
+                model,
+                speed: self.app.settings.read_aloud.speed,
+                style: self.app.settings.read_aloud.style.clone(),
+            },
+        })
+    }
+
+    fn start_read_aloud_render_job(&mut self, job: QueuedTtsRender) -> Result<(), String> {
+        let generation = self.read_aloud_recorder.start(job.request)?;
+        self.read_aloud_recording.begin(generation, job.total);
+        self.read_aloud_recording_name = Some(job.file_name);
         Ok(())
     }
 
-    fn toggle_read_aloud_recording(&mut self, cx: &mut Context<Self>) {
-        if self.read_aloud_recording.status == RecordingStatus::Rendering {
-            self.read_aloud_recorder.cancel();
-            self.read_aloud_recording.cancel();
-            self.show_notice("TTS recording canceled");
-            cx.notify();
-            return;
+    fn start_next_read_aloud_render(&mut self) {
+        while let Some(job) = self.read_aloud_render_queue.pop_front() {
+            match self.start_read_aloud_render_job(job) {
+                Ok(()) => break,
+                Err(error) => {
+                    self.show_notice(format!("TTS render queue item failed to start: {error}"));
+                }
+            }
         }
+    }
+
+    fn enqueue_read_aloud_recording(
+        &mut self,
+        plan: inkvault_core::speech::SpeechPlan,
+        backend: PluginTtsBackend,
+        file_name: String,
+    ) -> Result<(), String> {
+        let job = self.build_read_aloud_recording_request(plan, backend, &file_name)?;
+        if self.read_aloud_recording.status == RecordingStatus::Rendering {
+            self.read_aloud_render_queue.push_back(job);
+            return Ok(());
+        }
+        self.start_read_aloud_render_job(job)
+    }
+
+    fn read_aloud_render_count(&self) -> usize {
+        usize::from(self.read_aloud_recording.status == RecordingStatus::Rendering)
+            + self.read_aloud_render_queue.len()
+    }
+
+    fn read_aloud_render_queue_lines(&self) -> Vec<SharedString> {
+        let mut lines = Vec::new();
+        if let Some(name) = self.read_aloud_recording_name.as_ref()
+            && self.read_aloud_recording.status == RecordingStatus::Rendering
+        {
+            lines.push(SharedString::from(format!(
+                "{}  {}/{}",
+                middle_ellipsis(name, 34),
+                self.read_aloud_recording.rendered,
+                self.read_aloud_recording.total
+            )));
+        }
+        for job in self.read_aloud_render_queue.iter().take(7) {
+            lines.push(SharedString::from(format!(
+                "{}  0/{}",
+                middle_ellipsis(&job.file_name, 34),
+                job.total
+            )));
+        }
+        if self.read_aloud_render_queue.len() > 7 {
+            lines.push(SharedString::from(format!(
+                "+{} more",
+                self.read_aloud_render_queue.len() - 7
+            )));
+        }
+        if lines.is_empty() {
+            lines.push(SharedString::from("Render queue is empty"));
+        }
+        lines
+    }
+
+    fn toggle_read_aloud_recording(&mut self, cx: &mut Context<Self>) {
         let Some(document_id) = self.vault.active_document else {
-            self.show_notice("Open a note before recording TTS");
+            self.show_notice("Open a note before rendering TTS");
             return;
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
+        let file_name = document
+            .relative_path
+            .0
+            .file_name()
+            .unwrap_or("note.md")
+            .to_owned();
         let snapshot = document.snapshot();
         let plan = build_speech_plan_with_policy(
             &snapshot,
@@ -5667,13 +5809,13 @@ impl WorkspaceWindow {
             SpeechChunkPolicy::from_target(self.app.settings.read_aloud.chunk_target_chars),
         );
         if plan.segments.is_empty() {
-            self.show_notice("No readable text to record");
+            self.show_notice("No readable text to render");
             return;
         }
         let backend = match self.read_aloud_backend_from_settings() {
             Ok(SpeechBackend::Plugin(backend)) => *backend,
             Ok(SpeechBackend::System) => {
-                self.show_notice("Recording requires an enabled TTS provider (MP3/WAV output)");
+                self.show_notice("Render file requires an enabled TTS provider (MP3/WAV output)");
                 return;
             }
             Err(error) => {
@@ -5686,16 +5828,20 @@ impl WorkspaceWindow {
         {
             self.pending_tts_consent = Some(PendingTtsConsent {
                 backend,
-                action: PendingTtsAction::Recording(plan),
+                action: PendingTtsAction::Recording { plan, file_name },
             });
             self.open_read_aloud_panel(cx);
             self.show_notice(
-                "TTS recording needs permission to send the note to the selected provider",
+                "TTS rendering needs permission to send the note to the selected provider",
             );
             return;
         }
-        if let Err(error) = self.start_read_aloud_recording(plan, backend) {
-            self.show_notice(error);
+        match self.enqueue_read_aloud_recording(plan, backend, file_name) {
+            Ok(()) => {
+                let count = self.read_aloud_render_count();
+                self.show_notice(format!("TTS render queued ({count})"));
+            }
+            Err(error) => self.show_notice(error),
         }
         cx.notify();
     }
@@ -14289,6 +14435,18 @@ impl WorkspaceWindow {
 
         let weak = cx.weak_entity();
         let selected_node = self.vault.selected_node;
+        let active_file = self.vault.active_file();
+        let mut folder_child_counts = HashMap::<FileId, (usize, usize)>::new();
+        for node in self.vault.tree.nodes.iter() {
+            if let Some(parent) = node.parent {
+                let entry = folder_child_counts.entry(parent).or_default();
+                match &node.kind {
+                    VaultNodeKind::Folder => entry.1 += 1,
+                    VaultNodeKind::Markdown => entry.0 += 1,
+                    VaultNodeKind::Image(_) => {}
+                }
+            }
+        }
         let rename_edit = self.rename_edit.clone();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
@@ -14336,6 +14494,7 @@ impl WorkspaceWindow {
             let row = &rows_for_list[index];
             let id = row.node.id;
             let selected = selected_node == Some(id);
+            let active = active_file == Some(id);
             let is_folder = matches!(&row.node.kind, VaultNodeKind::Folder);
             let expanded = row.expanded;
             let external_entry = external_entries.get(&row.node.relative_path);
@@ -14352,13 +14511,30 @@ impl WorkspaceWindow {
                     _ => row.node.name.clone(),
                 });
 
-            let tooltip_name = SharedString::from(soft_wrap_filename(
-                &external_entry
-                    .map(|(_, name)| name.clone())
-                    .unwrap_or_else(|| row.node.name.clone()),
-            ));
-            let tooltip_created = SharedString::from(utc_timestamp_label(row.node.created));
-            let tooltip_modified = SharedString::from(utc_timestamp_label(row.node.modified));
+            let tooltip_headline = if is_folder {
+                let (files, folders) = folder_child_counts.get(&id).copied().unwrap_or_default();
+                SharedString::from(format!("{files} files · {folders} folders"))
+            } else {
+                SharedString::from(soft_wrap_filename(
+                    &external_entry
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_else(|| row.node.name.clone()),
+                ))
+            };
+            let tooltip_details = if is_folder {
+                Vec::new()
+            } else {
+                vec![
+                    SharedString::from(format!(
+                        "Created: {}",
+                        utc_timestamp_label(row.node.created)
+                    )),
+                    SharedString::from(format!(
+                        "Modified: {}",
+                        utc_timestamp_label(row.node.modified)
+                    )),
+                ]
+            };
             let tree_label = decorations.tree_label(&row.node.relative_path);
             let external_status = external_entry.map(|(status, _)| *status);
 
@@ -14640,9 +14816,8 @@ impl WorkspaceWindow {
                 })
                 .tooltip(move |_, app| {
                     app.new(|_| FileRowTooltip {
-                        name: tooltip_name.clone(),
-                        created: tooltip_created.clone(),
-                        modified: tooltip_modified.clone(),
+                        headline: tooltip_headline.clone(),
+                        details: tooltip_details.clone(),
                     })
                     .into()
                 })
@@ -14677,8 +14852,10 @@ impl WorkspaceWindow {
                         })
                         .child(tree_more),
                 );
-            if selected {
+            if active {
                 line = line.bg(BG_SELECTED);
+            } else if selected {
+                line = line.bg(BG_HOVER);
             }
             let click_weak = weak.clone();
             let drop_weak = weak.clone();
@@ -14749,6 +14926,7 @@ impl WorkspaceWindow {
 
         let weak = cx.weak_entity();
         let selected_node = self.vault.selected_node;
+        let active_file = self.vault.active_file();
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
         let decorations = self.vault.decorations.clone();
@@ -14764,6 +14942,7 @@ impl WorkspaceWindow {
             let node = &rows_for_list[index];
             let id = node.id;
             let selected = selected_node == Some(id);
+            let active = active_file == Some(id);
             let display_name = match &node.kind {
                 VaultNodeKind::Markdown => node
                     .relative_path
@@ -14783,9 +14962,11 @@ impl WorkspaceWindow {
                         .map(str::to_owned)
                 })
                 .flatten();
-            let tooltip_name = SharedString::from(soft_wrap_filename(&node.name));
-            let tooltip_created = SharedString::from(utc_timestamp_label(node.created));
-            let tooltip_modified = SharedString::from(utc_timestamp_label(node.modified));
+            let tooltip_headline = SharedString::from(soft_wrap_filename(&node.name));
+            let tooltip_details = vec![
+                SharedString::from(format!("Created: {}", utc_timestamp_label(node.created))),
+                SharedString::from(format!("Modified: {}", utc_timestamp_label(node.modified))),
+            ];
             let tree_label = decorations.tree_label(&node.relative_path);
             let hover_group = SharedString::from(format!("flat-file-row-hover-{}", id.0));
             let menu_weak = weak.clone();
@@ -14832,9 +15013,8 @@ impl WorkspaceWindow {
                 })
                 .tooltip(move |_, app| {
                     app.new(|_| FileRowTooltip {
-                        name: tooltip_name.clone(),
-                        created: tooltip_created.clone(),
-                        modified: tooltip_modified.clone(),
+                        headline: tooltip_headline.clone(),
+                        details: tooltip_details.clone(),
                     })
                     .into()
                 })
@@ -14882,8 +15062,10 @@ impl WorkspaceWindow {
                         })
                         .child(more),
                 );
-            if selected {
+            if active {
                 row = row.bg(BG_SELECTED);
+            } else if selected {
+                row = row.bg(BG_HOVER);
             }
             let click_weak = weak.clone();
             let drop_weak = weak.clone();
@@ -16749,6 +16931,11 @@ impl WorkspaceWindow {
                 );
             }
             let is_file = index + 1 == parts.len();
+            let full_name = SharedString::from(soft_wrap_filename(&node.name));
+            let full_modified = SharedString::from(format!(
+                "Modified: {}",
+                utc_timestamp_label(node.modified)
+            ));
             trail = trail.child(
                 div()
                     .min_w(rems(0.0 / 16.0))
@@ -16759,6 +16946,16 @@ impl WorkspaceWindow {
                         Hsla::from(TEXT_CHROME)
                     } else {
                         Hsla::from(TEXT_MUTED.with_alpha(0.72))
+                    })
+                    .id(SharedString::from(format!("trail-{}", index)))
+                    .when(is_file, move |item| {
+                        item.tooltip(move |_, app| {
+                            app.new(|_| FileRowTooltip {
+                                headline: full_name.clone(),
+                                details: vec![full_modified.clone()],
+                            })
+                            .into()
+                        })
                     })
                     .child(part.clone()),
             );
@@ -17085,7 +17282,9 @@ impl WorkspaceWindow {
                 .id("git-history-toggle")
                 .size(rems(EDITOR_TOOLBAR_CONTROL_SIZE / 16.0))
                 .rounded_sm()
-                .bg(if history_active { BG_SELECTED } else { BG_ROOT })
+                .when(history_active, |button| {
+                    button.border_1().border_color(LINK.with_alpha(0.42))
+                })
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER))
                 .flex()
@@ -17403,20 +17602,15 @@ impl WorkspaceWindow {
         };
         let read_only = self.editor_is_read_only();
         let editor_focus_active = self.editor_focus_mode_active();
-        let editor_left = if editor_focus_active {
-            0.0
-        } else if self.app.sidebar_visible {
-            RAIL_WIDTH + self.app.settings.sidebar_width
-        } else {
-            144.0
-        };
-        // Keep this anchor derived from the same toolbar geometry as the Git button. In focus
-        // mode the editor starts at the window's left edge; in the normal workspace it starts
-        // after the activity rail and (when visible) the sidebar. The button itself follows the
-        // two 28px history controls inside the toolbar's 12px leading padding.
-        let git_button_left = editor_left
-            + EDITOR_TOOLBAR_HORIZONTAL_PADDING
-            + 2.0 * (EDITOR_TOOLBAR_CONTROL_SIZE + EDITOR_TOOLBAR_CONTROL_GAP);
+        // Git now lives in the right-side document control cluster. Anchor the popup from that
+        // same edge so opening/closing the sidebar cannot move history back over the legacy left
+        // toolbar area. The controls after Git are Reading (28), More (36) and Focus (28).
+        let git_popup_right = EDITOR_TOOLBAR_HORIZONTAL_PADDING
+            + EDITOR_TOOLBAR_CONTROL_SIZE
+            + EDITOR_TOOLBAR_CONTROL_GAP
+            + 36.0
+            + EDITOR_TOOLBAR_CONTROL_GAP
+            + EDITOR_TOOLBAR_CONTROL_SIZE;
         let popup_top = NORMAL_TOPBAR_HEIGHT
             + if !editor_focus_active && self.app.settings.show_tabs {
                 TABBAR_HEIGHT
@@ -17498,7 +17692,7 @@ impl WorkspaceWindow {
             .id("git-history-popup")
             .absolute()
             .top(rems(popup_top / 16.0))
-            .left(rems(git_button_left / 16.0))
+            .right(rems(git_popup_right / 16.0))
             .w(rems(390.0 / 16.0))
             .rounded_xl()
             .overflow_hidden()
@@ -18258,11 +18452,18 @@ impl WorkspaceWindow {
                 })
                 .child(icons::icon(path, 16.0, ICON_MUTED))
         };
-        let render_label = if self.read_aloud_recording.status == RecordingStatus::Rendering {
-            "Cancel render"
+        let render_jobs = self.read_aloud_render_count();
+        let render_label = if render_jobs == 0 {
+            "Render file".to_owned()
         } else {
-            "Render file"
+            format!("Render file ({render_jobs})")
         };
+        let render_queue_lines = self.read_aloud_render_queue_lines();
+        let spoken_doc_mismatch = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|plan| self.vault.active_document != Some(plan.document_id));
         let count = self
             .read_aloud
             .plan
@@ -18270,7 +18471,7 @@ impl WorkspaceWindow {
             .map_or(0, |plan| plan.segments.len());
         let index = self.read_aloud.index.saturating_add(1).min(count);
         let mut buffer_health = div().flex().items_center().gap(rems(5.0 / 16.0));
-        for offset in 0..3 {
+        for offset in 0..4 {
             buffer_health = buffer_health.child(
                 div()
                     .size(rems(7.0 / 16.0))
@@ -18295,6 +18496,7 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .bg(BG_TAB)
                     .shadow_lg()
+                    .occlude()
                     .px_3()
                     .py_2()
                     .flex()
@@ -18350,15 +18552,53 @@ impl WorkspaceWindow {
                                     cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),
                                 ))
                             })
-                            .child(action("read-aloud-launch-render", render_label).on_click(
-                                cx.listener(|this, _, _, cx| this.toggle_read_aloud_recording(cx)),
-                            ))
+                            .child(
+                                div()
+                                    .id("read-aloud-launch-render")
+                                    .h(rems(28.0 / 16.0))
+                                    .px_2()
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                                    .text_color(if render_jobs > 0 { LINK } else { TEXT_CHROME })
+                                    .child(render_label)
+                                    .tooltip(move |_, app| {
+                                        app.new(|_| TtsRenderQueueTooltip {
+                                            lines: render_queue_lines.clone(),
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_read_aloud_recording(cx)
+                                    })),
+                            )
                             .when(has_current, |row| {
-                                row.child(action("read-aloud-to-file", "To file").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.jump_to_current_read_aloud_chunk(cx)
-                                    }),
-                                ))
+                                row.child(
+                                    div()
+                                        .id("read-aloud-to-file")
+                                        .h(rems(28.0 / 16.0))
+                                        .px_2()
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(BG_HOVER))
+                                        .text_size(ui_text_px(&self.app.settings, 10.5))
+                                        .text_color(if spoken_doc_mismatch {
+                                            LINK
+                                        } else {
+                                            TEXT_CHROME
+                                        })
+                                        .child("To file")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.jump_to_current_read_aloud_chunk(cx)
+                                        })),
+                                )
                             })
                             .child(
                                 icon_button(
@@ -18523,7 +18763,7 @@ impl WorkspaceWindow {
             .unwrap_or_else(|| "the configured provider".into());
         let disclosure = match &pending.action {
             PendingTtsAction::Playback(_) => "the queued speech chunks for playback",
-            PendingTtsAction::Recording(_) => "the complete readable note for background recording",
+            PendingTtsAction::Recording { .. } => "the complete readable note for background rendering",
         };
         div()
             .absolute()

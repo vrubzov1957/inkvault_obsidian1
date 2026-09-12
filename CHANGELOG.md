@@ -1,5 +1,31 @@
 # Changelog
 
+## Iteration 37 — TTS continuity, render queue and active-file polish — 2026-09-12
+
+- Repaired the supplied target diagnostics: breadcrumb conditional text colors now stay type-stable
+  and the unused `CHEVRON_RIGHT` / `GIT_HISTORY` icon constants are removed.
+- Decoupled Read Aloud lifetime from the visible editor file. Navigation no longer stops a valid
+  speech plan or background render; mismatched visible/spoken files disable Follow and emphasize
+  `To file`, which returns to the spoken note before revealing the current chunk.
+- Added a FIFO background TTS render queue with panel count/hover progress and source/provider-based
+  Downloads names such as `<note>_edge-<timestamp>.mp3`.
+- Hardened Edge transport against normal high-frame-count WebSocket responses by raising only the
+  independent frame ceiling from 512 to 8192 while retaining the bounded response-byte authority;
+  lookahead is now 2/3 successors with at most 3 synthesis requests in flight.
+- Kept the true seam root cause explicit: whole-segment provider payloads still launch a platform
+  player per segment, so physically gapless Edge playback still requires a versioned streaming ABI
+  and persistent/native player queue. This iteration does not mislabel deeper prefetch as gapless.
+- Fixed file/tree hover presentation to a compact pointer tooltip. File rows show name + created /
+  modified metadata; folder rows show immediate child file/folder counts. Breadcrumb filename hover
+  shows the full name and modified timestamp.
+- Active-file highlighting in Tree and Flat Files now derives from the actual active editor file,
+  independently from selected-node state; existing Follow active file reveal remains the authority.
+- The lower Read Aloud panel now occludes editor pointer input. Git history is right-anchored beneath
+  the right-side Git control and the active blue Git icon no longer gains a filled black background.
+- The supplied Iteration-36 performance trace was assessed rather than used to justify another
+  renderer rewrite: cadence remains near display rate, but several CPU intervals are higher than the
+  previous optimized reference, so no claim of a uniform performance improvement is made.
+
 ## Iteration 36 — continuity, committed search deltas and workspace chrome — 2026-09-12
 
 - Corrected the target compile issue instead of relying on an unavailable GPUI API: removed

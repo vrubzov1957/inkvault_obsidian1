@@ -47,6 +47,7 @@ pub const MAX_TTS_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_TTS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TTS_CONTINUATION_BYTES: usize = 64 * 1024;
 pub const MAX_TTS_TIMEOUT_MS: u32 = 60_000;
+pub const MAX_TTS_WEBSOCKET_MESSAGES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RuntimeEngine {
@@ -915,7 +916,9 @@ fn validate_tts_transport_response(response: &TtsTransportResponse) -> Result<()
             let bytes = response.messages.iter().fold(0usize, |total, message| {
                 total.saturating_add(message.data.len())
             });
-            if response.messages.len() > 512 || bytes > MAX_TTS_RESPONSE_BYTES {
+            if response.messages.len() > MAX_TTS_WEBSOCKET_MESSAGES
+                || bytes > MAX_TTS_RESPONSE_BYTES
+            {
                 return Err(RuntimeError::InputPolicy(
                     "TTS WebSocket response is too large".into(),
                 ));

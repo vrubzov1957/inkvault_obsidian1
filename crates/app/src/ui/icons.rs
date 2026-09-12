@@ -2,7 +2,6 @@ use gpui::{Hsla, SharedString, Svg, prelude::*, rems, svg};
 
 pub const SEARCH: &str = "icons/search.svg";
 pub const FOLDER: &str = "icons/folder.svg";
-pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
 pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
 pub const EDIT: &str = "icons/edit.svg";
@@ -15,7 +14,6 @@ pub const ARROW_RIGHT: &str = "icons/arrow-right.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const COLLAPSE: &str = "icons/collapse.svg";
 pub const SETTINGS: &str = "icons/settings.svg";
-pub const GIT_HISTORY: &str = "icons/git-history.svg";
 pub const GIT_BRANCH: &str = "icons/git-branch.svg";
 pub const FILES_FLAT: &str = "icons/files-flat.svg";
 pub const TREE_FOLDER: &str = "icons/tree-folder.svg";

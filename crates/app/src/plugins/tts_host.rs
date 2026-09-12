@@ -29,6 +29,7 @@ use tungstenite::{
 const MAX_SECRET_BYTES: usize = 16 * 1024;
 const MAX_HEADER_FILE_BYTES: usize = 16 * 1024;
 const MAX_RECORDING_BYTES: usize = 512 * 1024 * 1024;
+const MAX_TTS_WEBSOCKET_MESSAGES: usize = 8 * 1024;
 pub const TTS_MAX_ATTEMPTS: u8 = 5;
 const TTS_RETRY_BASE_DELAY_MS: u64 = 250;
 const TTS_RETRY_MAX_DELAY_MS: u64 = 2_000;
@@ -515,7 +516,9 @@ fn execute_websocket_inner(
             _ => continue,
         };
         total = total.saturating_add(data.len());
-        if total > plan.max_response_bytes as usize || messages.len() >= 512 {
+        if total > plan.max_response_bytes as usize
+            || messages.len() >= MAX_TTS_WEBSOCKET_MESSAGES
+        {
             return Err(TtsHostError::Network(
                 "WebSocket response exceeded the bounded host cap".into(),
             ));
@@ -1100,7 +1103,11 @@ impl RecordingAssembler {
         Ok(())
     }
 
-    pub fn finish_to_downloads(mut self) -> Result<PathBuf, TtsHostError> {
+    pub fn finish_to_downloads_named(
+        mut self,
+        source_name: &str,
+        provider_suffix: &str,
+    ) -> Result<PathBuf, TtsHostError> {
         let format = self
             .format
             .ok_or_else(|| TtsHostError::Playback("recording contains no audio".into()))?;
@@ -1130,10 +1137,18 @@ impl RecordingAssembler {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
+        let mut source_name = sanitize_recording_filename(source_name);
+        if source_name.is_empty() {
+            source_name = "InkVault-Read-Aloud".into();
+        }
+        let provider_suffix = sanitize_recording_filename(provider_suffix);
+        let provider_suffix = (!provider_suffix.is_empty())
+            .then(|| format!("_{provider_suffix}"))
+            .unwrap_or_default();
         for suffix in 0..100u32 {
             let suffix = (suffix > 0).then(|| format!("-{suffix}"));
             let name = format!(
-                "InkVault-Read-Aloud-{timestamp}{}.{}",
+                "{source_name}{provider_suffix}-{timestamp}{}.{}",
                 suffix.as_deref().unwrap_or(""),
                 extension
             );
@@ -1186,6 +1201,26 @@ impl RecordingAssembler {
             "could not allocate a unique recording file in Downloads".into(),
         ))
     }
+}
+
+fn sanitize_recording_filename(value: &str) -> String {
+    let mut out = value
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_control()
+                || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    while out.ends_with(' ') || out.ends_with('.') {
+        out.pop();
+    }
+    out.chars().take(96).collect()
 }
 
 impl Drop for RecordingAssembler {
@@ -1576,6 +1611,14 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn recording_filename_components_are_sanitized_and_bounded() {
+        assert_eq!(sanitize_recording_filename("  note: one.md  "), "note_ one.md");
+        assert_eq!(sanitize_recording_filename("edge"), "edge");
+        assert_eq!(sanitize_recording_filename(""), "");
+        assert!(sanitize_recording_filename(&"x".repeat(120)).chars().count() <= 96);
     }
 
     #[test]

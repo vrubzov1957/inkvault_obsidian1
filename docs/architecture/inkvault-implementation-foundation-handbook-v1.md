@@ -4329,3 +4329,34 @@ The first product milestone is not “looks like Obsidian”. It is:
 > **An ordinary large Markdown file can be opened, edited with correct IME/caret/selection semantics, rendered through bounded live-preview projection, saved without silent overwrite, and searched/navigated in a large ordinary folder without blocking the UI.**
 
 Once that loop is solid, the remaining MVP UI is comparatively cheap. Protect that asymmetry throughout development.
+
+## 35.15. Iteration 37 TTS continuity, file-hover and active-file amendment
+
+ADR-0028 makes speech-plan identity independent from the currently visible editor and tightens the
+bounded Edge transport without crossing the plugin boundary.
+
+- A Read Aloud session belongs to its `SpeechPlan.document_id` + `revision`. Opening another file
+  does not stop playback or background rendering. If visible and spoken files differ, Follow is
+  disabled and `To file` is emphasized; editing the spoken document still invalidates its plan.
+- Background TTS file rendering is a FIFO queue owned by the host UI. Rendering continues across
+  navigation, the panel exposes active/queued count and compact per-file chunk progress, and final
+  Downloads names derive from the source note plus a sanitized provider suffix.
+- Edge/WebSocket resource policy is byte-authoritative: the existing bounded response-byte limit is
+  retained while the independent frame-count ceiling is raised from 512 to 8192 because Edge may
+  split a bounded payload into many small frames. Ordinary lookahead is two successors, slow-path
+  lookahead is three and no more than three synthesis requests are in flight.
+- Deeper lookahead is not a gapless-audio mechanism. Physical Edge continuity requires a versioned
+  streaming provider ABI and persistent/native playback queue with backpressure, cancellation and
+  logical source-boundary events. Provider-specific Edge networking must not leak into app host
+  code to imitate that architecture.
+- Tree/Flat active-row styling derives from `vault.active_file()` independently of selection;
+  Follow active file keeps using the existing reveal/ancestor-expansion path.
+- File metadata tooltips are compact and pointer-anchored. Files show full name + creation/
+  modification timestamps; folders show immediate child file/folder counts only. Breadcrumb file
+  hover shows the full name and modification timestamp.
+- Floating Read Aloud chrome is input-occluding. Git history is anchored from the right document
+  control cluster, and active Git emphasis must not add a filled black icon background.
+- The supplied Iteration-36 performance capture is not evidence for a renderer rewrite: editor
+  cadence remains around display rate in active scroll windows and measured InkVault-owned scopes
+  remain small relative to total process CPU. Further renderer changes still require attributable
+  frame/jank evidence.

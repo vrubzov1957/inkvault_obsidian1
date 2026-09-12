@@ -17,9 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 1;
-pub const READ_ALOUD_SLOW_PREFETCH_AHEAD: usize = 2;
-const MAX_SYNTHESIS_IN_FLIGHT: usize = 2;
+pub const READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 2;
+pub const READ_ALOUD_SLOW_PREFETCH_AHEAD: usize = 3;
+const MAX_SYNTHESIS_IN_FLIGHT: usize = 3;
 // A 20 ms worker sleep used to sit directly on every segment boundary: the child could finish
 // immediately after a poll and the prepared successor would not be launched until the next
 // timeout. Poll an active process tightly enough that stitching latency stays below an audible
@@ -986,6 +986,8 @@ fn signal(child: &Child, signal: &str) {
 #[derive(Clone, Debug)]
 pub struct RecordingRequest {
     pub segments: Vec<String>,
+    pub output_stem: String,
+    pub provider_suffix: String,
     pub backend: PluginTtsBackend,
     pub voice: String,
     pub model: String,
@@ -1074,6 +1076,8 @@ fn record_worker(
     tx: SyncSender<RecordingEvent>,
 ) {
     let total = request.segments.len();
+    let output_stem = request.output_stem.clone();
+    let provider_suffix = request.provider_suffix.clone();
     let _ = tx.send(RecordingEvent {
         generation,
         kind: RecordingEventKind::Started { total },
@@ -1151,7 +1155,7 @@ fn record_worker(
         });
         return;
     }
-    match assembler.finish_to_downloads() {
+    match assembler.finish_to_downloads_named(&output_stem, &provider_suffix) {
         Ok(path) => {
             let _ = tx.send(RecordingEvent {
                 generation,
