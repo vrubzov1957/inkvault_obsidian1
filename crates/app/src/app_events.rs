@@ -52,6 +52,9 @@ pub enum AppEvent {
         total: usize,
         failed: usize,
     },
+    /// The index writer committed a filesystem/save delta. Active FTS queries must be
+    /// dispatched again because the previous generation may have raced the commit.
+    IndexChanged,
     WatcherFailed {
         message: String,
     },

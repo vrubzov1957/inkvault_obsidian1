@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 8;
+pub const APP_SETTINGS_SCHEMA: u32 = 9;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -154,6 +154,9 @@ pub struct ReadAloudSettings {
     pub model: String,
     pub speed: f32,
     pub style: String,
+    /// User-facing target for the shared playback/recording chunk planner. The planner derives
+    /// safe min/max bounds and still enforces the provider hard cap.
+    pub chunk_target_chars: usize,
     pub follow: bool,
     /// Provider+origin consent keys. API credentials are stored separately in the OS credential store.
     pub approved_origins: Vec<String>,
@@ -168,6 +171,7 @@ impl Default for ReadAloudSettings {
             model: String::new(),
             speed: 1.0,
             style: String::new(),
+            chunk_target_chars: crate::speech::TARGET_SPEECH_SEGMENT_CHARS,
             follow: true,
             approved_origins: Vec::new(),
         }
@@ -254,7 +258,7 @@ impl Default for AppSettings {
             git_auto_commit_interval_minutes: 0,
             show_line_numbers: false,
             limit_editor_width: true,
-            show_markdown_source: false,
+            show_markdown_source: true,
             show_tabs: false,
             minimap_width: MINIMAP_DEFAULT_WIDTH,
             minimap_max_columns: 96,
@@ -312,6 +316,9 @@ impl AppSettings {
             .clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
         self.minimap_max_columns = self.minimap_max_columns.clamp(48, 160);
         self.read_aloud.speed = self.read_aloud.speed.clamp(0.5, 2.0);
+        self.read_aloud.chunk_target_chars =
+            crate::speech::SpeechChunkPolicy::from_target(self.read_aloud.chunk_target_chars)
+                .target;
         if self.read_aloud.provider.trim().is_empty() {
             self.read_aloud.provider = "system".into();
         }
@@ -865,7 +872,7 @@ mod tests {
         assert_eq!(settings.minimap_mode, MinimapMode::Off);
         assert!(!settings.show_line_numbers);
         assert!(settings.limit_editor_width);
-        assert!(!settings.show_markdown_source);
+        assert!(settings.show_markdown_source);
         assert!(!settings.show_tabs);
         assert_eq!(settings.minimap_width, MINIMAP_DEFAULT_WIDTH);
         assert_eq!(settings.minimap_max_columns, 96);
@@ -996,6 +1003,27 @@ mod tests {
         assert_eq!(settings.editor_font_family, DEFAULT_EDITOR_FONT_FAMILY);
         assert_eq!(settings.code_font_family, DEFAULT_CODE_FONT_FAMILY);
         assert_eq!(settings.git_auto_commit_interval_minutes, 0);
+    }
+
+    #[test]
+    fn read_aloud_chunk_target_defaults_and_clamps_to_shared_policy() {
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            settings.read_aloud.chunk_target_chars,
+            crate::speech::TARGET_SPEECH_SEGMENT_CHARS
+        );
+        settings.read_aloud.chunk_target_chars = 1;
+        settings.normalize();
+        assert_eq!(
+            settings.read_aloud.chunk_target_chars,
+            crate::speech::CHUNK_TARGET_MIN_CHARS
+        );
+        settings.read_aloud.chunk_target_chars = usize::MAX;
+        settings.normalize();
+        assert_eq!(
+            settings.read_aloud.chunk_target_chars,
+            crate::speech::CHUNK_TARGET_MAX_CHARS
+        );
     }
 
     #[test]

@@ -21,6 +21,11 @@ dev *args:
 debug-dev *args:
     INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" cargo run -p inkvault-app --locked -- --diagnostics {{args}}
 
+# Release-shaped diagnostics for meaningful CPU/FPS comparisons with packaged editors.
+# `debug-dev` keeps debug assertions while using modest workspace/dependency optimization.
+perf-dev *args:
+    INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" cargo run -p inkvault-app --profile profiling --locked -- --diagnostics {{args}}
+
 fmt:
     cargo fmt --all
 

@@ -72,8 +72,9 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
     HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent, ShapedLine,
-    SharedString, StyledText, TextAlign, TextLayout, TextRun, Timer, UTF16Selection, WeakEntity,
-    Window, WindowControlArea, canvas, div, fill, font, img, list, prelude::*, px, rems, size,
+    SharedString, StatefulInteractiveElement, StyledText, TextAlign, TextLayout, TextRun, Timer,
+    UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill, font, img, list,
+    prelude::*, px, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -103,7 +104,7 @@ use inkvault_core::{
         SIDEBAR_MIN_WIDTH, SettingsSectionPreference, ThemeModePreference, ThemeSelection,
         TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
     },
-    speech::build_speech_plan,
+    speech::{SpeechChunkPolicy, build_speech_plan_with_policy},
     vault::{
         TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNode, VaultNodeKind,
         VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, create_note,
@@ -146,13 +147,12 @@ const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
 const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
 const TREE_DRAG_THRESHOLD_PX: f32 = 5.0;
 const ACTIVITY_RAIL_DRAG_THRESHOLD_PX: f32 = 5.0;
-const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER: [&str; 6] = [
+const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER: [&str; 5] = [
     "files-tree",
     "files-flat",
     "search",
-    "read-aloud",
     "git-changes",
-    "new-note",
+    "read-aloud",
 ];
 const EDITOR_TOOLBAR_HORIZONTAL_PADDING: f32 = 12.0;
 const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
@@ -193,19 +193,6 @@ const SCROLL_TO_TOP_FRAMES: u8 = 9;
 const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
 const BASE_REM_SIZE: f32 = 16.0;
 const UI_ZOOM_STEP: f32 = 0.10;
-
-// GPUI 0.2.2 owns tooltip show/hide timing internally and does not expose a per-element
-// show-delay. This marker keeps the intended hover delay explicit at the call site so rows that
-// carry rich hover cards stay quiet until the user deliberately dwells on them.
-trait TooltipShowDelay {
-    fn tooltip_show_delay(self, delay: Duration) -> Self;
-}
-
-impl TooltipShowDelay for gpui::Stateful<gpui::Div> {
-    fn tooltip_show_delay(self, _delay: Duration) -> Self {
-        self
-    }
-}
 
 fn activity_rail_plugin_key(plugin_id: &str, command_id: &str) -> String {
     format!("{plugin_id}::{command_id}")
@@ -327,6 +314,86 @@ fn next_git_auto_commit_interval(minutes: u32) -> u32 {
         61..=120 => 360,
         _ => 0,
     }
+}
+
+fn breadcrumb_parts(path: &str, budget: usize) -> Vec<String> {
+    let mut parts = path
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return parts;
+    }
+    if parts.len() == 1 {
+        parts[0] = middle_ellipsis(&parts[0], budget.max(16));
+        return parts;
+    }
+    let total = parts.iter().map(String::len).sum::<usize>() + parts.len().saturating_sub(1);
+    if total <= budget {
+        return parts;
+    }
+    let first = middle_ellipsis(&parts[0], 16);
+    let file = middle_ellipsis(parts.last().expect("non-empty breadcrumb"), 34);
+    let parent = (parts.len() > 2).then(|| middle_ellipsis(&parts[parts.len() - 2], 18));
+    let mut compact = vec![first, "…".into()];
+    if let Some(parent) = parent {
+        compact.push(parent);
+    }
+    compact.push(file);
+    compact
+}
+
+fn middle_ellipsis(value: &str, max_chars: usize) -> String {
+    let chars = value.chars().collect::<Vec<_>>();
+    if chars.len() <= max_chars || max_chars < 5 {
+        return value.to_owned();
+    }
+    let left = (max_chars - 1) * 3 / 5;
+    let right = max_chars - 1 - left;
+    let mut compact = chars[..left].iter().collect::<String>();
+    compact.push('…');
+    compact.extend(chars[chars.len() - right..].iter());
+    compact
+}
+
+fn relative_modified_label(value: Option<SystemTime>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    let Ok(age) = SystemTime::now().duration_since(value) else {
+        return "изм. сейчас".into();
+    };
+    let seconds = age.as_secs();
+    if seconds < 60 {
+        "изм. сейчас".into()
+    } else if seconds < 3_600 {
+        format!("изм. {} мин. назад", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("изм. {} ч. назад", seconds / 3_600)
+    } else if seconds < 30 * 86_400 {
+        format!("изм. {} дн. назад", seconds / 86_400)
+    } else {
+        format!("изм. {} мес. назад", seconds / (30 * 86_400))
+    }
+}
+
+fn soft_wrap_filename(value: &str) -> String {
+    const MAX_RUN: usize = 22;
+    let mut out = String::with_capacity(value.len() + value.len() / MAX_RUN);
+    let mut run = 0usize;
+    for ch in value.chars() {
+        out.push(ch);
+        run += 1;
+        let natural_break = matches!(ch, '/' | '\\' | '-' | '_' | '.' | ' ');
+        if natural_break || run >= MAX_RUN {
+            if !ch.is_whitespace() {
+                out.push('\u{200b}');
+            }
+            run = 0;
+        }
+    }
+    out
 }
 
 fn utc_timestamp_label(value: Option<SystemTime>) -> String {
@@ -4306,17 +4373,31 @@ impl Render for FileRowTooltip {
             .shadow_sm()
             .flex()
             .flex_col()
+            .items_center()
             .gap_1()
             .text_size(px(11.0))
             .text_color(TEXT_CHROME)
-            .child(self.name.clone())
+            .text_center()
             .child(
                 div()
+                    .w_full()
+                    .min_w(rems(0.0 / 16.0))
+                    .overflow_hidden()
+                    .whitespace_normal()
+                    .text_center()
+                    .child(self.name.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_center()
                     .text_color(TEXT_MUTED)
                     .child(format!("Created: {}", self.created)),
             )
             .child(
                 div()
+                    .w_full()
+                    .text_center()
                     .text_color(TEXT_MUTED)
                     .child(format!("Modified: {}", self.modified)),
             )
@@ -4361,7 +4442,10 @@ pub struct WorkspaceWindow {
     read_aloud_recorder: ReadAloudRecorder,
     read_aloud_recording: RecordingState,
     read_aloud_backend: SpeechBackend,
+    /// Central floating Read Aloud launch/control palette opened from the activity rail.
     read_aloud_panel_open: bool,
+    /// Detailed provider/chunk/buffer settings shown in the ordinary left sidebar.
+    read_aloud_settings_open: bool,
     sidebar_panel_mode: SidebarPanelMode,
     pending_tts_consent: Option<PendingTtsConsent>,
     plugin_request_generation: u64,
@@ -4602,6 +4686,7 @@ impl WorkspaceWindow {
             read_aloud_recording: RecordingState::default(),
             read_aloud_backend: SpeechBackend::System,
             read_aloud_panel_open: false,
+            read_aloud_settings_open: false,
             sidebar_panel_mode: SidebarPanelMode::Tree,
             pending_tts_consent: None,
             plugin_request_generation: 0,
@@ -5046,6 +5131,31 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    fn adjust_read_aloud_chunk_target(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let target = self
+            .app
+            .settings
+            .read_aloud
+            .chunk_target_chars
+            .saturating_add_signed(delta);
+        self.app.settings.read_aloud.chunk_target_chars =
+            SpeechChunkPolicy::from_target(target).target;
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    /// Start or resume without turning an already playing session into Pause. The central launch
+    /// palette exposes Start and Stop as explicit actions; pause/resume remains on the transport.
+    fn start_read_aloud_from_ui(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Preparing | PlaybackStatus::Playing
+        ) {
+            return;
+        }
+        self.toggle_read_aloud(cx);
+    }
+
     fn set_read_aloud_follow(&mut self, follow: bool, cx: &mut Context<Self>) {
         let reveal_current = follow
             && !self.read_aloud.follow
@@ -5077,7 +5187,41 @@ impl WorkspaceWindow {
     fn open_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
         self.read_aloud_panel_open = true;
+        self.read_aloud_settings_open = false;
+        cx.notify();
+    }
+
+    fn toggle_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
+        // The Activity Rail action is an opener, not a destructive toggle. Closing is explicit
+        // from the floating panel so an accidental rail click cannot stop/hide an active session.
+        self.open_read_aloud_panel(cx);
+    }
+
+    fn close_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
+        self.read_aloud.stop();
+        self.read_aloud_worker.stop();
+        self.read_aloud_panel_open = false;
+        self.read_aloud_settings_open = false;
+        cx.notify();
+    }
+
+    fn jump_to_current_read_aloud_chunk(&mut self, cx: &mut Context<Self>) {
+        if self.read_aloud.current().is_some() {
+            self.ensure_current_read_aloud_visible();
+            cx.notify();
+        }
+    }
+
+    fn open_read_aloud_settings(&mut self, cx: &mut Context<Self>) {
+        self.search.mode = SearchMode::None;
+        self.read_aloud_panel_open = true;
+        self.read_aloud_settings_open = true;
         self.set_sidebar_visible(true, cx);
+    }
+
+    fn close_read_aloud_settings(&mut self, cx: &mut Context<Self>) {
+        self.read_aloud_settings_open = false;
+        cx.notify();
     }
 
     fn configure_read_aloud_plugin(&mut self, plugin_id: &str, cx: &mut Context<Self>) -> bool {
@@ -5099,7 +5243,7 @@ impl WorkspaceWindow {
         if !self.select_read_aloud_provider(plugin_id, &provider_id) {
             return false;
         }
-        self.open_read_aloud_panel(cx);
+        self.open_read_aloud_settings(cx);
         true
     }
 
@@ -5163,6 +5307,9 @@ impl WorkspaceWindow {
         if let Some(audio_seconds) = metrics.audio_seconds {
             line.push_str(&format!(" · {audio_seconds:.2}s audio"));
         }
+        if let Some(trailing_silence) = metrics.trailing_silence_seconds {
+            line.push_str(&format!(" · {trailing_silence:.3}s tail-silence"));
+        }
         if let Some(factor) = metrics.audio_realtime_factor() {
             line.push_str(&format!(" · {factor:.2}× audio/render"));
         }
@@ -5204,6 +5351,9 @@ impl WorkspaceWindow {
                         " · {} chars in {:.2}s",
                         metrics.characters, metrics.render_seconds
                     ));
+                    if let Some(trailing_silence) = metrics.trailing_silence_seconds {
+                        line.push_str(&format!(" · {trailing_silence:.3}s tail-silence"));
+                    }
                     if let Some(factor) = metrics.audio_realtime_factor() {
                         line.push_str(&format!(" · {factor:.2}× audio/render"));
                     }
@@ -5419,10 +5569,11 @@ impl WorkspaceWindow {
                     return;
                 };
                 let snapshot = document.snapshot();
-                let plan = build_speech_plan(
+                let plan = build_speech_plan_with_policy(
                     &snapshot,
                     document.editor.cursor_offset(),
                     document.editor.selection(),
+                    SpeechChunkPolicy::from_target(self.app.settings.read_aloud.chunk_target_chars),
                 );
                 if plan.segments.is_empty() {
                     self.show_notice("No readable text at the caret");
@@ -5509,7 +5660,12 @@ impl WorkspaceWindow {
             return;
         };
         let snapshot = document.snapshot();
-        let plan = build_speech_plan(&snapshot, SourceOffset(0), None);
+        let plan = build_speech_plan_with_policy(
+            &snapshot,
+            SourceOffset(0),
+            None,
+            SpeechChunkPolicy::from_target(self.app.settings.read_aloud.chunk_target_chars),
+        );
         if plan.segments.is_empty() {
             self.show_notice("No readable text to record");
             return;
@@ -6194,6 +6350,15 @@ impl WorkspaceWindow {
                     format!("Indexed {indexed}/{total} notes · {failed} unreadable")
                 });
             }
+            AppEvent::IndexChanged => {
+                // Watcher reconciliation and index writing are asynchronous. Re-dispatch the
+                // current lexical query only after the writer confirms its transaction, otherwise
+                // a create/change can race the prior search and stay invisible until the user
+                // edits the query again.
+                self.search.last_dispatched_query.clear();
+                self.search.last_dispatched_scope = None;
+                self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
+            }
             AppEvent::WatcherFailed { message } => {
                 self.app.status_message = Some(format!("File watching unavailable: {message}"))
             }
@@ -6435,7 +6600,8 @@ impl WorkspaceWindow {
         }
 
         let root = self.vault.root.clone();
-        let commands = self.index_writer.commands.clone();
+        let index_writer = self.index_writer.clone();
+        let events = self.events_tx.clone();
         let external_index_names = self.external_workspace.as_ref().map(|session| {
             session
                 .entries
@@ -6450,7 +6616,9 @@ impl WorkspaceWindow {
         });
         thread::spawn(move || {
             for path in deletes {
-                let _ = commands.send_blocking(IndexCommand::DeleteByPath(path.0.to_string()));
+                let _ = index_writer
+                    .commands
+                    .send_blocking(IndexCommand::DeleteByPath(path.0.to_string()));
             }
             for relative_path in upserts {
                 let native_path = root.resolve(&relative_path);
@@ -6482,7 +6650,10 @@ impl WorkspaceWindow {
                     size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
                     content_hash: Some(loaded.fingerprint.blake3.to_vec()),
                 };
-                let _ = commands.send_blocking(IndexCommand::Upsert(index_document));
+                let _ = index_writer.upsert_latest(index_document);
+            }
+            if index_writer.flush().is_ok() {
+                let _ = events.try_send(AppEvent::IndexChanged);
             }
         });
         self.search.last_dispatched_query.clear();
@@ -6806,9 +6977,10 @@ impl WorkspaceWindow {
             return;
         };
         match node.kind {
-            // Handbook interaction: a folder single-click selects it. Expansion belongs to the
-            // disclosure control or a double-click, so selecting a create target is stable.
-            VaultNodeKind::Folder | VaultNodeKind::Image(_) => {}
+            VaultNodeKind::Folder => {
+                self.toggle_tree_folder(file_id);
+            }
+            VaultNodeKind::Image(_) => {}
             VaultNodeKind::Markdown => {
                 self.spawn_open_note(file_id);
                 window.focus(&self.focus_handle);
@@ -10207,12 +10379,6 @@ impl WorkspaceWindow {
         }
     }
 
-    fn schedule_git_changes_refresh(&mut self) {
-        if matches!(self.git.repo_state, GitRepoState::Ready) {
-            self.git.changes_refresh_due = Some(Instant::now());
-        }
-    }
-
     fn maybe_dispatch_git_changes(&mut self) -> bool {
         if !matches!(self.git.repo_state, GitRepoState::Ready)
             || self.git.changes_loading
@@ -12094,7 +12260,7 @@ impl WorkspaceWindow {
 
     fn show_file_tree(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
-        self.read_aloud_panel_open = false;
+        self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::Tree;
         self.request_sidebar_reveal_for_active_file();
         self.set_sidebar_visible(true, cx);
@@ -12102,7 +12268,7 @@ impl WorkspaceWindow {
 
     fn show_flat_files(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
-        self.read_aloud_panel_open = false;
+        self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::FlatFiles;
         self.request_sidebar_reveal_for_active_file();
         self.set_sidebar_visible(true, cx);
@@ -12113,7 +12279,7 @@ impl WorkspaceWindow {
             return;
         }
         self.search.mode = SearchMode::None;
-        self.read_aloud_panel_open = false;
+        self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::GitChanges;
         self.git.changes_refresh_due = Some(Instant::now());
         self.set_sidebar_visible(true, cx);
@@ -12695,7 +12861,7 @@ impl WorkspaceWindow {
             return;
         }
         self.set_sidebar_visible(true, cx);
-        self.read_aloud_panel_open = false;
+        self.read_aloud_settings_open = false;
         self.invalidate_search_dispatch();
         self.search.mode = SearchMode::Global;
         self.search.input_focused = true;
@@ -14186,7 +14352,11 @@ impl WorkspaceWindow {
                     _ => row.node.name.clone(),
                 });
 
-            let tooltip_name = SharedString::from(display_name.clone());
+            let tooltip_name = SharedString::from(soft_wrap_filename(
+                &external_entry
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| row.node.name.clone()),
+            ));
             let tooltip_created = SharedString::from(utc_timestamp_label(row.node.created));
             let tooltip_modified = SharedString::from(utc_timestamp_label(row.node.modified));
             let tree_label = decorations.tree_label(&row.node.relative_path);
@@ -14206,9 +14376,9 @@ impl WorkspaceWindow {
                     .hover(|style| style.bg(BG_HOVER))
                     .child(icons::icon(
                         if expanded {
-                            icons::CHEVRON_DOWN
+                            icons::TRIANGLE_DOWN
                         } else {
-                            icons::CHEVRON_RIGHT
+                            icons::TRIANGLE_RIGHT
                         },
                         14.0,
                         TEXT_MUTED,
@@ -14460,8 +14630,14 @@ impl WorkspaceWindow {
                 .text_size(rems(tree_font_size / 16.0))
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                .tooltip_show_delay(Duration::from_secs(2))
+                .hover(move |style| {
+                    let style = style.bg(BG_HOVER).text_color(TEXT);
+                    if tree_dragging {
+                        style.border_t_1().border_color(TEXT)
+                    } else {
+                        style
+                    }
+                })
                 .tooltip(move |_, app| {
                     app.new(|_| FileRowTooltip {
                         name: tooltip_name.clone(),
@@ -14472,6 +14648,15 @@ impl WorkspaceWindow {
                 })
                 .child(indent_guides)
                 .child(disclosure)
+                .child(icons::icon(
+                    if is_folder {
+                        icons::TREE_FOLDER
+                    } else {
+                        icons::TREE_FILE
+                    },
+                    15.0,
+                    TEXT_MUTED,
+                ))
                 .when_some(external_status_control, |line, control| line.child(control))
                 .child(label.flex_1())
                 .child(
@@ -14492,9 +14677,6 @@ impl WorkspaceWindow {
                         })
                         .child(tree_more),
                 );
-            if tree_dragging {
-                line = line.hover(|style| style.border_t_1().border_color(TEXT));
-            }
             if selected {
                 line = line.bg(BG_SELECTED);
             }
@@ -14570,6 +14752,7 @@ impl WorkspaceWindow {
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
         let decorations = self.vault.decorations.clone();
+        let renaming_file = self.rename_edit.as_ref().map(|edit| edit.file_id);
         let flat_dragging = self
             .tree_drag
             .as_ref()
@@ -14590,7 +14773,17 @@ impl WorkspaceWindow {
                     .to_owned(),
                 _ => node.name.clone(),
             };
-            let tooltip_name = SharedString::from(node.relative_path.0.to_string());
+            let folder_name = (renaming_file != Some(id))
+                .then(|| {
+                    node.relative_path
+                        .0
+                        .parent()
+                        .and_then(|parent| parent.file_name())
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                })
+                .flatten();
+            let tooltip_name = SharedString::from(soft_wrap_filename(&node.name));
             let tooltip_created = SharedString::from(utc_timestamp_label(node.created));
             let tooltip_modified = SharedString::from(utc_timestamp_label(node.modified));
             let tree_label = decorations.tree_label(&node.relative_path);
@@ -14629,8 +14822,14 @@ impl WorkspaceWindow {
                 .text_size(rems(tree_font_size / 16.0))
                 .text_color(TEXT_CHROME)
                 .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                .tooltip_show_delay(Duration::from_secs(2))
+                .hover(move |style| {
+                    let style = style.bg(BG_HOVER).text_color(TEXT);
+                    if flat_dragging {
+                        style.border_t_1().border_color(TEXT)
+                    } else {
+                        style
+                    }
+                })
                 .tooltip(move |_, app| {
                     app.new(|_| FileRowTooltip {
                         name: tooltip_name.clone(),
@@ -14643,9 +14842,29 @@ impl WorkspaceWindow {
                     div()
                         .min_w(rems(0.0 / 16.0))
                         .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(display_name),
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .min_w(rems(0.0 / 16.0))
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .child(display_name),
+                        )
+                        .when_some(folder_name, |label, folder| {
+                            label.child(
+                                div()
+                                    .max_w(rems(7.0))
+                                    .flex_none()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(rems((tree_font_size * 0.88) / 16.0))
+                                    .text_color(TEXT_MUTED.with_alpha(0.72))
+                                    .child(folder),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -14663,9 +14882,6 @@ impl WorkspaceWindow {
                         })
                         .child(more),
                 );
-            if flat_dragging {
-                row = row.hover(|style| style.border_t_1().border_color(TEXT));
-            }
             if selected {
                 row = row.bg(BG_SELECTED);
             }
@@ -15160,7 +15376,6 @@ impl WorkspaceWindow {
                 "search" => rail.child(self.rail_search_button(cx)),
                 "read-aloud" => rail.child(self.rail_read_aloud_button(cx)),
                 "git-changes" => rail.child(self.rail_git_changes_button(cx)),
-                "new-note" => rail.child(self.rail_new_note_button(cx)),
                 _ => rail,
             };
         }
@@ -15179,7 +15394,7 @@ impl WorkspaceWindow {
             div().w(rems(0.0 / 16.0)).h_full()
         } else {
             let width = self.app.settings.sidebar_width;
-            let body = if self.read_aloud_panel_open {
+            let body = if self.read_aloud_settings_open {
                 self.render_read_aloud_sidebar(cx)
             } else if self.search.mode == SearchMode::Global {
                 self.render_global_search(cx)
@@ -15199,7 +15414,7 @@ impl WorkspaceWindow {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .justify_end()
+                    .justify_center()
                     .px_3()
                     .border_b_1()
                     .border_color(BORDER)
@@ -15380,9 +15595,13 @@ impl WorkspaceWindow {
             .text_size(ui_text_px(&self.app.settings, 15.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .when(insertion_line, |button| {
-                button.hover(|style| style.border_t_1().border_color(TEXT))
+            .hover(move |style| {
+                let style = style.bg(BG_HOVER).text_color(TEXT);
+                if insertion_line {
+                    style.border_t_1().border_color(TEXT)
+                } else {
+                    style
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -15423,9 +15642,13 @@ impl WorkspaceWindow {
                 TEXT_MUTED
             })
             .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .when(insertion_line, |button| {
-                button.hover(|style| style.border_t_1().border_color(TEXT))
+            .hover(move |style| {
+                let style = style.bg(BG_HOVER).text_color(TEXT);
+                if insertion_line {
+                    style.border_t_1().border_color(TEXT)
+                } else {
+                    style
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -15437,7 +15660,7 @@ impl WorkspaceWindow {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     if this.finish_activity_rail_gesture(&up_item, cx) {
-                        this.open_read_aloud_panel(cx);
+                        this.toggle_read_aloud_panel(cx);
                     }
                 }),
             )
@@ -15617,6 +15840,34 @@ impl WorkspaceWindow {
                     ),
             )
             .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(setting(
+                        "CHUNK TARGET",
+                        "Shared playback/recording target; safe min/max and provider cap are derived automatically.".into(),
+                        format!("{} chars", self.app.settings.read_aloud.chunk_target_chars),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(control("read-aloud-chunk-down", "−".into()).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.adjust_read_aloud_chunk_target(-100, cx)
+                                }),
+                            ))
+                            .child(control("read-aloud-chunk-up", "+".into()).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.adjust_read_aloud_chunk_target(100, cx)
+                                }),
+                            )),
+                    ),
+            )
+            .child(
                 setting(
                     "FOLLOW",
                     "Manual editor scrolling disables follow while playback is active.".into(),
@@ -15732,7 +15983,9 @@ impl WorkspaceWindow {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER))
-                            .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.close_read_aloud_settings(cx)),
+                            )
                             .child("×"),
                     ),
             )
@@ -15743,49 +15996,6 @@ impl WorkspaceWindow {
                     .min_h(rems(0.0 / 16.0))
                     .overflow_y_scroll()
                     .child(settings),
-            )
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .px_3()
-                    .py_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        control(
-                            "read-aloud-sidebar-toggle",
-                            if self.read_aloud.status == PlaybackStatus::Paused {
-                                "Resume".into()
-                            } else if matches!(
-                                self.read_aloud.status,
-                                PlaybackStatus::Preparing | PlaybackStatus::Playing
-                            ) {
-                                "Pause".into()
-                            } else {
-                                "Start".into()
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
-                    )
-                    .child(
-                        control(
-                            "read-aloud-sidebar-record",
-                            if self.read_aloud_recording.status == RecordingStatus::Rendering {
-                                "Cancel record".into()
-                            } else {
-                                "Record".into()
-                            },
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.toggle_read_aloud_recording(cx)),
-                        ),
-                    )
-                    .child(
-                        control("read-aloud-sidebar-stop", "Stop".into())
-                            .on_click(cx.listener(|this, _, _, cx| this.stop_read_aloud(cx))),
-                    ),
             )
     }
 
@@ -15816,9 +16026,13 @@ impl WorkspaceWindow {
                 },
             )
             .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .when(insertion_line, |button| {
-                button.hover(|style| style.border_t_1().border_color(TEXT))
+            .hover(move |style| {
+                let style = style.bg(BG_HOVER).text_color(TEXT);
+                if insertion_line {
+                    style.border_t_1().border_color(TEXT)
+                } else {
+                    style
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -15866,9 +16080,13 @@ impl WorkspaceWindow {
                 TEXT_MUTED
             })
             .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .when(insertion_line, |button| {
-                button.hover(|style| style.border_t_1().border_color(TEXT))
+            .hover(move |style| {
+                let style = style.bg(BG_HOVER).text_color(TEXT);
+                if insertion_line {
+                    style.border_t_1().border_color(TEXT)
+                } else {
+                    style
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -15885,7 +16103,7 @@ impl WorkspaceWindow {
                 }),
             )
             .child(icons::icon(
-                icons::BOOK_OPEN,
+                icons::FILES_FLAT,
                 17.0,
                 if self.sidebar_panel_mode == SidebarPanelMode::FlatFiles {
                     ACCENT
@@ -15916,9 +16134,13 @@ impl WorkspaceWindow {
                 TEXT_MUTED
             })
             .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .when(insertion_line, |button| {
-                button.hover(|style| style.border_t_1().border_color(TEXT))
+            .hover(move |style| {
+                let style = style.bg(BG_HOVER).text_color(TEXT);
+                if insertion_line {
+                    style.border_t_1().border_color(TEXT)
+                } else {
+                    style
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -15935,7 +16157,7 @@ impl WorkspaceWindow {
                 }),
             )
             .child(icons::icon(
-                icons::GIT_HISTORY,
+                icons::GIT_BRANCH,
                 17.0,
                 if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
                     ACCENT
@@ -15983,9 +16205,13 @@ impl WorkspaceWindow {
             .text_size(ui_text_px(&self.app.settings, 15.0))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .when(insertion_line, |button| {
-                button.hover(|style| style.border_t_1().border_color(TEXT))
+            .hover(move |style| {
+                let style = style.bg(BG_HOVER).text_color(TEXT);
+                if insertion_line {
+                    style.border_t_1().border_color(TEXT)
+                } else {
+                    style
+                }
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -16006,47 +16232,6 @@ impl WorkspaceWindow {
                 }),
             )
             .child(visual_icon)
-    }
-
-    fn rail_new_note_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let item = ActivityRailItem {
-            section: ActivityRailSection::System,
-            key: "new-note".into(),
-        };
-        let insertion_line = self.activity_rail_insertion_line_for(&item);
-        let down_item = item.clone();
-        let up_item = item;
-        div()
-            .id("rail-new-note")
-            .size(rems(32.0 / 16.0))
-            .rounded_md()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(ui_text_px(&self.app.settings, 15.0))
-            .text_color(TEXT_MUTED)
-            .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .when(insertion_line, |button| {
-                button.hover(|style| style.border_t_1().border_color(TEXT))
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.begin_activity_rail_drag(down_item.clone(), event.position);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if this.finish_activity_rail_gesture(&up_item, cx) {
-                        this.spawn_create(false);
-                        this.show_notice("Creating note…");
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(icons::icon(icons::EDIT, 17.0, ICON_MUTED))
     }
 
     fn new_note_button(
@@ -16527,6 +16712,70 @@ impl WorkspaceWindow {
             .child(results)
     }
 
+    fn render_document_breadcrumbs(&self) -> gpui::Div {
+        let Some(file_id) = self.vault.active_file() else {
+            return div()
+                .flex_1()
+                .min_w(rems(24.0 / 16.0))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag);
+        };
+        let Some(node) = self.vault.tree.node(file_id) else {
+            return div()
+                .flex_1()
+                .min_w(rems(24.0 / 16.0))
+                .h_full()
+                .window_control_area(WindowControlArea::Drag);
+        };
+        let parts = breadcrumb_parts(node.relative_path.0.as_str(), 72);
+        let modified = relative_modified_label(node.modified);
+        let mut trail = div()
+            .flex_1()
+            .min_w(rems(24.0 / 16.0))
+            .h_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap_1()
+            .window_control_area(WindowControlArea::Drag)
+            .text_size(ui_text_px(&self.app.settings, 11.5));
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                trail = trail.child(
+                    div()
+                        .flex_none()
+                        .text_color(TEXT_MUTED.with_alpha(0.55))
+                        .child("/"),
+                );
+            }
+            let is_file = index + 1 == parts.len();
+            trail = trail.child(
+                div()
+                    .min_w(rems(0.0 / 16.0))
+                    .max_w(if is_file { rems(18.0) } else { rems(10.0) })
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(if is_file {
+                        Hsla::from(TEXT_CHROME)
+                    } else {
+                        Hsla::from(TEXT_MUTED.with_alpha(0.72))
+                    })
+                    .child(part.clone()),
+            );
+        }
+        if !modified.is_empty() {
+            trail = trail.child(
+                div()
+                    .flex_none()
+                    .ml_1()
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
+                    .text_color(TEXT_MUTED.with_alpha(0.68))
+                    .child(format!("({modified})")),
+            );
+        }
+        trail
+    }
+
     fn render_topbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let editor_focus_active = self.editor_focus_mode_active();
         let left_width = if self.app.sidebar_visible {
@@ -16584,17 +16833,11 @@ impl WorkspaceWindow {
                 false,
                 cx,
             ))
-            .child(self.render_git_navigation_controls(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(rems(24.0 / 16.0))
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag),
-            )
+            .child(self.render_document_breadcrumbs())
             .when(self.editor.scrolled_from_top, |controls| {
                 controls.child(self.render_scroll_to_top_control(cx))
             })
+            .child(self.render_git_navigation_controls(cx))
             .child(self.render_reading_mode_control(cx))
             .child(self.render_document_more_control(cx))
             .child(self.render_editor_focus_control(cx));
@@ -16849,7 +17092,7 @@ impl WorkspaceWindow {
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_git_history(cx)))
-                .child(icons::icon(icons::GIT_HISTORY, 16.0, history_color)),
+                .child(icons::icon(icons::GIT_BRANCH, 16.0, history_color)),
         );
 
         if preview {
@@ -17959,54 +18202,73 @@ impl WorkspaceWindow {
             )
     }
 
-    fn render_read_aloud_overlay(&self, cx: &mut Context<Self>) -> gpui::Div {
-        if matches!(
-            self.read_aloud.status,
-            PlaybackStatus::Idle | PlaybackStatus::Finished
-        ) {
+    fn render_read_aloud_launch_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+        if !self.read_aloud_panel_open {
             return div();
         }
-        let status = self.read_aloud_status_label();
-        let rendering = self.read_aloud.status == PlaybackStatus::Preparing;
-        let text = compact_single_line_preview(
-            &if self.read_aloud.status == PlaybackStatus::Error {
-                self.read_aloud
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "Read Aloud failed".into())
-            } else {
-                self.read_aloud
-                    .current()
-                    .map(|segment| segment.text.clone())
-                    .unwrap_or_default()
-            },
-            180,
+        let provider_name = self
+            .read_aloud_backend_from_settings()
+            .unwrap_or(SpeechBackend::System)
+            .display_name()
+            .to_owned();
+        let active = !matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished
         );
+        let has_current = active && self.read_aloud.current().is_some();
+        let status = self.read_aloud_status_label();
+        let preview = self
+            .read_aloud
+            .current()
+            .map(|segment| compact_single_line_preview(&segment.text, 220))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| {
+                "Start reads the current selection or continues from the caret.".into()
+            });
+        let action = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .h(rems(28.0 / 16.0))
+                .px_2()
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .text_size(ui_text_px(&self.app.settings, 10.5))
+                .text_color(TEXT_CHROME)
+                .child(label)
+        };
+        let icon_button = |id: &'static str, path: &'static str, tooltip: &'static str| {
+            div()
+                .id(id)
+                .size(rems(28.0 / 16.0))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .tooltip(move |_, app| {
+                    app.new(|_| TtsControlTooltip {
+                        text: SharedString::from(tooltip),
+                    })
+                    .into()
+                })
+                .child(icons::icon(path, 16.0, ICON_MUTED))
+        };
+        let render_label = if self.read_aloud_recording.status == RecordingStatus::Rendering {
+            "Cancel render"
+        } else {
+            "Render file"
+        };
         let count = self
             .read_aloud
             .plan
             .as_ref()
             .map_or(0, |plan| plan.segments.len());
         let index = self.read_aloud.index.saturating_add(1).min(count);
-        let button =
-            |id: &'static str, icon_path: &'static str, icon_color: Hsla, tooltip: &'static str| {
-                div()
-                    .id(id)
-                    .size(rems(30.0 / 16.0))
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER))
-                    .tooltip(move |_, app| {
-                        app.new(|_| TtsControlTooltip {
-                            text: SharedString::from(tooltip),
-                        })
-                        .into()
-                    })
-                    .child(icons::icon(icon_path, 18.0, icon_color))
-            };
         let mut buffer_health = div().flex().items_center().gap(rems(5.0 / 16.0));
         for offset in 0..3 {
             buffer_health = buffer_health.child(
@@ -18016,6 +18278,7 @@ impl WorkspaceWindow {
                     .bg(self.read_aloud_buffer_state_color(offset)),
             );
         }
+
         div()
             .absolute()
             .left(rems(24.0 / 16.0))
@@ -18025,190 +18288,226 @@ impl WorkspaceWindow {
             .justify_center()
             .child(
                 div()
-                    .w(rems(650.0 / 16.0))
+                    .w(rems(720.0 / 16.0))
                     .max_w_full()
-                    .h(rems(64.0 / 16.0))
-                    .overflow_hidden()
-                    .px_3()
-                    .py_2()
                     .rounded_lg()
-                    .bg(BG_TAB)
                     .border_1()
                     .border_color(BORDER)
+                    .bg(BG_TAB)
                     .shadow_lg()
+                    .px_3()
+                    .py_2()
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .min_w(rems(0.0 / 16.0))
-                            .flex_1()
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .gap_2()
                             .child(
                                 div()
+                                    .id("read-aloud-launch-provider")
+                                    .min_w(rems(0.0 / 16.0))
+                                    .flex_1()
+                                    .h(rems(30.0 / 16.0))
+                                    .px_2()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .text_size(ui_text_px(&self.app.settings, 10.0))
-                                    .text_color(TEXT_MUTED)
-                                    .when(rendering, |row| {
-                                        row.child(
-                                            div()
-                                                .w(rems(10.0 / 16.0))
-                                                .flex_none()
-                                                .text_color(WARNING)
-                                                .child("◌"),
-                                        )
-                                    })
-                                    .when(!rendering, |row| row.child(status))
-                                    .child(format!(
-                                        "{index}/{count} · {}",
-                                        self.read_aloud_backend.display_name(),
-                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_read_aloud_provider(cx)
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(ui_text_px(&self.app.settings, 9.5))
+                                            .text_color(TEXT_MUTED)
+                                            .child("Provider"),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w(rems(0.0 / 16.0))
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(ui_text_px(&self.app.settings, 11.0))
+                                            .text_color(TEXT)
+                                            .child(provider_name),
+                                    )
+                                    .child(div().flex_none().text_color(TEXT_MUTED).child("⌄")),
+                            )
+                            .child(action("read-aloud-launch-start", "Start").on_click(
+                                cx.listener(|this, _, _, cx| this.start_read_aloud_from_ui(cx)),
+                            ))
+                            .when(active, |row| {
+                                row.child(action("read-aloud-launch-stop", "Stop").on_click(
+                                    cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),
+                                ))
+                            })
+                            .child(action("read-aloud-launch-render", render_label).on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_read_aloud_recording(cx)),
+                            ))
+                            .when(has_current, |row| {
+                                row.child(action("read-aloud-to-file", "To file").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.jump_to_current_read_aloud_chunk(cx)
+                                    }),
+                                ))
+                            })
+                            .child(
+                                icon_button(
+                                    "read-aloud-launch-settings",
+                                    icons::SETTINGS,
+                                    "Read Aloud settings",
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.open_read_aloud_settings(cx)),
+                                ),
+                            )
+                            .child(
+                                icon_button(
+                                    "read-aloud-close",
+                                    icons::CLOSE,
+                                    "Close and stop Read Aloud",
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.close_read_aloud_panel(cx)),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(ui_text_px(&self.app.settings, 10.0))
+                            .text_color(TEXT_MUTED)
+                            .child(status)
+                            .when(active, |row| {
+                                row.child(format!("{index}/{count}"))
                                     .child(buffer_health)
                                     .child(if self.read_aloud.follow {
                                         "Follow on"
                                     } else {
                                         "Follow off"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(ui_text_px(&self.app.settings, 12.0))
-                                    .text_color(TEXT)
-                                    .child(text),
-                            ),
+                                    })
+                            })
+                            .child(format!(
+                                "Chunk target {} chars",
+                                self.app.settings.read_aloud.chunk_target_chars
+                            )),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                button(
-                                    "read-aloud-previous-paragraph",
-                                    icons::TTS_PREVIOUS_PARAGRAPH,
-                                    ICON_MUTED.into(),
-                                    "Previous paragraph",
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(BG_CODE)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(ui_text_px(&self.app.settings, 11.5))
+                            .text_color(TEXT)
+                            .child(preview),
+                    )
+                    .when(active, |panel| {
+                        panel.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_1()
+                                .child(
+                                    icon_button(
+                                        "read-aloud-previous-paragraph",
+                                        icons::TTS_PREVIOUS_PARAGRAPH,
+                                        "Previous paragraph",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.move_read_aloud(-1, true, cx),
+                                    )),
                                 )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.move_read_aloud(-1, true, cx)
-                                    }),
+                                .child(
+                                    icon_button(
+                                        "read-aloud-previous",
+                                        icons::TTS_PREVIOUS,
+                                        "Previous chunk",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.move_read_aloud(-1, false, cx),
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        "read-aloud-toggle",
+                                        if self.read_aloud.status == PlaybackStatus::Paused {
+                                            icons::TTS_PLAY
+                                        } else if self.read_aloud.status == PlaybackStatus::Error {
+                                            icons::TTS_RETRY
+                                        } else {
+                                            icons::TTS_PAUSE
+                                        },
+                                        if self.read_aloud.status == PlaybackStatus::Paused {
+                                            "Resume"
+                                        } else if self.read_aloud.status == PlaybackStatus::Error {
+                                            "Retry current chunk"
+                                        } else {
+                                            "Pause"
+                                        },
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx)),
+                                    ),
+                                )
+                                .child(
+                                    icon_button("read-aloud-next", icons::TTS_NEXT, "Next chunk")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.move_read_aloud(1, false, cx)
+                                        })),
+                                )
+                                .child(
+                                    icon_button(
+                                        "read-aloud-next-paragraph",
+                                        icons::TTS_NEXT_PARAGRAPH,
+                                        "Next paragraph",
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.move_read_aloud(1, true, cx),
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .id("read-aloud-follow")
+                                        .size(rems(28.0 / 16.0))
+                                        .rounded_sm()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(BG_HOVER))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_read_aloud_follow(!this.read_aloud.follow, cx)
+                                        }))
+                                        .child(icons::icon(
+                                            icons::TTS_FOLLOW,
+                                            16.0,
+                                            if self.read_aloud.follow {
+                                                ACCENT
+                                            } else {
+                                                ICON_MUTED
+                                            },
+                                        )),
                                 ),
-                            )
-                            .child(
-                                button(
-                                    "read-aloud-previous",
-                                    icons::TTS_PREVIOUS,
-                                    ICON_MUTED.into(),
-                                    "Previous chunk",
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.move_read_aloud(-1, false, cx)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                button(
-                                    "read-aloud-toggle",
-                                    if self.read_aloud.status == PlaybackStatus::Paused {
-                                        icons::TTS_PLAY
-                                    } else if self.read_aloud.status == PlaybackStatus::Error {
-                                        icons::TTS_RETRY
-                                    } else {
-                                        icons::TTS_PAUSE
-                                    },
-                                    TEXT_CHROME.into(),
-                                    if self.read_aloud.status == PlaybackStatus::Paused {
-                                        "Resume"
-                                    } else if self.read_aloud.status == PlaybackStatus::Error {
-                                        "Retry current chunk"
-                                    } else {
-                                        "Pause"
-                                    },
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
-                            )
-                            .child(
-                                button(
-                                    "read-aloud-next",
-                                    icons::TTS_NEXT,
-                                    ICON_MUTED.into(),
-                                    "Next chunk",
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.move_read_aloud(1, false, cx)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                button(
-                                    "read-aloud-next-paragraph",
-                                    icons::TTS_NEXT_PARAGRAPH,
-                                    ICON_MUTED.into(),
-                                    "Next paragraph",
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.move_read_aloud(1, true, cx)),
-                                ),
-                            )
-                            .child(
-                                button(
-                                    "read-aloud-follow",
-                                    icons::TTS_FOLLOW,
-                                    if self.read_aloud.follow {
-                                        ACCENT.into()
-                                    } else {
-                                        ICON_MUTED.into()
-                                    },
-                                    "Toggle follow current chunk",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_read_aloud_follow(!this.read_aloud.follow, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                button(
-                                    "read-aloud-record",
-                                    icons::TTS_RECORD,
-                                    if self.read_aloud_recording.status
-                                        == RecordingStatus::Rendering
-                                    {
-                                        WARNING.into()
-                                    } else {
-                                        ICON_MUTED.into()
-                                    },
-                                    if self.read_aloud_recording.status
-                                        == RecordingStatus::Rendering
-                                    {
-                                        "Stop recording"
-                                    } else {
-                                        "Record speech to file"
-                                    },
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| this.toggle_read_aloud_recording(cx),
-                                )),
-                            )
-                            .child(
-                                button(
-                                    "read-aloud-stop",
-                                    icons::TTS_STOP,
-                                    ICON_MUTED.into(),
-                                    "Stop playback",
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.stop_read_aloud(cx))),
-                            ),
-                    ),
+                        )
+                    }),
             )
     }
 
@@ -19433,6 +19732,7 @@ impl WorkspaceWindow {
         id: &'static str,
         listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
+        let label = label.into();
         div()
             .id(id)
             .h(rems(34.0 / 16.0))
@@ -19449,7 +19749,7 @@ impl WorkspaceWindow {
             .text_size(ui_text_px(settings, 11.5))
             .text_color(TEXT)
             .on_click(listener)
-            .child(label.into())
+            .child(label)
     }
 
     fn settings_nav_item(
@@ -22881,7 +23181,7 @@ impl Render for WorkspaceWindow {
             let status = (!editor_focus_active).then(|| self.render_status());
             let quick_open = self.render_spotlight(window, cx);
             let notice = self.render_notice();
-            let read_aloud_overlay = self.render_read_aloud_overlay(cx);
+            let read_aloud_launch_panel = self.render_read_aloud_launch_panel(cx);
             let tts_consent_overlay = self.render_tts_consent_overlay(cx);
             let vault_switcher = self.render_vault_switcher(cx);
             let context_menu = self.render_context_menu(window, cx);
@@ -22917,7 +23217,7 @@ impl Render for WorkspaceWindow {
                     )
                     .child(quick_open)
                     .child(notice)
-                    .child(read_aloud_overlay)
+                    .child(read_aloud_launch_panel)
                     .child(tts_consent_overlay)
                     .child(vault_switcher)
                     .child(git_history_popup)

@@ -259,9 +259,14 @@ pub fn init_from_env() {
 
     let interval = telemetry.interval;
     eprintln!(
-        "[render-telemetry] enabled: {ENABLE_ENV}=1 interval={}ms pid={} (known_paint_ops counts InkVault-owned paint submissions, not GPUI internal primitives)",
+        "[render-telemetry] enabled: {ENABLE_ENV}=1 interval={}ms pid={} app_profile={} (known_paint_ops counts InkVault-owned paint submissions, not GPUI internal primitives)",
         interval.as_millis(),
-        std::process::id()
+        std::process::id(),
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "optimized"
+        },
     );
     if let Err(error) = thread::Builder::new()
         .name("inkvault-render-telemetry".to_owned())
@@ -269,6 +274,15 @@ pub fn init_from_env() {
     {
         eprintln!("[render-telemetry] failed to start reporter thread: {error}");
     }
+}
+
+/// The render telemetry switch also gates process-local TTS seam/network diagnostics so one
+/// target-only debug command captures both visual and audio pipeline timing without normal-build
+/// log noise.
+#[must_use]
+#[inline]
+pub fn enabled() -> bool {
+    TELEMETRY.get().is_some_and(|telemetry| telemetry.enabled)
 }
 
 #[inline]

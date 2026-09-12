@@ -1,4 +1,5 @@
 use super::tts_host::{self, PluginTtsBackend};
+use crate::render_telemetry;
 use inkvault_core::{
     DocumentId, Revision,
     speech::{SpeechPlan, SpeechSegment},
@@ -13,7 +14,7 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 1;
@@ -90,6 +91,9 @@ pub struct SynthesisMetrics {
     pub characters: usize,
     pub render_seconds: f64,
     pub audio_seconds: Option<f64>,
+    /// Host-side estimate for inspectable PCM/WAV payloads. MP3 remains `None` until a decoder is
+    /// introduced; the diagnostic never trims provider audio by itself.
+    pub trailing_silence_seconds: Option<f64>,
     pub attempts: u8,
 }
 
@@ -143,30 +147,42 @@ enum WorkerRequest {
 struct PlayingChild {
     child: Child,
     request: SpeakRequest,
+    started_at: Instant,
     /// Keeps the private prepared file alive until the platform player has finished.
     _prepared_audio: Option<tts_host::PreparedAudio>,
 }
 
-struct PreparedPluginSynthesis {
-    audio: tts_host::PreparedAudio,
+struct PreparedSynthesis {
+    payload: PreparedPayload,
     attempts: u8,
     render_duration: Duration,
     audio_seconds: Option<f64>,
+    trailing_silence_seconds: Option<f64>,
 }
 
 struct PendingSynthesis {
     request: SpeakRequest,
-    receiver: Receiver<Result<PreparedPluginSynthesis, String>>,
+    receiver: Receiver<Result<PreparedSynthesis, String>>,
 }
 
 enum PreparedPayload {
+    /// Platforms without a host-side render-to-file path keep the legacy direct speech process.
     System,
-    Plugin(tts_host::PreparedAudio),
+    /// Playback-ready audio prepared while the preceding chunk is still playing.
+    Audio(tts_host::PreparedAudio),
 }
 
 struct PreparedSpeech {
     request: SpeakRequest,
     payload: Result<PreparedPayload, String>,
+    prepared_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct PlaybackBoundary {
+    generation: u64,
+    segment_index: usize,
+    observed_at: Instant,
 }
 
 #[derive(Default)]
@@ -178,6 +194,7 @@ struct WorkerState {
     synthesis: Vec<PendingSynthesis>,
     prepared: BTreeMap<usize, PreparedSpeech>,
     playing: Option<PlayingChild>,
+    last_boundary: Option<PlaybackBoundary>,
 }
 
 pub struct ReadAloudWorker {
@@ -564,12 +581,48 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
     match active.child.try_wait() {
         Ok(Some(status)) => {
             let request = active.request.clone();
+            let process_elapsed = active.started_at.elapsed();
             // Dropping `PlayingChild` drops its PreparedAudio and removes the private temp file.
             state.playing = None;
             if status.success() {
-                state.next_segment = Some(request.segment_index.saturating_add(1));
+                let next_index = request.segment_index.saturating_add(1);
+                let next_state = if state.prepared.contains_key(&next_index) {
+                    "ready"
+                } else if state
+                    .synthesis
+                    .iter()
+                    .any(|pending| pending.request.segment_index == next_index)
+                {
+                    "synthesizing"
+                } else if state
+                    .waiting
+                    .iter()
+                    .any(|queued| queued.segment_index == next_index)
+                {
+                    "queued"
+                } else {
+                    "not-queued"
+                };
+                let observed_at = Instant::now();
+                if render_telemetry::enabled() {
+                    eprintln!(
+                        "[tts-telemetry] segment-finished generation={} segment={} process_ms={:.2} next={} next_state={}",
+                        request.generation,
+                        request.segment_index,
+                        process_elapsed.as_secs_f64() * 1_000.0,
+                        next_index,
+                        next_state,
+                    );
+                }
+                state.last_boundary = Some(PlaybackBoundary {
+                    generation: request.generation,
+                    segment_index: request.segment_index,
+                    observed_at,
+                });
+                state.next_segment = Some(next_index);
                 send_finished(tx, &request, Ok(()));
             } else {
+                state.last_boundary = None;
                 send_finished(
                     tx,
                     &request,
@@ -582,6 +635,7 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
         Err(error) => {
             let request = active.request.clone();
             state.playing = None;
+            state.last_boundary = None;
             send_finished(tx, &request, Err(error.to_string()));
             discard_future(state);
             true
@@ -612,10 +666,28 @@ fn poll_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
                     characters: active.request.text.chars().count(),
                     render_seconds: rendered.render_duration.as_secs_f64(),
                     audio_seconds: rendered.audio_seconds,
+                    trailing_silence_seconds: rendered.trailing_silence_seconds,
                     attempts: rendered.attempts,
                 };
+                if render_telemetry::enabled() {
+                    eprintln!(
+                        "[tts-telemetry] segment-prepared generation={} segment={} render_ms={:.2} audio_ms={} tail_silence_ms={} attempts={}",
+                        active.request.generation,
+                        active.request.segment_index,
+                        metrics.render_seconds * 1_000.0,
+                        metrics
+                            .audio_seconds
+                            .map(|value| format!("{:.2}", value * 1_000.0))
+                            .unwrap_or_else(|| "unknown".into()),
+                        metrics
+                            .trailing_silence_seconds
+                            .map(|value| format!("{:.2}", value * 1_000.0))
+                            .unwrap_or_else(|| "unknown".into()),
+                        metrics.attempts,
+                    );
+                }
                 send_event(tx, &active.request, SpeakEventKind::Prepared(metrics));
-                Ok(PreparedPayload::Plugin(rendered.audio))
+                Ok(rendered.payload)
             }
             Err(error) => Err(error),
         };
@@ -624,6 +696,7 @@ fn poll_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
             PreparedSpeech {
                 request: active.request,
                 payload,
+                prepared_at: Instant::now(),
             },
         );
         progressed = true;
@@ -639,18 +712,53 @@ fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> boo
         };
         match request.backend.clone() {
             SpeechBackend::System => {
-                let metrics = SynthesisMetrics {
-                    characters: request.text.chars().count(),
-                    ..SynthesisMetrics::default()
-                };
-                send_event(tx, &request, SpeakEventKind::Prepared(metrics));
-                state.prepared.insert(
-                    request.segment_index,
-                    PreparedSpeech {
+                // macOS `say` used to be spawned only at the audible segment boundary. That means
+                // Speech Synthesis Manager startup/render work was serialized with playback and
+                // produced a seam even though the next logical chunk was already "prepared".
+                // Render the system voice ahead to a private audio file when the platform supports
+                // it; the boundary then has the same cheap player handoff as plugin audio. Other
+                // platforms retain the direct system process until an equivalent native render
+                // path is implemented.
+                send_event(tx, &request, SpeakEventKind::Synthesizing);
+                let (result_tx, result_rx) = mpsc::sync_channel(1);
+                let text = request.text.clone();
+                let voice = request.voice.clone();
+                let speed = request.speed;
+                let spawn_result = thread::Builder::new()
+                    .name("inkvault-system-tts-synthesis".into())
+                    .spawn(move || {
+                        let started = Instant::now();
+                        let result = tts_host::prepare_system_audio(&text, &voice, speed)
+                            .map(|audio| PreparedSynthesis {
+                                payload: audio
+                                    .map(PreparedPayload::Audio)
+                                    .unwrap_or(PreparedPayload::System),
+                                attempts: 1,
+                                render_duration: started.elapsed(),
+                                audio_seconds: None,
+                                trailing_silence_seconds: None,
+                            })
+                            .map_err(|error| error.to_string());
+                        let _ = result_tx.send(result);
+                    });
+                match spawn_result {
+                    Ok(_) => state.synthesis.push(PendingSynthesis {
                         request,
-                        payload: Ok(PreparedPayload::System),
-                    },
-                );
+                        receiver: result_rx,
+                    }),
+                    Err(error) => {
+                        state.prepared.insert(
+                            request.segment_index,
+                            PreparedSpeech {
+                                request,
+                                payload: Err(format!(
+                                    "could not start system TTS synthesis worker: {error}"
+                                )),
+                                prepared_at: Instant::now(),
+                            },
+                        );
+                    }
+                }
                 progressed = true;
             }
             SpeechBackend::Plugin(backend) => {
@@ -671,12 +779,15 @@ fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> boo
                             // Do conversion + private temp write here, while earlier audio can
                             // still be playing. `start_prepared` must stay boundary-cheap.
                             let audio_seconds = tts_host::audio_duration_seconds(&rendered.output);
+                            let trailing_silence_seconds =
+                                tts_host::trailing_silence_seconds(&rendered.output);
                             let audio = tts_host::prepare_audio(rendered.output)?;
-                            Ok(PreparedPluginSynthesis {
-                                audio,
+                            Ok(PreparedSynthesis {
+                                payload: PreparedPayload::Audio(audio),
                                 attempts: rendered.attempts,
                                 render_duration: rendered.render_duration,
                                 audio_seconds,
+                                trailing_silence_seconds,
                             })
                         })
                         .map_err(|error| error.to_string());
@@ -695,6 +806,7 @@ fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> boo
                                 payload: Err(format!(
                                     "could not start TTS synthesis worker: {error}"
                                 )),
+                                prepared_at: Instant::now(),
                             },
                         );
                     }
@@ -716,26 +828,53 @@ fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
     let Some(prepared) = state.prepared.remove(&expected) else {
         return false;
     };
+    let prepared_age = prepared.prepared_at.elapsed();
     let request = prepared.request;
+    let backend_name = request.backend.display_name().to_owned();
+    let boundary = state.last_boundary.filter(|boundary| {
+        boundary.generation == request.generation
+            && boundary.segment_index.saturating_add(1) == request.segment_index
+    });
+    let spawn_started = Instant::now();
     let playback = match prepared.payload {
         Err(error) => Err(error),
         Ok(PreparedPayload::System) => spawn_system_speech(&request)
-            .map(|child| (child, None))
+            .map(|child| (child, None, "live-system-process"))
             .map_err(|error| error.to_string()),
-        Ok(PreparedPayload::Plugin(audio)) => tts_host::spawn_prepared_audio(&audio)
-            .map(|child| (child, Some(audio)))
+        Ok(PreparedPayload::Audio(audio)) => tts_host::spawn_prepared_audio(&audio)
+            .map(|child| (child, Some(audio), "prepared-audio"))
             .map_err(|error| error.to_string()),
     };
+    let spawn_elapsed = spawn_started.elapsed();
     match playback {
-        Ok((child, prepared_audio)) => {
+        Ok((child, prepared_audio, playback_mode)) => {
+            if render_telemetry::enabled() {
+                let boundary_ms =
+                    boundary.map(|boundary| boundary.observed_at.elapsed().as_secs_f64() * 1_000.0);
+                eprintln!(
+                    "[tts-telemetry] segment-start generation={} segment={} backend={} mode={} host_handoff_ms={} spawn_ms={:.2} prepared_age_ms={:.2}",
+                    request.generation,
+                    request.segment_index,
+                    backend_name,
+                    playback_mode,
+                    boundary_ms
+                        .map(|value| format!("{value:.2}"))
+                        .unwrap_or_else(|| "first".into()),
+                    spawn_elapsed.as_secs_f64() * 1_000.0,
+                    prepared_age.as_secs_f64() * 1_000.0,
+                );
+            }
+            state.last_boundary = None;
             send_event(tx, &request, SpeakEventKind::Started);
             state.playing = Some(PlayingChild {
                 child,
                 request,
+                started_at: Instant::now(),
                 _prepared_audio: prepared_audio,
             });
         }
         Err(error) => {
+            state.last_boundary = None;
             send_finished(tx, &request, Err(error));
             discard_future(state);
         }
@@ -792,6 +931,7 @@ fn reset_worker(state: &mut WorkerState) {
     // threads may still run until their transport timeout, but they cannot start audio afterward.
     state.synthesis.clear();
     state.prepared.clear();
+    state.last_boundary = None;
 }
 
 fn spawn_system_speech(request: &SpeakRequest) -> Result<Child, String> {
@@ -981,6 +1121,7 @@ fn record_worker(
             characters,
             render_seconds: rendered.render_duration.as_secs_f64(),
             audio_seconds: tts_host::audio_duration_seconds(&rendered.output),
+            trailing_silence_seconds: tts_host::trailing_silence_seconds(&rendered.output),
             attempts: rendered.attempts,
         };
         if let Err(error) = assembler.append(rendered.output) {
@@ -1238,6 +1379,7 @@ mod tests {
                 characters: 500,
                 render_seconds,
                 audio_seconds: Some(audio_seconds),
+                trailing_silence_seconds: None,
                 attempts: 1,
             }),
         };
@@ -1269,6 +1411,7 @@ mod tests {
                 characters: 500,
                 render_seconds: 1.0,
                 audio_seconds: Some(2.0),
+                trailing_silence_seconds: None,
                 attempts: 1,
             }),
         }));
@@ -1296,6 +1439,7 @@ mod tests {
                     characters: 480,
                     render_seconds: 1.5,
                     audio_seconds: Some(2.0),
+                    trailing_silence_seconds: None,
                     attempts: 2,
                 },
             },

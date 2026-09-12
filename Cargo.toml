@@ -52,3 +52,24 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Keep debug assertions/overflow checks while giving the interactive app enough optimization for
+# meaningful UI work. GPUI-heavy generic call sites are monomorphized in workspace crates, so an
+# opt-level-0 app still distorts scroll/search CPU even if dependencies alone are optimized.
+[profile.dev]
+opt-level = 1
+
+# Optimize dependency internals such as GPUI, text shaping and image/layout support more strongly.
+# `just debug-dev` remains a debuggable build; `just perf-dev` below is the release-shaped reference.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Release-shaped diagnostic build for apples-to-apples render profiling. It keeps symbols but
+# avoids release LTO/codegen settings that make edit-build-test loops unnecessarily slow.
+[profile.profiling]
+inherits = "release"
+opt-level = 2
+debug = 1
+strip = "none"
+lto = false
+codegen-units = 16

@@ -4142,6 +4142,80 @@ They do not create a second vault model, Git authority or audio engine.
 These changes preserve the existing no-new-dependency, filesystem-authority, `ListState` scroll and
 single-worker Git/TTS boundaries.
 
+## 35.13. Iteration 35 optimized-profile and Read Aloud seam-observability amendment
+
+ADR-0026 narrows the next performance/audio step to evidence-bearing changes and repairs the GPUI
+integration defects found by target testing. It does not add a second renderer, audio engine or
+filesystem model.
+
+- GPUI draggable rows and Activity Rail items own exactly one hover-style declaration. Conditional
+  insertion feedback belongs inside that declaration; adding a second `.hover(...)` to a stateful
+  element is invalid and can panic in GPUI 0.2.2. Delayed file tooltips use the framework's
+  stateful-interactive extension trait and size naturally around centered, wrapped name/date text.
+- The built-in Activity Rail default order is Tree, flat Files, Search, Source Control, Read Aloud,
+  then the fixed separator and Community Plugin contributions. Note creation remains available in
+  the Files toolbar rather than consuming a rail slot. Flat rows may show a low-emphasis immediate
+  parent folder label, suppressed while that row is being renamed.
+- Read Aloud's rail entry opens a centered host-owned launch palette with provider selection and
+  explicit Start, Stop and Render-file actions. Its settings control opens the detailed left panel.
+  The bottom transport remains playback-only (navigation, pause/resume/retry and Follow), and all
+  surfaces drive the same host-owned state/worker.
+- `read_aloud.chunk_target_chars` is persisted application state and is normalized exclusively
+  through `SpeechChunkPolicy`. Playback and background file rendering construct plans through the
+  same policy-aware planner; UI adjustment cannot bypass the provider maximum.
+- Render diagnostics and TTS seam diagnostics share the `INKVAULT_RENDER_TELEMETRY` opt-in switch.
+  TTS logs may report segment/generation indexes, process timing, readiness state, retry/backoff and
+  PCM/WAV duration/silence estimates, but not spoken text, headers, credentials or provider payloads.
+  Trailing-silence observation is non-mutating; MP3 remains unmeasured without a decoder.
+- Transient provider/network failures use a host-owned bounded exponential retry schedule with five
+  total attempts and explicit connection/overall timeouts. Permission, credential, policy and local
+  playback failures stay fail-fast so robustness cannot turn into hidden infinite work.
+- Performance comparisons must identify the Cargo profile. Interactive `dev` keeps debug assertions
+  but uses modest workspace optimization plus optimized dependencies; `just perf-dev` is the
+  release-derived reference with symbols. The supplied Iteration-34 target trace was an unoptimized
+  dev build and its InkVault-owned wall scopes represented only a minority of process CPU, so a
+  broad editor/minimap rewrite is not evidence-based. If the same optimized workload still shows
+  editor/sidebar rebuilding on unrelated search/list gestures as a material cost, independently
+  invalidated GPUI child entities are the next architecture spike rather than another cache layer.
+- A segment boundary is not declared gapless merely because worker handoff is fast. System speech
+  and prepared plugin playback currently create a platform process per segment; target telemetry must
+  separate next-segment readiness, host handoff, process spawn and inspectable audio tail before a
+  persistent-player or safe tail-trimming migration is accepted.
+
+These changes keep the existing single vault/session model, speech planner, playback worker and
+render ownership. Native Rust checks plus macOS CPU/audio verification remain release gates.
+
+
+## 35.14. Iteration 36 continuity/search/chrome amendment
+
+ADR-0027 supersedes the Iteration-35 delayed-tooltip assumption and narrows both TTS and search
+changes to measured boundaries.
+
+- The optimized profiling profile is the performance comparison authority for GPUI hot-path work.
+  A 4 s interval showing roughly display-rate editor rebuilds with InkVault-owned work consuming
+  only a small fraction of the interval is not, by itself, evidence for another renderer cache or
+  entity rewrite. Visual jank must be reproducible and attributable before crossing that boundary.
+- Read Aloud has one bottom floating control surface. The Activity Rail opens it; only the panel's
+  explicit close action hides it and stops the session. Detailed provider/chunk settings may still
+  open the existing sidebar, but there is no second launch/transport overlay.
+- macOS system speech must be playback-ready before its audible boundary when possible: `/usr/bin/say
+  -o` runs on the synthesis lane and produces a private prepared artifact consumed by the normal
+  player handoff. The fallback direct process is retained on platforms without a host render-to-file
+  path. Provider playback remains bounded by the current WIT ABI; provider-specific streaming
+  protocol must not leak into host code.
+- The search writer exposes a flush barrier for correctness-sensitive publication. Filesystem delta
+  reconciliation may notify UI search only after queued FTS mutations pass that barrier; active body
+  queries then re-dispatch against committed state. FTS5 remains the sole body-search authority.
+- GPUI 0.2.2 does not expose `tooltip_show_delay` on stateful divs. File metadata tooltips use the
+  supported tooltip API with soft-breakable names and natural height; a custom delayed-hover state
+  machine is not introduced without product evidence.
+- Top chrome may dedicate its flexible drag region to truncated breadcrumbs. Folder components are
+  low-emphasis, the file component has normal emphasis, and a low-emphasis relative modified label
+  trails it. Source Control belongs in the right document-control cluster.
+- The default for new settings is Markdown source visibility enabled. Persisted explicit user state
+  continues to win.
+
+
 ---
 
 # 36. Source basis and implementation choices

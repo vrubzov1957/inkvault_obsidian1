@@ -44,7 +44,7 @@ pub enum IndexCommand {
         new_name: String,
         title: Option<String>,
     },
-    Flush,
+    Flush(std::sync::mpsc::SyncSender<()>),
     Shutdown,
 }
 

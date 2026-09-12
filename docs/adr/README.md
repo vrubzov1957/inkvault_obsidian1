@@ -28,3 +28,5 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0023: Playback-ready TTS preparation and Iteration-32 editor/search corrections](0023-playback-ready-tts-and-iteration-32-editor-corrections.md)
 - [ADR-0024: Iteration-33 platform boundaries and observability](0024-iteration-33-platform-boundaries-and-observability.md)
 - [ADR-0025: Iteration-34 sidebar files, Git changes and playback-seam diagnostics](0025-iteration-34-sidebar-files-git-and-playback-seams.md)
+- [ADR-0026: Iteration-35 profiled UI and Read Aloud boundary observability](0026-iteration-35-profiled-ui-and-read-aloud-boundary-observability.md)
+- [ADR-0027: Iteration-36 continuity, search commit visibility and workspace chrome](0027-iteration-36-continuity-search-and-workspace-chrome.md)

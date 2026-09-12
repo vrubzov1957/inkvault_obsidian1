@@ -2,6 +2,7 @@ use crate::{IndexCommand, IndexDocument, IndexResult, SearchDatabase};
 use async_channel::{Receiver, Sender};
 use std::{collections::HashMap, path::PathBuf, thread};
 
+#[derive(Clone)]
 pub struct IndexWriter {
     pub commands: Sender<IndexCommand>,
 }
@@ -24,6 +25,14 @@ impl IndexWriter {
         self.commands
             .send_blocking(IndexCommand::Upsert(document))
             .map_err(|_| crate::SearchError::ChannelClosed)
+    }
+
+    pub fn flush(&self) -> IndexResult<()> {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        self.commands
+            .send_blocking(IndexCommand::Flush(ack_tx))
+            .map_err(|_| crate::SearchError::ChannelClosed)?;
+        ack_rx.recv().map_err(|_| crate::SearchError::ChannelClosed)
     }
 
     pub fn shutdown(&self) {
@@ -58,6 +67,7 @@ fn writer_loop(
             }
         }
         let mut latest_upserts: HashMap<String, IndexDocument> = HashMap::new();
+        let mut flush_acks = Vec::new();
         for command in commands {
             match command {
                 IndexCommand::Upsert(doc) => {
@@ -86,7 +96,7 @@ fn writer_loop(
                         tracing::error!(%error, %old_path, %new_path, "search index rename failed");
                     }
                 }
-                IndexCommand::Flush => {}
+                IndexCommand::Flush(ack) => flush_acks.push(ack),
                 IndexCommand::Shutdown => return,
             }
         }
@@ -94,6 +104,9 @@ fn writer_loop(
             if let Err(error) = database.upsert(&doc) {
                 tracing::error!(%error, path = %doc.relative_path, "search index upsert failed");
             }
+        }
+        for ack in flush_acks {
+            let _ = ack.send(());
         }
     }
 }
@@ -104,5 +117,45 @@ trait DatabaseLookup {
 impl DatabaseLookup for SearchDatabase {
     fn connection_id_for_path(&self, path: &str) -> IndexResult<i64> {
         self.id_for_path(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkvault_core::QueryGeneration;
+    use tempfile::tempdir;
+
+    fn document(path: &str, body: &str) -> IndexDocument {
+        IndexDocument {
+            relative_path: path.into(),
+            file_name: path.rsplit('/').next().unwrap_or(path).into(),
+            title: None,
+            body: body.into(),
+            mtime_ns: 1,
+            size_bytes: body.len() as i64,
+            content_hash: None,
+        }
+    }
+
+    #[test]
+    fn flush_makes_new_body_visible_to_a_fresh_reader() {
+        let temp = tempdir().expect("temporary index directory");
+        let path = temp.path().join("search.sqlite3");
+        let writer = IndexWriter::spawn(path.clone(), 8).expect("index writer");
+
+        writer
+            .upsert_latest(document("new-note.md", "fresh-index-needle"))
+            .expect("queue upsert");
+        writer.flush().expect("flush index writer");
+
+        let reader = SearchDatabase::open(&path).expect("fresh reader");
+        let hits = reader
+            .search(QueryGeneration(1), "fresh-index-needle")
+            .expect("search after flush");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].relative_path, "new-note.md");
+
+        writer.shutdown();
     }
 }

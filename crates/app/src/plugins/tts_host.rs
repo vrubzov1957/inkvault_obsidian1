@@ -1,4 +1,5 @@
 use super::manifest::{PluginNetworkOrigin, PluginSecret, PluginTtsProvider};
+use crate::render_telemetry;
 use directories::UserDirs;
 use inkvault_plugin_runtime::{
     PluginRuntime, RuntimeEngine, TtsAudioFormat, TtsHeader, TtsHttpPlan, TtsHttpResponse,
@@ -28,7 +29,9 @@ use tungstenite::{
 const MAX_SECRET_BYTES: usize = 16 * 1024;
 const MAX_HEADER_FILE_BYTES: usize = 16 * 1024;
 const MAX_RECORDING_BYTES: usize = 512 * 1024 * 1024;
-pub const TTS_MAX_ATTEMPTS: u8 = 3;
+pub const TTS_MAX_ATTEMPTS: u8 = 5;
+const TTS_RETRY_BASE_DELAY_MS: u64 = 250;
+const TTS_RETRY_MAX_DELAY_MS: u64 = 2_000;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const CREDENTIAL_SERVICE: &str = "dev.inkvault.tts";
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -121,13 +124,32 @@ pub fn synthesize_with_retry(
                 });
             }
             Err(error) if attempt < TTS_MAX_ATTEMPTS && error.is_retryable() => {
-                let delay_ms = 250u64.saturating_mul(1u64 << u32::from(attempt - 1));
-                thread::sleep(Duration::from_millis(delay_ms));
+                let delay = retry_delay(attempt);
+                if render_telemetry::enabled() {
+                    eprintln!(
+                        "[tts-telemetry] retry provider={} attempt={}/{} backoff_ms={} error={}",
+                        backend.provider.id,
+                        attempt,
+                        TTS_MAX_ATTEMPTS,
+                        delay.as_millis(),
+                        error,
+                    );
+                }
+                thread::sleep(delay);
                 attempt += 1;
             }
             Err(error) => return Err(error),
         }
     }
+}
+
+fn retry_delay(failed_attempt: u8) -> Duration {
+    let exponent = u32::from(failed_attempt.saturating_sub(1)).min(8);
+    Duration::from_millis(
+        TTS_RETRY_BASE_DELAY_MS
+            .saturating_mul(1u64 << exponent)
+            .min(TTS_RETRY_MAX_DELAY_MS),
+    )
 }
 
 pub fn synthesize(
@@ -347,6 +369,7 @@ fn execute_http(
         "=http"
     };
     let max_time = plan.timeout_ms.div_ceil(1000).max(1).to_string();
+    let connect_time = plan.timeout_ms.min(5_000).div_ceil(1000).max(1).to_string();
     let max_size = plan.max_response_bytes.to_string();
     let mut child = Command::new("curl")
         .args([
@@ -359,6 +382,8 @@ fn execute_http(
             proto,
             "--max-time",
             &max_time,
+            "--connect-timeout",
+            &connect_time,
             "--max-filesize",
             &max_size,
             "--request",
@@ -842,6 +867,53 @@ pub fn spawn_prepared_audio(audio: &PreparedAudio) -> Result<Child, TtsHostError
     spawn_audio_player(&audio.path, audio.extension)
 }
 
+/// Prepare local/system speech ahead of the audible boundary when the platform offers a built-in
+/// render-to-file path. On macOS this moves `say`/Speech Synthesis Manager setup off the stitching
+/// boundary; playback can then use the same already-materialized `afplay` path as network TTS.
+/// Other platforms currently return `None`, preserving the direct speech-process fallback.
+pub fn prepare_system_audio(
+    text: &str,
+    voice: &str,
+    speed: f32,
+) -> Result<Option<PreparedAudio>, TtsHostError> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = audio_temp_path("aiff")?;
+        let mut command = Command::new("/usr/bin/say");
+        command
+            .arg("-o")
+            .arg(&path)
+            .arg("-r")
+            .arg(format!("{}", (speed.clamp(0.5, 2.0) * 190.0) as u32));
+        if !voice.trim().is_empty() {
+            command.arg("-v").arg(voice);
+        }
+        command
+            .arg(text)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = command
+            .status()
+            .map_err(|error| TtsHostError::Playback(format!("say render unavailable: {error}")))?;
+        if !status.success() {
+            let _ = fs::remove_file(&path);
+            return Err(TtsHostError::Playback(format!(
+                "say render exited with {status}"
+            )));
+        }
+        return Ok(Some(PreparedAudio {
+            path,
+            extension: "aiff",
+        }));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (text, voice, speed);
+        Ok(None)
+    }
+}
+
 #[must_use]
 pub fn audio_duration_seconds(output: &TtsSynthesisOutput) -> Option<f64> {
     match output.format {
@@ -858,6 +930,56 @@ pub fn audio_duration_seconds(output: &TtsSynthesisOutput) -> Option<f64> {
         }),
         TtsAudioFormat::Mp3 => mp3_duration_seconds(&output.audio),
     }
+}
+
+/// Estimate trailing digital/near-digital silence for PCM that the host can inspect without
+/// decoding. MP3 stays `None`; recording/playback never mutates provider audio based on this
+/// diagnostic yet. A small amplitude threshold avoids treating quantization noise as speech.
+#[must_use]
+pub fn trailing_silence_seconds(output: &TtsSynthesisOutput) -> Option<f64> {
+    const SILENCE_ABS_THRESHOLD: i16 = 96;
+    match output.format {
+        TtsAudioFormat::PcmS16Le => {
+            let pcm = output.pcm?;
+            trailing_pcm_s16le_seconds(
+                &output.audio,
+                pcm.sample_rate_hz,
+                pcm.channels,
+                SILENCE_ABS_THRESHOLD,
+            )
+        }
+        TtsAudioFormat::Wav => {
+            let info = wav_pcm_info(&output.audio).ok()?;
+            let data = output
+                .audio
+                .get(info.data_start..info.data_start.checked_add(info.data_len)?)?;
+            trailing_pcm_s16le_seconds(data, info.sample_rate, info.channels, SILENCE_ABS_THRESHOLD)
+        }
+        TtsAudioFormat::Mp3 => None,
+    }
+}
+
+fn trailing_pcm_s16le_seconds(
+    bytes: &[u8],
+    sample_rate: u32,
+    channels: u8,
+    silence_abs_threshold: i16,
+) -> Option<f64> {
+    let frame_bytes = usize::from(channels).checked_mul(2)?;
+    if sample_rate == 0 || frame_bytes == 0 {
+        return None;
+    }
+    let mut silent_frames = 0usize;
+    for frame in bytes.chunks_exact(frame_bytes).rev() {
+        let silent = frame.chunks_exact(2).all(|sample| {
+            i16::from_le_bytes([sample[0], sample[1]]).saturating_abs() <= silence_abs_threshold
+        });
+        if !silent {
+            break;
+        }
+        silent_frames += 1;
+    }
+    Some(silent_frames as f64 / f64::from(sample_rate))
 }
 
 #[derive(Debug, Default)]
@@ -1454,6 +1576,31 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn retry_backoff_is_bounded() {
+        assert_eq!(retry_delay(1), Duration::from_millis(250));
+        assert_eq!(retry_delay(2), Duration::from_millis(500));
+        assert_eq!(retry_delay(3), Duration::from_millis(1_000));
+        assert_eq!(retry_delay(4), Duration::from_millis(2_000));
+        assert_eq!(retry_delay(8), Duration::from_millis(2_000));
+    }
+
+    #[test]
+    fn trailing_pcm_silence_is_measured_without_mutating_audio() {
+        let audio = vec![2u8, 1, 0, 0, 0, 0, 0, 0];
+        let output = TtsSynthesisOutput {
+            format: TtsAudioFormat::PcmS16Le,
+            pcm: Some(inkvault_plugin_runtime::TtsPcmInfo {
+                sample_rate_hz: 3,
+                channels: 1,
+            }),
+            audio: audio.clone(),
+        };
+        let trailing = trailing_silence_seconds(&output).unwrap();
+        assert!((trailing - 1.0).abs() < f64::EPSILON);
+        assert_eq!(output.audio, audio);
     }
 
     #[test]

@@ -104,6 +104,14 @@ impl AssetSource for Assets {
             "icons/collapse.svg" => Some(include_bytes!("../assets/icons/collapse.svg")),
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
             "icons/git-history.svg" => Some(include_bytes!("../assets/icons/git-history.svg")),
+            "icons/git-branch.svg" => Some(include_bytes!("../assets/icons/git-branch.svg")),
+            "icons/files-flat.svg" => Some(include_bytes!("../assets/icons/files-flat.svg")),
+            "icons/tree-folder.svg" => Some(include_bytes!("../assets/icons/tree-folder.svg")),
+            "icons/tree-file.svg" => Some(include_bytes!("../assets/icons/tree-file.svg")),
+            "icons/triangle-right.svg" => {
+                Some(include_bytes!("../assets/icons/triangle-right.svg"))
+            }
+            "icons/triangle-down.svg" => Some(include_bytes!("../assets/icons/triangle-down.svg")),
             "icons/play.svg" => Some(include_bytes!("../assets/icons/play.svg")),
             "icons/tts-play.svg" => Some(include_bytes!("../assets/icons/tts-play.svg")),
             "icons/tts-pause.svg" => Some(include_bytes!("../assets/icons/tts-pause.svg")),

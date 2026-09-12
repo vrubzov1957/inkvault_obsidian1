@@ -1,5 +1,58 @@
 # Changelog
 
+## Iteration 36 — continuity, committed search deltas and workspace chrome — 2026-09-12
+
+- Corrected the target compile issue instead of relying on an unavailable GPUI API: removed
+  `tooltip_show_delay` from file rows, retained supported stateful tooltips, made long names
+  soft-breakable at natural tooltip height, and removed the now-unused TTS icon constants.
+- Kept the optimized renderer architecture unchanged after the supplied profile showed roughly
+  display-rate scrolling at about 19-33% CPU with comparatively small InkVault-owned stage totals.
+  No speculative GPUI entity/cache rewrite was added.
+- Reworked top chrome with a compact Finder/macOS-style breadcrumb path and relative modified time;
+  Source Control now uses a dedicated Git SVG in both the header's right cluster and Activity Rail.
+- Unified Read Aloud into one lower floating control panel. The rail is open-only, explicit close
+  stops the session, idle panels hide transport icons, and an active current segment exposes a
+  `To file` action.
+- Moved macOS system-voice synthesis off the audible seam: `say -o` now pre-renders private AIFF on
+  the bounded synthesis lane and the boundary launches only prepared playback. Telemetry labels the
+  playback mode. The supplied Edge reference confirms true provider streaming needs a future ABI/
+  player-queue design; no provider protocol was hard-coded into the host.
+- Fixed newly added note body-search visibility with an index-writer flush barrier plus `IndexChanged`
+  publication; active FTS queries re-dispatch only after watcher/reconcile upserts are committed.
+- Added folder/file/triangle tree SVGs, single-click folder expansion, a dedicated flat-files rail
+  SVG, and enabled Markdown source display by default for new settings.
+- Native Rust 1.98 build/test/Clippy/fmt and macOS audio/GPUI verification remain target-host gates
+  because this artifact environment has no Rust toolchain or macOS runtime.
+
+## Iteration 35 — GPUI target fixes, profiled UI and Read Aloud diagnostics — 2026-09-12
+
+- Repaired the Iteration-34 target compile/runtime regressions: imported GPUI's delayed-tooltip
+  extension trait, accepted dynamic settings labels, removed the unused Git refresh method, and
+  collapsed draggable file/rail rows to one conditional hover style so flat-list drag no longer
+  hits GPUI's `hover style already set` panic. Dragging still switches that projection to Manual
+  order and uses a text-colored insertion line.
+- Polished Files navigation: the built-in rail now defaults to Tree, flat Files, Search, Git and Read
+  Aloud before Community Plugins; create-note left the rail, file toolbar controls are centered, flat
+  rows show a muted immediate-parent hint when useful, and delayed file details center/wrap at their
+  natural tooltip height.
+- Split Read Aloud launch from detailed settings. The rail opens a centered floating palette with
+  provider selection plus Start/Stop/Render-file text actions and a settings button; the bottom
+  transport keeps navigation/pause/follow only. Added a persisted, policy-clamped chunk target used
+  identically by playback and background file rendering.
+- Added opt-in TTS seam diagnostics under the existing render-telemetry switch: prepared/finished/
+  started boundaries report readiness, render/audio/tail-silence, host-handoff, process-spawn and
+  prepared-age timings. PCM/WAV trailing silence is observed without modifying audio; MP3 remains
+  unknown until a decoder exists.
+- Hardened remote TTS transport to five transient-failure attempts with bounded exponential backoff
+  and an explicit connection timeout while retaining fail-fast policy/credential errors.
+- Made profiling evidence fairer instead of rewriting the renderer speculatively: `dev` keeps debug
+  assertions with modest optimization, dependencies are optimized more strongly, and `just perf-dev`
+  provides a release-shaped symbol-bearing comparison profile. The supplied capture was an
+  unoptimized dev build and showed substantial CPU outside InkVault-owned timing scopes; optimized
+  target traces remain required before a GPUI invalidation/entity migration.
+- No new dependency or second renderer/audio authority was added. Rust fmt/test/Clippy/build and
+  macOS GPUI/audio verification remain target-host gates when the artifact environment lacks them.
+
 ## Iteration 34 — flat Files, Source Control, TTS seam and render diagnostics — 2026-09-12
 
 - Added a one-level Files sidebar mode beside the hierarchical tree. It has an independent sort
