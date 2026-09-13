@@ -99,7 +99,7 @@ fn folder_scope_escapes_sql_like_wildcards_in_paths() {
 }
 
 #[test]
-fn rel_path_and_privileged_prefix_are_retrievable_but_body_prefix_is_not() {
+fn rel_path_and_host_generated_body_prefix_are_both_retrievable() {
     let temp = tempfile::tempdir().expect("tempdir");
     let db = SearchDatabase::open(temp.path().join("index.sqlite")).expect("db");
     for doc in [
@@ -128,14 +128,23 @@ fn rel_path_and_privileged_prefix_are_retrievable_but_body_prefix_is_not() {
     let hits = db
         .search(QueryGeneration(20), "archi")
         .expect("prefix search");
-    assert_eq!(hits.len(), 1);
+    // The host-generated prefix branch for a >=3-scalar final token applies to body text as well as
+    // path/title, so both documents are retrievable. The path match still keeps the better rank and
+    // has no body occurrence to jump to.
+    assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].relative_path, "architecture/overview.md");
     assert!(!hits[0].rank.path_component_exact);
     assert!(hits[0].score.is_finite());
+    assert_eq!(hits[0].match_range, None);
+    assert_eq!(hits[1].relative_path, "notes/body-only.md");
+    assert_eq!(
+        hits[1].match_range.as_ref().map(|range| range.end),
+        Some("archi".len())
+    );
 }
 
 #[test]
-fn global_search_reports_file_occurrence_count_but_keeps_one_ranked_row() {
+fn global_search_publishes_one_ranked_row_per_body_occurrence() {
     let temp = tempfile::tempdir().expect("tempdir");
     let db = SearchDatabase::open(temp.path().join("index.sqlite")).expect("db");
     db.upsert(&IndexDocument {
@@ -150,14 +159,26 @@ fn global_search_reports_file_occurrence_count_but_keeps_one_ranked_row() {
     .expect("upsert");
 
     let hits = db.search(QueryGeneration(30), "needle").expect("search");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].match_count, Some(3));
-    assert_eq!(hits[0].match_index, None);
+    // Iteration 41 publishes occurrence-granular rows while preserving the candidate file rank, so
+    // three body occurrences become three rows of the same file rather than one row plus a count.
+    assert_eq!(hits.len(), 3);
+    assert!(
+        hits.iter()
+            .all(|hit| hit.relative_path == "notes/repeated.md")
+    );
+    assert_eq!(
+        hits.iter().map(|hit| hit.match_index).collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3)]
+    );
+    assert!(hits.iter().all(|hit| hit.match_count == Some(3)));
     assert_eq!(
         hits[0].match_range.as_ref().map(|range| range.start),
         Some(0)
     );
-    assert!(hits[0].snippet.to_lowercase().contains("needle"));
+    assert!(
+        hits.iter()
+            .all(|hit| hit.snippet.to_lowercase().contains("needle"))
+    );
 }
 
 #[test]

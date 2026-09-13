@@ -1,6 +1,10 @@
 use gpui::{Hsla, SharedString, Svg, prelude::*, rems, svg};
 
 pub const SEARCH: &str = "icons/search.svg";
+pub const SEARCH_REGEX: &str = "icons/search-regex.svg";
+pub const SEARCH_MATCH_CASE: &str = "icons/search-match-case.svg";
+pub const SEARCH_WHOLE_WORD: &str = "icons/search-whole-word.svg";
+pub const SEARCH_SMART_MATCH: &str = "icons/search-smart-match.svg";
 pub const FOLDER: &str = "icons/folder.svg";
 pub const CHEVRON_DOWN: &str = "icons/chevron-down.svg";
 pub const CHEVRON_UP: &str = "icons/chevron-up.svg";
@@ -31,6 +35,7 @@ pub const TTS_NEXT_PARAGRAPH: &str = "icons/tts-next-paragraph.svg";
 pub const TTS_FOLLOW: &str = "icons/tts-follow.svg";
 pub const BOOK_OPEN: &str = "icons/book-open.svg";
 pub const TTS_SPEAKER: &str = "icons/tts-speaker.svg";
+pub const READ_ALOUD_MINIMIZE: &str = "icons/read-aloud-minimize.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
 pub const MORE: &str = "icons/more.svg";
 pub const CHECK: &str = "icons/check.svg";

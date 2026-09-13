@@ -1,6 +1,9 @@
 use crate::{
-    SearchDatabase, SearchError, SearchRequest, SearchWorkerResult, correction::CorrectionSnapshot,
-    error::SearchResult, model::QueryInterpretationKind, query_intelligence, vocab,
+    SearchDatabase, SearchError, SearchRequest, SearchWorkerResult,
+    correction::CorrectionSnapshot,
+    error::SearchResult,
+    model::{QueryInterpretation, QueryInterpretationKind},
+    query_intelligence, vocab,
 };
 use async_channel::{Receiver, Sender};
 use rusqlite::InterruptHandle;
@@ -114,87 +117,170 @@ fn worker_loop(
 
         let generation = request.generation;
         let indexed_documents = database.document_count().unwrap_or(0);
+        let smart_execution =
+            request.options.smart_match && !request.options.regex && !request.forced_raw;
+        let effective_forced_raw = request.forced_raw || !smart_execution;
         if request.diagnostics {
             tracing::debug!(
                 target: "inkvault::search",
                 generation = generation.0,
                 query = %request.user_query,
                 scope = ?request.scope,
-                forced_raw = request.forced_raw,
+                regex = request.options.regex,
+                case_sensitive = request.options.case_sensitive,
+                whole_word = request.options.whole_word,
+                smart_match = smart_execution,
+                forced_raw = effective_forced_raw,
                 indexed_documents,
                 data_version = observed_data_version,
                 "search worker dispatch"
             );
         }
-        let mut plan =
-            query_intelligence::plan(&request.user_query, request.forced_raw, snapshot.as_deref());
-        let result = match database.search_scoped(
-            generation,
-            &plan.interpretation.effective_query,
-            request.scope.as_ref(),
-        ) {
-            Ok(mut hits) => {
-                // The correction snapshot is rebuilt asynchronously and may legitimately lag
-                // initial/incremental indexing. A deterministic keyboard-layout remap is cheap,
-                // so when raw retrieval is empty let FTS itself provide corpus evidence. This
-                // preserves literal search as the default and fixes the first-query window where
-                // `gjhn` should already be able to recover a current-vault `порт`.
-                if hits.is_empty()
-                    && !request.forced_raw
-                    && plan.interpretation.kind == QueryInterpretationKind::Raw
-                    && let Some(remapped) =
-                        query_intelligence::keyboard_layout_alternative(&request.user_query)
-                {
-                    match database.search_scoped(generation, &remapped, request.scope.as_ref()) {
-                        Ok(remapped_hits) if !remapped_hits.is_empty() => {
-                            hits = remapped_hits;
-                            plan.interpretation.effective_query = remapped;
-                            plan.interpretation.kind = QueryInterpretationKind::LayoutCorrection;
-                            plan.typo_fallback_query = None;
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::debug!(
-                                %error,
-                                "layout fallback search failed; preserving raw result"
-                            );
+
+        let execution = if request.options.regex {
+            if request.user_query.len() > 512 {
+                let _ = tx.send_blocking(SearchWorkerResult::InvalidQuery {
+                    generation,
+                    message: "Search is limited to 512 UTF-8 bytes".into(),
+                });
+                continue;
+            }
+            let regex = match regex::RegexBuilder::new(&request.user_query)
+                .case_insensitive(!request.options.case_sensitive)
+                .unicode(true)
+                .build()
+            {
+                Ok(regex) => regex,
+                Err(error) => {
+                    let _ = tx.send_blocking(SearchWorkerResult::InvalidQuery {
+                        generation,
+                        message: format!("Invalid regular expression: {error}"),
+                    });
+                    continue;
+                }
+            };
+            database
+                .search_regex_scoped(
+                    generation,
+                    request.scope.as_ref(),
+                    &regex,
+                    request.options.whole_word,
+                )
+                .map(|(hits, stats)| {
+                    (
+                        hits,
+                        QueryInterpretation {
+                            raw_query: request.user_query.clone(),
+                            effective_query: request.user_query.clone(),
+                            suggestion: None,
+                            kind: QueryInterpretationKind::Raw,
+                            forced_raw: true,
+                        },
+                        stats,
+                    )
+                })
+        } else {
+            let mut plan = query_intelligence::plan(
+                &request.user_query,
+                effective_forced_raw,
+                snapshot.as_deref(),
+            );
+            database
+                .search_scoped_with_options(
+                    generation,
+                    &plan.interpretation.effective_query,
+                    request.scope.as_ref(),
+                    request.options,
+                )
+                .map(|(mut hits, mut stats)| {
+                    // The correction snapshot is rebuilt asynchronously and may legitimately lag
+                    // initial/incremental indexing. A deterministic keyboard-layout remap is cheap,
+                    // so when raw retrieval is empty let FTS itself provide corpus evidence.
+                    if hits.is_empty()
+                        && smart_execution
+                        && plan.interpretation.kind == QueryInterpretationKind::Raw
+                        && let Some(remapped) =
+                            query_intelligence::keyboard_layout_alternative(&request.user_query)
+                    {
+                        match database.search_scoped_with_options(
+                            generation,
+                            &remapped,
+                            request.scope.as_ref(),
+                            request.options,
+                        ) {
+                            Ok((remapped_hits, remapped_stats)) if !remapped_hits.is_empty() => {
+                                hits = remapped_hits;
+                                stats = remapped_stats;
+                                plan.interpretation.effective_query = remapped;
+                                plan.interpretation.kind =
+                                    QueryInterpretationKind::LayoutCorrection;
+                                plan.typo_fallback_query = None;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::debug!(
+                                    %error,
+                                    "layout fallback search failed; preserving raw result"
+                                );
+                            }
                         }
                     }
-                }
-                if hits.is_empty()
-                    && let Some(corrected) = plan.typo_fallback_query.take()
-                {
-                    match database.search_scoped(generation, &corrected, request.scope.as_ref()) {
-                        Ok(corrected_hits) if !corrected_hits.is_empty() => {
-                            hits = corrected_hits;
-                            plan.interpretation.effective_query = corrected;
-                            plan.interpretation.kind = QueryInterpretationKind::TypoFallback;
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            tracing::debug!(
-                                %error,
-                                "corrected fallback search failed; preserving raw result"
-                            );
+                    if hits.is_empty()
+                        && smart_execution
+                        && let Some(corrected) = plan.typo_fallback_query.take()
+                    {
+                        match database.search_scoped_with_options(
+                            generation,
+                            &corrected,
+                            request.scope.as_ref(),
+                            request.options,
+                        ) {
+                            Ok((corrected_hits, corrected_stats)) if !corrected_hits.is_empty() => {
+                                hits = corrected_hits;
+                                stats = corrected_stats;
+                                plan.interpretation.effective_query = corrected;
+                                plan.interpretation.kind = QueryInterpretationKind::TypoFallback;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::debug!(
+                                    %error,
+                                    "corrected fallback search failed; preserving raw result"
+                                );
+                            }
                         }
                     }
-                }
+                    (hits, plan.interpretation, stats)
+                })
+        };
+
+        let result = match execution {
+            Ok((hits, interpretation, stats)) => {
                 if request.diagnostics {
                     tracing::debug!(
                         target: "inkvault::search",
                         generation = generation.0,
                         hits = hits.len(),
+                        candidate_files = stats.candidate_files,
+                        matched_files = stats.matched_files,
+                        occurrences = stats.occurrences,
+                        truncated = stats.truncated,
                         indexed_documents,
-                        effective_query = %plan.interpretation.effective_query,
-                        interpretation = ?plan.interpretation.kind,
+                        effective_query = %interpretation.effective_query,
+                        interpretation = ?interpretation.kind,
+                        regex = request.options.regex,
+                        case_sensitive = request.options.case_sensitive,
+                        whole_word = request.options.whole_word,
+                        smart_match = smart_execution,
                         "search worker result"
                     );
                 }
                 SearchWorkerResult::Results {
                     generation,
                     hits,
-                    interpretation: plan.interpretation,
+                    interpretation,
                     indexed_documents,
+                    stats,
                 }
             }
             Err(SearchError::QueryTooLong) => SearchWorkerResult::InvalidQuery {

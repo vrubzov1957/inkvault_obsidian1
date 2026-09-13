@@ -904,10 +904,10 @@ pub fn prepare_system_audio(
                 "say render exited with {status}"
             )));
         }
-        return Ok(Some(PreparedAudio {
+        Ok(Some(PreparedAudio {
             path,
             extension: "aiff",
-        }));
+        }))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -973,7 +973,7 @@ fn trailing_pcm_s16le_seconds(
     }
     let mut silent_frames = 0usize;
     for frame in bytes.chunks_exact(frame_bytes).rev() {
-        let silent = frame.chunks_exact(2).all(|sample| {
+        let silent = frame.as_chunks::<2>().0.iter().all(|sample| {
             i16::from_le_bytes([sample[0], sample[1]]).saturating_abs() <= silence_abs_threshold
         });
         if !silent {
@@ -1141,9 +1141,11 @@ impl RecordingAssembler {
             source_name = "InkVault-Read-Aloud".into();
         }
         let provider_suffix = sanitize_recording_filename(provider_suffix);
-        let provider_suffix = (!provider_suffix.is_empty())
-            .then(|| format!("_{provider_suffix}"))
-            .unwrap_or_default();
+        let provider_suffix = if provider_suffix.is_empty() {
+            String::new()
+        } else {
+            format!("_{provider_suffix}")
+        };
         for suffix in 0..100u32 {
             let suffix = (suffix > 0).then(|| format!("-{suffix}"));
             let name = format!(

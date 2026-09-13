@@ -89,8 +89,34 @@ function checkRun(checker, text, run, language) {
     return out;
 }
 
+function suggestionsForWord(checker, word) {
+    if (!word || word.length === 0) return [];
+    const preferred = strings(checker.userPreferredLanguages);
+    const available = strings(checker.availableLanguages);
+    const script = scriptForCodeUnit(word.charCodeAt(0)) || 'latin';
+    const languages = languagesForScript(script, preferred, available);
+    const out = [];
+    for (const language of languages) {
+        const guesses = strings(
+            checker.guessesForWordRangeInStringLanguageInSpellDocumentWithTag(
+                $.NSMakeRange(0, word.length), $(word), $(language), 0
+            )
+        );
+        for (const guess of guesses) {
+            if (guess && out.indexOf(guess) < 0) out.push(guess);
+            if (out.length >= 10) return out;
+        }
+    }
+    return out;
+}
+
 function run() {
     const env = $.NSProcessInfo.processInfo.environment;
+    const rawWord = env.objectForKey('INKVAULT_SPELLCHECK_WORD');
+    if (rawWord) {
+        const word = ObjC.unwrap(rawWord);
+        return JSON.stringify({ suggestions: suggestionsForWord($.NSSpellChecker.sharedSpellChecker, word) });
+    }
     const path = ObjC.unwrap(env.objectForKey('INKVAULT_SPELLCHECK_PATH'));
     const nativeText = $.NSString.stringWithContentsOfFileEncodingError($(path), $.NSUTF8StringEncoding, null);
     if (!nativeText) throw new Error('could not read spell-check input');
@@ -139,6 +165,42 @@ function run() {
 /// UTF-16 units; conversion to InkVault source offsets happens in the background spellcheck worker.
 /// The Objective-C bridge is hosted by macOS' JXA process so the Rust workspace can keep its
 /// `unsafe_code = "forbid"` invariant and avoid adding a native FFI dependency for one platform hook.
+pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
+    if word.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", SPELLCHECK_SCRIPT])
+        .env("INKVAULT_SPELLCHECK_WORD", word)
+        .output()
+        .map_err(|error| format!("could not launch macOS spell checker suggestions: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!(
+                "macOS spell checker suggestions exited with {}",
+                output.status
+            )
+        } else {
+            format!("macOS spell checker suggestions failed: {stderr}")
+        });
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|error| {
+        format!("macOS spell checker suggestions returned non-UTF-8 output: {error}")
+    })?;
+    let encoded = serde_json::from_str::<serde_json::Value>(stdout.trim())
+        .map_err(|error| format!("could not decode macOS spell suggestions: {error}"))?;
+    Ok(encoded
+        .get("suggestions")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .take(10)
+        .collect())
+}
+
 pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> {
     if text.is_empty() {
         return Ok(Vec::new());

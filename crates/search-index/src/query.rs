@@ -9,8 +9,17 @@ fn quoted_literal(term: &str) -> String {
 }
 
 /// Builds a literal-safe FTS5 query. User text never becomes FTS syntax. The only generated
-/// operator beyond AND/OR is a final-token prefix branch limited to privileged navigation fields.
+/// operator beyond AND/OR is a final-token prefix branch. Iteration 41 deliberately permits that
+/// branch in `body` as well as navigation fields so incremental Cyrillic/Latin typing can find
+/// longer body tokens without falling back to a foreground vault scan.
 pub fn literal_fts_query(input: &str) -> SearchResult<Option<String>> {
+    literal_fts_query_with_options(input, false)
+}
+
+pub fn literal_fts_query_with_options(
+    input: &str,
+    whole_word: bool,
+) -> SearchResult<Option<String>> {
     if input.len() > QUERY_LIMIT_BYTES {
         return Err(SearchError::QueryTooLong);
     }
@@ -23,13 +32,12 @@ pub fn literal_fts_query(input: &str) -> SearchResult<Option<String>> {
     let mut clauses = Vec::with_capacity(terms.len());
     for (index, term) in terms.into_iter().enumerate() {
         let exact = quoted_literal(&term);
-        if index == last && term.chars().count() >= PREFIX_MIN_CHARS {
+        if !whole_word && index == last && term.chars().count() >= PREFIX_MIN_CHARS {
             // The star is host-generated outside the quoted token. Any user-provided star remains
-            // inside the escaped literal and therefore cannot turn into an operator.
+            // inside the escaped literal and therefore cannot turn into an operator. No FTS prefix
+            // schema is required for correctness; benchmarks decide whether one is ever justified.
             let prefix = format!("{}*", quoted_literal(&term));
-            clauses.push(format!(
-                "({exact} OR {{file_name title rel_path}} : {prefix})"
-            ));
+            clauses.push(format!("({exact} OR {prefix})"));
         } else {
             clauses.push(exact);
         }

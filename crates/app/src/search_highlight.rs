@@ -1,5 +1,6 @@
 use async_channel::{Receiver, Sender};
 use inkvault_core::{DocumentId, Revision, SourceOffset};
+use inkvault_search_index::SearchOptions;
 use regex::RegexBuilder;
 use std::{ops::Range, sync::Arc, thread};
 
@@ -11,6 +12,7 @@ pub struct SearchHighlightRequest {
     pub document_id: DocumentId,
     pub revision: Revision,
     pub query: String,
+    pub options: SearchOptions,
     pub source: Arc<str>,
 }
 
@@ -20,6 +22,7 @@ pub struct SearchHighlightResult {
     pub document_id: DocumentId,
     pub revision: Revision,
     pub query: String,
+    pub options: SearchOptions,
     pub ranges: Arc<[Range<SourceOffset>]>,
 }
 
@@ -48,35 +51,68 @@ fn worker_loop(rx: Receiver<SearchHighlightRequest>, tx: Sender<SearchHighlightR
         while let Ok(newer) = rx.try_recv() {
             request = newer;
         }
-        let ranges = find_matches(&request.source, &request.query);
+        let ranges = find_matches_with_options(&request.source, &request.query, request.options);
         let result = SearchHighlightResult {
             generation: request.generation,
             document_id: request.document_id,
             revision: request.revision,
             query: request.query,
+            options: request.options,
             ranges: ranges.into(),
         };
         let _ = tx.send_blocking(result);
     }
 }
 
-pub fn find_matches(source: &str, query: &str) -> Vec<Range<SourceOffset>> {
+#[must_use]
+pub fn find_matches_with_options(
+    source: &str,
+    query: &str,
+    options: SearchOptions,
+) -> Vec<Range<SourceOffset>> {
     let mut ranges = Vec::new();
-    for term in query.split_whitespace().filter(|term| !term.is_empty()) {
-        let Ok(regex) = RegexBuilder::new(&regex::escape(term))
-            .case_insensitive(true)
+    if options.regex {
+        let Ok(regex) = RegexBuilder::new(query)
+            .case_insensitive(!options.case_sensitive)
+            .unicode(true)
             .build()
         else {
-            continue;
+            return ranges;
         };
         for found in regex.find_iter(source) {
-            ranges.push(SourceOffset(found.start())..SourceOffset(found.end()));
+            if !options.whole_word
+                || (!word_char_before(source, found.start())
+                    && !word_char_after(source, found.end()))
+            {
+                ranges.push(SourceOffset(found.start())..SourceOffset(found.end()));
+                if ranges.len() >= MAX_EDITOR_SEARCH_MATCHES {
+                    break;
+                }
+            }
+        }
+    } else {
+        for term in query.split_whitespace().filter(|term| !term.is_empty()) {
+            let Ok(regex) = RegexBuilder::new(&regex::escape(term))
+                .case_insensitive(!options.case_sensitive)
+                .unicode(true)
+                .build()
+            else {
+                continue;
+            };
+            for found in regex.find_iter(source) {
+                if !options.whole_word
+                    || (!word_char_before(source, found.start())
+                        && !word_char_after(source, found.end()))
+                {
+                    ranges.push(SourceOffset(found.start())..SourceOffset(found.end()));
+                    if ranges.len() >= MAX_EDITOR_SEARCH_MATCHES {
+                        break;
+                    }
+                }
+            }
             if ranges.len() >= MAX_EDITOR_SEARCH_MATCHES {
                 break;
             }
-        }
-        if ranges.len() >= MAX_EDITOR_SEARCH_MATCHES {
-            break;
         }
     }
     ranges.sort_by_key(|range| (range.start.0, range.end.0));
@@ -93,9 +129,33 @@ pub fn find_matches(source: &str, query: &str) -> Vec<Range<SourceOffset>> {
     merged
 }
 
+fn word_char_before(source: &str, offset: usize) -> bool {
+    source[..offset]
+        .chars()
+        .next_back()
+        .is_some_and(is_search_word_char)
+}
+
+fn word_char_after(source: &str, offset: usize) -> bool {
+    source[offset..]
+        .chars()
+        .next()
+        .is_some_and(is_search_word_char)
+}
+
+fn is_search_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Editor highlighting without explicit options is the plain-text, case-insensitive,
+    /// non-regex path, which is what every test below except the options test exercises.
+    fn find_matches(source: &str, query: &str) -> Vec<Range<SourceOffset>> {
+        find_matches_with_options(source, query, SearchOptions::default())
+    }
 
     #[test]
     fn editor_search_matches_are_case_insensitive_and_utf8_safe() {
@@ -112,5 +172,17 @@ mod tests {
     fn overlapping_terms_merge() {
         let ranges = find_matches("vault", "vault ault");
         assert_eq!(ranges, vec![SourceOffset(0)..SourceOffset(5)]);
+    }
+
+    #[test]
+    fn editor_highlights_honor_case_whole_word_and_regex() {
+        let options = SearchOptions {
+            regex: true,
+            case_sensitive: true,
+            whole_word: true,
+            smart_match: false,
+        };
+        let ranges = find_matches_with_options("Варса варса Варсавия XВарса", "Варса", options);
+        assert_eq!(ranges, vec![SourceOffset(0)..SourceOffset("Варса".len())]);
     }
 }

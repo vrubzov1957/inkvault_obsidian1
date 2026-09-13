@@ -37,13 +37,12 @@ pub struct SearchHit {
     pub title: Option<String>,
     pub snippet: String,
     pub terms: Arc<[String]>,
-    /// Exact indexed-body occurrence used as a jump hint. Global/folder search records the first
-    /// literal body occurrence while keeping one ranked row per file; file scope expands every
-    /// occurrence into its own candidate.
+    /// Exact indexed-body occurrence used as a jump hint. Iteration 41 emits occurrence-granular
+    /// rows for global/folder/file content results while preserving the candidate file rank.
     pub match_range: Option<Range<usize>>,
-    /// One-based occurrence ordinal only when file-scoped search is expanded.
+    /// One-based occurrence ordinal within this file when body occurrences are expanded.
     pub match_index: Option<usize>,
-    /// Number of literal indexed-body occurrences represented by this file result.
+    /// Number of literal indexed-body occurrences found in this file.
     pub match_count: Option<usize>,
     /// Search-index-normalized lexical score. Higher is better.
     pub score: f64,
@@ -92,11 +91,43 @@ pub struct QueryInterpretation {
     pub forced_raw: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchOptions {
+    /// Interpret the user query as a Rust-regex pattern rather than a literal FTS query.
+    pub regex: bool,
+    /// Require exact Unicode scalar case in host-side occurrence verification.
+    pub case_sensitive: bool,
+    /// Require both sides of a match to be outside Unicode word characters.
+    pub whole_word: bool,
+    /// Enable keyboard-layout and conservative typo correction. Ignored while regex is active.
+    pub smart_match: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            smart_match: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchStats {
+    pub candidate_files: usize,
+    pub matched_files: usize,
+    pub occurrences: usize,
+    pub truncated: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchRequest {
     pub generation: QueryGeneration,
     pub user_query: String,
     pub scope: Option<SearchScope>,
+    pub options: SearchOptions,
     pub forced_raw: bool,
     /// Emit detailed index/query cardinality diagnostics for an explicitly diagnostic app run.
     pub diagnostics: bool,
@@ -110,6 +141,7 @@ pub enum SearchWorkerResult {
         interpretation: QueryInterpretation,
         /// Number of committed file rows visible to the reader connection for this query.
         indexed_documents: usize,
+        stats: SearchStats,
     },
     InvalidQuery {
         generation: QueryGeneration,

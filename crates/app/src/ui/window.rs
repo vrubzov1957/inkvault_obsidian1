@@ -31,7 +31,10 @@ use crate::{
     },
     render_telemetry::{self, Counter, Stage},
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
-    spellcheck::{SpellcheckRequest, SpellcheckResult, SpellcheckWorker},
+    spellcheck::{
+        SpellSuggestionRequest, SpellSuggestionResult, SpellcheckRequest, SpellcheckResult,
+        SpellcheckWorker,
+    },
     spotlight::{
         commands::{SpotlightCommandAction, SpotlightCommandMatch},
         frecency,
@@ -84,7 +87,9 @@ use inkvault_core::{
         MarkdownTableRowKind, VisualBlock, distribute_table_column_widths, inline_reveal_spans_at,
         visible_byte_to_source,
     },
-    document::{CoordinateMapper, Document, EditorAdapter, encode_utf8, load_note_file},
+    document::{
+        CoordinateMapper, Document, EditOutcome, EditorAdapter, encode_utf8, load_note_file,
+    },
     external_workspace::{
         DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
         create_unsourced_mirror_entry, discard_external_entry, display_name_from_source,
@@ -139,6 +144,8 @@ const CARET_BLINK: Duration = Duration::from_millis(530);
 // was spent on an unrelated re-projection without ever letting a broken state request frames
 // forever.
 const CARET_REVEAL_PRECISE_FRAMES: u8 = 4;
+const CARET_ENTER_SCROLL_FRAMES: u8 = 8;
+const CARET_ENTER_SCROLL_FRAME: Duration = Duration::from_millis(14);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const LIVE_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const SIDEBAR_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
@@ -444,12 +451,133 @@ fn effective_external_status(
     }
 }
 
+fn rebase_source_ranges_after_edit(
+    ranges: &[Range<SourceOffset>],
+    outcome: &EditOutcome,
+) -> Arc<[Range<SourceOffset>]> {
+    let old_start = outcome.old_range.start.0;
+    let old_end = outcome.old_range.end.0;
+    let new_start = outcome.new_range.start.0;
+    let new_end = outcome.new_range.end.0;
+    let removed = old_end.saturating_sub(old_start);
+    let inserted = new_end.saturating_sub(new_start);
+    let shift = inserted as i64 - removed as i64;
+    let insertion = old_start == old_end;
+    let mut rebased = Vec::with_capacity(ranges.len());
+
+    for range in ranges {
+        let start = range.start.0;
+        let end = range.end.0;
+        if insertion {
+            if old_start < start {
+                let shifted_start = (start as i64 + shift).max(0) as usize;
+                let shifted_end = (end as i64 + shift).max(0) as usize;
+                rebased.push(SourceOffset(shifted_start)..SourceOffset(shifted_end));
+            } else if old_start > end {
+                rebased.push(range.clone());
+            }
+            // Insertion inside or exactly on an underline boundary may change that lexical word;
+            // drop only that range until the bounded system worker publishes the authoritative
+            // replacement. This avoids a provisional underline that covers only the old suffix.
+            continue;
+        }
+        if end <= old_start {
+            rebased.push(range.clone());
+        } else if start >= old_end {
+            let shifted_start = (start as i64 + shift).max(0) as usize;
+            let shifted_end = (end as i64 + shift).max(0) as usize;
+            rebased.push(SourceOffset(shifted_start)..SourceOffset(shifted_end));
+        }
+        // Any range intersecting replacement/deletion bytes is potentially stale and is removed.
+    }
+    Arc::from(rebased)
+}
+
 // GPUI 0.2.2 maps `text_ellipsis()` to its truncating text-overflow path. On macOS
 // that path can leave a font run ending in the middle of a multi-byte UTF-8 codepoint
 // while a container is being resized, which panics inside the platform text system.
 // Dynamic labels therefore use `overflow_hidden()` + `whitespace_nowrap()` while this
 // workspace is pinned to GPUI 0.2.2. This preserves one-line clipping without asking
 // GPUI to rewrite the text/run lengths during live sidebar resizing.
+
+fn normalize_editor_paste_text(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn shaped_single_line_width(
+    window: &mut Window,
+    text: &str,
+    font_family: &str,
+    font_size_px: f32,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let runs = [TextRun {
+        len: text.len(),
+        font: font(font_family.to_owned()),
+        color: Hsla::from(TEXT),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    f32::from(
+        window
+            .text_system()
+            .shape_line(text.to_owned().into(), px(font_size_px), &runs, None)
+            .width,
+    )
+}
+
+/// UTF-8-safe trailing ellipsis for the GPUI 0.2.2 text-overflow workaround above. The caller
+/// supplies the actual pixel budget; binary search keeps shaping bounded even for deep paths.
+fn trailing_ellipsis_to_width(
+    window: &mut Window,
+    value: &str,
+    max_width_px: f32,
+    font_family: &str,
+    font_size_px: f32,
+) -> String {
+    if value.is_empty() || max_width_px <= 0.5 {
+        return String::new();
+    }
+    if shaped_single_line_width(window, value, font_family, font_size_px) <= max_width_px {
+        return value.to_owned();
+    }
+    let ellipsis = "…";
+    if shaped_single_line_width(window, ellipsis, font_family, font_size_px) > max_width_px {
+        return String::new();
+    }
+    let mut boundaries = value
+        .char_indices()
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if boundaries.first().copied() != Some(0) {
+        boundaries.insert(0, 0);
+    }
+    boundaries.push(value.len());
+
+    let mut low = 0usize;
+    let mut high = boundaries.len().saturating_sub(1);
+    let mut best = 0usize;
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let end = boundaries[mid];
+        let candidate = format!("{}…", &value[..end]);
+        if shaped_single_line_width(window, &candidate, font_family, font_size_px) <= max_width_px {
+            best = end;
+            low = mid.saturating_add(1);
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+    format!("{}…", &value[..best])
+}
 
 #[derive(Clone, Debug)]
 struct VaultManagerMenuState {
@@ -1123,6 +1251,7 @@ impl Render for LandingWindow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenameSurface {
     Tree,
+    Flat,
     Header,
 }
 
@@ -1135,6 +1264,8 @@ struct RenameEdit {
     cursor: usize,
     selection_anchor: Option<usize>,
     surface: RenameSurface,
+    /// Header-only Tab intent: commit the normalized rename, then place the caret at source start.
+    focus_editor_after_commit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1154,6 +1285,7 @@ struct PendingGitRenameDecision {
     to: VaultRelativePath,
     new_stem: String,
     checking: bool,
+    focus_editor_after_commit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1167,7 +1299,7 @@ struct GitRenameInFlight {
 #[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Editor,
-    Tree(FileId),
+    Tree(FileId, SidebarFileView),
     SidebarSort(SidebarFileView),
     Document,
 }
@@ -1176,6 +1308,23 @@ enum ContextMenuTarget {
 struct ContextMenuState {
     position: Point<Pixels>,
     target: ContextMenuTarget,
+}
+
+#[derive(Clone, Debug)]
+struct PendingSpellSuggestion {
+    request: SpellSuggestionRequest,
+    anchor: Point<Pixels>,
+}
+
+#[derive(Clone, Debug)]
+struct SpellSuggestionMenu {
+    document_id: DocumentId,
+    revision: Revision,
+    source_range: Range<SourceOffset>,
+    word: String,
+    suggestions: Arc<[String]>,
+    selected_index: usize,
+    anchor: Point<Pixels>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2716,7 +2865,7 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Loose search",
+                            "Smart Match",
                             "Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search.",
                         )
                         .child(Self::control_button(
@@ -3639,6 +3788,7 @@ fn plugin_manifest_color(value: Option<&str>) -> Hsla {
 enum ScrollbarKind {
     Tree,
     Editor,
+    GitHistory,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3802,6 +3952,32 @@ impl EditorTextLayout {
                 ))
             }
         }
+    }
+
+    /// Caret affinity differs from selection geometry at an exact soft-wrap boundary: GPUI's
+    /// `position_for_index` resolves equality to the upstream visual line, while editors normally
+    /// show a collapsed active caret at the downstream start of the continuation line.
+    fn caret_position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
+        let position = self.position_for_index(index)?;
+        let Self::Rich(layout) = self else {
+            return Some(position);
+        };
+        let wrapped = layout.line_layout_for_index(index)?;
+        let is_soft_wrap_boundary = wrapped.wrap_boundaries.iter().any(|boundary| {
+            wrapped
+                .unwrapped_layout
+                .runs
+                .get(boundary.run_ix)
+                .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+                .is_some_and(|glyph| glyph.index == index)
+        });
+        if !is_soft_wrap_boundary {
+            return Some(position);
+        }
+        Some(Point::new(
+            layout.bounds().origin.x,
+            position.y + layout.line_height(),
+        ))
     }
 
     fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
@@ -4391,49 +4567,18 @@ impl Render for ControlTooltip {
     }
 }
 
-struct FileRowTooltip {
-    headline: SharedString,
-    details: Vec<SharedString>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileTooltipPlacement {
+    Sidebar,
+    Breadcrumb,
 }
 
-impl Render for FileRowTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tooltip = div()
-            // GPUI anchors tooltips near the pointer. A small positive offset keeps the card from
-            // covering the filename/breadcrumb that caused it to appear.
-            .ml_2()
-            .mt_2()
-            .max_w(rems(26.0))
-            .px_3()
-            .py_2()
-            .rounded_sm()
-            .bg(BG_TAB)
-            .border_1()
-            .border_color(BORDER)
-            .shadow_sm()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap_1()
-            .text_size(px(11.0))
-            .text_color(TEXT_CHROME)
-            .child(
-                div()
-                    .max_w(rems(24.0))
-                    .whitespace_normal()
-                    .child(self.headline.clone()),
-            );
-        for detail in self.details.iter().cloned() {
-            tooltip = tooltip.child(
-                div()
-                    .max_w(rems(24.0))
-                    .whitespace_normal()
-                    .text_color(TEXT_MUTED)
-                    .child(detail),
-            );
-        }
-        tooltip
-    }
+struct FileTooltipOverlay {
+    key: String,
+    headline: SharedString,
+    details: Vec<SharedString>,
+    anchor: Point<Pixels>,
+    placement: FileTooltipPlacement,
 }
 
 struct TtsRenderQueueTooltip {
@@ -4505,6 +4650,8 @@ pub struct WorkspaceWindow {
     spellcheck_revision: Option<Revision>,
     spellcheck_ranges: Arc<[Range<SourceOffset>]>,
     spellcheck_last_error: Option<String>,
+    spell_suggestion_pending: Option<PendingSpellSuggestion>,
+    spell_suggestion_menu: Option<SpellSuggestionMenu>,
     save_worker: SaveWorker,
     git_worker: GitWorker,
     git: GitUiState,
@@ -4573,6 +4720,9 @@ pub struct WorkspaceWindow {
     editor_list_reveal_spans: Vec<Range<SourceOffset>>,
     vertical_caret_column: Option<usize>,
     vertical_caret_x: Option<f32>,
+    /// Cancels the narrow far-offscreen Enter viewport animation when manual navigation takes
+    /// ownership before its bounded coarse-to-precise pass completes.
+    caret_reveal_generation: u64,
     editor_block_layouts: Rc<RefCell<Vec<EditorBlockLayout>>>,
     editor_pointer_rows: Rc<RefCell<Vec<EditorPointerRowLayout>>>,
     /// Logical list offset at the moment `editor_pointer_rows` was captured. The rows are read one
@@ -4599,6 +4749,9 @@ pub struct WorkspaceWindow {
     git_rename_in_flight: Option<GitRenameInFlight>,
     mouse_selection_anchor: Option<SourceOffset>,
     context_menu: Option<ContextMenuState>,
+    file_tooltip_generation: u64,
+    file_tooltip_pending_key: Option<String>,
+    file_tooltip_overlay: Option<FileTooltipOverlay>,
     vault_switcher_open: bool,
     vault_switcher_query: String,
     vault_switcher_input_selection_utf16: Range<usize>,
@@ -4775,6 +4928,8 @@ impl WorkspaceWindow {
             spellcheck_revision: None,
             spellcheck_ranges: Arc::from([]),
             spellcheck_last_error: None,
+            spell_suggestion_pending: None,
+            spell_suggestion_menu: None,
             save_worker: SaveWorker::spawn(64),
             git_worker,
             git,
@@ -4845,6 +5000,7 @@ impl WorkspaceWindow {
             editor_list_reveal_spans: Vec::new(),
             vertical_caret_column: None,
             vertical_caret_x: None,
+            caret_reveal_generation: 0,
             editor_block_layouts: Rc::new(RefCell::new(Vec::new())),
             editor_pointer_rows: Rc::new(RefCell::new(Vec::new())),
             editor_pointer_rows_offset: Rc::new(RefCell::new(None)),
@@ -4863,6 +5019,9 @@ impl WorkspaceWindow {
             git_rename_in_flight: None,
             mouse_selection_anchor: None,
             context_menu: None,
+            file_tooltip_generation: 0,
+            file_tooltip_pending_key: None,
+            file_tooltip_overlay: None,
             vault_switcher_open: false,
             vault_switcher_query: String::new(),
             vault_switcher_input_selection_utf16: 0..0,
@@ -4982,6 +5141,9 @@ impl WorkspaceWindow {
         }
         while let Ok(result) = self.spellcheck_worker.results.try_recv() {
             changed |= self.apply_spellcheck_result(result);
+        }
+        while let Ok(result) = self.spellcheck_worker.suggestion_results.try_recv() {
+            changed |= self.apply_spell_suggestion_result(result);
         }
         while let Ok(result) = self.find_worker.results.try_recv() {
             changed |= self.apply_find_result(result);
@@ -5348,6 +5510,14 @@ impl WorkspaceWindow {
     fn close_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
         self.read_aloud.stop();
         self.read_aloud_worker.stop();
+        self.read_aloud_panel_open = false;
+        self.read_aloud_settings_open = false;
+        cx.notify();
+    }
+
+    fn minimize_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
+        // Minimize owns presentation only. Playback/render jobs, generation, buffer and provider
+        // state keep running so the Activity Rail opener can restore the exact live session.
         self.read_aloud_panel_open = false;
         self.read_aloud_settings_open = false;
         cx.notify();
@@ -5943,11 +6113,20 @@ impl WorkspaceWindow {
     }
 
     fn move_read_aloud(&mut self, delta: isize, paragraph: bool, cx: &mut Context<Self>) {
-        self.read_aloud_worker.stop();
-        let next = if paragraph {
-            self.read_aloud.move_paragraph(delta)
+        let next = if !paragraph && delta == 1 {
+            let next = self.read_aloud.move_next_preserving_buffer();
+            if next.is_some() {
+                self.read_aloud_worker
+                    .skip_to(self.read_aloud.generation, self.read_aloud.index);
+            }
+            next
         } else {
-            self.read_aloud.move_sentence(delta)
+            self.read_aloud_worker.stop();
+            if paragraph {
+                self.read_aloud.move_paragraph(delta)
+            } else {
+                self.read_aloud.move_sentence(delta)
+            }
         };
         if let Some((generation, _)) = next {
             self.queue_read_aloud_window(generation);
@@ -6344,8 +6523,8 @@ impl WorkspaceWindow {
             result
         });
         match result {
-            Some(Ok(Some(_))) => {
-                self.platform_edit_applied(document_id, cx);
+            Some(Ok(Some(outcome))) => {
+                self.platform_edit_applied(document_id, &outcome, cx);
                 self.reset_minimap_for_navigation();
                 let label = if summary.is_empty() {
                     "Plugin transform applied".to_owned()
@@ -6366,58 +6545,15 @@ impl WorkspaceWindow {
     fn apply_event(&mut self, event: AppEvent) {
         match event {
             AppEvent::VaultReconciled { tree, deltas } => {
-                let (tree, deltas) = if let Some(expected) = self.expected_self_rename.as_ref()
-                    && watcher_echo_matches_known_rename(&deltas, &expected.from, &expected.to)
-                {
-                    reconcile_snapshot_after_known_rename(
-                        &self.vault.tree,
-                        tree,
-                        &expected.from,
-                        &expected.to,
-                    )
-                } else if let Some(expected) = self.expected_self_rename.as_ref()
-                    && expected.allow_reverse
-                    && watcher_echo_matches_known_rename(&deltas, &expected.to, &expected.from)
-                {
-                    // `git mv` is rolled back when its follow-up commit fails. Normalize the
-                    // rollback watcher echo too, otherwise a transient new-path snapshot can put
-                    // an already-open document into Missing state before the rollback settles.
-                    reconcile_snapshot_after_known_rename(
-                        &self.vault.tree,
-                        tree,
-                        &expected.to,
-                        &expected.from,
-                    )
-                } else {
-                    (tree, deltas)
-                };
-                self.handle_external_deltas(&deltas);
-                self.reindex_vault_deltas(&deltas);
-                // Reconcile scanners may allocate a fresh FileId for a renamed path. Bridge the
-                // explicit rename delta before replacing the snapshot so active tabs/documents do
-                // not retain an id that no longer exists in the tree.
-                for delta in &deltas {
-                    if let VaultDelta::Renamed {
-                        file_id: Some(previous),
-                        to,
-                        ..
-                    } = delta
-                        && let Some(current) = tree.by_path(to)
-                    {
-                        self.vault.remap_file_identity(*previous, current.id);
-                    }
-                }
-                self.vault.replace_tree(tree);
-                self.reconcile_manual_created_paths(&deltas);
-                self.refresh_external_quick_open_items();
-                match self.search.mode {
-                    SearchMode::Spotlight => self.refresh_spotlight_fast(),
-                    SearchMode::Global => self.refresh_global_search_fast(),
-                    SearchMode::None => {}
-                }
-                self.mark_session_dirty();
-                self.schedule_git_status_refresh();
-                self.index_health_due = Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY);
+                self.apply_reconciled_vault(tree, deltas, &[], false);
+            }
+            AppEvent::VaultWatcherReconciled {
+                tree,
+                deltas,
+                hinted_paths,
+                revalidate_loaded,
+            } => {
+                self.apply_reconciled_vault(tree, deltas, &hinted_paths, revalidate_loaded);
             }
             AppEvent::NoteLoaded {
                 file_id,
@@ -6541,17 +6677,28 @@ impl WorkspaceWindow {
                 decoded,
                 fingerprint,
             } => {
-                if let Some(document) = self.vault.documents.get_mut(&document_id) {
-                    if document.disk.base_fingerprint == Some(fingerprint) {
-                        return;
-                    }
-                    let dirty = matches!(
-                        document.disk.save_state,
-                        SaveState::Dirty { .. }
-                            | SaveState::Saving { .. }
-                            | SaveState::Conflict { .. }
-                    );
-                    if dirty {
+                let unchanged = self
+                    .vault
+                    .documents
+                    .get(&document_id)
+                    .is_some_and(|document| document.disk.base_fingerprint == Some(fingerprint));
+                if unchanged {
+                    return;
+                }
+                let dirty = self
+                    .vault
+                    .documents
+                    .get(&document_id)
+                    .is_some_and(|document| {
+                        matches!(
+                            document.disk.save_state,
+                            SaveState::Dirty { .. }
+                                | SaveState::Saving { .. }
+                                | SaveState::Conflict { .. }
+                        )
+                    });
+                if dirty {
+                    if let Some(document) = self.vault.documents.get_mut(&document_id) {
                         document.disk.save_state = SaveState::Conflict {
                             local_revision: document.editor.revision(),
                             observed_disk: ConflictObservation {
@@ -6560,10 +6707,9 @@ impl WorkspaceWindow {
                                 message: "File changed outside InkVault".into(),
                             },
                         };
-                    } else {
-                        document.reload_from_decoded(decoded, fingerprint);
-                        self.editor.invalidate_projection();
                     }
+                } else if self.vault.documents.contains_key(&document_id) {
+                    self.reload_document_preserving_view(document_id, decoded, fingerprint);
                 }
             }
             AppEvent::DiskReloaded {
@@ -6571,11 +6717,8 @@ impl WorkspaceWindow {
                 decoded,
                 fingerprint,
             } => {
-                if let Some(document) = self.vault.documents.get_mut(&document_id) {
-                    document.reload_from_decoded(decoded, fingerprint);
-                    self.editor.dirty_since.remove(&document_id);
-                    self.editor.save_in_flight.remove(&document_id);
-                    self.editor.invalidate_projection();
+                if self.vault.documents.contains_key(&document_id) {
+                    self.reload_document_preserving_view(document_id, decoded, fingerprint);
                     self.app.status_message = Some("Reloaded disk version".into());
                 }
                 self.close_pending_tabs_for_document(document_id);
@@ -6767,6 +6910,173 @@ impl WorkspaceWindow {
         }
     }
 
+    fn apply_reconciled_vault(
+        &mut self,
+        tree: VaultTreeSnapshot,
+        deltas: Vec<VaultDelta>,
+        hinted_paths: &[VaultRelativePath],
+        revalidate_loaded: bool,
+    ) {
+        let (tree, deltas) = if let Some(expected) = self.expected_self_rename.as_ref()
+            && watcher_echo_matches_known_rename(&deltas, &expected.from, &expected.to)
+        {
+            reconcile_snapshot_after_known_rename(
+                &self.vault.tree,
+                tree,
+                &expected.from,
+                &expected.to,
+            )
+        } else if let Some(expected) = self.expected_self_rename.as_ref()
+            && expected.allow_reverse
+            && watcher_echo_matches_known_rename(&deltas, &expected.to, &expected.from)
+        {
+            // `git mv` is rolled back when its follow-up commit fails. Normalize the rollback
+            // watcher echo too, otherwise a transient new-path snapshot can put an already-open
+            // document into Missing state before the rollback settles.
+            reconcile_snapshot_after_known_rename(
+                &self.vault.tree,
+                tree,
+                &expected.to,
+                &expected.from,
+            )
+        } else {
+            (tree, deltas)
+        };
+
+        self.handle_external_deltas(&deltas);
+        self.revalidate_loaded_documents_from_hints(hinted_paths, revalidate_loaded, &deltas);
+        self.reindex_vault_deltas(&deltas, hinted_paths, revalidate_loaded);
+        // Reconcile scanners may allocate a fresh FileId for a renamed path. Bridge the explicit
+        // rename delta before replacing the snapshot so active tabs/documents do not retain an id
+        // that no longer exists in the tree.
+        for delta in &deltas {
+            if let VaultDelta::Renamed {
+                file_id: Some(previous),
+                to,
+                ..
+            } = delta
+                && let Some(current) = tree.by_path(to)
+            {
+                self.vault.remap_file_identity(*previous, current.id);
+            }
+        }
+        self.vault.replace_tree(tree);
+        self.reconcile_manual_created_paths(&deltas);
+        self.refresh_external_quick_open_items();
+        match self.search.mode {
+            SearchMode::Spotlight => self.refresh_spotlight_fast(),
+            SearchMode::Global => self.refresh_global_search_fast(),
+            SearchMode::None => {}
+        }
+        self.mark_session_dirty();
+        self.schedule_git_status_refresh();
+        self.index_health_due = Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY);
+    }
+
+    fn request_external_observation(
+        &self,
+        document_id: DocumentId,
+        relative_path: VaultRelativePath,
+    ) {
+        let path = self.vault.root.resolve(&relative_path);
+        let tx = self.events_tx.clone();
+        thread::spawn(move || {
+            if let Ok(loaded) = load_note_file(&path) {
+                let _ = tx.send_blocking(AppEvent::ExternalObserved {
+                    document_id,
+                    decoded: loaded.decoded,
+                    fingerprint: loaded.fingerprint,
+                });
+            }
+        });
+    }
+
+    fn reload_document_preserving_view(
+        &mut self,
+        document_id: DocumentId,
+        decoded: inkvault_core::document::DecodedText,
+        fingerprint: ContentFingerprint,
+    ) {
+        let active = self.vault.active_document == Some(document_id);
+        let top_source_line = active.then(|| self.current_editor_top_source_line(document_id));
+        let (cursor, selection) = self
+            .vault
+            .documents
+            .get(&document_id)
+            .map(|document| (document.editor.cursor_offset(), document.editor.selection()))
+            .unwrap_or((SourceOffset(0), None));
+        let source = decoded.text.as_str();
+        let safe_cursor = SourceOffset(clamp_char_boundary(source, cursor.0.min(source.len())));
+        let safe_selection = selection.map(|(start, end)| {
+            (
+                SourceOffset(clamp_char_boundary(source, start.0.min(source.len()))),
+                SourceOffset(clamp_char_boundary(source, end.0.min(source.len()))),
+            )
+        });
+        if let Some(document) = self.vault.documents.get_mut(&document_id) {
+            document.reload_from_decoded(decoded, fingerprint);
+            if let Some((start, end)) = safe_selection {
+                let _ = document.editor.select(start, end);
+            } else {
+                let _ = document.editor.set_cursor(safe_cursor, false);
+            }
+        }
+        self.editor.dirty_since.remove(&document_id);
+        self.editor.save_in_flight.remove(&document_id);
+        if self.spellcheck_document == Some(document_id) {
+            self.spellcheck_document = None;
+            self.spellcheck_revision = None;
+            self.spellcheck_requested = None;
+            self.spellcheck_ranges = Arc::from([]);
+        }
+        if active {
+            self.editor.pending_scroll_source_line = top_source_line;
+            self.editor.pending_scroll_line = None;
+            self.editor_list_document = None;
+            self.mouse_selection_anchor = None;
+            self.ime_document = None;
+            self.ime_marked_range = None;
+            self.editor.invalidate_projection();
+            self.reset_minimap_for_navigation();
+        }
+    }
+
+    fn revalidate_loaded_documents_from_hints(
+        &self,
+        hinted_paths: &[VaultRelativePath],
+        revalidate_loaded: bool,
+        deltas: &[VaultDelta],
+    ) {
+        if !revalidate_loaded && hinted_paths.is_empty() {
+            return;
+        }
+        let hinted = hinted_paths.iter().cloned().collect::<HashSet<_>>();
+        let mut handled = HashSet::new();
+        for delta in deltas {
+            match delta {
+                VaultDelta::Changed(observation) | VaultDelta::Created(observation) => {
+                    handled.insert(observation.path.clone());
+                }
+                VaultDelta::Deleted { path, .. } => {
+                    handled.insert(path.clone());
+                }
+                VaultDelta::Renamed { from, to, .. } => {
+                    handled.insert(from.clone());
+                    handled.insert(to.clone());
+                }
+                VaultDelta::UnsupportedChanged => {}
+            }
+        }
+        for (document_id, document) in &self.vault.documents {
+            if handled.contains(&document.relative_path) {
+                continue;
+            }
+            if revalidate_loaded || hinted.contains(&document.relative_path) {
+                self.request_external_observation(*document_id, document.relative_path.clone());
+            }
+        }
+    }
+
     fn handle_external_deltas(&mut self, deltas: &[VaultDelta]) {
         for delta in deltas {
             match delta {
@@ -6775,17 +7085,7 @@ impl WorkspaceWindow {
                         (doc.relative_path == observation.path).then_some(*id)
                     });
                     if let Some(document_id) = document_id {
-                        let path = self.vault.root.resolve(&observation.path);
-                        let tx = self.events_tx.clone();
-                        thread::spawn(move || {
-                            if let Ok(loaded) = load_note_file(&path) {
-                                let _ = tx.send_blocking(AppEvent::ExternalObserved {
-                                    document_id,
-                                    decoded: loaded.decoded,
-                                    fingerprint: loaded.fingerprint,
-                                });
-                            }
-                        });
+                        self.request_external_observation(document_id, observation.path.clone());
                     }
                 }
                 VaultDelta::Deleted { path, .. } => {
@@ -6872,31 +7172,54 @@ impl WorkspaceWindow {
         }
     }
 
-    fn reindex_vault_deltas(&mut self, deltas: &[VaultDelta]) {
-        let mut deletes = Vec::new();
-        let mut upserts = Vec::new();
+    fn reindex_vault_deltas(
+        &mut self,
+        deltas: &[VaultDelta],
+        hinted_paths: &[VaultRelativePath],
+        revalidate_loaded: bool,
+    ) {
+        let mut deletes = HashSet::new();
+        let mut upserts = HashSet::new();
         for delta in deltas {
             match delta {
                 VaultDelta::Created(observation) | VaultDelta::Changed(observation) => {
                     if is_markdown_path(&observation.path) {
-                        upserts.push(observation.path.clone());
+                        upserts.insert(observation.path.clone());
                     }
                 }
                 VaultDelta::Renamed { from, to, .. } => {
                     if is_markdown_path(from) {
-                        deletes.push(from.clone());
+                        deletes.insert(from.clone());
                     }
                     if is_markdown_path(to) {
-                        upserts.push(to.clone());
+                        upserts.insert(to.clone());
                     }
                 }
                 VaultDelta::Deleted { path, .. } => {
                     if is_markdown_path(path) {
-                        deletes.push(path.clone());
+                        deletes.insert(path.clone());
                     }
                 }
                 VaultDelta::UnsupportedChanged => {}
             }
+        }
+        // Watcher paths are durable content hints, not merely metadata hints. Reindex Markdown
+        // paths even when the snapshot diff is empty (for example a same-size write whose mtime
+        // stayed within a coarse filesystem timestamp bucket).
+        for path in hinted_paths {
+            if is_markdown_path(path) {
+                upserts.insert(path.clone());
+            }
+        }
+        if revalidate_loaded {
+            for document in self.vault.documents.values() {
+                if is_markdown_path(&document.relative_path) {
+                    upserts.insert(document.relative_path.clone());
+                }
+            }
+        }
+        for path in &deletes {
+            upserts.remove(path);
         }
         if deletes.is_empty() && upserts.is_empty() {
             return;
@@ -7699,6 +8022,7 @@ impl WorkspaceWindow {
     fn open_tree_context_menu(
         &mut self,
         file_id: FileId,
+        view: SidebarFileView,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
@@ -7707,7 +8031,7 @@ impl WorkspaceWindow {
             return;
         }
         self.vault.selected_node = Some(file_id);
-        self.open_context_menu(ContextMenuTarget::Tree(file_id), position);
+        self.open_context_menu(ContextMenuTarget::Tree(file_id, view), position);
         cx.notify();
     }
 
@@ -7851,6 +8175,11 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        if self.spell_suggestion_menu.is_some() && self.handle_spell_suggestion_key(event, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.pending_git_rename.is_some() {
             if event.keystroke.key == "escape" {
                 self.pending_git_rename = None;
@@ -7944,6 +8273,41 @@ impl WorkspaceWindow {
             return;
         }
 
+        if key == "enter"
+            && event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && self.request_spell_suggestions(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+
+        // A selected Markdown span followed by Shift+8 uses the existing italic wrapper instead
+        // of inserting a stray asterisk. Code/plain-text documents intentionally keep ordinary
+        // text-input semantics.
+        if event.keystroke.modifiers.shift
+            && !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && (key == "*" || event.keystroke.key_char.as_deref() == Some("*"))
+        {
+            let can_wrap = self
+                .vault
+                .documents
+                .get(&document_id)
+                .is_some_and(|document| {
+                    self.document_language_for_path(&document.relative_path)
+                        .is_markdown()
+                        && document.editor.selection().is_some_and(|(a, b)| a != b)
+                });
+            if can_wrap {
+                self.apply_markdown_wrap("*", cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if matches!(
             key,
             "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down"
@@ -7985,31 +8349,22 @@ impl WorkspaceWindow {
         }
 
         let preferred_vertical = self.vertical_caret_column;
-        let (edited, moved, vertical_column) = {
+        let far_offscreen_enter = key == "enter" && self.active_caret_is_far_offscreen();
+        let (edit_outcome, moved, vertical_column) = {
             let Some(document) = self.vault.documents.get_mut(&document_id) else {
                 return;
             };
             let mut moved = false;
             let mut vertical_column = None;
-            let edited = match key {
-                "backspace" => document.editor.backspace().ok().flatten().is_some(),
-                "delete" => document.editor.delete_forward().ok().flatten().is_some(),
-                "enter" => document.editor.insert_markdown_newline().is_ok(),
+            let outcome = match key {
+                "backspace" => document.editor.backspace().ok().flatten(),
+                "delete" => document.editor.delete_forward().ok().flatten(),
+                "enter" => document.editor.insert_markdown_newline().ok(),
                 "tab" => {
                     if event.keystroke.modifiers.shift {
-                        document
-                            .editor
-                            .unindent_selection_or_line()
-                            .ok()
-                            .flatten()
-                            .is_some()
+                        document.editor.unindent_selection_or_line().ok().flatten()
                     } else {
-                        document
-                            .editor
-                            .indent_selection_or_insert()
-                            .ok()
-                            .flatten()
-                            .is_some()
+                        document.editor.indent_selection_or_insert().ok().flatten()
                     }
                 }
                 "left" => {
@@ -8021,7 +8376,7 @@ impl WorkspaceWindow {
                     {
                         moved = document.editor.cursor_offset() != before;
                     }
-                    false
+                    None
                 }
                 "right" => {
                     let before = document.editor.cursor_offset();
@@ -8032,7 +8387,7 @@ impl WorkspaceWindow {
                     {
                         moved = document.editor.cursor_offset() != before;
                     }
-                    false
+                    None
                 }
                 "up" | "down" => {
                     let before = document.editor.cursor_offset();
@@ -8044,20 +8399,24 @@ impl WorkspaceWindow {
                         vertical_column = Some(column);
                         moved = document.editor.cursor_offset() != before;
                     }
-                    false
+                    None
                 }
                 _ => {
                     // Printable text is delivered by GPUI's platform `InputHandler` after this
                     // key event propagates. Keeping a second key_char insertion path here would
                     // duplicate input and bypass UTF-16/IME composition semantics.
-                    false
+                    None
                 }
             };
-            if edited {
+            if outcome.is_some() {
                 document.mark_edited();
             }
-            (edited, moved, vertical_column)
+            (outcome, moved, vertical_column)
         };
+        let edited = edit_outcome.is_some();
+        if let Some(outcome) = edit_outcome.as_ref() {
+            self.rebase_spellcheck_cache_after_edit(document_id, outcome);
+        }
 
         self.vertical_caret_column = if matches!(key, "up" | "down") {
             vertical_column.or(preferred_vertical)
@@ -8079,10 +8438,15 @@ impl WorkspaceWindow {
             }
             self.sync_reveal_to_active_cursor();
             if edited && key == "enter" {
-                // `insert_markdown_newline` can add a visual-list item. Reveal only after the
-                // next projection/list sync; querying the old ListState here leaves a new tail
-                // caret below the viewport.
-                self.queue_active_caret_reveal_after_layout();
+                // A caret that was deliberately scrolled far outside the viewport gets the one
+                // animated edit-driven reveal allowed by ADR-0032. The insertion itself already
+                // happened above; this changes only viewport response. Near/visible carets keep
+                // the existing immediate bounded reveal semantics.
+                if far_offscreen_enter {
+                    self.animate_far_offscreen_enter_to_caret(cx);
+                } else {
+                    self.queue_active_caret_reveal_after_layout();
+                }
             } else if moved {
                 self.ensure_active_caret_visible();
             }
@@ -8121,7 +8485,31 @@ impl WorkspaceWindow {
         self.ime_marked_range = None;
     }
 
-    fn platform_edit_applied(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
+    fn rebase_spellcheck_cache_after_edit(
+        &mut self,
+        document_id: DocumentId,
+        outcome: &EditOutcome,
+    ) {
+        if self.spellcheck_document != Some(document_id) {
+            return;
+        }
+        let Some(previous_revision) = self.spellcheck_revision else {
+            return;
+        };
+        if previous_revision.0.saturating_add(1) != outcome.revision.0 {
+            return;
+        }
+        self.spellcheck_ranges = rebase_source_ranges_after_edit(&self.spellcheck_ranges, outcome);
+        self.spellcheck_revision = Some(outcome.revision);
+    }
+
+    fn platform_edit_applied(
+        &mut self,
+        document_id: DocumentId,
+        outcome: &EditOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        self.rebase_spellcheck_cache_after_edit(document_id, outcome);
         self.vertical_caret_column = None;
         self.vertical_caret_x = None;
         self.editor.dirty_since.insert(document_id, Instant::now());
@@ -8177,11 +8565,99 @@ impl WorkspaceWindow {
     }
 
     fn cancel_pending_caret_reveal(&mut self) {
+        self.caret_reveal_generation = self.caret_reveal_generation.wrapping_add(1).max(1);
         self.editor.pending_caret_reveal_source_line = None;
         self.editor.pending_caret_reveal_document = None;
         self.editor.pending_caret_reveal_revision = None;
         self.editor.pending_caret_reveal_cursor = None;
         self.editor.pending_caret_reveal_precise = 0;
+    }
+
+    fn active_caret_is_far_offscreen(&self) -> bool {
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        let source = document.editor.source();
+        let cursor = document.editor.cursor_offset().0.min(source.len());
+        let line = source[..cursor]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        let Some(map) = self.editor.current_projection() else {
+            return false;
+        };
+        let Some(target_item) = map.block_index_for_source_line(line) else {
+            return false;
+        };
+        let rows = self.editor_pointer_rows.borrow();
+        let visible = rows
+            .iter()
+            .map(|row| row.block_index)
+            .collect::<HashSet<_>>();
+        if visible.contains(&target_item) {
+            return false;
+        }
+        let visible_min = visible
+            .iter()
+            .min()
+            .copied()
+            .unwrap_or_else(|| self.editor_list.logical_scroll_top().item_ix);
+        let visible_max = visible.iter().max().copied().unwrap_or(visible_min);
+        let visible_span = visible_max
+            .saturating_sub(visible_min)
+            .saturating_add(1)
+            .max(1);
+        target_item.saturating_add(visible_span) < visible_min
+            || target_item > visible_max.saturating_add(visible_span)
+    }
+
+    fn animate_far_offscreen_enter_to_caret(&mut self, cx: &mut Context<Self>) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        let cursor = document.editor.cursor_offset().0.min(source.len());
+        let target_line = source[..cursor]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        let start_line = self.current_editor_top_source_line(document_id);
+        self.caret_reveal_generation = self.caret_reveal_generation.wrapping_add(1).max(1);
+        let generation = self.caret_reveal_generation;
+        cx.spawn(async move |this, cx| {
+            for step in 1..=CARET_ENTER_SCROLL_FRAMES {
+                Timer::after(CARET_ENTER_SCROLL_FRAME).await;
+                let _ = this.update(cx, move |workspace, cx| {
+                    if workspace.caret_reveal_generation != generation
+                        || workspace.vault.active_document != Some(document_id)
+                    {
+                        return;
+                    }
+                    let t = f32::from(step) / f32::from(CARET_ENTER_SCROLL_FRAMES);
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    let source_line = if target_line >= start_line {
+                        start_line.saturating_add(
+                            ((target_line - start_line) as f32 * eased).round() as usize,
+                        )
+                    } else {
+                        start_line.saturating_sub(
+                            ((start_line - target_line) as f32 * eased).round() as usize,
+                        )
+                    };
+                    workspace.scroll_editor_to_source_line(source_line, cx);
+                    if step == CARET_ENTER_SCROLL_FRAMES {
+                        workspace.queue_active_caret_reveal_after_layout();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// Keep keyboard-driven caret navigation inside the editor viewport. The paint-ready
@@ -8240,7 +8716,7 @@ impl WorkspaceWindow {
                     current.visible_offset,
                     current.layout.len(),
                 );
-                let position = current.layout.position_for_index(local)?;
+                let position = current.layout.caret_position_for_index(local)?;
                 let line_height = f32::from(current.layout.line_height()).max(1.0);
                 Some(caret_visibility_scroll_delta(
                     f32::from(position.y),
@@ -8324,7 +8800,7 @@ impl WorkspaceWindow {
         // back to raw source columns (which include the hidden Markdown marker bytes).
         let local =
             editor_body_layout_local_byte(visible, current.visible_offset, current.layout.len());
-        let position = current.layout.position_for_index(local)?;
+        let position = current.layout.caret_position_for_index(local)?;
         let preferred_x = self.vertical_caret_x.unwrap_or(f32::from(position.x));
         let line_height = f32::from(current.layout.line_height()).max(1.0);
         let target_y = f32::from(position.y)
@@ -8388,7 +8864,11 @@ impl WorkspaceWindow {
             self.show_notice("Select a file or folder to rename");
             return;
         };
-        self.begin_rename_on(file_id, RenameSurface::Tree);
+        let surface = match self.sidebar_panel_mode {
+            SidebarPanelMode::FlatFiles => RenameSurface::Flat,
+            SidebarPanelMode::Tree | SidebarPanelMode::GitChanges => RenameSurface::Tree,
+        };
+        self.begin_rename_on(file_id, surface);
     }
 
     fn begin_rename_on(&mut self, file_id: FileId, surface: RenameSurface) {
@@ -8427,6 +8907,7 @@ impl WorkspaceWindow {
             selection_anchor: None,
             value,
             surface,
+            focus_editor_after_commit: false,
         });
         self.reset_caret_blink();
     }
@@ -8464,6 +8945,15 @@ impl WorkspaceWindow {
             "enter" => {
                 self.commit_rename();
                 return;
+            }
+            "tab" => {
+                if let Some(edit) = self.rename_edit.as_mut()
+                    && edit.surface == RenameSurface::Header
+                {
+                    edit.focus_editor_after_commit = true;
+                    self.commit_rename();
+                    return;
+                }
             }
             "left" => {
                 if let Some(edit) = self.rename_edit.as_mut() {
@@ -8628,14 +9118,47 @@ impl WorkspaceWindow {
         format!("{base} renamed")
     }
 
+    fn focus_active_editor_start_after_rename(&mut self) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        if self.editor_is_historical_preview() {
+            return;
+        }
+        if let Some(document) = self.vault.documents.get_mut(&document_id) {
+            let _ = document.editor.set_cursor(SourceOffset(0), false);
+        }
+        self.ime_document = None;
+        self.ime_marked_range = None;
+        self.mouse_selection_anchor = None;
+        self.vertical_caret_column = None;
+        self.vertical_caret_x = None;
+        self.editor.reveal_line = 0;
+        self.editor.pending_scroll_source_line = Some(0);
+        self.editor.pending_scroll_line = None;
+        self.editor.invalidate_projection();
+        self.reset_caret_blink();
+    }
+
     fn commit_rename(&mut self) -> bool {
         let Some(file_id) = self.rename_edit.as_ref().map(|edit| edit.file_id) else {
             return true;
         };
+        // Filesystem identity is normalized at the single commit authority, not only in UI paste.
+        // This makes equality, duplicate/Git preflight and the final rename all observe the same
+        // Unicode-trimmed stem for Header, Tree and Flat surfaces.
+        if let Some(edit) = self.rename_edit.as_mut() {
+            let normalized = normalize_rename_stem(&edit.value);
+            if normalized != edit.value {
+                edit.value = normalized;
+                edit.cursor = edit.value.len();
+                edit.selection_anchor = None;
+            }
+        }
         if self
             .rename_edit
             .as_ref()
-            .is_some_and(|edit| edit.value.trim().is_empty())
+            .is_some_and(|edit| edit.value.is_empty())
         {
             let fallback = self.default_rename_stem(file_id);
             if let Some(edit) = self.rename_edit.as_mut() {
@@ -8648,7 +9171,11 @@ impl WorkspaceWindow {
             return true;
         };
         if edit.value == edit.original_value {
+            let focus_editor = edit.focus_editor_after_commit;
             self.rename_edit = None;
+            if focus_editor {
+                self.focus_active_editor_start_after_rename();
+            }
             return true;
         }
         if let Err(error) = validate_rename_stem(&edit.value) {
@@ -8692,6 +9219,7 @@ impl WorkspaceWindow {
                 to,
                 new_stem: edit.value,
                 checking: true,
+                focus_editor_after_commit: edit.focus_editor_after_commit,
             });
             self.app.status_message = Some("Checking Git history before rename…".into());
             self.show_notice("Checking Git history before rename…");
@@ -8699,10 +9227,14 @@ impl WorkspaceWindow {
         }
 
         let edit = self.rename_edit.take().expect("rename edit checked above");
+        let focus_editor = edit.focus_editor_after_commit;
         self.begin_file_operation(FileOperationKind::Rename {
             from: edit.relative_path,
             new_stem: edit.value,
         });
+        if focus_editor {
+            self.focus_active_editor_start_after_rename();
+        }
         true
     }
 
@@ -9796,12 +10328,10 @@ impl WorkspaceWindow {
         }
     }
 
-    fn toggle_loose_search(&mut self) {
-        self.search.loose_search = !self.search.loose_search;
-        self.app.settings.loose_search = self.search.loose_search;
-        self.persist_app_settings();
+    fn search_options_changed(&mut self) {
         self.invalidate_search_dispatch();
         self.search.selected = 0;
+        self.search.stats = Default::default();
         self.search.changed_at = Some(Instant::now());
         match self.search.mode {
             SearchMode::Spotlight => {
@@ -9814,6 +10344,28 @@ impl WorkspaceWindow {
             }
             SearchMode::None => {}
         }
+    }
+
+    fn toggle_loose_search(&mut self) {
+        self.search.loose_search = !self.search.loose_search;
+        self.app.settings.loose_search = self.search.loose_search;
+        self.persist_app_settings();
+        self.search_options_changed();
+    }
+
+    fn toggle_regex_search(&mut self) {
+        self.search.regex_search = !self.search.regex_search;
+        self.search_options_changed();
+    }
+
+    fn toggle_search_case(&mut self) {
+        self.search.case_sensitive = !self.search.case_sensitive;
+        self.search_options_changed();
+    }
+
+    fn toggle_search_whole_word(&mut self) {
+        self.search.whole_word = !self.search.whole_word;
+        self.search_options_changed();
     }
 
     fn external_display_name_for_path(&self, path: &VaultRelativePath) -> Option<&str> {
@@ -10002,6 +10554,10 @@ impl WorkspaceWindow {
         );
 
         self.search.spotlight_navigation_layout = None;
+        if self.search.regex_search {
+            self.search.spotlight_paths.clear();
+            return;
+        }
         let mut paths = self
             .vault
             .quick_open
@@ -10056,6 +10612,10 @@ impl WorkspaceWindow {
         }
 
         self.search.spotlight_navigation_layout = None;
+        if self.search.regex_search {
+            self.search.global_paths.clear();
+            return;
+        }
         let mut paths = self
             .vault
             .quick_open
@@ -10380,11 +10940,13 @@ impl WorkspaceWindow {
         let Some(changed_at) = self.search.changed_at else {
             return false;
         };
-        let forced_raw = self.search.forced_raw || !self.search.loose_search;
+        let options = self.search.options();
+        let forced_raw = self.search.forced_raw || !options.smart_match || options.regex;
         if changed_at.elapsed() < delay
             || (self.search.query == self.search.last_dispatched_query
                 && scope == self.search.last_dispatched_scope
-                && forced_raw == self.search.last_dispatched_forced_raw)
+                && forced_raw == self.search.last_dispatched_forced_raw
+                && options == self.search.last_dispatched_options)
         {
             return false;
         }
@@ -10406,16 +10968,18 @@ impl WorkspaceWindow {
                 query = %self.search.query,
                 scope = ?scope,
                 forced_raw,
+                options = ?options,
                 vault_markdown_files,
                 indexing = ?self.search.indexing,
                 "search UI dispatch"
             );
             eprintln!(
-                "[search-telemetry] dispatch generation={} query={:?} scope={:?} raw={} vault_markdown_files={} indexing={:?}",
+                "[search-telemetry] dispatch generation={} query={:?} scope={:?} raw={} options={:?} vault_markdown_files={} indexing={:?}",
                 self.search.generation.0,
                 self.search.query,
                 scope,
                 forced_raw,
+                options,
                 vault_markdown_files,
                 self.search.indexing
             );
@@ -10424,6 +10988,7 @@ impl WorkspaceWindow {
             generation: self.search.generation,
             user_query: self.search.query.clone(),
             scope: scope.clone(),
+            options,
             forced_raw,
             diagnostics: search_diagnostics,
         };
@@ -10431,6 +10996,7 @@ impl WorkspaceWindow {
             self.search.last_dispatched_query = self.search.query.clone();
             self.search.last_dispatched_scope = scope;
             self.search.last_dispatched_forced_raw = forced_raw;
+            self.search.last_dispatched_options = options;
             return true;
         }
         false
@@ -10443,6 +11009,7 @@ impl WorkspaceWindow {
                 hits,
                 interpretation,
                 indexed_documents,
+                stats,
             } if generation == self.search.generation => {
                 if self.app.diagnostics || render_telemetry::enabled() {
                     let vault_markdown_files = self
@@ -10457,18 +11024,27 @@ impl WorkspaceWindow {
                         generation = generation.0,
                         hits = hits.len(),
                         indexed_documents,
+                        candidate_files = stats.candidate_files,
+                        matched_files = stats.matched_files,
+                        occurrences = stats.occurrences,
+                        truncated = stats.truncated,
                         vault_markdown_files,
                         "search UI result"
                     );
                     eprintln!(
-                        "[search-telemetry] result generation={} hits={} indexed_documents={} vault_markdown_files={}",
+                        "[search-telemetry] result generation={} hits={} indexed_documents={} candidate_files={} matched_files={} occurrences={} truncated={} vault_markdown_files={}",
                         generation.0,
                         hits.len(),
                         indexed_documents,
+                        stats.candidate_files,
+                        stats.matched_files,
+                        stats.occurrences,
+                        stats.truncated,
                         vault_markdown_files
                     );
                 }
                 self.search.interpretation = Some(interpretation);
+                self.search.stats = stats;
                 match self.search.mode {
                     SearchMode::Global => {
                         let selected_path = if self.search.selected < self.search.global_paths.len()
@@ -10564,7 +11140,8 @@ impl WorkspaceWindow {
         };
         let revision = document.editor.revision();
         let query = self.search.query.trim().to_owned();
-        let signature = (document_id, revision, query.clone());
+        let options = self.search.options();
+        let signature = (document_id, revision, query.clone(), options);
         if self.search.highlight_last_request.as_ref() == Some(&signature) {
             return false;
         }
@@ -10575,6 +11152,7 @@ impl WorkspaceWindow {
             document_id,
             revision,
             query,
+            options,
             source: Arc::<str>::from(document.editor.source()),
         };
         if self
@@ -10601,6 +11179,7 @@ impl WorkspaceWindow {
         if result.generation != self.search.highlight_generation
             || !highlight_mode
             || self.search.query.trim() != result.query
+            || self.search.options() != result.options
             || self.vault.active_document != Some(result.document_id)
         {
             return false;
@@ -10714,6 +11293,203 @@ impl WorkspaceWindow {
         self.spellcheck_revision = Some(result.revision);
         self.spellcheck_ranges = result.ranges;
         true
+    }
+
+    fn active_caret_popup_anchor(&self) -> Option<Point<Pixels>> {
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
+        let cursor = document.editor.cursor_offset();
+        let layouts = self.editor_block_layouts.borrow();
+        let current = editor_block_layout_for_line(&layouts, self.editor.reveal_line)?;
+        let visible = editor_block::source_to_visible_byte(current.block(), cursor)?;
+        let local =
+            editor_body_layout_local_byte(visible, current.visible_offset, current.layout.len());
+        let position = current.layout.caret_position_for_index(local)?;
+        Some(Point::new(
+            position.x,
+            position.y + current.layout.line_height() + px(6.0),
+        ))
+    }
+
+    fn request_spell_suggestions(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.app.settings.spellcheck || self.editor_is_historical_preview() {
+            return false;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        let revision = document.editor.revision();
+        if self.spellcheck_document != Some(document_id)
+            || self.spellcheck_revision != Some(revision)
+        {
+            return false;
+        }
+        let cursor = document.editor.cursor_offset().0;
+        let Some(range) = self
+            .spellcheck_ranges
+            .iter()
+            .find(|range| {
+                (range.start.0 <= cursor && cursor < range.end.0)
+                    || (cursor == range.end.0 && range.start.0 < cursor)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        let source = document.editor.source();
+        let Some(word) = source.get(range.start.0..range.end.0).map(str::to_owned) else {
+            return false;
+        };
+        if word.chars().all(char::is_whitespace) {
+            return false;
+        }
+        let request = SpellSuggestionRequest {
+            document_id,
+            revision,
+            range: range.clone(),
+            word,
+        };
+        if self
+            .spellcheck_worker
+            .suggestion_requests
+            .try_send(request.clone())
+            .is_err()
+        {
+            self.show_notice("Spell suggestions are busy; try again");
+            return true;
+        }
+        self.context_menu = None;
+        self.spell_suggestion_menu = None;
+        self.spell_suggestion_pending = Some(PendingSpellSuggestion {
+            request,
+            anchor: self
+                .active_caret_popup_anchor()
+                .unwrap_or(Point::new(px(120.0), px(120.0))),
+        });
+        self.app.status_message = Some("Checking spelling suggestions…".into());
+        cx.notify();
+        true
+    }
+
+    fn apply_spell_suggestion_result(&mut self, result: SpellSuggestionResult) -> bool {
+        let Some(pending) = self.spell_suggestion_pending.take() else {
+            return false;
+        };
+        if result.document_id != pending.request.document_id
+            || result.revision != pending.request.revision
+            || result.range != pending.request.range
+            || result.word != pending.request.word
+        {
+            return false;
+        }
+        let current_matches =
+            self.vault
+                .documents
+                .get(&result.document_id)
+                .is_some_and(|document| {
+                    document.editor.revision() == result.revision
+                        && document
+                            .editor
+                            .source()
+                            .get(result.range.start.0..result.range.end.0)
+                            .is_some_and(|value| value == result.word)
+                });
+        if self.vault.active_document != Some(result.document_id) || !current_matches {
+            return false;
+        }
+        if let Some(error) = result.error {
+            tracing::debug!(target: "inkvault::spellcheck", %error, "spell suggestions unavailable");
+            self.app.status_message = Some("No system spelling suggestions available".into());
+            return true;
+        }
+        if result.suggestions.is_empty() {
+            self.app.status_message = Some("No spelling suggestions".into());
+            return true;
+        }
+        self.spell_suggestion_menu = Some(SpellSuggestionMenu {
+            document_id: result.document_id,
+            revision: result.revision,
+            source_range: result.range,
+            word: result.word,
+            suggestions: result.suggestions,
+            selected_index: 0,
+            anchor: pending.anchor,
+        });
+        self.app.status_message = None;
+        true
+    }
+
+    fn apply_selected_spell_suggestion(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.spell_suggestion_menu.clone() else {
+            return false;
+        };
+        let Some(replacement) = menu.suggestions.get(index).cloned() else {
+            return false;
+        };
+        let Some(document) = self.vault.documents.get_mut(&menu.document_id) else {
+            self.spell_suggestion_menu = None;
+            return false;
+        };
+        if document.editor.revision() != menu.revision {
+            self.spell_suggestion_menu = None;
+            return false;
+        }
+        let source = document.editor.source();
+        if source.get(menu.source_range.start.0..menu.source_range.end.0)
+            != Some(menu.word.as_str())
+        {
+            self.spell_suggestion_menu = None;
+            return false;
+        }
+        let outcome = match document.editor.replace(
+            menu.source_range.start.0..menu.source_range.end.0,
+            &replacement,
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => return false,
+        };
+        document.mark_edited();
+        self.spell_suggestion_menu = None;
+        self.platform_edit_applied(menu.document_id, &outcome, cx);
+        true
+    }
+
+    fn handle_spell_suggestion_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.spell_suggestion_menu.as_mut() else {
+            return false;
+        };
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.spell_suggestion_menu = None;
+                true
+            }
+            "up" => {
+                let len = menu.suggestions.len();
+                if len > 0 {
+                    menu.selected_index = (menu.selected_index + len - 1) % len;
+                }
+                true
+            }
+            "down" => {
+                let len = menu.suggestions.len();
+                if len > 0 {
+                    menu.selected_index = (menu.selected_index + 1) % len;
+                }
+                true
+            }
+            "enter" => {
+                let selected = menu.selected_index;
+                self.apply_selected_spell_suggestion(selected, cx)
+            }
+            _ => false,
+        }
     }
 
     fn clear_search_highlights(&mut self) -> bool {
@@ -11278,12 +12054,23 @@ impl WorkspaceWindow {
         if viewport_height <= 0.5 {
             return (0.0, 1.0);
         }
-        // The minimap thumb must use the same stable source-line scroll authority as the editor
-        // scrollbar. Reading incrementally materialized virtual-row bounds here made the start row
-        // depend on which rows GPUI happened to measure this frame; while scrolling upward those
-        // measurements arrive/disappear and the thumb visibly jumps.
-        let (total_source_units, visible_source_units, top_source_units) =
+        // A completed prepaint is the only place where wrapped/large editor rows have trustworthy
+        // physical heights. Use one coherent observation for both marker start and extent; if the
+        // list moved since those rows were captured, fall back to stable source-line estimates for
+        // this cold frame rather than mixing authorities and making the marker "breathe".
+        let (total_source_units, stable_visible_units, stable_top_units) =
             self.editor_scrollbar_units(viewport_height, map.blocks.len());
+        let (top_source_units, visible_source_units) = self
+            .editor_scrollbar_observed_units(map.blocks.len())
+            .map(|(top, visible, at_bottom)| {
+                let top = if at_bottom {
+                    (total_source_units - visible).max(0.0)
+                } else {
+                    top
+                };
+                (top, visible)
+            })
+            .unwrap_or((stable_top_units, stable_visible_units));
         let total_visual = snapshot.visual_row_count.max(1) as f32;
         let start = crate::ui::minimap::visual_row_for_source_units(
             snapshot,
@@ -11413,12 +12200,6 @@ impl WorkspaceWindow {
         (height > 1.0).then(|| ((pointer_y - f32::from(bounds.origin.y)) / height).clamp(0.0, 1.0))
     }
 
-    fn minimap_interaction_height(&self) -> Option<f32> {
-        let bounds = self.minimap_interaction_bounds.borrow().as_ref().copied()?;
-        let height = f32::from(bounds.size.height);
-        (height > 1.0).then_some(height)
-    }
-
     fn begin_minimap_gesture(&mut self, pointer_y: f32, cx: &mut Context<Self>) {
         if !self.minimap_should_reserve() || self.editor_is_historical_preview() {
             return;
@@ -11524,6 +12305,35 @@ impl WorkspaceWindow {
                     .get(&preview.document_id)
                     .is_some_and(|document| document.relative_path.0.as_str() == preview.path)
         })
+    }
+
+    fn live_position_for_historical_offset(
+        &self,
+        historical_offset: SourceOffset,
+    ) -> Option<(usize, SourceOffset)> {
+        let preview = self.git.preview.as_ref()?;
+        let document = self.vault.documents.get(&preview.document_id)?;
+        let historical = preview.source.as_ref();
+        let safe = clamp_char_boundary(historical, historical_offset.0.min(historical.len()));
+        let before = &historical[..safe];
+        let target_line = before.bytes().filter(|byte| *byte == b'\n').count();
+        let target_column = safe.saturating_sub(before.rfind('\n').map_or(0, |index| index + 1));
+
+        let live = document.editor.source();
+        let mut line = 0usize;
+        let mut line_start = 0usize;
+        while line < target_line {
+            let Some(relative_end) = live[line_start..].find('\n') else {
+                break;
+            };
+            line_start += relative_end + 1;
+            line += 1;
+        }
+        let line_end = live[line_start..]
+            .find('\n')
+            .map_or(live.len(), |relative| line_start + relative);
+        let target = (line_start + target_column).min(line_end);
+        Some((line, SourceOffset(clamp_char_boundary(&live, target))))
     }
 
     fn current_editor_top_source_line(&self, document_id: DocumentId) -> usize {
@@ -12068,10 +12878,14 @@ impl WorkspaceWindow {
                             .take()
                             .expect("Git rename preflight matched pending state");
                         self.git.error = None;
+                        let focus_editor = pending.focus_editor_after_commit;
                         self.begin_file_operation(FileOperationKind::Rename {
                             from: pending.from,
                             new_stem: pending.new_stem,
                         });
+                        if focus_editor {
+                            self.focus_active_editor_start_after_rename();
+                        }
                     }
                     Err(message) => {
                         let pending = self
@@ -12219,6 +13033,7 @@ impl WorkspaceWindow {
             cursor,
             selection_anchor: None,
             surface: pending.surface,
+            focus_editor_after_commit: pending.focus_editor_after_commit,
         });
     }
 
@@ -13561,6 +14376,165 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    fn begin_file_tooltip(
+        &mut self,
+        key: String,
+        headline: SharedString,
+        details: Vec<SharedString>,
+        placement: FileTooltipPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);
+        let generation = self.file_tooltip_generation;
+        self.file_tooltip_pending_key = Some(key.clone());
+        if self.file_tooltip_overlay.is_some() {
+            self.file_tooltip_overlay = None;
+            cx.notify();
+        }
+        let tooltip = FileTooltipOverlay {
+            key,
+            headline,
+            details,
+            anchor: window.mouse_position(),
+            placement,
+        };
+        let pending_key = tooltip.key.clone();
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_millis(450)).await;
+            let _ = this.update(cx, move |workspace, cx| {
+                if workspace.file_tooltip_generation != generation
+                    || workspace.file_tooltip_pending_key.as_deref() != Some(pending_key.as_str())
+                {
+                    return;
+                }
+                workspace.file_tooltip_overlay = Some(tooltip);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn end_file_tooltip(&mut self, key: &str, cx: &mut Context<Self>) {
+        let owns_pending = self.file_tooltip_pending_key.as_deref() == Some(key);
+        let owns_visible = self
+            .file_tooltip_overlay
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.key.as_str() == key);
+        if !owns_pending && !owns_visible {
+            return;
+        }
+        self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);
+        self.file_tooltip_pending_key = None;
+        if self.file_tooltip_overlay.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn render_file_tooltip_overlay(&self, window: &mut Window) -> gpui::Div {
+        let Some(tooltip) = self.file_tooltip_overlay.as_ref() else {
+            return div();
+        };
+
+        // GPUI 0.2.2's stock tooltip is pointer-anchored and only edge-flips, so file rows use a
+        // tiny workspace-owned overlay instead. Sidebar tooltips prefer the empty area immediately
+        // to the right of the sidebar; breadcrumbs prefer the row below. Only when that placement
+        // cannot fit do we fall back above/right, which keeps the hovered filename unobscured.
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
+        let viewport_height = f32::from(viewport.height);
+        let zoom = self.app.settings.ui_zoom;
+        let gap = 8.0 * zoom;
+        let row_clearance = TREE_ROW_HEIGHT * zoom + gap;
+        let tooltip_width = 26.0 * BASE_REM_SIZE * zoom;
+        // This is deliberately a conservative placement estimate, not a clipping height. The card
+        // itself remains content-sized, while bottom-edge rows choose the above/right fallback.
+        let estimated_height = ((104.0 + tooltip.details.len() as f32 * 34.0) * zoom)
+            .min((viewport_height - gap * 2.0).max(40.0));
+        let anchor_x = f32::from(tooltip.anchor.x);
+        let anchor_y = f32::from(tooltip.anchor.y);
+        let max_x = (viewport_width - tooltip_width - gap).max(gap);
+        let max_y = (viewport_height - estimated_height - gap).max(gap);
+        let clamp_x = |value: f32| value.clamp(gap, max_x);
+        let clamp_y = |value: f32| value.clamp(gap, max_y);
+
+        let (left, top) = match tooltip.placement {
+            FileTooltipPlacement::Sidebar => {
+                let sidebar_right =
+                    (RAIL_WIDTH + self.app.settings.sidebar_width) * self.app.settings.ui_zoom;
+                if sidebar_right + gap + tooltip_width <= viewport_width - gap {
+                    (sidebar_right + gap, clamp_y(anchor_y - gap))
+                } else if anchor_y + row_clearance + estimated_height <= viewport_height - gap {
+                    (clamp_x(anchor_x + gap), anchor_y + row_clearance)
+                } else {
+                    (
+                        clamp_x(anchor_x + gap),
+                        clamp_y(anchor_y - row_clearance - estimated_height),
+                    )
+                }
+            }
+            FileTooltipPlacement::Breadcrumb => {
+                if anchor_y + row_clearance + estimated_height <= viewport_height - gap {
+                    (clamp_x(anchor_x), anchor_y + row_clearance)
+                } else if anchor_x + gap + tooltip_width <= viewport_width - gap {
+                    (anchor_x + gap, clamp_y(anchor_y - gap))
+                } else {
+                    (
+                        clamp_x(anchor_x),
+                        clamp_y(anchor_y - row_clearance - estimated_height),
+                    )
+                }
+            }
+        };
+
+        let mut card = div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(rems(26.0))
+            .max_w(rems(26.0))
+            .px_3()
+            .py_2()
+            .rounded_sm()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .text_size(px(11.0 * zoom))
+            .text_color(TEXT_CHROME)
+            .child(
+                div()
+                    .max_w(rems(24.0))
+                    .whitespace_normal()
+                    .child(tooltip.headline.clone()),
+            );
+        for detail in tooltip.details.iter().cloned() {
+            card = card.child(
+                div()
+                    .max_w(rems(24.0))
+                    .whitespace_normal()
+                    .text_color(TEXT_MUTED)
+                    .child(detail),
+            );
+        }
+        card
+    }
+
+    fn close_vault_switcher(&mut self, cx: &mut Context<Self>) {
+        if !self.vault_switcher_open && !self.vault_switcher_input_focused {
+            return;
+        }
+        self.vault_switcher_open = false;
+        self.vault_switcher_input_focused = false;
+        self.vault_switcher_input_marked_range_utf16 = None;
+        *self.vault_switcher_input_bounds.borrow_mut() = None;
+        cx.notify();
+    }
+
     fn open_known_vault(
         &mut self,
         path: std::path::PathBuf,
@@ -13721,6 +14695,9 @@ impl WorkspaceWindow {
                         .abs()
                         < 0.5
             });
+        if !rows_are_current {
+            return None;
+        }
         let rows = self.editor_pointer_rows.borrow();
         let mut seen = HashSet::new();
         let mut visible_units = 0.0_f32;
@@ -13752,10 +14729,7 @@ impl WorkspaceWindow {
                 _ => top_candidate = Some((row_top, observed_top)),
             }
 
-            if rows_are_current
-                && row.block_index + 1 == item_count
-                && row_bottom <= viewport_bottom + 1.0
-            {
+            if row.block_index + 1 == item_count && row_bottom <= viewport_bottom + 1.0 {
                 last_item_fully_visible = true;
             }
         }
@@ -13895,6 +14869,32 @@ impl WorkspaceWindow {
                     progress,
                 ))
             }
+            ScrollbarKind::GitHistory => {
+                let bounds = self.git_history_list.viewport_bounds();
+                let origin_y = f32::from(bounds.origin.y);
+                let viewport_height = f32::from(bounds.size.height);
+                let item_count = self.git_history_list.item_count();
+                if viewport_height <= 0.5 || item_count == 0 {
+                    return None;
+                }
+                let row_height = 38.0_f32;
+                let total_units = item_count as f32;
+                let visible_units = (viewport_height / row_height).max(1.0).min(total_units);
+                if visible_units >= total_units {
+                    return None;
+                }
+                let top = self.git_history_list.logical_scroll_top();
+                let item_ix = top.item_ix.min(item_count.saturating_sub(1));
+                let within = (f32::from(top.offset_in_item).abs() / row_height).clamp(0.0, 0.999);
+                let top_units = item_ix as f32 + within;
+                let max_top_units = total_units - visible_units;
+                Some((
+                    origin_y,
+                    viewport_height,
+                    (visible_units / total_units).clamp(0.0, 1.0),
+                    (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
+                ))
+            }
         }
     }
 
@@ -13923,6 +14923,7 @@ impl WorkspaceWindow {
                 self.disable_read_aloud_follow_for_manual_scroll();
                 self.editor_list.scrollbar_drag_started();
             }
+            ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_started(),
         }
         self.scrollbar_drag = Some(ScrollbarDrag {
             kind,
@@ -13985,6 +14986,22 @@ impl WorkspaceWindow {
                 );
                 self.editor_list.scroll_to(target);
             }
+            ScrollbarKind::GitHistory => {
+                let item_count = self.git_history_list.item_count();
+                if item_count > 0 {
+                    let row_height = 38.0_f32;
+                    let visible_units = (viewport_height / row_height)
+                        .max(1.0)
+                        .min(item_count as f32);
+                    let max_top_units = (item_count as f32 - visible_units).max(0.0);
+                    let item_ix = ((max_top_units * target_progress).round() as usize)
+                        .min(item_count.saturating_sub(1));
+                    self.git_history_list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.0),
+                    });
+                }
+            }
         }
         cx.notify();
     }
@@ -13996,6 +15013,7 @@ impl WorkspaceWindow {
         match drag.kind {
             ScrollbarKind::Tree => self.tree_list.scrollbar_drag_ended(),
             ScrollbarKind::Editor => self.editor_list.scrollbar_drag_ended(),
+            ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_ended(),
         }
         cx.notify();
     }
@@ -14008,6 +15026,7 @@ impl WorkspaceWindow {
         let id = match kind {
             ScrollbarKind::Tree => "tree-scrollbar-thumb",
             ScrollbarKind::Editor => "editor-scrollbar-thumb",
+            ScrollbarKind::GitHistory => "git-history-scrollbar-thumb",
         };
         let Some((_origin_y, viewport_height, visible_fraction, progress)) =
             self.scrollbar_metrics(kind)
@@ -14232,6 +15251,17 @@ impl WorkspaceWindow {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
+        let is_markdown = self
+            .vault
+            .documents
+            .get(&document_id)
+            .is_some_and(|document| {
+                self.document_language_for_path(&document.relative_path)
+                    .is_markdown()
+            });
+        if !is_markdown {
+            return;
+        }
         let edited = self
             .vault
             .documents
@@ -14504,22 +15534,22 @@ impl WorkspaceWindow {
         if plain_text.is_empty() {
             return false;
         }
-        let text =
-            crate::rich_clipboard::markdown_from_rich_clipboard(&plain_text).unwrap_or(plain_text);
+        // Standard paste is deliberately literal and synchronous: GPUI already gives us the
+        // clipboard text, so do not spawn osascript/PowerShell/xclip or run HTML->Markdown on the
+        // foreground input path. Preserve every blank line and only canonicalize CRLF/CR.
+        let text = normalize_editor_paste_text(&plain_text);
         let Some(id) = self.vault.active_document else {
             return false;
         };
-        let edited = self.vault.documents.get_mut(&id).is_some_and(|document| {
-            if document.editor.insert(&text).is_err() {
-                return false;
-            }
+        let outcome = self.vault.documents.get_mut(&id).and_then(|document| {
+            let outcome = document.editor.insert(&text).ok()?;
             document.mark_edited();
-            true
+            Some(outcome)
         });
-        if !edited {
+        let Some(outcome) = outcome else {
             return false;
-        }
-        self.platform_edit_applied(id, cx);
+        };
+        self.platform_edit_applied(id, &outcome, cx);
         true
     }
 
@@ -16032,7 +17062,7 @@ impl WorkspaceWindow {
                 .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
                     app.stop_propagation();
                     let _ = menu_weak.update(app, |this, cx| {
-                        this.open_tree_context_menu(id, event.position, cx);
+                        this.open_tree_context_menu(id, SidebarFileView::Tree, event.position, cx);
                     });
                 })
                 .child(icons::icon(icons::MORE, 13.0, ICON_MUTED));
@@ -16056,6 +17086,11 @@ impl WorkspaceWindow {
                 );
             }
 
+            let tooltip_weak = weak.clone();
+            let tooltip_key = format!("tree-file-{}", id.0);
+            let tooltip_key_hover = tooltip_key.clone();
+            let tooltip_headline_hover = tooltip_headline.clone();
+            let tooltip_details_hover = tooltip_details.clone();
             let mut line = div()
                 .id(SharedString::from(format!("tree-{}", id.0)))
                 .group(hover_group)
@@ -16079,12 +17114,21 @@ impl WorkspaceWindow {
                         style
                     }
                 })
-                .tooltip(move |_, app| {
-                    app.new(|_| FileRowTooltip {
-                        headline: tooltip_headline.clone(),
-                        details: tooltip_details.clone(),
-                    })
-                    .into()
+                .on_hover(move |hovered, window, app| {
+                    let _ = tooltip_weak.update(app, |this, cx| {
+                        if *hovered {
+                            this.begin_file_tooltip(
+                                tooltip_key_hover.clone(),
+                                tooltip_headline_hover.clone(),
+                                tooltip_details_hover.clone(),
+                                FileTooltipPlacement::Sidebar,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.end_file_tooltip(&tooltip_key_hover, cx);
+                        }
+                    });
                 })
                 .child(indent_guides)
                 .child(disclosure)
@@ -16147,7 +17191,7 @@ impl WorkspaceWindow {
                 move |event: &MouseDownEvent, _window, app| {
                     app.stop_propagation();
                     let _ = context_weak.update(app, |this, cx| {
-                        this.open_tree_context_menu(id, event.position, cx);
+                        this.open_tree_context_menu(id, SidebarFileView::Tree, event.position, cx);
                     });
                 },
             )
@@ -16193,16 +17237,24 @@ impl WorkspaceWindow {
         let weak = cx.weak_entity();
         let selected_node = self.vault.selected_node;
         let active_file = self.vault.active_file();
+        let rename_edit = self.rename_edit.clone();
+        let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
+        let tree_ui_zoom = self.app.settings.ui_zoom;
+        let sidebar_width = self.app.settings.sidebar_width;
         let decorations = self.vault.decorations.clone();
-        let renaming_file = self.rename_edit.as_ref().map(|edit| edit.file_id);
+        let renaming_file = self
+            .rename_edit
+            .as_ref()
+            .filter(|edit| edit.surface == RenameSurface::Flat)
+            .map(|edit| edit.file_id);
         let flat_dragging = self
             .tree_drag
             .as_ref()
             .is_some_and(|drag| drag.dragging && drag.view == SidebarFileView::Flat);
         let rows_for_list = rows.clone();
-        let files = list(self.flat_list.clone(), move |index, _window, _app| {
+        let files = list(self.flat_list.clone(), move |index, window, _app| {
             let _telemetry = render_telemetry::scope(Stage::SidebarFlatRowMaterialize);
             render_telemetry::increment(Counter::SidebarFlatRowsMaterialized);
             let node = &rows_for_list[index];
@@ -16218,6 +17270,12 @@ impl WorkspaceWindow {
                     .to_owned(),
                 _ => node.name.clone(),
             };
+            let folder_path = node
+                .relative_path
+                .0
+                .parent()
+                .filter(|parent| !parent.as_str().is_empty())
+                .map(|parent| parent.as_str().to_owned());
             let folder_name = (renaming_file != Some(id))
                 .then(|| {
                     node.relative_path
@@ -16229,11 +17287,146 @@ impl WorkspaceWindow {
                 })
                 .flatten();
             let tooltip_headline = SharedString::from(soft_wrap_filename(&node.name));
-            let tooltip_details = vec![
+            let mut tooltip_details = vec![
                 SharedString::from(format!("Created: {}", utc_timestamp_label(node.created))),
                 SharedString::from(format!("Modified: {}", utc_timestamp_label(node.modified))),
             ];
+            if let Some(folder) = folder_path.as_ref() {
+                tooltip_details.push(SharedString::from(format!("Folder: {folder}")));
+            }
             let tree_label = decorations.tree_label(&node.relative_path);
+            let folder_max_width = (sidebar_width / 3.0).max(0.0);
+            let folder_display = folder_name.as_ref().map(|folder| {
+                trailing_ellipsis_to_width(
+                    window,
+                    folder,
+                    folder_max_width,
+                    &tree_font_family,
+                    tree_font_size * tree_ui_zoom * 0.88,
+                )
+            });
+            let mut name = div()
+                .min_w(rems(0.0 / 16.0))
+                .flex_1()
+                .overflow_hidden()
+                .whitespace_nowrap();
+            if let Some(edit) = rename_edit
+                .as_ref()
+                .filter(|edit| edit.file_id == id && edit.surface == RenameSurface::Flat)
+            {
+                let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+                let highlights = rename_selection_range(edit)
+                    .map(|range| {
+                        vec![(
+                            range,
+                            HighlightStyle {
+                                color: Some(Hsla::from(TEXT)),
+                                background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
+                                ..Default::default()
+                            },
+                        )]
+                    })
+                    .unwrap_or_default();
+                let text = StyledText::new(edit.value.clone()).with_highlights(highlights);
+                let layout = text.layout().clone();
+                let caret_layout = layout.clone();
+                let click_layout = layout;
+                // During Flat rename the folder suffix is hidden, leaving the filename editor the
+                // whole flex lane. Reserve only row padding and the right-side action/dot cluster.
+                let fixed_width =
+                    24.0 + 18.0 + 12.0 + if tree_label.is_some() { 13.0 } else { 0.0 };
+                let rename_viewport_width = (sidebar_width - fixed_width).max(48.0);
+                let shape_runs = [TextRun {
+                    len: edit.value.len(),
+                    font: font(tree_font_family.clone()),
+                    color: Hsla::from(TEXT),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let shaped = window.text_system().shape_line(
+                    edit.value.clone().into(),
+                    px(tree_font_size * tree_ui_zoom),
+                    &shape_runs,
+                    None,
+                );
+                let caret_x = f32::from(shaped.x_for_index(cursor));
+                let text_width = f32::from(shaped.width);
+                let rename_scroll =
+                    rename_scroll_offset(caret_x, text_width, rename_viewport_width);
+                let rename_weak = weak.clone();
+                let rename_out_weak = weak.clone();
+                let caret = caret_visible.then(|| {
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            if let Some(position) = caret_layout.position_for_index(cursor) {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        position,
+                                        size(px(1.0), caret_layout.line_height()),
+                                    ),
+                                    TEXT.rgba(),
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0))
+                });
+                name = name
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .text_color(TEXT)
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        move |event: &MouseDownEvent, window, app| {
+                            app.stop_propagation();
+                            let cursor = click_layout
+                                .index_for_position(event.position)
+                                .unwrap_or_else(|nearest| nearest)
+                                .min(click_layout.len());
+                            let _ = rename_weak.update(app, |this, cx| {
+                                if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                                    edit.file_id == id && edit.surface == RenameSurface::Flat
+                                }) {
+                                    if event.modifiers.shift && edit.selection_anchor.is_none() {
+                                        edit.selection_anchor = Some(edit.cursor);
+                                    } else if !event.modifiers.shift {
+                                        edit.selection_anchor = None;
+                                    }
+                                    edit.cursor = clamp_char_boundary(&edit.value, cursor);
+                                    rename_finish_selection(edit, event.modifiers.shift);
+                                    this.reset_caret_blink();
+                                }
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .on_mouse_down_out(move |_, _, app| {
+                        let _ = rename_out_weak.update(app, |this, cx| {
+                            let _ = this.commit_rename();
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-rename_scroll))
+                            .w(px(text_width.max(rename_viewport_width) + 2.0))
+                            .flex_none()
+                            .child(text)
+                            .when_some(caret, |content, caret| content.child(caret)),
+                    );
+            } else {
+                name = name.child(display_name);
+            }
             let hover_group = SharedString::from(format!("flat-file-row-hover-{}", id.0));
             let menu_weak = weak.clone();
             let more = div()
@@ -16251,11 +17444,16 @@ impl WorkspaceWindow {
                 .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
                     app.stop_propagation();
                     let _ = menu_weak.update(app, |this, cx| {
-                        this.open_tree_context_menu(id, event.position, cx);
+                        this.open_tree_context_menu(id, SidebarFileView::Flat, event.position, cx);
                     });
                 })
                 .child(icons::icon(icons::MORE, 13.0, ICON_MUTED));
 
+            let tooltip_weak = weak.clone();
+            let tooltip_key = format!("flat-file-tooltip-{}", id.0);
+            let tooltip_key_hover = tooltip_key.clone();
+            let tooltip_headline_hover = tooltip_headline.clone();
+            let tooltip_details_hover = tooltip_details.clone();
             let mut row = div()
                 .id(SharedString::from(format!("flat-file-{}", id.0)))
                 .group(hover_group)
@@ -16277,12 +17475,21 @@ impl WorkspaceWindow {
                         style
                     }
                 })
-                .tooltip(move |_, app| {
-                    app.new(|_| FileRowTooltip {
-                        headline: tooltip_headline.clone(),
-                        details: tooltip_details.clone(),
-                    })
-                    .into()
+                .on_hover(move |hovered, window, app| {
+                    let _ = tooltip_weak.update(app, |this, cx| {
+                        if *hovered {
+                            this.begin_file_tooltip(
+                                tooltip_key_hover.clone(),
+                                tooltip_headline_hover.clone(),
+                                tooltip_details_hover.clone(),
+                                FileTooltipPlacement::Sidebar,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.end_file_tooltip(&tooltip_key_hover, cx);
+                        }
+                    });
                 })
                 .child(
                     div()
@@ -16291,18 +17498,11 @@ impl WorkspaceWindow {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .min_w(rems(0.0 / 16.0))
-                                .flex_1()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(display_name),
-                        )
-                        .when_some(folder_name, |label, folder| {
+                        .child(name)
+                        .when_some(folder_display, |label, folder| {
                             label.child(
                                 div()
-                                    .max_w(rems(7.0))
+                                    .max_w(px(folder_max_width))
                                     .flex_none()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -16341,6 +17541,12 @@ impl WorkspaceWindow {
                 move |event: &MouseDownEvent, window, app| {
                     app.stop_propagation();
                     let _ = click_weak.update(app, |this, cx| {
+                        if this.rename_edit.as_ref().is_some_and(|edit| {
+                            edit.file_id == id && edit.surface == RenameSurface::Flat
+                        }) {
+                            window.focus(&this.focus_handle);
+                            return;
+                        }
                         this.begin_tree_drag_candidate(id, event.position, SidebarFileView::Flat);
                         this.on_tree_click(id, window, cx);
                     });
@@ -16354,7 +17560,7 @@ impl WorkspaceWindow {
                 move |event: &MouseDownEvent, _window, app| {
                     app.stop_propagation();
                     let _ = context_weak.update(app, |this, cx| {
-                        this.open_tree_context_menu(id, event.position, cx);
+                        this.open_tree_context_menu(id, SidebarFileView::Flat, event.position, cx);
                     });
                 },
             )
@@ -16864,7 +18070,7 @@ impl WorkspaceWindow {
                     .items_center()
                     .justify_center()
                     .px_3()
-                    .border_b_1()
+                    .border_t_1()
                     .border_color(BORDER)
                     .child(
                         div()
@@ -16888,8 +18094,6 @@ impl WorkspaceWindow {
                 let footer = div()
                     .h(rems(36.0 / 16.0))
                     .flex_none()
-                    .border_t_1()
-                    .border_color(BORDER)
                     .px_2()
                     .flex()
                     .items_center()
@@ -16946,9 +18150,9 @@ impl WorkspaceWindow {
                     .bg(BG_SIDEBAR)
                     .flex()
                     .flex_col()
-                    .child(toolbar)
                     .child(file_surface)
                     .when_some(git_callout, |sidebar, callout| sidebar.child(callout))
+                    .child(toolbar)
                     .child(footer)
             };
 
@@ -17837,6 +19041,7 @@ impl WorkspaceWindow {
 
     fn render_search_correction_strip(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         if self.search.query.trim().is_empty()
+            || self.search.regex_search
             || self.search.forced_raw
             || !self.search.loose_search
         {
@@ -17918,6 +19123,37 @@ impl WorkspaceWindow {
                         }))
                         .child(action_label),
                 ),
+        )
+    }
+
+    fn render_search_stats_strip(&self) -> Option<gpui::Div> {
+        let stats = self.search.stats;
+        if self.search.query.trim().is_empty()
+            || (stats.candidate_files == 0 && stats.matched_files == 0 && !stats.truncated)
+        {
+            return None;
+        }
+        let mut label = format!(
+            "{} match{} in {} file{}",
+            stats.occurrences,
+            if stats.occurrences == 1 { "" } else { "es" },
+            stats.matched_files,
+            if stats.matched_files == 1 { "" } else { "s" },
+        );
+        if stats.truncated {
+            label.push_str(" · showing a bounded result set");
+        }
+        Some(
+            div()
+                .h(rems(24.0 / 16.0))
+                .px_3()
+                .border_b_1()
+                .border_color(BORDER)
+                .flex()
+                .items_center()
+                .text_size(ui_text_px(&self.app.settings, 10.0))
+                .text_color(TEXT_MUTED)
+                .child(label),
         )
     }
 
@@ -18203,37 +19439,128 @@ impl WorkspaceWindow {
                     )
                     .child(
                         div()
-                            .id("global-search-loose-toggle")
+                            .id("global-search-regex-toggle")
+                            .size(rems(28.0 / 16.0))
                             .flex_none()
-                            .h(rems(28.0 / 16.0))
-                            .px_2()
                             .rounded_sm()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(ui_text_px(&self.app.settings, 10.5))
-                            .text_color(if self.search.loose_search {
-                                TEXT
-                            } else {
-                                TEXT_MUTED
+                            .when(self.search.regex_search, |control| control.bg(BG_SELECTED))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .tooltip(|_, app| {
+                                app.new(|_| ControlTooltip {
+                                    text: SharedString::from("Regex — regular expression search"),
+                                })
+                                .into()
                             })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_regex_search();
+                                cx.notify();
+                            }))
+                            .child(icons::icon(
+                                icons::SEARCH_REGEX,
+                                15.0,
+                                if self.search.regex_search { TEXT } else { ICON_MUTED },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("global-search-case-toggle")
+                            .size(rems(28.0 / 16.0))
+                            .flex_none()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(self.search.case_sensitive, |control| control.bg(BG_SELECTED))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .tooltip(|_, app| {
+                                app.new(|_| ControlTooltip {
+                                    text: SharedString::from("Match case"),
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_search_case();
+                                cx.notify();
+                            }))
+                            .child(icons::icon(
+                                icons::SEARCH_MATCH_CASE,
+                                15.0,
+                                if self.search.case_sensitive { TEXT } else { ICON_MUTED },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("global-search-whole-word-toggle")
+                            .size(rems(28.0 / 16.0))
+                            .flex_none()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(self.search.whole_word, |control| control.bg(BG_SELECTED))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .tooltip(|_, app| {
+                                app.new(|_| ControlTooltip {
+                                    text: SharedString::from("Match whole word"),
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_search_whole_word();
+                                cx.notify();
+                            }))
+                            .child(icons::icon(
+                                icons::SEARCH_WHOLE_WORD,
+                                15.0,
+                                if self.search.whole_word { TEXT } else { ICON_MUTED },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("global-search-smart-match-toggle")
+                            .size(rems(28.0 / 16.0))
+                            .flex_none()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .when(self.search.loose_search, |control| control.bg(BG_SELECTED))
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER))
+                            .tooltip(|_, app| {
+                                app.new(|_| ControlTooltip {
+                                    text: SharedString::from(
+                                        "Smart Match — keyboard-layout and conservative typo correction",
+                                    ),
+                                })
+                                .into()
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_loose_search();
                                 cx.notify();
                             }))
-                            .child("Loose"),
+                            .child(icons::icon(
+                                icons::SEARCH_SMART_MATCH,
+                                15.0,
+                                if self.search.loose_search { TEXT } else { ICON_MUTED },
+                            )),
                     ),
             )
             .when_some(self.render_search_correction_strip(cx), |root, strip| {
                 root.child(strip)
             })
+            .when_some(self.render_search_stats_strip(), |root, strip| root.child(strip))
             .child(results)
     }
 
-    fn render_document_breadcrumbs(&self) -> gpui::Div {
+    fn render_document_breadcrumbs(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let weak = cx.entity().downgrade();
         let Some(file_id) = self.vault.active_file() else {
             return div()
                 .flex_1()
@@ -18284,13 +19611,24 @@ impl WorkspaceWindow {
                     Hsla::from(TEXT_MUTED.with_alpha(0.72))
                 });
             let item = if is_file {
+                let tooltip_weak = weak.clone();
+                let tooltip_key = format!("breadcrumb-file-{}-{}", file_id.0, index);
                 item.id(SharedString::from(format!("trail-{index}")))
-                    .tooltip(move |_, app| {
-                        app.new(|_| FileRowTooltip {
-                            headline: full_name.clone(),
-                            details: vec![full_modified.clone()],
-                        })
-                        .into()
+                    .on_hover(move |hovered, window, app| {
+                        let _ = tooltip_weak.update(app, |this, cx| {
+                            if *hovered {
+                                this.begin_file_tooltip(
+                                    tooltip_key.clone(),
+                                    full_name.clone(),
+                                    vec![full_modified.clone()],
+                                    FileTooltipPlacement::Breadcrumb,
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                this.end_file_tooltip(&tooltip_key, cx);
+                            }
+                        });
                     })
                     .child(part.clone())
                     .into_any_element()
@@ -18369,7 +19707,7 @@ impl WorkspaceWindow {
                 false,
                 cx,
             ))
-            .child(self.render_document_breadcrumbs())
+            .child(self.render_document_breadcrumbs(cx))
             .when(self.editor.scrolled_from_top, |controls| {
                 controls.child(self.render_scroll_to_top_control(cx))
             })
@@ -18917,6 +20255,22 @@ impl WorkspaceWindow {
             .w_full()
             .into_any_element()
         };
+
+        let show_history_scrollbar =
+            history_scope_matches && self.git.history_entries.len() > max_visible_rows;
+        let history_scrollbar =
+            show_history_scrollbar.then(|| self.render_scrollbar(ScrollbarKind::GitHistory, cx));
+        let rows = div()
+            .id("git-history-list-surface")
+            .relative()
+            .w_full()
+            .h(px(list_height))
+            .flex_none()
+            .child(rows)
+            .when_some(history_scrollbar, |surface, scrollbar| {
+                surface.child(scrollbar)
+            })
+            .into_any_element();
 
         let history_range = if history_scope_matches && !self.git.history_entries.is_empty() {
             let newest = self
@@ -19734,7 +21088,11 @@ impl WorkspaceWindow {
             )
     }
 
-    fn render_read_aloud_launch_panel(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_read_aloud_launch_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         if !self.read_aloud_panel_open {
             return div();
         }
@@ -19808,6 +21166,20 @@ impl WorkspaceWindow {
             .as_ref()
             .map_or(0, |plan| plan.segments.len());
         let index = self.read_aloud.index.saturating_add(1).min(count);
+        let spoken_file = self.read_aloud.plan.as_ref().and_then(|plan| {
+            self.vault.documents.get(&plan.document_id).map(|document| {
+                let fallback = document.relative_path.file_name();
+                let name = self.display_name_for_path(&document.relative_path, fallback);
+                let display = trailing_ellipsis_to_width(
+                    window,
+                    &name,
+                    190.0 * self.app.settings.ui_zoom,
+                    &self.app.settings.ui_font_family,
+                    f32::from(ui_text_px(&self.app.settings, 10.0)),
+                );
+                (display, document.relative_path.0.to_string())
+            })
+        });
         let mut buffer_health = div().flex().items_center().gap(rems(5.0 / 16.0));
         for offset in 0..4 {
             buffer_health = buffer_health.child(
@@ -19950,6 +21322,18 @@ impl WorkspaceWindow {
                             )
                             .child(
                                 icon_button(
+                                    "read-aloud-minimize",
+                                    icons::READ_ALOUD_MINIMIZE,
+                                    "Minimize Read Aloud",
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.minimize_read_aloud_panel(cx)
+                                    }),
+                                ),
+                            )
+                            .child(
+                                icon_button(
                                     "read-aloud-close",
                                     icons::CLOSE,
                                     "Close and stop Read Aloud",
@@ -19980,7 +21364,24 @@ impl WorkspaceWindow {
                             .child(format!(
                                 "Chunk target {} chars",
                                 self.app.settings.read_aloud.chunk_target_chars
-                            )),
+                            ))
+                            .when_some(spoken_file, |row, (file_name, full_path)| {
+                                row.child("—").child(
+                                    div()
+                                        .id("read-aloud-spoken-file")
+                                        .min_w(rems(0.0 / 16.0))
+                                        .max_w(rems(190.0 / 16.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .child(file_name)
+                                        .tooltip(move |_, app| {
+                                            app.new(|_| ControlTooltip {
+                                                text: SharedString::from(full_path.clone()),
+                                            })
+                                            .into()
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -20844,7 +22245,7 @@ impl WorkspaceWindow {
                                         this.toggle_loose_search();
                                         cx.notify();
                                     }))
-                                    .child("Loose"),
+                                    .child("Smart"),
                             ),
                     )
                     .child(results)
@@ -20936,7 +22337,11 @@ impl WorkspaceWindow {
                 .text_size(ui_text_px(&self.app.settings, 10.75))
                 .text_color(if active { ACCENT } else { TEXT_CHROME })
                 .child(name);
-            if !active {
+            if active {
+                row = row.on_click(cx.listener(|this, _, _, cx| {
+                    this.close_vault_switcher(cx);
+                }));
+            } else {
                 row = row.on_click(cx.listener(move |this, _, window, cx| {
                     this.open_known_vault(path.clone(), window, cx)
                 }));
@@ -20975,7 +22380,7 @@ impl WorkspaceWindow {
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
 
-        div()
+        let popup = div()
             .id("vault-switcher")
             .absolute()
             .left(rems((RAIL_WIDTH + 6.0) / 16.0))
@@ -20993,14 +22398,6 @@ impl WorkspaceWindow {
             .border_1()
             .border_color(BORDER)
             .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if this.vault_switcher_open {
-                    this.vault_switcher_open = false;
-                    this.vault_switcher_input_focused = false;
-                    *this.vault_switcher_input_bounds.borrow_mut() = None;
-                    cx.notify();
-                }
-            }))
             .child(
                 div()
                     .id("vault-switcher-scroll")
@@ -21096,7 +22493,35 @@ impl WorkspaceWindow {
                         .bottom(px(0.0))
                         .left(px(0.0)),
                     ),
+            );
+
+        // Own dismissal with an explicit backdrop rather than `on_mouse_down_out`. With GPUI's
+        // split mouse-down/click phases the old handler could close here and then let the same
+        // pointer sequence reach the vault-name trigger, immediately reopening the switcher (or
+        // activating toolbar controls underneath it). The backdrop consumes exactly one pointer
+        // sequence; the popup is rendered after it and occludes interactions inside the menu.
+        div()
+            .id("vault-switcher-layer")
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .child(
+                div()
+                    .id("vault-switcher-backdrop")
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.close_vault_switcher(cx)),
+                    ),
             )
+            .child(popup)
     }
 
     fn font_family_for_target(&self, target: FontSettingTarget) -> &str {
@@ -21526,7 +22951,7 @@ impl WorkspaceWindow {
                     .child(
                         Self::settings_row(
                             &self.app.settings,
-                            "Loose search",
+                            "Smart Match",
                             "Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search.",
                         )
                         .child(Self::settings_button(
@@ -22704,6 +24129,75 @@ impl WorkspaceWindow {
             .child(font_picker)
     }
 
+    fn render_spell_suggestion_menu(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(menu) = self.spell_suggestion_menu.clone() else {
+            return div().id("spell-suggestion-menu-empty");
+        };
+        let viewport = window.viewport_size();
+        let width = 280.0 * self.app.settings.ui_zoom;
+        let row_height = 30.0 * self.app.settings.ui_zoom;
+        let height = (menu.suggestions.len() as f32 * row_height + 8.0)
+            .min(320.0 * self.app.settings.ui_zoom);
+        let edge = 8.0 * self.app.settings.ui_zoom;
+        let left = f32::from(menu.anchor.x)
+            .clamp(edge, (f32::from(viewport.width) - width - edge).max(edge));
+        let top = f32::from(menu.anchor.y)
+            .clamp(edge, (f32::from(viewport.height) - height - edge).max(edge));
+        let mut rows = div().flex().flex_col();
+        for (index, suggestion) in menu.suggestions.iter().cloned().enumerate() {
+            let selected = index == menu.selected_index;
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("spell-suggestion-{index}")))
+                    .h(px(row_height))
+                    .w_full()
+                    .px_3()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .bg(if selected { BG_SELECTED } else { BG_TAB })
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                    .text_color(if selected { TEXT } else { TEXT_CHROME })
+                    .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            let _ = this.apply_selected_spell_suggestion(index, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(suggestion),
+            );
+        }
+        div()
+            .id("spell-suggestion-menu")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .max_h(px(height))
+            .p_1()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.spell_suggestion_menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .child(rows)
+    }
+
     fn render_context_menu(
         &mut self,
         window: &Window,
@@ -22750,7 +24244,7 @@ impl WorkspaceWindow {
         let estimated_height = match &menu.target {
             ContextMenuTarget::Editor => 142.0 * zoom,
             ContextMenuTarget::Document => 148.0 * zoom,
-            ContextMenuTarget::Tree(_) => 332.0 * zoom,
+            ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
             ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
         };
         let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
@@ -22954,7 +24448,7 @@ impl WorkspaceWindow {
                             })),
                     );
             }
-            ContextMenuTarget::Tree(file_id) => {
+            ContextMenuTarget::Tree(file_id, view) => {
                 let create_parent = self.context_create_parent(file_id);
                 let note_parent = create_parent.clone();
                 let folder_parent = create_parent;
@@ -23075,11 +24569,11 @@ impl WorkspaceWindow {
                                 .child("Rename")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.context_menu = None;
-                                    if this.sidebar_panel_mode == SidebarPanelMode::FlatFiles {
-                                        this.sidebar_panel_mode = SidebarPanelMode::Tree;
-                                        this.pending_sidebar_reveal = Some(file_id);
-                                    }
-                                    this.begin_rename_on(file_id, RenameSurface::Tree);
+                                    let surface = match view {
+                                        SidebarFileView::Tree => RenameSurface::Tree,
+                                        SidebarFileView::Flat => RenameSurface::Flat,
+                                    };
+                                    this.begin_rename_on(file_id, surface);
                                     window.focus(&this.focus_handle);
                                     cx.notify();
                                 })),
@@ -23381,10 +24875,14 @@ impl WorkspaceWindow {
                                         let Some(pending) = this.pending_git_rename.take() else {
                                             return;
                                         };
+                                        let focus_editor = pending.focus_editor_after_commit;
                                         this.begin_file_operation(FileOperationKind::Rename {
                                             from: pending.from,
                                             new_stem: pending.new_stem,
                                         });
+                                        if focus_editor {
+                                            this.focus_active_editor_start_after_rename();
+                                        }
                                         cx.notify();
                                     }))
                                     .child("Rename without Git history"),
@@ -23397,10 +24895,14 @@ impl WorkspaceWindow {
                                         let Some(pending) = this.pending_git_rename.take() else {
                                             return;
                                         };
+                                        let focus_editor = pending.focus_editor_after_commit;
                                         this.begin_file_operation(FileOperationKind::GitRename {
                                             from: pending.from,
                                             to: pending.to,
                                         });
+                                        if focus_editor {
+                                            this.focus_active_editor_start_after_rename();
+                                        }
                                         cx.notify();
                                     }))
                                     .child("Rename with Git"),
@@ -23625,11 +25127,11 @@ impl EntityInputHandler for WorkspaceWindow {
                 composing.then(|| self.ime_marked_range.clone()).flatten(),
             )
         };
-        let edited = self
+        let outcome = self
             .vault
             .documents
             .get_mut(&document_id)
-            .is_some_and(|document| {
+            .and_then(|document| {
                 let result = if composing {
                     document
                         .editor
@@ -23637,17 +25139,14 @@ impl EntityInputHandler for WorkspaceWindow {
                 } else {
                     document.editor.replace(range, new_text)
                 };
-                if result.is_ok() {
-                    document.mark_edited();
-                    true
-                } else {
-                    false
-                }
+                let outcome = result.ok()?;
+                document.mark_edited();
+                Some(outcome)
             });
         self.ime_document = None;
         self.ime_marked_range = None;
-        if edited {
-            self.platform_edit_applied(document_id, cx);
+        if let Some(outcome) = outcome {
+            self.platform_edit_applied(document_id, &outcome, cx);
         }
     }
 
@@ -23699,14 +25198,14 @@ impl EntityInputHandler for WorkspaceWindow {
             )
         };
 
-        let marked_range = {
+        let (marked_range, outcome) = {
             let Some(document) = self.vault.documents.get_mut(&document_id) else {
                 return;
             };
             let Ok(outcome) = document.editor.replace_composing(range, new_text) else {
                 return;
             };
-            let marked = outcome.new_range;
+            let marked = outcome.new_range.clone();
             if let Some(relative) = new_selected_range_utf16.as_ref() {
                 let start = utf8_offset_for_utf16_in_str(new_text, relative.start, false);
                 let end = utf8_offset_for_utf16_in_str(new_text, relative.end, true);
@@ -23718,7 +25217,7 @@ impl EntityInputHandler for WorkspaceWindow {
                 document.editor.finish_composition();
             }
             document.mark_edited();
-            marked
+            (marked, outcome)
         };
 
         if new_text.is_empty() {
@@ -23728,7 +25227,7 @@ impl EntityInputHandler for WorkspaceWindow {
             self.ime_document = Some(document_id);
             self.ime_marked_range = Some(marked_range);
         }
-        self.platform_edit_applied(document_id, cx);
+        self.platform_edit_applied(document_id, &outcome, cx);
     }
 
     fn bounds_for_range(
@@ -23796,7 +25295,7 @@ impl EntityInputHandler for WorkspaceWindow {
         let visible = editor_block::source_to_visible_byte(layout.block(), source)?;
         let local =
             editor_body_layout_local_byte(visible, layout.visible_offset, layout.layout.len());
-        let position = layout.layout.position_for_index(local)?;
+        let position = layout.layout.caret_position_for_index(local)?;
         Some(Bounds::new(
             position,
             size(px(1.0), layout.layout.line_height()),
@@ -24796,7 +26295,23 @@ impl Render for EditorSurface {
                     let line_index = row.line_index;
                     let _ = down_weak.update(app, |workspace, cx| {
                         if historical_preview {
+                            let (live_line, live_offset) = workspace
+                                .live_position_for_historical_offset(offset)
+                                .unwrap_or((line_index, offset));
+                            workspace.git.history_open = false;
+                            workspace.close_git_preview();
+                            workspace.begin_editor_click_selection(
+                                live_line,
+                                live_offset,
+                                event.click_count,
+                                event.modifiers.shift,
+                            );
+                            cx.notify();
                             return;
+                        }
+                        if workspace.git.history_open {
+                            workspace.git.history_open = false;
+                            workspace.close_git_preview();
                         }
                         if workspace.rename_edit.is_some() && !workspace.commit_rename() {
                             cx.notify();
@@ -24942,11 +26457,13 @@ impl Render for WorkspaceWindow {
             let status = (!editor_focus_active).then(|| self.render_status());
             let quick_open = self.render_spotlight(window, cx);
             let notice = self.render_notice();
-            let read_aloud_launch_panel = self.render_read_aloud_launch_panel(cx);
+            let read_aloud_launch_panel = self.render_read_aloud_launch_panel(window, cx);
             let tts_consent_overlay = self.render_tts_consent_overlay(cx);
             let vault_switcher = self.render_vault_switcher(cx);
+            let file_tooltip_overlay = self.render_file_tooltip_overlay(window);
             let context_menu = self.render_context_menu(window, cx);
             let git_history_popup = self.render_git_history_popup(cx);
+            let spell_suggestion_menu = self.render_spell_suggestion_menu(window, cx);
             let settings_overlay = self.render_settings_overlay(cx);
             let external_close_prompt = self.render_external_close_prompt(cx);
             let git_rename_prompt = self.render_git_rename_prompt(cx);
@@ -24993,7 +26510,9 @@ impl Render for WorkspaceWindow {
                     .child(tts_consent_overlay)
                     .child(vault_switcher)
                     .child(git_history_popup)
+                    .child(file_tooltip_overlay)
                     .child(context_menu)
+                    .child(spell_suggestion_menu)
                     .child(settings_overlay)
                     .child(external_close_prompt)
                     .child(git_rename_prompt),
@@ -25639,7 +27158,9 @@ fn render_editor_block(
                     canvas(
                         |_, _, _| (),
                         move |_, _, window, _| {
-                            if let Some(position) = caret_layout.position_for_index(caret_byte) {
+                            if let Some(position) =
+                                caret_layout.caret_position_for_index(caret_byte)
+                            {
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
                                         position,
@@ -25842,14 +27363,14 @@ fn render_editor_block(
         if let Some(prefix_byte) = split_prefix {
             let prefix = StyledText::new(prepared.text[..prefix_byte].to_owned())
                 .with_highlights(clip_highlights(&prepared.highlights, 0..prefix_byte));
-            let prefix_layout = prefix.layout().clone();
+            let prefix_layout = EditorTextLayout::Rich(prefix.layout().clone());
             let body_text =
                 StyledText::new(prepared.text[prefix_byte..].to_owned()).with_highlights(
                     clip_highlights(&prepared.highlights, prefix_byte..prepared.text.len()),
                 );
-            let layout = body_text.layout().clone();
+            let layout = EditorTextLayout::Rich(body_text.layout().clone());
             text_layout = Some(PendingEditorBlockLayout {
-                layout: EditorTextLayout::Rich(layout.clone()),
+                layout: layout.clone(),
                 visible_offset: prefix_byte,
             });
             let mut row = div()
@@ -25886,7 +27407,9 @@ fn render_editor_block(
                     canvas(
                         |_, _, _| (),
                         move |_, _, window, _| {
-                            if let Some(position) = caret_layout.position_for_index(caret_index) {
+                            if let Some(position) =
+                                caret_layout.caret_position_for_index(caret_index)
+                            {
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
                                         position,
@@ -25957,7 +27480,9 @@ fn render_editor_block(
                     canvas(
                         |_, _, _| (),
                         move |_, _, window, _| {
-                            if let Some(position) = caret_layout.position_for_index(caret_byte) {
+                            if let Some(position) =
+                                caret_layout.caret_position_for_index(caret_byte)
+                            {
                                 window.paint_quad(fill(
                                     gpui::Bounds::new(
                                         position,
@@ -26677,11 +28202,24 @@ fn start_watcher_service(
                     }
                 }
             }
-            while watcher.hints.recv_blocking().is_ok() {
+            while let Ok(hint) = watcher.hints.recv_blocking() {
+                let revalidate_loaded = hint.rescan || watcher.take_full_reconcile_required();
+                let hinted_paths = hint
+                    .paths
+                    .iter()
+                    .filter_map(|path| root.relative_utf8(path).ok())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
                 match full_reconcile(&root, &tree) {
                     Ok((next, deltas)) => {
                         tree = next.clone();
-                        let _ = tx.send_blocking(AppEvent::VaultReconciled { tree: next, deltas });
+                        let _ = tx.send_blocking(AppEvent::VaultWatcherReconciled {
+                            tree: next,
+                            deltas,
+                            hinted_paths,
+                            revalidate_loaded,
+                        });
                     }
                     Err(error) => {
                         let _ = tx.try_send(AppEvent::OperationFailed {
@@ -26860,6 +28398,10 @@ fn path_is_within(path: &VaultRelativePath, parent: &VaultRelativePath) -> bool 
     path.0.strip_prefix(&parent.0).is_ok()
 }
 
+fn normalize_rename_stem(value: &str) -> String {
+    value.trim().to_owned()
+}
+
 fn rename_scroll_offset(caret_x: f32, text_width: f32, viewport_width: f32) -> f32 {
     let viewport_width = viewport_width.max(1.0);
     let max_scroll = (text_width - viewport_width).max(0.0);
@@ -26931,7 +28473,24 @@ mod tests {
             cursor,
             selection_anchor: None,
             surface: RenameSurface::Header,
+            focus_editor_after_commit: false,
         }
+    }
+
+    #[test]
+    fn plain_editor_paste_preserves_blank_lines_and_only_normalizes_line_endings() {
+        assert_eq!(normalize_editor_paste_text("a\nb"), "a\nb");
+        assert_eq!(normalize_editor_paste_text("a\n\nb\n"), "a\n\nb\n");
+        assert_eq!(normalize_editor_paste_text("\n  a  \n"), "\n  a  \n");
+        assert_eq!(normalize_editor_paste_text("a\r\nb\rc"), "a\nb\nc");
+    }
+
+    #[test]
+    fn rename_normalization_trims_only_outer_unicode_whitespace() {
+        assert_eq!(normalize_rename_stem("  note  "), "note");
+        assert_eq!(normalize_rename_stem("\n\tnote name\u{2003}"), "note name");
+        assert_eq!(normalize_rename_stem("note  name"), "note  name");
+        assert_eq!(normalize_rename_stem(" \r\n\t"), "");
     }
 
     #[test]
@@ -26949,6 +28508,51 @@ mod tests {
         assert_eq!(edit.value, "abZcd");
         assert_eq!(edit.cursor, "abZ".len());
         assert_eq!(edit.selection_anchor, None);
+    }
+
+    #[test]
+    fn spellcheck_rebase_shifts_unaffected_ranges_and_drops_edited_word() {
+        let mut editor = EditorAdapter::new("bad good typo");
+        let ranges: Arc<[Range<SourceOffset>]> = Arc::from([
+            SourceOffset(0)..SourceOffset(3),
+            SourceOffset(9)..SourceOffset(13),
+        ]);
+
+        editor
+            .set_cursor(SourceOffset(4), false)
+            .expect("cursor before insertion");
+        let inserted = editor.insert("very ").expect("insert");
+        let rebased = rebase_source_ranges_after_edit(&ranges, &inserted);
+        assert_eq!(
+            rebased.as_ref(),
+            &[
+                SourceOffset(0)..SourceOffset(3),
+                SourceOffset(14)..SourceOffset(18),
+            ]
+        );
+
+        editor
+            .set_cursor(SourceOffset(1), false)
+            .expect("cursor inside misspelling");
+        let inside = editor.insert("x").expect("insert inside");
+        let rebased = rebase_source_ranges_after_edit(&rebased, &inside);
+        assert_eq!(rebased.as_ref(), &[SourceOffset(15)..SourceOffset(19)]);
+    }
+
+    #[test]
+    fn spellcheck_rebase_drops_ranges_crossed_by_deletion() {
+        let mut editor = EditorAdapter::new("one two three");
+        let ranges: Arc<[Range<SourceOffset>]> = Arc::from([
+            SourceOffset(0)..SourceOffset(3),
+            SourceOffset(4)..SourceOffset(7),
+            SourceOffset(8)..SourceOffset(13),
+        ]);
+        editor
+            .select(SourceOffset(2), SourceOffset(9))
+            .expect("selection");
+        let outcome = editor.backspace().expect("delete").expect("edit");
+        let rebased = rebase_source_ranges_after_edit(&ranges, &outcome);
+        assert_eq!(rebased.as_ref(), &[]);
     }
 
     #[test]

@@ -4,6 +4,12 @@
 //! explicit paste action we therefore query the platform clipboard for `text/html` when it is
 //! available and convert the common rich-text subset to Markdown. Plain text remains the hard
 //! fallback, so a platform bridge failure can never make paste unusable.
+//!
+//! `main.rs` declares this module as `#[cfg(test)]`, so in production only the converter half is
+//! ever exercised and the platform bridge entry points have no non-test caller. They are kept
+//! deliberately (they are the reference path for a future asynchronous "Paste as Markdown"
+//! command), so dead-code analysis is silenced here rather than at each function.
+#![allow(dead_code)]
 
 #[cfg(target_os = "macos")]
 use std::io::Write;

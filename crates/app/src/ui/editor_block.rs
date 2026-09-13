@@ -255,10 +255,12 @@ pub fn prepare_with_document_language(
             start,
             value.len(),
             base,
-            &syntax_spans,
-            &visible_search_matches,
-            &visible_misspellings,
-            visible_selection.as_ref(),
+            HighlightOverlays {
+                syntax_spans: &syntax_spans,
+                search_matches: &visible_search_matches,
+                misspellings: &visible_misspellings,
+                selection: visible_selection.as_ref(),
+            },
         );
 
         if let Some(source_range) = source_range
@@ -439,16 +441,28 @@ fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> Highlig
     highlight
 }
 
+/// Overlay inputs composed on top of one base text style. Grouped so the composition helper takes
+/// one overlay value instead of four parallel slice arguments that callers could transpose.
+struct HighlightOverlays<'a> {
+    syntax_spans: &'a [syntax::SyntaxHighlight],
+    search_matches: &'a [Range<usize>],
+    misspellings: &'a [Range<usize>],
+    selection: Option<&'a Range<usize>>,
+}
+
 fn push_composed_highlights(
     output: &mut Vec<(Range<usize>, HighlightStyle)>,
     global_start: usize,
     len: usize,
     base: HighlightStyle,
-    syntax_spans: &[syntax::SyntaxHighlight],
-    search_matches: &[Range<usize>],
-    misspellings: &[Range<usize>],
-    selection: Option<&Range<usize>>,
+    overlays: HighlightOverlays<'_>,
 ) {
+    let HighlightOverlays {
+        syntax_spans,
+        search_matches,
+        misspellings,
+        selection,
+    } = overlays;
     let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
     let mut boundaries = Vec::with_capacity(
         2 + syntax_spans.len() * 2

@@ -13,7 +13,8 @@ pub mod writer;
 pub use error::{SearchError, SearchResult as IndexResult};
 pub use model::{
     IndexAudit, IndexCommand, IndexDocument, IndexExpectedDocument, QueryInterpretation,
-    QueryInterpretationKind, SearchHit, SearchRequest, SearchScope, SearchWorkerResult,
+    QueryInterpretationKind, SearchHit, SearchOptions, SearchRequest, SearchScope, SearchStats,
+    SearchWorkerResult,
 };
 pub use query_intelligence::{QueryTokenClass, keyboard_layout_alternative};
 pub use ranking::RankComponents;
@@ -235,8 +236,21 @@ impl SearchDatabase {
         user_query: &str,
         scope: Option<&SearchScope>,
     ) -> IndexResult<Vec<SearchHit>> {
-        let Some(expression) = query::literal_fts_query(user_query)? else {
-            return Ok(Vec::new());
+        self.search_scoped_with_options(generation, user_query, scope, SearchOptions::default())
+            .map(|(hits, _)| hits)
+    }
+
+    pub fn search_scoped_with_options(
+        &self,
+        generation: QueryGeneration,
+        user_query: &str,
+        scope: Option<&SearchScope>,
+        options: SearchOptions,
+    ) -> IndexResult<(Vec<SearchHit>, SearchStats)> {
+        let Some(expression) =
+            query::literal_fts_query_with_options(user_query, options.whole_word)?
+        else {
+            return Ok((Vec::new(), SearchStats::default()));
         };
         let terms: Arc<[String]> = Arc::from(query::terms(user_query));
         let select = "SELECT f.id,f.rel_path,f.file_name,f.title,\
@@ -245,24 +259,21 @@ impl SearchDatabase {
                       notes_fts.body\n\
                       FROM notes_fts JOIN files f ON f.id=notes_fts.rowid\n\
                       WHERE notes_fts MATCH ?1";
-        let order = " ORDER BY bm25_score LIMIT 50";
+        let order = format!(" ORDER BY bm25_score LIMIT {SEARCH_CANDIDATE_FILE_LIMIT}");
 
+        let mut candidates = Vec::new();
         match scope {
             None => {
                 let mut statement = self.connection.prepare(&format!("{select}{order}"))?;
                 let rows = statement.query_map([expression], |row| {
-                    let mut hit = hit_from_row(row, generation, terms.clone())?;
-                    let body = row.get::<_, String>(6)?;
-                    summarize_body_occurrences(&mut hit, &body);
-                    Ok(hit)
+                    Ok((
+                        hit_from_row(row, generation, terms.clone())?,
+                        row.get::<_, String>(6)?,
+                    ))
                 })?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+                candidates.extend(rows.collect::<Result<Vec<_>, _>>()?);
             }
             Some(SearchScope::File(path)) => {
-                // FTS ranks one row per indexed note. Spotlight's file scope is an occurrence
-                // picker, however, so expand that confirmed file match into stable source-order
-                // literal occurrences. Keeping the FTS gate preserves query semantics/ranking;
-                // the host-side expansion gives every candidate an exact jump range.
                 let mut statement = self.connection.prepare(&format!(
                     "{select} AND f.rel_path = ?2 ORDER BY bm25_score LIMIT 1"
                 ))?;
@@ -272,25 +283,7 @@ impl SearchDatabase {
                         row.get::<_, String>(6)?,
                     ))
                 })?;
-                let mut output = Vec::new();
-                for row in rows {
-                    let (base, body) = row?;
-                    let ranges = literal_match_ranges(&body, &terms);
-                    let match_count = ranges.len();
-                    if match_count == 0 {
-                        output.push(base);
-                        continue;
-                    }
-                    for (match_index, match_range) in ranges.into_iter().enumerate() {
-                        let mut hit = base.clone();
-                        hit.snippet = snippet_around_match(&body, &match_range);
-                        hit.match_range = Some(match_range);
-                        hit.match_index = Some(match_index + 1);
-                        hit.match_count = Some(match_count);
-                        output.push(hit);
-                    }
-                }
-                Ok(output)
+                candidates.extend(rows.collect::<Result<Vec<_>, _>>()?);
             }
             Some(SearchScope::Folder(path)) => {
                 let prefix = format!("{}/%", escape_like(path.trim_end_matches('/')));
@@ -298,14 +291,74 @@ impl SearchDatabase {
                     "{select} AND f.rel_path LIKE ?2 ESCAPE '^'{order}"
                 ))?;
                 let rows = statement.query_map(params![expression, prefix], |row| {
-                    let mut hit = hit_from_row(row, generation, terms.clone())?;
-                    let body = row.get::<_, String>(6)?;
-                    summarize_body_occurrences(&mut hit, &body);
-                    Ok(hit)
+                    Ok((
+                        hit_from_row(row, generation, terms.clone())?,
+                        row.get::<_, String>(6)?,
+                    ))
                 })?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+                candidates.extend(rows.collect::<Result<Vec<_>, _>>()?);
             }
         }
+
+        Ok(expand_literal_candidates(candidates, &terms, options))
+    }
+
+    pub fn search_regex_scoped(
+        &self,
+        generation: QueryGeneration,
+        scope: Option<&SearchScope>,
+        regex: &regex::Regex,
+        whole_word: bool,
+    ) -> IndexResult<(Vec<SearchHit>, SearchStats)> {
+        // Regex without an extractable literal cannot use FTS safely as a mandatory candidate
+        // filter. Keep the scan on the background reader and cap both files and emitted
+        // occurrences. The UI receives an explicit `truncated` bit rather than silently assuming
+        // it has exhaustive results.
+        let terms: Arc<[String]> = Arc::from(Vec::<String>::new());
+        let select = "SELECT f.id,f.rel_path,f.file_name,f.title,'' AS snippet,0.0 AS bm25_score,\
+                      notes_fts.body FROM notes_fts JOIN files f ON f.id=notes_fts.rowid";
+        let limit = format!(" LIMIT {REGEX_SCAN_FILE_LIMIT}");
+        let mut candidates = Vec::new();
+        match scope {
+            None => {
+                let mut statement = self
+                    .connection
+                    .prepare(&format!("{select} ORDER BY f.rel_path{limit}"))?;
+                let rows = statement.query_map([], |row| {
+                    Ok((
+                        hit_from_row(row, generation, terms.clone())?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })?;
+                candidates.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            }
+            Some(SearchScope::File(path)) => {
+                let mut statement = self
+                    .connection
+                    .prepare(&format!("{select} WHERE f.rel_path=?1 LIMIT 1"))?;
+                let rows = statement.query_map([path], |row| {
+                    Ok((
+                        hit_from_row(row, generation, terms.clone())?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })?;
+                candidates.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            }
+            Some(SearchScope::Folder(path)) => {
+                let prefix = format!("{}/%", escape_like(path.trim_end_matches('/')));
+                let mut statement = self.connection.prepare(&format!(
+                    "{select} WHERE f.rel_path LIKE ?1 ESCAPE '^' ORDER BY f.rel_path{limit}"
+                ))?;
+                let rows = statement.query_map([prefix], |row| {
+                    Ok((
+                        hit_from_row(row, generation, terms.clone())?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })?;
+                candidates.extend(rows.collect::<Result<Vec<_>, _>>()?);
+            }
+        }
+        Ok(expand_regex_candidates(candidates, regex, whole_word))
     }
 }
 
@@ -340,26 +393,218 @@ fn hit_from_row(
     })
 }
 
-fn summarize_body_occurrences(hit: &mut SearchHit, body: &str) {
-    let ranges = literal_match_ranges(body, &hit.terms);
-    if let Some(first) = ranges.first().cloned() {
-        hit.snippet = snippet_around_match(body, &first);
-        hit.match_range = Some(first);
-        hit.match_count = Some(ranges.len());
+const SEARCH_CANDIDATE_FILE_LIMIT: usize = 256;
+const REGEX_SCAN_FILE_LIMIT: usize = 4_096;
+const SEARCH_OCCURRENCE_LIMIT: usize = 500;
+
+fn expand_literal_candidates(
+    candidates: Vec<(SearchHit, String)>,
+    terms: &[String],
+    options: SearchOptions,
+) -> (Vec<SearchHit>, SearchStats) {
+    let candidate_files = candidates.len();
+    let mut output = Vec::new();
+    let mut matched_files = 0usize;
+    let mut occurrences = 0usize;
+    let mut truncated = candidate_files >= SEARCH_CANDIDATE_FILE_LIMIT;
+
+    for (base, body) in candidates {
+        if !literal_candidate_matches(&base, &body, terms, options) {
+            continue;
+        }
+        matched_files += 1;
+        let ranges = literal_match_ranges(&body, terms, options);
+        let file_occurrences = ranges.len();
+        if file_occurrences == 0 {
+            occurrences = occurrences.saturating_add(1);
+            if output.len() < SEARCH_OCCURRENCE_LIMIT {
+                output.push(base);
+            } else {
+                truncated = true;
+            }
+            continue;
+        }
+        occurrences = occurrences.saturating_add(file_occurrences);
+        for (match_index, match_range) in ranges.into_iter().enumerate() {
+            if output.len() >= SEARCH_OCCURRENCE_LIMIT {
+                truncated = true;
+                continue;
+            }
+            let mut hit = base.clone();
+            hit.snippet = snippet_around_match(&body, &match_range);
+            hit.match_range = Some(match_range);
+            hit.match_index = Some(match_index + 1);
+            hit.match_count = Some(file_occurrences);
+            output.push(hit);
+        }
     }
+
+    (
+        output,
+        SearchStats {
+            candidate_files,
+            matched_files,
+            occurrences,
+            truncated,
+        },
+    )
 }
 
-fn literal_match_ranges(body: &str, terms: &[String]) -> Vec<std::ops::Range<usize>> {
+fn literal_candidate_matches(
+    hit: &SearchHit,
+    body: &str,
+    terms: &[String],
+    options: SearchOptions,
+) -> bool {
+    let title = hit.title.as_deref().unwrap_or_default();
+    terms.iter().enumerate().all(|(index, term)| {
+        let allow_prefix =
+            !options.whole_word && index + 1 == terms.len() && term.chars().count() >= 3;
+        [&hit.relative_path, title, body]
+            .into_iter()
+            .any(|field| !literal_term_ranges(field, term, options, allow_prefix).is_empty())
+    })
+}
+
+fn literal_match_ranges(
+    body: &str,
+    terms: &[String],
+    options: SearchOptions,
+) -> Vec<std::ops::Range<usize>> {
     let mut ranges = Vec::new();
-    for term in terms.iter().filter(|term| !term.is_empty()) {
-        let Ok(regex) = RegexBuilder::new(&regex::escape(term))
-            .case_insensitive(true)
-            .build()
-        else {
-            continue;
-        };
-        ranges.extend(regex.find_iter(body).map(|found| found.range()));
+    for (index, term) in terms
+        .iter()
+        .enumerate()
+        .filter(|(_, term)| !term.is_empty())
+    {
+        let allow_prefix =
+            !options.whole_word && index + 1 == terms.len() && term.chars().count() >= 3;
+        ranges.extend(literal_term_ranges(body, term, options, allow_prefix));
     }
+    merge_match_ranges(ranges)
+}
+
+fn literal_term_ranges(
+    text: &str,
+    term: &str,
+    options: SearchOptions,
+    allow_prefix: bool,
+) -> Vec<std::ops::Range<usize>> {
+    let Ok(regex) = RegexBuilder::new(&regex::escape(term))
+        .case_insensitive(!options.case_sensitive)
+        .build()
+    else {
+        return Vec::new();
+    };
+    regex
+        .find_iter(text)
+        .filter_map(|found| {
+            let range = found.range();
+            let left_ok = !word_char_before(text, range.start);
+            let right_ok = allow_prefix || !word_char_after(text, range.end);
+            (left_ok && right_ok).then_some(range)
+        })
+        .collect()
+}
+
+fn expand_regex_candidates(
+    candidates: Vec<(SearchHit, String)>,
+    regex: &regex::Regex,
+    whole_word: bool,
+) -> (Vec<SearchHit>, SearchStats) {
+    let candidate_files = candidates.len();
+    let mut output = Vec::new();
+    let mut matched_files = 0usize;
+    let mut occurrences = 0usize;
+    let mut truncated = candidate_files >= REGEX_SCAN_FILE_LIMIT;
+    for (base, body) in candidates {
+        let ranges = regex_match_ranges(&body, regex, whole_word);
+        let metadata_match = [
+            &base.relative_path,
+            base.title.as_deref().unwrap_or_default(),
+        ]
+        .into_iter()
+        .any(|field| regex_find_valid(field, regex, whole_word));
+        if ranges.is_empty() && !metadata_match {
+            continue;
+        }
+        matched_files += 1;
+        if ranges.is_empty() {
+            occurrences = occurrences.saturating_add(1);
+            if output.len() < SEARCH_OCCURRENCE_LIMIT {
+                output.push(base);
+            } else {
+                truncated = true;
+            }
+            continue;
+        }
+        occurrences = occurrences.saturating_add(ranges.len());
+        let count = ranges.len();
+        for (index, range) in ranges.into_iter().enumerate() {
+            if output.len() >= SEARCH_OCCURRENCE_LIMIT {
+                truncated = true;
+                continue;
+            }
+            let mut hit = base.clone();
+            hit.snippet = snippet_around_match(&body, &range);
+            hit.match_range = Some(range);
+            hit.match_index = Some(index + 1);
+            hit.match_count = Some(count);
+            output.push(hit);
+        }
+    }
+    (
+        output,
+        SearchStats {
+            candidate_files,
+            matched_files,
+            occurrences,
+            truncated,
+        },
+    )
+}
+
+fn regex_match_ranges(
+    text: &str,
+    regex: &regex::Regex,
+    whole_word: bool,
+) -> Vec<std::ops::Range<usize>> {
+    regex
+        .find_iter(text)
+        .filter_map(|found| {
+            let range = found.range();
+            (!whole_word
+                || (!word_char_before(text, range.start) && !word_char_after(text, range.end)))
+            .then_some(range)
+        })
+        .take(SEARCH_OCCURRENCE_LIMIT.saturating_add(1))
+        .collect()
+}
+
+fn regex_find_valid(text: &str, regex: &regex::Regex, whole_word: bool) -> bool {
+    regex.find_iter(text).any(|found| {
+        !whole_word
+            || (!word_char_before(text, found.start()) && !word_char_after(text, found.end()))
+    })
+}
+
+fn word_char_before(text: &str, byte: usize) -> bool {
+    text.get(..byte)
+        .and_then(|prefix| prefix.chars().next_back())
+        .is_some_and(is_search_word_char)
+}
+
+fn word_char_after(text: &str, byte: usize) -> bool {
+    text.get(byte..)
+        .and_then(|suffix| suffix.chars().next())
+        .is_some_and(is_search_word_char)
+}
+
+fn is_search_word_char(value: char) -> bool {
+    value.is_alphanumeric() || value == '_'
+}
+
+fn merge_match_ranges(mut ranges: Vec<std::ops::Range<usize>>) -> Vec<std::ops::Range<usize>> {
     ranges.sort_by_key(|range| (range.start, range.end));
     let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {
@@ -444,7 +689,7 @@ pub fn title_from_source(source: &str, file_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::title_from_source;
+    use super::*;
 
     #[test]
     fn title_scan_budget_never_slices_inside_utf8_character() {
@@ -456,5 +701,119 @@ mod tests {
     fn title_before_utf8_budget_is_still_found() {
         let source = format!("# Заголовок\n{}", "я".repeat(32_769));
         assert_eq!(title_from_source(&source, "fallback.md"), "Заголовок");
+    }
+
+    fn search_database_with_docs(
+        docs: impl IntoIterator<Item = IndexDocument>,
+    ) -> (tempfile::TempDir, SearchDatabase) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database =
+            SearchDatabase::open(dir.path().join("search.sqlite3")).expect("open search db");
+        for doc in docs {
+            database.upsert(&doc).expect("index document");
+        }
+        (dir, database)
+    }
+
+    fn test_doc(path: &str, body: impl Into<String>) -> IndexDocument {
+        let body = body.into();
+        IndexDocument {
+            relative_path: path.into(),
+            file_name: path.rsplit('/').next().unwrap_or(path).into(),
+            title: None,
+            mtime_ns: 1,
+            size_bytes: body.len() as i64,
+            body,
+            content_hash: None,
+        }
+    }
+
+    #[test]
+    fn body_prefix_search_finds_cyrillic_varsa_exact_and_longer_tokens() {
+        let (_dir, database) = search_database_with_docs([
+            test_doc("a.md", "Варса Варсавия варса"),
+            test_doc("b.md", "ничего"),
+        ]);
+        let (hits, stats) = database
+            .search_scoped_with_options(QueryGeneration(1), "Варса", None, SearchOptions::default())
+            .expect("prefix search");
+        assert_eq!(stats.matched_files, 1);
+        assert_eq!(stats.occurrences, 3);
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|hit| hit.match_range.is_some()));
+
+        let (hits, stats) = database
+            .search_scoped_with_options(QueryGeneration(2), "Варша", None, SearchOptions::default())
+            .expect("different scalar search");
+        assert!(
+            hits.is_empty(),
+            "different Cyrillic scalar must not be conflated"
+        );
+        assert_eq!(stats.matched_files, 0);
+    }
+
+    #[test]
+    fn case_and_whole_word_options_are_verified_after_fts_candidates() {
+        let (_dir, database) =
+            search_database_with_docs([test_doc("case.md", "Варса варса Варсавия XВарса")]);
+        let (case_hits, _) = database
+            .search_scoped_with_options(
+                QueryGeneration(1),
+                "Варса",
+                None,
+                SearchOptions {
+                    case_sensitive: true,
+                    whole_word: true,
+                    ..SearchOptions::default()
+                },
+            )
+            .expect("case search");
+        assert_eq!(case_hits.len(), 1);
+
+        let (folded_hits, _) = database
+            .search_scoped_with_options(
+                QueryGeneration(2),
+                "варса",
+                None,
+                SearchOptions {
+                    whole_word: true,
+                    ..SearchOptions::default()
+                },
+            )
+            .expect("folded search");
+        assert_eq!(folded_hits.len(), 2);
+    }
+
+    #[test]
+    fn global_search_is_occurrence_granular_beyond_old_fifty_row_limit() {
+        let docs = (0..60).map(|index| {
+            test_doc(
+                &format!("folder/note-{index:02}.md"),
+                "Варса Варса".to_owned(),
+            )
+        });
+        let (_dir, database) = search_database_with_docs(docs);
+        let (hits, stats) = database
+            .search_scoped_with_options(QueryGeneration(1), "Варса", None, SearchOptions::default())
+            .expect("search");
+        assert_eq!(stats.matched_files, 60);
+        assert_eq!(stats.occurrences, 120);
+        assert_eq!(hits.len(), 120);
+        assert!(!stats.truncated);
+    }
+
+    #[test]
+    fn regex_search_is_bounded_and_whole_word_aware() {
+        let (_dir, database) =
+            search_database_with_docs([test_doc("regex.md", "Варса Варсавия XВарса варса")]);
+        let regex = regex::RegexBuilder::new("[Вв]арса\\w*")
+            .build()
+            .expect("regex");
+        let (hits, stats) = database
+            .search_regex_scoped(QueryGeneration(1), None, &regex, true)
+            .expect("regex search");
+        assert_eq!(stats.matched_files, 1);
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|hit| hit.match_range.is_some()));
     }
 }

@@ -35,3 +35,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0029: Iteration 38 editor input, macOS spellcheck and minimap gesture ownership](0029-iteration-38-editor-input-spellcheck-and-minimap-gesture.md)
 - [ADR-0030: Iteration 39 editor scroll, minimap, platform spellcheck and search consistency](0030-iteration-39-editor-scroll-minimap-spellcheck-search-consistency.md)
 - [ADR-0031: Iteration 40 stable scroll ownership, index health and system-language input](0031-iteration-40-stable-scroll-index-health-and-system-language-input.md)
+- [ADR-0032: Iteration 41 search, editor geometry and runtime coherence](0032-iteration-41-search-editor-geometry-and-runtime-coherence.md)

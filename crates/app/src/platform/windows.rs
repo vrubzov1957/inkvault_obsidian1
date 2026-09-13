@@ -41,6 +41,7 @@ namespace InkVaultSpellcheck {
     interface ISpellChecker {
         [PreserveSig] int get_LanguageTag(out IntPtr value);
         [PreserveSig] int Check([MarshalAs(UnmanagedType.LPWStr)] string text, out IEnumSpellingError value);
+        [PreserveSig] int Suggest([MarshalAs(UnmanagedType.LPWStr)] string word, out IEnumString value);
     }
 
     [ComImport, Guid("803E3BD4-2828-4410-8290-418D1D73C762"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -194,6 +195,44 @@ namespace InkVaultSpellcheck {
             return ranges;
         }
 
+        public static string SuggestWord(string word) {
+            if (String.IsNullOrWhiteSpace(word)) return String.Empty;
+            Type factoryType = Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC"), true);
+            object rawFactory = Activator.CreateInstance(factoryType);
+            var factory = (ISpellCheckerFactory)rawFactory;
+            var checkers = new Dictionary<string, ISpellChecker>(StringComparer.OrdinalIgnoreCase);
+            try {
+                List<string> preferred = UserPreferredLanguages();
+                List<string> supported = SupportedLanguages(factory);
+                bool cyrillic = ScriptOf(word[0]) == 2;
+                List<string> languages = LanguagesForScript(cyrillic, preferred, supported);
+                var suggestions = new List<string>();
+                foreach (string language in languages) {
+                    ISpellChecker checker = CheckerFor(factory, language, checkers);
+                    if (checker == null) continue;
+                    IEnumString values = null;
+                    try {
+                        int hr = checker.Suggest(word, out values);
+                        if (hr != 0 || values == null) continue;
+                        while (suggestions.Count < 10) {
+                            string value;
+                            hr = values.Next(1, out value, IntPtr.Zero);
+                            if (hr != 0 || String.IsNullOrWhiteSpace(value)) break;
+                            if (!suggestions.Exists(delegate(string item) { return String.Equals(item, value, StringComparison.Ordinal); }))
+                                suggestions.Add(value);
+                        }
+                    } finally {
+                        if (values != null) Marshal.FinalReleaseComObject(values);
+                    }
+                    if (suggestions.Count >= 10) break;
+                }
+                return String.Join("\n", suggestions.ToArray());
+            } finally {
+                foreach (ISpellChecker checker in checkers.Values) Marshal.FinalReleaseComObject(checker);
+                if (rawFactory != null) Marshal.FinalReleaseComObject(rawFactory);
+            }
+        }
+
         public static string CheckFile(string path) {
             string text = System.IO.File.ReadAllText(path, System.Text.Encoding.UTF8);
             if (text.Length == 0) return String.Empty;
@@ -240,12 +279,54 @@ namespace InkVaultSpellcheck {
     }
 }
 '@
-[InkVaultSpellcheck.Bridge]::CheckFile($env:INKVAULT_SPELLCHECK_PATH)
+if ($env:INKVAULT_SPELLCHECK_WORD) {
+    [InkVaultSpellcheck.Bridge]::SuggestWord($env:INKVAULT_SPELLCHECK_WORD)
+} else {
+    [InkVaultSpellcheck.Bridge]::CheckFile($env:INKVAULT_SPELLCHECK_PATH)
+}
 "##;
 
 /// Ask Windows' system Spell Checking API for misspelled UTF-16 ranges. The API is available from
 /// Windows 8 onward and returns StartIndex/Length in UTF-16 code units, matching the conversion
 /// performed by InkVault's platform-neutral spellcheck worker.
+pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
+    if word.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Sta",
+            "-Command",
+            SPELLCHECK_SCRIPT,
+        ])
+        .env("INKVAULT_SPELLCHECK_WORD", word)
+        .output()
+        .map_err(|error| format!("could not launch Windows spell checker suggestions: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!(
+                "Windows spell checker suggestions exited with {}",
+                output.status
+            )
+        } else {
+            format!("Windows spell checker suggestions failed: {stderr}")
+        });
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|error| {
+        format!("Windows spell checker suggestions returned non-UTF-8 output: {error}")
+    })?;
+    Ok(stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(10)
+        .map(str::to_owned)
+        .collect())
+}
+
 pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> {
     if text.is_empty() {
         return Ok(Vec::new());

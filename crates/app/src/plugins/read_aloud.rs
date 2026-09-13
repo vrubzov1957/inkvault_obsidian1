@@ -139,6 +139,10 @@ pub struct SpeakEvent {
 /// so the control messages (`Pause`/`Resume`/`Stop`) stay cheap to send.
 enum WorkerRequest {
     Queue(Box<SpeakRequest>),
+    SkipTo {
+        generation: u64,
+        segment_index: usize,
+    },
     Pause,
     Resume,
     Stop,
@@ -232,6 +236,13 @@ impl ReadAloudWorker {
 
     pub fn stop(&self) {
         let _ = self.requests.try_send(WorkerRequest::Stop);
+    }
+
+    pub fn skip_to(&self, generation: u64, segment_index: usize) {
+        let _ = self.requests.try_send(WorkerRequest::SkipTo {
+            generation,
+            segment_index,
+        });
     }
 }
 
@@ -406,6 +417,21 @@ impl ReadAloudState {
         Some((self.generation, self.current()?.clone()))
     }
 
+    /// Advance exactly one chunk without invalidating the current generation or future buffer.
+    /// The worker receives the matching `SkipTo` control message and retains waiting/synthesized/
+    /// prepared entries at and after the new index.
+    pub fn move_next_preserving_buffer(&mut self) -> Option<(u64, SpeechSegment)> {
+        let plan = self.plan.as_ref()?;
+        let next = self.index.checked_add(1)?;
+        let segment = plan.segments.get(next)?.clone();
+        self.index = next;
+        self.status = PlaybackStatus::Preparing;
+        self.audible = false;
+        self.error = None;
+        self.buffer.retain(|index, _| *index >= next);
+        Some((self.generation, segment))
+    }
+
     pub fn move_paragraph(&mut self, delta: isize) -> Option<(u64, SpeechSegment)> {
         let plan = self.plan.as_ref()?;
         let current = plan.segments.get(self.index)?;
@@ -525,9 +551,55 @@ fn handle_worker_request(
                 send_event(tx, &request, SpeakEventKind::Queued);
             }
         }
+        WorkerRequest::SkipTo {
+            generation,
+            segment_index,
+        } => skip_worker_to(state, generation, segment_index),
         WorkerRequest::Pause => pause_worker(state),
         WorkerRequest::Resume => resume_worker(state),
         WorkerRequest::Stop => reset_worker(state),
+    }
+}
+
+fn skip_worker_to(state: &mut WorkerState, generation: u64, segment_index: usize) {
+    if state.generation != Some(generation) {
+        return;
+    }
+    let prepared_hit = state.prepared.contains_key(&segment_index);
+    let synthesis_hit = state
+        .synthesis
+        .iter()
+        .any(|pending| pending.request.segment_index == segment_index);
+    let waiting_hit = state
+        .waiting
+        .iter()
+        .any(|queued| queued.segment_index == segment_index);
+
+    if let Some(mut active) = state.playing.take() {
+        if active.request.generation == generation && active.request.segment_index < segment_index {
+            let _ = active.child.kill();
+            let _ = active.child.wait();
+        } else {
+            state.playing = Some(active);
+        }
+    }
+    state.waiting.retain(|request| {
+        request.generation == generation && request.segment_index >= segment_index
+    });
+    state.synthesis.retain(|pending| {
+        pending.request.generation == generation && pending.request.segment_index >= segment_index
+    });
+    state.prepared.retain(|index, prepared| {
+        *index >= segment_index && prepared.request.generation == generation
+    });
+    state.next_segment = Some(segment_index);
+    state.paused = false;
+    state.last_boundary = None;
+    if render_telemetry::enabled() {
+        eprintln!(
+            "[tts-telemetry] skip-to generation={} segment={} cache=prepared:{} synthesis:{} waiting:{}",
+            generation, segment_index, prepared_hit, synthesis_hit, waiting_hit
+        );
     }
 }
 
@@ -1477,6 +1549,67 @@ mod tests {
         });
         assert_eq!(worker_wait_timeout(&state), SYNTHESIS_POLL_INTERVAL);
         drop(tx);
+    }
+
+    #[test]
+    fn next_chunk_keeps_generation_and_future_buffer_entries() {
+        let mut state = ReadAloudState::default();
+        let (generation, _) = state.start(plan()).expect("plan starts");
+        state.buffer.insert(
+            0,
+            BufferItemDebug {
+                state: BufferItemState::Playing,
+                metrics: None,
+            },
+        );
+        state.buffer.insert(
+            1,
+            BufferItemDebug {
+                state: BufferItemState::Ready,
+                metrics: None,
+            },
+        );
+
+        let (same_generation, segment) = state
+            .move_next_preserving_buffer()
+            .expect("second segment exists");
+
+        assert_eq!(same_generation, generation);
+        assert_eq!(state.generation, generation);
+        assert_eq!(state.index, 1);
+        assert_eq!(segment.text, "b");
+        assert!(!state.buffer.contains_key(&0));
+        assert_eq!(
+            state.buffer.get(&1).map(|entry| entry.state),
+            Some(BufferItemState::Ready)
+        );
+    }
+
+    #[test]
+    fn worker_skip_to_preserves_target_and_future_prefetch() {
+        let mut state = WorkerState {
+            generation: Some(7),
+            next_segment: Some(0),
+            ..Default::default()
+        };
+        state.waiting.push_back(request(7, 0));
+        state.waiting.push_back(request(7, 2));
+        state.prepared.insert(
+            1,
+            PreparedSpeech {
+                request: request(7, 1),
+                payload: Ok(PreparedPayload::System),
+                prepared_at: Instant::now(),
+            },
+        );
+
+        skip_worker_to(&mut state, 7, 1);
+
+        assert_eq!(state.generation, Some(7));
+        assert_eq!(state.next_segment, Some(1));
+        assert!(state.prepared.contains_key(&1));
+        assert_eq!(state.waiting.len(), 1);
+        assert_eq!(state.waiting[0].segment_index, 2);
     }
 
     #[test]

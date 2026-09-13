@@ -13,6 +13,16 @@ pub enum AppEvent {
         tree: VaultTreeSnapshot,
         deltas: Vec<VaultDelta>,
     },
+    /// Reconcile result driven by an actual watcher hint. `hinted_paths` survives metadata
+    /// reconciliation so loaded documents (and the search index) can verify content even when a
+    /// same-size/coarse-mtime edit produced no `VaultDelta::Changed`. `revalidate_loaded` is set
+    /// for watcher overflow/rescan and intentionally asks the app to fingerprint loaded docs only.
+    VaultWatcherReconciled {
+        tree: VaultTreeSnapshot,
+        deltas: Vec<VaultDelta>,
+        hinted_paths: Vec<VaultRelativePath>,
+        revalidate_loaded: bool,
+    },
     NoteLoaded {
         file_id: FileId,
         relative_path: VaultRelativePath,

@@ -1,4 +1,4 @@
-use inkvault_search_index::query::literal_fts_query;
+use inkvault_search_index::query::{literal_fts_query, literal_fts_query_with_options};
 
 #[test]
 fn user_input_is_quoted_not_interpreted_as_fts_syntax() {
@@ -6,9 +6,7 @@ fn user_input_is_quoted_not_interpreted_as_fts_syntax() {
         literal_fts_query("rust \"fast\" editor")
             .expect("query")
             .as_deref(),
-        Some(
-            "\"rust\" AND \"\"\"fast\"\"\" AND (\"editor\" OR {file_name title rel_path} : \"editor\"*)"
-        )
+        Some("\"rust\" AND \"\"\"fast\"\"\" AND (\"editor\" OR \"editor\"*)")
     );
     assert_eq!(literal_fts_query("   ").expect("query"), None);
 }
@@ -17,7 +15,7 @@ fn user_input_is_quoted_not_interpreted_as_fts_syntax() {
 fn only_host_generated_last_token_prefix_can_be_an_operator() {
     assert_eq!(
         literal_fts_query("rust archi").expect("query").as_deref(),
-        Some("\"rust\" AND (\"archi\" OR {file_name title rel_path} : \"archi\"*)")
+        Some("\"rust\" AND (\"archi\" OR \"archi\"*)")
     );
     assert_eq!(
         literal_fts_query("ab").expect("query").as_deref(),
@@ -29,6 +27,24 @@ fn only_host_generated_last_token_prefix_can_be_an_operator() {
     assert!(injected.contains("\"OR\""));
     assert!(injected.contains("\"title:*\"\"\""));
     assert!(!injected.contains(" OR title:"));
+}
+
+#[test]
+fn cyrillic_final_token_gets_host_generated_body_prefix_branch() {
+    assert_eq!(
+        literal_fts_query("Варса").expect("query").as_deref(),
+        Some("(\"Варса\" OR \"Варса\"*)")
+    );
+}
+
+#[test]
+fn whole_word_disables_body_prefix_branch() {
+    assert_eq!(
+        literal_fts_query_with_options("Варса", true)
+            .expect("query")
+            .as_deref(),
+        Some("\"Варса\"")
+    );
 }
 
 #[test]

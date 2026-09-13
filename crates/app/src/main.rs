@@ -13,6 +13,11 @@ mod models;
 mod platform;
 mod plugins;
 mod render_telemetry;
+// Rich clipboard conversion is retained as a tested converter/reference path, but normal editor
+// paste is intentionally the GPUI-provided plain text path so foreground input never spawns
+// osascript/PowerShell/xclip. Re-enable the module in production only behind an explicit,
+// asynchronous "Paste as Markdown" command.
+#[cfg(test)]
 mod rich_clipboard;
 mod search_highlight;
 mod spellcheck;

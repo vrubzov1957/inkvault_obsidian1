@@ -4460,3 +4460,67 @@ single-scroll-authority or disposable-index architecture.
 - Tree folder disclosure is presentation-only; one shared row click owns toggle behavior. The vault
   footer uses the closed-folder triangle, and the switcher remains compact, icon/path-free and
   searchable by vault folder name.
+
+## 35.19. Iteration 41 first-half search, minimap, spell and caret-coherence amendment
+
+ADR-0032 preserves the existing editor/index/platform boundaries while refining how current geometry,
+edit revisions and search semantics are observed.
+
+- SQLite FTS5 remains the sole lexical full-text authority. Literal user text is always quoted. For a
+  non-whole-word query, InkVault may generate an exact-or-prefix branch for the final token after
+  three Unicode scalar values, including body text. Global/folder/file content results are
+  occurrence-granular, bounded, virtualized and publish explicit candidate/matched/occurrence/
+  truncation stats. Regex stays background/cancellable and bounded. **Smart Match** is the UI name
+  for layout/typo assistance; regex suppresses its execution without deleting the preference.
+- The editor `ListState` remains the only scroll authority. A minimap viewport marker may use a
+  completed-prepaint observation only when its captured list offset is still current, and marker
+  start + extent MUST come from that same observation. Cold/stale frames fall back coherently to
+  stable source-unit estimates.
+- Misspelling decorations are revision-preserving provisional state. `EditOutcome` rebases unaffected
+  cached ranges synchronously and drops only ranges touched by the edit; the background system
+  spellchecker remains authoritative. Spelling suggestions are explicit Alt+Enter/Option+Enter work,
+  revision/range guarded and capped; no platform suggestion call is performed per keystroke.
+- Collapsed caret geometry uses downstream affinity at exact soft-wrap boundaries. ADR-0031's ban on
+  edit-input animation remains the default, with one narrow exception: Enter from a caret already
+  far outside the viewport may animate the existing list briefly toward the caret, and stale motion
+  is cancelled by newer/manual navigation. The source edit itself is never delayed.
+- Markdown wrapping shortcuts are language-gated. Shift+8 wraps a non-empty Markdown selection with
+  `*`; code/plain-text input remains literal. Tab from inline-title rename follows the normal
+  rename/Git lifecycle, then focuses content at source byte zero only after successful/no-op commit.
+
+## 35.20. Iteration 41 runtime/state-preserving second-half amendment
+
+ADR-0032 extends the first-half search/editor-coherence rules to foreground input, filesystem hints
+and Read Aloud transitions without introducing new authorities.
+
+- Standard editor paste is literal GPUI clipboard text: canonicalize CRLF/CR to `\n`, preserve all
+  other whitespace/newline structure, and do not launch rich-clipboard child processes or
+  HTML/RTF-to-Markdown conversion from the foreground paste handler. Any future rich-to-Markdown
+  action must be explicit, asynchronous and guarded against stale document/selection state.
+- Watcher hints MUST survive reconciliation as normalized paths. Loaded documents named by a hint
+  are reread/fingerprinted even when metadata produced no `Changed` delta; overflow/rescan verifies
+  loaded documents only. Hinted Markdown files also enter incremental index upsert so same-size or
+  coarse-mtime edits cannot leave editor/search content stale. Fingerprint equality still absorbs
+  self-save echoes and dirty local documents still enter conflict instead of being overwritten.
+- Clean external reload preserves/clamps cursor, selection and the current top source-line anchor;
+  projection/minimap/spell derived state is then invalidated from the reloaded canonical document.
+- Rename normalization belongs to the shared commit path. Header, Tree and Flat surfaces trim outer
+  Unicode whitespace before equality, duplicate, Git and filesystem decisions; Flat rename remains
+  an inline Flat Files operation rather than switching to Tree.
+- Popup dismissal owns one pointer sequence and occludes underlying controls. In particular the vault
+  switcher uses a backdrop/owner close path rather than debounce timers, so its trigger can close an
+  open menu without reopening it.
+- Read Aloud Minimize is presentation-only: it MUST NOT stop playback/render work, advance generation
+  or clear buffers. The panel filename comes from the speech plan's document. Next chunk is a
+  same-generation `SkipTo` that preserves cached target/future waiting, synthesis and prepared
+  entries; backward/paragraph navigation may retain the existing reset path.
+- Git-history pointer exit restores the live editor before placing a caret, while Up/Down history
+  preview remains keyboard-owned. Long history lists expose a scrollbar derived from the same
+  `ListState` rather than a second scroll position.
+- This amendment supersedes §35.16's native file-tooltip placement rule. GPUI 0.2.2 does not expose a
+  below/right placement policy for the stock pointer tooltip, so file/tree/breadcrumb metadata uses
+  one delayed workspace-owned overlay. Sidebar rows prefer the area right of the sidebar and
+  breadcrumbs prefer below; bounded right/above fallbacks keep the triggering filename unobscured.
+  The overlay is presentation-only and does not occlude pointer input.
+- Dynamic one-line path/status labels use bounded, UTF-8-safe trailing ellipsis based on shaped width
+  while InkVault is pinned to GPUI 0.2.2; do not truncate by scalar/byte count.

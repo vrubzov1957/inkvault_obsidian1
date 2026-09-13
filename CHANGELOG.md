@@ -1,5 +1,36 @@
 # Changelog
 
+## Iteration 41 — search/editor coherence and state-preserving runtime transitions — 2026-09-13
+
+- Added occurrence-granular indexed search with literal-safe body-prefix matching, explicit Regex /
+  Match case / Whole word / Smart Match controls, bounded stats/truncation reporting and Cyrillic /
+  >100-occurrence regression coverage.
+- Restored real Unicode search-eval fixture paths that had been package-escaped as `#U....`, without
+  changing their contents.
+- Made the minimap viewport marker consume one coherent completed-prepaint observation for both top
+  and visible extent, falling back to stable source units when the captured list offset is stale.
+- Kept spelling underlines visible across edits by rebasing unaffected cached ranges from
+  `EditOutcome`; added on-demand system spelling suggestions on Alt+Enter / Option+Enter.
+- Added downstream caret affinity at exact soft-wrap boundaries and a narrow cancellable animation
+  for Enter when the caret was already far outside the visible viewport.
+- Added Markdown-only Shift+8 selection wrapping and Tab-from-inline-title commit/focus-to-content.
+- Moved the Tree/Flat toolbar below the file surface and above the vault footer; gave the vault
+  switcher an occluding backdrop so the current-vault trigger closes it without click-through or
+  close/reopen races.
+- Made normal editor paste an immediate literal GPUI plain-text edit with newline canonicalization
+  only, removing platform rich-clipboard child processes from the foreground paste path.
+- Replaced pointer-overlapping file metadata tooltips with one delayed bounded overlay that prefers
+  right-of-sidebar/below-breadcrumb placement; bounded Flat Files folder labels to one third of the
+  sidebar with UTF-8-safe shaped trailing ellipsis.
+- Propagated watcher hint paths through reconcile so loaded documents and the search index verify
+  same-size/coarse-mtime external edits; clean reloads preserve/clamp cursor, selection and top line.
+- Unified trim/equality/duplicate/Git/filesystem rename semantics and added native inline Flat Files
+  rename without switching to Tree.
+- Closing Git history by clicking the editor now returns to live content and places a live caret; long
+  virtualized history lists expose a dedicated scrollbar while keyboard preview remains unchanged.
+- Added Read Aloud Minimize, speech-plan filename display, and same-generation Next navigation that
+  retains already waiting/synthesizing/prepared successor chunks instead of clearing prefetch.
+
 ## Iteration 40 — stable editing, minimap gestures, multilingual spelling and index health — 2026-09-12
 
 - Removed edit-time caret recentering and preserved the logical editor top across small row

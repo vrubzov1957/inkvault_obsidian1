@@ -3,7 +3,9 @@ use crate::spotlight::{
     model::{SpotlightItem, SpotlightItemKey, SpotlightScope},
 };
 use inkvault_core::{DocumentId, QueryGeneration, Revision, SourceOffset, quick_open::PathItem};
-use inkvault_search_index::{QueryInterpretation, SearchHit, SearchScope};
+use inkvault_search_index::{
+    QueryInterpretation, SearchHit, SearchOptions, SearchScope, SearchStats,
+};
 use std::{
     ops::Range,
     sync::Arc,
@@ -208,16 +210,24 @@ pub struct SearchState {
     pub last_dispatched_query: String,
     pub last_dispatched_scope: Option<SearchScope>,
     pub last_dispatched_forced_raw: bool,
+    pub last_dispatched_options: SearchOptions,
     pub forced_raw: bool,
-    /// Enables keyboard-layout and typo intelligence. When false, both navigation and FTS use
-    /// the literal query exactly as typed. This preference is session-local by design.
+    /// Treat the query as a Rust regular expression. Regex execution stays on the search worker.
+    pub regex_search: bool,
+    /// Verify occurrence ranges with exact case after FTS candidate narrowing.
+    pub case_sensitive: bool,
+    /// Require Unicode word boundaries around literal/regex matches.
+    pub whole_word: bool,
+    /// Enables keyboard-layout and typo intelligence. The persisted setting keeps its historical
+    /// `loose_search` name for schema compatibility; the product surface calls this Smart Match.
     pub loose_search: bool,
     pub interpretation: Option<QueryInterpretation>,
+    pub stats: SearchStats,
     pub spotlight_navigation_layout: Option<String>,
     pub indexing: Option<(usize, usize)>,
     pub pending_jump: Option<PendingSearchJump>,
     pub highlight_generation: u64,
-    pub highlight_last_request: Option<(DocumentId, Revision, String)>,
+    pub highlight_last_request: Option<(DocumentId, Revision, String, SearchOptions)>,
     pub highlight_document: Option<DocumentId>,
     pub highlight_revision: Option<Revision>,
     pub highlight_query: String,
@@ -375,12 +385,24 @@ impl SearchState {
         true
     }
 
+    #[must_use]
+    pub fn options(&self) -> SearchOptions {
+        SearchOptions {
+            regex: self.regex_search,
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+            smart_match: self.loose_search,
+        }
+    }
+
     pub fn clear_spotlight_async_results(&mut self) {
         self.spotlight_content.clear();
         self.last_dispatched_query.clear();
         self.last_dispatched_scope = None;
         self.last_dispatched_forced_raw = false;
+        self.last_dispatched_options = SearchOptions::default();
         self.interpretation = None;
+        self.stats = SearchStats::default();
         self.spotlight_navigation_layout = None;
     }
 }
@@ -410,9 +432,14 @@ impl Default for SearchState {
             last_dispatched_query: String::new(),
             last_dispatched_scope: None,
             last_dispatched_forced_raw: false,
+            last_dispatched_options: SearchOptions::default(),
             forced_raw: false,
+            regex_search: false,
+            case_sensitive: false,
+            whole_word: false,
             loose_search: true,
             interpretation: None,
+            stats: SearchStats::default(),
             spotlight_navigation_layout: None,
             indexing: None,
             pending_jump: None,
