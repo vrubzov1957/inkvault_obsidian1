@@ -222,7 +222,12 @@ trim, Git history, Flat rename, current-vault click, TTS). Отдельный fi
 - `crates/app/src/platform/macos.rs` → NSSpellChecker suggestion bridge.
 - `crates/app/src/platform/windows.rs` → ISpellChecker suggestion bridge внутри безопасного raw string.
 - `crates/app/src/plugins/read_aloud.rs` → same-generation Next/SkipTo and buffer-prefetch retention.
-- `crates/app/src/ui/icons.rs` → search mode + Read Aloud minimize icon registration.
+- `crates/app/src/ui/icons.rs` → search mode + Read Aloud minimize icon **constants** и `ALL`-список
+  всех bundled icon paths (единый источник для registration-guard'а). Регистрация как таковая живёт
+  не здесь, а в `crates/app/src/assets.rs`.
+- `crates/app/src/assets.rs` → arms для пяти новых icons в whitelist-match `Assets::load` плюс тест
+  `every_declared_icon_resolves_through_the_asset_source`, который валит сборку, если объявленный
+  icon не зарегистрирован.
 
 ### Search index
 
@@ -286,6 +291,9 @@ trim, Git history, Flat rename, current-vault click, TTS). Отдельный fi
 - `bash -n scripts/source-audit.sh` → **passed**.
 - `find scripts -name '*.sh' ... bash -n` → **passed** → все repository shell scripts parse.
 - TOML/JSON parse + SVG XML parse → **passed** → все repo TOML/JSON и SVG, включая пять новых icons.
+  Это проверяет только синтаксис разметки: связка «новый icon constant → arm в `Assets::load`» в
+  первичном окружении не проверялась вообще, и именно там оказался реальный дефект (см. addendum,
+  пункт 4).
 - Baseline/final SHA-256 manifest comparison → **passed** → только три encoded fixture paths removed;
   их Unicode replacements byte-identical; иных unexplained baseline deletions нет.
 - Python `sqlite3` FTS5 probe с выражением `("Варса" OR "Варса"*)` → **passed** → exact-or-prefix
@@ -330,7 +338,7 @@ trim, Git history, Flat rename, current-vault click, TTS). Отдельный fi
   выше, чем `FAIL=0` в списке выше, не из-за source: причина — диалект `grep` этого хоста, см.
   последний абзац addendum.
 
-Повторный прогон нашёл и закрыл три реальных source-level расхождения, которые первичное окружение
+Повторный прогон нашёл и закрыл четыре реальных source-level расхождения, которые первичное окружение
 обнаружить не могло:
 
 1. `crates/app/src/ui/window.rs`: ветка hanging-prefix + body передавала в caret paint сырой
@@ -344,6 +352,18 @@ trim, Git history, Flat rename, current-vault click, TTS). Отдельный fi
 3. `fixtures/search-eval/corpus/#U0440...#U0439`: пустой неотслеживаемый каталог, оставшийся от
    старой package-escaped упаковки, попадал под Iteration 41 guard «никаких `#U*` fixtures»;
    удалён.
+4. `crates/app/src/assets.rs`: пять новых Iteration 41 icons были объявлены константами в
+   `crates/app/src/ui/icons.rs` и присутствовали как файлы, но их arms **не** были добавлены в
+   whitelist-match `Assets::load`. `Assets::load` возвращал `None`, `SvgRenderer::render` на это
+   отвечает `Ok(None)`, а `Window::paint_svg` делает ранний `return Ok(())` — то есть не рисует
+   ничего и **не логирует ошибку**. В UI это выглядело как пустые квадраты: четыре search-mode
+   controls (Regex / Match case / Whole word / Smart Match) и TTS-кнопка Minimize
+   (`read-aloud-minimize.svg`). Добавлены недостающие arms; чтобы класс дефекта не повторился,
+   введён `ui::icons::ALL` (список путей через сами константы), unit-тест
+   `assets::tests::every_declared_icon_resolves_through_the_asset_source` и audit guard
+   «every bundled icon asset is registered by the asset source». Тест проверен на отказ: при
+   искусственно снятом arm он падает с сообщением `icon \`icons/search-regex.svg\` is declared but
+   not registered`.
 
 Дополнительно актуализирован один устаревший guard: Iteration 22 guard проверял точную строку
 `let prefix_layout = prefix.layout().clone()`, которая после правки (1) стала

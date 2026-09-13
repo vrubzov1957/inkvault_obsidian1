@@ -83,6 +83,16 @@ impl AssetSource for Assets {
         }
         let bytes: Option<&'static [u8]> = match path {
             "icons/search.svg" => Some(include_bytes!("../assets/icons/search.svg")),
+            "icons/search-regex.svg" => Some(include_bytes!("../assets/icons/search-regex.svg")),
+            "icons/search-match-case.svg" => {
+                Some(include_bytes!("../assets/icons/search-match-case.svg"))
+            }
+            "icons/search-whole-word.svg" => {
+                Some(include_bytes!("../assets/icons/search-whole-word.svg"))
+            }
+            "icons/search-smart-match.svg" => {
+                Some(include_bytes!("../assets/icons/search-smart-match.svg"))
+            }
             "icons/folder.svg" => Some(include_bytes!("../assets/icons/folder.svg")),
             "icons/chevron-right.svg" => Some(include_bytes!("../assets/icons/chevron-right.svg")),
             "icons/chevron-down.svg" => Some(include_bytes!("../assets/icons/chevron-down.svg")),
@@ -98,6 +108,9 @@ impl AssetSource for Assets {
             "icons/plus.svg" => Some(include_bytes!("../assets/icons/plus.svg")),
             "icons/book-open.svg" => Some(include_bytes!("../assets/icons/book-open.svg")),
             "icons/tts-speaker.svg" => Some(include_bytes!("../assets/icons/tts-speaker.svg")),
+            "icons/read-aloud-minimize.svg" => {
+                Some(include_bytes!("../assets/icons/read-aloud-minimize.svg"))
+            }
             "icons/arrow-left.svg" => Some(include_bytes!("../assets/icons/arrow-left.svg")),
             "icons/arrow-right.svg" => Some(include_bytes!("../assets/icons/arrow-right.svg")),
             "icons/arrow-up.svg" => Some(include_bytes!("../assets/icons/arrow-up.svg")),
@@ -171,6 +184,62 @@ fn plugin_icon_id(path: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_declared_icon_resolves_through_the_asset_source() {
+        // `Assets::load` is an exhaustive whitelist, and a miss is silent: the `Svg` element simply
+        // paints nothing, so the control looks empty instead of failing. Iteration 41 shipped five
+        // new icons (`search-regex`, `search-match-case`, `search-whole-word`, `search-smart-match`,
+        // `read-aloud-minimize`) whose constants were added to `ui::icons` but whose arms were never
+        // added here, and every one of them rendered as a blank box. This test is the guard.
+        for &path in crate::ui::icons::ALL {
+            let loaded = Assets
+                .load(path)
+                .unwrap_or_else(|error| panic!("loading `{path}` failed: {error}"));
+            let bytes =
+                loaded.unwrap_or_else(|| panic!("icon `{path}` is declared but not registered"));
+            assert!(!bytes.is_empty(), "icon `{path}` is registered but empty");
+            assert!(
+                bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml"),
+                "icon `{path}` is registered but does not look like SVG"
+            );
+        }
+    }
+
+    #[test]
+    fn every_bundled_icon_file_is_registered() {
+        // The mirror image of the test below, and the half that cannot drift: this walks the icon
+        // directory itself instead of a maintained list, so an SVG that is added to
+        // `crates/app/assets/icons/` without a matching arm here is caught even if nobody remembered
+        // to declare a constant for it. `CARGO_MANIFEST_DIR` is the crate root, and the directory is
+        // guaranteed to exist because `include_bytes!` above already depends on it at compile time.
+        let icon_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons");
+        let mut checked = 0_usize;
+        for entry in fs::read_dir(icon_dir).expect("icon directory must be readable") {
+            let path = entry.expect("icon directory entry must be readable").path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("svg") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("icon file name must be valid UTF-8");
+            let virtual_path = format!("icons/{name}");
+            let loaded = Assets
+                .load(&virtual_path)
+                .unwrap_or_else(|error| panic!("loading `{virtual_path}` failed: {error}"));
+            assert!(
+                loaded.is_some(),
+                "`{virtual_path}` exists on disk but is not registered in Assets::load"
+            );
+            checked += 1;
+        }
+        // Guards against the scan silently finding nothing (a wrong directory, a moved asset tree).
+        assert!(
+            checked >= 40,
+            "expected to scan the bundled icon set, only found {checked} SVGs"
+        );
+    }
 
     #[test]
     fn plugin_icon_virtual_paths_reject_traversal() {

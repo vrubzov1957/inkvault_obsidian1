@@ -40,6 +40,57 @@ pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
 pub const MORE: &str = "icons/more.svg";
 pub const CHECK: &str = "icons/check.svg";
 
+/// Every bundled icon path, listed through the constants above so this array cannot drift from
+/// them. `assets::Assets` is a whitelist: a path that is missing there resolves to `None` and the
+/// `Svg` element paints nothing, which shows up in the UI as an empty control rather than as an
+/// error. `assets::tests::every_declared_icon_resolves_through_the_asset_source` iterates this
+/// array, so a new icon constant that was never registered fails the build instead of shipping.
+///
+/// Test-only: nothing in the production UI needs to enumerate icons, and compiling it into the
+/// binary would make it dead code there.
+#[cfg(test)]
+pub const ALL: &[&str] = &[
+    SEARCH,
+    SEARCH_REGEX,
+    SEARCH_MATCH_CASE,
+    SEARCH_WHOLE_WORD,
+    SEARCH_SMART_MATCH,
+    FOLDER,
+    CHEVRON_DOWN,
+    CHEVRON_UP,
+    EDIT,
+    FOLDER_PLUS,
+    SORT,
+    PANEL_LEFT,
+    CLOSE,
+    ARROW_LEFT,
+    ARROW_RIGHT,
+    ARROW_UP,
+    COLLAPSE,
+    SETTINGS,
+    GIT_BRANCH,
+    FILES_FLAT,
+    TREE_FOLDER,
+    TREE_FILE,
+    TRIANGLE_RIGHT,
+    TRIANGLE_DOWN,
+    PLAY,
+    TTS_PLAY,
+    TTS_PAUSE,
+    TTS_RETRY,
+    TTS_PREVIOUS,
+    TTS_NEXT,
+    TTS_PREVIOUS_PARAGRAPH,
+    TTS_NEXT_PARAGRAPH,
+    TTS_FOLLOW,
+    BOOK_OPEN,
+    TTS_SPEAKER,
+    READ_ALOUD_MINIMIZE,
+    FOCUS_EXPAND,
+    MORE,
+    CHECK,
+];
+
 #[must_use]
 pub fn icon(path: impl Into<SharedString>, size: f32, color: impl Into<Hsla>) -> Svg {
     svg().size(rems(size / 16.0)).path(path).text_color(color)

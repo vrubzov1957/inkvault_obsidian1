@@ -335,6 +335,23 @@ check "boot-fix3 dead path warning is addressed" grep_q 'Failed to open \{\}: \{
 check "old unused VaultModel path_item helper removed" not_grep 'pub fn path_item' crates/app/src/models/vault_model.rs
 check "embedded GPUI asset source is installed" bash -c 'gq -q "Application::new()" crates/app/src/main.rs && gq -q "with_assets(assets::Assets)" crates/app/src/main.rs'
 check "SVG icon asset source exists" grep_q 'impl AssetSource for Assets' crates/app/src/assets.rs
+# `Assets::load` is a whitelist match, and GPUI treats a miss as "draw nothing": `SvgRenderer::render`
+# returns `Ok(None)` for an unregistered path and `paint_svg` returns early without painting or
+# logging. Iteration 41 therefore shipped five icons whose constants and SVG files existed but whose
+# arms were never added here, and every one of them rendered as a blank box in the UI. This guard is
+# the structural half of the fix; `assets::tests::every_declared_icon_resolves_through_the_asset_source`
+# is the fast in-process half.
+check "every bundled icon asset is registered by the asset source" bash -c '
+  missing=""
+  for f in crates/app/assets/icons/*.svg; do
+    n=${f##*/}
+    gq -q "icons/$n" crates/app/src/assets.rs || missing="$missing $n"
+  done
+  if [[ -n "$missing" ]]; then
+    printf "unregistered icon assets:%s\n" "$missing" >&2
+    exit 1
+  fi
+'
 check "top/tab/sidebar controls use SVG icon helper" grep_q 'icons::icon\(' crates/app/src/ui/window.rs
 check "tab labels are clipped with ellipsis" grep_q 'text_ellipsis\(\)' crates/app/src/ui/window.rs
 check "tabs synchronize the tree selection" grep_q 'self\.vault\.selected_node = self\.vault\.active_file\(\)' crates/app/src/ui/window.rs
@@ -1346,14 +1363,14 @@ check "Iteration 40 architecture decision and report are bundled" bash -c 'test 
 
 # Iteration 41: explicit search semantics, coherent editor geometry, foreground-light paste,
 # watcher-hint content verification and state-preserving sidebar/Git/TTS transitions.
-check "Iteration 41 search modes use bounded occurrence results and repaired Unicode fixtures" bash -c 'for f in search-regex search-match-case search-whole-word search-smart-match; do test -f "crates/app/assets/icons/$f.svg" || exit 1; done && gq -q "pub struct SearchOptions" crates/search-index/src/model.rs && gq -q "SEARCH_OCCURRENCE_LIMIT: usize = 500" crates/search-index/src/lib.rs && test -f "fixtures/search-eval/corpus/русский/порт.md" && ! find fixtures/search-eval/corpus -name "#U*" -print -quit | grep -q .'
+check "Iteration 41 search modes use bounded occurrence results and repaired Unicode fixtures" bash -c 'for f in search-regex search-match-case search-whole-word search-smart-match; do test -f "crates/app/assets/icons/$f.svg" || exit 1; gq -q "icons/$f.svg" crates/app/src/assets.rs || exit 1; gq -q "SEARCH_$(printf "%s" "${f#search-}" | tr "[:lower:]-" "[:upper:]_")" crates/app/src/ui/icons.rs || exit 1; done && gq -q "pub struct SearchOptions" crates/search-index/src/model.rs && gq -q "SEARCH_OCCURRENCE_LIMIT: usize = 500" crates/search-index/src/lib.rs && test -f "fixtures/search-eval/corpus/русский/порт.md" && ! find fixtures/search-eval/corpus -name "#U*" -print -quit | grep -q .'
 check "Iteration 41 minimap and spelling edits preserve completed-frame and revision coherence" bash -c 'gq -q "fn minimap_viewport_rows" crates/app/src/ui/window.rs && gq -q "editor_scrollbar_observed_units" crates/app/src/ui/window.rs && ! gq -q "fn minimap_interaction_height" crates/app/src/ui/window.rs && gq -q "fn rebase_source_ranges_after_edit" crates/app/src/ui/window.rs'
 check "Iteration 41 caret and input features include downstream wrap affinity and on-demand spelling suggestions" bash -c 'gq -q "fn caret_position_for_index" crates/app/src/ui/window.rs && gq -q "animate_far_offscreen_enter_to_caret" crates/app/src/ui/window.rs && gq -q "fn request_spell_suggestions" crates/app/src/ui/window.rs && gq -q "SuggestWord" crates/app/src/platform/windows.rs && gq -q "guessesForWordRange" crates/app/src/platform/macos.rs && gq -q "focus_active_editor_start_after_rename" crates/app/src/ui/window.rs && gq -q "apply_markdown_wrap(\"*\"" crates/app/src/ui/window.rs'
 check "Iteration 41 architecture decision and handbook amendments are bundled" bash -c 'test -f docs/adr/0032-iteration-41-search-editor-geometry-and-runtime-coherence.md && gq -q "ADR-0032" docs/adr/README.md && gq -q "35.19. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -q "35.20. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
 check "Iteration 41 plain paste, trim and Flat rename preserve input/view ownership" bash -c 'gq -q "fn normalize_editor_paste_text" crates/app/src/ui/window.rs && gq -A35 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "normalize_editor_paste_text" && gq -q "normalize_rename_stem" crates/app/src/ui/window.rs && gq -q "RenameSurface::Flat" crates/app/src/ui/window.rs && gq -q "folder_max_width = (sidebar_width / 3.0)" crates/app/src/ui/window.rs'
 check "Iteration 41 watcher hints survive reconcile for loaded-document verification and reindex" bash -c 'gq -q "VaultWatcherReconciled" crates/app/src/app_events.rs && gq -q "revalidate_loaded_documents_from_hints" crates/app/src/ui/window.rs && gq -A80 "fn start_watcher_service" crates/app/src/ui/window.rs | grep -q "hinted_paths" && gq -q "fn reindex_vault_deltas" crates/app/src/ui/window.rs'
 check "Iteration 41 popup and Git-history controls keep pointer and list ownership explicit" bash -c 'gq -q "vault-switcher-backdrop" crates/app/src/ui/window.rs && gq -q "fn close_vault_switcher" crates/app/src/ui/window.rs && gq -q "ScrollbarKind::GitHistory" crates/app/src/ui/window.rs && gq -q "live_position_for_historical_offset" crates/app/src/ui/window.rs'
-check "Iteration 41 Read Aloud minimize and Next preserve live TTS state and prefetch" bash -c 'test -f crates/app/assets/icons/read-aloud-minimize.svg && gq -q "fn minimize_read_aloud_panel" crates/app/src/ui/window.rs && gq -q "move_next_preserving_buffer" crates/app/src/plugins/read_aloud.rs && gq -q "WorkerRequest::SkipTo" crates/app/src/plugins/read_aloud.rs && gq -q "read-aloud-spoken-file" crates/app/src/ui/window.rs'
+check "Iteration 41 Read Aloud minimize and Next preserve live TTS state and prefetch" bash -c 'test -f crates/app/assets/icons/read-aloud-minimize.svg && gq -q "icons/read-aloud-minimize.svg" crates/app/src/assets.rs && gq -q "READ_ALOUD_MINIMIZE" crates/app/src/ui/icons.rs && gq -q "fn minimize_read_aloud_panel" crates/app/src/ui/window.rs && gq -q "move_next_preserving_buffer" crates/app/src/plugins/read_aloud.rs && gq -q "WorkerRequest::SkipTo" crates/app/src/plugins/read_aloud.rs && gq -q "read-aloud-spoken-file" crates/app/src/ui/window.rs'
 check "Iteration 41 file metadata hover uses bounded custom placement and final report is bundled" bash -c 'gq -q "struct FileTooltipOverlay" crates/app/src/ui/window.rs && gq -q "fn begin_file_tooltip" crates/app/src/ui/window.rs && gq -q "FileTooltipPlacement::Sidebar" crates/app/src/ui/window.rs && gq -q "FileTooltipPlacement::Breadcrumb" crates/app/src/ui/window.rs && test -f docs/iteration_reports/inkvault-iteration-41-report.md'
 
 audit_end_ms=$(date +%s)
