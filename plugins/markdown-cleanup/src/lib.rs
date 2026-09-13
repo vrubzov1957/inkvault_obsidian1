@@ -1,7 +1,7 @@
 use inkvault_markdown_cleanup::{CleanupMode, transform};
 use inkvault_plugin_sdk::{
-    DocumentTransform, TextEdit, TransformError, TransformInput, TransformOutput,
-    Warning, validate_output,
+    DocumentTransform, TextEdit, TransformError, TransformInput, TransformOutput, Warning,
+    validate_output,
 };
 
 pub struct MarkdownCleanupPlugin;
@@ -68,8 +68,8 @@ mod guest {
                     LineEnding::Crlf => SdkLineEnding::Crlf,
                 },
             };
-            let output = <MarkdownCleanupPlugin as DocumentTransform>::run(sdk_input)
-                .map_err(map_error)?;
+            let output =
+                <MarkdownCleanupPlugin as DocumentTransform>::run(sdk_input).map_err(map_error)?;
             Ok(TransformOutput {
                 edits: output
                     .edits
@@ -114,15 +114,49 @@ mod tests {
     use super::*;
     use inkvault_plugin_sdk::LineEnding;
 
+    /// Apply SDK edits the way a host applies them: highest byte range first, so ranges that are
+    /// still ahead of the cursor stay valid while later ones are rewritten.
+    fn apply(source: &str, edits: &[TextEdit]) -> String {
+        let mut out = source.to_owned();
+        for edit in edits.iter().rev() {
+            out.replace_range(
+                edit.start_byte as usize..edit.end_byte as usize,
+                &edit.replacement,
+            );
+        }
+        out
+    }
+
     #[test]
     fn example_plugin_logic_runs_through_the_public_sdk_contract() {
+        let source = "* one\n+ two\n";
         let input = TransformInput {
             command_id: "markdown.cleanup.normalize".into(),
-            source: "* one\n+ two\n".into(),
+            source: source.into(),
             preferred_line_ending: LineEnding::Lf,
         };
         let output = <MarkdownCleanupPlugin as DocumentTransform>::run(input).unwrap();
-        assert_eq!(output.edits.len(), 2);
-        assert!(output.edits.iter().all(|edit| edit.replacement == "-"));
+        // `inkvault_markdown_cleanup::transform` coalesces nearby micro-edits into transport-sized
+        // batches before returning, so this asserts the applied document and the published summary
+        // contract rather than a raw edit count or single-character replacements.
+        assert!(!output.edits.is_empty());
+        assert_eq!(apply(source, &output.edits), "- one\n- two\n");
+        assert!(output.summary.starts_with("Partial cleanup: "));
+        assert_eq!(output.warnings.len(), 1);
+        assert_eq!(output.warnings[0].code, "lossy-partial-cleanup");
+    }
+
+    #[test]
+    fn example_plugin_rejects_unsupported_commands_through_the_sdk_contract() {
+        let input = TransformInput {
+            command_id: "markdown.cleanup.unknown".into(),
+            source: "text\n".into(),
+            preferred_line_ending: LineEnding::Lf,
+        };
+        assert!(matches!(
+            <MarkdownCleanupPlugin as DocumentTransform>::run(input),
+            Err(TransformError::UnsupportedCommand(command))
+                if command == "markdown.cleanup.unknown"
+        ));
     }
 }
