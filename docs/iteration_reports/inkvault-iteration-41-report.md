@@ -334,7 +334,8 @@ trim, Git history, Flat rename, current-vault click, TTS). Отдельный fi
   Единственная строка в логе — cargo future-incompat notice для транзитивных `block` и
   `proc-macro-error2`, не lint.
 - `cargo test --workspace --locked` → **passed** (exit 0); все test binaries зелёные.
-- `bash ./scripts/source-audit.sh` → `PASS=617 FAIL=4` (до правок ниже было `FAIL=6`). Здесь `FAIL`
+- `bash ./scripts/source-audit.sh` → `PASS=618 FAIL=4` (до правок ниже было `FAIL=6`; `618`, а не
+  `617`, потому что правка пункта 4 добавила один новый guard). Здесь `FAIL`
   выше, чем `FAIL=0` в списке выше, не из-за source: причина — диалект `grep` этого хоста, см.
   последний абзац addendum.
 
@@ -376,6 +377,12 @@ trim, Git history, Flat rename, current-vault click, TTS). Отдельный fi
 match, то есть проверяемое содержимое в source присутствует. Guards намеренно **не** правились: план
 Iteration 41 прямо запрещает обходить guard правкой `source-audit`, а на GNU-grep хосте (где снимался
 baseline `PASS=611 FAIL=1`) они проходят.
+
+Причина установлена точно: `grep` в начале `PATH` — это **не** системный grep, а shim
+`.../WorkBuddy AI.app/.../cli/vendor/shim/brokered-bin/grep`, внутри которого **toybox 0.8.13**.
+Системный `/usr/bin/grep` — это `grep (BSD grep, GNU compatible) 2.6.0-FreeBSD`, и все четыре
+guard'а прогнаны напрямую через него: **все четыре дают match** (то есть `PASS`). Значит, `FAIL=4`
+воспроизводится только при toybox-`grep` в `PATH` и не является дефектом ни source, ни guard'ов.
 
 ## Точные команды build / run / verify
 
