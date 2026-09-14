@@ -4524,3 +4524,23 @@ and Read Aloud transitions without introducing new authorities.
   The overlay is presentation-only and does not occlude pointer input.
 - Dynamic one-line path/status labels use bounded, UTF-8-safe trailing ellipsis based on shaped width
   while InkVault is pinned to GPUI 0.2.2; do not truncate by scalar/byte count.
+
+## 35.21. Iteration 42 Read Aloud instruction and VoxCPM continuity amendment
+
+ADR-0033 tightens the existing host-owned Read Aloud/provider boundary without changing its WIT ABI.
+
+- `ReadAloudSettings.style` is the single persisted provider-instruction authority. Stable host presets
+  are UI mappings onto that string; arbitrary/custom values remain representable. Legacy empty style
+  migrates to Narrator in settings schema 11.
+- A style change MUST NOT cross an active prefetched generation boundary. Stop/reset the current
+  generation before subsequent synthesis uses the new instruction.
+- OpenAI-compatible adapters may normalize explicit speech boundaries before transport: trailing
+  spaces/tabs or a blank-line paragraph break add a missing period to the preceding non-empty line;
+  existing terminal punctuation is not duplicated.
+- Provider-specific request extensions stay provider-specific. Public OpenAI and generic local
+  OpenAI-compatible engines MUST NOT receive Vox-only `language`/`seed` fields.
+- For `loopback-openai` + `voxcpm2`, bounded Cyrillic-dominant text may infer Russian and the adapter
+  sends one deterministic non-zero continuity seed derived from voice-shaping settings, never text.
+  This bridges InkVault's separate HTTP requests without moving speech-plan ownership into the plugin.
+- The TTS server remains responsible for converting instructions/language hints into model-native
+  control. InkVault MUST NOT embed Vox control syntax into source text or change the canonical note.

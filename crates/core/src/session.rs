@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 10;
+pub const APP_SETTINGS_SCHEMA: u32 = 11;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -29,6 +29,40 @@ pub const DEFAULT_CODE_FONT_FAMILY: &str = "PT Mono";
 pub const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
 pub const DEFAULT_TREE_FONT_SIZE: f32 = 13.5;
 pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 16.0;
+
+/// Stable Read Aloud instruction presets. The persisted value remains the provider-facing
+/// instruction string so the existing `inkvault:tts-provider@0.1.0` ABI does not need to change.
+/// The sidebar maps these exact values to human labels and treats any other non-empty value as a
+/// legacy/custom instruction.
+pub const READ_ALOUD_STYLE_NARRATOR: &str = "Professional narrator. Read clearly and naturally with a steady pace, consistent volume, and consistent emotion across all segments. Preserve the language of the text and use native pronunciation; do not switch languages or add a foreign accent.";
+pub const READ_ALOUD_STYLE_NEUTRAL: &str = "Neutral clear reading. Keep a steady pace and volume across all segments. Preserve the language of the text and use native pronunciation; do not switch languages or add a foreign accent.";
+pub const READ_ALOUD_STYLE_CALM: &str = "Calm warm narration. Keep the delivery measured and even across all segments, with clear diction and natural pauses. Preserve the language of the text and use native pronunciation; do not switch languages or add a foreign accent.";
+pub const READ_ALOUD_STYLE_EXPRESSIVE: &str = "Expressive audiobook narration with natural emphasis, while keeping voice, volume, pace, and emotion coherent across all segments. Preserve the language of the text and use native pronunciation; do not switch languages or add a foreign accent.";
+
+pub const READ_ALOUD_STYLE_PRESETS: [(&str, &str); 5] = [
+    ("Narrator", READ_ALOUD_STYLE_NARRATOR),
+    ("Neutral", READ_ALOUD_STYLE_NEUTRAL),
+    ("Calm", READ_ALOUD_STYLE_CALM),
+    ("Expressive", READ_ALOUD_STYLE_EXPRESSIVE),
+    ("Provider default", ""),
+];
+
+#[must_use]
+pub fn read_aloud_style_label(style: &str) -> &'static str {
+    READ_ALOUD_STYLE_PRESETS
+        .iter()
+        .find_map(|(label, value)| (*value == style).then_some(*label))
+        .unwrap_or("Custom")
+}
+
+#[must_use]
+pub fn next_read_aloud_style(style: &str) -> &'static str {
+    let current = READ_ALOUD_STYLE_PRESETS
+        .iter()
+        .position(|(_, value)| *value == style);
+    let next = current.map_or(0, |index| (index + 1) % READ_ALOUD_STYLE_PRESETS.len());
+    READ_ALOUD_STYLE_PRESETS[next].1
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,7 +204,7 @@ impl Default for ReadAloudSettings {
             voice: String::new(),
             model: String::new(),
             speed: 1.0,
-            style: String::new(),
+            style: READ_ALOUD_STYLE_NARRATOR.into(),
             chunk_target_chars: crate::speech::TARGET_SPEECH_SEGMENT_CHARS,
             follow: true,
             approved_origins: Vec::new(),
@@ -287,6 +321,13 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
 impl AppSettings {
     pub fn normalize(&mut self) {
         if self.schema < APP_SETTINGS_SCHEMA {
+            // Iteration 42 makes the previously hidden Read Aloud style field user-facing and
+            // gives legacy settings the requested stable narrator default. Before this schema the
+            // UI never exposed a way to set an empty style intentionally, so migrating exactly the
+            // old empty value is lossless.
+            if self.schema <= 10 && self.read_aloud.style.trim().is_empty() {
+                self.read_aloud.style = READ_ALOUD_STYLE_NARRATOR.into();
+            }
             // Iteration 25 restores the bundled PT defaults. Schema 2 wrote the Iteration-24
             // Inter/JetBrains defaults explicitly, so migrate only that exact default quartet.
             // Any custom family selection survives the schema bump unchanged.
@@ -1113,6 +1154,42 @@ mod tests {
                 .read_aloud
                 .style
                 .is_char_boundary(settings.read_aloud.style.len())
+        );
+    }
+
+    #[test]
+    fn iteration_42_migrates_legacy_empty_read_aloud_style_to_narrator() {
+        let mut settings = AppSettings {
+            schema: 10,
+            read_aloud: ReadAloudSettings {
+                style: String::new(),
+                ..ReadAloudSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        settings.normalize();
+
+        assert_eq!(settings.schema, APP_SETTINGS_SCHEMA);
+        assert_eq!(settings.read_aloud.style, READ_ALOUD_STYLE_NARRATOR);
+        assert_eq!(
+            read_aloud_style_label(&settings.read_aloud.style),
+            "Narrator"
+        );
+    }
+
+    #[test]
+    fn read_aloud_style_presets_cycle_and_keep_custom_values_identifiable() {
+        assert_eq!(
+            next_read_aloud_style(READ_ALOUD_STYLE_NARRATOR),
+            READ_ALOUD_STYLE_NEUTRAL
+        );
+        assert_eq!(
+            next_read_aloud_style("legacy custom instruction"),
+            READ_ALOUD_STYLE_NARRATOR
+        );
+        assert_eq!(
+            read_aloud_style_label("legacy custom instruction"),
+            "Custom"
         );
     }
 

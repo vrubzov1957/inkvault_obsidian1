@@ -33,6 +33,17 @@ requests in flight, 20 s default/60 s hard.
 
 The provider guest SDK hard cap is **1200 Unicode characters**, matching the host planner's hard maximum so playback and background recording cannot diverge at the plugin boundary.
 
+Read Aloud keeps the existing `style` string in `inkvault:tts-provider@0.1.0`; the host sidebar now
+exposes stable presets (Narrator by default, Neutral, Calm, Expressive, Provider default). That
+string is sent as OpenAI `instructions` for OpenAI-compatible providers. Changing it during active
+playback stops the current generation first so already-prefetched audio with the old instruction is
+not mixed into the new delivery.
+
+Before an OpenAI-compatible request is prepared, Markdown hard-line/paragraph intent is made audible:
+trailing spaces/tabs at end-of-line are removed and a missing sentence-ending period is inserted;
+the line before an explicit blank-line paragraph break receives the same treatment. Existing `. ! ?
+… : ;` punctuation is preserved.
+
 ## Pointing a profile at a TTS server on the local network
 
 The `loopback-openai` profile talks to a local OpenAI-compatible server through the `loopback`
@@ -51,3 +62,9 @@ The host accepts cleartext HTTP/WS only for loopback and private LAN hosts
 host must be served over HTTPS/WSS. Update `[[providers]]` voices/models for the server if it uses
 different names than the defaults (`model = "current"`, `voice = "default"` fit a Higgs Audio v3
 Studio instance).
+
+When the selected loopback model is exactly `voxcpm2`, the plugin also sends two deliberately local
+extensions: a conservative `language="ru"` hint when Cyrillic strongly dominates the segment, and a
+stable non-zero `seed` derived from model/voice/style/language but **not** from segment text. That
+keeps independently planned InkVault chunks on one stochastic anchor. These extensions are not sent
+to public OpenAI and are not sent to other local models such as Kokoro/Qwen/Higgs.

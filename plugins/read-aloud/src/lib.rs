@@ -144,20 +144,47 @@ fn openai_prepare(
     slot: &str,
     timeout_ms: u32,
 ) -> Result<PreparedRequest, ProviderError> {
+    let spoken_text = prepare_openai_tts_text(&input.text);
+    let vox_loopback = origin == "loopback" && input.model.eq_ignore_ascii_case("voxcpm2");
+    let local_language = if vox_loopback {
+        input
+            .language
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| infer_local_tts_language(&spoken_text).map(str::to_owned))
+    } else {
+        None
+    };
     let style = input
         .style
-        .filter(|v| !v.is_empty())
-        .map(|v| format!(",\"instructions\":\"{}\"", json(&v)))
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| format!(",\"instructions\":\"{}\"", json(v)))
         .unwrap_or_default();
     let speed = input
         .speed
         .map(|v| format!(",\"speed\":{v:.3}"))
         .unwrap_or_default();
+    // `language` and `seed` are intentionally local extensions. They are never sent to OpenAI,
+    // which keeps that provider on the documented request schema. VoxCPM2 accepts both fields:
+    // language strengthens the server-side native-pronunciation guard, while the deterministic
+    // seed keeps independently planned InkVault chunks on the same stochastic anchor.
+    let local_extensions = if vox_loopback {
+        let language = local_language
+            .as_deref()
+            .map(|value| format!(",\"language\":\"{}\"", json(value)))
+            .unwrap_or_default();
+        let seed = loopback_continuity_seed(&input, local_language.as_deref());
+        format!("{language},\"seed\":{seed}")
+    } else {
+        String::new()
+    };
     let body = format!(
-        "{{\"model\":\"{}\",\"voice\":\"{}\",\"input\":\"{}\",\"response_format\":\"mp3\"{style}{speed}}}",
+        "{{\"model\":\"{}\",\"voice\":\"{}\",\"input\":\"{}\",\"response_format\":\"mp3\"{style}{speed}{local_extensions}}}",
         json(&input.model),
         json(&input.voice_id),
-        json(&input.text),
+        json(&spoken_text),
     );
     Ok(PreparedRequest {
         transport: TransportPlan::Http(HttpPlan {
@@ -186,6 +213,72 @@ fn openai_prepare(
         }),
         continuation: Vec::new(),
     })
+}
+
+fn infer_local_tts_language(text: &str) -> Option<&'static str> {
+    let mut cyrillic = 0usize;
+    let mut alphabetic = 0usize;
+    for ch in text.chars() {
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        alphabetic += 1;
+        if matches!(ch as u32, 0x0400..=0x052f) {
+            cyrillic += 1;
+        }
+    }
+    (cyrillic >= 3 && cyrillic.saturating_mul(3) >= alphabetic.saturating_mul(2)).then_some("ru")
+}
+
+fn loopback_continuity_seed(input: &SynthesisInput, language: Option<&str>) -> u32 {
+    // Stable FNV-1a over voice-shaping settings, deliberately excluding text. Every segment in a
+    // Read Aloud session therefore receives the same non-zero seed while a voice/model/style change
+    // produces another anchor. The 31-bit range matches the Vox server's request seed handling.
+    let mut hash = 2_166_136_261u32;
+    for value in [
+        input.model.as_str(),
+        input.voice_id.as_str(),
+        input.style.as_deref().unwrap_or(""),
+        language.unwrap_or(""),
+    ] {
+        for byte in value.as_bytes().iter().copied().chain(std::iter::once(0xff)) {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(16_777_619);
+        }
+    }
+    (hash & 0x7fff_ffff).max(1)
+}
+
+fn prepare_openai_tts_text(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines = normalized.split('\n').collect::<Vec<_>>();
+    let mut output = String::with_capacity(normalized.len() + lines.len());
+
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_end_matches(|ch| matches!(ch, ' ' | '\t'));
+        let trailing_whitespace = trimmed.len() != line.len();
+        let paragraph_break = index + 1 < lines.len() && lines[index + 1].trim().is_empty();
+        let explicit_break = trailing_whitespace || paragraph_break;
+
+        output.push_str(trimmed);
+        if explicit_break && !trimmed.is_empty() && !has_terminal_tts_punctuation(trimmed) {
+            output.push('.');
+        }
+        if index + 1 < lines.len() {
+            output.push('\n');
+        }
+    }
+    output
+}
+
+fn has_terminal_tts_punctuation(line: &str) -> bool {
+    for ch in line.trim_end().chars().rev() {
+        if matches!(ch, '\"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}') {
+            continue;
+        }
+        return matches!(ch, '.' | '!' | '?' | '…' | ':' | ';');
+    }
+    false
 }
 
 fn gemini_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError> {
@@ -829,12 +922,12 @@ mod tests {
     #[test]
     fn local_openai_prepare_allows_slow_three_minute_generation() {
         let input = SynthesisInput {
-            text: "Hello".into(),
-            language: Some("en-US".into()),
+            text: "Первая строка  \nВторая строка\n\nТретий абзац".into(),
+            language: None,
             voice_id: "chernyak".into(),
             model: "voxcpm2".into(),
             speed: None,
-            style: None,
+            style: Some("Professional narrator".into()),
         };
         let prepared = <Providers as TtsProvider>::prepare("loopback-openai".into(), input)
             .expect("prepare local OpenAI-compatible request");
@@ -843,6 +936,92 @@ mod tests {
         };
         assert_eq!(plan.timeout_ms, LOCAL_TTS_TIMEOUT_MS);
         assert_eq!(plan.timeout_ms, 180_000);
+        let body = String::from_utf8(plan.body).expect("JSON body");
+        assert!(body.contains("\"instructions\":\"Professional narrator\""));
+        assert!(body.contains("\"language\":\"ru\""));
+        assert!(body.contains("\"seed\":"));
+        assert!(!body.contains("Первая строка.  "));
+        assert!(body.contains("Первая строка.\\nВторая строка.\\n\\nТретий абзац"));
+    }
+
+    #[test]
+    fn openai_line_break_preparation_adds_only_missing_sentence_boundaries() {
+        assert_eq!(
+            prepare_openai_tts_text("One  \nTwo!\n\nThree:\n\nFour\nFive"),
+            "One.\nTwo!\n\nThree:\n\nFour\nFive"
+        );
+        assert_eq!(prepare_openai_tts_text("Quoted »\n\nNext"), "Quoted ».\n\nNext");
+    }
+
+    #[test]
+    fn loopback_seed_is_stable_across_text_chunks_but_changes_with_style() {
+        let mut input = SynthesisInput {
+            text: "Первый кусок".into(),
+            language: Some("ru".into()),
+            voice_id: "chernyak".into(),
+            model: "voxcpm2".into(),
+            speed: Some(1.0),
+            style: Some("Professional narrator".into()),
+        };
+        let first = loopback_continuity_seed(&input, Some("ru"));
+        input.text = "Совсем другой кусок".into();
+        let second = loopback_continuity_seed(&input, Some("ru"));
+        input.style = Some("Calm warm narration".into());
+        let changed = loopback_continuity_seed(&input, Some("ru"));
+
+        assert_eq!(first, second);
+        assert_ne!(first, changed);
+        assert_ne!(first, 0);
+    }
+
+    #[test]
+    fn public_openai_request_keeps_standard_schema_without_local_extensions() {
+        let prepared = openai_prepare(
+            SynthesisInput {
+                text: "Hello".into(),
+                language: Some("en-US".into()),
+                voice_id: "coral".into(),
+                model: "gpt-4o-mini-tts".into(),
+                speed: Some(1.0),
+                style: Some("Warm narrator".into()),
+            },
+            "openai",
+            "openai-api-key",
+            DEFAULT_TIMEOUT_MS,
+        )
+        .expect("prepare OpenAI request");
+        let TransportPlan::Http(plan) = prepared.transport else {
+            panic!("OpenAI must use HTTP");
+        };
+        let body = String::from_utf8(plan.body).expect("JSON body");
+        assert!(body.contains("\"instructions\":\"Warm narrator\""));
+        assert!(!body.contains("\"language\":"));
+        assert!(!body.contains("\"seed\":"));
+    }
+
+    #[test]
+    fn non_voxcpm_loopback_request_keeps_generic_openai_compatible_schema() {
+        let prepared = openai_prepare(
+            SynthesisInput {
+                text: "Привет".into(),
+                language: Some("ru".into()),
+                voice_id: "af_heart".into(),
+                model: "kokoro".into(),
+                speed: Some(1.0),
+                style: Some("Warm narrator".into()),
+            },
+            "loopback",
+            "local-tts-api-key",
+            LOCAL_TTS_TIMEOUT_MS,
+        )
+        .expect("prepare generic local OpenAI-compatible request");
+        let TransportPlan::Http(plan) = prepared.transport else {
+            panic!("loopback provider must use HTTP");
+        };
+        let body = String::from_utf8(plan.body).expect("JSON body");
+        assert!(body.contains("\"instructions\":\"Warm narrator\""));
+        assert!(!body.contains("\"language\":"));
+        assert!(!body.contains("\"seed\":"));
     }
 
     #[test]

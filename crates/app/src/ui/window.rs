@@ -108,7 +108,8 @@ use inkvault_core::{
         DEFAULT_UI_FONT_FAMILY, DEFAULT_UI_FONT_SIZE, MINIMAP_WIDTH_MAX, MINIMAP_WIDTH_MIN,
         MINIMAP_WIDTH_STEP, MinimapMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
         SIDEBAR_MIN_WIDTH, SettingsSectionPreference, ThemeModePreference, ThemeSelection,
-        TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, save_settings, save_vault_session,
+        TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, next_read_aloud_style,
+        read_aloud_style_label, save_settings, save_vault_session,
     },
     speech::{SpeechChunkPolicy, build_speech_plan_with_policy},
     vault::{
@@ -5433,6 +5434,21 @@ impl WorkspaceWindow {
     fn adjust_read_aloud_speed(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.app.settings.read_aloud.speed =
             (self.app.settings.read_aloud.speed + delta).clamp(0.5, 2.0);
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn cycle_read_aloud_style(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished
+        ) {
+            // Prepared/prefetched audio already contains the old instruction. Reset the active
+            // generation instead of allowing one playback session to cross a style boundary.
+            self.stop_read_aloud(cx);
+        }
+        self.app.settings.read_aloud.style =
+            next_read_aloud_style(&self.app.settings.read_aloud.style).into();
         self.persist_app_settings();
         cx.notify();
     }
@@ -18522,6 +18538,21 @@ impl WorkspaceWindow {
                         .into(),
                     provider_origin,
                 ));
+        }
+        if plugin_backend
+            .as_ref()
+            .is_some_and(|backend| backend.provider.supports_style)
+        {
+            settings = settings.child(
+                setting(
+                    "READING STYLE",
+                    "Click to cycle provider instructions. Narrator is the default and asks for stable voice, pace, emotion, and native pronunciation across chunks.".into(),
+                    read_aloud_style_label(&self.app.settings.read_aloud.style).into(),
+                )
+                .id("read-aloud-style-setting")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.cycle_read_aloud_style(cx))),
+            );
         }
         settings = settings
             .child(

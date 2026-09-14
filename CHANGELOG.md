@@ -1,5 +1,20 @@
 # Changelog
 
+## Iteration 42 — Read Aloud instruction and VoxCPM continuity — 2026-09-14
+
+- Added a Read Aloud **Reading style** selector with Narrator/Neutral/Calm/Expressive/provider-default
+  presets; legacy empty style migrates to Narrator while custom persisted instructions remain valid.
+- Kept the existing `tts-provider@0.1.0` ABI and sends the selected style through the existing
+  OpenAI-compatible `instructions` field; changing style during active playback stops old prefetched
+  audio before the new instruction takes effect.
+- Added OpenAI-compatible text preparation that terminates trailing-space hard lines and lines before
+  blank-line paragraph breaks with a period only when punctuation is missing.
+- For local `voxcpm2` only, added conservative Russian/Cyrillic language hinting plus a stable
+  per-voice/model/style/language seed across independently planned InkVault chunks. Public OpenAI and
+  other local OpenAI-compatible models receive no Vox-only request extensions.
+- Added ADR-0033, handbook §35.21 and regression coverage for settings migration/preset cycling,
+  punctuation preparation, stable seed continuity and provider-schema isolation.
+
 ## Iteration 41 — search/editor coherence and state-preserving runtime transitions — 2026-09-13
 
 - Added occurrence-granular indexed search with literal-safe body-prefix matching, explicit Regex /
