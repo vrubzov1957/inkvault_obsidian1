@@ -8,7 +8,7 @@ pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: u32 = 4 * 1024 * 1024;
 pub const MAX_CONTINUATION_BYTES: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_MS: u32 = 20_000;
-pub const MAX_TIMEOUT_MS: u32 = 60_000;
+pub const MAX_TIMEOUT_MS: u32 = 180_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioFormat {

@@ -1,6 +1,8 @@
 use inkvault_plugin_sdk::tts::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const LOCAL_TTS_TIMEOUT_MS: u32 = 180_000;
+
 pub struct Providers;
 const EDGE_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
 const EDGE_VERSION: &str = "143.0.3650.75";
@@ -76,8 +78,13 @@ impl TtsProvider for Providers {
             }),
             "edge" => edge_prepare(input),
             "gemini" => gemini_prepare(input),
-            "openai" => openai_prepare(input, "openai", "openai-api-key"),
-            "loopback-openai" => openai_prepare(input, "loopback", "loopback-api-key"),
+            "openai" => openai_prepare(input, "openai", "openai-api-key", DEFAULT_TIMEOUT_MS),
+            "loopback-openai" => openai_prepare(
+                input,
+                "loopback",
+                "loopback-api-key",
+                LOCAL_TTS_TIMEOUT_MS,
+            ),
             other => Err(ProviderError::Unsupported(other.into())),
         }?;
         validate_prepared(&prepared)?;
@@ -135,6 +142,7 @@ fn openai_prepare(
     input: SynthesisInput,
     origin: &str,
     slot: &str,
+    timeout_ms: u32,
 ) -> Result<PreparedRequest, ProviderError> {
     let style = input
         .style
@@ -174,7 +182,7 @@ fn openai_prepare(
             }],
             body: body.into_bytes(),
             max_response_bytes: MAX_RESPONSE_BYTES,
-            timeout_ms: DEFAULT_TIMEOUT_MS,
+            timeout_ms,
         }),
         continuation: Vec::new(),
     })
@@ -816,6 +824,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&o.audio[..4], b"RIFF");
+    }
+
+    #[test]
+    fn local_openai_prepare_allows_slow_three_minute_generation() {
+        let input = SynthesisInput {
+            text: "Hello".into(),
+            language: Some("en-US".into()),
+            voice_id: "chernyak".into(),
+            model: "voxcpm2".into(),
+            speed: None,
+            style: None,
+        };
+        let prepared = <Providers as TtsProvider>::prepare("loopback-openai".into(), input)
+            .expect("prepare local OpenAI-compatible request");
+        let TransportPlan::Http(plan) = prepared.transport else {
+            panic!("local OpenAI-compatible provider must use HTTP");
+        };
+        assert_eq!(plan.timeout_ms, LOCAL_TTS_TIMEOUT_MS);
+        assert_eq!(plan.timeout_ms, 180_000);
     }
 
     #[test]

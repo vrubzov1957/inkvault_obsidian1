@@ -46,7 +46,7 @@ pub const MAX_TTS_HEADER_BYTES: usize = 8 * 1024;
 pub const MAX_TTS_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_TTS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TTS_CONTINUATION_BYTES: usize = 64 * 1024;
-pub const MAX_TTS_TIMEOUT_MS: u32 = 60_000;
+pub const MAX_TTS_TIMEOUT_MS: u32 = 180_000;
 pub const MAX_TTS_WEBSOCKET_MESSAGES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
