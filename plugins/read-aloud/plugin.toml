@@ -80,10 +80,10 @@ supports-style = true
 [[providers]]
 id = "loopback-openai"
 name = "Local OpenAI-compatible"
-default-voice = "default"
-voices = ["default"]
-default-model = "local-tts"
-models = ["local-tts", "qwen3-tts", "kokoro", "higgs-audio"]
+default-voice = "chernyak"
+voices = ["default", "chernyak"]
+default-model = "voxcpm2"
+models = ["local-tts", "qwen3-tts", "kokoro", "higgs-audio", "voxcpm2"]
 requires-network = true
 origin-id = "loopback"
 secret-slot = "loopback-api-key"

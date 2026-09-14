@@ -55,10 +55,10 @@ impl TtsProvider for Providers {
             info(
                 "loopback-openai",
                 "Local OpenAI-compatible",
-                "default",
-                &["default"],
-                "local-tts",
-                &["local-tts", "qwen3-tts", "kokoro", "higgs-audio"],
+                "chernyak",
+                &["default", "chernyak"],
+                "voxcpm2",
+                &["local-tts", "qwen3-tts", "kokoro", "higgs-audio", "voxcpm2"],
                 true,
             ),
         ]
