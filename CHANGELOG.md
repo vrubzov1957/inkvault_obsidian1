@@ -1,5 +1,32 @@
 # Changelog
 
+## Iteration 43 — priority-aware Read Aloud recovery and seek buffer — 2026-09-14
+
+- Moved interactive TTS retries into the Read Aloud scheduler so the chunk needed for playback
+  outranks lookahead; speculative prefetch receives only bounded background retry and is cancelled/
+  requeued when a current-chunk retry must reach a FIFO backend first.
+- Made OpenAI-compatible HTTP synthesis cooperatively cancellable: Stop, seek and retry preemption
+  terminate the underlying curl connection instead of leaving stale server work attached to an
+  abandoned client future.
+- Made pause/resume/stop/seek controls reliable scheduler messages instead of best-effort writes
+  that could be silently dropped if the bounded prefetch mailbox was momentarily full.
+- Aligned transient HTTP retry classification with OpenAI client conventions for connection errors,
+  408/409/429/5xx, `x-should-retry` and bounded numeric Retry-After hints without changing the WASM
+  provider ABI or adding a Vox-specific priority endpoint.
+- Retry from the player Error state now retries the exact current speech-plan segment rather than
+  rebuilding from the editor caret, while already prepared future audio remains reusable.
+- Added a bounded generation-local playback cache (24 prepared sections / 64 MiB) backed by shared
+  private temp files, RAII eviction and stale-crash cleanup; audio payloads are not duplicated in
+  memory and Stop/new generation releases the session cache.
+- Added a segmented seek/buffer timeline to the left of playback controls. It exposes current,
+  rendering/retrying, ready and cached sections and supports same-generation backward/forward seek;
+  long plans aggregate into at most 120 visual buckets.
+- Added ADR-0034, handbook §35.22 and regression coverage for retry priority, network cancellation,
+  exact cache identity/LRU bounds and same-generation recovery/seek behavior.
+- Cleaned up the Iteration-43 Read Aloud warning surface without suppressing lints: retry event
+  metadata is now consumed by buffer diagnostics, while superseded sentence/paragraph/next navigation
+  helpers were removed in favor of the single same-generation `seek_preserving_buffer` path.
+
 ## Iteration 42 — Read Aloud instruction and VoxCPM continuity — 2026-09-14
 
 - Added a Read Aloud **Reading style** selector with Narrator/Neutral/Calm/Expressive/provider-default

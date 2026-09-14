@@ -12,7 +12,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        Arc, Once,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -33,9 +34,13 @@ const MAX_TTS_WEBSOCKET_MESSAGES: usize = 8 * 1024;
 pub const TTS_MAX_ATTEMPTS: u8 = 5;
 const TTS_RETRY_BASE_DELAY_MS: u64 = 250;
 const TTS_RETRY_MAX_DELAY_MS: u64 = 2_000;
+const TTS_RETRY_AFTER_MAX_MS: u64 = 120_000;
+const HTTP_CANCEL_POLL_MS: u64 = 20;
+const STALE_AUDIO_TEMP_MAX_AGE: Duration = Duration::from_secs(48 * 60 * 60);
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const CREDENTIAL_SERVICE: &str = "dev.inkvault.tts";
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
+static AUDIO_TEMP_CLEANUP: Once = Once::new();
 
 #[derive(Clone, Debug)]
 pub struct PluginTtsBackend {
@@ -72,19 +77,84 @@ pub enum TtsHostError {
     Credential(String),
     #[error("TTS network request failed: {0}")]
     Network(String),
+    #[error("TTS remote provider failed: {message}")]
+    Remote {
+        message: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
+    },
+    #[error("TTS request cancelled: {0}")]
+    Cancelled(String),
     #[error("TTS audio playback failed: {0}")]
     Playback(String),
 }
 
 impl TtsHostError {
     #[must_use]
-    fn is_retryable(&self) -> bool {
+    pub(super) fn is_retryable(&self) -> bool {
         match self {
             Self::Network(_) => true,
+            Self::Remote { retryable, .. } => *retryable,
             Self::Runtime(message) => message.contains("remote provider:"),
-            Self::Policy(_) | Self::Credential(_) | Self::Playback(_) => false,
+            Self::Policy(_) | Self::Credential(_) | Self::Cancelled(_) | Self::Playback(_) => false,
         }
     }
+
+    #[must_use]
+    pub(super) fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Remote { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled(_))
+    }
+}
+
+/// Cooperative cancellation shared by the Read Aloud scheduler and the blocking transport edge.
+/// HTTP requests poll it while curl is active, so a seek/stop closes the socket promptly instead of
+/// leaving stale generation work attached to the local server until the provider timeout expires.
+#[derive(Clone, Debug)]
+pub struct TtsCancellation {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Default for TtsCancellation {
+    fn default() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl TtsCancellation {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn check(&self) -> Result<(), TtsHostError> {
+        if self.is_cancelled() {
+            Err(TtsHostError::Cancelled(
+                "playback request superseded".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RetryAdvice {
+    retryable: Option<bool>,
+    retry_after: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -95,9 +165,9 @@ pub struct TtsRetryResult {
 }
 
 /// Synthesize with a small host-owned exponential backoff. Guests remain declarative: they never
-/// decide retry policy, sleep, or gain another transport capability. Policy/credential failures
-/// are intentionally fail-fast; only network failures and guest-declared remote provider errors
-/// are retried.
+/// sleep or gain another transport capability. Policy/credential failures are fail-fast; network
+/// failures and HTTP responses that match OpenAI's retry convention (408/409/429/5xx unless
+/// `x-should-retry` overrides it) are eligible for retry and may supply a bounded Retry-After.
 pub fn synthesize_with_retry(
     backend: &PluginTtsBackend,
     text: String,
@@ -125,7 +195,7 @@ pub fn synthesize_with_retry(
                 });
             }
             Err(error) if attempt < TTS_MAX_ATTEMPTS && error.is_retryable() => {
-                let delay = retry_delay(attempt);
+                let delay = retry_delay_for_error(&error, attempt);
                 if render_telemetry::enabled() {
                     eprintln!(
                         "[tts-telemetry] retry provider={} attempt={}/{} backoff_ms={} error={}",
@@ -153,6 +223,13 @@ fn retry_delay(failed_attempt: u8) -> Duration {
     )
 }
 
+#[must_use]
+pub(super) fn retry_delay_for_error(error: &TtsHostError, failed_attempt: u8) -> Duration {
+    error
+        .retry_after()
+        .unwrap_or_else(|| retry_delay(failed_attempt))
+}
+
 pub fn synthesize(
     backend: &PluginTtsBackend,
     text: String,
@@ -161,6 +238,27 @@ pub fn synthesize(
     speed: f32,
     style: String,
 ) -> Result<TtsSynthesisOutput, TtsHostError> {
+    synthesize_cancellable(
+        backend,
+        text,
+        voice,
+        model,
+        speed,
+        style,
+        &TtsCancellation::default(),
+    )
+}
+
+pub fn synthesize_cancellable(
+    backend: &PluginTtsBackend,
+    text: String,
+    voice: String,
+    model: String,
+    speed: f32,
+    style: String,
+    cancellation: &TtsCancellation,
+) -> Result<TtsSynthesisOutput, TtsHostError> {
+    cancellation.check()?;
     let mut runtime = PluginRuntime::new(RuntimeEngine::Pulley)
         .map_err(|error| TtsHostError::Runtime(error.to_string()))?;
     let input = TtsSynthesisInput {
@@ -174,7 +272,10 @@ pub fn synthesize(
     let prepared = runtime
         .tts_prepare(&backend.component_path, &backend.provider.id, input)
         .map_err(|error| TtsHostError::Runtime(error.to_string()))?;
-    let response = execute_transport(backend, prepared.transport)?;
+    cancellation.check()?;
+    let response = execute_transport(backend, prepared.transport, cancellation)?;
+    let advice = transport_retry_advice(&response);
+    cancellation.check()?;
     runtime
         .tts_finish(
             &backend.component_path,
@@ -182,13 +283,28 @@ pub fn synthesize(
             prepared.continuation,
             response,
         )
-        .map_err(|error| TtsHostError::Runtime(error.to_string()))
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.contains("remote provider:")
+                && let Some(retryable) = advice.retryable
+            {
+                TtsHostError::Remote {
+                    message,
+                    retryable,
+                    retry_after: advice.retry_after,
+                }
+            } else {
+                TtsHostError::Runtime(message)
+            }
+        })
 }
 
 fn execute_transport(
     backend: &PluginTtsBackend,
     plan: TtsTransportPlan,
+    cancellation: &TtsCancellation,
 ) -> Result<TtsTransportResponse, TtsHostError> {
+    cancellation.check()?;
     match plan {
         TtsTransportPlan::Local => {
             if backend.provider.requires_network || backend.origin.is_some() {
@@ -201,7 +317,10 @@ fn execute_transport(
         TtsTransportPlan::Http(plan) => {
             let origin = checked_origin(backend, &plan.origin_id, "http", "https")?;
             Ok(TtsTransportResponse::Http(execute_http(
-                backend, origin, plan,
+                backend,
+                origin,
+                plan,
+                cancellation,
             )?))
         }
         TtsTransportPlan::Websocket(plan) => {
@@ -211,6 +330,69 @@ fn execute_transport(
             )?))
         }
     }
+}
+
+fn transport_retry_advice(response: &TtsTransportResponse) -> RetryAdvice {
+    let TtsTransportResponse::Http(response) = response else {
+        return RetryAdvice::default();
+    };
+    if (200..300).contains(&response.status) {
+        return RetryAdvice::default();
+    }
+    let retry_after = retry_after_from_headers(&response.headers);
+    // Match the OpenAI SDK guard: a server-directed delay beyond two minutes is treated as a
+    // request not to retry, rather than silently replacing it with a much shorter local backoff.
+    // This is particularly important for an interactive player where retrying against explicit
+    // overload advice can keep stale work ahead of the chunk the listener actually needs.
+    if retry_after.is_some_and(|delay| delay > Duration::from_millis(TTS_RETRY_AFTER_MAX_MS)) {
+        return RetryAdvice {
+            retryable: Some(false),
+            retry_after: None,
+        };
+    }
+    let explicit = response
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("x-should-retry"))
+        .and_then(
+            |header| match header.value.trim().to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+        );
+    let fallback = matches!(response.status, 408 | 409 | 429) || response.status >= 500;
+    RetryAdvice {
+        retryable: Some(explicit.unwrap_or(fallback)),
+        retry_after: retry_after.filter(|delay| {
+            *delay > Duration::ZERO && *delay <= Duration::from_millis(TTS_RETRY_AFTER_MAX_MS)
+        }),
+    }
+}
+
+fn retry_after_from_headers(headers: &[TtsHeader]) -> Option<Duration> {
+    for (name, divisor) in [("retry-after-ms", 1_000.0), ("retry-after", 1.0)] {
+        let Some(header) = headers
+            .iter()
+            .find(|header| header.name.eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
+        let Ok(value) = header.value.trim().parse::<f64>() else {
+            continue;
+        };
+        let seconds = value / divisor;
+        if seconds.is_finite() && seconds > 0.0 {
+            let max_seconds = TTS_RETRY_AFTER_MAX_MS as f64 / 1_000.0;
+            if seconds > max_seconds {
+                // Return a small sentinel above the accepted ceiling instead of constructing a
+                // Duration from an untrusted arbitrarily-large float (which can panic).
+                return Some(Duration::from_millis(TTS_RETRY_AFTER_MAX_MS + 1));
+            }
+            return Some(Duration::from_secs_f64(seconds));
+        }
+    }
+    None
 }
 
 fn checked_origin<'a>(
@@ -295,7 +477,9 @@ fn execute_http(
     backend: &PluginTtsBackend,
     origin: &PluginNetworkOrigin,
     plan: TtsHttpPlan,
+    cancellation: &TtsCancellation,
 ) -> Result<TtsHttpResponse, TtsHostError> {
+    cancellation.check()?;
     validate_relative_path(&plan.path)?;
     if !matches!(plan.method.as_str(), "POST" | "PUT") {
         return Err(TtsHostError::Policy(format!(
@@ -403,22 +587,70 @@ fn execute_http(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| TtsHostError::Network(format!("could not start curl: {error}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&plan.body)
-            .map_err(|error| TtsHostError::Network(error.to_string()))?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(TtsHostError::Network(
+            "curl stdin pipe is unavailable".into(),
+        ));
+    };
+    if let Err(error) = stdin.write_all(&plan.body) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(TtsHostError::Network(error.to_string()));
     }
-    let output = child
-        .wait_with_output()
+    drop(stdin);
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(TtsHostError::Network(
+            "curl stdout pipe is unavailable".into(),
+        ));
+    };
+    let Some(mut stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(TtsHostError::Network(
+            "curl stderr pipe is unavailable".into(),
+        ));
+    };
+    let status = loop {
+        if cancellation.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TtsHostError::Cancelled(
+                "playback request superseded".into(),
+            ));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(HTTP_CANCEL_POLL_MS)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(TtsHostError::Network(format!(
+                    "could not poll curl process: {error}"
+                )));
+            }
+        }
+    };
+    let mut stdout_bytes = Vec::new();
+    stdout
+        .read_to_end(&mut stdout_bytes)
         .map_err(|error| TtsHostError::Network(error.to_string()))?;
-    if !output.status.success() {
+    let mut stderr_bytes = Vec::new();
+    stderr
+        .read_to_end(&mut stderr_bytes)
+        .map_err(|error| TtsHostError::Network(error.to_string()))?;
+    cancellation.check()?;
+    if !status.success() {
         return Err(TtsHostError::Network(format!(
-            "curl exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            "curl exited with {status}: {}",
+            String::from_utf8_lossy(&stderr_bytes).trim()
         )));
     }
-    let status_text = String::from_utf8_lossy(&output.stdout);
+    let status_text = String::from_utf8_lossy(&stdout_bytes);
     let status = status_text
         .trim()
         .parse::<u16>()
@@ -831,15 +1063,28 @@ fn delete_secret_platform(plugin_id: &str, slot: &str) -> Result<(), TtsHostErro
 
 /// Playback-ready TTS artifact. Conversion and private temp-file I/O happen while the previous
 /// chunk is still playing; the audible boundary only has to spawn the platform player.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PreparedAudio {
-    path: PathBuf,
-    extension: &'static str,
+    inner: Arc<PreparedAudioFile>,
 }
 
-impl Drop for PreparedAudio {
+#[derive(Debug)]
+struct PreparedAudioFile {
+    path: PathBuf,
+    extension: &'static str,
+    byte_len: u64,
+}
+
+impl Drop for PreparedAudioFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl PreparedAudio {
+    #[must_use]
+    pub fn byte_len(&self) -> u64 {
+        self.inner.byte_len
     }
 }
 
@@ -862,11 +1107,17 @@ pub fn prepare_audio(output: TtsSynthesisOutput) -> Result<PreparedAudio, TtsHos
         let _ = fs::remove_file(&path);
         return Err(TtsHostError::Playback(error.to_string()));
     }
-    Ok(PreparedAudio { path, extension })
+    Ok(PreparedAudio {
+        inner: Arc::new(PreparedAudioFile {
+            path,
+            extension,
+            byte_len: bytes.len() as u64,
+        }),
+    })
 }
 
 pub fn spawn_prepared_audio(audio: &PreparedAudio) -> Result<Child, TtsHostError> {
-    spawn_audio_player(&audio.path, audio.extension)
+    spawn_audio_player(&audio.inner.path, audio.inner.extension)
 }
 
 /// Prepare local/system speech ahead of the audible boundary when the platform offers a built-in
@@ -904,9 +1155,15 @@ pub fn prepare_system_audio(
                 "say render exited with {status}"
             )));
         }
+        let byte_len = fs::metadata(&path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
         Ok(Some(PreparedAudio {
-            path,
-            extension: "aiff",
+            inner: Arc::new(PreparedAudioFile {
+                path,
+                extension: "aiff",
+                byte_len,
+            }),
         }))
     }
     #[cfg(not(target_os = "macos"))]
@@ -1420,8 +1677,38 @@ fn audio_temp_path(extension: &str) -> Result<PathBuf, TtsHostError> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     }
+    AUDIO_TEMP_CLEANUP.call_once(|| cleanup_stale_audio_temp_files(&dir));
     let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
     Ok(dir.join(format!("audio-{}-{nonce}.{extension}", std::process::id())))
+}
+
+fn cleanup_stale_audio_temp_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("audio-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_AUDIO_TEMP_MAX_AGE);
+        if stale {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn spawn_audio_player(path: &Path, extension: &str) -> Result<Child, TtsHostError> {
@@ -1658,7 +1945,129 @@ mod tests {
     fn retry_policy_is_transient_only() {
         assert!(TtsHostError::Network("timeout".into()).is_retryable());
         assert!(TtsHostError::Runtime("remote provider: overloaded".into()).is_retryable());
+        assert!(
+            TtsHostError::Remote {
+                message: "busy".into(),
+                retryable: true,
+                retry_after: Some(Duration::from_millis(250)),
+            }
+            .is_retryable()
+        );
+        assert!(
+            !TtsHostError::Remote {
+                message: "bad request".into(),
+                retryable: false,
+                retry_after: None,
+            }
+            .is_retryable()
+        );
         assert!(!TtsHostError::Policy("denied".into()).is_retryable());
         assert!(!TtsHostError::Credential("missing".into()).is_retryable());
+        assert!(!TtsHostError::Cancelled("seek".into()).is_retryable());
+    }
+
+    #[test]
+    fn openai_http_retry_advice_obeys_status_headers_and_delay() {
+        let response = |status, headers| {
+            TtsTransportResponse::Http(TtsHttpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+            })
+        };
+        assert_eq!(
+            transport_retry_advice(&response(429, Vec::new())).retryable,
+            Some(true)
+        );
+        assert_eq!(
+            transport_retry_advice(&response(400, Vec::new())).retryable,
+            Some(false)
+        );
+        let no_retry = transport_retry_advice(&response(
+            503,
+            vec![TtsHeader {
+                name: "X-Should-Retry".into(),
+                value: "false".into(),
+            }],
+        ));
+        assert_eq!(no_retry.retryable, Some(false));
+        let delayed = transport_retry_advice(&response(
+            429,
+            vec![TtsHeader {
+                name: "retry-after-ms".into(),
+                value: "1500".into(),
+            }],
+        ));
+        assert_eq!(delayed.retryable, Some(true));
+        assert_eq!(delayed.retry_after, Some(Duration::from_millis(1_500)));
+
+        let excessive_delay = transport_retry_advice(&response(
+            429,
+            vec![TtsHeader {
+                name: "retry-after-ms".into(),
+                value: "180000".into(),
+            }],
+        ));
+        assert_eq!(excessive_delay.retryable, Some(false));
+        assert_eq!(excessive_delay.retry_after, None);
+
+        let excessive_beats_explicit_retry = transport_retry_advice(&response(
+            503,
+            vec![
+                TtsHeader {
+                    name: "x-should-retry".into(),
+                    value: "true".into(),
+                },
+                TtsHeader {
+                    name: "retry-after".into(),
+                    value: "999999999999999999999999999999999999999999999".into(),
+                },
+            ],
+        ));
+        assert_eq!(excessive_beats_explicit_retry.retryable, Some(false));
+        assert_eq!(excessive_beats_explicit_retry.retry_after, None);
+    }
+
+    #[test]
+    fn retry_after_seconds_is_used_when_millisecond_header_is_absent() {
+        let headers = vec![TtsHeader {
+            name: "Retry-After".into(),
+            value: "2.5".into(),
+        }];
+        assert_eq!(
+            retry_after_from_headers(&headers),
+            Some(Duration::from_millis(2_500))
+        );
+    }
+
+    #[test]
+    fn cancellation_is_shared_between_scheduler_and_transport() {
+        let cancellation = TtsCancellation::default();
+        let clone = cancellation.clone();
+        assert!(!clone.is_cancelled());
+        cancellation.cancel();
+        assert!(clone.is_cancelled());
+        assert!(clone.check().unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn prepared_audio_file_lives_until_last_cache_reference_drops() {
+        let audio = prepare_audio(TtsSynthesisOutput {
+            format: TtsAudioFormat::PcmS16Le,
+            pcm: Some(inkvault_plugin_runtime::TtsPcmInfo {
+                sample_rate_hz: 24_000,
+                channels: 1,
+            }),
+            audio: vec![0, 0, 1, 0],
+        })
+        .expect("prepare audio");
+        let path = audio.inner.path.clone();
+        let cached = audio.clone();
+        assert!(path.exists());
+        assert!(audio.byte_len() >= 44);
+        drop(audio);
+        assert!(path.exists());
+        drop(cached);
+        assert!(!path.exists());
     }
 }

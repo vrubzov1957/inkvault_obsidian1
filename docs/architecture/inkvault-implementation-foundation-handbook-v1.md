@@ -4544,3 +4544,36 @@ ADR-0033 tightens the existing host-owned Read Aloud/provider boundary without c
   This bridges InkVault's separate HTTP requests without moving speech-plan ownership into the plugin.
 - The TTS server remains responsible for converting instructions/language hints into model-native
   control. InkVault MUST NOT embed Vox control syntax into source text or change the canonical note.
+
+## 35.22. Iteration 43 Read Aloud recovery, priority and bounded seek-buffer amendment
+
+ADR-0034 keeps the host-owned speech plan and `tts-provider@0.1.0` boundary while tightening how
+interactive playback competes for a FIFO TTS backend.
+
+- Playback retry timing is scheduler-owned. The currently required segment outranks speculative
+  lookahead; its retry backoff prevents new future launches from jumping ahead. Prefetch may make two
+  background attempts, after which further retry is foreground-only until the segment is needed.
+- HTTP transport cancellation is cooperative and MUST terminate the underlying curl process on
+  seek/stop/preemption. Dropping only an mpsc receiver is not cancellation: the network socket must
+  close so a local OpenAI-compatible server can release a disconnected waiter/render.
+- Pause/resume/stop/seek controls are reliable scheduler messages, not best-effort `try_send`
+  events that may disappear behind a temporarily full prefetch mailbox. Provider/network work stays
+  outside the scheduler thread so delivering a control does not wait for synthesis itself.
+- Host HTTP retry classification follows the OpenAI client convention for connection failures,
+  408/409/429/5xx and `x-should-retry`; bounded positive numeric `retry-after-ms`/`Retry-After`
+  controls the delay. Policy/credential/cancel errors are fail-fast.
+- Successful playback-ready audio may remain in a generation-local file-backed LRU of at most 24
+  entries / 64 MiB. Cached audio shares one private temp file by reference, never duplicates the
+  audio payload in memory, and is deleted on last-reference drop/session reset. Crash leftovers are
+  best-effort swept after 48 hours.
+- Segment seek preserves the immutable active speech-plan generation and reuses exact cached render
+  identity only. Voice/model/speed/style/backend/document revision differences MUST NOT alias.
+- The player timeline is a bounded section map (maximum 120 visual buckets), not a fabricated
+  millisecond playhead. Green means prepared for immediate playback, blue means retained in session
+  cache, yellow means rendering/retrying, red means failure, and the accented bucket contains the
+  current segment.
+- Error-state Retry targets the exact current plan segment. It MUST NOT rebuild from the live editor
+  caret or silently discard already prepared future audio.
+- No Vox-specific priority extension is part of this amendment. Vox Iteration 11 single-flight,
+  persistent cache and disconnect cancellation are complementary server behavior, not an ABI
+  dependency of the InkVault provider.

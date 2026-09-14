@@ -5176,7 +5176,11 @@ impl WorkspaceWindow {
                 }
                 SpeakEventKind::Queued
                 | SpeakEventKind::Synthesizing
-                | SpeakEventKind::Prepared(_) => {}
+                | SpeakEventKind::Retrying { .. }
+                | SpeakEventKind::Prepared(_)
+                | SpeakEventKind::Cached
+                | SpeakEventKind::CacheEvicted
+                | SpeakEventKind::Cleared => {}
                 SpeakEventKind::Started => {}
             }
             changed = true;
@@ -5626,9 +5630,12 @@ impl WorkspaceWindow {
         };
         let debug = self.read_aloud.buffer_item(segment_index);
         let state = match debug.state {
+            BufferItemState::Empty => "empty",
             BufferItemState::Waiting => "waiting",
             BufferItemState::Rendering => "rendering",
+            BufferItemState::Retrying => "retrying",
             BufferItemState::Ready => "ready",
+            BufferItemState::Cached => "cached",
             BufferItemState::Playing => "playing",
             BufferItemState::Failed => "failed",
         };
@@ -5636,8 +5643,21 @@ impl WorkspaceWindow {
             || segment.text.chars().count(),
             |metrics| metrics.characters,
         );
+        let retry_suffix = debug.retry.map_or_else(String::new, |retry| {
+            let scope = if retry.foreground_only {
+                " · foreground only"
+            } else {
+                ""
+            };
+            format!(
+                " · attempt {} in {}ms{}",
+                retry.next_attempt,
+                retry.delay.as_millis(),
+                scope
+            )
+        });
         let Some(metrics) = debug.metrics else {
-            return format!("{slot} · {state} · {characters} chars");
+            return format!("{slot} · {state} · {characters} chars{retry_suffix}");
         };
         if metrics.render_seconds <= f64::EPSILON {
             return format!("{slot} · {state} · {characters} chars · system voice");
@@ -5661,6 +5681,7 @@ impl WorkspaceWindow {
         if metrics.attempts > 1 {
             line.push_str(&format!(" · {} attempts", metrics.attempts));
         }
+        line.push_str(&retry_suffix);
         line
     }
 
@@ -5672,12 +5693,47 @@ impl WorkspaceWindow {
         if segment_index >= plan.segments.len() {
             return BORDER.into();
         }
+        self.read_aloud_segment_state_color(segment_index)
+    }
+
+    fn read_aloud_segment_state_color(&self, segment_index: usize) -> Hsla {
         match self.read_aloud.buffer_item(segment_index).state {
-            // Floating buffer health uses traffic-light semantics: green is consumable/current,
-            // yellow is actively being synthesized, red is known/queued but not ready yet.
+            BufferItemState::Empty => BORDER.into(),
             BufferItemState::Waiting | BufferItemState::Failed => ERROR.into(),
             BufferItemState::Rendering => WARNING.into(),
+            BufferItemState::Retrying => WARNING.into(),
             BufferItemState::Ready | BufferItemState::Playing => SUCCESS.into(),
+            BufferItemState::Cached => LINK.into(),
+        }
+    }
+
+    fn read_aloud_timeline_bucket_color(&self, start: usize, end: usize) -> Hsla {
+        if start <= self.read_aloud.index && self.read_aloud.index < end {
+            return self.read_aloud_segment_state_color(self.read_aloud.index);
+        }
+        let mut best = BufferItemState::Empty;
+        let rank = |state: BufferItemState| match state {
+            BufferItemState::Failed => 7,
+            BufferItemState::Playing => 6,
+            BufferItemState::Rendering | BufferItemState::Retrying => 5,
+            BufferItemState::Ready => 4,
+            BufferItemState::Cached => 3,
+            BufferItemState::Waiting => 2,
+            BufferItemState::Empty => 1,
+        };
+        for segment_index in start..end {
+            let state = self.read_aloud.buffer_item(segment_index).state;
+            if rank(state) > rank(best) {
+                best = state;
+            }
+        }
+        match best {
+            BufferItemState::Empty => BORDER.into(),
+            BufferItemState::Waiting => TEXT_MUTED.into(),
+            BufferItemState::Rendering | BufferItemState::Retrying => WARNING.into(),
+            BufferItemState::Ready | BufferItemState::Playing => SUCCESS.into(),
+            BufferItemState::Cached => LINK.into(),
+            BufferItemState::Failed => ERROR.into(),
         }
     }
 
@@ -5907,6 +5963,13 @@ impl WorkspaceWindow {
                     self.read_aloud_worker.resume();
                 }
             }
+            PlaybackStatus::Error => {
+                if let Some((generation, _)) = self.read_aloud.retry_current_preserving_buffer() {
+                    self.read_aloud_worker
+                        .skip_to(generation, self.read_aloud.index);
+                    self.queue_read_aloud_window(generation);
+                }
+            }
             _ => {
                 let Some(document_id) = self.vault.active_document else {
                     self.show_notice("Open a note before Read Aloud");
@@ -6128,26 +6191,60 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn move_read_aloud(&mut self, delta: isize, paragraph: bool, cx: &mut Context<Self>) {
-        let next = if !paragraph && delta == 1 {
-            let next = self.read_aloud.move_next_preserving_buffer();
-            if next.is_some() {
-                self.read_aloud_worker
-                    .skip_to(self.read_aloud.generation, self.read_aloud.index);
-            }
-            next
-        } else {
-            self.read_aloud_worker.stop();
-            if paragraph {
-                self.read_aloud.move_paragraph(delta)
-            } else {
-                self.read_aloud.move_sentence(delta)
-            }
+    fn seek_read_aloud_to(&mut self, segment_index: usize, cx: &mut Context<Self>) {
+        if segment_index == self.read_aloud.index
+            && matches!(
+                self.read_aloud.status,
+                PlaybackStatus::Preparing | PlaybackStatus::Playing | PlaybackStatus::Paused
+            )
+        {
+            return;
+        }
+        let Some((generation, _)) = self.read_aloud.seek_preserving_buffer(segment_index) else {
+            return;
         };
-        if let Some((generation, _)) = next {
-            self.queue_read_aloud_window(generation);
+        self.read_aloud_worker.skip_to(generation, segment_index);
+        self.queue_read_aloud_window(generation);
+        if self.read_aloud.follow {
+            self.ensure_current_read_aloud_visible();
         }
         cx.notify();
+    }
+
+    fn move_read_aloud(&mut self, delta: isize, paragraph: bool, cx: &mut Context<Self>) {
+        let Some(plan) = self.read_aloud.plan.as_ref() else {
+            return;
+        };
+        let Some(current) = plan.segments.get(self.read_aloud.index) else {
+            return;
+        };
+        let target_index = if paragraph {
+            let target = if delta < 0 {
+                current.paragraph.saturating_sub(1)
+            } else {
+                current.paragraph_end.saturating_add(1)
+            };
+            if delta < 0 {
+                plan.segments.iter().rposition(|segment| {
+                    segment.paragraph <= target && segment.paragraph_end >= target
+                })
+            } else {
+                plan.segments.iter().position(|segment| {
+                    (segment.paragraph <= target && segment.paragraph_end >= target)
+                        || segment.paragraph >= target
+                })
+            }
+        } else {
+            (!plan.segments.is_empty()).then(|| {
+                self.read_aloud
+                    .index
+                    .saturating_add_signed(delta)
+                    .min(plan.segments.len().saturating_sub(1))
+            })
+        };
+        if let Some(target_index) = target_index {
+            self.seek_read_aloud_to(target_index, cx);
+        }
     }
 
     fn stop_read_aloud(&mut self, cx: &mut Context<Self>) {
@@ -21221,6 +21318,68 @@ impl WorkspaceWindow {
             );
         }
 
+        const READ_ALOUD_TIMELINE_BUCKETS: usize = 120;
+        let bucket_count = count.min(READ_ALOUD_TIMELINE_BUCKETS).max(1);
+        let mut timeline = div()
+            .min_w(rems(80.0 / 16.0))
+            .flex_1()
+            .h(rems(18.0 / 16.0))
+            .flex()
+            .items_center()
+            .gap(rems(1.0 / 16.0));
+        if count > 0 {
+            for bucket_index in 0..bucket_count {
+                let start = bucket_index.saturating_mul(count) / bucket_count;
+                let end =
+                    ((bucket_index + 1).saturating_mul(count) + bucket_count - 1) / bucket_count;
+                let end = end.max(start.saturating_add(1)).min(count);
+                let contains_current =
+                    start <= self.read_aloud.index && self.read_aloud.index < end;
+                let target = if contains_current {
+                    self.read_aloud.index
+                } else {
+                    start
+                };
+                let color = self.read_aloud_timeline_bucket_color(start, end);
+                let tooltip = if end == start + 1 {
+                    format!(
+                        "Chunk {} of {} · click to seek · green/blue = buffered",
+                        start + 1,
+                        count
+                    )
+                } else {
+                    format!(
+                        "Chunks {}–{} of {} · click to seek · green/blue = buffered",
+                        start + 1,
+                        end,
+                        count
+                    )
+                };
+                timeline = timeline.child(
+                    div()
+                        .id(("read-aloud-timeline-bucket", bucket_index))
+                        .min_w(rems(1.0 / 16.0))
+                        .flex_1()
+                        .h(rems(8.0 / 16.0))
+                        .rounded_sm()
+                        .bg(color)
+                        .when(contains_current, |cell| {
+                            cell.border_1().border_color(ACCENT)
+                        })
+                        .cursor_pointer()
+                        .tooltip(move |_, app| {
+                            app.new(|_| ControlTooltip {
+                                text: SharedString::from(tooltip.clone()),
+                            })
+                            .into()
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.seek_read_aloud_to(target, cx)),
+                        ),
+                );
+            }
+        }
+
         div()
             .absolute()
             .left(rems(24.0 / 16.0))
@@ -21433,88 +21592,118 @@ impl WorkspaceWindow {
                                 .w_full()
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .gap_1()
-                                .child(
-                                    icon_button(
-                                        "read-aloud-previous-paragraph",
-                                        icons::TTS_PREVIOUS_PARAGRAPH,
-                                        "Previous paragraph",
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| this.move_read_aloud(-1, true, cx),
-                                    )),
-                                )
-                                .child(
-                                    icon_button(
-                                        "read-aloud-previous",
-                                        icons::TTS_PREVIOUS,
-                                        "Previous chunk",
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| this.move_read_aloud(-1, false, cx),
-                                    )),
-                                )
-                                .child(
-                                    icon_button(
-                                        "read-aloud-toggle",
-                                        if self.read_aloud.status == PlaybackStatus::Paused {
-                                            icons::TTS_PLAY
-                                        } else if self.read_aloud.status == PlaybackStatus::Error {
-                                            icons::TTS_RETRY
-                                        } else {
-                                            icons::TTS_PAUSE
-                                        },
-                                        if self.read_aloud.status == PlaybackStatus::Paused {
-                                            "Resume"
-                                        } else if self.read_aloud.status == PlaybackStatus::Error {
-                                            "Retry current chunk"
-                                        } else {
-                                            "Pause"
-                                        },
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx)),
-                                    ),
-                                )
-                                .child(
-                                    icon_button("read-aloud-next", icons::TTS_NEXT, "Next chunk")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.move_read_aloud(1, false, cx)
-                                        })),
-                                )
-                                .child(
-                                    icon_button(
-                                        "read-aloud-next-paragraph",
-                                        icons::TTS_NEXT_PARAGRAPH,
-                                        "Next paragraph",
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| this.move_read_aloud(1, true, cx),
-                                    )),
-                                )
+                                .gap_2()
+                                .child(timeline)
                                 .child(
                                     div()
-                                        .id("read-aloud-follow")
-                                        .size(rems(28.0 / 16.0))
-                                        .rounded_sm()
+                                        .flex_none()
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(BG_HOVER))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.set_read_aloud_follow(!this.read_aloud.follow, cx)
-                                        }))
-                                        .child(icons::icon(
-                                            icons::TTS_FOLLOW,
-                                            16.0,
-                                            if self.read_aloud.follow {
-                                                ACCENT
-                                            } else {
-                                                ICON_MUTED
-                                            },
-                                        )),
+                                        .gap_1()
+                                        .child(
+                                            icon_button(
+                                                "read-aloud-previous-paragraph",
+                                                icons::TTS_PREVIOUS_PARAGRAPH,
+                                                "Previous paragraph",
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.move_read_aloud(-1, true, cx)
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                "read-aloud-previous",
+                                                icons::TTS_PREVIOUS,
+                                                "Previous chunk",
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.move_read_aloud(-1, false, cx)
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                "read-aloud-toggle",
+                                                if self.read_aloud.status == PlaybackStatus::Paused
+                                                {
+                                                    icons::TTS_PLAY
+                                                } else if self.read_aloud.status
+                                                    == PlaybackStatus::Error
+                                                {
+                                                    icons::TTS_RETRY
+                                                } else {
+                                                    icons::TTS_PAUSE
+                                                },
+                                                if self.read_aloud.status == PlaybackStatus::Paused
+                                                {
+                                                    "Resume"
+                                                } else if self.read_aloud.status
+                                                    == PlaybackStatus::Error
+                                                {
+                                                    "Retry current chunk"
+                                                } else {
+                                                    "Pause"
+                                                },
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_read_aloud(cx)
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                "read-aloud-next",
+                                                icons::TTS_NEXT,
+                                                "Next chunk",
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.move_read_aloud(1, false, cx)
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                "read-aloud-next-paragraph",
+                                                icons::TTS_NEXT_PARAGRAPH,
+                                                "Next paragraph",
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.move_read_aloud(1, true, cx)
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("read-aloud-follow")
+                                                .size(rems(28.0 / 16.0))
+                                                .rounded_sm()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(BG_HOVER))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.set_read_aloud_follow(
+                                                        !this.read_aloud.follow,
+                                                        cx,
+                                                    )
+                                                }))
+                                                .child(icons::icon(
+                                                    icons::TTS_FOLLOW,
+                                                    16.0,
+                                                    if self.read_aloud.follow {
+                                                        ACCENT
+                                                    } else {
+                                                        ICON_MUTED
+                                                    },
+                                                )),
+                                        ),
                                 ),
                         )
                     }),

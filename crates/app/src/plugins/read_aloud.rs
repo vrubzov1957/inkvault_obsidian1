@@ -20,6 +20,9 @@ use std::{
 pub const READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 2;
 pub const READ_ALOUD_SLOW_PREFETCH_AHEAD: usize = 3;
 const MAX_SYNTHESIS_IN_FLIGHT: usize = 3;
+const PREFETCH_RETRY_ATTEMPTS: u8 = 2;
+const READ_ALOUD_CACHE_MAX_ITEMS: usize = 24;
+const READ_ALOUD_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 // A 20 ms worker sleep used to sit directly on every segment boundary: the child could finish
 // immediately after a poll and the prepared successor would not be launched until the next
 // timeout. Poll an active process tightly enough that stitching latency stays below an audible
@@ -81,7 +84,15 @@ pub struct SpeakRequest {
 pub enum SpeakEventKind {
     Queued,
     Synthesizing,
+    Retrying {
+        next_attempt: u8,
+        delay: Duration,
+        foreground_only: bool,
+    },
     Prepared(SynthesisMetrics),
+    Cached,
+    CacheEvicted,
+    Cleared,
     Started,
     Finished(Result<(), String>),
 }
@@ -113,17 +124,29 @@ impl SynthesisMetrics {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BufferItemState {
     #[default]
+    Empty,
     Waiting,
     Rendering,
+    Retrying,
     Ready,
+    Cached,
     Playing,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryDebug {
+    pub next_attempt: u8,
+    pub delay: Duration,
+    pub foreground_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct BufferItemDebug {
     pub state: BufferItemState,
     pub metrics: Option<SynthesisMetrics>,
+    pub cached: bool,
+    pub retry: Option<RetryDebug>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,15 +181,36 @@ struct PlayingChild {
 
 struct PreparedSynthesis {
     payload: PreparedPayload,
-    attempts: u8,
-    render_duration: Duration,
     audio_seconds: Option<f64>,
     trailing_silence_seconds: Option<f64>,
 }
 
+struct QueuedSynthesis {
+    request: SpeakRequest,
+    attempt: u8,
+    first_started: Option<Instant>,
+    not_before: Instant,
+    foreground_only: bool,
+}
+
+impl QueuedSynthesis {
+    fn initial(request: SpeakRequest) -> Self {
+        Self {
+            request,
+            attempt: 1,
+            first_started: None,
+            not_before: Instant::now(),
+            foreground_only: false,
+        }
+    }
+}
+
 struct PendingSynthesis {
     request: SpeakRequest,
-    receiver: Receiver<Result<PreparedSynthesis, String>>,
+    receiver: Receiver<Result<PreparedSynthesis, tts_host::TtsHostError>>,
+    cancellation: tts_host::TtsCancellation,
+    attempt: u8,
+    first_started: Instant,
 }
 
 enum PreparedPayload {
@@ -189,16 +233,137 @@ struct PlaybackBoundary {
     observed_at: Instant,
 }
 
+struct CachedPreparedAudio {
+    request: SpeakRequest,
+    audio: tts_host::PreparedAudio,
+    metrics: SynthesisMetrics,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct WorkerState {
     generation: Option<u64>,
     next_segment: Option<usize>,
     paused: bool,
-    waiting: VecDeque<SpeakRequest>,
+    waiting: VecDeque<QueuedSynthesis>,
     synthesis: Vec<PendingSynthesis>,
     prepared: BTreeMap<usize, PreparedSpeech>,
+    cache: BTreeMap<usize, CachedPreparedAudio>,
+    cache_bytes: u64,
+    cache_tick: u64,
     playing: Option<PlayingChild>,
     last_boundary: Option<PlaybackBoundary>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RequestAcceptance {
+    Ignored,
+    Queued,
+    Cached(SynthesisMetrics),
+}
+
+fn same_render_request(left: &SpeakRequest, right: &SpeakRequest) -> bool {
+    if left.generation != right.generation
+        || left.document_id != right.document_id
+        || left.revision != right.revision
+        || left.segment_index != right.segment_index
+        || left.text != right.text
+        || left.voice != right.voice
+        || left.model != right.model
+        || left.speed.to_bits() != right.speed.to_bits()
+        || left.style != right.style
+    {
+        return false;
+    }
+    match (&left.backend, &right.backend) {
+        (SpeechBackend::System, SpeechBackend::System) => true,
+        (SpeechBackend::Plugin(left), SpeechBackend::Plugin(right)) => {
+            left.plugin_id == right.plugin_id
+                && left.component_path == right.component_path
+                && left.provider.id == right.provider.id
+                && left
+                    .origin
+                    .as_ref()
+                    .map(|origin| (&origin.id, &origin.origin))
+                    == right
+                        .origin
+                        .as_ref()
+                        .map(|origin| (&origin.id, &origin.origin))
+        }
+        _ => false,
+    }
+}
+
+fn cache_prepared_audio(
+    state: &mut WorkerState,
+    request: &SpeakRequest,
+    audio: &tts_host::PreparedAudio,
+    metrics: SynthesisMetrics,
+    tx: &SyncSender<SpeakEvent>,
+) {
+    let bytes = audio.byte_len();
+    if bytes == 0 || bytes > READ_ALOUD_CACHE_MAX_BYTES {
+        return;
+    }
+    if let Some(previous) = state.cache.remove(&request.segment_index) {
+        state.cache_bytes = state.cache_bytes.saturating_sub(previous.audio.byte_len());
+        send_event(tx, &previous.request, SpeakEventKind::CacheEvicted);
+    }
+    state.cache_tick = state.cache_tick.wrapping_add(1).max(1);
+    state.cache_bytes = state.cache_bytes.saturating_add(bytes);
+    state.cache.insert(
+        request.segment_index,
+        CachedPreparedAudio {
+            request: request.clone(),
+            audio: audio.clone(),
+            metrics,
+            last_used: state.cache_tick,
+        },
+    );
+    send_event(tx, request, SpeakEventKind::Cached);
+
+    while state.cache.len() > READ_ALOUD_CACHE_MAX_ITEMS
+        || state.cache_bytes > READ_ALOUD_CACHE_MAX_BYTES
+    {
+        let Some((&evict_index, _)) = state
+            .cache
+            .iter()
+            .min_by_key(|(_, cached)| cached.last_used)
+        else {
+            break;
+        };
+        let Some(evicted) = state.cache.remove(&evict_index) else {
+            break;
+        };
+        state.cache_bytes = state.cache_bytes.saturating_sub(evicted.audio.byte_len());
+        send_event(tx, &evicted.request, SpeakEventKind::CacheEvicted);
+    }
+}
+
+fn materialize_cached_request(
+    state: &mut WorkerState,
+    request: &SpeakRequest,
+) -> Option<SynthesisMetrics> {
+    let (audio, metrics) = {
+        let cached = state.cache.get(&request.segment_index)?;
+        if !same_render_request(&cached.request, request) {
+            return None;
+        }
+        (cached.audio.clone(), cached.metrics)
+    };
+    state.cache_tick = state.cache_tick.wrapping_add(1).max(1);
+    if let Some(cached) = state.cache.get_mut(&request.segment_index) {
+        cached.last_used = state.cache_tick;
+    }
+    state.prepared.insert(
+        request.segment_index,
+        PreparedSpeech {
+            request: request.clone(),
+            payload: Ok(PreparedPayload::Audio(audio)),
+            prepared_at: Instant::now(),
+        },
+    );
+    Some(metrics)
 }
 
 pub struct ReadAloudWorker {
@@ -227,19 +392,22 @@ impl ReadAloudWorker {
     }
 
     pub fn pause(&self) {
-        let _ = self.requests.try_send(WorkerRequest::Pause);
+        // Control messages must not be dropped behind a temporarily full prefetch mailbox. The
+        // worker never performs provider I/O inline, so draining one slot is bounded to cheap
+        // scheduler bookkeeping rather than a network/GPU render.
+        let _ = self.requests.send(WorkerRequest::Pause);
     }
 
     pub fn resume(&self) {
-        let _ = self.requests.try_send(WorkerRequest::Resume);
+        let _ = self.requests.send(WorkerRequest::Resume);
     }
 
     pub fn stop(&self) {
-        let _ = self.requests.try_send(WorkerRequest::Stop);
+        let _ = self.requests.send(WorkerRequest::Stop);
     }
 
     pub fn skip_to(&self, generation: u64, segment_index: usize) {
-        let _ = self.requests.try_send(WorkerRequest::SkipTo {
+        let _ = self.requests.send(WorkerRequest::SkipTo {
             generation,
             segment_index,
         });
@@ -301,10 +469,12 @@ impl ReadAloudState {
         }
         let current_ready = matches!(
             self.buffer_item(self.index).state,
-            BufferItemState::Ready | BufferItemState::Playing
+            BufferItemState::Ready | BufferItemState::Cached | BufferItemState::Playing
         );
-        let next_ready =
-            self.buffer_item(self.index.saturating_add(1)).state == BufferItemState::Ready;
+        let next_ready = matches!(
+            self.buffer_item(self.index.saturating_add(1)).state,
+            BufferItemState::Ready | BufferItemState::Cached
+        );
         current_ready && next_ready
     }
 
@@ -329,11 +499,30 @@ impl ReadAloudState {
         }
         let item = self.buffer.entry(event.segment_index).or_default();
         match &event.kind {
-            SpeakEventKind::Queued => item.state = BufferItemState::Waiting,
-            SpeakEventKind::Synthesizing => item.state = BufferItemState::Rendering,
+            SpeakEventKind::Queued => {
+                item.state = BufferItemState::Waiting;
+                item.retry = None;
+            }
+            SpeakEventKind::Synthesizing => {
+                item.state = BufferItemState::Rendering;
+                item.retry = None;
+            }
+            SpeakEventKind::Retrying {
+                next_attempt,
+                delay,
+                foreground_only,
+            } => {
+                item.state = BufferItemState::Retrying;
+                item.retry = Some(RetryDebug {
+                    next_attempt: *next_attempt,
+                    delay: *delay,
+                    foreground_only: *foreground_only,
+                });
+            }
             SpeakEventKind::Prepared(metrics) => {
                 item.state = BufferItemState::Ready;
                 item.metrics = Some(*metrics);
+                item.retry = None;
                 if metrics
                     .audio_realtime_factor()
                     .is_some_and(|factor| factor <= 1.0)
@@ -341,9 +530,38 @@ impl ReadAloudState {
                     self.slow_prefetch = true;
                 }
             }
-            SpeakEventKind::Started => item.state = BufferItemState::Playing,
-            SpeakEventKind::Finished(Ok(())) => {}
-            SpeakEventKind::Finished(Err(_)) => item.state = BufferItemState::Failed,
+            SpeakEventKind::Cached => {
+                item.cached = true;
+                if matches!(
+                    item.state,
+                    BufferItemState::Empty | BufferItemState::Waiting
+                ) {
+                    item.state = BufferItemState::Cached;
+                }
+            }
+            SpeakEventKind::CacheEvicted => {
+                item.cached = false;
+                if item.state == BufferItemState::Cached {
+                    item.state = BufferItemState::Empty;
+                }
+            }
+            SpeakEventKind::Cleared => {
+                item.retry = None;
+                if item.cached {
+                    item.state = BufferItemState::Cached;
+                } else if item.state != BufferItemState::Playing {
+                    item.state = BufferItemState::Empty;
+                }
+            }
+            SpeakEventKind::Started => {
+                item.state = BufferItemState::Playing;
+                item.retry = None;
+            }
+            SpeakEventKind::Finished(Ok(())) => item.retry = None,
+            SpeakEventKind::Finished(Err(_)) => {
+                item.state = BufferItemState::Failed;
+                item.retry = None;
+            }
         }
         true
     }
@@ -402,61 +620,23 @@ impl ReadAloudState {
         self.slow_prefetch = false;
     }
 
-    pub fn move_sentence(&mut self, delta: isize) -> Option<(u64, SpeechSegment)> {
-        let len = self.plan.as_ref()?.segments.len();
-        self.index = self
-            .index
-            .saturating_add_signed(delta)
-            .min(len.saturating_sub(1));
-        self.generation = self.generation.wrapping_add(1).max(1);
+    /// Seek within the immutable speech plan without changing generation. The worker can reuse
+    /// prepared session audio for backward/forward seeks and cancels only transient work that is
+    /// no longer useful.
+    pub fn seek_preserving_buffer(&mut self, segment_index: usize) -> Option<(u64, SpeechSegment)> {
+        let segment = self.plan.as_ref()?.segments.get(segment_index)?.clone();
+        self.index = segment_index;
         self.status = PlaybackStatus::Preparing;
         self.audible = false;
         self.error = None;
-        self.buffer.clear();
-        self.slow_prefetch = false;
-        Some((self.generation, self.current()?.clone()))
-    }
-
-    /// Advance exactly one chunk without invalidating the current generation or future buffer.
-    /// The worker receives the matching `SkipTo` control message and retains waiting/synthesized/
-    /// prepared entries at and after the new index.
-    pub fn move_next_preserving_buffer(&mut self) -> Option<(u64, SpeechSegment)> {
-        let plan = self.plan.as_ref()?;
-        let next = self.index.checked_add(1)?;
-        let segment = plan.segments.get(next)?.clone();
-        self.index = next;
-        self.status = PlaybackStatus::Preparing;
-        self.audible = false;
-        self.error = None;
-        self.buffer.retain(|index, _| *index >= next);
         Some((self.generation, segment))
     }
 
-    pub fn move_paragraph(&mut self, delta: isize) -> Option<(u64, SpeechSegment)> {
-        let plan = self.plan.as_ref()?;
-        let current = plan.segments.get(self.index)?;
-        let target = if delta < 0 {
-            current.paragraph.saturating_sub(1)
-        } else {
-            current.paragraph_end.saturating_add(1)
-        };
-        self.index = if delta < 0 {
-            plan.segments
-                .iter()
-                .rposition(|segment| segment.paragraph <= target && segment.paragraph_end >= target)
-        } else {
-            plan.segments.iter().position(|segment| {
-                (segment.paragraph <= target && segment.paragraph_end >= target)
-                    || segment.paragraph >= target
-            })
-        }?;
-        self.generation = self.generation.wrapping_add(1).max(1);
-        self.status = PlaybackStatus::Preparing;
-        self.audible = false;
-        self.error = None;
-        self.buffer.clear();
-        self.slow_prefetch = false;
-        Some((self.generation, self.current()?.clone()))
+    pub fn retry_current_preserving_buffer(&mut self) -> Option<(u64, SpeechSegment)> {
+        if self.status != PlaybackStatus::Error {
+            return None;
+        }
+        self.seek_preserving_buffer(self.index)
     }
 
     /// Apply a terminal event for the current segment. Automatic completion advances the logical
@@ -484,7 +664,13 @@ impl ReadAloudState {
             }
             Ok(()) => {
                 self.error = None;
-                self.buffer.remove(&event.segment_index);
+                if let Some(item) = self.buffer.get_mut(&event.segment_index) {
+                    item.state = if item.cached {
+                        BufferItemState::Cached
+                    } else {
+                        BufferItemState::Empty
+                    };
+                }
                 if self.index + 1 >= plan.segments.len() {
                     self.status = PlaybackStatus::Finished;
                 } else {
@@ -546,26 +732,37 @@ fn handle_worker_request(
     tx: &SyncSender<SpeakEvent>,
 ) {
     match request {
-        WorkerRequest::Queue(request) => {
-            if accept_request(state, (*request).clone()) {
-                send_event(tx, &request, SpeakEventKind::Queued);
+        WorkerRequest::Queue(request) => match accept_request(state, (*request).clone()) {
+            RequestAcceptance::Ignored => {}
+            RequestAcceptance::Queued => send_event(tx, &request, SpeakEventKind::Queued),
+            RequestAcceptance::Cached(metrics) => {
+                send_event(tx, &request, SpeakEventKind::Cached);
+                send_event(tx, &request, SpeakEventKind::Prepared(metrics));
             }
-        }
+        },
         WorkerRequest::SkipTo {
             generation,
             segment_index,
-        } => skip_worker_to(state, generation, segment_index),
+        } => skip_worker_to(state, generation, segment_index, tx),
         WorkerRequest::Pause => pause_worker(state),
         WorkerRequest::Resume => resume_worker(state),
         WorkerRequest::Stop => reset_worker(state),
     }
 }
 
-fn skip_worker_to(state: &mut WorkerState, generation: u64, segment_index: usize) {
+fn skip_worker_to(
+    state: &mut WorkerState,
+    generation: u64,
+    segment_index: usize,
+    tx: &SyncSender<SpeakEvent>,
+) {
     if state.generation != Some(generation) {
         return;
     }
+    let previous = state.next_segment;
+    let moving_backward = previous.is_some_and(|current| segment_index < current);
     let prepared_hit = state.prepared.contains_key(&segment_index);
+    let cache_hit = state.cache.contains_key(&segment_index);
     let synthesis_hit = state
         .synthesis
         .iter()
@@ -573,37 +770,85 @@ fn skip_worker_to(state: &mut WorkerState, generation: u64, segment_index: usize
     let waiting_hit = state
         .waiting
         .iter()
-        .any(|queued| queued.segment_index == segment_index);
+        .any(|queued| queued.request.segment_index == segment_index);
 
     if let Some(mut active) = state.playing.take() {
-        if active.request.generation == generation && active.request.segment_index < segment_index {
+        if active.request.generation == generation && active.request.segment_index != segment_index
+        {
             let _ = active.child.kill();
             let _ = active.child.wait();
+            send_event(tx, &active.request, SpeakEventKind::Cleared);
         } else {
             state.playing = Some(active);
         }
     }
-    state.waiting.retain(|request| {
-        request.generation == generation && request.segment_index >= segment_index
-    });
-    state.synthesis.retain(|pending| {
-        pending.request.generation == generation && pending.request.segment_index >= segment_index
-    });
-    state.prepared.retain(|index, prepared| {
-        *index >= segment_index && prepared.request.generation == generation
-    });
+
+    if moving_backward {
+        for pending in state.synthesis.drain(..) {
+            pending.cancellation.cancel();
+            send_event(tx, &pending.request, SpeakEventKind::Cleared);
+        }
+        for queued in state.waiting.drain(..) {
+            send_event(tx, &queued.request, SpeakEventKind::Cleared);
+        }
+        for (_, prepared) in std::mem::take(&mut state.prepared) {
+            send_event(tx, &prepared.request, SpeakEventKind::Cleared);
+        }
+    } else {
+        state.waiting.retain(|queued| {
+            let keep = queued.request.generation == generation
+                && queued.request.segment_index >= segment_index;
+            if !keep {
+                send_event(tx, &queued.request, SpeakEventKind::Cleared);
+            }
+            keep
+        });
+        let mut retained = Vec::with_capacity(state.synthesis.len());
+        for pending in state.synthesis.drain(..) {
+            if pending.request.generation == generation
+                && pending.request.segment_index >= segment_index
+            {
+                retained.push(pending);
+            } else {
+                pending.cancellation.cancel();
+                send_event(tx, &pending.request, SpeakEventKind::Cleared);
+            }
+        }
+        state.synthesis = retained;
+        state.prepared.retain(|index, prepared| {
+            let keep = *index >= segment_index && prepared.request.generation == generation;
+            if !keep {
+                send_event(tx, &prepared.request, SpeakEventKind::Cleared);
+            }
+            keep
+        });
+    }
+
+    if let Some(queued) = state
+        .waiting
+        .iter_mut()
+        .find(|queued| queued.request.segment_index == segment_index)
+    {
+        queued.foreground_only = false;
+    }
     state.next_segment = Some(segment_index);
     state.paused = false;
     state.last_boundary = None;
     if render_telemetry::enabled() {
         eprintln!(
-            "[tts-telemetry] skip-to generation={} segment={} cache=prepared:{} synthesis:{} waiting:{}",
-            generation, segment_index, prepared_hit, synthesis_hit, waiting_hit
+            "[tts-telemetry] skip-to generation={} segment={} cache=prepared:{} session:{} synthesis:{} waiting:{} backward:{}",
+            generation,
+            segment_index,
+            prepared_hit,
+            cache_hit,
+            synthesis_hit,
+            waiting_hit,
+            moving_backward,
         );
     }
 }
 
-fn accept_request(state: &mut WorkerState, request: SpeakRequest) -> bool {
+fn accept_request(state: &mut WorkerState, request: SpeakRequest) -> RequestAcceptance {
     if state.generation != Some(request.generation) {
         reset_worker(state);
         state.generation = Some(request.generation);
@@ -611,10 +856,13 @@ fn accept_request(state: &mut WorkerState, request: SpeakRequest) -> bool {
     }
     let expected = *state.next_segment.get_or_insert(request.segment_index);
     if request.segment_index < expected || request_is_known(state, request.segment_index) {
-        return false;
+        return RequestAcceptance::Ignored;
     }
-    state.waiting.push_back(request);
-    true
+    if let Some(metrics) = materialize_cached_request(state, &request) {
+        return RequestAcceptance::Cached(metrics);
+    }
+    state.waiting.push_back(QueuedSynthesis::initial(request));
+    RequestAcceptance::Queued
 }
 
 fn request_is_known(state: &WorkerState, segment_index: usize) -> bool {
@@ -625,7 +873,7 @@ fn request_is_known(state: &WorkerState, segment_index: usize) -> bool {
         || state
             .waiting
             .iter()
-            .any(|request| request.segment_index == segment_index)
+            .any(|queued| queued.request.segment_index == segment_index)
         || state
             .synthesis
             .iter()
@@ -641,7 +889,7 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
         Ok(Some(status)) => {
             let request = active.request.clone();
             let process_elapsed = active.started_at.elapsed();
-            // Dropping `PlayingChild` drops its PreparedAudio and removes the private temp file.
+            // Dropping `PlayingChild` releases its playback reference; the bounded session cache may keep the file alive.
             state.playing = None;
             if status.success() {
                 let next_index = request.segment_index.saturating_add(1);
@@ -656,7 +904,7 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
                 } else if state
                     .waiting
                     .iter()
-                    .any(|queued| queued.segment_index == next_index)
+                    .any(|queued| queued.request.segment_index == next_index)
                 {
                     "queued"
                 } else {
@@ -687,7 +935,7 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
                     &request,
                     Err(format!("speech process exited with {status}")),
                 );
-                discard_future(state);
+                clear_transient_after_error(state, tx);
             }
             true
         }
@@ -696,10 +944,35 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
             state.playing = None;
             state.last_boundary = None;
             send_finished(tx, &request, Err(error.to_string()));
-            discard_future(state);
+            clear_transient_after_error(state, tx);
             true
         }
         Ok(None) => false,
+    }
+}
+
+fn preempt_future_synthesis(state: &mut WorkerState, expected: usize, tx: &SyncSender<SpeakEvent>) {
+    let mut retained = Vec::with_capacity(state.synthesis.len());
+    let mut requeue = Vec::new();
+    for pending in state.synthesis.drain(..) {
+        if pending.request.segment_index == expected {
+            retained.push(pending);
+            continue;
+        }
+        pending.cancellation.cancel();
+        send_event(tx, &pending.request, SpeakEventKind::Cleared);
+        requeue.push(QueuedSynthesis {
+            request: pending.request,
+            attempt: pending.attempt,
+            first_started: Some(pending.first_started),
+            not_before: Instant::now(),
+            foreground_only: false,
+        });
+    }
+    state.synthesis = retained;
+    for queued in requeue {
+        send_event(tx, &queued.request, SpeakEventKind::Queued);
+        state.waiting.push_back(queued);
     }
 }
 
@@ -710,23 +983,23 @@ fn poll_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
         let result = match state.synthesis[index].receiver.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                Some(Err("TTS synthesis worker disconnected".into()))
-            }
+            Err(TryRecvError::Disconnected) => Some(Err(tts_host::TtsHostError::Runtime(
+                "TTS synthesis worker disconnected".into(),
+            ))),
         };
         let Some(result) = result else {
             index += 1;
             continue;
         };
         let active = state.synthesis.swap_remove(index);
-        let payload = match result {
+        match result {
             Ok(rendered) => {
                 let metrics = SynthesisMetrics {
                     characters: active.request.text.chars().count(),
-                    render_seconds: rendered.render_duration.as_secs_f64(),
+                    render_seconds: active.first_started.elapsed().as_secs_f64(),
                     audio_seconds: rendered.audio_seconds,
                     trailing_silence_seconds: rendered.trailing_silence_seconds,
-                    attempts: rendered.attempts,
+                    attempts: active.attempt,
                 };
                 if render_telemetry::enabled() {
                     eprintln!(
@@ -745,65 +1018,143 @@ fn poll_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
                         metrics.attempts,
                     );
                 }
+                if let PreparedPayload::Audio(audio) = &rendered.payload {
+                    cache_prepared_audio(state, &active.request, audio, metrics, tx);
+                }
                 send_event(tx, &active.request, SpeakEventKind::Prepared(metrics));
-                Ok(rendered.payload)
+                state.prepared.insert(
+                    active.request.segment_index,
+                    PreparedSpeech {
+                        request: active.request,
+                        payload: Ok(rendered.payload),
+                        prepared_at: Instant::now(),
+                    },
+                );
             }
-            Err(error) => Err(error),
-        };
-        state.prepared.insert(
-            active.request.segment_index,
-            PreparedSpeech {
-                request: active.request,
-                payload,
-                prepared_at: Instant::now(),
-            },
-        );
+            Err(error) if error.is_cancelled() => {
+                send_event(tx, &active.request, SpeakEventKind::Cleared);
+            }
+            Err(error) if active.attempt < tts_host::TTS_MAX_ATTEMPTS && error.is_retryable() => {
+                let expected = state.next_segment == Some(active.request.segment_index);
+                let next_attempt = active.attempt.saturating_add(1);
+                let delay = tts_host::retry_delay_for_error(&error, active.attempt);
+                let foreground_only = !expected && next_attempt > PREFETCH_RETRY_ATTEMPTS;
+                if expected {
+                    // The server is FIFO. Once the needed chunk fails transiently, disconnect
+                    // speculative future requests before retrying it so the retry reaches the
+                    // front instead of sitting behind chunks the listener cannot consume yet.
+                    preempt_future_synthesis(state, active.request.segment_index, tx);
+                }
+                if render_telemetry::enabled() {
+                    eprintln!(
+                        "[tts-telemetry] segment-retry generation={} segment={} failed_attempt={} next_attempt={} delay_ms={} foreground_only={} error={}",
+                        active.request.generation,
+                        active.request.segment_index,
+                        active.attempt,
+                        next_attempt,
+                        delay.as_millis(),
+                        foreground_only,
+                        error,
+                    );
+                }
+                send_event(
+                    tx,
+                    &active.request,
+                    SpeakEventKind::Retrying {
+                        next_attempt,
+                        delay,
+                        foreground_only,
+                    },
+                );
+                let queued = QueuedSynthesis {
+                    request: active.request,
+                    attempt: next_attempt,
+                    first_started: Some(active.first_started),
+                    not_before: Instant::now() + delay,
+                    foreground_only,
+                };
+                if expected {
+                    state.waiting.push_front(queued);
+                } else {
+                    state.waiting.push_back(queued);
+                }
+            }
+            Err(error) => {
+                state.prepared.insert(
+                    active.request.segment_index,
+                    PreparedSpeech {
+                        request: active.request,
+                        payload: Err(error.to_string()),
+                        prepared_at: Instant::now(),
+                    },
+                );
+            }
+        }
         progressed = true;
     }
     progressed
 }
 
+fn take_next_synthesis(state: &mut WorkerState) -> Option<QueuedSynthesis> {
+    let now = Instant::now();
+    if let Some(expected) = state.next_segment
+        && let Some(position) = state
+            .waiting
+            .iter()
+            .position(|queued| queued.request.segment_index == expected)
+    {
+        if state.waiting[position].not_before > now {
+            return None;
+        }
+        return state.waiting.remove(position);
+    }
+
+    let position = state
+        .waiting
+        .iter()
+        .position(|queued| !queued.foreground_only && queued.not_before <= now)?;
+    state.waiting.remove(position)
+}
+
 fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
     let mut progressed = false;
     while state.synthesis.len() < MAX_SYNTHESIS_IN_FLIGHT {
-        let Some(request) = state.waiting.pop_front() else {
+        let Some(queued) = take_next_synthesis(state) else {
             break;
         };
+        let request = queued.request;
+        let attempt = queued.attempt;
+        let first_started = queued.first_started.unwrap_or_else(Instant::now);
         match request.backend.clone() {
             SpeechBackend::System => {
-                // macOS `say` used to be spawned only at the audible segment boundary. That means
-                // Speech Synthesis Manager startup/render work was serialized with playback and
-                // produced a seam even though the next logical chunk was already "prepared".
-                // Render the system voice ahead to a private audio file when the platform supports
-                // it; the boundary then has the same cheap player handoff as plugin audio. Other
-                // platforms retain the direct system process until an equivalent native render
-                // path is implemented.
                 send_event(tx, &request, SpeakEventKind::Synthesizing);
                 let (result_tx, result_rx) = mpsc::sync_channel(1);
                 let text = request.text.clone();
                 let voice = request.voice.clone();
                 let speed = request.speed;
+                let cancellation = tts_host::TtsCancellation::default();
                 let spawn_result = thread::Builder::new()
                     .name("inkvault-system-tts-synthesis".into())
                     .spawn(move || {
-                        let started = Instant::now();
-                        let result = tts_host::prepare_system_audio(&text, &voice, speed)
-                            .map(|audio| PreparedSynthesis {
-                                payload: audio
-                                    .map(PreparedPayload::Audio)
-                                    .unwrap_or(PreparedPayload::System),
-                                attempts: 1,
-                                render_duration: started.elapsed(),
-                                audio_seconds: None,
-                                trailing_silence_seconds: None,
-                            })
-                            .map_err(|error| error.to_string());
+                        let result =
+                            tts_host::prepare_system_audio(&text, &voice, speed).map(|audio| {
+                                PreparedSynthesis {
+                                    payload: audio
+                                        .map(PreparedPayload::Audio)
+                                        .unwrap_or(PreparedPayload::System),
+                                    audio_seconds: None,
+                                    trailing_silence_seconds: None,
+                                }
+                            });
                         let _ = result_tx.send(result);
                     });
                 match spawn_result {
                     Ok(_) => state.synthesis.push(PendingSynthesis {
                         request,
                         receiver: result_rx,
+                        cancellation,
+                        attempt,
+                        first_started,
                     }),
                     Err(error) => {
                         state.prepared.insert(
@@ -828,34 +1179,41 @@ fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> boo
                 let model = request.model.clone();
                 let style = request.style.clone();
                 let speed = request.speed;
+                let cancellation = tts_host::TtsCancellation::default();
+                let thread_cancellation = cancellation.clone();
                 let spawn_result = thread::Builder::new()
                     .name("inkvault-tts-synthesis".into())
                     .spawn(move || {
-                        let result = tts_host::synthesize_with_retry(
-                            &backend, text, voice, model, speed, style,
+                        let result = tts_host::synthesize_cancellable(
+                            &backend,
+                            text,
+                            voice,
+                            model,
+                            speed,
+                            style,
+                            &thread_cancellation,
                         )
-                        .and_then(|rendered| {
-                            // Do conversion + private temp write here, while earlier audio can
-                            // still be playing. `start_prepared` must stay boundary-cheap.
-                            let audio_seconds = tts_host::audio_duration_seconds(&rendered.output);
+                        .and_then(|output| {
+                            // Conversion and private temp I/O stay off the audible boundary.
+                            let audio_seconds = tts_host::audio_duration_seconds(&output);
                             let trailing_silence_seconds =
-                                tts_host::trailing_silence_seconds(&rendered.output);
-                            let audio = tts_host::prepare_audio(rendered.output)?;
+                                tts_host::trailing_silence_seconds(&output);
+                            let audio = tts_host::prepare_audio(output)?;
                             Ok(PreparedSynthesis {
                                 payload: PreparedPayload::Audio(audio),
-                                attempts: rendered.attempts,
-                                render_duration: rendered.render_duration,
                                 audio_seconds,
                                 trailing_silence_seconds,
                             })
-                        })
-                        .map_err(|error| error.to_string());
+                        });
                         let _ = result_tx.send(result);
                     });
                 match spawn_result {
                     Ok(_) => state.synthesis.push(PendingSynthesis {
                         request,
                         receiver: result_rx,
+                        cancellation,
+                        attempt,
+                        first_started,
                     }),
                     Err(error) => {
                         state.prepared.insert(
@@ -935,7 +1293,7 @@ fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
         Err(error) => {
             state.last_boundary = None;
             send_finished(tx, &request, Err(error));
-            discard_future(state);
+            clear_transient_after_error(state, tx);
         }
     }
     true
@@ -969,11 +1327,18 @@ fn send_event(tx: &SyncSender<SpeakEvent>, request: &SpeakRequest, kind: SpeakEv
     });
 }
 
-fn discard_future(state: &mut WorkerState) {
+fn clear_transient_after_error(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) {
     state.next_segment = None;
-    state.waiting.clear();
-    state.synthesis.clear();
-    state.prepared.clear();
+    for queued in state.waiting.drain(..) {
+        send_event(tx, &queued.request, SpeakEventKind::Cleared);
+    }
+    for pending in state.synthesis.drain(..) {
+        pending.cancellation.cancel();
+        send_event(tx, &pending.request, SpeakEventKind::Cleared);
+    }
+    // Already prepared audio is intentionally retained. It is cheap to reuse after an explicit
+    // retry/seek and avoids recreating the exact "current failed while future chunks are green"
+    // work the user already paid for. The bounded session cache owns the lifetime.
 }
 
 fn reset_worker(state: &mut WorkerState) {
@@ -986,10 +1351,13 @@ fn reset_worker(state: &mut WorkerState) {
     state.next_segment = None;
     state.paused = false;
     state.waiting.clear();
-    // Dropping synthesis receivers makes late bounded network results unpublishable. The helper
-    // threads may still run until their transport timeout, but they cannot start audio afterward.
-    state.synthesis.clear();
+    for pending in state.synthesis.drain(..) {
+        pending.cancellation.cancel();
+    }
     state.prepared.clear();
+    state.cache.clear();
+    state.cache_bytes = 0;
+    state.cache_tick = 0;
     state.last_boundary = None;
 }
 
@@ -1317,6 +1685,7 @@ mod tests {
         SourceOffset,
         speech::{SpeechScope, SpeechSegmentKind},
     };
+    use inkvault_plugin_runtime::{TtsAudioFormat, TtsPcmInfo, TtsSynthesisOutput};
 
     fn plan() -> SpeechPlan {
         SpeechPlan {
@@ -1360,12 +1729,54 @@ mod tests {
         }
     }
 
+    fn tiny_prepared_audio() -> tts_host::PreparedAudio {
+        tts_host::prepare_audio(TtsSynthesisOutput {
+            format: TtsAudioFormat::PcmS16Le,
+            pcm: Some(TtsPcmInfo {
+                sample_rate_hz: 24_000,
+                channels: 1,
+            }),
+            audio: vec![0, 0],
+        })
+        .expect("prepare tiny cache fixture")
+    }
+
     #[test]
     fn state_constructor_keeps_private_audible_invariant() {
         let state = ReadAloudState::with_follow(false);
         assert!(!state.follow);
         assert!(!state.is_audible());
         assert_eq!(state.status, PlaybackStatus::Idle);
+    }
+
+    #[test]
+    fn retry_event_exposes_scheduler_metadata_to_buffer_debug() {
+        let mut state = ReadAloudState::default();
+        let (generation, _) = state.start(plan()).expect("plan starts");
+        let delay = Duration::from_millis(750);
+
+        assert!(state.observe_worker_event(&SpeakEvent {
+            generation,
+            document_id: DocumentId(1),
+            revision: Revision(2),
+            segment_index: 0,
+            kind: SpeakEventKind::Retrying {
+                next_attempt: 3,
+                delay,
+                foreground_only: true,
+            },
+        }));
+
+        let item = state.buffer_item(0);
+        assert_eq!(item.state, BufferItemState::Retrying);
+        assert_eq!(
+            item.retry,
+            Some(RetryDebug {
+                next_attempt: 3,
+                delay,
+                foreground_only: true,
+            })
+        );
     }
 
     #[test]
@@ -1546,39 +1957,44 @@ mod tests {
         state.synthesis.push(PendingSynthesis {
             request: request(7, 0),
             receiver: rx,
+            cancellation: tts_host::TtsCancellation::default(),
+            attempt: 1,
+            first_started: Instant::now(),
         });
         assert_eq!(worker_wait_timeout(&state), SYNTHESIS_POLL_INTERVAL);
         drop(tx);
     }
 
     #[test]
-    fn next_chunk_keeps_generation_and_future_buffer_entries() {
+    fn seek_keeps_generation_and_buffer_entries() {
         let mut state = ReadAloudState::default();
         let (generation, _) = state.start(plan()).expect("plan starts");
         state.buffer.insert(
             0,
             BufferItemDebug {
                 state: BufferItemState::Playing,
-                metrics: None,
+                cached: true,
+                ..Default::default()
             },
         );
         state.buffer.insert(
             1,
             BufferItemDebug {
                 state: BufferItemState::Ready,
-                metrics: None,
+                cached: true,
+                ..Default::default()
             },
         );
 
         let (same_generation, segment) = state
-            .move_next_preserving_buffer()
+            .seek_preserving_buffer(1)
             .expect("second segment exists");
 
         assert_eq!(same_generation, generation);
         assert_eq!(state.generation, generation);
         assert_eq!(state.index, 1);
         assert_eq!(segment.text, "b");
-        assert!(!state.buffer.contains_key(&0));
+        assert!(state.buffer.contains_key(&0));
         assert_eq!(
             state.buffer.get(&1).map(|entry| entry.state),
             Some(BufferItemState::Ready)
@@ -1592,8 +2008,12 @@ mod tests {
             next_segment: Some(0),
             ..Default::default()
         };
-        state.waiting.push_back(request(7, 0));
-        state.waiting.push_back(request(7, 2));
+        state
+            .waiting
+            .push_back(QueuedSynthesis::initial(request(7, 0)));
+        state
+            .waiting
+            .push_back(QueuedSynthesis::initial(request(7, 2)));
         state.prepared.insert(
             1,
             PreparedSpeech {
@@ -1602,39 +2022,226 @@ mod tests {
                 prepared_at: Instant::now(),
             },
         );
+        let (event_tx, _event_rx) = mpsc::sync_channel(16);
 
-        skip_worker_to(&mut state, 7, 1);
+        skip_worker_to(&mut state, 7, 1, &event_tx);
 
         assert_eq!(state.generation, Some(7));
         assert_eq!(state.next_segment, Some(1));
         assert!(state.prepared.contains_key(&1));
         assert_eq!(state.waiting.len(), 1);
-        assert_eq!(state.waiting[0].segment_index, 2);
+        assert_eq!(state.waiting[0].request.segment_index, 2);
     }
 
     #[test]
     fn worker_queue_deduplicates_prefetched_segment_indices() {
         let mut state = WorkerState::default();
-        accept_request(&mut state, request(7, 3));
-        accept_request(&mut state, request(7, 4));
-        accept_request(&mut state, request(7, 4));
-        accept_request(&mut state, request(7, 5));
+        let _ = accept_request(&mut state, request(7, 3));
+        let _ = accept_request(&mut state, request(7, 4));
+        let _ = accept_request(&mut state, request(7, 4));
+        let _ = accept_request(&mut state, request(7, 5));
         assert_eq!(state.next_segment, Some(3));
         assert_eq!(state.waiting.len(), 3);
-        assert_eq!(state.waiting[0].segment_index, 3);
-        assert_eq!(state.waiting[1].segment_index, 4);
-        assert_eq!(state.waiting[2].segment_index, 5);
+        assert_eq!(state.waiting[0].request.segment_index, 3);
+        assert_eq!(state.waiting[1].request.segment_index, 4);
+        assert_eq!(state.waiting[2].request.segment_index, 5);
     }
 
     #[test]
     fn new_generation_drops_old_prefetch_window() {
         let mut state = WorkerState::default();
-        accept_request(&mut state, request(7, 3));
-        accept_request(&mut state, request(7, 4));
-        accept_request(&mut state, request(8, 1));
+        let _ = accept_request(&mut state, request(7, 3));
+        let _ = accept_request(&mut state, request(7, 4));
+        let _ = accept_request(&mut state, request(8, 1));
         assert_eq!(state.generation, Some(8));
         assert_eq!(state.next_segment, Some(1));
         assert_eq!(state.waiting.len(), 1);
-        assert_eq!(state.waiting[0].segment_index, 1);
+        assert_eq!(state.waiting[0].request.segment_index, 1);
+    }
+
+    #[test]
+    fn expected_retry_backoff_blocks_speculative_future_launch() {
+        let mut state = WorkerState {
+            generation: Some(7),
+            next_segment: Some(3),
+            ..Default::default()
+        };
+        state.waiting.push_back(QueuedSynthesis {
+            request: request(7, 3),
+            attempt: 2,
+            first_started: Some(Instant::now()),
+            not_before: Instant::now() + Duration::from_secs(30),
+            foreground_only: false,
+        });
+        state
+            .waiting
+            .push_back(QueuedSynthesis::initial(request(7, 4)));
+
+        assert!(take_next_synthesis(&mut state).is_none());
+        assert_eq!(state.waiting.len(), 2);
+    }
+
+    #[test]
+    fn exhausted_prefetch_waits_for_foreground_before_more_attempts() {
+        let mut state = WorkerState {
+            generation: Some(7),
+            next_segment: Some(3),
+            ..Default::default()
+        };
+        state.waiting.push_back(QueuedSynthesis {
+            request: request(7, 4),
+            attempt: PREFETCH_RETRY_ATTEMPTS + 1,
+            first_started: Some(Instant::now()),
+            not_before: Instant::now(),
+            foreground_only: true,
+        });
+        state
+            .waiting
+            .push_back(QueuedSynthesis::initial(request(7, 5)));
+
+        let speculative = take_next_synthesis(&mut state).expect("later prefetch can progress");
+        assert_eq!(speculative.request.segment_index, 5);
+        state.next_segment = Some(4);
+        let foreground = take_next_synthesis(&mut state).expect("needed chunk is promoted");
+        assert_eq!(foreground.request.segment_index, 4);
+    }
+
+    #[test]
+    fn current_retry_preempts_speculative_network_work_and_requeues_it() {
+        let mut state = WorkerState {
+            generation: Some(7),
+            next_segment: Some(3),
+            ..Default::default()
+        };
+        let (result_tx_4, result_rx_4) = mpsc::sync_channel(1);
+        let (result_tx_5, result_rx_5) = mpsc::sync_channel(1);
+        let cancel_4 = tts_host::TtsCancellation::default();
+        let cancel_5 = tts_host::TtsCancellation::default();
+        let first_started = Instant::now();
+        state.synthesis.push(PendingSynthesis {
+            request: request(7, 4),
+            receiver: result_rx_4,
+            cancellation: cancel_4.clone(),
+            attempt: 2,
+            first_started,
+        });
+        state.synthesis.push(PendingSynthesis {
+            request: request(7, 5),
+            receiver: result_rx_5,
+            cancellation: cancel_5.clone(),
+            attempt: 1,
+            first_started,
+        });
+        let (event_tx, _event_rx) = mpsc::sync_channel(32);
+
+        preempt_future_synthesis(&mut state, 3, &event_tx);
+
+        assert!(cancel_4.is_cancelled());
+        assert!(cancel_5.is_cancelled());
+        assert!(state.synthesis.is_empty());
+        assert_eq!(state.waiting.len(), 2);
+        assert_eq!(state.waiting[0].request.segment_index, 4);
+        assert_eq!(state.waiting[0].attempt, 2);
+        assert_eq!(state.waiting[1].request.segment_index, 5);
+        assert_eq!(state.waiting[1].attempt, 1);
+        drop((result_tx_4, result_tx_5));
+    }
+
+    #[test]
+    fn session_audio_cache_is_exact_identity_and_lru_bounded() {
+        let mut state = WorkerState {
+            generation: Some(7),
+            next_segment: Some(0),
+            ..Default::default()
+        };
+        let (event_tx, _event_rx) = mpsc::sync_channel(128);
+        let metrics = SynthesisMetrics {
+            characters: 9,
+            render_seconds: 0.1,
+            audio_seconds: Some(0.01),
+            trailing_silence_seconds: Some(0.0),
+            attempts: 1,
+        };
+
+        let exact = request(7, 3);
+        let audio = tiny_prepared_audio();
+        cache_prepared_audio(&mut state, &exact, &audio, metrics, &event_tx);
+        let mut different_style = exact.clone();
+        different_style.style = "calm".into();
+        assert!(materialize_cached_request(&mut state, &different_style).is_none());
+        let cached_metrics =
+            materialize_cached_request(&mut state, &exact).expect("exact cache hit");
+        assert_eq!(cached_metrics.characters, metrics.characters);
+        assert_eq!(cached_metrics.attempts, metrics.attempts);
+        assert!(state.prepared.contains_key(&3));
+        state.prepared.clear();
+
+        for segment_index in 100..100 + READ_ALOUD_CACHE_MAX_ITEMS + 1 {
+            let request = request(7, segment_index);
+            let audio = tiny_prepared_audio();
+            cache_prepared_audio(&mut state, &request, &audio, metrics, &event_tx);
+        }
+
+        assert_eq!(state.cache.len(), READ_ALOUD_CACHE_MAX_ITEMS);
+        assert!(state.cache_bytes <= READ_ALOUD_CACHE_MAX_BYTES);
+        assert!(!state.cache.contains_key(&3));
+        assert!(!state.cache.contains_key(&100));
+        assert!(
+            state
+                .cache
+                .contains_key(&(100 + READ_ALOUD_CACHE_MAX_ITEMS))
+        );
+    }
+
+    #[test]
+    fn backward_seek_cancels_stale_network_work_without_changing_generation() {
+        let mut state = WorkerState {
+            generation: Some(7),
+            next_segment: Some(5),
+            ..Default::default()
+        };
+        let (_result_tx, result_rx) = mpsc::sync_channel(1);
+        let cancellation = tts_host::TtsCancellation::default();
+        state.synthesis.push(PendingSynthesis {
+            request: request(7, 6),
+            receiver: result_rx,
+            cancellation: cancellation.clone(),
+            attempt: 1,
+            first_started: Instant::now(),
+        });
+        let (event_tx, _event_rx) = mpsc::sync_channel(16);
+
+        skip_worker_to(&mut state, 7, 2, &event_tx);
+
+        assert!(cancellation.is_cancelled());
+        assert!(state.synthesis.is_empty());
+        assert_eq!(state.generation, Some(7));
+        assert_eq!(state.next_segment, Some(2));
+    }
+
+    #[test]
+    fn retry_current_keeps_generation_and_future_buffer() {
+        let mut state = ReadAloudState::default();
+        let (generation, _) = state.start(plan()).expect("plan starts");
+        state.status = PlaybackStatus::Error;
+        state.error = Some("temporary failure".into());
+        state.buffer.insert(
+            1,
+            BufferItemDebug {
+                state: BufferItemState::Cached,
+                cached: true,
+                ..Default::default()
+            },
+        );
+
+        let (same_generation, segment) = state
+            .retry_current_preserving_buffer()
+            .expect("error can retry exact chunk");
+
+        assert_eq!(same_generation, generation);
+        assert_eq!(segment.text, "a");
+        assert_eq!(state.status, PlaybackStatus::Preparing);
+        assert!(state.error.is_none());
+        assert_eq!(state.buffer_item(1).state, BufferItemState::Cached);
     }
 }
