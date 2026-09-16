@@ -2,6 +2,7 @@ use super::tts_host::{self, PluginTtsBackend};
 use crate::render_telemetry;
 use inkvault_core::{
     DocumentId, Revision,
+    session::TtsRequestMode,
     speech::{SpeechPlan, SpeechSegment},
 };
 use std::{
@@ -78,6 +79,7 @@ pub struct SpeakRequest {
     pub model: String,
     pub speed: f32,
     pub style: String,
+    pub request_mode: TtsRequestMode,
 }
 
 #[derive(Clone, Debug)]
@@ -425,6 +427,10 @@ pub struct ReadAloudState {
     audible: bool,
     buffer: BTreeMap<usize, BufferItemDebug>,
     slow_prefetch: bool,
+    /// A player can exit in the tiny window between the UI accepting Pause and the worker
+    /// processing it. Hold that already-produced terminal event until Resume so Pause never
+    /// advances the visible/logical chunk index.
+    deferred_finished: Option<SpeakEvent>,
 }
 
 impl ReadAloudState {
@@ -449,6 +455,7 @@ impl ReadAloudState {
         self.error = None;
         self.buffer.clear();
         self.slow_prefetch = false;
+        self.deferred_finished = None;
         self.plan = Some(plan);
         Some((self.generation, segment))
     }
@@ -604,6 +611,9 @@ impl ReadAloudState {
             } else {
                 PlaybackStatus::Preparing
             };
+            if let Some(event) = self.deferred_finished.take() {
+                let _ = self.completed(&event);
+            }
             true
         } else {
             false
@@ -618,6 +628,7 @@ impl ReadAloudState {
         self.error = None;
         self.buffer.clear();
         self.slow_prefetch = false;
+        self.deferred_finished = None;
     }
 
     /// Seek within the immutable speech plan without changing generation. The worker can reuse
@@ -629,6 +640,7 @@ impl ReadAloudState {
         self.status = PlaybackStatus::Preparing;
         self.audible = false;
         self.error = None;
+        self.deferred_finished = None;
         Some((self.generation, segment))
     }
 
@@ -656,6 +668,11 @@ impl ReadAloudState {
         let SpeakEventKind::Finished(outcome) = &event.kind else {
             return false;
         };
+        if self.status == PlaybackStatus::Paused {
+            self.audible = false;
+            self.deferred_finished = Some(event.clone());
+            return true;
+        }
         self.audible = false;
         match outcome {
             Err(error) => {
@@ -777,6 +794,10 @@ fn skip_worker_to(
         {
             let _ = active.child.kill();
             let _ = active.child.wait();
+            #[cfg(target_os = "windows")]
+            if active._prepared_audio.is_some() {
+                tts_host::cleanup_prepared_audio_control(&active.child);
+            }
             send_event(tx, &active.request, SpeakEventKind::Cleared);
         } else {
             state.playing = Some(active);
@@ -882,6 +903,12 @@ fn request_is_known(state: &WorkerState, segment_index: usize) -> bool {
 }
 
 fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
+    // Pausing owns the logical chunk boundary as well as the player process. Even if a platform
+    // player races to terminal state at the same moment as Pause, do not publish `Finished` or
+    // advance `next_segment` until Resume makes progress legal again.
+    if state.paused {
+        return false;
+    }
     let Some(active) = state.playing.as_mut() else {
         return false;
     };
@@ -889,6 +916,10 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
         Ok(Some(status)) => {
             let request = active.request.clone();
             let process_elapsed = active.started_at.elapsed();
+            #[cfg(target_os = "windows")]
+            if active._prepared_audio.is_some() {
+                tts_host::cleanup_prepared_audio_control(&active.child);
+            }
             // Dropping `PlayingChild` releases its playback reference; the bounded session cache may keep the file alive.
             state.playing = None;
             if status.success() {
@@ -1117,11 +1148,25 @@ fn take_next_synthesis(state: &mut WorkerState) -> Option<QueuedSynthesis> {
 }
 
 fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
+    // Pause freezes admission as well as playback. An already-running HTTP render may finish and
+    // become reusable prepared audio, but no speculative next render starts while the user is
+    // deciding how to handle an edited document (or has manually paused playback).
+    if state.paused {
+        return false;
+    }
     let mut progressed = false;
     while state.synthesis.len() < MAX_SYNTHESIS_IN_FLIGHT {
         let Some(queued) = take_next_synthesis(state) else {
             break;
         };
+        let max_in_flight = request_concurrency_limit(&queued.request);
+        if state.synthesis.len() >= max_in_flight {
+            // `take_next_synthesis` gives the audible chunk priority. Put it back at the front so
+            // a sequential local provider never lets a speculative item jump ahead while the
+            // previous response is still downloading/preparing.
+            state.waiting.push_front(queued);
+            break;
+        }
         let request = queued.request;
         let attempt = queued.attempt;
         let first_started = queued.first_started.unwrap_or_else(Instant::now);
@@ -1235,6 +1280,17 @@ fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> boo
     progressed
 }
 
+fn request_concurrency_limit(request: &SpeakRequest) -> usize {
+    match request.request_mode {
+        TtsRequestMode::Sequential => 1,
+        TtsRequestMode::Parallel => MAX_SYNTHESIS_IN_FLIGHT,
+        TtsRequestMode::Auto => match &request.backend {
+            SpeechBackend::Plugin(backend) if backend.provider.id == "loopback-openai" => 1,
+            _ => MAX_SYNTHESIS_IN_FLIGHT,
+        },
+    }
+}
+
 fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
     if state.paused || state.playing.is_some() {
         return false;
@@ -1302,6 +1358,13 @@ fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
 fn pause_worker(state: &mut WorkerState) {
     state.paused = true;
     if let Some(active) = state.playing.as_ref() {
+        #[cfg(target_os = "windows")]
+        if active._prepared_audio.is_some() {
+            let _ = tts_host::pause_prepared_audio(&active.child);
+        } else {
+            signal(&active.child, "-STOP");
+        }
+        #[cfg(not(target_os = "windows"))]
         signal(&active.child, "-STOP");
     }
 }
@@ -1309,6 +1372,13 @@ fn pause_worker(state: &mut WorkerState) {
 fn resume_worker(state: &mut WorkerState) {
     state.paused = false;
     if let Some(active) = state.playing.as_ref() {
+        #[cfg(target_os = "windows")]
+        if active._prepared_audio.is_some() {
+            let _ = tts_host::resume_prepared_audio(&active.child);
+        } else {
+            signal(&active.child, "-CONT");
+        }
+        #[cfg(not(target_os = "windows"))]
         signal(&active.child, "-CONT");
     }
 }
@@ -1345,6 +1415,10 @@ fn reset_worker(state: &mut WorkerState) {
     if let Some(mut active) = state.playing.take() {
         let _ = active.child.kill();
         let _ = active.child.wait();
+        #[cfg(target_os = "windows")]
+        if active._prepared_audio.is_some() {
+            tts_host::cleanup_prepared_audio_control(&active.child);
+        }
         // PreparedAudio cleanup is RAII and also covers buffered-but-never-played chunks.
     }
     state.generation = None;
@@ -1681,6 +1755,7 @@ impl RecordingState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugins::manifest::PluginTtsProvider;
     use inkvault_core::{
         SourceOffset,
         speech::{SpeechScope, SpeechSegmentKind},
@@ -1726,7 +1801,34 @@ mod tests {
             model: String::new(),
             speed: 1.0,
             style: String::new(),
+            request_mode: TtsRequestMode::Auto,
         }
+    }
+
+    fn plugin_request(provider_id: &str, mode: TtsRequestMode) -> SpeakRequest {
+        let mut request = request(1, 0);
+        request.request_mode = mode;
+        request.backend = SpeechBackend::Plugin(Box::new(PluginTtsBackend {
+            plugin_id: "dev.inkvault.read-aloud".into(),
+            component_path: PathBuf::from("read-aloud.wasm"),
+            provider: PluginTtsProvider {
+                id: provider_id.into(),
+                name: provider_id.into(),
+                default_voice: "default".into(),
+                voices: vec!["default".into()],
+                default_model: "default".into(),
+                models: vec!["default".into()],
+                requires_network: true,
+                origin_id: None,
+                secret_slot: None,
+                supports_language: false,
+                supports_speed: true,
+                supports_style: true,
+            },
+            origin: None,
+            secret: None,
+        }));
+        request
     }
 
     fn tiny_prepared_audio() -> tts_host::PreparedAudio {
@@ -1829,6 +1931,76 @@ mod tests {
         assert_eq!(state.status, PlaybackStatus::Paused);
         assert!(state.resume());
         assert_eq!(state.status, PlaybackStatus::Preparing);
+    }
+
+    #[test]
+    fn finished_race_during_pause_does_not_advance_until_resume() {
+        let mut state = ReadAloudState::default();
+        let (generation, _) = state.start(plan()).expect("plan starts");
+        assert!(state.started(&SpeakEvent {
+            generation,
+            document_id: DocumentId(1),
+            revision: Revision(2),
+            segment_index: 0,
+            kind: SpeakEventKind::Started,
+        }));
+        assert!(state.pause());
+
+        assert!(state.completed(&SpeakEvent {
+            generation,
+            document_id: DocumentId(1),
+            revision: Revision(2),
+            segment_index: 0,
+            kind: SpeakEventKind::Finished(Ok(())),
+        }));
+        assert_eq!(state.index, 0);
+        assert_eq!(state.status, PlaybackStatus::Paused);
+
+        assert!(state.resume());
+        assert_eq!(state.index, 1);
+        assert_eq!(state.status, PlaybackStatus::Preparing);
+    }
+
+    #[test]
+    fn paused_worker_does_not_admit_another_synthesis() {
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let mut worker = WorkerState {
+            generation: Some(1),
+            next_segment: Some(0),
+            paused: true,
+            ..WorkerState::default()
+        };
+        worker
+            .waiting
+            .push_back(QueuedSynthesis::initial(request(1, 0)));
+
+        assert!(!launch_synthesis(&mut worker, &tx));
+        assert_eq!(worker.waiting.len(), 1);
+        assert!(worker.synthesis.is_empty());
+    }
+
+    #[test]
+    fn auto_serializes_local_openai_but_keeps_remote_lookahead_parallel() {
+        assert_eq!(
+            request_concurrency_limit(&plugin_request("loopback-openai", TtsRequestMode::Auto)),
+            1
+        );
+        assert_eq!(
+            request_concurrency_limit(&plugin_request("edge-tts", TtsRequestMode::Auto)),
+            MAX_SYNTHESIS_IN_FLIGHT
+        );
+    }
+
+    #[test]
+    fn explicit_request_mode_overrides_provider_admission_policy() {
+        assert_eq!(
+            request_concurrency_limit(&plugin_request("edge-tts", TtsRequestMode::Sequential)),
+            1
+        );
+        assert_eq!(
+            request_concurrency_limit(&plugin_request("loopback-openai", TtsRequestMode::Parallel)),
+            MAX_SYNTHESIS_IN_FLIGHT
+        );
     }
 
     #[test]

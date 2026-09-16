@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 11;
+pub const APP_SETTINGS_SCHEMA: u32 = 12;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -71,6 +71,38 @@ pub enum MinimapMode {
     Off,
     Auto,
     Always,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsRequestMode {
+    /// Let the host choose from provider characteristics. Local OpenAI-compatible synthesis is
+    /// serialized because it commonly fronts one GPU; remote providers keep bounded parallel
+    /// lookahead.
+    #[default]
+    Auto,
+    Sequential,
+    Parallel,
+}
+
+impl TtsRequestMode {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Sequential,
+            Self::Sequential => Self::Parallel,
+            Self::Parallel => Self::Auto,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Sequential => "Sequential",
+            Self::Parallel => "Parallel",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +220,9 @@ pub struct ReadAloudSettings {
     pub model: String,
     pub speed: f32,
     pub style: String,
+    /// Host-side provider admission. `Auto` serializes local OpenAI-compatible requests while
+    /// allowing bounded parallel lookahead for remote providers such as Edge/OpenAI/Gemini.
+    pub request_mode: TtsRequestMode,
     /// User-facing target for the shared playback/recording chunk planner. The planner derives
     /// safe min/max bounds and still enforces the provider hard cap.
     pub chunk_target_chars: usize,
@@ -205,6 +240,7 @@ impl Default for ReadAloudSettings {
             model: String::new(),
             speed: 1.0,
             style: READ_ALOUD_STYLE_NARRATOR.into(),
+            request_mode: TtsRequestMode::Auto,
             chunk_target_chars: crate::speech::TARGET_SPEECH_SEGMENT_CHARS,
             follow: true,
             approved_origins: Vec::new(),
@@ -937,10 +973,25 @@ mod tests {
         assert_eq!(settings.theme.mode, ThemeModePreference::Dark);
         assert_eq!(settings.theme.light, "InkVault Light");
         assert_eq!(settings.theme.dark, "InkVault Classic Dark");
+        assert_eq!(settings.read_aloud.request_mode, TtsRequestMode::Auto);
         assert_eq!(
             settings.last_settings_section,
             SettingsSectionPreference::General
         );
+    }
+
+    #[test]
+    fn read_aloud_request_mode_cycles_and_round_trips() {
+        assert_eq!(TtsRequestMode::Auto.next(), TtsRequestMode::Sequential);
+        assert_eq!(TtsRequestMode::Sequential.next(), TtsRequestMode::Parallel);
+        assert_eq!(TtsRequestMode::Parallel.next(), TtsRequestMode::Auto);
+
+        let encoded =
+            serde_json::to_string(&TtsRequestMode::Sequential).expect("serialize request mode");
+        assert_eq!(encoded, "\"sequential\"");
+        let decoded: TtsRequestMode =
+            serde_json::from_str(&encoded).expect("deserialize request mode");
+        assert_eq!(decoded, TtsRequestMode::Sequential);
     }
 
     #[test]

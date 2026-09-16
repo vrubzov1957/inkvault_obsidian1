@@ -1,7 +1,11 @@
 use inkvault_plugin_sdk::tts::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const LOCAL_TTS_TIMEOUT_MS: u32 = 180_000;
+// Local GPU synthesis can legitimately take many minutes on Pascal-era cards. The host still
+// applies a 5 s connect timeout and cooperative Stop/seek cancellation, so this wall clock limit
+// protects against a truly wedged request without turning a slow-but-healthy render into repeated
+// work every three minutes.
+const LOCAL_TTS_TIMEOUT_MS: u32 = 30 * 60 * 1_000;
 
 pub struct Providers;
 const EDGE_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
@@ -920,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn local_openai_prepare_allows_slow_three_minute_generation() {
+    fn local_openai_prepare_allows_slow_thirty_minute_generation() {
         let input = SynthesisInput {
             text: "Первая строка  \nВторая строка\n\nТретий абзац".into(),
             language: None,
@@ -935,7 +939,7 @@ mod tests {
             panic!("local OpenAI-compatible provider must use HTTP");
         };
         assert_eq!(plan.timeout_ms, LOCAL_TTS_TIMEOUT_MS);
-        assert_eq!(plan.timeout_ms, 180_000);
+        assert_eq!(plan.timeout_ms, 30 * 60 * 1_000);
         let body = String::from_utf8(plan.body).expect("JSON body");
         assert!(body.contains("\"instructions\":\"Professional narrator\""));
         assert!(body.contains("\"language\":\"ru\""));

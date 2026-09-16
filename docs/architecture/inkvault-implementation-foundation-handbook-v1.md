@@ -4577,3 +4577,29 @@ interactive playback competes for a FIFO TTS backend.
 - No Vox-specific priority extension is part of this amendment. Vox Iteration 11 single-flight,
   persistent cache and disconnect cancellation are complementary server behavior, not an ABI
   dependency of the InkVault provider.
+
+## 35.23. Iteration 44 provider-aware Read Aloud admission and edit-continuity amendment
+
+ADR-0035 preserves the host-owned immutable speech plan and plugin transport boundary while making
+single-GPU local synthesis, Pause and source-revision changes deterministic.
+
+- Read Aloud provider admission is persisted as `Auto | Sequential | Parallel`. In `Auto`, the
+  bundled `loopback-openai` provider MUST have at most one synthesis request in flight. A successor
+  may launch only after the predecessor response has been completely received and converted into
+  playback-ready audio. Remote providers may retain the existing bounded parallel lookahead.
+- Admission policy is not waveform identity. Session cache reuse continues to depend on generation,
+  document/revision/segment/text and render-affecting backend/voice/model/speed/style fields, not on
+  whether those requests happened to be admitted sequentially or in parallel.
+- Local OpenAI-compatible HTTP may use a 30-minute wall timeout for legacy GPUs only because HTTP is
+  cooperatively cancellable at the host boundary and keeps a short connect timeout. WebSocket keeps
+  the three-minute policy ceiling until it has equivalent cancellation ownership.
+- Pause owns the logical chunk boundary. While Paused, the worker MUST NOT advance `next_segment` or
+  publish a newly observed terminal event; a terminal event that raced into the UI mailbox before
+  Pause is deferred and applied only on Resume. Windows prepared-audio playback must use a native
+  player control path rather than ineffective POSIX signals.
+- An editor revision change never silently tears down or mutates active speech. Playback pauses and
+  the user chooses between rebuilding from the latest snapshot/current source anchor, continuing the
+  immutable old plan, or stopping. Rebuild uses the normal new-generation path and exact current
+  chunk source start as its resume anchor.
+- Accepting an old plan applies only to the current live document revision. A subsequent edit creates
+  another decision boundary; stale acceptance MUST NOT mask later changes.

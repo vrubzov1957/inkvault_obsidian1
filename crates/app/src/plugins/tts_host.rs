@@ -1120,6 +1120,28 @@ pub fn spawn_prepared_audio(audio: &PreparedAudio) -> Result<Child, TtsHostError
     spawn_audio_player(&audio.inner.path, audio.inner.extension)
 }
 
+#[cfg(target_os = "windows")]
+fn windows_playback_control_path(child: &Child) -> PathBuf {
+    std::env::temp_dir().join(format!("inkvault-tts-playback-{}.ctl", child.id()))
+}
+
+#[cfg(target_os = "windows")]
+pub fn pause_prepared_audio(child: &Child) -> Result<(), TtsHostError> {
+    fs::write(windows_playback_control_path(child), b"pause")
+        .map_err(|error| TtsHostError::Playback(format!("could not pause audio: {error}")))
+}
+
+#[cfg(target_os = "windows")]
+pub fn resume_prepared_audio(child: &Child) -> Result<(), TtsHostError> {
+    fs::write(windows_playback_control_path(child), b"play")
+        .map_err(|error| TtsHostError::Playback(format!("could not resume audio: {error}")))
+}
+
+#[cfg(target_os = "windows")]
+pub fn cleanup_prepared_audio_control(child: &Child) {
+    let _ = fs::remove_file(windows_playback_control_path(child));
+}
+
 /// Prepare local/system speech ahead of the audible boundary when the platform offers a built-in
 /// render-to-file path. On macOS this moves `say`/Speech Synthesis Manager setup off the stitching
 /// boundary; playback can then use the same already-materialized `afplay` path as network TTS.
@@ -1726,7 +1748,26 @@ fn spawn_audio_player(path: &Path, extension: &str) -> Result<Child, TtsHostErro
     }
     #[cfg(target_os = "windows")]
     {
-        let script = "Add-Type -AssemblyName PresentationCore; $p=New-Object System.Windows.Media.MediaPlayer; $p.Open([Uri]$env:INKVAULT_AUDIO_PATH); $p.Play(); while(-not $p.NaturalDuration.HasTimeSpan){Start-Sleep -Milliseconds 20}; Start-Sleep -Milliseconds ([int]$p.NaturalDuration.TimeSpan.TotalMilliseconds + 50); $p.Close()";
+        let script = r#"Add-Type -AssemblyName PresentationCore;
+$ctl=Join-Path ([IO.Path]::GetTempPath()) ("inkvault-tts-playback-" + $PID + ".ctl");
+if(-not (Test-Path -LiteralPath $ctl)){[IO.File]::WriteAllText($ctl,"play")};
+$p=New-Object System.Windows.Media.MediaPlayer;
+$p.Open([Uri]$env:INKVAULT_AUDIO_PATH);
+$p.Play();
+$paused=$false;
+try {
+  while($true){
+    $cmd="play";
+    try {$cmd=[IO.File]::ReadAllText($ctl).Trim().ToLowerInvariant()} catch {};
+    if($cmd -eq "pause" -and -not $paused){$p.Pause(); $paused=$true}
+    elseif($cmd -eq "play" -and $paused){$p.Play(); $paused=$false};
+    if(-not $paused -and $p.NaturalDuration.HasTimeSpan -and $p.Position -ge $p.NaturalDuration.TimeSpan){break};
+    Start-Sleep -Milliseconds 20;
+  }
+} finally {
+  $p.Close();
+  Remove-Item -LiteralPath $ctl -Force -ErrorAction SilentlyContinue;
+}"#;
         return Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("INKVAULT_AUDIO_PATH", path)

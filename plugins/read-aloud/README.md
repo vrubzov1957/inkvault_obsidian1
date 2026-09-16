@@ -28,8 +28,17 @@ provider chunk, with an 800-character preferred minimum and a 1,200-character ha
 Playback and background recording consume the same `SpeechPlan`, so they cannot drift into separate
 chunking rules. A provider that advertises or enforces a lower text limit is not silently given a
 different recording splitter; that provider must expose a compatible limit/capability before larger
-chunks can be used safely. Transport limits remain 4 MiB per response, 16 MiB queued audio, two
-requests in flight, 20 s default/60 s hard.
+chunks can be used safely. The host still bounds response/queued-audio sizes. HTTP synthesis plans may
+use up to a 30-minute wall timeout so an old local GPU is not cancelled near completion; WebSocket
+plans keep the 180-second safety ceiling. The bundled loopback OpenAI-compatible profile requests the
+30-minute HTTP window while curl keeps a short 5-second connect timeout and remains cooperatively
+cancellable by Stop/seek.
+
+Request concurrency is a **host policy**, not part of the provider ABI or waveform cache identity. In
+**Settings → Read Aloud → Request Mode**, `Auto` serializes `loopback-openai` (the next synthesis is not
+started until the previous HTTP response has been prepared as playable audio) while remote providers
+retain bounded parallel lookahead. `Sequential` and `Parallel` explicitly override that admission
+policy for unusual providers.
 
 The provider guest SDK hard cap is **1200 Unicode characters**, matching the host planner's hard maximum so playback and background recording cannot diverge at the plugin boundary.
 

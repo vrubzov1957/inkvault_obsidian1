@@ -1,5 +1,26 @@
 # Changelog
 
+## Iteration 44 — provider-aware local TTS and edit continuity — 2026-09-16
+
+- Added persisted `Auto / Sequential / Parallel` Read Aloud request admission. `Auto` serializes
+  `loopback-openai` so a single-GPU Vox backend never receives the next InkVault render before the
+  previous response is fully downloaded/prepared; remote providers retain bounded parallel lookahead.
+- Extended only cancellable HTTP TTS plans to a 30-minute ceiling for legacy GPUs while preserving
+  the three-minute WebSocket safety ceiling, the five-second connect bound and cooperative curl
+  cancellation on Stop/seek/preemption.
+- Hardened Pause at both worker and UI event boundaries so an already queued `Finished` event cannot
+  advance the chunk counter until Resume; Windows prepared audio now has explicit MediaPlayer
+  pause/resume control instead of ineffective POSIX signals.
+- Replaced silent Read Aloud teardown on note edits with an occluding decision prompt: rebuild from
+  the latest revision and current source anchor, keep the immutable old text, or stop.
+- Rewrote the repository README in Russian as the project-facing GitHub overview, covering product
+  positioning, Rust/GPUI/WASM architecture, staged Obsidian compatibility, TTS/Vox integration,
+  development and verification workflows.
+- Added ADR-0035, handbook §35.23 and regression/source-audit coverage for provider admission,
+  long local HTTP timeout, pause completion deferral and edit-continuity state.
+- Follow-up maintenance within Iteration 44: made the Read Aloud timeline Rust 1.98 `-D warnings` clean
+  by using `usize::clamp` and `usize::div_ceil` instead of the equivalent manual patterns.
+
 ## Iteration 43 — priority-aware Read Aloud recovery and seek buffer — 2026-09-14
 
 - Moved interactive TTS retries into the Read Aloud scheduler so the chunk needed for playback

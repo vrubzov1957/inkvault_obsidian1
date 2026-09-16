@@ -4632,6 +4632,14 @@ enum PendingTtsAction {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingReadAloudDocumentChange {
+    document_id: DocumentId,
+    observed_revision: Revision,
+    resume_source: SourceOffset,
+    resume_after_keep: bool,
+}
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -4674,6 +4682,8 @@ pub struct WorkspaceWindow {
     read_aloud_settings_open: bool,
     sidebar_panel_mode: SidebarPanelMode,
     pending_tts_consent: Option<PendingTtsConsent>,
+    pending_read_aloud_document_change: Option<PendingReadAloudDocumentChange>,
+    read_aloud_accepted_stale_revision: Option<(DocumentId, Revision)>,
     plugin_request_generation: u64,
     plugin_in_flight: Option<u64>,
     plugin_preview_build_in_flight: Option<u64>,
@@ -4950,6 +4960,8 @@ impl WorkspaceWindow {
             read_aloud_settings_open: false,
             sidebar_panel_mode: SidebarPanelMode::Tree,
             pending_tts_consent: None,
+            pending_read_aloud_document_change: None,
+            read_aloud_accepted_stale_revision: None,
             plugin_request_generation: 0,
             plugin_in_flight: None,
             plugin_preview_build_in_flight: None,
@@ -5212,13 +5224,42 @@ impl WorkspaceWindow {
                 changed = true;
             }
         }
-        if let Some(plan) = self.read_aloud.plan.as_ref()
-            && let Some(document) = self.vault.documents.get(&plan.document_id)
-            && document.editor.revision() != plan.revision
-        {
-            self.read_aloud.stop();
-            self.read_aloud_worker.stop();
-            self.show_notice("Read Aloud stopped because the spoken document changed");
+        let read_aloud_change = self.read_aloud.plan.as_ref().and_then(|plan| {
+            let document = self.vault.documents.get(&plan.document_id)?;
+            let current_revision = document.editor.revision();
+            if current_revision == plan.revision
+                || self.read_aloud_accepted_stale_revision
+                    == Some((plan.document_id, current_revision))
+                || self.pending_read_aloud_document_change.is_some()
+                || matches!(
+                    self.read_aloud.status,
+                    PlaybackStatus::Idle | PlaybackStatus::Finished
+                )
+            {
+                return None;
+            }
+            let resume_source = self
+                .read_aloud
+                .current()
+                .map(|segment| segment.source.start)
+                .unwrap_or(SourceOffset(0));
+            Some((plan.document_id, current_revision, resume_source))
+        });
+        if let Some((document_id, observed_revision, resume_source)) = read_aloud_change {
+            let resume_after_keep = matches!(
+                self.read_aloud.status,
+                PlaybackStatus::Preparing | PlaybackStatus::Playing
+            );
+            if self.read_aloud.pause() {
+                self.read_aloud_worker.pause();
+            }
+            self.pending_read_aloud_document_change = Some(PendingReadAloudDocumentChange {
+                document_id,
+                observed_revision,
+                resume_source,
+                resume_after_keep,
+            });
+            self.show_notice("Read Aloud paused because the spoken note changed");
             changed = true;
         } else if self.read_aloud.follow
             && self
@@ -5457,6 +5498,21 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    fn cycle_read_aloud_request_mode(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished
+        ) {
+            // Admission changes apply to a whole generation. Do not leave already-queued work
+            // running under the old concurrency contract while new chunks use another one.
+            self.stop_read_aloud(cx);
+        }
+        self.app.settings.read_aloud.request_mode =
+            self.app.settings.read_aloud.request_mode.next();
+        self.persist_app_settings();
+        cx.notify();
+    }
+
     fn adjust_read_aloud_chunk_target(&mut self, delta: isize, cx: &mut Context<Self>) {
         let target = self
             .app
@@ -5528,6 +5584,8 @@ impl WorkspaceWindow {
     }
 
     fn close_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
+        self.pending_read_aloud_document_change = None;
+        self.read_aloud_accepted_stale_revision = None;
         self.read_aloud.stop();
         self.read_aloud_worker.stop();
         self.read_aloud_panel_open = false;
@@ -5794,6 +5852,8 @@ impl WorkspaceWindow {
         plan: inkvault_core::speech::SpeechPlan,
         backend: SpeechBackend,
     ) -> bool {
+        self.pending_read_aloud_document_change = None;
+        self.read_aloud_accepted_stale_revision = None;
         self.read_aloud_backend = backend;
         if let Some((generation, _)) = self.read_aloud.start(plan) {
             self.queue_read_aloud_window(generation);
@@ -5935,6 +5995,7 @@ impl WorkspaceWindow {
             model,
             speed: self.app.settings.read_aloud.speed,
             style: self.app.settings.read_aloud.style.clone(),
+            request_mode: self.app.settings.read_aloud.request_mode,
         };
         if self.read_aloud_worker.speak(request) {
             if segment_index == self.read_aloud.index
@@ -6248,10 +6309,73 @@ impl WorkspaceWindow {
     }
 
     fn stop_read_aloud(&mut self, cx: &mut Context<Self>) {
+        self.pending_read_aloud_document_change = None;
+        self.read_aloud_accepted_stale_revision = None;
         self.read_aloud.stop();
         self.read_aloud_worker.stop();
         cx.notify();
     }
+
+    fn refresh_read_aloud_after_document_change(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_read_aloud_document_change.take() else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&pending.document_id) else {
+            self.stop_read_aloud(cx);
+            self.show_notice("Read Aloud stopped because the note is no longer loaded");
+            return;
+        };
+        let snapshot = document.snapshot();
+        let plan = build_speech_plan_with_policy(
+            &snapshot,
+            pending.resume_source,
+            None,
+            SpeechChunkPolicy::from_target(self.app.settings.read_aloud.chunk_target_chars),
+        );
+        if plan.segments.is_empty() {
+            self.stop_read_aloud(cx);
+            self.show_notice(
+                "Read Aloud stopped because there is no readable text at that position",
+            );
+            return;
+        }
+        let backend = self.read_aloud_backend.clone();
+        self.read_aloud.stop();
+        self.read_aloud_worker.stop();
+        self.read_aloud_accepted_stale_revision = None;
+        if self.start_read_aloud_plan(plan, backend) {
+            self.show_notice(
+                "Read Aloud updated to the edited note and restored the current chunk position",
+            );
+        } else {
+            self.show_notice("Read Aloud could not restore the edited note position");
+        }
+        cx.notify();
+    }
+
+    fn keep_read_aloud_plan_after_document_change(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_read_aloud_document_change.take() else {
+            return;
+        };
+        let accepted_revision = self
+            .vault
+            .documents
+            .get(&pending.document_id)
+            .map(|document| document.editor.revision())
+            .unwrap_or(pending.observed_revision);
+        self.read_aloud_accepted_stale_revision = Some((pending.document_id, accepted_revision));
+        if pending.resume_after_keep && self.read_aloud.resume() {
+            self.read_aloud_worker.resume();
+        }
+        self.show_notice("Read Aloud kept the existing immutable speech plan");
+        cx.notify();
+    }
+
+    fn stop_read_aloud_after_document_change(&mut self, cx: &mut Context<Self>) {
+        self.stop_read_aloud(cx);
+        self.show_notice("Read Aloud stopped after the note changed");
+    }
+
     fn on_toggle_read_aloud(
         &mut self,
         _: &ToggleReadAloud,
@@ -18634,7 +18758,19 @@ impl WorkspaceWindow {
                      transmission."
                         .into(),
                     provider_origin,
-                ));
+                ))
+                .child(
+                    setting(
+                        "REQUEST MODE",
+                        "Auto serializes Local OpenAI-compatible/Vox requests and keeps bounded parallel lookahead for remote providers. Sequential and Parallel are explicit overrides.".into(),
+                        self.app.settings.read_aloud.request_mode.label().into(),
+                    )
+                    .id("read-aloud-request-mode-setting")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cycle_read_aloud_request_mode(cx)
+                    })),
+                );
         }
         if plugin_backend
             .as_ref()
@@ -21319,7 +21455,7 @@ impl WorkspaceWindow {
         }
 
         const READ_ALOUD_TIMELINE_BUCKETS: usize = 120;
-        let bucket_count = count.min(READ_ALOUD_TIMELINE_BUCKETS).max(1);
+        let bucket_count = count.clamp(1, READ_ALOUD_TIMELINE_BUCKETS);
         let mut timeline = div()
             .min_w(rems(80.0 / 16.0))
             .flex_1()
@@ -21330,8 +21466,9 @@ impl WorkspaceWindow {
         if count > 0 {
             for bucket_index in 0..bucket_count {
                 let start = bucket_index.saturating_mul(count) / bucket_count;
-                let end =
-                    ((bucket_index + 1).saturating_mul(count) + bucket_count - 1) / bucket_count;
+                let end = (bucket_index + 1)
+                    .saturating_mul(count)
+                    .div_ceil(bucket_count);
                 let end = end.max(start.saturating_add(1)).min(count);
                 let contains_current =
                     start <= self.read_aloud.index && self.read_aloud.index < end;
@@ -21804,6 +21941,97 @@ impl WorkspaceWindow {
                                     .child("Allow for this provider")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.approve_pending_tts_consent(cx)
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_read_aloud_document_change_prompt(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(pending) = self.pending_read_aloud_document_change.as_ref() else {
+            return div();
+        };
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(BORDER)
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .text_size(ui_text_px(&self.app.settings, 10.5))
+                .text_color(TEXT)
+        };
+        div()
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .bg(BG_ROOT.with_alpha(0.62))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(rems(560.0 / 16.0))
+                    .max_w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(BORDER)
+                    .bg(BG_TAB)
+                    .shadow_lg()
+                    .px_5()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 13.5))
+                            .text_color(TEXT)
+                            .child("The note changed during Read Aloud"),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 11.0))
+                            .line_height(rems(1.15))
+                            .text_color(TEXT_MUTED)
+                            .child(format!(
+                                "Playback is paused before advancing to another chunk. Update & Continue rebuilds the speech plan from the latest revision and restores the current chunk position. Keep Old Text continues the immutable plan that was already being spoken. Changed revision: {}.",
+                                pending.observed_revision.0
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("read-aloud-change-stop")
+                                    .child("Stop")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.stop_read_aloud_after_document_change(cx)
+                                    })),
+                            )
+                            .child(
+                                button("read-aloud-change-keep")
+                                    .child("Keep Old Text")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.keep_read_aloud_plan_after_document_change(cx)
+                                    })),
+                            )
+                            .child(
+                                button("read-aloud-change-refresh")
+                                    .bg(ACCENT.with_alpha(0.22))
+                                    .border_color(ACCENT)
+                                    .child("Update & Continue")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_read_aloud_after_document_change(cx)
                                     })),
                             ),
                     ),
@@ -26679,6 +26907,8 @@ impl Render for WorkspaceWindow {
             let notice = self.render_notice();
             let read_aloud_launch_panel = self.render_read_aloud_launch_panel(window, cx);
             let tts_consent_overlay = self.render_tts_consent_overlay(cx);
+            let read_aloud_document_change_prompt =
+                self.render_read_aloud_document_change_prompt(cx);
             let vault_switcher = self.render_vault_switcher(cx);
             let file_tooltip_overlay = self.render_file_tooltip_overlay(window);
             let context_menu = self.render_context_menu(window, cx);
@@ -26728,6 +26958,7 @@ impl Render for WorkspaceWindow {
                     .child(notice)
                     .child(read_aloud_launch_panel)
                     .child(tts_consent_overlay)
+                    .child(read_aloud_document_change_prompt)
                     .child(vault_switcher)
                     .child(git_history_popup)
                     .child(file_tooltip_overlay)

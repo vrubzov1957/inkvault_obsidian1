@@ -46,7 +46,13 @@ pub const MAX_TTS_HEADER_BYTES: usize = 8 * 1024;
 pub const MAX_TTS_REQUEST_BYTES: usize = 1024 * 1024;
 pub const MAX_TTS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TTS_CONTINUATION_BYTES: usize = 64 * 1024;
-pub const MAX_TTS_TIMEOUT_MS: u32 = 180_000;
+/// HTTP synthesis may legitimately take many minutes on a user-owned legacy GPU. It remains
+/// cancellable at the host transport boundary, so a long wall-clock allowance does not make
+/// Stop/seek wait for the full timeout.
+pub const MAX_TTS_HTTP_TIMEOUT_MS: u32 = 30 * 60 * 1_000;
+/// WebSocket transport is still handled by a bounded receiver thread rather than the cancellable
+/// curl path, so keep its previous three-minute ceiling.
+pub const MAX_TTS_WEBSOCKET_TIMEOUT_MS: u32 = 180_000;
 pub const MAX_TTS_WEBSOCKET_MESSAGES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -852,7 +858,7 @@ fn validate_tts_prepared(request: &TtsPreparedRequest) -> Result<(), RuntimeErro
                 || plan.max_response_bytes as usize > MAX_TTS_RESPONSE_BYTES
                 || plan.max_response_bytes == 0
                 || plan.timeout_ms == 0
-                || plan.timeout_ms > MAX_TTS_TIMEOUT_MS
+                || plan.timeout_ms > MAX_TTS_HTTP_TIMEOUT_MS
                 || plan.origin_id.len() > 128
                 || plan.path.len() > 4096
             {
@@ -884,7 +890,7 @@ fn validate_tts_prepared(request: &TtsPreparedRequest) -> Result<(), RuntimeErro
                 || plan.max_response_bytes as usize > MAX_TTS_RESPONSE_BYTES
                 || plan.max_response_bytes == 0
                 || plan.timeout_ms == 0
-                || plan.timeout_ms > MAX_TTS_TIMEOUT_MS
+                || plan.timeout_ms > MAX_TTS_WEBSOCKET_TIMEOUT_MS
                 || plan.origin_id.len() > 128
                 || plan.path.len() > 4096
                 || plan.completion_marker.as_ref().is_some_and(|marker| {

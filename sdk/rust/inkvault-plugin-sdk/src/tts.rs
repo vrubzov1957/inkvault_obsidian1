@@ -8,7 +8,10 @@ pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_RESPONSE_BYTES: u32 = 4 * 1024 * 1024;
 pub const MAX_CONTINUATION_BYTES: usize = 64 * 1024;
 pub const DEFAULT_TIMEOUT_MS: u32 = 20_000;
-pub const MAX_TIMEOUT_MS: u32 = 180_000;
+/// Long HTTP allowance for local/self-hosted renderers. The host keeps HTTP cooperatively
+/// cancellable, so Stop/seek does not wait for this wall-clock ceiling.
+pub const MAX_TIMEOUT_MS: u32 = 30 * 60 * 1_000;
+pub const MAX_WEBSOCKET_TIMEOUT_MS: u32 = 180_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioFormat {
@@ -166,19 +169,25 @@ pub fn validate_prepared(value: &PreparedRequest) -> Result<(), ProviderError> {
     if value.continuation.len() > MAX_CONTINUATION_BYTES {
         return Err(ProviderError::OutputLimit);
     }
-    let (bytes, cap, timeout) = match &value.transport {
-        TransportPlan::Local => (0, MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_MS),
-        TransportPlan::Http(v) => (v.body.len(), v.max_response_bytes, v.timeout_ms),
+    let (bytes, cap, timeout, max_timeout) = match &value.transport {
+        TransportPlan::Local => (0, MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS),
+        TransportPlan::Http(v) => (
+            v.body.len(),
+            v.max_response_bytes,
+            v.timeout_ms,
+            MAX_TIMEOUT_MS,
+        ),
         TransportPlan::WebSocket(v) => (
             v.messages.iter().map(|m| m.data.len()).sum(),
             v.max_response_bytes,
             v.timeout_ms,
+            MAX_WEBSOCKET_TIMEOUT_MS,
         ),
     };
     if bytes > MAX_REQUEST_BYTES
         || cap > MAX_RESPONSE_BYTES
         || timeout == 0
-        || timeout > MAX_TIMEOUT_MS
+        || timeout > max_timeout
     {
         return Err(ProviderError::OutputLimit);
     }
@@ -217,5 +226,37 @@ mod tests {
         assert_eq!(MAX_SEGMENT_CHARS, 1_200);
         assert!(validate_input(&input_with_chars(MAX_SEGMENT_CHARS)).is_ok());
         assert!(validate_input(&input_with_chars(MAX_SEGMENT_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn http_allows_legacy_gpu_timeout_without_expanding_websocket_ceiling() {
+        let http = PreparedRequest {
+            transport: TransportPlan::Http(HttpPlan {
+                origin_id: "loopback".into(),
+                method: "POST".into(),
+                path: "/v1/audio/speech".into(),
+                headers: Vec::new(),
+                secret_headers: Vec::new(),
+                body: Vec::new(),
+                max_response_bytes: MAX_RESPONSE_BYTES,
+                timeout_ms: MAX_TIMEOUT_MS,
+            }),
+            continuation: Vec::new(),
+        };
+        assert!(validate_prepared(&http).is_ok());
+
+        let websocket = PreparedRequest {
+            transport: TransportPlan::WebSocket(WebSocketPlan {
+                origin_id: "edge".into(),
+                path: "/tts".into(),
+                headers: Vec::new(),
+                messages: Vec::new(),
+                completion_marker: None,
+                max_response_bytes: MAX_RESPONSE_BYTES,
+                timeout_ms: MAX_WEBSOCKET_TIMEOUT_MS + 1,
+            }),
+            continuation: Vec::new(),
+        };
+        assert!(validate_prepared(&websocket).is_err());
     }
 }
