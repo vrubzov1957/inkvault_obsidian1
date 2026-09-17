@@ -58,13 +58,23 @@ impl TtsProvider for Providers {
                 &["gpt-4o-mini-tts", "tts-1", "tts-1-hd"],
                 true,
             ),
+            // OmniVoice is the default local engine; the loopback server also still exposes
+            // VoxCPM2 and the generic OpenAI-compatible model names. `chernyak` is the shared
+            // reference-clone voice both local engines register by default.
             info(
                 "loopback-openai",
                 "Local OpenAI-compatible",
                 "chernyak",
                 &["default", "chernyak"],
-                "voxcpm2",
-                &["local-tts", "qwen3-tts", "kokoro", "higgs-audio", "voxcpm2"],
+                "omnivoice",
+                &[
+                    "omnivoice",
+                    "voxcpm2",
+                    "local-tts",
+                    "qwen3-tts",
+                    "kokoro",
+                    "higgs-audio",
+                ],
                 true,
             ),
         ]
@@ -149,8 +159,8 @@ fn openai_prepare(
     timeout_ms: u32,
 ) -> Result<PreparedRequest, ProviderError> {
     let spoken_text = prepare_openai_tts_text(&input.text);
-    let vox_loopback = origin == "loopback" && input.model.eq_ignore_ascii_case("voxcpm2");
-    let local_language = if vox_loopback {
+    let local_engine = origin == "loopback" && accepts_local_request_extensions(&input.model);
+    let local_language = if local_engine {
         input
             .language
             .as_deref()
@@ -171,10 +181,10 @@ fn openai_prepare(
         .map(|v| format!(",\"speed\":{v:.3}"))
         .unwrap_or_default();
     // `language` and `seed` are intentionally local extensions. They are never sent to OpenAI,
-    // which keeps that provider on the documented request schema. VoxCPM2 accepts both fields:
-    // language strengthens the server-side native-pronunciation guard, while the deterministic
-    // seed keeps independently planned InkVault chunks on the same stochastic anchor.
-    let local_extensions = if vox_loopback {
+    // which keeps that provider on the documented request schema. Both local engines accept these
+    // fields: `language` strengthens the server-side native-pronunciation guard, while the
+    // deterministic seed keeps independently planned InkVault chunks on the same stochastic anchor.
+    let local_extensions = if local_engine {
         let language = local_language
             .as_deref()
             .map(|value| format!(",\"language\":\"{}\"", json(value)))
@@ -219,6 +229,16 @@ fn openai_prepare(
     })
 }
 
+/// Local engines served by the bundled loopback OpenAI-compatible endpoint that understand
+/// InkVault's non-standard `language` and `seed` request fields.
+///
+/// The list is deliberately explicit. A public OpenAI request and an unknown local model such as
+/// Kokoro, Qwen or Higgs must keep the documented request schema, because sending fields a server
+/// does not know can turn a working render into a hard 400.
+fn accepts_local_request_extensions(model: &str) -> bool {
+    model.eq_ignore_ascii_case("omnivoice") || model.eq_ignore_ascii_case("voxcpm2")
+}
+
 fn infer_local_tts_language(text: &str) -> Option<&'static str> {
     let mut cyrillic = 0usize;
     let mut alphabetic = 0usize;
@@ -237,7 +257,8 @@ fn infer_local_tts_language(text: &str) -> Option<&'static str> {
 fn loopback_continuity_seed(input: &SynthesisInput, language: Option<&str>) -> u32 {
     // Stable FNV-1a over voice-shaping settings, deliberately excluding text. Every segment in a
     // Read Aloud session therefore receives the same non-zero seed while a voice/model/style change
-    // produces another anchor. The 31-bit range matches the Vox server's request seed handling.
+    // produces another anchor. The 31-bit range matches the loopback server's request seed handling
+    // for both local engines.
     let mut hash = 2_166_136_261u32;
     for value in [
         input.model.as_str(),
@@ -925,27 +946,81 @@ mod tests {
 
     #[test]
     fn local_openai_prepare_allows_slow_thirty_minute_generation() {
+        // Both local engines are equally slow on legacy GPUs, so the wall-clock ceiling and the
+        // local extension set must not depend on which of them is selected.
+        for model in ["voxcpm2", "omnivoice"] {
+            let input = SynthesisInput {
+                text: "Первая строка  \nВторая строка\n\nТретий абзац".into(),
+                language: None,
+                voice_id: "chernyak".into(),
+                model: model.into(),
+                speed: None,
+                style: Some("Professional narrator".into()),
+            };
+            let prepared = <Providers as TtsProvider>::prepare("loopback-openai".into(), input)
+                .unwrap_or_else(|error| panic!("prepare {model} request: {error:?}"));
+            let TransportPlan::Http(plan) = prepared.transport else {
+                panic!("local OpenAI-compatible provider must use HTTP");
+            };
+            assert_eq!(plan.timeout_ms, LOCAL_TTS_TIMEOUT_MS);
+            assert_eq!(plan.timeout_ms, 30 * 60 * 1_000);
+            let body = String::from_utf8(plan.body).expect("JSON body");
+            assert!(body.contains("\"instructions\":\"Professional narrator\""));
+            assert!(body.contains("\"language\":\"ru\""));
+            assert!(body.contains("\"seed\":"));
+            assert!(body.contains(&format!("\"model\":\"{model}\"")));
+            assert!(!body.contains("Первая строка.  "));
+            assert!(body.contains("Первая строка.\\nВторая строка.\\n\\nТретий абзац"));
+        }
+    }
+
+    #[test]
+    fn loopback_defaults_to_omnivoice_and_still_offers_voxcpm2() {
+        let provider = <Providers as TtsProvider>::providers()
+            .into_iter()
+            .find(|provider| provider.id == "loopback-openai")
+            .expect("loopback-openai provider is declared");
+        assert_eq!(provider.default_model, "omnivoice");
+        assert!(provider.models.iter().any(|model| model == "omnivoice"));
+        assert!(provider.models.iter().any(|model| model == "voxcpm2"));
+        // The reference-clone voice is shared by both local engines and stays the default.
+        assert_eq!(provider.default_voice_id, "chernyak");
+        assert!(provider.voices.iter().any(|voice| voice.id == "chernyak"));
+    }
+
+    #[test]
+    fn local_request_extensions_are_limited_to_known_loopback_engines() {
+        for model in ["omnivoice", "OmniVoice", "voxcpm2", "VoxCPM2"] {
+            assert!(
+                accepts_local_request_extensions(model),
+                "{model} must receive local extensions"
+            );
+        }
+        for model in ["kokoro", "qwen3-tts", "higgs-audio", "local-tts", "gpt-4o-mini-tts", ""] {
+            assert!(
+                !accepts_local_request_extensions(model),
+                "{model} must stay on the documented OpenAI schema"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_engines_keep_distinct_stable_seed_anchors() {
         let input = SynthesisInput {
-            text: "Первая строка  \nВторая строка\n\nТретий абзац".into(),
-            language: None,
+            text: "Первый кусок".into(),
+            language: Some("ru".into()),
             voice_id: "chernyak".into(),
-            model: "voxcpm2".into(),
-            speed: None,
+            model: "omnivoice".into(),
+            speed: Some(1.0),
             style: Some("Professional narrator".into()),
         };
-        let prepared = <Providers as TtsProvider>::prepare("loopback-openai".into(), input)
-            .expect("prepare local OpenAI-compatible request");
-        let TransportPlan::Http(plan) = prepared.transport else {
-            panic!("local OpenAI-compatible provider must use HTTP");
-        };
-        assert_eq!(plan.timeout_ms, LOCAL_TTS_TIMEOUT_MS);
-        assert_eq!(plan.timeout_ms, 30 * 60 * 1_000);
-        let body = String::from_utf8(plan.body).expect("JSON body");
-        assert!(body.contains("\"instructions\":\"Professional narrator\""));
-        assert!(body.contains("\"language\":\"ru\""));
-        assert!(body.contains("\"seed\":"));
-        assert!(!body.contains("Первая строка.  "));
-        assert!(body.contains("Первая строка.\\nВторая строка.\\n\\nТретий абзац"));
+        let omnivoice = loopback_continuity_seed(&input, Some("ru"));
+        let mut voxcpm2 = input.clone();
+        voxcpm2.model = "voxcpm2".into();
+        let voxcpm2 = loopback_continuity_seed(&voxcpm2, Some("ru"));
+        assert_ne!(omnivoice, voxcpm2);
+        assert_ne!(omnivoice, 0);
+        assert_ne!(voxcpm2, 0);
     }
 
     #[test]
