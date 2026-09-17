@@ -21,7 +21,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 12;
+pub const APP_SETTINGS_SCHEMA: u32 = 13;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -34,17 +34,23 @@ pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 16.0;
 /// instruction string so the existing `inkvault:tts-provider@0.1.0` ABI does not need to change.
 /// The sidebar maps these exact values to human labels and treats any other non-empty value as a
 /// legacy/custom instruction.
+///
+/// The empty value is the default: InkVault then sends no `instructions` field at all, which is the
+/// only style request every supported engine accepts. OmniVoice in particular validates its
+/// `instruct` against a closed tag vocabulary and answers `400` for prose, so a narration style must
+/// be an explicit user choice rather than a silent default.
+pub const READ_ALOUD_STYLE_AUTO: &str = "";
 pub const READ_ALOUD_STYLE_NARRATOR: &str = "Professional narrator. Read clearly and naturally with a steady pace, consistent volume, and consistent emotion across all segments. Preserve the language of the text and use native pronunciation; do not switch languages or add a foreign accent.";
 pub const READ_ALOUD_STYLE_NEUTRAL: &str = "Neutral clear reading. Keep a steady pace and volume across all segments. Preserve the language of the text and use native pronunciation; do not switch languages or add a foreign accent.";
 pub const READ_ALOUD_STYLE_CALM: &str = "Calm warm narration. Keep the delivery measured and even across all segments, with clear diction and natural pauses. Preserve the language of the text and use native pronunciation; do not switch languages or add a foreign accent.";
 pub const READ_ALOUD_STYLE_EXPRESSIVE: &str = "Expressive audiobook narration with natural emphasis, while keeping voice, volume, pace, and emotion coherent across all segments. Preserve the language of the text and use native pronunciation; do not switch languages or add a foreign accent.";
 
 pub const READ_ALOUD_STYLE_PRESETS: [(&str, &str); 5] = [
+    ("Auto", READ_ALOUD_STYLE_AUTO),
     ("Narrator", READ_ALOUD_STYLE_NARRATOR),
     ("Neutral", READ_ALOUD_STYLE_NEUTRAL),
     ("Calm", READ_ALOUD_STYLE_CALM),
     ("Expressive", READ_ALOUD_STYLE_EXPRESSIVE),
-    ("Provider default", ""),
 ];
 
 #[must_use]
@@ -219,6 +225,8 @@ pub struct ReadAloudSettings {
     pub voice: String,
     pub model: String,
     pub speed: f32,
+    /// Provider-facing instruction. Empty (`Auto`) is the default and means no `instructions` field
+    /// is sent at all; `READ_ALOUD_STYLE_PRESETS` maps the built-in narration presets to labels.
     pub style: String,
     /// Host-side provider admission. `Auto` serializes local OpenAI-compatible requests while
     /// allowing bounded parallel lookahead for remote providers such as Edge/OpenAI/Gemini.
@@ -239,7 +247,7 @@ impl Default for ReadAloudSettings {
             voice: String::new(),
             model: String::new(),
             speed: 1.0,
-            style: READ_ALOUD_STYLE_NARRATOR.into(),
+            style: READ_ALOUD_STYLE_AUTO.into(),
             request_mode: TtsRequestMode::Auto,
             chunk_target_chars: crate::speech::TARGET_SPEECH_SEGMENT_CHARS,
             follow: true,
@@ -357,12 +365,15 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
 impl AppSettings {
     pub fn normalize(&mut self) {
         if self.schema < APP_SETTINGS_SCHEMA {
-            // Iteration 42 makes the previously hidden Read Aloud style field user-facing and
-            // gives legacy settings the requested stable narrator default. Before this schema the
-            // UI never exposed a way to set an empty style intentionally, so migrating exactly the
-            // old empty value is lossless.
-            if self.schema <= 10 && self.read_aloud.style.trim().is_empty() {
-                self.read_aloud.style = READ_ALOUD_STYLE_NARRATOR.into();
+            // Iteration 45 makes "Auto" — no `instructions` field at all — the Read Aloud default.
+            // Schemas 11-12 forced the Narrator prose onto every install that had never picked a
+            // style, because the field was hidden before schema 11 and that migration wrote the
+            // value explicitly. Migrating exactly that value back to empty restores the new default
+            // without touching any other preset a user selected deliberately; Narrator stays
+            // available as a one-click preset. A legacy empty value now simply stays empty, which is
+            // the new default rather than something to repair.
+            if self.schema <= 12 && self.read_aloud.style == READ_ALOUD_STYLE_NARRATOR {
+                self.read_aloud.style = READ_ALOUD_STYLE_AUTO.into();
             }
             // Iteration 25 restores the bundled PT defaults. Schema 2 wrote the Iteration-24
             // Inter/JetBrains defaults explicitly, so migrate only that exact default quartet.
@@ -1209,8 +1220,9 @@ mod tests {
     }
 
     #[test]
-    fn iteration_42_migrates_legacy_empty_read_aloud_style_to_narrator() {
-        let mut settings = AppSettings {
+    fn iteration_45_defaults_read_aloud_style_to_auto_and_releases_the_forced_narrator() {
+        // A legacy install that never picked a style keeps the new empty default.
+        let mut legacy = AppSettings {
             schema: 10,
             read_aloud: ReadAloudSettings {
                 style: String::new(),
@@ -1218,26 +1230,58 @@ mod tests {
             },
             ..AppSettings::default()
         };
-        settings.normalize();
+        legacy.normalize();
+        assert_eq!(legacy.schema, APP_SETTINGS_SCHEMA);
+        assert_eq!(legacy.read_aloud.style, READ_ALOUD_STYLE_AUTO);
+        assert_eq!(read_aloud_style_label(&legacy.read_aloud.style), "Auto");
 
-        assert_eq!(settings.schema, APP_SETTINGS_SCHEMA);
-        assert_eq!(settings.read_aloud.style, READ_ALOUD_STYLE_NARRATOR);
-        assert_eq!(
-            read_aloud_style_label(&settings.read_aloud.style),
-            "Narrator"
-        );
+        // Schema 11-12 wrote the Narrator prose into settings that never chose a style; that exact
+        // value migrates back to Auto.
+        let mut forced = AppSettings {
+            schema: 12,
+            read_aloud: ReadAloudSettings {
+                style: READ_ALOUD_STYLE_NARRATOR.into(),
+                ..ReadAloudSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        forced.normalize();
+        assert_eq!(forced.read_aloud.style, READ_ALOUD_STYLE_AUTO);
+
+        // A deliberate non-default preset survives the schema bump untouched.
+        let mut chosen = AppSettings {
+            schema: 12,
+            read_aloud: ReadAloudSettings {
+                style: READ_ALOUD_STYLE_CALM.into(),
+                ..ReadAloudSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        chosen.normalize();
+        assert_eq!(chosen.read_aloud.style, READ_ALOUD_STYLE_CALM);
+
+        assert_eq!(ReadAloudSettings::default().style, READ_ALOUD_STYLE_AUTO);
     }
 
     #[test]
     fn read_aloud_style_presets_cycle_and_keep_custom_values_identifiable() {
         assert_eq!(
+            next_read_aloud_style(READ_ALOUD_STYLE_AUTO),
+            READ_ALOUD_STYLE_NARRATOR
+        );
+        assert_eq!(
             next_read_aloud_style(READ_ALOUD_STYLE_NARRATOR),
             READ_ALOUD_STYLE_NEUTRAL
         );
         assert_eq!(
-            next_read_aloud_style("legacy custom instruction"),
-            READ_ALOUD_STYLE_NARRATOR
+            next_read_aloud_style(READ_ALOUD_STYLE_EXPRESSIVE),
+            READ_ALOUD_STYLE_AUTO
         );
+        assert_eq!(
+            next_read_aloud_style("legacy custom instruction"),
+            READ_ALOUD_STYLE_AUTO
+        );
+        assert_eq!(read_aloud_style_label(READ_ALOUD_STYLE_AUTO), "Auto");
         assert_eq!(
             read_aloud_style_label("legacy custom instruction"),
             "Custom"

@@ -18779,7 +18779,7 @@ impl WorkspaceWindow {
             settings = settings.child(
                 setting(
                     "READING STYLE",
-                    "Click to cycle provider instructions. Narrator is the default and asks for stable voice, pace, emotion, and native pronunciation across chunks.".into(),
+                    "Click to cycle provider instructions. Auto is the default and sends no instruction at all, so each engine uses its own voice conditioning. Narrator, Neutral, Calm and Expressive are explicit OpenAI-style narration instructions.".into(),
                     read_aloud_style_label(&self.app.settings.read_aloud.style).into(),
                 )
                 .id("read-aloud-style-setting")

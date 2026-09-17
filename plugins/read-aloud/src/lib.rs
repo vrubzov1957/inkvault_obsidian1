@@ -93,12 +93,9 @@ impl TtsProvider for Providers {
             "edge" => edge_prepare(input),
             "gemini" => gemini_prepare(input),
             "openai" => openai_prepare(input, "openai", "openai-api-key", DEFAULT_TIMEOUT_MS),
-            "loopback-openai" => openai_prepare(
-                input,
-                "loopback",
-                "loopback-api-key",
-                LOCAL_TTS_TIMEOUT_MS,
-            ),
+            "loopback-openai" => {
+                openai_prepare(input, "loopback", "loopback-api-key", LOCAL_TTS_TIMEOUT_MS)
+            }
             other => Err(ProviderError::Unsupported(other.into())),
         }?;
         validate_prepared(&prepared)?;
@@ -174,6 +171,7 @@ fn openai_prepare(
         .style
         .as_deref()
         .filter(|v| !v.trim().is_empty())
+        .and_then(|value| provider_instruction(origin, &input.model, value))
         .map(|v| format!(",\"instructions\":\"{}\"", json(v)))
         .unwrap_or_default();
     let speed = input
@@ -239,6 +237,72 @@ fn accepts_local_request_extensions(model: &str) -> bool {
     model.eq_ignore_ascii_case("omnivoice") || model.eq_ignore_ascii_case("voxcpm2")
 }
 
+/// `instructions` items OmniVoice 0.2.1 accepts, as reported by its own validation error.
+///
+/// OmniVoice is a voice-**design** tag model: `instruct` is a comma-separated selection from this
+/// closed set, not free-form prose. Sending one unknown item rejects the entire request with
+/// `400 Unsupported instruct items`, so an arbitrary InkVault Reading Style must never be forwarded
+/// verbatim. The Chinese tag set is intentionally absent: InkVault only ships English presets and
+/// a custom value is forwarded only when every comma-separated item is listed here.
+const OMNIVOICE_INSTRUCT_ITEMS: [&str; 23] = [
+    "american accent",
+    "australian accent",
+    "british accent",
+    "canadian accent",
+    "child",
+    "chinese accent",
+    "elderly",
+    "female",
+    "high pitch",
+    "indian accent",
+    "japanese accent",
+    "korean accent",
+    "low pitch",
+    "male",
+    "middle-aged",
+    "moderate pitch",
+    "portuguese accent",
+    "russian accent",
+    "teenager",
+    "very high pitch",
+    "very low pitch",
+    "whisper",
+    "young adult",
+];
+
+/// Returns the instruction to send for the selected engine, or `None` when the engine cannot accept
+/// the value and the request must rely on its own server-side voice conditioning instead.
+///
+/// OmniVoice has no equivalent of InkVault's prose narration hint, so for that engine the default is
+/// "auto": the field is omitted entirely and the server's voice profile owns the conditioning. Only
+/// an explicit OmniVoice design tag set is forwarded.
+fn provider_instruction<'a>(origin: &str, model: &str, style: &'a str) -> Option<&'a str> {
+    if origin == "loopback" && model.eq_ignore_ascii_case("omnivoice") {
+        return omnivoice_instruct(style);
+    }
+    // Public OpenAI, Gemini and VoxCPM2 all accept a natural-language style instruction.
+    Some(style)
+}
+
+/// Validates a candidate OmniVoice `instruct` value. Unknown or prose values return `None` so the
+/// request stays on the documented schema and the server applies the voice profile's own design
+/// instruction or clone conditioning.
+fn omnivoice_instruct(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let mut items = 0usize;
+    for item in trimmed.split(',') {
+        let item = item.trim().to_ascii_lowercase();
+        if !OMNIVOICE_INSTRUCT_ITEMS.contains(&item.as_str()) {
+            return None;
+        }
+        items += 1;
+    }
+    (items > 0).then_some(trimmed)
+}
+
 fn infer_local_tts_language(text: &str) -> Option<&'static str> {
     let mut cyrillic = 0usize;
     let mut alphabetic = 0usize;
@@ -266,7 +330,12 @@ fn loopback_continuity_seed(input: &SynthesisInput, language: Option<&str>) -> u
         input.style.as_deref().unwrap_or(""),
         language.unwrap_or(""),
     ] {
-        for byte in value.as_bytes().iter().copied().chain(std::iter::once(0xff)) {
+        for byte in value
+            .as_bytes()
+            .iter()
+            .copied()
+            .chain(std::iter::once(0xff))
+        {
             hash ^= u32::from(byte);
             hash = hash.wrapping_mul(16_777_619);
         }
@@ -474,16 +543,15 @@ fn gemini_finish(response: TransportResponse) -> Result<SynthesisOutput, Provide
         .find(|h| h.name.eq_ignore_ascii_case("content-type"))
         .map(|h| h.value.as_str())
         .unwrap_or("");
-    let audio =
-        if content_type.starts_with("audio/") {
-            value.body
-        } else {
-            let text = std::str::from_utf8(&value.body)
-                .map_err(|_| ProviderError::InvalidResponse("Gemini JSON is not UTF-8".into()))?;
-            base64_decode(gemini_audio_data(text).ok_or_else(|| {
-                ProviderError::InvalidResponse("Gemini output_audio.data missing".into())
-            })?)?
-        };
+    let audio = if content_type.starts_with("audio/") {
+        value.body
+    } else {
+        let text = std::str::from_utf8(&value.body)
+            .map_err(|_| ProviderError::InvalidResponse("Gemini JSON is not UTF-8".into()))?;
+        base64_decode(gemini_audio_data(text).ok_or_else(|| {
+            ProviderError::InvalidResponse("Gemini output_audio.data missing".into())
+        })?)?
+    };
     Ok(SynthesisOutput {
         format: AudioFormat::PcmS16Le,
         pcm: Some(PcmInfo {
@@ -605,7 +673,8 @@ fn civil_from_unix_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let day_of_era = z - era * 146_097;
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let mut year = year_of_era + era * 400;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_prime = (5 * day_of_year + 2) / 153;
@@ -965,12 +1034,104 @@ mod tests {
             assert_eq!(plan.timeout_ms, LOCAL_TTS_TIMEOUT_MS);
             assert_eq!(plan.timeout_ms, 30 * 60 * 1_000);
             let body = String::from_utf8(plan.body).expect("JSON body");
-            assert!(body.contains("\"instructions\":\"Professional narrator\""));
             assert!(body.contains("\"language\":\"ru\""));
             assert!(body.contains("\"seed\":"));
             assert!(body.contains(&format!("\"model\":\"{model}\"")));
             assert!(!body.contains("Первая строка.  "));
             assert!(body.contains("Первая строка.\\nВторая строка.\\n\\nТретий абзац"));
+        }
+    }
+
+    #[test]
+    fn voxcpm2_keeps_the_natural_language_style_instruction() {
+        let prepared = openai_prepare(
+            SynthesisInput {
+                text: "Привет".into(),
+                language: Some("ru".into()),
+                voice_id: "chernyak".into(),
+                model: "voxcpm2".into(),
+                speed: None,
+                style: Some("Professional narrator".into()),
+            },
+            "loopback",
+            "loopback-api-key",
+            LOCAL_TTS_TIMEOUT_MS,
+        )
+        .expect("prepare VoxCPM2 request");
+        let TransportPlan::Http(plan) = prepared.transport else {
+            panic!("loopback provider must use HTTP");
+        };
+        let body = String::from_utf8(plan.body).expect("JSON body");
+        assert!(body.contains("\"instructions\":\"Professional narrator\""));
+    }
+
+    #[test]
+    fn omnivoice_drops_prose_style_but_forwards_a_valid_design_instruction() {
+        let prose = openai_prepare(
+            SynthesisInput {
+                text: "Привет".into(),
+                language: Some("ru".into()),
+                voice_id: "chernyak".into(),
+                model: "omnivoice".into(),
+                speed: None,
+                style: Some("Calm warm narration. Keep the delivery measured and even.".into()),
+            },
+            "loopback",
+            "loopback-api-key",
+            LOCAL_TTS_TIMEOUT_MS,
+        )
+        .expect("prepare OmniVoice request");
+        let TransportPlan::Http(plan) = prose.transport else {
+            panic!("loopback provider must use HTTP");
+        };
+        let body = String::from_utf8(plan.body).expect("JSON body");
+        // OmniVoice validates `instruct` against a closed tag set and answers 400 for anything else,
+        // so a prose Reading Style must be omitted rather than forwarded.
+        assert!(!body.contains("\"instructions\":"), "body: {body}");
+        assert!(body.contains("\"language\":\"ru\""));
+        assert!(body.contains("\"seed\":"));
+
+        let designed = openai_prepare(
+            SynthesisInput {
+                text: "Привет".into(),
+                language: Some("ru".into()),
+                voice_id: "chernyak".into(),
+                model: "omnivoice".into(),
+                speed: None,
+                style: Some("male, low pitch".into()),
+            },
+            "loopback",
+            "loopback-api-key",
+            LOCAL_TTS_TIMEOUT_MS,
+        )
+        .expect("prepare OmniVoice design request");
+        let TransportPlan::Http(plan) = designed.transport else {
+            panic!("loopback provider must use HTTP");
+        };
+        let body = String::from_utf8(plan.body).expect("JSON body");
+        assert!(body.contains("\"instructions\":\"male, low pitch\""));
+    }
+
+    #[test]
+    fn omnivoice_instruct_accepts_only_the_documented_tag_vocabulary() {
+        assert_eq!(
+            omnivoice_instruct("male, low pitch"),
+            Some("male, low pitch")
+        );
+        assert_eq!(omnivoice_instruct("  Whisper  "), Some("Whisper"));
+        assert_eq!(
+            omnivoice_instruct("ELDERLY,MIDDLE-AGED"),
+            Some("ELDERLY,MIDDLE-AGED")
+        );
+        // Prose, unknown tags and empty values must never reach the engine.
+        for value in [
+            "",
+            "   ",
+            "Professional narrator",
+            "male, sultry",
+            "говорит медленно, шёпотом",
+        ] {
+            assert_eq!(omnivoice_instruct(value), None, "value: {value:?}");
         }
     }
 
@@ -996,7 +1157,14 @@ mod tests {
                 "{model} must receive local extensions"
             );
         }
-        for model in ["kokoro", "qwen3-tts", "higgs-audio", "local-tts", "gpt-4o-mini-tts", ""] {
+        for model in [
+            "kokoro",
+            "qwen3-tts",
+            "higgs-audio",
+            "local-tts",
+            "gpt-4o-mini-tts",
+            "",
+        ] {
             assert!(
                 !accepts_local_request_extensions(model),
                 "{model} must stay on the documented OpenAI schema"
@@ -1029,7 +1197,10 @@ mod tests {
             prepare_openai_tts_text("One  \nTwo!\n\nThree:\n\nFour\nFive"),
             "One.\nTwo!\n\nThree:\n\nFour\nFive"
         );
-        assert_eq!(prepare_openai_tts_text("Quoted »\n\nNext"), "Quoted ».\n\nNext");
+        assert_eq!(
+            prepare_openai_tts_text("Quoted »\n\nNext"),
+            "Quoted ».\n\nNext"
+        );
     }
 
     #[test]
