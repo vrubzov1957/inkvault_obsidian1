@@ -1,5 +1,24 @@
 # Changelog
 
+## Iteration 45 — OmniVoice as the loopback default, Auto Reading Style and reviewed voice anchors — 2026-09-17
+
+- Made `omnivoice` the default model of the `loopback-openai` provider while keeping `voxcpm2`
+  selectable. The reference-clone voice stays `chernyak`, which both local engines share.
+- Made `Auto` (`""`) the default Reading Style and released the previously forced `Narrator` prose
+  from installs that never chose a style (`APP_SETTINGS_SCHEMA` 13, with a migration that resets
+  exactly the forced value and preserves a deliberate preset or custom style).
+- Stopped forwarding an arbitrary Reading Style to OmniVoice. OmniVoice validates `instruct`
+  against a closed tag vocabulary and answered the old prose style with
+  `400 Unsupported instruct items found in Professional narrator…`; a prose style is now omitted
+  and only a fully valid comma-separated tag set (for example `male, low pitch`) is forwarded.
+- Stopped sending InkVault's synthetic continuity seed to OmniVoice. OmniVoice profiles are
+  stochastic (`position_temperature > 0`), so the seed *is* part of the reviewed voice: the same
+  text at another seed is another voice. `voices.toml` pins a reviewed anchor per profile and the
+  loopback server now keeps that anchor over a client-supplied seed on stochastic profiles, with
+  `OMNIVOICE_ALLOW_CLIENT_SEED=1` restoring client precedence for A/B work. The synthetic anchor is
+  still sent for VoxCPM2, whose loopback seed defaults to random.
+- Added ADR-0036 and handbook §35.24 for the OmniVoice admission, instruction and anchor rules.
+
 ## Iteration 44 — provider-aware local TTS and edit continuity — 2026-09-16
 
 - Added persisted `Auto / Sequential / Parallel` Read Aloud request admission. `Auto` serializes

@@ -179,16 +179,27 @@ fn openai_prepare(
         .map(|v| format!(",\"speed\":{v:.3}"))
         .unwrap_or_default();
     // `language` and `seed` are intentionally local extensions. They are never sent to OpenAI,
-    // which keeps that provider on the documented request schema. Both local engines accept these
-    // fields: `language` strengthens the server-side native-pronunciation guard, while the
-    // deterministic seed keeps independently planned InkVault chunks on the same stochastic anchor.
+    // which keeps that provider on the documented request schema. `language` strengthens the
+    // server-side native-pronunciation guard on both local engines.
+    //
+    // The deterministic seed is only sent for VoxCPM2, whose loopback seed defaults to random: there
+    // the anchor is what keeps independently planned InkVault chunks on one stochastic draw. OmniVoice
+    // is deliberately excluded. Its profiles are reviewed at a fixed seed inside `voices.toml`, and
+    // because `position_temperature > 0` the seed *is* part of the reviewed voice - the same text at
+    // another seed is another voice. Inventing a client anchor would replace the approved reference
+    // clone with an unreviewed sample, which is exactly the drift this plugin must not cause. The
+    // server also enforces the reviewed seed, so this is the client half of one rule.
     let local_extensions = if local_engine {
         let language = local_language
             .as_deref()
             .map(|value| format!(",\"language\":\"{}\"", json(value)))
             .unwrap_or_default();
-        let seed = loopback_continuity_seed(&input, local_language.as_deref());
-        format!("{language},\"seed\":{seed}")
+        if input.model.eq_ignore_ascii_case("voxcpm2") {
+            let seed = loopback_continuity_seed(&input, local_language.as_deref());
+            format!("{language},\"seed\":{seed}")
+        } else {
+            language
+        }
     } else {
         String::new()
     };
@@ -321,8 +332,10 @@ fn infer_local_tts_language(text: &str) -> Option<&'static str> {
 fn loopback_continuity_seed(input: &SynthesisInput, language: Option<&str>) -> u32 {
     // Stable FNV-1a over voice-shaping settings, deliberately excluding text. Every segment in a
     // Read Aloud session therefore receives the same non-zero seed while a voice/model/style change
-    // produces another anchor. The 31-bit range matches the loopback server's request seed handling
-    // for both local engines.
+    // produces another anchor. The 31-bit range matches the loopback server's request seed handling.
+    //
+    // Sent for VoxCPM2 only. OmniVoice has its own reviewed per-profile seed and must keep it, so
+    // `openai_prepare` never forwards this anchor to that engine.
     let mut hash = 2_166_136_261u32;
     for value in [
         input.model.as_str(),
@@ -1035,7 +1048,13 @@ mod tests {
             assert_eq!(plan.timeout_ms, 30 * 60 * 1_000);
             let body = String::from_utf8(plan.body).expect("JSON body");
             assert!(body.contains("\"language\":\"ru\""));
-            assert!(body.contains("\"seed\":"));
+            // Only VoxCPM2 needs a client anchor: its loopback seed is random by default, while
+            // OmniVoice keeps the reviewed seed pinned in `voices.toml`.
+            assert_eq!(
+                body.contains("\"seed\":"),
+                model == "voxcpm2",
+                "{model} body: {body}"
+            );
             assert!(body.contains(&format!("\"model\":\"{model}\"")));
             assert!(!body.contains("Первая строка.  "));
             assert!(body.contains("Первая строка.\\nВторая строка.\\n\\nТретий абзац"));
@@ -1089,7 +1108,8 @@ mod tests {
         // so a prose Reading Style must be omitted rather than forwarded.
         assert!(!body.contains("\"instructions\":"), "body: {body}");
         assert!(body.contains("\"language\":\"ru\""));
-        assert!(body.contains("\"seed\":"));
+        // No seed: the reviewed OmniVoice profile owns the stochastic anchor.
+        assert!(!body.contains("\"seed\":"), "body: {body}");
 
         let designed = openai_prepare(
             SynthesisInput {
@@ -1189,6 +1209,45 @@ mod tests {
         assert_ne!(omnivoice, voxcpm2);
         assert_ne!(omnivoice, 0);
         assert_ne!(voxcpm2, 0);
+    }
+
+    #[test]
+    fn only_voxcpm2_invents_a_client_seed_anchor() {
+        let prepare = |model: &str| {
+            let prepared = openai_prepare(
+                SynthesisInput {
+                    text: "Первый кусок".into(),
+                    language: Some("ru".into()),
+                    voice_id: "chernyak".into(),
+                    model: model.into(),
+                    speed: None,
+                    style: None,
+                },
+                "loopback",
+                "loopback-api-key",
+                LOCAL_TTS_TIMEOUT_MS,
+            )
+            .expect("prepare loopback request");
+            let TransportPlan::Http(plan) = prepared.transport else {
+                panic!("loopback provider must use HTTP");
+            };
+            String::from_utf8(plan.body).expect("JSON body")
+        };
+
+        // VoxCPM2's loopback seed defaults to random, so InkVault supplies the anchor that keeps
+        // independently planned chunks on one stochastic draw.
+        let voxcpm2 = prepare("voxcpm2");
+        assert!(voxcpm2.contains("\"seed\":"), "body: {voxcpm2}");
+        assert!(voxcpm2.contains("\"language\":\"ru\""), "body: {voxcpm2}");
+
+        // OmniVoice profiles are reviewed at a fixed seed, and `position_temperature > 0` makes that
+        // seed part of the voice, so the client must not replace the approved anchor with its own.
+        let omnivoice = prepare("omnivoice");
+        assert!(!omnivoice.contains("\"seed\":"), "body: {omnivoice}");
+        assert!(
+            omnivoice.contains("\"language\":\"ru\""),
+            "body: {omnivoice}"
+        );
     }
 
     #[test]
