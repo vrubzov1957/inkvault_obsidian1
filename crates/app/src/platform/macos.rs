@@ -110,14 +110,27 @@ function suggestionsForWord(checker, word) {
     return out;
 }
 
+// JXA bridges a missing `NSDictionary` entry as an ObjC `nil` placeholder that is truthy in
+// JavaScript (`typeof value === 'function'`, `String(value) === '[id nil]'`). A plain truthiness
+// test on `objectForKey` therefore cannot tell "the host set this variable" from "the key is
+// absent", and the suggestions branch would swallow every whole-document request. Unwrap first and
+// accept only a non-empty string.
+function environmentString(env, name) {
+    const value = ObjC.unwrap(env.objectForKey(name));
+    if (value === null || value === undefined) return null;
+    const text = String(value);
+    return text.length > 0 ? text : null;
+}
+
 function run() {
     const env = $.NSProcessInfo.processInfo.environment;
     const rawWord = env.objectForKey('INKVAULT_SPELLCHECK_WORD');
-    if (rawWord) {
-        const word = ObjC.unwrap(rawWord);
+    const word = rawWord ? ObjC.unwrap(rawWord) : null;
+    if (word) {
         return JSON.stringify({ suggestions: suggestionsForWord($.NSSpellChecker.sharedSpellChecker, word) });
     }
-    const path = ObjC.unwrap(env.objectForKey('INKVAULT_SPELLCHECK_PATH'));
+    const path = environmentString(env, 'INKVAULT_SPELLCHECK_PATH');
+    if (path === null) throw new Error('missing spell-check input');
     const nativeText = $.NSString.stringWithContentsOfFileEncodingError($(path), $.NSUTF8StringEncoding, null);
     if (!nativeText) throw new Error('could not read spell-check input');
     const text = ObjC.unwrap(nativeText);
@@ -190,15 +203,30 @@ pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
     })?;
     let encoded = serde_json::from_str::<serde_json::Value>(stdout.trim())
         .map_err(|error| format!("could not decode macOS spell suggestions: {error}"))?;
-    Ok(encoded
+    let suggestions = encoded
         .get("suggestions")
         .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "macOS spell checker returned no suggestions array (reply keys: {})",
+                reply_keys(&encoded)
+            )
+        })?;
+    Ok(suggestions
+        .iter()
         .filter_map(serde_json::Value::as_str)
         .map(str::to_owned)
         .take(10)
         .collect())
+}
+
+/// Reply keys of a spell-check reply, used to make a mode mismatch diagnosable in logs instead of
+/// silently degrading to "no suggestions" or "no ranges".
+fn reply_keys(value: &serde_json::Value) -> String {
+    value.as_object().map_or_else(
+        || "<not an object>".to_owned(),
+        |object| object.keys().cloned().collect::<Vec<_>>().join(", "),
+    )
 }
 
 pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> {
@@ -265,7 +293,12 @@ pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> 
     let ranges = encoded
         .get("ranges")
         .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| "macOS spell checker returned no ranges array".to_owned())?;
+        .ok_or_else(|| {
+            format!(
+                "macOS spell checker returned no ranges array (reply keys: {})",
+                reply_keys(&encoded)
+            )
+        })?;
     Ok(ranges
         .iter()
         .filter_map(|value| {
@@ -275,4 +308,52 @@ pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> 
             (length > 0).then_some(location..location.saturating_add(length))
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both spell-check modes share one JXA entry point and are selected through the process
+    /// environment. JXA bridges a missing variable as a truthy ObjC `nil` placeholder, so a mode
+    /// selection that tests truthiness instead of an unwrapped string makes the whole-document
+    /// request answer with a `suggestions` reply: the editor then silently loses every misspelling
+    /// underline while the worker only logs a warning. These tests drive the real system bridge so
+    /// that regression fails the suite instead of shipping as a quiet runtime warning.
+    #[test]
+    fn system_spellcheck_answers_a_whole_document_request_with_ranges() {
+        let source = "This is a smaple sentnce with a typo.";
+        let ranges = spellcheck_utf16_ranges(source)
+            .expect("a whole-document request must be answered with misspelling ranges");
+        let words = ranges
+            .iter()
+            .map(|range| &source[range.start..range.end])
+            .collect::<Vec<_>>();
+        assert!(
+            words.contains(&"smaple"),
+            "expected the first misspelling in {words:?}"
+        );
+        assert!(
+            words.contains(&"sentnce"),
+            "expected the second misspelling in {words:?}"
+        );
+    }
+
+    #[test]
+    fn system_spellcheck_answers_a_word_request_with_suggestions() {
+        let suggestions = spell_suggestions("helo")
+            .expect("a word request must be answered with a suggestions array");
+        assert!(
+            !suggestions.is_empty(),
+            "the system dictionary should suggest corrections for 'helo'"
+        );
+        assert!(suggestions.iter().all(|value| !value.trim().is_empty()));
+    }
+
+    #[test]
+    fn reply_keys_make_a_mode_mismatch_diagnosable() {
+        let suggestions_reply = serde_json::json!({ "suggestions": [] });
+        assert_eq!(reply_keys(&suggestions_reply), "suggestions");
+        assert_eq!(reply_keys(&serde_json::json!([])), "<not an object>");
+    }
 }

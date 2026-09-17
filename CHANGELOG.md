@@ -20,6 +20,17 @@
   long local HTTP timeout, pause completion deferral and edit-continuity state.
 - Follow-up maintenance within Iteration 44: made the Read Aloud timeline Rust 1.98 `-D warnings` clean
   by using `usize::clamp` and `usize::div_ceil` instead of the equivalent manual patterns.
+- Follow-up fix within Iteration 44: restored macOS system spell checking, which the Iteration 41
+  bridge rework had silently disabled. JXA bridges a missing environment variable as a *truthy*
+  ObjC `nil` placeholder, so the suggestions branch added for on-demand Alt+Enter could not tell
+  "word request" from "document request" and answered every whole-document request with an empty
+  `suggestions` reply; the worker then reported `no ranges array` and the editor lost every
+  misspelling underline while only logging a warning. The bridge now resolves both variables
+  through a null-safe lookup, fails loudly when neither is set, reports the reply keys of a mode
+  mismatch, and both modes are covered by runtime regression tests that drive the real
+  `NSSpellChecker` bridge. Iteration 41's provisional rebase cache was never the problem: it is the
+  mechanism that *keeps* underlines stable between authoritative results, and it could not be
+  refilled while the authoritative result never arrived.
 
 ## Iteration 43 — priority-aware Read Aloud recovery and seek buffer — 2026-09-14
 

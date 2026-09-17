@@ -1388,6 +1388,14 @@ check "Iteration 44 pause cannot advance a completed chunk until explicit resume
 check "Iteration 44 edited spoken documents require an explicit continuity choice" bash -c 'gq -q "PendingReadAloudDocumentChange" crates/app/src/ui/window.rs && gq -q "render_read_aloud_document_change_prompt" crates/app/src/ui/window.rs && gq -q "Update & Continue" crates/app/src/ui/window.rs && gq -q "Keep Old Text" crates/app/src/ui/window.rs && gq -q "refresh_read_aloud_after_document_change" crates/app/src/ui/window.rs && gq -q "keep_read_aloud_plan_after_document_change" crates/app/src/ui/window.rs'
 check "Iteration 44 docs describe the local Vox handoff and preserve the TTS ABI" bash -c 'gq -q "Быстрый нативный Markdown" README.md && gq -q "Request Mode" plugins/read-aloud/README.md && cmp wit/tts-provider.wit sdk/wit/tts-provider.wit && cmp wit/tts-provider.wit plugins/read-aloud/wit/tts-provider.wit && test -f docs/adr/0035-iteration-44-provider-aware-read-aloud-and-edit-continuity.md && gq -q "ADR-0035" docs/adr/README.md && gq -q "35.23. Iteration 44" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-44-report.md'
 
+# JXA bridges a missing `NSDictionary` entry as a truthy ObjC `nil` placeholder, so a truthiness
+# test on `objectForKey` cannot distinguish "host set this variable" from "key is absent". The
+# macOS spell-check bridge selects between the whole-document ranges mode and the on-demand
+# suggestions mode through exactly that lookup; testing it by truthiness silently answers every
+# document request with a `suggestions` reply and the editor loses all misspelling underlines.
+check "macOS system spellcheck selects its bridge mode through a null-safe environment lookup" bash -c 'gq -q "function environmentString" crates/app/src/platform/macos.rs && gq -q "const word = environmentString" crates/app/src/platform/macos.rs && gq -q "const path = environmentString" crates/app/src/platform/macos.rs && gq -q "missing spell-check input" crates/app/src/platform/macos.rs && ! gq -q "rawWord" crates/app/src/platform/macos.rs'
+check "macOS system spellcheck covers both bridge modes with runtime regression tests" bash -c 'gq -q "system_spellcheck_answers_a_whole_document_request_with_ranges" crates/app/src/platform/macos.rs && gq -q "system_spellcheck_answers_a_word_request_with_suggestions" crates/app/src/platform/macos.rs && gq -q "fn reply_keys" crates/app/src/platform/macos.rs'
+
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))
 total_ms=$((audit_end_ms - audit_start_ms))
