@@ -306,7 +306,9 @@ fn normalize_spoken_chars(chars: Vec<ProjectedChar>, source: &str) -> Vec<Projec
         }
 
         let mut normalized = current;
-        if current.ch == ':' {
+        if current.ch == ';' {
+            normalized.ch = '.';
+        } else if current.ch == ':' {
             let previous = index
                 .checked_sub(1)
                 .and_then(|previous| chars.get(previous));
@@ -385,6 +387,18 @@ fn project_block_units(
     }
 }
 
+fn ensure_tts_terminal(mut text: String) -> String {
+    let terminal = text
+        .trim_end()
+        .chars()
+        .rev()
+        .find(|ch| !matches!(ch, '"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}'));
+    if terminal.is_some_and(char::is_alphanumeric) {
+        text.push('.');
+    }
+    text
+}
+
 fn push_unit_slices(
     output: &mut Vec<SpeechUnit>,
     chars: &[ProjectedChar],
@@ -419,6 +433,7 @@ fn push_unit_slices(
                 .iter()
                 .map(|item| item.ch)
                 .collect::<String>();
+            let text = ensure_tts_terminal(text);
             output.push(SpeechUnit {
                 text,
                 source: SourceOffset(chars[slice_start].start)
@@ -754,6 +769,25 @@ mod tests {
     }
 
     #[test]
+    fn speech_projection_terminates_lines_and_replaces_strong_clause_markers() {
+        let s = snap("# Заголовок\n\nСтрока без знака\n\nВторая: часть; финал 42\n");
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
+        let text = p
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains('#'));
+        assert!(!text.contains(':'));
+        assert!(!text.contains(';'));
+        assert!(text.contains("Заголовок."));
+        assert!(text.contains("Строка без знака."));
+        assert!(text.contains("Вторая. часть. финал 42."));
+    }
+
+    #[test]
     fn list_items_keep_structural_pauses_while_sharing_provider_chunks() {
         let s = snap(
             "Features:\n- First item\n* Second **bold** item\n1. Third item\n- [x] Done item\n",
@@ -763,7 +797,7 @@ mod tests {
         assert_eq!(p.segments.len(), 1);
         assert_eq!(
             p.segments[0].text,
-            "Features.\n\nFirst item\n\nSecond bold item\n\nThird item\n\nDone item"
+            "Features.\n\nFirst item.\n\nSecond bold item.\n\nThird item.\n\nDone item."
         );
         assert_eq!(p.segments[0].paragraph, 0);
         assert_eq!(p.segments[0].paragraph_end, 4);

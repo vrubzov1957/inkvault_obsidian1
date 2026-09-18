@@ -4603,3 +4603,24 @@ single-GPU local synthesis, Pause and source-revision changes deterministic.
   chunk source start as its resume anchor.
 - Accepting an old plan applies only to the current live document revision. A subsequent edit creates
   another decision boundary; stale acceptance MUST NOT mask later changes.
+
+## 35.24. Iteration 45 TTS input, liveness and reviewed OmniVoice amendment
+
+ADR-0036 extends the existing Read Aloud ownership rules without changing the provider ABI.
+
+- Provider-neutral cleanup belongs to the shared `SpeechPlan`: Markdown presentation markers and
+  excluded blocks are removed before dispatch, colon/semicolon become phrase boundaries, and every
+  spoken unit ending in a letter or digit is terminated with a period. Playback and file rendering
+  MUST consume the same projection.
+- `Preparing` is an explicit busy UI state. Start is highlighted and has no click handler while a
+  session is preparing/playing/paused/error; an animated spinner must continue repainting even when
+  the provider has not emitted a progress event.
+- A prepared external audio process has a duration-derived bounded deadline; unknown/compressed
+  duration receives a conservative five-minute deadline so Edge MP3 is bounded too. Pause duration
+  extends it. Exceeding it is a visible playback error and terminates the child; it is not silently
+  treated as successful completion.
+- The bundled OmniVoice profile owns its reviewed stochastic seed. InkVault does not invent a seed
+  for OmniVoice and does not send prose style as a model instruction; VoxCPM2 retains its deterministic
+  continuity extension. This provider policy is separate from speech-plan/cache identity.
+- Scheduler priority, sequential local admission, cooperative HTTP cancellation, bounded retry and
+  generation-local LRU remain the only client orchestration layer. Do not add a second hidden queue.

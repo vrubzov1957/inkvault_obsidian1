@@ -177,6 +177,7 @@ struct PlayingChild {
     child: Child,
     request: SpeakRequest,
     started_at: Instant,
+    deadline: Instant,
     /// Keeps the private prepared file alive until the platform player has finished.
     _prepared_audio: Option<tts_host::PreparedAudio>,
 }
@@ -226,6 +227,7 @@ struct PreparedSpeech {
     request: SpeakRequest,
     payload: Result<PreparedPayload, String>,
     prepared_at: Instant,
+    audio_seconds: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -247,6 +249,7 @@ struct WorkerState {
     generation: Option<u64>,
     next_segment: Option<usize>,
     paused: bool,
+    pause_started: Option<Instant>,
     waiting: VecDeque<QueuedSynthesis>,
     synthesis: Vec<PendingSynthesis>,
     prepared: BTreeMap<usize, PreparedSpeech>,
@@ -363,6 +366,7 @@ fn materialize_cached_request(
             request: request.clone(),
             payload: Ok(PreparedPayload::Audio(audio)),
             prepared_at: Instant::now(),
+            audio_seconds: metrics.audio_seconds,
         },
     );
     Some(metrics)
@@ -912,6 +916,20 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
     let Some(active) = state.playing.as_mut() else {
         return false;
     };
+    if Instant::now() >= active.deadline {
+        let request = active.request.clone();
+        let _ = active.child.kill();
+        let _ = active.child.wait();
+        state.playing = None;
+        state.last_boundary = None;
+        send_finished(
+            tx,
+            &request,
+            Err("audio player exceeded the bounded playback deadline".into()),
+        );
+        clear_transient_after_error(state, tx);
+        return true;
+    }
     match active.child.try_wait() {
         Ok(Some(status)) => {
             let request = active.request.clone();
@@ -1059,6 +1077,7 @@ fn poll_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
                         request: active.request,
                         payload: Ok(rendered.payload),
                         prepared_at: Instant::now(),
+                        audio_seconds: metrics.audio_seconds,
                     },
                 );
             }
@@ -1117,6 +1136,7 @@ fn poll_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
                         request: active.request,
                         payload: Err(error.to_string()),
                         prepared_at: Instant::now(),
+                        audio_seconds: None,
                     },
                 );
             }
@@ -1210,6 +1230,7 @@ fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> boo
                                     "could not start system TTS synthesis worker: {error}"
                                 )),
                                 prepared_at: Instant::now(),
+                                audio_seconds: None,
                             },
                         );
                     }
@@ -1269,6 +1290,7 @@ fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> boo
                                     "could not start TTS synthesis worker: {error}"
                                 )),
                                 prepared_at: Instant::now(),
+                                audio_seconds: None,
                             },
                         );
                     }
@@ -1302,6 +1324,7 @@ fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
         return false;
     };
     let prepared_age = prepared.prepared_at.elapsed();
+    let audio_seconds = prepared.audio_seconds;
     let request = prepared.request;
     let backend_name = request.backend.display_name().to_owned();
     let boundary = state.last_boundary.filter(|boundary| {
@@ -1343,6 +1366,13 @@ fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
                 child,
                 request,
                 started_at: Instant::now(),
+                // WAV/PCM gives us an exact duration. Compressed providers (notably Edge MP3)
+                // may not, but they still need a liveness boundary: one stuck platform player
+                // must not pin the whole sequential playback pipeline for 20–30 minutes.
+                deadline: Instant::now()
+                    + Duration::from_secs_f64(audio_seconds.map_or(300.0, |seconds| {
+                        (seconds * 2.0 + 30.0).clamp(120.0, 7_200.0)
+                    })),
                 _prepared_audio: prepared_audio,
             });
         }
@@ -1357,6 +1387,7 @@ fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool 
 
 fn pause_worker(state: &mut WorkerState) {
     state.paused = true;
+    state.pause_started.get_or_insert_with(Instant::now);
     if let Some(active) = state.playing.as_ref() {
         #[cfg(target_os = "windows")]
         if active._prepared_audio.is_some() {
@@ -1371,6 +1402,11 @@ fn pause_worker(state: &mut WorkerState) {
 
 fn resume_worker(state: &mut WorkerState) {
     state.paused = false;
+    if let Some(paused_at) = state.pause_started.take()
+        && let Some(active) = state.playing.as_mut()
+    {
+        active.deadline += paused_at.elapsed();
+    }
     if let Some(active) = state.playing.as_ref() {
         #[cfg(target_os = "windows")]
         if active._prepared_audio.is_some() {
@@ -1424,6 +1460,7 @@ fn reset_worker(state: &mut WorkerState) {
     state.generation = None;
     state.next_segment = None;
     state.paused = false;
+    state.pause_started = None;
     state.waiting.clear();
     for pending in state.synthesis.drain(..) {
         pending.cancellation.cancel();
@@ -2192,6 +2229,7 @@ mod tests {
                 request: request(7, 1),
                 payload: Ok(PreparedPayload::System),
                 prepared_at: Instant::now(),
+                audio_seconds: None,
             },
         );
         let (event_tx, _event_rx) = mpsc::sync_channel(16);

@@ -21369,6 +21369,25 @@ impl WorkspaceWindow {
             self.read_aloud.status,
             PlaybackStatus::Idle | PlaybackStatus::Finished
         );
+        let preparing = self.read_aloud.status == PlaybackStatus::Preparing;
+        if preparing {
+            // The loading glyph is time-derived; request another frame while synthesis is pending
+            // so it remains visibly animated even when no worker event arrives for several seconds.
+            window.request_animation_frame();
+        }
+        let spinner = ["◐", "◓", "◑", "◒"];
+        let spinner_index = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                (elapsed.as_millis() / 140) as usize % spinner.len()
+            });
+        let start_label = if preparing {
+            format!("{} Loading", spinner[spinner_index])
+        } else if active {
+            "Running".into()
+        } else {
+            "Start".into()
+        };
         let has_current = active && self.read_aloud.current().is_some();
         let status = self.read_aloud_status_label();
         let preview = self
@@ -21419,6 +21438,32 @@ impl WorkspaceWindow {
             format!("Render file ({render_jobs})")
         };
         let render_queue_lines = self.read_aloud_render_queue_lines();
+        let start_action = div()
+            .id("read-aloud-launch-start")
+            .h(rems(28.0 / 16.0))
+            .px_2()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if active {
+                ACCENT.with_alpha(0.20)
+            } else {
+                BG_TAB.rgba()
+            })
+            .text_size(ui_text_px(&self.app.settings, 10.5))
+            .text_color(if active { LINK } else { TEXT_CHROME })
+            .child(start_label);
+        let start_action = if active {
+            // Active playback/preparation owns this control. Keeping it non-clickable prevents a
+            // second session from being queued while the first request is still in flight.
+            start_action
+        } else {
+            start_action
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .on_click(cx.listener(|this, _, _, cx| this.start_read_aloud_from_ui(cx)))
+        };
         let spoken_doc_mismatch = self
             .read_aloud
             .plan
@@ -21581,9 +21626,7 @@ impl WorkspaceWindow {
                                     )
                                     .child(div().flex_none().text_color(TEXT_MUTED).child("⌄")),
                             )
-                            .child(action("read-aloud-launch-start", "Start").on_click(
-                                cx.listener(|this, _, _, cx| this.start_read_aloud_from_ui(cx)),
-                            ))
+                            .child(start_action)
                             .when(active, |row| {
                                 row.child(action("read-aloud-launch-stop", "Stop").on_click(
                                     cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),

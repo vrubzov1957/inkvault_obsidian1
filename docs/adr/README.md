@@ -39,3 +39,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0033: Iteration 42 Read Aloud instruction and VoxCPM continuity](0033-iteration-42-read-aloud-instruction-and-voxcpm-continuity.md)
 - [ADR-0034: Iteration 43 priority-aware Read Aloud recovery and bounded session buffer](0034-iteration-43-read-aloud-priority-retry-and-session-buffer.md)
 - [ADR-0035: Iteration 44 provider-aware Read Aloud admission and edit continuity](0035-iteration-44-provider-aware-read-aloud-and-edit-continuity.md)
+- [ADR-0036: Iteration 45 TTS input, liveness and reviewed OmniVoice ownership](0036-iteration-45-tts-input-liveness-and-reviewed-omnivoice.md)

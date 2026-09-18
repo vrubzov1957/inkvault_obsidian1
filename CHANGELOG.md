@@ -18,6 +18,13 @@
   `OMNIVOICE_ALLOW_CLIENT_SEED=1` restoring client precedence for A/B work. The synthetic anchor is
   still sent for VoxCPM2, whose loopback seed defaults to random.
 - Added ADR-0036 and handbook §35.24 for the OmniVoice admission, instruction and anchor rules.
+- Moved final TTS text cleanup into the shared speech projection: Markdown markers stay silent,
+  colon/semicolon become phrase boundaries and letter/digit-ended spoken units receive a period.
+- Made `Preparing` visibly busy with an animated spinner and a highlighted, non-clickable Start
+  control, preventing duplicate session starts while the provider is working.
+- Added a pause-aware deadline for external audio players: duration-derived for inspectable audio
+  and five minutes for compressed/unknown-duration providers such as Edge. A wedged player becomes an
+  explicit recoverable error instead of holding Read Aloud indefinitely.
 
 ## Iteration 44 — provider-aware local TTS and edit continuity — 2026-09-16
 

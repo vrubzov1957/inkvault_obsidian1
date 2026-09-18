@@ -124,9 +124,8 @@ function environmentString(env, name) {
 
 function run() {
     const env = $.NSProcessInfo.processInfo.environment;
-    const rawWord = env.objectForKey('INKVAULT_SPELLCHECK_WORD');
-    const word = rawWord ? ObjC.unwrap(rawWord) : null;
-    if (word) {
+    const word = environmentString(env, 'INKVAULT_SPELLCHECK_WORD');
+    if (word !== null) {
         return JSON.stringify({ suggestions: suggestionsForWord($.NSSpellChecker.sharedSpellChecker, word) });
     }
     const path = environmentString(env, 'INKVAULT_SPELLCHECK_PATH');
