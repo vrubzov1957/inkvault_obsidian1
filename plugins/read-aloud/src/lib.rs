@@ -1,11 +1,21 @@
 use inkvault_plugin_sdk::tts::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// Local GPU synthesis can legitimately take many minutes on Pascal-era cards. The host still
-// applies a 5 s connect timeout and cooperative Stop/seek cancellation, so this wall clock limit
-// protects against a truly wedged request without turning a slow-but-healthy render into repeated
-// work every three minutes.
-const LOCAL_TTS_TIMEOUT_MS: u32 = 30 * 60 * 1_000;
+// Wall-clock ceiling for one local OpenAI-compatible request.
+//
+// Iteration 44 raised this to 30 minutes to avoid "repeated work" on slow Pascal-era cards. The
+// field trace falsified that trade: a *stalled* request is indistinguishable from a slow one from
+// the client side, so the long ceiling did not buy patience, it bought a 30-minute frozen queue.
+// Playback stopped mid-chunk, no further request was issued, and the session only recovered when
+// curl finally gave up - which is why the freeze looked like it healed by itself 20-30 minutes
+// later.
+//
+// Repeating work is no longer the cost it was assumed to be. The server keys its persistent
+// raw-waveform cache on the full render identity and single-flights identical in-flight renders, so
+// a timeout-driven retry either returns the cached audio immediately or joins the render that is
+// already running. A bounded ceiling therefore converts a stall into a fast, cheap recovery instead
+// of a long silence. 180 s matches the WebSocket ceiling so both transports share one budget.
+const LOCAL_TTS_TIMEOUT_MS: u32 = 180_000;
 
 pub struct Providers;
 const EDGE_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
@@ -1027,9 +1037,11 @@ mod tests {
     }
 
     #[test]
-    fn local_openai_prepare_allows_slow_thirty_minute_generation() {
-        // Both local engines are equally slow on legacy GPUs, so the wall-clock ceiling and the
-        // local extension set must not depend on which of them is selected.
+    fn local_openai_prepare_keeps_one_bounded_budget_for_both_engines() {
+        // Both local engines are equally slow on legacy GPUs, so the wall-clock budget and the
+        // local extension set must not depend on which of them is selected. The budget itself is
+        // deliberately bounded: a stalled local request and a slow one look identical client-side,
+        // so a long ceiling only hides the stall (ADR-0037).
         for model in ["voxcpm2", "omnivoice"] {
             let input = SynthesisInput {
                 text: "Первая строка  \nВторая строка\n\nТретий абзац".into(),
@@ -1045,7 +1057,7 @@ mod tests {
                 panic!("local OpenAI-compatible provider must use HTTP");
             };
             assert_eq!(plan.timeout_ms, LOCAL_TTS_TIMEOUT_MS);
-            assert_eq!(plan.timeout_ms, 30 * 60 * 1_000);
+            assert_eq!(plan.timeout_ms, 180_000);
             let body = String::from_utf8(plan.body).expect("JSON body");
             assert!(body.contains("\"language\":\"ru\""));
             // Only VoxCPM2 needs a client anchor: its loopback seed is random by default, while

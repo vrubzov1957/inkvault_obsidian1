@@ -6252,6 +6252,37 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Stop the active render-to-file job.
+    ///
+    /// The recorder owns cancellation because only it can invalidate the running worker's
+    /// generation *and* close the in-flight provider request. Resetting only the visible
+    /// [`RecordingState`] would leave the render running and still let it write a file into
+    /// Downloads, which is what made the old cancel gesture a no-op.
+    fn cancel_read_aloud_render(&mut self, cx: &mut Context<Self>) {
+        let Some(generation) = self.read_aloud_recorder.cancel() else {
+            self.show_notice("No TTS render is running");
+            cx.notify();
+            return;
+        };
+        self.read_aloud_recording.cancel_at(generation);
+        self.read_aloud_recording_name = None;
+        self.show_notice("TTS render cancelled");
+        // Cancelling the active job must not stall the lane behind it.
+        self.start_next_read_aloud_render();
+        cx.notify();
+    }
+
+    fn clear_read_aloud_render_queue(&mut self, cx: &mut Context<Self>) {
+        let cleared = self.read_aloud_render_queue.len();
+        self.read_aloud_render_queue.clear();
+        if cleared == 0 {
+            self.show_notice("TTS render queue is empty");
+        } else {
+            self.show_notice(format!("Cleared {cleared} queued TTS render(s)"));
+        }
+        cx.notify();
+    }
+
     fn seek_read_aloud_to(&mut self, segment_index: usize, cx: &mut Context<Self>) {
         if segment_index == self.read_aloud.index
             && matches!(
@@ -21438,6 +21469,37 @@ impl WorkspaceWindow {
             format!("Render file ({render_jobs})")
         };
         let render_queue_lines = self.read_aloud_render_queue_lines();
+        // Render-to-file is a long, GPU-backed lane that used to be visible only through a hover
+        // tooltip: no way to see what was pending, and no way to stop what was running.
+        let render_active = self.read_aloud_recording.status == RecordingStatus::Rendering;
+        let render_queued = self.read_aloud_render_queue.len();
+        let render_status = self.read_aloud_recording_debug_line();
+        let render_active_name = self
+            .read_aloud_recording_name
+            .as_ref()
+            .map(|name| middle_ellipsis(name, 42));
+        let render_queue_detail: Vec<SharedString> = {
+            const RENDER_QUEUE_DETAIL_LIMIT: usize = 6;
+            let mut lines: Vec<SharedString> = self
+                .read_aloud_render_queue
+                .iter()
+                .take(RENDER_QUEUE_DETAIL_LIMIT)
+                .map(|job| {
+                    SharedString::from(format!(
+                        "Queued: {}  0/{}",
+                        middle_ellipsis(&job.file_name, 42),
+                        job.total
+                    ))
+                })
+                .collect();
+            if self.read_aloud_render_queue.len() > RENDER_QUEUE_DETAIL_LIMIT {
+                lines.push(SharedString::from(format!(
+                    "+{} more",
+                    self.read_aloud_render_queue.len() - RENDER_QUEUE_DETAIL_LIMIT
+                )));
+            }
+            lines
+        };
         let start_action = div()
             .id("read-aloud-launch-start")
             .h(rems(28.0 / 16.0))
@@ -21446,12 +21508,10 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
-            .bg(if active {
-                ACCENT.with_alpha(0.20)
-            } else {
-                BG_TAB.rgba()
-            })
             .text_size(ui_text_px(&self.app.settings, 10.5))
+            // The active state is carried by the label colour alone. An accent-tinted fill behind
+            // the blue "Running" label read as a red error background rather than a status, so the
+            // control keeps the panel surface and only the text changes.
             .text_color(if active { LINK } else { TEXT_CHROME })
             .child(start_label);
         let start_action = if active {
@@ -21713,6 +21773,87 @@ impl WorkspaceWindow {
                                 ),
                             ),
                     )
+                    .when(render_active || render_queued > 0, |panel| {
+                        panel.child(
+                            div()
+                                .w_full()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(BORDER)
+                                .px_2()
+                                .py_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(ui_text_px(&self.app.settings, 10.0))
+                                                .text_color(if render_active { LINK } else { TEXT_MUTED })
+                                                .child(if render_active {
+                                                    "Rendering to file"
+                                                } else {
+                                                    "Render queue"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(rems(0.0 / 16.0))
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(ui_text_px(&self.app.settings, 10.0))
+                                                .text_color(TEXT_MUTED)
+                                                .child(render_status.clone()),
+                                        )
+                                        .when(render_active, |row| {
+                                            row.child(
+                                                action("read-aloud-render-cancel", "Cancel render")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cancel_read_aloud_render(cx)
+                                                    })),
+                                            )
+                                        })
+                                        .when(render_queued > 0, |row| {
+                                            row.child(
+                                                action(
+                                                    "read-aloud-render-clear",
+                                                    "Clear queue",
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.clear_read_aloud_render_queue(cx)
+                                                })),
+                                            )
+                                        }),
+                                )
+                                .when_some(render_active_name, |column, name| {
+                                    column.child(
+                                        div()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(ui_text_px(&self.app.settings, 9.5))
+                                            .text_color(TEXT_MUTED)
+                                            .child(format!("Active: {name}")),
+                                    )
+                                })
+                                .children(render_queue_detail.iter().cloned().map(|line| {
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(ui_text_px(&self.app.settings, 9.5))
+                                        .text_color(TEXT_MUTED)
+                                        .child(line)
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .w_full()

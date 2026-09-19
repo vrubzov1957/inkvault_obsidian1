@@ -4624,3 +4624,33 @@ ADR-0036 extends the existing Read Aloud ownership rules without changing the pr
   continuity extension. This provider policy is separate from speech-plan/cache identity.
 - Scheduler priority, sequential local admission, cooperative HTTP cancellation, bounded retry and
   generation-local LRU remain the only client orchestration layer. Do not add a second hidden queue.
+
+## 35.25. Iteration 46 TTS transport liveness and render control amendment
+
+ADR-0037 supersedes the wall-clock part of ADR-0035 and adds render-to-file control ownership.
+
+- A producer that publishes into a UI-owned mailbox MUST NOT block. The Read Aloud worker and the
+  render recorder therefore use unbounded event channels; the bounded prefetch window and
+  `MAX_SYNTHESIS_IN_FLIGHT` remain the only backpressure. Do not reintroduce `sync_channel` +
+  blocking `send` on an event path whose consumer is the frame loop, and do not use a blocking
+  `send` for Pause/Stop/seek control messages, which run on the UI thread.
+- Cancelling render-to-file is a recorder operation. It MUST advance the shared generation (so the
+  worker stops before it writes the file) and cancel the active transport token. The UI adopts the
+  recorder's generation; it MUST NOT invent a local generation, or a late `Canceled` from the
+  unwinding worker becomes indistinguishable from the next render.
+- Host-owned retry backoff MUST re-check its cancellation token in bounded slices. Sleeping a
+  server-directed `Retry-After` whole would keep a superseded request alive past the gesture that
+  replaced it.
+- The bundled local OpenAI-compatible provider requests a 180-second per-request ceiling, equal to
+  the WebSocket ceiling. The host runtime keeps a 30-minute policy ceiling for guests that need it;
+  the bundled guest does not, because a stalled request and a slow request are indistinguishable
+  client-side and the server's render-identity cache plus single-flight makes a timeout-driven retry
+  cheap. Do not raise the bundled value without a measured trace showing a healthy chunk exceeding
+  it.
+- Transport telemetry MUST report the client-observed wall time together with the server's
+  `X-TTS-Queue-Wait-Ms`, `X-TTS-Generation-Ms` and `X-TTS-Encode-Ms`. A slow chunk is attributed to
+  a phase before any timeout or retry count is changed.
+- Render-to-file exposes the running job, a Cancel action, a Clear-queue action and the queued jobs
+  in the launch panel. A cancel that only resets visible state is a defect, not a feature.
+- The running Start control is marked by label colour alone; an accent fill behind the link-coloured
+  label reads as an error state and MUST NOT be reintroduced.

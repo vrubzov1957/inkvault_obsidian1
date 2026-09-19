@@ -10,9 +10,9 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -31,9 +31,6 @@ const READ_ALOUD_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const SYNTHESIS_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const IDLE_WORKER_WAIT: Duration = Duration::from_millis(20);
-const WORKER_QUEUE_CAPACITY: usize = 16;
-const WORKER_RESULT_CAPACITY: usize = 64;
-const RECORD_RESULT_CAPACITY: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackStatus {
@@ -304,7 +301,7 @@ fn cache_prepared_audio(
     request: &SpeakRequest,
     audio: &tts_host::PreparedAudio,
     metrics: SynthesisMetrics,
-    tx: &SyncSender<SpeakEvent>,
+    tx: &Sender<SpeakEvent>,
 ) {
     let bytes = audio.byte_len();
     if bytes == 0 || bytes > READ_ALOUD_CACHE_MAX_BYTES {
@@ -372,15 +369,24 @@ fn materialize_cached_request(
     Some(metrics)
 }
 
+/// Playback scheduler mailbox.
+///
+/// Both directions are deliberately unbounded. A bounded `sync_channel` makes `send` block, and the
+/// worker publishes several events per segment. Because the consumer is the GPUI `tick` loop, a
+/// single stalled or throttled frame (occluded window, App Nap, a slow tick) used to fill the
+/// buffer and wedge the worker thread *inside* `send_event`: playback froze mid-chunk, no further
+/// provider request was ever launched, the finished player process was never reaped, and the
+/// session silently resumed minutes later when frames started again. Producer-side backpressure
+/// belongs to the explicit prefetch window (`READ_ALOUD_*_PREFETCH_AHEAD`), not to the event pipe.
 pub struct ReadAloudWorker {
-    requests: SyncSender<WorkerRequest>,
+    requests: Sender<WorkerRequest>,
     pub results: Receiver<SpeakEvent>,
 }
 
 impl ReadAloudWorker {
     pub fn spawn() -> Self {
-        let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
-        let (result_tx, result_rx) = mpsc::sync_channel(WORKER_RESULT_CAPACITY);
+        let (tx, rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
         thread::Builder::new()
             .name("inkvault-read-aloud".into())
             .spawn(move || worker(rx, result_tx))
@@ -391,16 +397,12 @@ impl ReadAloudWorker {
         }
     }
 
+    /// Queue one segment. `false` only means the scheduler thread is gone.
     pub fn speak(&self, request: SpeakRequest) -> bool {
-        self.requests
-            .try_send(WorkerRequest::Queue(Box::new(request)))
-            .is_ok()
+        self.requests.send(WorkerRequest::Queue(Box::new(request))).is_ok()
     }
 
     pub fn pause(&self) {
-        // Control messages must not be dropped behind a temporarily full prefetch mailbox. The
-        // worker never performs provider I/O inline, so draining one slot is bounded to cheap
-        // scheduler bookkeeping rather than a network/GPU render.
         let _ = self.requests.send(WorkerRequest::Pause);
     }
 
@@ -704,7 +706,7 @@ impl ReadAloudState {
     }
 }
 
-fn worker(rx: Receiver<WorkerRequest>, tx: SyncSender<SpeakEvent>) {
+fn worker(rx: Receiver<WorkerRequest>, tx: Sender<SpeakEvent>) {
     let mut state = WorkerState::default();
 
     loop {
@@ -750,7 +752,7 @@ fn worker_wait_timeout(state: &WorkerState) -> Duration {
 fn handle_worker_request(
     state: &mut WorkerState,
     request: WorkerRequest,
-    tx: &SyncSender<SpeakEvent>,
+    tx: &Sender<SpeakEvent>,
 ) {
     match request {
         WorkerRequest::Queue(request) => match accept_request(state, (*request).clone()) {
@@ -775,7 +777,7 @@ fn skip_worker_to(
     state: &mut WorkerState,
     generation: u64,
     segment_index: usize,
-    tx: &SyncSender<SpeakEvent>,
+    tx: &Sender<SpeakEvent>,
 ) {
     if state.generation != Some(generation) {
         return;
@@ -906,7 +908,7 @@ fn request_is_known(state: &WorkerState, segment_index: usize) -> bool {
         || state.prepared.contains_key(&segment_index)
 }
 
-fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
+fn poll_playback(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
     // Pausing owns the logical chunk boundary as well as the player process. Even if a platform
     // player races to terminal state at the same moment as Pause, do not publish `Finished` or
     // advance `next_segment` until Resume makes progress legal again.
@@ -1000,7 +1002,7 @@ fn poll_playback(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
     }
 }
 
-fn preempt_future_synthesis(state: &mut WorkerState, expected: usize, tx: &SyncSender<SpeakEvent>) {
+fn preempt_future_synthesis(state: &mut WorkerState, expected: usize, tx: &Sender<SpeakEvent>) {
     let mut retained = Vec::with_capacity(state.synthesis.len());
     let mut requeue = Vec::new();
     for pending in state.synthesis.drain(..) {
@@ -1025,7 +1027,7 @@ fn preempt_future_synthesis(state: &mut WorkerState, expected: usize, tx: &SyncS
     }
 }
 
-fn poll_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
+fn poll_synthesis(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
     let mut progressed = false;
     let mut index = 0usize;
     while index < state.synthesis.len() {
@@ -1167,7 +1169,7 @@ fn take_next_synthesis(state: &mut WorkerState) -> Option<QueuedSynthesis> {
     state.waiting.remove(position)
 }
 
-fn launch_synthesis(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
+fn launch_synthesis(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
     // Pause freezes admission as well as playback. An already-running HTTP render may finish and
     // become reusable prepared audio, but no speculative next render starts while the user is
     // deciding how to handle an edited document (or has manually paused playback).
@@ -1313,7 +1315,7 @@ fn request_concurrency_limit(request: &SpeakRequest) -> usize {
     }
 }
 
-fn start_prepared(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) -> bool {
+fn start_prepared(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
     if state.paused || state.playing.is_some() {
         return false;
     }
@@ -1419,11 +1421,11 @@ fn resume_worker(state: &mut WorkerState) {
     }
 }
 
-fn send_finished(tx: &SyncSender<SpeakEvent>, request: &SpeakRequest, outcome: Result<(), String>) {
+fn send_finished(tx: &Sender<SpeakEvent>, request: &SpeakRequest, outcome: Result<(), String>) {
     send_event(tx, request, SpeakEventKind::Finished(outcome));
 }
 
-fn send_event(tx: &SyncSender<SpeakEvent>, request: &SpeakRequest, kind: SpeakEventKind) {
+fn send_event(tx: &Sender<SpeakEvent>, request: &SpeakRequest, kind: SpeakEventKind) {
     let _ = tx.send(SpeakEvent {
         generation: request.generation,
         document_id: request.document_id,
@@ -1433,7 +1435,7 @@ fn send_event(tx: &SyncSender<SpeakEvent>, request: &SpeakRequest, kind: SpeakEv
     });
 }
 
-fn clear_transient_after_error(state: &mut WorkerState, tx: &SyncSender<SpeakEvent>) {
+fn clear_transient_after_error(state: &mut WorkerState, tx: &Sender<SpeakEvent>) {
     state.next_segment = None;
     for queued in state.waiting.drain(..) {
         send_event(tx, &queued.request, SpeakEventKind::Cleared);
@@ -1561,18 +1563,25 @@ pub struct RecordingEvent {
     pub kind: RecordingEventKind,
 }
 
+/// Render-to-file lane. One job is active at a time; the UI owns the pending queue.
+///
+/// The event channel is unbounded for the same reason as [`ReadAloudWorker`]: a bounded
+/// `sync_channel` turns a slow `tick` into a permanently wedged render worker, which is what
+/// "rendering silently stopped asking the server for more chunks" looked like from the outside.
 pub struct ReadAloudRecorder {
     generation: Arc<AtomicU64>,
-    results_tx: SyncSender<RecordingEvent>,
+    active_cancellation: Arc<Mutex<Option<tts_host::TtsCancellation>>>,
+    results_tx: Sender<RecordingEvent>,
     pub results: Receiver<RecordingEvent>,
 }
 
 impl ReadAloudRecorder {
     #[must_use]
     pub fn spawn() -> Self {
-        let (results_tx, results) = mpsc::sync_channel(RECORD_RESULT_CAPACITY);
+        let (results_tx, results) = mpsc::channel();
         Self {
             generation: Arc::new(AtomicU64::new(0)),
+            active_cancellation: Arc::new(Mutex::new(None)),
             results_tx,
             results,
         }
@@ -1582,19 +1591,58 @@ impl ReadAloudRecorder {
         if request.segments.is_empty() {
             return Err("there is no readable text to record".into());
         }
+        let generation = self.advance_generation();
+        let cancellation = tts_host::TtsCancellation::default();
+        *self.active_cancellation.lock().unwrap() = Some(cancellation.clone());
+        let generation_guard = self.generation.clone();
+        let tx = self.results_tx.clone();
+        let active_cancellation = self.active_cancellation.clone();
+        thread::Builder::new()
+            .name("inkvault-tts-recording".into())
+            .spawn(move || {
+                record_worker(
+                    generation,
+                    generation_guard,
+                    request,
+                    tx,
+                    cancellation,
+                    active_cancellation,
+                )
+            })
+            .map_err(|error| format!("could not start TTS recording worker: {error}"))?;
+        Ok(generation)
+    }
+
+    /// Stop the active render and return the generation that supersedes it.
+    ///
+    /// Cancellation is two-layered on purpose. Bumping the shared generation makes the worker
+    /// abandon the job at its next boundary and suppresses the file it would otherwise still write
+    /// into Downloads, while the token closes the in-flight curl/WebSocket immediately. Without the
+    /// token a cancel during a slow render could not take effect until the provider answered.
+    pub fn cancel(&self) -> Option<u64> {
+        let active = self.active_cancellation.lock().unwrap().take();
+        if active.is_none() {
+            return None;
+        }
+        let generation = self.advance_generation();
+        if let Some(cancellation) = active {
+            cancellation.cancel();
+        }
+        Some(generation)
+    }
+
+    /// Bump the shared generation so any running worker observes a mismatch at its next boundary.
+    fn advance_generation(&self) -> u64 {
         let generation = self
             .generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1)
             .max(1);
         self.generation.store(generation, Ordering::Release);
-        let generation_guard = self.generation.clone();
-        let tx = self.results_tx.clone();
-        thread::Builder::new()
-            .name("inkvault-tts-recording".into())
-            .spawn(move || record_worker(generation, generation_guard, request, tx))
-            .map_err(|error| format!("could not start TTS recording worker: {error}"))?;
-        Ok(generation)
+        if let Some(previous) = self.active_cancellation.lock().unwrap().take() {
+            previous.cancel();
+        }
+        generation
     }
 }
 
@@ -1602,7 +1650,9 @@ fn record_worker(
     generation: u64,
     generation_guard: Arc<AtomicU64>,
     request: RecordingRequest,
-    tx: SyncSender<RecordingEvent>,
+    tx: Sender<RecordingEvent>,
+    cancellation: tts_host::TtsCancellation,
+    active_cancellation: Arc<Mutex<Option<tts_host::TtsCancellation>>>,
 ) {
     let total = request.segments.len();
     let output_stem = request.output_stem.clone();
@@ -1621,16 +1671,26 @@ fn record_worker(
             return;
         }
         let characters = text.chars().count();
-        let rendered = tts_host::synthesize_with_retry(
+        let rendered = tts_host::synthesize_with_retry_cancellable(
             &request.backend,
             text,
             request.voice.clone(),
             request.model.clone(),
             request.speed,
             request.style.clone(),
+            &cancellation,
         );
         let rendered = match rendered {
             Ok(rendered) => rendered,
+            // A user cancel reaches the transport as a cancellation, not as a provider fault. Report
+            // it as `Canceled` so the UI never shows "render failed" for a deliberate Stop.
+            Err(error) if error.is_cancelled() => {
+                let _ = tx.send(RecordingEvent {
+                    generation,
+                    kind: RecordingEventKind::Canceled,
+                });
+                return;
+            }
             Err(error) => {
                 let _ = tx.send(RecordingEvent {
                     generation,
@@ -1684,6 +1744,12 @@ fn record_worker(
         });
         return;
     }
+    // The render is over, so the slot must not keep a live-looking token: `cancel()` uses the slot
+    // to decide whether anything is actually running, and a stale handle would let an idle UI
+    // "cancel" nothing and still advance the generation.
+    if let Ok(mut active) = active_cancellation.lock() {
+        active.take();
+    }
     match assembler.finish_to_downloads_named(&output_stem, &provider_suffix) {
         Ok(path) => {
             let _ = tx.send(RecordingEvent {
@@ -1735,11 +1801,14 @@ impl RecordingState {
         self.error = None;
     }
 
-    pub fn cancel(&mut self) {
-        // Invalidate progress that may arrive after the UI-side cancel gesture while a bounded
-        // provider request is still returning. A later recording start installs the recorder's
-        // fresh generation explicitly through `begin`.
-        self.generation = self.generation.wrapping_add(1).max(1);
+    /// Adopt a superseding generation and drop the visible progress of the cancelled render.
+    ///
+    /// The generation is supplied by [`ReadAloudRecorder::cancel`] rather than derived here, so the
+    /// UI and the recorder always agree on which job is current. Inventing a local value would make
+    /// a late `Canceled` event from the still-unwinding worker look like it belonged to the next
+    /// render.
+    pub fn cancel_at(&mut self, generation: u64) {
+        self.generation = generation;
         self.status = RecordingStatus::Idle;
         self.rendered = 0;
         self.total = 0;
@@ -1783,7 +1852,7 @@ impl RecordingState {
                 self.total = *total;
                 self.error = Some(error.clone());
             }
-            RecordingEventKind::Canceled => self.cancel(),
+            RecordingEventKind::Canceled => self.cancel_at(event.generation),
         }
         true
     }

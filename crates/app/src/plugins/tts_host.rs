@@ -36,6 +36,8 @@ const TTS_RETRY_BASE_DELAY_MS: u64 = 250;
 const TTS_RETRY_MAX_DELAY_MS: u64 = 2_000;
 const TTS_RETRY_AFTER_MAX_MS: u64 = 120_000;
 const HTTP_CANCEL_POLL_MS: u64 = 20;
+/// Granularity at which an exponential-backoff wait re-checks its cancellation token.
+const RETRY_BACKOFF_SLICE: Duration = Duration::from_millis(50);
 const STALE_AUDIO_TEMP_MAX_AGE: Duration = Duration::from_secs(48 * 60 * 60);
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const CREDENTIAL_SERVICE: &str = "dev.inkvault.tts";
@@ -168,24 +170,32 @@ pub struct TtsRetryResult {
 /// sleep or gain another transport capability. Policy/credential failures are fail-fast; network
 /// failures and HTTP responses that match OpenAI's retry convention (408/409/429/5xx unless
 /// `x-should-retry` overrides it) are eligible for retry and may supply a bounded Retry-After.
-pub fn synthesize_with_retry(
+///
+/// This is the only synthesis entry point. The non-cancellable wrapper that used to live here was
+/// removed: every caller either owns a cancellation token (playback, render-to-file) or can supply
+/// a fresh one, and a retry path that cannot be interrupted is exactly what turns a stalled
+/// provider into a frozen queue.
+pub fn synthesize_with_retry_cancellable(
     backend: &PluginTtsBackend,
     text: String,
     voice: String,
     model: String,
     speed: f32,
     style: String,
+    cancellation: &TtsCancellation,
 ) -> Result<TtsRetryResult, TtsHostError> {
     let started = Instant::now();
     let mut attempt = 1u8;
     loop {
-        match synthesize(
+        cancellation.check()?;
+        match synthesize_cancellable(
             backend,
             text.clone(),
             voice.clone(),
             model.clone(),
             speed,
             style.clone(),
+            cancellation,
         ) {
             Ok(output) => {
                 return Ok(TtsRetryResult {
@@ -206,11 +216,27 @@ pub fn synthesize_with_retry(
                         error,
                     );
                 }
-                thread::sleep(delay);
+                // A server-directed `Retry-After` can legitimately be tens of seconds. Sleeping it
+                // in one uninterruptible call would keep a superseded request alive well past the
+                // gesture that replaced it, so the wait is sliced and re-checks the token.
+                sleep_cancellable(delay, cancellation)?;
                 attempt += 1;
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Sleep in bounded slices so Stop/seek/supersede is honored during exponential backoff.
+fn sleep_cancellable(delay: Duration, cancellation: &TtsCancellation) -> Result<(), TtsHostError> {
+    let deadline = Instant::now() + delay;
+    loop {
+        cancellation.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(RETRY_BACKOFF_SLICE));
     }
 }
 
@@ -230,25 +256,10 @@ pub(super) fn retry_delay_for_error(error: &TtsHostError, failed_attempt: u8) ->
         .unwrap_or_else(|| retry_delay(failed_attempt))
 }
 
-pub fn synthesize(
-    backend: &PluginTtsBackend,
-    text: String,
-    voice: String,
-    model: String,
-    speed: f32,
-    style: String,
-) -> Result<TtsSynthesisOutput, TtsHostError> {
-    synthesize_cancellable(
-        backend,
-        text,
-        voice,
-        model,
-        speed,
-        style,
-        &TtsCancellation::default(),
-    )
-}
-
+/// Single-attempt synthesis. Callers that need the host-owned backoff use
+/// [`synthesize_with_retry_cancellable`]; callers that own their own scheduler (Read Aloud) call
+/// this directly and keep retry accounting on the worker so the audible chunk can be promoted
+/// ahead of speculative lookahead.
 pub fn synthesize_cancellable(
     backend: &PluginTtsBackend,
     text: String,
@@ -487,6 +498,7 @@ fn execute_http(
             plan.method
         )));
     }
+    let started = Instant::now();
     let mut headers = plan.headers;
     for header in &headers {
         validate_header(&header.name, &header.value)?;
@@ -657,11 +669,36 @@ fn execute_http(
         .map_err(|_| TtsHostError::Network("curl returned an invalid HTTP status".into()))?;
     let body = read_bounded(&response_body, plan.max_response_bytes as usize)?;
     let headers = parse_response_headers(&response_headers)?;
+    if render_telemetry::enabled() {
+        // Phase attribution for a slow chunk: `wall_ms` is what the client paid, while the
+        // server-reported queue/generation/encode split tells us whether the time was spent waiting
+        // in the provider's FIFO, inside the model, or in the transport. Without this a stalled
+        // request is indistinguishable from a slow-but-healthy render.
+        eprintln!(
+            "[tts-telemetry] transport-http status={} wall_ms={} bytes={} server_queue_ms={} server_generation_ms={} server_encode_ms={} cache={} coalesced={} request_id={}",
+            status,
+            started.elapsed().as_secs_f64() * 1_000.0,
+            body.len(),
+            header_value(&headers, "x-tts-queue-wait-ms").unwrap_or("-"),
+            header_value(&headers, "x-tts-generation-ms").unwrap_or("-"),
+            header_value(&headers, "x-tts-encode-ms").unwrap_or("-"),
+            header_value(&headers, "x-audio-cache").unwrap_or("-"),
+            header_value(&headers, "x-tts-coalesced").unwrap_or("-"),
+            header_value(&headers, "x-request-id").unwrap_or("-"),
+        );
+    }
     Ok(TtsHttpResponse {
         status,
         headers,
         body,
     })
+}
+
+fn header_value<'a>(headers: &'a [TtsHeader], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case(name))
+        .map(|header| header.value.as_str())
 }
 
 fn execute_websocket(
@@ -1964,6 +2001,23 @@ mod tests {
         assert_eq!(retry_delay(3), Duration::from_millis(1_000));
         assert_eq!(retry_delay(4), Duration::from_millis(2_000));
         assert_eq!(retry_delay(8), Duration::from_millis(2_000));
+    }
+
+    #[test]
+    fn retry_backoff_wait_is_interruptible() {
+        let cancellation = TtsCancellation::default();
+        cancellation.cancel();
+        let started = Instant::now();
+        // A cancelled token must not sleep the full server-directed delay before reporting back.
+        let result = sleep_cancellable(Duration::from_secs(30), &cancellation);
+        assert!(result.is_err_and(|error| error.is_cancelled()));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn retry_backoff_wait_completes_when_not_cancelled() {
+        let cancellation = TtsCancellation::default();
+        sleep_cancellable(Duration::from_millis(20), &cancellation).unwrap();
     }
 
     #[test]
