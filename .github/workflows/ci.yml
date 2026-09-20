@@ -1,7 +1,9 @@
 name: CI
 
 on:
-  pull_request:
+  # Auto-run disabled 2026-09-20 to stop spending GitHub Actions minutes.
+  # Uncomment the trigger below to re-enable automatic runs.
+  # pull_request:
   workflow_dispatch:
 
 # Intentionally no push trigger during the current stabilization phase.

@@ -1,10 +1,19 @@
-version: 2
-updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule: { interval: weekly }
-    open-pull-requests-limit: 5
-  - package-ecosystem: github-actions
-    directory: /
-    schedule: { interval: weekly }
-    open-pull-requests-limit: 3
+# Auto-run disabled 2026-09-20 to stop spending GitHub Actions minutes.
+#
+# Dependabot version updates only run while this file carries an active config,
+# so commenting the whole thing out switches them off. To re-enable, uncomment
+# everything below — the configuration itself is unchanged.
+#
+# Note: Dependabot *security* updates are a separate repository setting driven
+# by alerts, not by this file, and are left as they were.
+#
+# version: 2
+# updates:
+#   - package-ecosystem: cargo
+#     directory: /
+#     schedule: { interval: weekly }
+#     open-pull-requests-limit: 5
+#   - package-ecosystem: github-actions
+#     directory: /
+#     schedule: { interval: weekly }
+#     open-pull-requests-limit: 3
