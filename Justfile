@@ -104,11 +104,32 @@ bench-search:
 fixture:
     cargo run -p inkvault-core --release --locked --example generate_benchmark -- fixtures/benchmark-vault
 
-package-macos:
-    test "$(uname -s)" = "Darwin" || { echo "package-macos must run on macOS" >&2; exit 1; }
-    MACOSX_DEPLOYMENT_TARGET=15.0 cargo packager --config packager.json --release
-    app="$(find target/packages -maxdepth 2 -type d -name '*.app' -print -quit)"; test -n "$app"; bash ./scripts/run-python.sh ./scripts/package_portable.py --platform macos --app "$app"
-    for dmg in target/packages/*.dmg; do test -f "$dmg" || continue; shasum -a 256 "$dmg" > "$dmg.sha256"; done
+# Build the macOS application bundle and the distribution disk image. Produces
+# target/packages/{InkVault.app,InkVault_<version>_<arch>.dmg,InkVault-macos-<arch>.zip}
+# plus a ready-to-hand-over folder in target/dist/macos-<arch>/ holding the DMG, the
+# portable archive, their SHA-256 sidecars, the third-party notices and INSTALL.txt.
+#
+# The bundle is ad-hoc signed by default. Set INKVAULT_SIGNING_IDENTITY (or
+# APPLE_SIGNING_IDENTITY) for a Developer ID signed build, and add notarization
+# credentials (APPLE_KEYCHAIN_PROFILE, or APPLE_ID + APPLE_PASSWORD + APPLE_TEAM_ID) to
+# have the DMG notarized and stapled as well. The signing identity cannot live in
+# packager.json: cargo-packager 0.11.x never reads it from the environment, so
+# scripts/packager_config.py folds it into the configuration that is passed to the packager.
+package-macos *args:
+    bash ./scripts/package_macos.sh {{args}}
+
+# Rebuild only the disk image. cargo-packager builds the .app internally to embed it in the
+# DMG and then deletes it again, so target/packages keeps just the .dmg and the portable .zip.
+dmg-macos *args:
+    bash ./scripts/package_macos.sh --formats dmg {{args}}
+
+# Build only the application bundle, without a disk image.
+app-macos *args:
+    bash ./scripts/package_macos.sh --formats app {{args}}
+
+# Verify the artifacts already present in target/packages and restage the hand-off folder.
+verify-macos *args:
+    bash ./scripts/package_macos.sh --verify-only {{args}}
 
 package-linux:
     test "$(uname -s)" = "Linux" || { echo "package-linux must run on Linux" >&2; exit 1; }

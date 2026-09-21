@@ -61,20 +61,10 @@ jobs:
         run: cargo metadata --format-version 1 --locked > /dev/null
       - name: Install Cargo Packager
         run: cargo install cargo-packager --version 0.11.8 --locked
-      - name: Build macOS app and DMG
+      - name: Build, ad-hoc sign and verify the app, DMG and portable archive
         env:
           MACOSX_DEPLOYMENT_TARGET: '15.0'
-        run: cargo packager --config packager.json --release
-      - name: Create portable macOS archive and checksums
-        shell: bash
-        run: |
-          APP_PATH="$(find target/packages -maxdepth 2 -name '*.app' -print -quit)"
-          test -n "$APP_PATH"
-          python3 scripts/package_portable.py --platform macos --app "$APP_PATH"
-          for dmg in target/packages/*.dmg; do
-            test -f "$dmg" || continue
-            shasum -a 256 "$dmg" > "$dmg.sha256"
-          done
+        run: bash ./scripts/package_macos.sh
       - uses: actions/upload-artifact@v7.0.1
         with:
           name: InkVault-macos-packages
@@ -83,3 +73,4 @@ jobs:
             target/packages/InkVault-*.zip.sha256
             target/packages/*.dmg
             target/packages/*.dmg.sha256
+            target/dist/macos-*/*

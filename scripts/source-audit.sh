@@ -897,8 +897,11 @@ check "Iteration 22 tree row hover spans full sidebar width" bash -c 'gq -A14 "f
 # pinned plugin authoring preflight, local-link cleanup and managed external-file workspace.
 check "Iteration 25 inline filename title never mutates long names and rename reconciliation remaps scan-local FileIds" bash -c 'gq -q "fn render_inline_title_block" crates/app/src/ui/window.rs && ! gq -q "INLINE_TITLE_MAX_CHARS" crates/app/src/ui/window.rs && ! gq -q "Filename was truncated" crates/app/src/ui/window.rs && gq -q "pub fn remap_file_identity" crates/app/src/models/vault_model.rs && gq -A75 "fn apply_reconciled_vault" crates/app/src/ui/window.rs | grep -q "remap_file_identity" && gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window.rs | grep -q "begin_rename_on(file_id, RenameSurface::Header)"'
 check "Iteration 23 Spotlight current-file scope highlights without selectable navigation rows" bash -c 'gq -q "SearchCurrentFile" crates/app/src/spotlight/commands.rs && gq -q "CurrentFile" crates/app/src/spotlight/model.rs && gq -q "fn enter_current_file_spotlight_scope" crates/app/src/ui/window.rs && gq -q "Type text to highlight matches in yellow. Enter does not navigate." crates/app/src/ui/window.rs && gq -q "current_file_spotlight_scope_is_highlight_only_and_has_no_selectable_rows" crates/app/src/models/search_state.rs'
-check "Iteration 23 macOS packaging selects config explicitly and cross-platform release workflows stay manual" bash -c 'grep -q "cargo packager --config packager.json --release" Justfile .github/workflows/manual-packages.yml .github/workflows/release-macos.yml && test -f scripts/package_portable.py && test -f scripts/install-portable.sh && test -f scripts/install-portable.ps1 && python3 - <<"PY2"
+check "Iteration 23 macOS packaging selects config explicitly and cross-platform release workflows stay manual" bash -c 'grep -q "scripts/package_macos.sh" Justfile .github/workflows/manual-packages.yml .github/workflows/release-macos.yml && grep -q "cargo packager --config" scripts/package_macos.sh && test -f scripts/package_portable.py && test -f scripts/install-portable.sh && test -f scripts/install-portable.ps1 && python3 - <<"PY2"
 from pathlib import Path
+import json
+config = json.loads(Path("packager.json").read_text())
+assert config.get("name"), "packager.json must declare name or cargo-packager fails with ENOTDIR"
 for name in ("manual-packages.yml", "release-macos.yml"):
     path=Path(".github/workflows") / name
     text=path.read_text()

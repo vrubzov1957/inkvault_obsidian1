@@ -75,12 +75,22 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           MACOSX_DEPLOYMENT_TARGET: '15.0'
+          # Fail the release instead of silently shipping an unnotarized disk image.
+          INKVAULT_REQUIRE_NOTARIZATION: '1'
         run: |
           test -n "$APPLE_SIGNING_IDENTITY"
           test -n "$APPLE_ID"
           test -n "$APPLE_PASSWORD"
           test -n "$APPLE_TEAM_ID"
-          cargo packager --config packager.json --release
+          # cargo-packager 0.11.x never reads the signing identity from the environment, it
+          # only honours `macos.signingIdentity` in the configuration, so the identity is
+          # folded into the resolved config by scripts/packager_config.py. The same script
+          # driver also notarizes and staples the DMG, which cargo-packager leaves
+          # unnotarized because it only notarizes the .app bundle.
+          bash ./scripts/package_macos.sh
+      - name: Verify release artifacts
+        shell: bash
+        run: |
           APP_PATH="$(find target/packages -maxdepth 2 -name '*.app' -print -quit)"
           DMG_PATH="$(find target/packages -maxdepth 2 -name '*.dmg' -print -quit)"
           test -n "$APP_PATH"
@@ -88,11 +98,11 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
           spctl --assess --type execute --verbose "$APP_PATH"
           xcrun stapler validate "$APP_PATH"
-          shasum -a 256 "$DMG_PATH" > "${DMG_PATH}.sha256"
+          xcrun stapler validate "$DMG_PATH"
+          hdiutil verify "$DMG_PATH"
       - uses: actions/upload-artifact@v7.0.1
         with:
           name: InkVault-macOS
           path: |
-            target/packages/*.dmg
-            target/packages/*.sha256
+            target/dist/macos-*/*
             THIRD_PARTY_NOTICES.html

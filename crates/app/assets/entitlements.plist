@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Applied only when a signing identity is configured, because cargo-packager passes this
+	     file to codesign together with the hardened runtime option. Note that XML comments may
+	     not contain a double hyphen, so no option names are spelled out here. -->
+	<!-- The native Cranelift lane of the Wasmtime plugin runtime compiles plugin components
+	     into executable memory at run time, which the hardened runtime forbids without Apple's
+	     JIT entitlement. The default Pulley lane interprets instead of compiling and does not
+	     need it, but the entitlement is accepted either way and keeps a Developer ID build from
+	     trapping if the native lane is selected. Nothing else is required: the app is not
+	     sandboxed and it reaches vault files through user granted paths. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+</dict>
+</plist>

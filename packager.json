@@ -1,7 +1,11 @@
 {
+  "name": "inkvault-app",
   "productName": "InkVault",
   "version": "0.1.0",
   "identifier": "io.inkvault.app",
+  "description": "Local-first Markdown vault editor.",
+  "copyright": "Copyright © 2026 InkVault contributors",
+  "category": "Productivity",
   "formats": [
     "app",
     "dmg"
@@ -19,6 +23,21 @@
     }
   ],
   "macos": {
-    "minimumSystemVersion": "15.0"
+    "minimumSystemVersion": "15.0",
+    "entitlements": "crates/app/assets/entitlements.plist"
+  },
+  "dmg": {
+    "windowSize": {
+      "width": 660,
+      "height": 400
+    },
+    "appPosition": {
+      "x": 180,
+      "y": 200
+    },
+    "appFolderPosition": {
+      "x": 480,
+      "y": 200
+    }
   }
 }
