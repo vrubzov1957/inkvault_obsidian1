@@ -257,14 +257,17 @@ if [ "$verify_only" -eq 0 ]; then
     rm -f "$out_dir/$product_name-macos-"*.zip "$out_dir/$product_name-macos-"*.zip.sha256
 
     # Before this layout change the artifacts were written to target/packages and copied into
-    # target/dist/macos-<arch>/. A tree left over from such a run still holds a full set of
-    # deliverables, so it is removed rather than left behind as a competing copy of dist/.
-    # target/packages only ever held packaging output, so the whole directory goes.
-    legacy_out="$root/target/packages"
-    if [ -d "$legacy_out" ]; then
-        rm -rf "$legacy_out"
-        printf 'Removed the pre-dist packaging output in %s\n' "$legacy_out"
-    fi
+    # target/dist/macos-<arch>/. Either tree left over from such a run still holds a full set of
+    # deliverables, so both are removed rather than left behind as a competing copy of dist/.
+    # Both only ever held packaging output, so they go wholesale. The `!=` guard is defensive: if
+    # INKVAULT_OUT_DIR is ever pointed back inside target/, the cleanup must not delete the very
+    # directory the build is about to write to.
+    for legacy_out in "$root/target/packages" "$root/target/dist"; do
+        if [ -d "$legacy_out" ] && [ "$legacy_out" != "$out_dir" ]; then
+            rm -rf "$legacy_out"
+            printf 'Removed the pre-dist packaging output in %s\n' "$legacy_out"
+        fi
+    done
 
     # The deployment target has to be exported for the `cargo build` that the config's
     # beforePackagingCommand runs, not only for the packager process itself.

@@ -1495,18 +1495,23 @@ code = "\n".join(line for line in packaging.splitlines() if not line.lstrip().st
 assert "dmg_path=\"$out_dir/${product_name}-${version}-macos-${arch}.dmg\"" in code, \
     "the disk image must be written under its final hand-off name"
 
-# The retired layout is gone, and neither artifact is copied a second time.
-assert "target/dist" not in code, "the hand-off copy step must be gone"
+# Neither artifact is copied a second time. This is the assertion that would have caught the
+# duplication directly: a copy needs a source and a destination, and the old staging step copied
+# exactly these two paths.
 assert "cp -p \"$dmg_path\"" not in code, "the disk image must not be copied a second time"
 assert "cp -p \"$zip_path\"" not in code, "the portable archive must not be copied a second time"
 
-# The pre-dist output tree is only ever removed, never written to, so that a tree left behind by an
-# older revision cannot sit next to dist/ looking like a second set of deliverables.
-legacy = [line for line in code.splitlines() if "target/packages" in line]
-assert len(legacy) <= 1, f"target/packages may only appear in the legacy cleanup, found {legacy}"
-for line in legacy:
-    assert line.strip() == "legacy_out=\"$root/target/packages\"", line
+# The two retired locations are named once, in the cleanup list, and every use of the loop variable
+# is an existence test or a removal -- never a destination. So a tree left behind by an older
+# revision cannot survive next to dist/ looking like a second set of deliverables, and the cleanup
+# cannot itself become the thing that writes into the retired tree.
+legacy_lines = [line for line in code.splitlines() if "target/packages" in line or "target/dist" in line]
+assert len(legacy_lines) == 1, f"the retired locations may only be named in the cleanup list: {legacy_lines}"
+assert legacy_lines[0].strip().startswith("for legacy_out in "), legacy_lines[0]
 assert "rm -rf \"$legacy_out\"" in code, "a leftover pre-dist tree must be removed"
+for line in (line for line in code.splitlines() if "legacy_out" in line):
+    for verb in ("cp ", "ditto ", "hdiutil ", "mkdir ", ">\"$legacy_out"):
+        assert verb not in line, f"legacy_out must only be removed, never written to: {line}"
 
 # INSTALL.txt lives next to the artifacts and names the files that are actually shipped. The
 # portable archive keeps its unversioned release name because scripts/install-portable.sh fetches
