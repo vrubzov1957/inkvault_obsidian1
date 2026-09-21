@@ -1,4 +1,5 @@
 /target/
+/dist/
 /fixtures/benchmark-vault/*
 !/fixtures/benchmark-vault/.gitkeep
 .DS_Store

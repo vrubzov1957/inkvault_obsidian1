@@ -902,6 +902,16 @@ from pathlib import Path
 import json
 config = json.loads(Path("packager.json").read_text())
 assert config.get("name"), "packager.json must declare name or cargo-packager fails with ENOTDIR"
+# cargo resolves external subcommands through $CARGO_HOME/bin as well as PATH, so asking cargo for
+# the subcommand finds a `cargo install`-ed packager on a host whose PATH points straight at a
+# rustup toolchain directory. Probing for a `cargo-packager` binary rejects exactly that host.
+packaging = Path("scripts/package_macos.sh").read_text()
+# Comments are excluded: the prose above the probe names the rejected idiom on purpose, and only
+# what the script actually executes decides whether the probe is correct.
+code = "\n".join(line for line in packaging.splitlines() if not line.lstrip().startswith("#"))
+assert "cargo packager --version" in code, "locate cargo-packager through the cargo subcommand"
+assert "command -v cargo-packager" not in code, "a bare PATH probe rejects a cargo-installed packager"
+assert "have cargo-packager" not in code, "a bare PATH probe rejects a cargo-installed packager"
 for name in ("manual-packages.yml", "release-macos.yml"):
     path=Path(".github/workflows") / name
     text=path.read_text()
@@ -913,7 +923,16 @@ check "Iteration 23 package config keeps APP and DMG while unsafe system associa
 import json
 from pathlib import Path
 c=json.loads(Path("packager.json").read_text())
-assert "dmg" in c["formats"] and "app" in c["formats"]
+assert "app" in c["formats"], c["formats"]
+# Both formats are still delivered, but by two different tools. The image is written by
+# scripts/package_macos.sh with `hdiutil create -srcfolder`, from the bundle the packager just
+# produced. The cargo-packager DMG path shells out to create-dmg, which mounts the volume, needs a
+# Finder automation grant and leaves the mount behind when it fails -- and it builds a second
+# bundle for the image, so the bytes a recipient opens are not the bytes that were verified.
+assert "dmg" not in c["formats"], "packager.json must not ask cargo-packager for a DMG"
+packaging = Path("scripts/package_macos.sh").read_text()
+assert "hdiutil create" in packaging, "the macOS script must write the disk image with hdiutil"
+assert "export INKVAULT_FORMATS=app" in packaging, "the script must pin the packager to the app format"
 assert "fileAssociations" not in c
 release=Path("docs/release/cross-platform-packaging.md").read_text()
 research=Path("docs/architecture/inkvault-iteration-23-inline-title-external-files-research.md").read_text()
@@ -1447,6 +1466,69 @@ for number, line in enumerate(Path("scripts/source-audit.sh").read_text(encoding
     if re.search(r"(?<![-\w])grep\b", without_helpers):
         offenders.append(number)
 assert not offenders, f"raw grep with a BRE backslash pipe on line(s) {offenders}"
+PY2'
+
+# Packaging used to produce every deliverable twice: cargo-packager wrote the bundle, image and
+# archive into `target/packages`, and the script then copied the image and the archive under
+# hand-off names into `target/dist/macos-<arch>/`. Two copies of the same artifact means two
+# checksum sidecars, two file names in the release upload, and no guarantee that the copy a
+# recipient opens is the one that was signed and verified. The artifacts are now written once,
+# under their final names, directly into `dist/` at the repository root, and `dist/` is itself the
+# folder that gets handed over. This guard pins that shape: the assertions below are the ones that
+# would have caught the duplication, and the negative ones stop a future revision from
+# reintroducing a staging copy.
+check "packaging writes one set of deliverables into the repository dist directory" bash -c 'python3 - <<"PY2"
+import json
+from pathlib import Path
+
+config = json.loads(Path("packager.json").read_text())
+out_dir = config["outDir"]
+assert out_dir == "dist", f"packaging output must be the repository dist/, found {out_dir!r}"
+
+packaging = Path("scripts/package_macos.sh").read_text()
+# Comments are excluded: the prose in the script names the retired location on purpose to explain
+# why it is retired, and only what the script executes decides where an artifact ends up.
+code = "\n".join(line for line in packaging.splitlines() if not line.lstrip().startswith("#"))
+
+# The disk image is written under the name a recipient uses. Renaming it on the way out is what
+# forced the copy, so the final name is the name it is created with.
+assert "dmg_path=\"$out_dir/${product_name}-${version}-macos-${arch}.dmg\"" in code, \
+    "the disk image must be written under its final hand-off name"
+
+# The retired layout is gone, and neither artifact is copied a second time.
+assert "target/dist" not in code, "the hand-off copy step must be gone"
+assert "cp -p \"$dmg_path\"" not in code, "the disk image must not be copied a second time"
+assert "cp -p \"$zip_path\"" not in code, "the portable archive must not be copied a second time"
+
+# The pre-dist output tree is only ever removed, never written to, so that a tree left behind by an
+# older revision cannot sit next to dist/ looking like a second set of deliverables.
+legacy = [line for line in code.splitlines() if "target/packages" in line]
+assert len(legacy) <= 1, f"target/packages may only appear in the legacy cleanup, found {legacy}"
+for line in legacy:
+    assert line.strip() == "legacy_out=\"$root/target/packages\"", line
+assert "rm -rf \"$legacy_out\"" in code, "a leftover pre-dist tree must be removed"
+
+# INSTALL.txt lives next to the artifacts and names the files that are actually shipped. The
+# portable archive keeps its unversioned release name because scripts/install-portable.sh fetches
+# InkVault-<os>-<arch>.<ext> from a GitHub release by exactly that name.
+assert "cat >\"$out_dir/INSTALL.txt\"" in code, "INSTALL.txt belongs beside the artifacts"
+assert "shasum -a 256 -c $product_name-macos-$arch.zip.sha256" in packaging, \
+    "INSTALL.txt must name the portable archive that is actually shipped"
+assert "shasum -a 256 -c $product_name-$version-macos-$arch.dmg.sha256" in packaging
+
+# The portable helper defaults to the same directory, so a Linux or Windows run cannot recreate the
+# retired tree either.
+portable = Path("scripts/package_portable.py").read_text()
+assert "default=ROOT / \"dist\"" in portable, "package_portable.py must default to dist"
+
+assert "/dist/" in [line.strip() for line in Path(".gitignore").read_text().splitlines()], \
+    ".gitignore must ignore the generated /dist/ tree"
+
+for name in ("manual-packages.yml", "release-macos.yml"):
+    text = (Path(".github/workflows") / name).read_text()
+    assert "target/packages" not in text, (name, "target/packages")
+    assert "target/dist" not in text, (name, "target/dist")
+    assert "dist/InkVault-" in text, (name, "must upload from dist/")
 PY2'
 
 audit_end_ms=$(date +%s)

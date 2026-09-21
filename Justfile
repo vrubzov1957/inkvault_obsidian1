@@ -82,13 +82,14 @@ clean:
 # dependency artifacts, plus the standalone plugin and SDK build trees, which are separate cargo
 # projects outside the workspace and therefore have their own `target`. A `target` directory that
 # survives `cargo clean` is deleted afterwards, because a stale `build-script-build` the host refuses
-# to unlink is a known cause of cargo clean not finishing the job.
+# to unlink is a known cause of cargo clean not finishing the job. The packaged output in `dist/` is
+# removed too: it sits outside `target/`, so `cargo clean` never touches it.
 clean-full:
     #!/usr/bin/env bash
     set -euo pipefail
     test -f Cargo.toml || { printf 'clean-full must run from the repository root\n' >&2; exit 1; }
     cargo clean --locked
-    for tree in target plugins/markdown-cleanup/target plugins/read-aloud/target sdk/rust/inkvault-plugin-sdk/target; do
+    for tree in target plugins/markdown-cleanup/target plugins/read-aloud/target sdk/rust/inkvault-plugin-sdk/target dist; do
         if [ -e "$tree" ]; then
             rm -rf "$tree"
             printf 'removed leftover %s\n' "$tree"
@@ -104,10 +105,10 @@ bench-search:
 fixture:
     cargo run -p inkvault-core --release --locked --example generate_benchmark -- fixtures/benchmark-vault
 
-# Build the macOS application bundle and the distribution disk image. Produces
-# target/packages/{InkVault.app,InkVault_<version>_<arch>.dmg,InkVault-macos-<arch>.zip}
-# plus a ready-to-hand-over folder in target/dist/macos-<arch>/ holding the DMG, the
-# portable archive, their SHA-256 sidecars, the third-party notices and INSTALL.txt.
+# Build the macOS application bundle and the distribution disk image. Everything lands in
+# dist/ at the repository root: {InkVault.app, InkVault-<version>-macos-<arch>.dmg,
+# InkVault-macos-<arch>.zip}, their SHA-256 sidecars, the third-party notices and INSTALL.txt.
+# That directory is the hand-off folder, so no artifact is written or copied a second time.
 #
 # The bundle is ad-hoc signed by default. Set INKVAULT_SIGNING_IDENTITY (or
 # APPLE_SIGNING_IDENTITY) for a Developer ID signed build, and add notarization
@@ -118,8 +119,9 @@ fixture:
 package-macos *args:
     bash ./scripts/package_macos.sh {{args}}
 
-# Rebuild only the disk image. cargo-packager builds the .app internally to embed it in the
-# DMG and then deletes it again, so target/packages keeps just the .dmg and the portable .zip.
+# Rebuild the disk image from a freshly built, signed bundle. The bundle stays in dist/ as
+# well, because the image is written from it with `hdiutil` rather than by cargo-packager --
+# see docs/release/cross-platform-packaging.md for why.
 dmg-macos *args:
     bash ./scripts/package_macos.sh --formats dmg {{args}}
 
@@ -127,7 +129,7 @@ dmg-macos *args:
 app-macos *args:
     bash ./scripts/package_macos.sh --formats app {{args}}
 
-# Verify the artifacts already present in target/packages and restage the hand-off folder.
+# Verify the artifacts already present in dist/.
 verify-macos *args:
     bash ./scripts/package_macos.sh --verify-only {{args}}
 

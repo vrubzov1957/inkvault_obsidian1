@@ -3370,11 +3370,12 @@ The root configuration owns packaging metadata. The initial app version is `0.1.
 
 ```json
 {
+  "name": "inkvault-app",
   "productName": "InkVault",
   "version": "0.1.0",
   "identifier": "io.inkvault.app",
-  "formats": ["app", "dmg"],
-  "outDir": "target/packages",
+  "formats": ["app"],
+  "outDir": "dist",
   "binariesDir": "target/release",
   "beforePackagingCommand": "cargo build -p inkvault-app --release --locked",
   "icons": ["crates/app/assets/icons/InkVault.icns"],

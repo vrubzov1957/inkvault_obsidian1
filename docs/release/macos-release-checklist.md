@@ -11,7 +11,7 @@ Release target: macOS 15+, Apple Silicon, signed/notarized DMG.
 - `INKVAULT_REQUIRE_NOTARIZATION=1 just package-macos` succeeds: the bundle is Developer ID
   signed, and both the bundle and the disk image carry a stapled notarization ticket.
 - `just verify-macos` passes against the artifacts that are about to be published.
-- `target/dist/macos-<arch>/INSTALL.txt` describes the signature state that was actually produced.
+- `dist/INSTALL.txt` describes the signature state that was actually produced.
 - DMG opens under a clean macOS test account.
 - No automatic updater/network request is present.
 - Release notes name known limitations and data-safety changes.

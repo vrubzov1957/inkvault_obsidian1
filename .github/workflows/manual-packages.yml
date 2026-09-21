@@ -47,7 +47,7 @@ jobs:
         with:
           name: InkVault-${{ matrix.platform }}-portable
           path: |
-            target/packages/InkVault-*
+            dist/InkVault-*
 
   macos:
     runs-on: macos-26
@@ -69,8 +69,9 @@ jobs:
         with:
           name: InkVault-macos-packages
           path: |
-            target/packages/InkVault-*.zip
-            target/packages/InkVault-*.zip.sha256
-            target/packages/*.dmg
-            target/packages/*.dmg.sha256
-            target/dist/macos-*/*
+            dist/InkVault-*.zip
+            dist/InkVault-*.zip.sha256
+            dist/InkVault-*.dmg
+            dist/InkVault-*.dmg.sha256
+            dist/INSTALL.txt
+            dist/THIRD_PARTY_NOTICES.html

@@ -71,7 +71,7 @@ def main() -> None:
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--app", type=Path)
     parser.add_argument("--arch", default=host_platform.machine())
-    parser.add_argument("--out-dir", type=Path, default=ROOT / "target" / "packages")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
 
     arch = normalize_arch(args.arch)

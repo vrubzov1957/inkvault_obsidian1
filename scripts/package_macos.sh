@@ -6,18 +6,26 @@
 # and `verify-macos` recipes. It always works from the repository root, so it can be
 # invoked from any working directory, locally or from CI.
 #
-# Artifacts:
-#   target/packages/InkVault.app                    runnable application bundle (when the
-#                                                   "app" format is requested; cargo-packager
-#                                                   deletes it again for a DMG-only build)
-#   target/packages/InkVault_<v>_<arch>.dmg         disk image produced by cargo-packager
-#   target/packages/InkVault-macos-<arch>.zip       portable archive
-#   target/packages/*.sha256                        sibling checksums
-#   target/dist/macos-<arch>/                       hand-off folder (DMG, ZIP, checksums,
-#                                                   third-party notices, INSTALL.txt)
+# Everything it produces lands in one directory, `dist/` at the repository root, and it is
+# produced there directly rather than staged there from somewhere else:
 #
-# Signing is opt-in and always happens *before* the disk image is built, because
-# cargo-packager embeds a copy of the bundle into the DMG and never revisits it:
+#   dist/InkVault.app                          runnable application bundle; always built,
+#                                              because the disk image and the portable
+#                                              archive are both made from it
+#   dist/InkVault-<v>-macos-<arch>.dmg         disk image, written with `hdiutil` from that
+#                                              verified bundle
+#   dist/InkVault-macos-<arch>.zip             portable archive
+#   dist/*.sha256                              sibling checksums
+#   dist/INSTALL.txt                           install steps and the checksum commands
+#
+# `dist/` is also what a recipient is handed, so there is no second, renamed copy of the
+# same artifact anywhere: the checksums next to each file describe the file a recipient
+# actually opens. Earlier revisions built into `target/packages` and copied the results
+# into a `target/dist/macos-<arch>/` hand-off folder, which meant every deliverable existed
+# twice and the two copies could drift.
+#
+# Signing is opt-in and always happens *before* the disk image is built, so the copy inside the
+# image is the artifact that was verified a moment earlier:
 #
 #   * no identity configured -> the bundle is signed ad-hoc, so the copy inside the DMG is
 #                               sealed as well and INSTALL.txt explains the Gatekeeper steps
@@ -65,20 +73,19 @@ usage() {
     cat <<'USAGE'
 usage: bash scripts/package_macos.sh [options]
 
-  --formats <list>   packaging formats to build, overriding packager.json
-                     (default: the formats in packager.json, that is "app,dmg").
-                     Use "dmg" for a DMG-only rebuild, "app" for the bundle alone.
-  --verify-only      verify and restage the artifacts that already exist in the output
-                     directory; nothing is rebuilt, signed or notarized
+  --formats <list>   what to deliver: "app", "dmg" or "app,dmg" (the default).
+                     The bundle is always built, because the disk image is created from it.
+  --verify-only      verify and re-check the artifacts that already exist in dist/;
+                     nothing is rebuilt, signed or notarized
   --no-portable      skip the portable .zip archive
-  --no-handoff       skip the hand-off folder in target/dist
+  --no-handoff       skip INSTALL.txt and the third-party notices in dist/
   -h, --help         show this help
 
 Examples:
 
-  just package-macos                       # .app + .dmg + zip + hand-off folder
-  just dmg-macos                           # DMG only, for a quick hand-off rebuild
-  bash scripts/package_macos.sh --verify-only   # re-verify and restage existing artifacts
+  just package-macos                       # .app + .dmg + zip + INSTALL.txt, all in dist/
+  just dmg-macos                           # rebuild the disk image from a fresh signed bundle
+  bash scripts/package_macos.sh --verify-only   # re-verify what is already in dist/
 
   INKVAULT_SIGNING_IDENTITY='Developer ID Application: Example (ABCDE12345)' \
   APPLE_KEYCHAIN_PROFILE='inkvault-notary' \
@@ -126,9 +133,34 @@ done
 
 [ "$(uname -s)" = "Darwin" ] || die "macOS packaging must run on a macOS host (found $(uname -s))"
 
-if [ -n "$formats" ]; then
-    export INKVAULT_FORMATS="$formats"
+# `--formats` names what this pipeline *delivers*. cargo-packager is only ever asked for the
+# bundle, because the disk image is built here from that exact bundle (see the disk-image section),
+# which is what guarantees the image embeds the artifact that was signed and verified. Asking the
+# packager for a DMG instead would build a second, separate bundle for it.
+requested_formats="${formats:-app,dmg}"
+# The bundle is built unconditionally, so `want_app` only records that it was asked for; the
+# behaviour that actually varies is whether a disk image is written (`want_dmg`). Requesting
+# "dmg" therefore delivers a bundle too -- the image is built out of it.
+want_app=0
+want_dmg=0
+saved_ifs="$IFS"
+IFS=','
+for entry in $requested_formats; do
+    case "$entry" in
+        app) want_app=1 ;;
+        dmg) want_dmg=1 ;;
+        '') ;;
+        *) die "unknown format: $entry (expected app or dmg)" ;;
+    esac
+done
+IFS="$saved_ifs"
+if [ "$want_app" -eq 0 ] && [ "$want_dmg" -eq 0 ]; then
+    die "--formats did not name a format (expected app or dmg)"
 fi
+# Forced, not inherited: a stray INKVAULT_FORMATS in the environment must not be able to make the
+# packager build a disk image of its own -- and a DMG-only run would delete the bundle this script
+# needs for the image and the portable archive.
+export INKVAULT_FORMATS=app
 
 arch="$(uname -m)"
 version="$(py "$root/scripts/packager_config.py" --print-version)"
@@ -210,11 +242,29 @@ if [ "$verify_only" -eq 0 ]; then
     export CARGO_TARGET_DIR="$root/target"
 
     # Drop this product's previous artifacts so a stale bundle or disk image can never be
-    # mistaken for the one that is about to be produced.
+    # mistaken for the one that is about to be produced. Both spellings of the image name are
+    # cleared: `InkVault_<v>_<arch>.dmg` is what an older revision wrote, and a leftover copy
+    # would otherwise sit next to the current image looking like a second deliverable.
     rm -rf "$out_dir/$product_name.app"
     rm -f "$out_dir/$product_name"_[0-9]*.dmg "$out_dir/$product_name"_[0-9]*.dmg.sha256
+    rm -f "$out_dir/$product_name"-[0-9]*.dmg "$out_dir/$product_name"-[0-9]*.dmg.sha256
+    # `rw.<name>.dmg` is the read-write scratch image the old create-dmg path left behind when it
+    # was interrupted. This script no longer produces one, but a stale copy from an earlier run
+    # would still be picked up by a directory listing, so keep clearing it. `.dmg-root` is this
+    # script's own staging folder, left behind if `hdiutil create` was interrupted.
     rm -f "$out_dir/rw.$product_name"*.dmg
+    rm -rf "$out_dir/.dmg-root"
     rm -f "$out_dir/$product_name-macos-"*.zip "$out_dir/$product_name-macos-"*.zip.sha256
+
+    # Before this layout change the artifacts were written to target/packages and copied into
+    # target/dist/macos-<arch>/. A tree left over from such a run still holds a full set of
+    # deliverables, so it is removed rather than left behind as a competing copy of dist/.
+    # target/packages only ever held packaging output, so the whole directory goes.
+    legacy_out="$root/target/packages"
+    if [ -d "$legacy_out" ]; then
+        rm -rf "$legacy_out"
+        printf 'Removed the pre-dist packaging output in %s\n' "$legacy_out"
+    fi
 
     # The deployment target has to be exported for the `cargo build` that the config's
     # beforePackagingCommand runs, not only for the packager process itself.
@@ -264,13 +314,24 @@ fi
 
 app_path="$out_dir/$product_name.app"
 if [ ! -d "$app_path" ]; then
-    # Expected for a DMG-only build: cargo-packager removes the intermediate bundle.
     app_path=""
 fi
 
-# `create-dmg` leaves an intermediate `rw.<name>.dmg` behind when it is interrupted, so
-# never pick that one up.
-dmg_path="$(find "$out_dir" -maxdepth 1 -type f -name '*.dmg' ! -name 'rw.*' -print -quit 2>/dev/null || true)"
+# The name this script writes. It is the name a recipient sees, and it is chosen here rather than
+# derived from cargo-packager's `InkVault_<v>_<arch>.dmg` spelling: the image is written by this
+# script, and the version in the file name keeps two releases from colliding in dist/ and in a
+# release upload. It is set before the image exists, so the build step can write straight to it;
+# `--verify-only` may also be pointed at an image produced elsewhere, so that path falls back to
+# whatever is present. `rw.*` is the scratch image the old create-dmg path left behind when it was
+# interrupted, so it is never a deliverable.
+dmg_path="$out_dir/${product_name}-${version}-macos-${arch}.dmg"
+if [ "$verify_only" -eq 1 ] && [ ! -f "$dmg_path" ]; then
+    dmg_path="$(find "$out_dir" -maxdepth 1 -type f -name '*.dmg' ! -name 'rw.*' -print -quit 2>/dev/null || true)"
+fi
+# A run that was neither asked for an image nor able to find one reports none.
+if [ "$want_dmg" -eq 0 ] && [ ! -f "$dmg_path" ]; then
+    dmg_path=""
+fi
 
 if [ -z "$app_path" ] && [ -z "$dmg_path" ]; then
     die "no $product_name.app and no .dmg found in $out_dir; run the packaging step first"
@@ -304,6 +365,43 @@ if [ -n "$app_path" ]; then
     else
         printf 'Gatekeeper rejects the bundle (expected without a notarized Developer ID build).\n' >&2
     fi
+fi
+
+# ---------------------------------------------------------------------------
+# Build the disk image
+# ---------------------------------------------------------------------------
+
+# Written here, from the bundle that was verified immediately above, rather than by cargo-packager.
+# cargo-packager delegates to the upstream `create-dmg` script, which mounts the image, drives
+# Finder over AppleScript to place the icons, and unmounts it again. That path needs a Finder
+# automation grant, and -- worse -- it leaves the volume mounted whenever any step fails. Every
+# later run then dies in `hdiutil: couldn't unmount "disk5" - Resource busy`, and the failure is
+# sticky, because the stale mount is precisely what blocks the retry. `hdiutil create -srcfolder`
+# writes the image without mounting anything, so there is no volume to leak and no Finder
+# dependency; the only thing given up is the scripted icon layout, which this build does not need.
+create_dmg() {
+    local app="$1" output="$2"
+    local staging="$out_dir/.dmg-root"
+    rm -rf "$staging"
+    mkdir -p "$staging"
+    # `ditto` preserves the bundle's extended attributes, which the signature relies on.
+    ditto "$app" "$staging/$(basename -- "$app")"
+    ln -s /Applications "$staging/Applications"
+    rm -f "$output"
+    hdiutil create \
+        -volname "$product_name" \
+        -srcfolder "$staging" \
+        -ov \
+        -format UDZO \
+        "$output"
+    rm -rf "$staging"
+    hdiutil verify "$output" >/dev/null
+}
+
+if [ "$want_dmg" -eq 1 ] && [ "$verify_only" -eq 0 ]; then
+    [ -n "$app_path" ] || die "cannot build a disk image without $product_name.app"
+    printf 'Building %s\n' "$dmg_path"
+    create_dmg "$app_path" "$dmg_path"
 fi
 
 # ---------------------------------------------------------------------------
@@ -362,32 +460,17 @@ if [ -n "$zip_path" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Hand-off folder
+# Hand-off extras
 # ---------------------------------------------------------------------------
 
+# Nothing is staged or copied here. The deliverables are already in dist/ under the exact names a
+# recipient uses, so this step only adds the two files that are written rather than built: the
+# notes for whoever receives the build, and the third-party notices. Re-creating the directory
+# would delete the bundle, image and archive that were just verified, and copying them under a
+# second name is what used to make every artifact exist twice.
 if [ "$handoff" -eq 1 ]; then
-    dist="$root/target/dist/macos-$arch"
-    rm -rf "$dist"
-    mkdir -p "$dist"
-
-    # The artifact is renamed for hand-off, so the checksum has to be recomputed against the
-    # new file name — copying the sibling sidecar would keep referring to the original name
-    # and `shasum -c` would fail for the recipient.
-    stage() {
-        local source="$1" name="$2"
-        cp -p "$source" "$dist/$name"
-        (cd "$dist" && shasum -a 256 "$name" >"$name.sha256")
-        printf '  staged %s\n' "$name"
-    }
-
-    if [ -n "$dmg_path" ]; then
-        stage "$dmg_path" "$product_name-$version-macos-$arch.dmg"
-    fi
-    if [ -n "$zip_path" ]; then
-        stage "$zip_path" "$product_name-$version-macos-$arch.zip"
-    fi
     if [ -f "$root/THIRD_PARTY_NOTICES.html" ]; then
-        cp -p "$root/THIRD_PARTY_NOTICES.html" "$dist/"
+        cp -p "$root/THIRD_PARTY_NOTICES.html" "$out_dir/"
     fi
 
     inspected="$app_path"
@@ -415,7 +498,7 @@ launch, and it may report the app as damaged."
             ;;
     esac
 
-    cat >"$dist/INSTALL.txt" <<TXT
+    cat >"$out_dir/INSTALL.txt" <<TXT
 $product_name $version - macOS $arch
 Built $(date -u '+%Y-%m-%d %H:%M UTC')
 
@@ -440,13 +523,11 @@ Verify the download before opening it
 
   * Portable archive:
 
-      shasum -a 256 -c $product_name-$version-macos-$arch.zip.sha256
+      shasum -a 256 -c $product_name-macos-$arch.zip.sha256
 
 The .zip is a portable archive: it contains $product_name.app and runs from any folder
 without an installer. The .dmg is the recommended way to hand the app over.
 TXT
-
-    printf 'Hand-off folder: %s\n' "$dist"
 fi
 
 printf '\nDone.\n'

@@ -10,11 +10,11 @@ All Rust commands use the committed lockfile.
 # Current host
 just package-current
 
-# macOS host: .app + .dmg + portable .zip + hand-off folder
+# macOS host: .app + .dmg + portable .zip, all in dist/
 just package-macos
 just dmg-macos     # disk image only
 just app-macos     # application bundle only
-just verify-macos  # re-verify and restage what is already in target/packages
+just verify-macos  # re-verify what is already in dist/
 
 # Linux host: portable .tar.gz
 just package-linux
@@ -26,7 +26,8 @@ just package-windows
 ## macOS packaging
 
 `just package-macos` runs `scripts/package_macos.sh`, which drives Cargo Packager with the
-committed `packager.json` and then signs, verifies, checksums and stages the result.
+committed `packager.json`, then signs, verifies, builds the disk image, checksums and stages the
+result.
 
 1. `scripts/packager_config.py` resolves the configuration, folding the environment into
    `packager.json`, and passes the result to `cargo packager --config <json string>`. Passing
@@ -34,12 +35,53 @@ committed `packager.json` and then signs, verifies, checksums and stages the res
    signing identity, because Cargo Packager 0.11.x reads `macos.signingIdentity` from the
    configuration and never from the environment; and it keeps the working directory at the
    repository root, so every repository-relative path keeps resolving.
-2. `cargo packager` builds the release binary, the `.app` bundle and the `.dmg`, signing the
-   bundle *before* it is embedded into the disk image. Signing after the fact would leave an
-   unsigned copy inside the DMG, which is what the recipient actually opens.
-3. The script verifies the signature, the disk image checksum, the Gatekeeper assessment and
-   the notarization tickets, writes `.sha256` sidecars next to the artifacts and copies
-   everything into `target/dist/macos-<arch>/`.
+2. `cargo packager` builds the release binary and the `.app` bundle, signing the bundle as it
+   goes. `packager.json` asks for the `app` format only, because the disk image is written by the
+   script in step 3 from that bundle.
+3. The script verifies the signature, writes the disk image with `hdiutil create -srcfolder` from
+   the bundle it just verified, checks the image checksum, the Gatekeeper assessment and the
+   notarization tickets, writes `.sha256` sidecars next to the artifacts, and leaves `INSTALL.txt`
+   and the third-party notices beside them.
+
+Every artifact is written straight into `dist/` at the repository root, under the name a recipient
+sees, and nothing is copied there from a second location. `dist/` is therefore both the build output
+directory (`outDir` in `packager.json`, and the default `--out-dir` of
+`scripts/package_portable.py`) and the folder that gets handed over — an earlier revision built into
+`target/packages` and then copied the results into a renamed `target/dist/macos-<arch>/`, which meant
+every deliverable existed twice and the two copies could drift. `dist/` is ignored by git, and
+`just clean-full` removes it.
+
+```
+dist/
+  InkVault.app
+  InkVault-<version>-macos-<arch>.dmg   + .sha256
+  InkVault-macos-<arch>.zip             + .sha256
+  INSTALL.txt
+  THIRD_PARTY_NOTICES.html              (when `just licenses` has been run)
+```
+
+The `.zip` keeps its unversioned release name because `scripts/install-portable.sh` and
+`install-portable.ps1` fetch `InkVault-<os>-<arch>.<ext>` from a GitHub release by exactly that
+name. The `.dmg` carries the version, so two releases cannot collide in `dist/` or in a release
+upload.
+
+The disk image is deliberately not produced by Cargo Packager. Cargo Packager delegates to the
+upstream `create-dmg` script, which mounts the image, drives Finder over AppleScript to place the
+icons and unmounts it again. That needs a Finder automation grant, and it leaves the volume
+mounted whenever any step fails — after which every later run dies in
+`hdiutil: couldn't unmount "disk5" - Resource busy`, because the stale mount is precisely what
+blocks the retry. `hdiutil create -srcfolder` writes the image without mounting anything, so there
+is no volume to leak and no Finder dependency; the only thing given up is the scripted icon
+layout. The image holds `InkVault.app` beside an `Applications` symlink.
+
+Building the image here also keeps the artifact honest: Cargo Packager would construct a *second*
+bundle for the image, so the bytes a recipient opens would not be the bytes that were verified.
+
+`cargo-packager` is located through `cargo packager` rather than by probing for a `cargo-packager`
+binary on `PATH`. Cargo resolves external subcommands through `$CARGO_HOME/bin` as well as through
+`PATH`, so this works when `PATH` points straight at a rustup toolchain directory and `~/.cargo/bin`
+was never added to it. Any version other than the `0.11.8` that `just bootstrap` installs is
+refused, because the packaging behaviour this pipeline depends on is version-specific.
 
 The `name` field in `packager.json` is required. Without it Cargo Packager 0.11.x tries to
 derive the app name by changing into the config file and fails with
@@ -50,33 +92,35 @@ Signing is opt-in and driven entirely by the environment:
 
 | Environment | Result |
 | --- | --- |
-| *(nothing set)* | ad-hoc signed bundle and ad-hoc signed DMG, no notarization |
+| *(nothing set)* | ad-hoc signed bundle, and a disk image written from that sealed bundle |
 | `INKVAULT_SIGNING_IDENTITY` or `APPLE_SIGNING_IDENTITY` | Developer ID signed, hardened runtime, entitlements from `crates/app/assets/entitlements.plist` |
-| …plus `APPLE_KEYCHAIN_PROFILE`, or `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID` | additionally notarized and stapled — the bundle by Cargo Packager, the DMG by the script, which Cargo Packager leaves unnotarized |
+| …plus `APPLE_KEYCHAIN_PROFILE`, or `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID` | additionally notarized and stapled — the bundle by Cargo Packager, the disk image by the script |
 | `INKVAULT_REQUIRE_NOTARIZATION=1` | fail unless the result is a stapled Developer ID build |
 
 Ad-hoc signing is not a substitute for notarization: Gatekeeper still refuses the first
 launch, and the generated `INSTALL.txt` documents the one-time "Open" step for the recipient.
 
-## Hand-off folder
+## Hand-off
 
-`just package-macos` leaves a folder that can be sent as-is, under
-`target/dist/macos-<arch>/`:
+`dist/` is what gets sent, as-is:
 
+- `InkVault.app` — the bundle the disk image and the archive are built from, runnable on its own
 - `InkVault-<version>-macos-<arch>.dmg` and `.dmg.sha256`
-- `InkVault-<version>-macos-<arch>.zip` and `.zip.sha256`
+- `InkVault-macos-<arch>.zip` and `.zip.sha256`
 - `THIRD_PARTY_NOTICES.html`, when `just licenses` has been run
 - `INSTALL.txt` — install steps, the Gatekeeper step for a non-notarized build, and the
   checksum commands
 
-The checksum sidecars in the hand-off folder are recomputed for the renamed files, so
-`shasum -a 256 -c <name>.sha256` works there directly.
+Because each artifact is written under its final name instead of being renamed on the way out, its
+sidecar is computed once against the file it describes, so `shasum -a 256 -c <name>.sha256` works in
+`dist/` directly. `--no-handoff` skips the two written files (`INSTALL.txt` and the notices copy) and
+leaves the artifacts untouched.
 
 ## Manual GitHub workflows
 
 - **Pull-request CI** — policy, locked workspace tests/clippy/release builds on macOS, Windows and Linux, plus standalone plugin SDK/sample WASIp2 checks.
 - **Manual audit and benchmarks** — policy checks and bounded benchmark fixtures.
-- **Manual cross-platform packages** — native-runner portable packages on Linux, Windows and macOS; the macOS job runs `scripts/package_macos.sh`, so it also ad-hoc signs and verifies the `.app` and `.dmg` and uploads the hand-off folder. Architecture follows the selected GitHub runner.
+- **Manual cross-platform packages** — native-runner portable packages on Linux, Windows and macOS; the macOS job runs `scripts/package_macos.sh`, so it also ad-hoc signs and verifies the `.app` and `.dmg` and uploads the contents of `dist/`. Architecture follows the selected GitHub runner.
 - **Release macOS** — Developer ID signing and notarization through the same script with `INKVAULT_REQUIRE_NOTARIZATION=1`, still invoked manually.
 
 Packaging, audit and release workflows remain manual-only. Normal `.github/workflows/ci.yml` runs on pull requests; release/package workflows have no push, tag or schedule trigger.
@@ -91,8 +135,8 @@ The manual package workflow emits stable latest-release names so the installer c
 - `InkVault-windows-arm64.zip`
 - `InkVault-macos-x86_64.zip`
 - `InkVault-macos-arm64.zip`
-- `InkVault_<version>_<arch>.dmg`, the Cargo Packager name in `target/packages/`, and
-  `InkVault-<version>-macos-<arch>.dmg`, the same image under its hand-off name
+- `InkVault-<version>-macos-<arch>.dmg`, the disk image in `dist/`, written by `hdiutil` from the
+  verified bundle
 - a sibling `.sha256` for every portable archive and DMG
 
 ## One-line portable install from GitHub Releases

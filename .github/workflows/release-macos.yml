@@ -91,8 +91,8 @@ jobs:
       - name: Verify release artifacts
         shell: bash
         run: |
-          APP_PATH="$(find target/packages -maxdepth 2 -name '*.app' -print -quit)"
-          DMG_PATH="$(find target/packages -maxdepth 2 -name '*.dmg' -print -quit)"
+          APP_PATH="$(find dist -maxdepth 2 -name '*.app' -print -quit)"
+          DMG_PATH="$(find dist -maxdepth 2 -name '*.dmg' -print -quit)"
           test -n "$APP_PATH"
           test -n "$DMG_PATH"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
@@ -104,5 +104,9 @@ jobs:
         with:
           name: InkVault-macOS
           path: |
-            target/dist/macos-*/*
-            THIRD_PARTY_NOTICES.html
+            dist/InkVault-*.dmg
+            dist/InkVault-*.dmg.sha256
+            dist/InkVault-*.zip
+            dist/InkVault-*.zip.sha256
+            dist/INSTALL.txt
+            dist/THIRD_PARTY_NOTICES.html
