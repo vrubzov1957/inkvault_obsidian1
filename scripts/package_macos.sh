@@ -44,6 +44,13 @@ have() {
     command -v "$1" >/dev/null 2>&1
 }
 
+# Pinned to the version `just bootstrap` installs and both release workflows use. The packaging
+# behaviour this script depends on is version-specific -- the mandatory `name` in packager.json,
+# the DMG key spelling, and the fact that signing has to happen before the disk image is built all
+# come from cargo-packager 0.11.x -- so a different version is refused rather than silently
+# producing a differently shaped bundle.
+packager_version="0.11.8"
+
 # The repository ships a Python 3 shim because the interpreter name differs per host.
 py() {
     bash "$root/scripts/run-python.sh" "$@"
@@ -182,8 +189,25 @@ is_stapled() {
 # ---------------------------------------------------------------------------
 
 if [ "$verify_only" -eq 0 ]; then
-    have cargo-packager || die "cargo-packager is not on PATH; install the pinned version with \`just bootstrap\`"
-    have cargo || die "cargo is not on PATH"
+    have cargo || die "cargo is not on PATH; install the toolchain pinned in rust-toolchain.toml"
+
+    # Ask cargo for the subcommand instead of probing for a `cargo-packager` binary on PATH.
+    # cargo resolves external subcommands through `$CARGO_HOME/bin` as well as through PATH, so
+    # this finds a `cargo install`-ed packager even when `~/.cargo/bin` was never added to PATH --
+    # the normal layout when PATH points straight at a rustup toolchain directory, and exactly the
+    # setup a bare `command -v cargo-packager` check used to reject.
+    cargo packager --version >/dev/null 2>&1 ||
+        die "cargo-packager is not installed; run \`just bootstrap\` (installs $packager_version)"
+    installed_packager_version="$(cargo packager --version)"
+    installed_packager_version="${installed_packager_version##* }"
+    if [ "$installed_packager_version" != "$packager_version" ]; then
+        die "cargo-packager $packager_version is required, found ${installed_packager_version:-an unknown version}; run \`just bootstrap\`"
+    fi
+
+    # Keep the executable where packager.json says it is. A globally configured CARGO_TARGET_DIR
+    # would otherwise move `target/release/inkvault` out from under `binariesDir`, and the packager
+    # would fail to find the binary it is supposed to bundle.
+    export CARGO_TARGET_DIR="$root/target"
 
     # Drop this product's previous artifacts so a stale bundle or disk image can never be
     # mistaken for the one that is about to be produced.
