@@ -493,7 +493,7 @@ check "Git research records the command-line safety spike" grep_q 'Iteration 6 c
 
 # Iteration 7: editor viewport stability, interaction polish, async search/font work, and Git MVP.
 check "newline edits preserve the editor logical top anchor" bash -c 'gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "logical_scroll_top" && gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "scroll_to(anchor)"'
-check "small line-count changes splice instead of resetting the whole virtual list" bash -c 'gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "abs_diff(block_count) > 8" && gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "editor_list.*splice\|\.splice"'
+check "small line-count changes splice instead of resetting the whole virtual list" bash -c 'gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "abs_diff(block_count) > 8" && gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q -e "editor_list.*splice" -e "\.splice"'
 check "editor scrollbar avoids measure_all and uses the stable source-unit path that supersedes measured visible-row bounds" bash -c '! gq -Fq ".measure_all(" crates/app/src/ui/window.rs && gq -A45 "fn editor_scrollbar_units" crates/app/src/ui/window.rs | grep -q "logical_scroll_top" && ! gq -A45 "fn editor_scrollbar_units" crates/app/src/ui/window.rs | grep -q "bounds_for_item"'
 check "double click selects words and triple click selects logical lines" bash -c 'gq -q "click_count >= 3" crates/app/src/ui/window.rs && gq -q "select_word_at" crates/core/src/document/editor_adapter.rs && gq -q "select_line_at" crates/core/src/document/editor_adapter.rs'
 check "UTF-8 word and line selection regressions exist" bash -c 'gq -q "double_click_word_selection_is_utf8_safe" crates/core/tests/editor_properties.rs && gq -q "triple_click_line_selection_excludes_line_ending" crates/core/tests/editor_properties.rs'
@@ -506,13 +506,13 @@ check "Git process execution is isolated behind a background worker" bash -c 'gq
 check "Git commands use literal pathspecs and disable terminal prompts" bash -c 'gq -q "GIT_LITERAL_PATHSPECS" crates/app/src/git/command.rs && gq -q "GIT_TERMINAL_PROMPT" crates/app/src/git/command.rs'
 check "Git commands have a bounded execution timeout" bash -c 'gq -q "GIT_COMMAND_TIMEOUT" crates/app/src/git/command.rs && gq -q "child.kill" crates/app/src/git/command.rs'
 check "Git repo initialization is explicit and parent-repo safe" bash -c 'gq -q "InheritedRepository" crates/app/src/git/command.rs && gq -q "git-init-vault" crates/app/src/ui/window.rs'
-check "Git commit remains file-scoped including untracked intent-to-add" bash -c 'grep -q -- "--intent-to-add" crates/app/src/git/command.rs && grep -q "commit.*--only\|args(\[\"commit\", \"--only\"" crates/app/src/git/command.rs'
+check "Git commit remains file-scoped including untracked intent-to-add" bash -c 'grep -q -- "--intent-to-add" crates/app/src/git/command.rs && grep -q -e "commit.*--only" -e "args(\[\"commit\", \"--only\"" crates/app/src/git/command.rs'
 check "Git history preview is read-only and restore is one editor transaction" bash -c 'gq -q "PREVIEW" crates/app/src/ui/window.rs && gq -q "replace_all_as_transaction" crates/app/src/ui/window.rs && gq -q "replace_all_restore_is_a_single_undo_transaction" crates/core/tests/editor_properties.rs'
 check "Git history exposes date line stats preview and restore controls" bash -c 'gq -q "git-history-popup" crates/app/src/ui/window.rs && gq -q "entry.added" crates/app/src/ui/window.rs && gq -q "entry.deleted" crates/app/src/ui/window.rs && gq -q "icons::PLAY" crates/app/src/ui/window.rs'
 check "Git status work is skipped during historical preview" bash -c 'gq -A12 "fn maybe_dispatch_git_status" crates/app/src/ui/window.rs | grep -q "editor_is_historical_preview"'
 check "iteration-7 minimap research is bundled" test -f docs/architecture/inkvault-minimap-research-v1.md
 check "minimap plan rejects a second text editor and full-list measurement" bash -c 'gq -q "source-derived block minimap" docs/architecture/inkvault-minimap-research-v1.md && gq -q "measure_all()" docs/architecture/inkvault-minimap-research-v1.md && gq -q "второй editor" docs/architecture/inkvault-minimap-research-v1.md'
-check "minimap plan uses bounded async snapshots and source-line mapping" bash -c 'gq -q "coalescing worker" docs/architecture/inkvault-minimap-research-v1.md && gq -q "source-line viewport mapping" docs/architecture/inkvault-minimap-research-v1.md && grep -q "maximum 4096\|максимум 4096" docs/architecture/inkvault-minimap-research-v1.md'
+check "minimap plan uses bounded async snapshots and source-line mapping" bash -c 'gq -q "coalescing worker" docs/architecture/inkvault-minimap-research-v1.md && gq -q "source-line viewport mapping" docs/architecture/inkvault-minimap-research-v1.md && grep -q -e "maximum 4096" -e "максимум 4096" docs/architecture/inkvault-minimap-research-v1.md'
 check "minimap research records primary VS Code Zed and GPUI sources" bash -c 'gq -q "github.com/microsoft/vscode" docs/architecture/inkvault-minimap-research-v1.md && gq -q "github.com/zed-industries/zed" docs/architecture/inkvault-minimap-research-v1.md && gq -q "docs.rs/gpui/0.2.2" docs/architecture/inkvault-minimap-research-v1.md'
 
 # Iteration 8: file-scoped Git hardening, global reading mode, low-priority minimap, and editor indentation.
@@ -539,14 +539,14 @@ check "Tab and Shift-Tab stay in EditorAdapter with regression coverage" bash -c
 check "native app identity and title are explicit" bash -c 'gq -q "app_id: Some(\"io.inkvault.app\".into())" crates/app/src/bootstrap.rs && gq -q "title: Some(\"InkVault\".into())" crates/app/src/bootstrap.rs && gq -q "set_window_title(\"InkVault\")" crates/app/src/ui/window.rs'
 check "native menu exposes settings vault manager find link and zoom" bash -c 'gq -q "Settings…" crates/app/src/platform/app_menu.rs && gq -q "Vault Manager…" crates/app/src/platform/app_menu.rs && gq -q "Find in Note" crates/app/src/platform/app_menu.rs && gq -q "Open Link" crates/app/src/platform/app_menu.rs && gq -q "Zoom In" crates/app/src/platform/app_menu.rs'
 check "native application menu is installed before launch" bash -c 'gq -q "platform::app_menu::install(cx)" crates/app/src/main.rs && gq -q "cx.activate(true)" crates/app/src/main.rs'
-check "application zoom is persisted bounded and uses GPUI rem scaling" bash -c 'gq -q "pub ui_zoom: f32" crates/core/src/session.rs && gq -q "UI_ZOOM_MIN" crates/core/src/session.rs && gq -q "window.set_rem_size" crates/app/src/ui/window.rs && grep -q "Cmd/Ctrl+=\|cmd-=" crates/app/src/keymap.rs'
+check "application zoom is persisted bounded and uses GPUI rem scaling" bash -c 'gq -q "pub ui_zoom: f32" crates/core/src/session.rs && gq -q "UI_ZOOM_MIN" crates/core/src/session.rs && gq -q "window.set_rem_size" crates/app/src/ui/window.rs && grep -q -e "Cmd/Ctrl+=" -e "cmd-=" crates/app/src/keymap.rs'
 check "SVG icon sizing participates in rem zoom" grep_q 'rems\(size / 16\.0\)' crates/app/src/ui/icons.rs
 check "reading mode preserves physical source-line anchor" bash -c 'gq -A24 "fn toggle_reading_mode" crates/app/src/ui/window.rs | grep -q "source_line_for_block_index" && gq -A24 "fn toggle_reading_mode" crates/app/src/ui/window.rs | grep -q "pending_scroll_source_line = Some(top_source_line)"'
 check "file find has bounded worker and stale revision guards" bash -c 'gq -q "MAX_FIND_MATCHES: usize = 20_000" crates/app/src/find_in_file.rs && gq -q "inkvault-find-in-file" crates/app/src/find_in_file.rs && gq -A35 "fn apply_find_result" crates/app/src/ui/window.rs | grep -q "revision"'
 check "file find exposes case word regex next previous and close controls" bash -c 'gq -q "find-case" crates/app/src/ui/window.rs && gq -q "find-word" crates/app/src/ui/window.rs && gq -q "find-regex" crates/app/src/ui/window.rs && gq -q "find-previous" crates/app/src/ui/window.rs && gq -q "find-next" crates/app/src/ui/window.rs && gq -q "find-close" crates/app/src/ui/window.rs'
 check "Cmd Ctrl F is bound to in-file find" bash -c 'gq -q "KeyBinding::new(\"cmd-f\", FindInFile" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-f\", FindInFile" crates/app/src/keymap.rs'
 check "list soft-wrap uses a source-derived hanging content anchor" bash -c 'gq -q "list_content_start" crates/core/src/display_map/model.rs && gq -q "hanging_prefix_byte" crates/app/src/ui/editor_block.rs && gq -q "body_text" crates/app/src/ui/window.rs'
-check "task checkbox click stays one editor transaction" bash -c 'gq -q "toggle_task_checkbox_at" crates/core/src/document/editor_adapter.rs && grep -q "task toggle is one undoable editor transaction\|task_checkbox_toggle" crates/core/tests/editor_properties.rs || gq -q "task_checkbox" crates/core/tests/editor_properties.rs'
+check "task checkbox click stays one editor transaction" bash -c 'gq -q "toggle_task_checkbox_at" crates/core/src/document/editor_adapter.rs && grep -q -e "task toggle is one undoable editor transaction" -e "task_checkbox_toggle" crates/core/tests/editor_properties.rs || gq -q "task_checkbox" crates/core/tests/editor_properties.rs'
 check "internal link detection and navigation are keyboard and pointer accessible" bash -c 'gq -q "internal_link_at" crates/core/src/links.rs && gq -q "KeyBinding::new(\"cmd-enter\", OpenLink" crates/app/src/keymap.rs && gq -q "open_internal_link_at" crates/app/src/ui/window.rs'
 check "minimap preserves projected whitespace texture without a paint-segment cap" bash -c 'gq -q "minimap_uses_rendered_projection_not_raw_markdown_classification" crates/app/src/minimap/worker.rs && ! gq -q "MAX_SEGMENTS_PER_ROW" crates/app/src/minimap/worker.rs && gq -q "whitespace_gaps_remain_background_pixels" crates/app/src/minimap/rasterizer.rs'
 check "iteration-9 minimap follow-up records VS Code primary source" bash -c 'gq -q "github.com/microsoft/vscode" docs/architecture/inkvault-minimap-iteration-9-followup.md && gq -q "microsoft.github.io/monaco-editor" docs/architecture/inkvault-minimap-iteration-9-followup.md'
@@ -725,9 +725,9 @@ check "Iteration 15 architecture and report are bundled" bash -c 'test -f docs/a
 
 
 # Iteration 16: warning cleanup + narrow local WASM DocumentTransform plugin foundation.
-check "Iteration 15 warning-only minimap/image leftovers are removed" bash -c '! grep -q "visual_start_ratio_for_source_line\|visual_end_ratio_for_source_line\|source_line_for_visual_ratio" crates/app/src/minimap/model.rs && ! gq -A8 "pub struct PreparedImage" crates/app/src/ui/editor_block.rs | grep -q "pub source:"'
+check "Iteration 15 warning-only minimap/image leftovers are removed" bash -c '! grep -q -e "visual_start_ratio_for_source_line" -e "visual_end_ratio_for_source_line" -e "source_line_for_visual_ratio" crates/app/src/minimap/model.rs && ! gq -A8 "pub struct PreparedImage" crates/app/src/ui/editor_block.rs | grep -q "pub source:"'
 check "plugin runtime is an isolated crate with no app/core/GPUI dependency" bash -c 'test -f crates/plugin-runtime/src/lib.rs && gq -q "wasmtime.workspace = true" crates/plugin-runtime/Cargo.toml && ! gq -Eq "inkvault-core|inkvault-app|inkvault-search-index|gpui" crates/plugin-runtime/Cargo.toml'
-check "DocumentTransform WIT is one-shot value-in value-out with no live document authority" bash -c 'gq -q "run: func(input: transform-input)" wit/document-transform.wit && ! grep -q "resource document\|apply-edits\|snapshot:" wit/document-transform.wit && cmp -s wit/document-transform.wit sdk/wit/document-transform.wit'
+check "DocumentTransform WIT is one-shot value-in value-out with no live document authority" bash -c 'gq -q "run: func(input: transform-input)" wit/document-transform.wit && ! grep -q -e "resource document" -e "apply-edits" -e "snapshot:" wit/document-transform.wit && cmp -s wit/document-transform.wit sdk/wit/document-transform.wit'
 check "host owns transform identity revision validation and one-transaction mutation" bash -c 'gq -q "pub expected_revision: Revision" crates/app/src/plugins/transform.rs && gq -q "pub document_id: DocumentId" crates/app/src/plugins/transform.rs && gq -q "apply_batch_as_transaction" crates/core/src/document/editor_adapter.rs && gq -q "stale_or_overlapping_batch_is_inert" crates/core/src/document/editor_adapter.rs'
 check "local plugin install is fail-closed app-owned and supports enable disable uninstall" bash -c 'gq -q "reject_symlink(selected)" crates/app/src/plugins/store.rs && gq -q "fs::rename(&staging, &final_dir)" crates/app/src/plugins/store.rs && gq -q "pub fn set_enabled" crates/app/src/plugins/store.rs && gq -q "pub fn uninstall" crates/app/src/plugins/store.rs && gq -q "installed_bytes_are_immutable_until_the_plugin_is_removed" crates/app/src/plugins/store.rs && gq -q "install_rejects_symlinked_selected_component" crates/app/src/plugins/store.rs'
 check "plugin execution stays off GPUI foreground behind bounded per-plugin lanes" bash -c 'gq -q "async_channel::bounded::<PluginWorkerRequest>" crates/app/src/plugins/worker.rs && gq -q "inkvault-plugin-dispatch" crates/app/src/plugins/worker.rs && gq -q "inkvault-plugin-lane" crates/app/src/plugins/worker.rs && gq -q "sync_channel" crates/app/src/plugins/worker.rs && gq -q "PluginWorkerRequest::Run" crates/app/src/plugins/worker.rs'
@@ -1322,7 +1322,14 @@ check "Iteration 37 architecture decision and report are bundled" bash -c 'test 
 
 # Iteration 38: corrected target compile surfaces, editor/caret edge behavior, exclusive inline-title
 # editing, native macOS spelling decoration, explicit creation scope and click-vs-drag minimap input.
-check "Iteration 38 clears the supplied compile diagnostics and dead Read Aloud methods" bash -c 'gq -q "for node in self.vault.tree.nodes.iter()" crates/app/src/ui/window.rs && gq -q "VaultNodeKind::Markdown | VaultNodeKind::Image" crates/app/src/ui/window.rs && gq -q "into_any_element()" crates/app/src/ui/window.rs && ! gq -q "pub fn invalidate_if_stale" crates/app/src/plugins/read_aloud.rs && ! gq -q "pub fn cancel(&self)" crates/app/src/plugins/read_aloud.rs'
+# Iteration 46 reintroduced a Read Aloud `cancel`, but as live code rather than the dead
+# unit-returning helper this guard originally pinned: it now returns the superseded generation and
+# is called from the window. The guard therefore keeps asserting that the Iteration 38 removals
+# stay removed -- `invalidate_if_stale`, and the old `cancel` whose body only bumped the generation
+# and returned `()` -- and additionally pins the live replacement together with its caller, so the
+# pair cannot drift apart unnoticed again. The fixed-string form is deliberate: `(&self)` is a
+# literal in a BRE but a capture group in an ERE, and this audit falls back to an ERE engine.
+check "Iteration 38 clears the supplied compile diagnostics and dead Read Aloud methods" bash -c 'gq -q "for node in self.vault.tree.nodes.iter()" crates/app/src/ui/window.rs && gq -q "VaultNodeKind::Markdown | VaultNodeKind::Image" crates/app/src/ui/window.rs && gq -q "into_any_element()" crates/app/src/ui/window.rs && ! gq -q "pub fn invalidate_if_stale" crates/app/src/plugins/read_aloud.rs && ! gq -Fq "pub fn cancel(&self) {" crates/app/src/plugins/read_aloud.rs && gq -Fq "pub fn cancel(&self) -> Option<u64>" crates/app/src/plugins/read_aloud.rs && gq -Fq "read_aloud_recorder.cancel()" crates/app/src/ui/window.rs'
 check "Iteration 38 caret movement reaches document edges and edit reveal follows shaped post-layout geometry" bash -c 'gq -q "self.cursor.set_offset(self.rope.len(), modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "self.cursor.set_offset(0, modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "vertical_line_movement_uses_document_edges_when_there_is_no_adjacent_row" crates/core/tests/editor_properties.rs && gq -q "queue_active_caret_reveal_after_layout" crates/app/src/ui/window.rs && gq -q "pending_caret_reveal_precise" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window.rs && gq -q "caret_visibility_scroll_delta" crates/app/src/ui/window.rs'
 check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'gq -q "fall through to the rope logical-line mover" crates/app/src/ui/window.rs && gq -q "keyboard navigation" crates/app/src/ui/window.rs && gq -A105 "fn reveal_active_caret" crates/app/src/ui/window.rs | grep -q "editor_pointer_rows" && gq -A105 "fn reveal_active_caret" crates/app/src/ui/window.rs | grep -q "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT"'
 check "Iteration 38 filename editing has one caret, normalized fallback empty names and native click selection semantics" bash -c 'gq -q "fn default_rename_stem" crates/app/src/ui/window.rs && gq -q "normalize_rename_stem" crates/app/src/ui/window.rs && gq -q "edit.value.is_empty()" crates/app/src/ui/window.rs && gq -q "workspace.rename_edit.is_none()" crates/app/src/ui/window.rs && gq -q "fn rename_cursor_for_position" crates/app/src/ui/window.rs && gq -q "fn rename_word_range" crates/app/src/ui/window.rs && gq -q "event.click_count >= 3" crates/app/src/ui/window.rs && gq -q "event.click_count == 2" crates/app/src/ui/window.rs && gq -q "rename_double_click_word_range_is_utf8_safe_and_reaches_first_byte" crates/app/src/ui/window.rs'
@@ -1415,6 +1422,32 @@ check "Iteration 46 architecture handbook and report are bundled" bash -c 'test 
 # document request with a `suggestions` reply and the editor loses all misspelling underlines.
 check "macOS system spellcheck selects its bridge mode through a null-safe environment lookup" bash -c 'gq -q "function environmentString" crates/app/src/platform/macos.rs && gq -q "const word = environmentString" crates/app/src/platform/macos.rs && gq -q "const path = environmentString" crates/app/src/platform/macos.rs && gq -q "missing spell-check input" crates/app/src/platform/macos.rs && ! gq -q "rawWord" crates/app/src/platform/macos.rs'
 check "macOS system spellcheck covers both bridge modes with runtime regression tests" bash -c 'gq -q "system_spellcheck_answers_a_whole_document_request_with_ranges" crates/app/src/platform/macos.rs && gq -q "system_spellcheck_answers_a_word_request_with_suggestions" crates/app/src/platform/macos.rs && gq -q "fn reply_keys" crates/app/src/platform/macos.rs'
+
+# A BRE alternation (`\|`) is GNU- and BSD-grep syntax, but a POSIX-only engine -- the BusyBox or
+# toybox `grep` that a sandbox may put first on PATH -- reads the backslash-pipe as a literal pipe.
+# That difference is not cosmetic. A positive guard written that way merely fails, but a
+# `! grep -q "a\|b"` guard *passes* on such a host whatever the source contains, because the pattern
+# can never match anything: the negation is vacuous and the guard quietly stops guarding. Four
+# guards in this file were failing only on the engine, and two more had gone vacuous exactly that
+# way, so alternation is now written as repeated `-e` patterns -- which every engine reads
+# identically -- and the rule is enforced here rather than left to review. Only lines that open a
+# guard are scanned: the helpers above discuss `\|` in prose and match it as a literal on purpose,
+# and `search_q` already normalises the idiom for guards written before this rule existed.
+check "audit guards spell alternation with repeated -e rather than a BRE backslash pipe" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+import re
+helpers = ("tree_not_grep_q", "tree_grep_q", "grep_q", "gq", "not_grep", "search_q")
+offenders = []
+for number, line in enumerate(Path("scripts/source-audit.sh").read_text(encoding="utf-8").splitlines(), 1):
+    if not line.startswith("check ") or "\\|" not in line:
+        continue
+    without_helpers = line
+    for helper in helpers:
+        without_helpers = without_helpers.replace(helper, "")
+    if re.search(r"(?<![-\w])grep\b", without_helpers):
+        offenders.append(number)
+assert not offenders, f"raw grep with a BRE backslash pipe on line(s) {offenders}"
+PY2'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

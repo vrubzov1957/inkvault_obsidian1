@@ -428,6 +428,18 @@ fn push_unit_slices(
         while slice_end > slice_start && chars[slice_end - 1].ch.is_whitespace() {
             slice_end -= 1;
         }
+        // `ensure_tts_terminal` appends a full stop to a slice that does not already end in
+        // punctuation, so a slice that spent the entire `policy.max` budget would leave here one
+        // character over it -- and a single unbroken run of text with no whitespace to split on
+        // (CJK prose, a long URL, a repeated character) is exactly the case that fills the budget.
+        // Give that character back while the slice bounds are still known, which is what keeps
+        // every emitted segment within `MAX_SPEECH_SEGMENT_CHARS`.
+        if slice_end > slice_start
+            && slice_end - slice_start >= policy.max
+            && chars[slice_end - 1].ch.is_alphanumeric()
+        {
+            slice_end -= 1;
+        }
         if slice_start < slice_end {
             let text = chars[slice_start..slice_end]
                 .iter()
@@ -896,7 +908,9 @@ mod tests {
             .map(|segment| segment.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        assert_eq!(text, "Hello world. next");
+        // The tags must not reach the provider, the colon is spoken as a clause stop, and the
+        // projection terminates the line, so the spoken text ends with a full stop.
+        assert_eq!(text, "Hello world. next.");
     }
     #[test]
     fn configured_tts_chunk_policy_matches_iteration_target() {

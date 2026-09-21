@@ -21795,7 +21795,11 @@ impl WorkspaceWindow {
                                             div()
                                                 .flex_none()
                                                 .text_size(ui_text_px(&self.app.settings, 10.0))
-                                                .text_color(if render_active { LINK } else { TEXT_MUTED })
+                                                .text_color(if render_active {
+                                                    LINK
+                                                } else {
+                                                    TEXT_MUTED
+                                                })
                                                 .child(if render_active {
                                                     "Rendering to file"
                                                 } else {
@@ -21822,13 +21826,10 @@ impl WorkspaceWindow {
                                         })
                                         .when(render_queued > 0, |row| {
                                             row.child(
-                                                action(
-                                                    "read-aloud-render-clear",
-                                                    "Clear queue",
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.clear_read_aloud_render_queue(cx)
-                                                })),
+                                                action("read-aloud-render-clear", "Clear queue")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_read_aloud_render_queue(cx)
+                                                    })),
                                             )
                                         }),
                                 )

@@ -399,7 +399,9 @@ impl ReadAloudWorker {
 
     /// Queue one segment. `false` only means the scheduler thread is gone.
     pub fn speak(&self, request: SpeakRequest) -> bool {
-        self.requests.send(WorkerRequest::Queue(Box::new(request))).is_ok()
+        self.requests
+            .send(WorkerRequest::Queue(Box::new(request)))
+            .is_ok()
     }
 
     pub fn pause(&self) {
@@ -749,11 +751,7 @@ fn worker_wait_timeout(state: &WorkerState) -> Duration {
     }
 }
 
-fn handle_worker_request(
-    state: &mut WorkerState,
-    request: WorkerRequest,
-    tx: &Sender<SpeakEvent>,
-) {
+fn handle_worker_request(state: &mut WorkerState, request: WorkerRequest, tx: &Sender<SpeakEvent>) {
     match request {
         WorkerRequest::Queue(request) => match accept_request(state, (*request).clone()) {
             RequestAcceptance::Ignored => {}
@@ -1620,14 +1618,9 @@ impl ReadAloudRecorder {
     /// into Downloads, while the token closes the in-flight curl/WebSocket immediately. Without the
     /// token a cancel during a slow render could not take effect until the provider answered.
     pub fn cancel(&self) -> Option<u64> {
-        let active = self.active_cancellation.lock().unwrap().take();
-        if active.is_none() {
-            return None;
-        }
+        let active = self.active_cancellation.lock().unwrap().take()?;
         let generation = self.advance_generation();
-        if let Some(cancellation) = active {
-            cancellation.cancel();
-        }
+        active.cancel();
         Some(generation)
     }
 
@@ -2069,7 +2062,7 @@ mod tests {
 
     #[test]
     fn paused_worker_does_not_admit_another_synthesis() {
-        let (tx, _rx) = mpsc::sync_channel(4);
+        let (tx, _rx) = mpsc::channel();
         let mut worker = WorkerState {
             generation: Some(1),
             next_segment: Some(0),
@@ -2196,7 +2189,9 @@ mod tests {
     fn recording_cancel_invalidates_late_progress_from_the_old_worker() {
         let mut state = RecordingState::default();
         state.begin(7, 3);
-        state.cancel();
+        // The recorder hands the superseding generation to the state rather than deriving one, so a
+        // late event from the still-unwinding worker (generation 7) is already stale here.
+        state.cancel_at(8);
         assert_eq!(state.status, RecordingStatus::Idle);
         assert!(!state.apply(&RecordingEvent {
             generation: 7,
@@ -2301,7 +2296,7 @@ mod tests {
                 audio_seconds: None,
             },
         );
-        let (event_tx, _event_rx) = mpsc::sync_channel(16);
+        let (event_tx, _event_rx) = mpsc::channel();
 
         skip_worker_to(&mut state, 7, 1, &event_tx);
 
@@ -2411,7 +2406,7 @@ mod tests {
             attempt: 1,
             first_started,
         });
-        let (event_tx, _event_rx) = mpsc::sync_channel(32);
+        let (event_tx, _event_rx) = mpsc::channel();
 
         preempt_future_synthesis(&mut state, 3, &event_tx);
 
@@ -2433,7 +2428,7 @@ mod tests {
             next_segment: Some(0),
             ..Default::default()
         };
-        let (event_tx, _event_rx) = mpsc::sync_channel(128);
+        let (event_tx, _event_rx) = mpsc::channel();
         let metrics = SynthesisMetrics {
             characters: 9,
             render_seconds: 0.1,
@@ -2488,7 +2483,7 @@ mod tests {
             attempt: 1,
             first_started: Instant::now(),
         });
-        let (event_tx, _event_rx) = mpsc::sync_channel(16);
+        let (event_tx, _event_rx) = mpsc::channel();
 
         skip_worker_to(&mut state, 7, 2, &event_tx);
 
