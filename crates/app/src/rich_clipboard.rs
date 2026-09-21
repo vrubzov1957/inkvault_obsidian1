@@ -1,68 +1,84 @@
 //! Rich clipboard ingestion without introducing a second HTML/DOM runtime into the editor.
 //!
-//! GPUI 0.2.x exposes text/images on `ClipboardItem`, but not arbitrary MIME payloads. For an
-//! explicit paste action we therefore query the platform clipboard for `text/html` when it is
-//! available and convert the common rich-text subset to Markdown. Plain text remains the hard
-//! fallback, so a platform bridge failure can never make paste unusable.
+//! GPUI 0.2.x exposes text and images on `ClipboardItem`, but not arbitrary MIME payloads, so the
+//! editor paste path asks the platform for the clipboard's `text/html` flavour and converts the
+//! common rich-text subset to Markdown. Plain text stays the hard fallback: a read that fails,
+//! returns nothing, or converts to the text the clipboard already offers must never make paste
+//! unusable or reformat something the user expected to land verbatim.
 //!
-//! `main.rs` declares this module as `#[cfg(test)]`, so in production only the converter half is
-//! ever exercised and the platform bridge entry points have no non-test caller. They are kept
-//! deliberately (they are the reference path for a future asynchronous "Paste as Markdown"
-//! command), so dead-code analysis is silenced here rather than at each function.
-#![allow(dead_code)]
+//! Iteration 41 took this module out of the paste path because the platform read spawned a helper
+//! process on the foreground input handler -- about 120 ms per read on macOS, paid on *every*
+//! paste, including the overwhelmingly common case of a plain-text clipboard. The macOS read is now
+//! in-process ([`macos_pasteboard`], tens of microseconds), so conversion happens synchronously and
+//! `Cmd+V` behaves the way a Markdown editor is expected to behave. `Shift+Cmd+V` inserts the
+//! clipboard literally for the cases where conversion is not wanted.
 
 #[cfg(target_os = "macos")]
 use std::io::Write;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::process::{Command, Stdio};
 
+/// Whether [`platform_html`] can read the clipboard without starting a helper process, and
+/// therefore whether the synchronous paste handler may convert rich content at all.
+///
+/// macOS reads `NSPasteboard` in-process. The Windows bridge spawns PowerShell (~200-400 ms) and
+/// the Linux bridges spawn `wl-paste`/`xclip`; neither can run on the foreground input path without
+/// reintroducing exactly the delay this module exists to remove. Those platforms keep literal paste
+/// and their bridges stay reachable from tests only, until an in-process read lands for them:
+///
+/// * **Windows** — `GetClipboardData` for the registered `"HTML Format"` clipboard format, through
+///   the `windows` crate, in the same shape as [`macos_pasteboard`]: one small module carrying the
+///   single audited `#[allow(unsafe_code)]`, then flip this constant. `CF_HTML` carries a byte
+///   offset header before the markup, so the reader has to skip to the `StartHTML` fragment.
+/// * **Linux** — no in-process X11/Wayland binding exists in this workspace and `wl-paste`/`xclip`
+///   are already the cheapest option available, so this stays literal until one is added.
+pub const PASTE_READS_RICH_TEXT: bool = cfg!(target_os = "macos");
+
+/// Converts the clipboard's rich flavour to Markdown, or `None` when there is nothing to convert.
+///
+/// `None` means "insert `plain_text` verbatim", and it is the answer in three cases: the platform
+/// read failed, the clipboard carries no rich flavour, or the conversion produced exactly the plain
+/// text the clipboard already offers -- in which case converting could only reformat it.
 #[must_use]
 pub fn markdown_from_rich_clipboard(plain_text: &str) -> Option<String> {
-    let html = platform_html()?;
-    let markdown = html_to_markdown(&html);
+    platform_html().and_then(|html| markdown_replacement(&html, plain_text))
+}
+
+/// The decision half of [`markdown_from_rich_clipboard`], split out from the clipboard read so it
+/// can be tested directly. This is where the Iteration 41 complaint actually lived: the old code
+/// replaced the clipboard's plain text with the conversion whenever the two differed, with no way
+/// to ask for the literal text instead.
+fn markdown_replacement(html: &str, plain_text: &str) -> Option<String> {
+    let markdown = html_to_markdown(html);
     let markdown = markdown.trim().to_owned();
     (!markdown.is_empty() && markdown != plain_text.trim()).then_some(markdown)
 }
 
+/// [`markdown_from_rich_clipboard`] for the synchronous paste handler, which may only call it where
+/// the read is in-process (see [`PASTE_READS_RICH_TEXT`]).
+#[must_use]
+pub fn markdown_for_paste(plain_text: &str) -> Option<String> {
+    if !PASTE_READS_RICH_TEXT {
+        return None;
+    }
+    markdown_from_rich_clipboard(plain_text)
+}
+
 #[cfg(target_os = "macos")]
 fn platform_html() -> Option<String> {
-    // `NSPasteboard.PasteboardType.html` is not exposed by GPUI's ClipboardItem. AppleScript is a
-    // small system-provided bridge and avoids adding an AppKit/Objective-C dependency just for an
-    // explicit paste operation.
-    let script = [
-        "try",
-        "set richData to the clipboard as «class HTML»",
-        "return richData",
-        "on error",
-        "return \"\"",
-        "end try",
-    ];
-    let mut command = Command::new("/usr/bin/osascript");
-    for line in script {
-        command.arg("-e").arg(line);
-    }
-    if let Some(html) = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|raw| decode_applescript_html_data(&raw))
-    {
+    if let Some(html) = macos_pasteboard::read(macos_pasteboard::Flavour::Html) {
         return Some(html);
     }
+    // Word and Pages publish RTF, and some Cocoa controls publish it without an HTML flavour. The
+    // presence check above is in-process and costs microseconds, so the one helper process left on
+    // this path -- `textutil` -- runs only when the clipboard genuinely carries RTF and no HTML.
+    // That is rare enough to pay ~55 ms for; a plain-text clipboard never reaches this line.
+    macos_pasteboard::read(macos_pasteboard::Flavour::Rtf).and_then(|rtf| rtf_to_html(&rtf))
+}
 
-    // Word/Pages and some Cocoa controls publish RTF without an HTML flavor. macOS ships both
-    // commands, so convert that payload to HTML and feed the same Markdown pipeline.
-    let rtf = Command::new("/usr/bin/pbpaste")
-        .args(["-Prefer", "rtf"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success() && !output.stdout.is_empty())?
-        .stdout;
+/// Converts an RTF payload to HTML so it can share the Markdown pipeline.
+#[cfg(target_os = "macos")]
+fn rtf_to_html(rtf: &str) -> Option<String> {
     let mut child = Command::new("/usr/bin/textutil")
         .args(["-convert", "html", "-stdin", "-stdout"])
         .stdin(Stdio::piped())
@@ -70,7 +86,7 @@ fn platform_html() -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    child.stdin.as_mut()?.write_all(&rtf).ok()?;
+    child.stdin.as_mut()?.write_all(rtf.as_bytes()).ok()?;
     let output = child.wait_with_output().ok()?;
     output
         .status
@@ -80,36 +96,53 @@ fn platform_html() -> Option<String> {
         .filter(|html| html.contains('<'))
 }
 
-fn decode_applescript_html_data(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.contains('<') {
-        return Some(trimmed.to_owned());
+/// The single place in this workspace that is allowed to use `unsafe`.
+///
+/// GPUI 0.2.2's `ClipboardItem` carries text and images only, so the clipboard's HTML flavour has
+/// to come from AppKit directly. The alternative was `/usr/bin/osascript`, which measured ~120 ms
+/// per read because it starts an AppleScript interpreter and marshals the payload through a
+/// `data HTML` hex envelope; this reads the same pasteboard in tens of microseconds. The exception
+/// is a whole module rather than a single function so the audit can pin it by path, and
+/// `unsafe_code` stays `deny` in every other crate and module of the workspace.
+#[cfg(target_os = "macos")]
+mod macos_pasteboard {
+    #![allow(unsafe_code)]
+
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF};
+
+    /// A pasteboard flavour this module knows how to read as UTF-8 text.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Flavour {
+        Html,
+        Rtf,
     }
 
-    let prefix = "«data HTML";
-    let body = trimmed.strip_prefix(prefix)?.strip_suffix('»')?;
-    let mut hex = String::with_capacity(body.len());
-    for ch in body.chars() {
-        if ch.is_ascii_hexdigit() {
-            hex.push(ch);
-        } else if !ch.is_whitespace() {
-            return None;
-        }
+    /// Reads one pasteboard flavour, or `None` when the clipboard does not carry it.
+    ///
+    /// `generalPasteboard` is a process-wide singleton AppKit already owns, so there is no object
+    /// to retain and no autorelease pool to manage: the `NSString` is copied into a Rust `String`
+    /// before the call returns, and nothing borrowed from AppKit outlives it.
+    pub(super) fn read(flavour: Flavour) -> Option<String> {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        // The pasteboard type constants are `extern` statics, so merely naming one is an unsafe
+        // operation. That single expression is the entire reason this module carries the allowance.
+        let data_type = unsafe {
+            match flavour {
+                Flavour::Html => NSPasteboardTypeHTML,
+                Flavour::Rtf => NSPasteboardTypeRTF,
+            }
+        };
+        pasteboard
+            .stringForType(data_type)
+            .map(|value| value.to_string())
     }
-    if hex.is_empty() || !hex.len().is_multiple_of(2) {
-        return None;
-    }
-
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().as_chunks::<2>().0.iter() {
-        let pair = std::str::from_utf8(pair).ok()?;
-        bytes.push(u8::from_str_radix(pair, 16).ok()?);
-    }
-    String::from_utf8(bytes)
-        .ok()
-        .filter(|html| html.contains('<'))
 }
 
+/// Linux rich read, through the desktop clipboard tools.
+///
+/// Not on the paste path yet: this starts a helper process, so [`PASTE_READS_RICH_TEXT`] keeps the
+/// synchronous handler on literal paste here. Kept because it is the correct payload source for the
+/// day a native X11/Wayland binding replaces it.
 #[cfg(target_os = "linux")]
 fn platform_html() -> Option<String> {
     let attempts: [(&str, &[&str]); 2] = [
@@ -132,6 +165,13 @@ fn platform_html() -> Option<String> {
     })
 }
 
+/// Windows rich read, through PowerShell and the WinForms clipboard.
+///
+/// Not on the paste path yet: starting PowerShell costs hundreds of milliseconds, which is exactly
+/// why [`PASTE_READS_RICH_TEXT`] is false here. This is the working reference for the in-process
+/// port described there -- `GetClipboardData` for the registered `"HTML Format"` clipboard format,
+/// in the same shape as the macOS module above. WinForms returns the native `CF_HTML` payload
+/// unchanged, so a port must skip its byte-offset header and decode from `StartHTML`.
 #[cfg(target_os = "windows")]
 fn platform_html() -> Option<String> {
     // WinForms exposes the native CF_HTML payload without another crate. Keep the bridge scoped to
@@ -791,7 +831,7 @@ fn escape_markdown_text(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_applescript_html_data, html_to_markdown};
+    use super::{html_to_markdown, markdown_replacement};
 
     #[test]
     fn converts_common_rich_text_to_markdown() {
@@ -829,12 +869,19 @@ mod tests {
     }
 
     #[test]
-    fn decodes_macos_applescript_html_data_payload() {
-        let wrapped = "«data HTML3C703E48656C6C6F20D09CD0B8D1803C2F703E»";
-        assert_eq!(
-            decode_applescript_html_data(wrapped).as_deref(),
-            Some("<p>Hello Мир</p>")
-        );
+    fn identical_rich_text_falls_back_to_the_literal_clipboard() {
+        // Plain text that also happens to sit on the clipboard as HTML must not be rewritten.
+        assert_eq!(markdown_replacement("<p>just text</p>", "just text"), None);
+        // Nor may a conversion that collapses to nothing replace what the user copied.
+        assert_eq!(markdown_replacement("<p>   </p>", "just text"), None);
+    }
+
+    #[test]
+    fn rich_text_that_adds_structure_becomes_markdown() {
+        let converted = markdown_replacement("<h2>Title</h2><p>Body</p>", "Title\nBody")
+            .expect("structured HTML must convert");
+        assert!(converted.contains("## Title"), "{converted}");
+        assert!(converted.contains("Body"), "{converted}");
     }
 
     #[test]
@@ -894,5 +941,29 @@ mod iteration_15_tests {
     fn mark_tag_maps_to_obsidian_highlight_syntax() {
         let html = "<p><mark><strong>important</strong> text</mark></p>";
         assert_eq!(html_to_markdown(html), "==**important** text==");
+    }
+}
+
+#[cfg(test)]
+mod manual_clipboard_probe {
+    use super::markdown_from_rich_clipboard;
+    use std::time::Instant;
+
+    #[test]
+    fn probe_real_clipboard() {
+        let plain = "Release notes\nThis is bold and italic and inline().\nSee the documentation for details.\nFirst item\nSecond item\nQuoted text";
+        println!("PROBE_START");
+        let mut first = None;
+        for round in 0..6 {
+            let started = Instant::now();
+            let converted = markdown_from_rich_clipboard(plain);
+            let elapsed = started.elapsed().as_micros();
+            println!("round={round} elapsed_us={elapsed}");
+            if first.is_none() {
+                first = Some(converted);
+            }
+        }
+        println!("result={:?}", first.flatten());
+        println!("PROBE_END");
     }
 }

@@ -25,6 +25,7 @@ actions!(
         Cut,
         Copy,
         Paste,
+        PastePlainText,
         SelectAll,
         ToggleBold,
         ToggleItalic,

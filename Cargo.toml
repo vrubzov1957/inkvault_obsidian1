@@ -42,8 +42,15 @@ wasmtime = { version = "=48.0.1", default-features = false, features = ["std", "
 wasmtime-wasi = { version = "=48.0.1", default-features = false, features = ["p2"] }
 pulldown-cmark = { version = "=0.13.4", default-features = false }
 
+# `deny` rather than `forbid` so that exactly one module can opt in with `#[allow(unsafe_code)]`:
+# the macOS pasteboard read in `crates/app/src/rich_clipboard.rs`, which is the only way to get the
+# clipboard's HTML flavour without spawning a helper process (GPUI 0.2.2 exposes text and images
+# only, and `osascript` costs ~120 ms per read). `forbid` cannot be relaxed by an inner attribute,
+# so the exception has to be expressed here. It stays a hard error everywhere else, and the audit
+# guard "the single unsafe-code exception is confined to the macOS pasteboard reader" pins the
+# exception to that one file so a second one cannot appear unnoticed.
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -569,7 +569,74 @@ chunk=s[start:start+22000]
 assert chunk.index("if is_code") < chunk.index("else if is_hidden_only")
 PY2'
 check "tree and editor indentation guides are rendered" bash -c 'gq -q "indent_guide_count" crates/app/src/ui/editor_block.rs && gq -q "let mut indent_guides" crates/app/src/ui/window.rs && gq -q "let mut guide_layer" crates/app/src/ui/window.rs'
-check "rich clipboard converter remains covered while standard paste stays foreground-light" bash -c 'gq -q "markdown_from_rich_clipboard" crates/app/src/rich_clipboard.rs && gq -q "converts_common_rich_text_to_markdown" crates/app/src/rich_clipboard.rs && gq -B2 "mod rich_clipboard" crates/app/src/main.rs | grep -q "cfg(test)" && gq -A35 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "normalize_editor_paste_text" && ! gq -A35 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "markdown_from_rich_clipboard"'
+check "rich clipboard paste converts to Markdown in-process with a literal escape hatch" bash -c 'python3 - <<"PY3"
+from pathlib import Path
+
+converter = Path("crates/app/src/rich_clipboard.rs").read_text()
+main = Path("crates/app/src/main.rs").read_text()
+window = Path("crates/app/src/ui/window.rs").read_text()
+commands = Path("crates/app/src/commands.rs").read_text()
+keymap = Path("crates/app/src/keymap.rs").read_text()
+
+# Iteration 41 demoted the converter to a test-only module so that no helper process could run on
+# the foreground input path. It is a production module again; the cheapness now comes from the
+# in-process read rather than from dropping the feature.
+assert "mod rich_clipboard;" in main, "the rich clipboard module must be compiled into the binary"
+assert "#[cfg(test)]\nmod rich_clipboard;" not in main, "the module must not be test-only"
+
+# Conversion is gated on an in-process read, so a process-spawning bridge can never be reached
+# from the synchronous handler -- including when one is added for Windows or Linux.
+assert "pub const PASTE_READS_RICH_TEXT: bool = cfg!(target_os = \"macos\");" in converter
+assert "pub fn markdown_for_paste" in converter, "the paste handler needs a gated entry point"
+assert "if !PASTE_READS_RICH_TEXT {" in converter, "the gate must short-circuit the read"
+
+# The editor paste path converts, and still falls back to the literal clipboard text.
+paste = window[window.index("fn paste_editor_clipboard_inner"):]
+paste = paste[:paste.index("\n    fn ")]
+assert "markdown_for_paste" in paste, "the paste handler must attempt the conversion"
+assert "normalize_editor_paste_text" in paste, "literal paste must remain the fallback"
+assert "convert: bool" in paste and "if convert {" in paste, "the literal path must be selectable"
+
+# The escape hatch: action, both bindings, handler, registration and context-menu entry.
+assert "PastePlainText," in commands, "the plain-text paste action must be declared"
+assert "KeyBinding::new(\"cmd-shift-v\", PastePlainText, None)" in keymap
+assert "KeyBinding::new(\"ctrl-shift-v\", PastePlainText, None)" in keymap
+assert "fn on_paste_plain_text(&mut self, _: &PastePlainText" in window
+assert "on_action(cx.listener(Self::on_paste_plain_text))" in window
+# The context-menu entry must both exist and route to the literal path -- asserting the id alone
+# would still pass if "Paste as Plain Text" were wired to the converting handler.
+menu = window.index("context-paste-plain-text")
+assert "paste_editor_clipboard_literal" in window[menu : menu + 400], \
+    "the context-menu escape hatch must paste literally"
+PY3'
+check "the single unsafe-code exception is confined to the macOS pasteboard reader" bash -c 'python3 - <<"PY4"
+from pathlib import Path
+
+allowed = "crates/app/src/rich_clipboard.rs"
+
+# The workspace denies unsafe code; the one module that opts back in is pinned by path, so a
+# second exception anywhere else in the tree fails here rather than at review time.
+lint = Path("Cargo.toml").read_text()
+assert "unsafe_code = \"deny\"" in lint, "the workspace must deny unsafe code by default"
+assert "unsafe_code = \"forbid\"" not in lint, "forbid cannot be relaxed by the audited module"
+
+offenders = []
+for path in sorted(Path(".").rglob("*.rs")):
+    if {"target", "dist", ".git"} & set(path.parts):
+        continue
+    if "allow(unsafe_code)" in path.read_text(encoding="utf-8", errors="replace"):
+        if path.as_posix() != allowed:
+            offenders.append(path.as_posix())
+assert not offenders, f"unsafe_code may only be allowed in {allowed}: {offenders}"
+
+rich = Path(allowed).read_text()
+assert rich.count("#![allow(unsafe_code)]") == 1, "exactly one module may opt in"
+start = rich.index("mod macos_pasteboard {")
+body = rich[start:rich.index("\n}\n", start)]
+assert "#![allow(unsafe_code)]" in body, "the allowance must sit on the pasteboard module"
+assert body.count("unsafe {") == 1, "the exception must stay a single expression"
+assert "NSPasteboardTypeHTML" in body and "NSPasteboardTypeRTF" in body
+PY4'
 check "settings open in a standalone GPUI window" bash -c 'gq -q "pub struct SettingsWindow" crates/app/src/ui/window.rs && gq -q "pub fn open_settings_window" crates/app/src/bootstrap.rs && gq -A35 "fn open_settings" crates/app/src/ui/window.rs | grep -q "open_settings_window"'
 
 # Iteration 11: Git-history polish, shaped visual-row caret movement, GPUI platform input/IME,
@@ -648,7 +715,18 @@ check "scoped FTS escapes SQL LIKE wildcard path characters" bash -c 'gq -q "esc
 check "Git history rows occupy the full list width" bash -c 'gq -A120 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -A8 "git-history-row-" | grep -q "w_full()" && ! gq -A8 "git-history-row-" crates/app/src/ui/window.rs | grep -q "mx_1()"'
 check "short minimap documents keep fixed visual-row pitch from the top" bash -c 'gq -q "MINIMAP_VISUAL_ROW_PITCH_PX" crates/app/src/minimap/rasterizer.rs && gq -q "short_documents_pack_visual_rows_at_the_top_without_vertical_stretch" crates/app/src/minimap/rasterizer.rs'
 check "long minimap sampling uses projected visual geometry rather than semantic prominence" bash -c 'gq -q "long_document_sampling_uses_geometric_representatives_including_blank_lines" crates/app/src/minimap/worker.rs && gq -q "visual_row_start" crates/app/src/minimap/model.rs && ! gq -q "existing_priority" crates/app/src/minimap/worker.rs'
-check "macOS rich clipboard decodes AppleScript HTML data and inline styles" bash -c 'gq -q "decode_applescript_html_data" crates/app/src/rich_clipboard.rs && gq -q "decodes_macos_applescript_html_data_payload" crates/app/src/rich_clipboard.rs && gq -q "converts_inline_css_rich_text_markers" crates/app/src/rich_clipboard.rs'
+check "rich clipboard converter handles inline CSS and CF_HTML payload shapes in-process" bash -c 'python3 - <<"PY5"
+from pathlib import Path
+rich = Path("crates/app/src/rich_clipboard.rs").read_text()
+for regression in ("converts_inline_css_rich_text_markers", "ignores_cf_html_prefix_and_script_contents"):
+    assert regression in rich, f"the {regression} regression must stay covered"
+assert "mod macos_pasteboard" in rich, "the macOS read must be the in-process pasteboard module"
+assert "NSPasteboardTypeHTML" in rich and "NSPasteboardTypeRTF" in rich
+# ADR-0038 replaced the AppleScript bridge: the «data HTML...» hex envelope only ever existed
+# because osascript was in the middle, so both the decoder and the child process are gone.
+assert "decode_applescript_html_data" not in rich, "the AppleScript decoder was removed by ADR-0038"
+assert "Command::new(\"/usr/bin/osascript\")" not in rich, "the paste path must not spawn osascript"
+PY5'
 check "Spotlight placeholder is presentation-only and caret is zero-width" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()

@@ -3198,6 +3198,7 @@ dependencies = [
  "inkvault-core",
  "inkvault-plugin-runtime",
  "inkvault-search-index",
+ "objc2-app-kit",
  "regex",
  "security-framework",
  "serde",

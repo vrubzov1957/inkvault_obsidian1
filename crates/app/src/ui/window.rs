@@ -30,6 +30,7 @@ use crate::{
         tts_host::{self, PluginTtsBackend},
     },
     render_telemetry::{self, Counter, Stage},
+    rich_clipboard,
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
     spellcheck::{
         SpellSuggestionRequest, SpellSuggestionResult, SpellcheckRequest, SpellcheckResult,
@@ -15790,7 +15791,24 @@ impl WorkspaceWindow {
         true
     }
 
+    /// Standard paste: insert the clipboard's rich flavour as Markdown where the platform can read
+    /// it in-process, and the literal text everywhere else.
+    ///
+    /// Conversion is opportunistic by design. [`rich_clipboard::markdown_for_paste`] answers `None`
+    /// whenever there is nothing to convert -- no rich flavour on the clipboard, an unreadable
+    /// pasteboard, or a conversion that would only reproduce the text we already have -- and `None`
+    /// means "insert what the clipboard says, verbatim". So a plain-text paste still costs one
+    /// clipboard read and no helper process, which is what Iteration 41 was protecting.
     fn paste_editor_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        self.paste_editor_clipboard_inner(true, cx)
+    }
+
+    /// `Shift+Cmd+V`: the escape hatch that skips conversion entirely.
+    fn paste_editor_clipboard_literal(&mut self, cx: &mut Context<Self>) -> bool {
+        self.paste_editor_clipboard_inner(false, cx)
+    }
+
+    fn paste_editor_clipboard_inner(&mut self, convert: bool, cx: &mut Context<Self>) -> bool {
         if self.editor_is_read_only() {
             self.show_read_only_edit_notice();
             cx.notify();
@@ -15802,10 +15820,15 @@ impl WorkspaceWindow {
         if plain_text.is_empty() {
             return false;
         }
-        // Standard paste is deliberately literal and synchronous: GPUI already gives us the
-        // clipboard text, so do not spawn osascript/PowerShell/xclip or run HTML->Markdown on the
-        // foreground input path. Preserve every blank line and only canonicalize CRLF/CR.
-        let text = normalize_editor_paste_text(&plain_text);
+        // Preserve every blank line and only canonicalize CRLF/CR; the Markdown path returns
+        // already-normalized text because it is assembled from parsed nodes rather than sliced out
+        // of the clipboard. Falling back to the literal text keeps the historical guarantees.
+        let text = if convert {
+            rich_clipboard::markdown_for_paste(&plain_text)
+                .unwrap_or_else(|| normalize_editor_paste_text(&plain_text))
+        } else {
+            normalize_editor_paste_text(&plain_text)
+        };
         let Some(id) = self.vault.active_document else {
             return false;
         };
@@ -15875,6 +15898,23 @@ impl WorkspaceWindow {
             self.paste_search_input_clipboard(cx)
         } else {
             self.paste_editor_clipboard(cx)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+    /// `Shift+Cmd+V`. Every input surface pastes literally here: the escape hatch is about the
+    /// clipboard's flavour, not about which field has focus, so the text inputs get the same
+    /// guarantee as the editor.
+    fn on_paste_plain_text(&mut self, _: &PastePlainText, _: &mut Window, cx: &mut Context<Self>) {
+        let changed = if self.rename_edit.is_some() {
+            self.paste_rename_clipboard(cx)
+        } else if self.vault_switcher_accepts_platform_input() {
+            self.paste_vault_switcher_clipboard(cx)
+        } else if self.search_accepts_platform_input() {
+            self.paste_search_input_clipboard(cx)
+        } else {
+            self.paste_editor_clipboard_literal(cx)
         };
         if changed {
             cx.notify();
@@ -24926,6 +24966,15 @@ impl WorkspaceWindow {
                                 cx.notify();
                             })),
                     )
+                    .child(
+                        item_base("context-paste-plain-text")
+                            .child("Paste as Plain Text")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.paste_editor_clipboard_literal(cx);
+                                cx.notify();
+                            })),
+                    )
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
                         item_base("context-select-all")
@@ -27244,6 +27293,7 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_paste_plain_text))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_keep_mine))
             .on_action(cx.listener(Self::on_reload_disk))

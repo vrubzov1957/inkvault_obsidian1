@@ -44,6 +44,11 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-c", Copy, None),
         KeyBinding::new("cmd-v", Paste, None),
         KeyBinding::new("ctrl-v", Paste, None),
+        // The literal escape hatch: insert the clipboard exactly as text, skipping the
+        // rich-text -> Markdown conversion that `Paste` performs where the platform read is
+        // in-process. Mirrors the "Paste as plain text" binding Markdown editors use.
+        KeyBinding::new("cmd-shift-v", PastePlainText, None),
+        KeyBinding::new("ctrl-shift-v", PastePlainText, None),
         KeyBinding::new("cmd-a", SelectAll, None),
         KeyBinding::new("ctrl-a", SelectAll, None),
         KeyBinding::new("cmd-b", ToggleBold, None),

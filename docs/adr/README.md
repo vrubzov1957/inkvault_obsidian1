@@ -41,3 +41,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0035: Iteration 44 provider-aware Read Aloud admission and edit continuity](0035-iteration-44-provider-aware-read-aloud-and-edit-continuity.md)
 - [ADR-0036: Iteration 45 TTS input, liveness and reviewed OmniVoice ownership](0036-iteration-45-tts-input-liveness-and-reviewed-omnivoice.md)
 - [ADR-0037: Iteration 46 TTS transport liveness and render control](0037-iteration-46-tts-transport-liveness-and-render-control.md)
+- [ADR-0038: In-process rich clipboard paste with a literal escape hatch](0038-in-process-rich-clipboard-paste.md)
