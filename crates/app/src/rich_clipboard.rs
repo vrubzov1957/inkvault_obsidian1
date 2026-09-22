@@ -212,29 +212,53 @@ struct InlineStyle {
 }
 
 impl InlineStyle {
-    fn open(self, state: &mut HtmlMarkdown) {
-        if self.strike {
-            state.push_raw("~~");
-        }
-        if self.bold {
-            state.push_raw("**");
-        }
-        if self.italic {
-            state.push_raw("*");
-        }
+    /// Whether this style contributes any Markdown delimiter at all.
+    fn is_plain(self) -> bool {
+        !(self.strike || self.bold || self.italic)
     }
 
-    fn close(self, state: &mut HtmlMarkdown) {
-        if self.italic {
-            state.push_raw("*");
+    /// The delimiter this style opens with, outermost first (`~~**` for strike + bold).
+    fn opening_marker(self) -> String {
+        let mut marker = String::new();
+        if self.strike {
+            marker.push_str("~~");
         }
         if self.bold {
-            state.push_raw("**");
+            marker.push_str("**");
+        }
+        if self.italic {
+            marker.push('*');
+        }
+        marker
+    }
+
+    /// The delimiter that closes the same style, innermost first.
+    fn closing_marker(self) -> String {
+        let mut marker = String::new();
+        if self.italic {
+            marker.push('*');
+        }
+        if self.bold {
+            marker.push_str("**");
         }
         if self.strike {
-            state.push_raw("~~");
+            marker.push_str("~~");
         }
+        marker
     }
+}
+
+/// One emphasis element, from its opening tag to its closing tag.
+///
+/// The opening delimiter is written lazily, when the first real content arrives, so that whitespace
+/// carried inside the tag stays outside the delimiter. Markdown only reads `**text**` as emphasis
+/// while the delimiters touch the text, so `<strong> bold </strong>` has to become `**bold**` --
+/// emitting `** bold **` instead leaves the reader unable to tell whether the bold starts at the
+/// opening delimiter or ends at the closing one, and renders as literal asterisks.
+struct EmphasisFrame {
+    opening: String,
+    closing: String,
+    written: bool,
 }
 
 #[derive(Default)]
@@ -244,6 +268,12 @@ struct HtmlMarkdown {
     list_item_content: Vec<bool>,
     links: Vec<Option<String>>,
     inline_styles: Vec<InlineStyle>,
+    /// Every emphasis element currently open, outermost first. Delimiters are written from here
+    /// once there is content for them to hug.
+    emphasis: Vec<EmphasisFrame>,
+    /// A space the source earned but that has not been placed yet, because only the next write
+    /// decides which side of an emphasis delimiter it belongs on.
+    pending_space: bool,
     quote_depth: usize,
     pre_depth: usize,
     code_depth: usize,
@@ -260,8 +290,21 @@ impl HtmlMarkdown {
     }
 
     fn push_raw(&mut self, text: &str) {
+        self.push_raw_with(text, true);
+    }
+
+    /// Writes a delimiter without first placing the held-back space. A closing delimiter has to
+    /// touch the content it closes, so any space earned inside the element belongs after it.
+    fn push_marker(&mut self, marker: &str) {
+        self.push_raw_with(marker, false);
+    }
+
+    fn push_raw_with(&mut self, text: &str, place_pending_space: bool) {
         if text.is_empty() {
             return;
+        }
+        if place_pending_space {
+            self.flush_pending_space();
         }
         let quote_depth = self.quote_depth;
         let sink = self.sink();
@@ -275,7 +318,73 @@ impl HtmlMarkdown {
         }
     }
 
+    /// Writes the space the source earned, unless the sink already separates the two sides --
+    /// either nothing precedes it, or it ends in a newline.
+    fn flush_pending_space(&mut self) {
+        if !self.pending_space {
+            return;
+        }
+        self.pending_space = false;
+        if self
+            .sink()
+            .chars()
+            .next_back()
+            .is_some_and(|last| !last.is_whitespace())
+        {
+            self.sink().push(' ');
+        }
+    }
+
+    /// Opens an emphasis element. Nothing is written yet; [`Self::write_emphasis_openers`] emits
+    /// the delimiter once there is content for it to hug.
+    fn open_emphasis(&mut self, opening: &str, closing: &str) {
+        if opening.is_empty() {
+            return;
+        }
+        // Two adjacent inline elements with no whitespace between them would otherwise produce a
+        // merged delimiter run (`*a***b**`), which re-parses as something else. Separate them the
+        // way the source's own whitespace would have.
+        if self.emphasis.is_empty()
+            && self
+                .sink()
+                .chars()
+                .next_back()
+                .is_some_and(|last| matches!(last, '*' | '~' | '`' | '='))
+        {
+            self.pending_space = true;
+        }
+        self.emphasis.push(EmphasisFrame {
+            opening: opening.to_owned(),
+            closing: closing.to_owned(),
+            written: false,
+        });
+    }
+
+    /// Emits every delimiter that is still waiting for content, outermost first.
+    fn write_emphasis_openers(&mut self) {
+        for index in 0..self.emphasis.len() {
+            if self.emphasis[index].written {
+                continue;
+            }
+            self.emphasis[index].written = true;
+            let opening = self.emphasis[index].opening.clone();
+            self.push_marker(&opening);
+        }
+    }
+
+    /// Closes the innermost emphasis element. A frame that never received content is dropped, so an
+    /// empty `<b></b>` cannot leave a stray delimiter pair behind.
+    fn close_emphasis(&mut self) {
+        let Some(frame) = self.emphasis.pop() else {
+            return;
+        };
+        if frame.written {
+            self.push_marker(&frame.closing);
+        }
+    }
+
     fn newline(&mut self) {
+        self.pending_space = false;
         let sink = self.sink();
         if !sink.ends_with('\n') {
             sink.push('\n');
@@ -283,6 +392,7 @@ impl HtmlMarkdown {
     }
 
     fn paragraph_break(&mut self) {
+        self.pending_space = false;
         let sink = self.sink();
         while sink.ends_with(" \n") {
             sink.truncate(sink.len() - 2);
@@ -301,6 +411,7 @@ impl HtmlMarkdown {
     }
 
     fn list_hard_break(&mut self) {
+        self.pending_space = false;
         let prefix = self.list_continuation_prefix();
         let sink = self.sink();
         while sink.ends_with(' ') {
@@ -311,6 +422,7 @@ impl HtmlMarkdown {
     }
 
     fn list_paragraph_break(&mut self) {
+        self.pending_space = false;
         let prefix = self.list_continuation_prefix();
         let sink = self.sink();
         while sink.ends_with(' ') {
@@ -357,14 +469,11 @@ impl HtmlMarkdown {
             collapsed.push(ch);
         }
         if collapsed.is_empty() {
-            if decoded.chars().any(char::is_whitespace)
-                && self
-                    .sink()
-                    .chars()
-                    .next_back()
-                    .is_some_and(|last| matches!(last, '*' | '~' | '`' | '='))
-            {
-                self.push_raw(" ");
+            // A whitespace-only node carries the separation between two runs of text. Hold it back
+            // rather than writing it here: if the next thing to be written is an emphasis
+            // delimiter, the space has to stay outside it.
+            if text.chars().next().is_some_and(char::is_whitespace) {
+                self.pending_space = true;
             }
             return;
         }
@@ -374,18 +483,16 @@ impl HtmlMarkdown {
         } else {
             escape_markdown_text(&collapsed)
         };
-        let needs_space = self
-            .sink()
-            .chars()
-            .next_back()
-            .is_some_and(|last| !last.is_whitespace())
-            && text.chars().next().is_some_and(char::is_whitespace);
-        if needs_space {
-            self.push_raw(" ");
+        if text.chars().next().is_some_and(char::is_whitespace) {
+            self.pending_space = true;
         }
+        // The held-back space goes first, so an emphasis delimiter still waiting to be written is
+        // emitted after it and ends up touching this text rather than the space.
+        self.flush_pending_space();
+        self.write_emphasis_openers();
         self.push_raw(&escaped);
         if text.chars().next_back().is_some_and(char::is_whitespace) {
-            self.push_raw(" ");
+            self.pending_space = true;
         }
     }
 
@@ -409,20 +516,9 @@ impl HtmlMarkdown {
             }
             "span" => {
                 let style = inline_style_from_attrs(attrs);
-                // Separate adjacent semantic inline spans. Browsers commonly emit a literal
-                // whitespace node between spans, but rich clipboard sources may collapse it.
-                // Without this guard Markdown markers can merge (`***Bold***~~Strike~~`) and
-                // change the meaning when pasted back.
-                if self.inline_styles.is_empty()
-                    && self
-                        .sink()
-                        .chars()
-                        .next_back()
-                        .is_some_and(|last| matches!(last, '*' | '~' | '`' | '='))
-                {
-                    self.push_raw(" ");
+                if !style.is_plain() {
+                    self.open_emphasis(&style.opening_marker(), &style.closing_marker());
                 }
-                style.open(self);
                 self.inline_styles.push(style);
             }
             "br" => {
@@ -438,13 +534,13 @@ impl HtmlMarkdown {
                 self.push_raw(&"#".repeat(level.clamp(1, 6)));
                 self.push_raw(" ");
             }
-            "mark" => self.push_raw("=="),
-            "strong" | "b" => self.push_raw("**"),
-            "em" | "i" => self.push_raw("*"),
-            "del" | "s" | "strike" => self.push_raw("~~"),
+            "mark" => self.open_emphasis("==", "=="),
+            "strong" | "b" => self.open_emphasis("**", "**"),
+            "em" | "i" => self.open_emphasis("*", "*"),
+            "del" | "s" | "strike" => self.open_emphasis("~~", "~~"),
             "code" if self.pre_depth == 0 => {
                 self.code_depth += 1;
-                self.push_raw("`");
+                self.open_emphasis("`", "`");
             }
             "pre" => {
                 self.paragraph_break();
@@ -539,17 +635,19 @@ impl HtmlMarkdown {
                 }
             }
             "span" => {
-                if let Some(style) = self.inline_styles.pop() {
-                    style.close(self);
+                // Only a span that contributed a delimiter owns a frame to pop.
+                let style = self.inline_styles.pop();
+                if style.is_some_and(|style| !style.is_plain()) {
+                    self.close_emphasis();
                 }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.paragraph_break(),
-            "mark" => self.push_raw("=="),
-            "strong" | "b" => self.push_raw("**"),
-            "em" | "i" => self.push_raw("*"),
-            "del" | "s" | "strike" => self.push_raw("~~"),
+            "mark" => self.close_emphasis(),
+            "strong" | "b" => self.close_emphasis(),
+            "em" | "i" => self.close_emphasis(),
+            "del" | "s" | "strike" => self.close_emphasis(),
             "code" if self.pre_depth == 0 => {
-                self.push_raw("`");
+                self.close_emphasis();
                 self.code_depth = self.code_depth.saturating_sub(1);
             }
             "pre" => {
@@ -944,26 +1042,57 @@ mod iteration_15_tests {
     }
 }
 
+/// Rich sources routinely carry whitespace inside the emphasis tag -- `<strong> word </strong>` is
+/// what a browser emits when the selection starts one character early. Markdown only reads a
+/// delimiter pair as emphasis while both delimiters touch the text, so `** word **` renders as
+/// literal asterisks and leaves the reader unable to tell which end the bold was meant to cover.
+/// These regressions pin the whitespace to the outside of the delimiters.
 #[cfg(test)]
-mod manual_clipboard_probe {
-    use super::markdown_from_rich_clipboard;
-    use std::time::Instant;
+mod emphasis_whitespace_tests {
+    use super::html_to_markdown;
 
     #[test]
-    fn probe_real_clipboard() {
-        let plain = "Release notes\nThis is bold and italic and inline().\nSee the documentation for details.\nFirst item\nSecond item\nQuoted text";
-        println!("PROBE_START");
-        let mut first = None;
-        for round in 0..6 {
-            let started = Instant::now();
-            let converted = markdown_from_rich_clipboard(plain);
-            let elapsed = started.elapsed().as_micros();
-            println!("round={round} elapsed_us={elapsed}");
-            if first.is_none() {
-                first = Some(converted);
-            }
-        }
-        println!("result={:?}", first.flatten());
-        println!("PROBE_END");
+    fn whitespace_on_both_sides_of_an_emphasis_run_lands_outside_the_delimiters() {
+        assert_eq!(
+            html_to_markdown("<p>This is <strong> bold </strong> text.</p>"),
+            "This is **bold** text."
+        );
+    }
+
+    #[test]
+    fn leading_whitespace_inside_emphasis_stays_before_the_delimiter() {
+        assert_eq!(html_to_markdown("<p>a <b> word</b> b</p>"), "a **word** b");
+    }
+
+    #[test]
+    fn trailing_whitespace_inside_emphasis_stays_after_the_delimiter() {
+        assert_eq!(html_to_markdown("<p>a<b>word </b>b</p>"), "a**word** b");
+    }
+
+    #[test]
+    fn every_inline_emphasis_kind_hugs_its_text() {
+        assert_eq!(html_to_markdown("<p><em> a </em></p>"), "*a*");
+        assert_eq!(html_to_markdown("<p><del> a </del></p>"), "~~a~~");
+        assert_eq!(html_to_markdown("<p><code> a </code></p>"), "`a`");
+        assert_eq!(html_to_markdown("<p><mark> a </mark></p>"), "==a==");
+    }
+
+    #[test]
+    fn inline_css_span_delimiters_hug_their_text() {
+        let html = r#"<p><span style="font-weight: 700"> bold </span></p>"#;
+        assert_eq!(html_to_markdown(html), "**bold**");
+    }
+
+    #[test]
+    fn nested_emphasis_keeps_inner_whitespace_outside_the_inner_delimiter() {
+        assert_eq!(
+            html_to_markdown("<p><strong>bold <em> and italic </em></strong></p>"),
+            "**bold *and italic***"
+        );
+    }
+
+    #[test]
+    fn emphasis_that_never_receives_content_leaves_no_stray_delimiters() {
+        assert_eq!(html_to_markdown("<p>a<b></b>b</p>"), "ab");
     }
 }

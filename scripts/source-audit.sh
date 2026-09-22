@@ -609,6 +609,43 @@ menu = window.index("context-paste-plain-text")
 assert "paste_editor_clipboard_literal" in window[menu : menu + 400], \
     "the context-menu escape hatch must paste literally"
 PY3'
+check "emphasis delimiters are written only once they have text to hug" bash -c 'python3 - <<"PY6"
+from pathlib import Path
+
+rich = Path("crates/app/src/rich_clipboard.rs").read_text()
+
+# `<strong> bold </strong>` must not become `** bold **`. Markdown only reads a delimiter pair as
+# emphasis while both delimiters touch the text, so `** bold **` renders as literal asterisks and
+# leaves the reader unable to tell which end the emphasis was meant to cover. The converter
+# therefore defers the opening delimiter until content arrives, and holds whitespace back until it
+# knows which side of a delimiter it belongs on.
+for helper in ("fn open_emphasis(", "fn write_emphasis_openers(", "fn close_emphasis(", "fn push_marker("):
+    assert helper in rich, f"the deferred-delimiter helper {helper} is missing"
+assert "\n    pending_space: bool," in rich, "whitespace must be held back, not written where it is read"
+assert "fn flush_pending_space(" in rich
+assert "self.pending_space = true;" in rich, "source whitespace must defer to the held-back field"
+assert "self.flush_pending_space();\n        self.write_emphasis_openers();" in rich, \
+    "the held-back space must be placed before the deferred delimiter, not after it"
+
+# Every emphasis tag has to go through the deferred path instead of writing its delimiter inline.
+for opening in ("\"mark\" => self.open_emphasis(\"==\", \"==\")",
+                "\"strong\" | \"b\" => self.open_emphasis(\"**\", \"**\")",
+                "\"em\" | \"i\" => self.open_emphasis(\"*\", \"*\")",
+                "\"del\" | \"s\" | \"strike\" => self.open_emphasis(\"~~\", \"~~\")"):
+    assert opening in rich, f"this emphasis tag must defer its delimiter: {opening}"
+for closing in ("\"mark\" => self.close_emphasis()",
+                "\"strong\" | \"b\" => self.close_emphasis()",
+                "\"em\" | \"i\" => self.close_emphasis()",
+                "\"del\" | \"s\" | \"strike\" => self.close_emphasis()"):
+    assert closing in rich, f"this emphasis close must pop the frame stack: {closing}"
+
+# The whitespace regressions themselves.
+for regression in ("whitespace_on_both_sides_of_an_emphasis_run_lands_outside_the_delimiters",
+                   "leading_whitespace_inside_emphasis_stays_before_the_delimiter",
+                   "trailing_whitespace_inside_emphasis_stays_after_the_delimiter",
+                   "emphasis_that_never_receives_content_leaves_no_stray_delimiters"):
+    assert regression in rich, f"the {regression} regression must stay covered"
+PY6'
 check "the single unsafe-code exception is confined to the macOS pasteboard reader" bash -c 'python3 - <<"PY4"
 from pathlib import Path
 
