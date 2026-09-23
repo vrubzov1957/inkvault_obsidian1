@@ -70,6 +70,27 @@ rows (and the Flat list rows) act on **mouse-down**, not on click, so a press in
 resize landed on whichever row sat under the cursor and opened a file. The band was also narrow
 enough that the border itself was a coin flip.
 
+Two follow-ups were reported against the first fix and are part of the same decision:
+
+- **The pointer still showed the text caret on the band.** The band did set
+  `CursorStyle::ResizeLeftRight`, but a `cursor()` on a `div` is a hitbox-scoped request and GPUI
+  resolves the pointer cursor from the *last painted hovered* request. The editor surface is painted
+  after the sidebar, so its `IBeam` won on the half of the band that lies outside the sidebar — which
+  is exactly where a hand reaches for the seam. The band highlighted (its hover group worked) while
+  the cursor stayed a caret.
+- **A right-click pinned a highlight to the pressed row.** The row background was
+  `if active { BG_SELECTED } else if selected { BG_HOVER }`, with
+  `selected = vault.selected_node == Some(id)`. `selected_node` is set on *every* row press,
+  including the right-click handler, so a right-click left the row wearing `BG_HOVER` until the next
+  press — and so did a left-click on a folder or an image, neither of which is ever `active`.
+
+### 5. The sidebar row highlight is not a selection state
+
+`vault.selected_node` is a *functional* selection: `begin_rename_selected` and the context-menu
+actions use it as the target of the next file operation. It was also being used as a visual state,
+which is what made a press leave a permanent highlight. The two roles are separated here: the fixed
+background is the active tab's file and nothing else.
+
 ## Decision
 
 ### One authority per quantity, and freshness gates only the claim that needs it
@@ -139,6 +160,39 @@ appears for the document and revision the plan actually belongs to. What changes
 edit still withdraws the highlight until the user answers the new prompt — a stale acceptance never
 generalises to a revision the user has not seen.
 
+### The sidebar resize band owns the pointer cursor, on hover as well as during the drag
+
+`.cursor(CursorStyle::ResizeLeftRight)` on the band is a **hitbox-scoped** request, and GPUI resolves
+the pointer cursor from the *last painted hovered* request. The editor surface is painted after the
+sidebar, so the editor's `IBeam` wins on the half of the band that lies outside the sidebar — which
+is where a user naturally grabs the seam. The band therefore appeared highlighted (its hover group
+worked) while the pointer still showed the text caret.
+
+`sidebar_resize_hovered` is tracked with `on_hover` on the band, and
+`sidebar_resize_owns_cursor()` is `sidebar_resize_active || sidebar_resize_hovered`. While it is
+true, a zero-size `canvas` child of the band calls `window.set_window_cursor_style(ResizeLeftRight)`.
+A window-level style is the one request that overrides every hitbox-scoped one, so it wins
+regardless of paint order. Driving it from the band's own hover state rather than from the pointer's
+position keeps an occluding overlay in charge: a modal that blocks the band clears the hover, and
+the cursor with it.
+
+### A sidebar row's fixed background belongs to the active tab only
+
+The tree and flat rows rendered:
+
+```text
+if active { BG_SELECTED } else if selected { BG_HOVER }
+```
+
+`selected` was `vault.selected_node == Some(id)`, and `selected_node` is set on every row press —
+including the right-click handler. A right-click therefore left a row wearing `BG_HOVER` until the
+next press, and clicking a folder or an image did the same, because neither is ever `active`.
+
+Both branches are removed. The row background is `BG_SELECTED` for the file of the active tab and
+nothing otherwise; the transient highlight is the existing `hover` style. `vault.selected_node` is
+untouched and stays what it always functionally was — the target of rename/delete — but it is no
+longer a visual input, so it cannot outlive the gesture that set it.
+
 ### The sidebar resize band straddles the border and suppresses row presses
 
 `SIDEBAR_RESIZE_GRAB_WIDTH` (11 px) is centred on the border with `SIDEBAR_RESIZE_GRAB_OUTSIDE`
@@ -150,6 +204,26 @@ accent line, invisible until the group is hovered or `sidebar_resize_active` is 
 Belt and braces: the tree-row and Flat-row mouse-down handlers both return early while
 `this.sidebar_resize_active`, so even a press that reaches a row through some other path cannot
 begin a drag-candidate or a rename while a resize is in flight.
+
+### The band is a dead zone for hover, not just for presses
+
+Widening the band left a second-order defect: the band's hitbox does not block the hitboxes behind
+it, so a row under the seam kept its `hover` background while the pointer was on the band — and
+because the band and the row were both hovered, moving along the seam made that highlight flicker.
+
+The band now carries `block_mouse_except_scroll()`. `Window::hit_test` records
+`hover_hitbox_count` at the first hitbox with `HitboxBehavior::BlockMouseExceptScroll`, and
+`HitboxId::is_hovered` only consults ids below that count — so nothing behind the band (tree rows,
+flat rows, the toolbar, the footer, and the root itself) is hovered while the pointer is on the
+seam. `BlockMouseExceptScroll` rather than `occlude()`: a full block `break`s the loop and would cut
+the wheel off from the list behind the seam.
+
+Blocking the root has a consequence the band has to absorb: the root's `on_mouse_move` is where
+`update_sidebar_resize` used to live, and the root is behind the band. The band therefore carries its
+own `on_mouse_move` → `update_sidebar_resize`; the root keeps the case where the pointer has outrun
+the band and is no longer over it. No release handler is needed on the band, because the root's
+`on_mouse_up_out` is a *capture*-phase listener gated on the hitbox **not** being hovered — it fires
+for a release over the band, so the existing release cleanup still runs exactly once.
 
 ## Consequences
 
@@ -168,6 +242,21 @@ begin a drag-candidate or a rename while a resize is in flight.
 - **The resize seam is 11 px wide.** That is wider than the visual border, and it is deliberate: the
   affordance is a target, not a decoration. The indicator line only appears on hover or during a
   drag, so the extra width is not visible in the resting UI.
+- **The resize cursor is promoted to a window-level style, not applied to a hitbox.** That is the
+  only request shape that beats the editor's text cursor wherever the band overlaps it. The promotion
+  is driven by the band's own hover state, so an overlay that blocks the band clears it; the cost is
+  that a pointer which leaves the window while over the band can keep the resize cursor until the
+  next mouse move, exactly as the indicator line already behaves.
+- **The band blocks hover, so the gesture it blocks has to move with it.** `update_sidebar_resize` is
+  now driven from the band as well as from the root. A future handler that must run while the pointer
+  is on the seam belongs on the band, not on the root — the root is not hovered there.
+- **Wheel scrolling over the seam still works**, because the block is
+  `BlockMouseExceptScroll`. A tree drag released exactly on the seam cancels rather than drops: the
+  row's `on_mouse_up` is blocked there, and the root's capture-phase `on_mouse_up_out` clears
+  `tree_drag` instead.
+- **`vault.selected_node` is no longer a visual input.** It remains the rename/delete target. A
+  future row decoration that wants to show "the node the next file operation applies to" has to say
+  so explicitly; it cannot ride on the background any more.
 - **Known limitation.** The report also said a restart was needed. The highlight gate explains the
   vanishing highlight, but it does not by itself prove that `ReadAloudState::stop()` tears the
   worker down cleanly enough to rule out a second, independent defect in the stop/start path. That
@@ -182,9 +271,19 @@ begin a drag-candidate or a rename while a resize is in flight.
   `drag_selection_resolves_the_closest_row_outside_the_painted_band` and
   `drag_selection_autoscroll_ramps_from_the_viewport_edges`.
 - `scripts/source-audit.sh` gains Iteration-47 guards pinning the single-authority resolver, the
-  removal of the whole-observation freshness gate, the highlight predicate, the autoscroll
-  ownership and the resize dead zone.
+  removal of the whole-observation freshness gate, the highlight predicate, the autoscroll ownership,
+  the resize dead zone, the window-level cursor promotion, the hover block with its band-side
+  `update_sidebar_resize`, and the active-file-only row background. The row-background guard slices
+  `render_tree` and `render_flat_files` out of the source and asserts on each that `selected_node` is
+  not read, that the `BG_SELECTED` branch survives and that the `BG_HOVER` hover style survives. The
+  two guards added after the first report were proved non-vacuous by injecting their regression,
+  confirming the guard fails, and restoring the file byte-for-byte
+  (`/tmp/it47_guard_probe.py`).
 - Manual: wheel-scroll a long document and watch the thumb and the minimap marker hold one position
   per frame; drag a selection past the top and bottom edges and confirm it scrolls and keeps
   extending; start Read Aloud, edit the document, choose "Keep Old Text" and confirm the yellow
-  highlight stays on the spoken segment; drag the sidebar seam and confirm no file opens.
+  highlight stays on the spoken segment; drag the sidebar seam and confirm no file opens, no sidebar
+  row or control lights up while the pointer is on the seam, the resize itself tracks the pointer
+  across the seam, and the pointer shows the left-right resize arrows on both sides of it; right-click
+  a tree row and a flat-list row and confirm neither keeps a highlight, while the file open in the
+  active tab stays highlighted.

@@ -355,7 +355,7 @@ check "every bundled icon asset is registered by the asset source" bash -c '
 check "top/tab/sidebar controls use SVG icon helper" grep_q 'icons::icon\(' crates/app/src/ui/window.rs
 check "tab labels are clipped with ellipsis" grep_q 'text_ellipsis\(\)' crates/app/src/ui/window.rs
 check "tabs synchronize the tree selection" grep_q 'self\.vault\.selected_node = self\.vault\.active_file\(\)' crates/app/src/ui/window.rs
-check "tree selected style has one cached source of truth" bash -c 'gq -q "let selected_node = self.vault.selected_node;" crates/app/src/ui/window.rs && gq -q "let selected = selected_node == Some(id);" crates/app/src/ui/window.rs'
+check "tree row style has one cached source of truth" bash -c 'gq -q "let active_file = self.vault.active_file();" crates/app/src/ui/window.rs && gq -q "let active = active_file == Some(id);" crates/app/src/ui/window.rs'
 check "tree rows have explicit vertical centering" grep_q '\.items_center\(\)' crates/app/src/ui/window.rs
 check "tree chrome matches Obsidian-style disclosure-only rows" bash -c '! gq -q "kind_icon" crates/app/src/ui/window.rs && gq -q "tree-disclosure-placeholder" crates/app/src/ui/window.rs'
 check "tree folder disclosure is independent from row click" grep_q 'tree-disclosure-' crates/app/src/ui/window.rs
@@ -1556,8 +1556,65 @@ check "Iteration 46 architecture handbook and report are bundled" bash -c 'test 
 # to keep; and the sidebar resize border was narrow enough that a press landed on a tree row.
 check "Iteration 47 editor scroll chrome resolves one authority per quantity" bash -c 'gq -q "struct EditorScrollbarFrameUnits" crates/app/src/ui/window.rs && gq -q "fn editor_scrollbar_frame_units" crates/app/src/ui/window.rs && gq -A30 "fn minimap_viewport_rows" crates/app/src/ui/window.rs | grep -q "editor_scrollbar_frame_units" && gq -A60 "fn scrollbar_metrics" crates/app/src/ui/window.rs | grep -q "editor_scrollbar_frame_units" && gq -q "last_item_fully_visible && rows_are_current" crates/app/src/ui/window.rs && ! gq -q "if !rows_are_current" crates/app/src/ui/window.rs && gq -q "editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture" crates/app/src/ui/window.rs && gq -q "editor_scrollbar_frame_units_withhold_a_stale_document_end_claim" crates/app/src/ui/window.rs'
 check "Iteration 47 drag selection owns a bounded self-stopping edge autoscroll" bash -c 'gq -q "struct EditorDragAutoscroll" crates/app/src/ui/window.rs && gq -q "EDITOR_DRAG_AUTOSCROLL_BAND" crates/app/src/ui/window.rs && gq -q "fn editor_drag_autoscroll_step" crates/app/src/ui/window.rs && gq -q "fn update_editor_drag_autoscroll" crates/app/src/ui/window.rs && gq -q "fn tick_editor_drag_autoscroll" crates/app/src/ui/window.rs && gq -q "fn stop_editor_drag_autoscroll" crates/app/src/ui/window.rs && gq -q "fn editor_pointer_row_for_selection" crates/app/src/ui/window.rs && gq -q "editor_drag_autoscroll_generation" crates/app/src/ui/window.rs && gq -q "drag_selection_autoscroll_ramps_from_the_viewport_edges" crates/app/src/ui/window.rs && gq -q "drag_selection_resolves_the_closest_row_outside_the_painted_band" crates/app/src/ui/window.rs'
-check "Iteration 47 Read Aloud highlights the plan or an explicitly accepted stale revision" bash -c 'gq -q "fn read_aloud_highlight_for_revision" crates/app/src/ui/window.rs && gq -q "fn read_aloud_highlights" crates/app/src/ui/window.rs && gq -q "read_aloud_accepted_stale_revision" crates/app/src/ui/window.rs && gq -A20 "fn read_aloud_highlights" crates/app/src/ui/window.rs | grep -q "read_aloud_highlight_for_revision" && gq -q "read_aloud_highlight_follows_the_plan_and_an_explicitly_accepted_stale_revision" crates/app/src/ui/window.rs'
+# Pinning symbol names is not pinning behaviour: `fn read_aloud_highlight_for_revision` is a
+# substring of `fn read_aloud_highlight_for_revision_retired`, so a name-only guard stayed green
+# while the predicate's accepted-stale clause was deleted. The clause is the invariant, so slice the
+# predicate body and assert on the clause itself.
+check "Iteration 47 Read Aloud highlights the plan or an explicitly accepted stale revision" bash -c 'python3 - <<"PY4"
+from pathlib import Path
+text = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    needle = f"fn {name}("
+    assert needle in text, f"no definition for {name}"
+    start = text.index(needle)
+    ends = [text.index(marker, start + 1) for marker in ("\n    fn ", "\nfn ", "\n}\n") if marker in text[start + 1:]]
+    return text[start : min(ends)]
+predicate = body("read_aloud_highlight_for_revision")
+assert "plan_document_id == document_id" in predicate, "highlight predicate no longer scopes the plan to the document"
+assert "plan_revision == revision" in predicate, "highlight predicate no longer accepts the plan revision"
+assert "accepted_stale == Some((document_id, revision))" in predicate, "highlight predicate no longer accepts an explicitly accepted stale revision"
+caller = body("read_aloud_highlights")
+assert "read_aloud_highlight_for_revision(" in caller, "read_aloud_highlights no longer delegates to the shared predicate"
+assert "read_aloud_accepted_stale_revision" in caller, "read_aloud_highlights no longer passes the recorded acceptance"
+assert "read_aloud_highlight_follows_the_plan_and_an_explicitly_accepted_stale_revision" in text, "the predicate lost its regression test"
+PY4'
 check "Iteration 47 sidebar resize keeps a straddling dead zone outside the tree rows" bash -c 'gq -q "SIDEBAR_RESIZE_GRAB_WIDTH" crates/app/src/ui/window.rs && gq -q "SIDEBAR_RESIZE_GRAB_OUTSIDE" crates/app/src/ui/window.rs && gq -q "SIDEBAR_RESIZE_GRAB_GROUP" crates/app/src/ui/window.rs && gq -q "sidebar-resize-handle" crates/app/src/ui/window.rs && gq -q "sidebar-resize-indicator" crates/app/src/ui/window.rs && gq -q "cx.stop_propagation()" crates/app/src/ui/window.rs && test "$(grep -c "if this.sidebar_resize_active" crates/app/src/ui/window.rs)" -ge 2'
+# A hitbox-scoped `cursor()` is resolved from the last painted *hovered* request, and the editor is
+# painted after the sidebar, so the band's own request loses on the half of the band that lies
+# outside the sidebar. The window-level style is the only request that overrides a hitbox-scoped
+# one, so the band must promote itself on hover as well as during the drag.
+check "Iteration 47 sidebar resize promotes the resize cursor past the editor text cursor" bash -c 'gq -q "fn sidebar_resize_owns_cursor" crates/app/src/ui/window.rs && gq -A3 "fn sidebar_resize_owns_cursor" crates/app/src/ui/window.rs | grep -q "sidebar_resize_active" && gq -q "sidebar_resize_hovered" crates/app/src/ui/window.rs && gq -q "on_hover(cx.listener(|this, hovered: &bool" crates/app/src/ui/window.rs && gq -q "set_window_cursor_style(CursorStyle::ResizeLeftRight)" crates/app/src/ui/window.rs && test "$(grep -c "sidebar_resize_owns_cursor()" crates/app/src/ui/window.rs)" -ge 2'
+# Blocking hover for everything behind the band also blocks the root, whose `on_mouse_move` used to
+# drive the resize. The band has to drive it itself; the release needs no counterpart because the
+# root's `on_mouse_up_out` is a capture-phase listener gated on the hitbox NOT being hovered.
+check "Iteration 47 sidebar resize band is a hover dead zone for what it covers" bash -c 'python3 - <<"PY3"
+from pathlib import Path
+text = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+# Slice the band element itself rather than a fixed number of lines after its id: the band carries
+# the reasoning for its own behaviour as a comment, and a line window would silently stop covering
+# the very call it is meant to pin the moment that comment grows.
+start = text.index("sidebar-resize-handle")
+band = text[start : text.index("\n    fn ", start + 1)]
+assert "block_mouse_except_scroll()" in band, "resize band no longer blocks hover for what it covers"
+assert "occlude()" not in band, "resize band occludes, which also cuts the wheel off from the list behind the seam"
+assert "this.update_sidebar_resize(event, cx);" in band, "resize band no longer drives the gesture it blocks"
+assert "on_mouse_up_out(" in text, "no capture-phase release path for a release over the band"
+PY3'
+# A press on a sidebar row used to leave the row highlighted until the next press, because the row
+# background fell back to the functional `selected_node`. That selection is a rename/delete target,
+# not a visual state: only the active tab's file may carry a fixed background.
+check "Iteration 47 sidebar rows highlight only the active tab file" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+text = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+for label, source, target in (("tree", body("render_tree"), "line"), ("flat", body("render_flat_files"), "row")):
+    assert "let selected_node" not in source, f"{label} row render caches selected_node again"
+    assert "selected_node ==" not in source, f"{label} row render compares selected_node again"
+    assert f"{target} = {target}.bg(BG_SELECTED)" in source, f"{label} row lost its active background"
+    assert "bg(BG_HOVER)" in source, f"{label} row lost its hover background"
+PY2'
 check "Iteration 47 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0039-iteration-47-scroll-geometry-drag-autoscroll-and-resize-dead-zone.md && gq -q "ADR-0039" docs/adr/README.md && gq -q "35.26. Iteration 47" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-47-report.md'
 
 # JXA bridges a missing `NSDictionary` entry as a truthy ObjC `nil` placeholder, so a truthiness

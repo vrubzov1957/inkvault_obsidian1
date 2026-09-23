@@ -4810,6 +4810,10 @@ pub struct WorkspaceWindow {
     available_fonts: Vec<String>,
     font_picker_list: ListState,
     sidebar_resize_active: bool,
+    /// True while the pointer is inside the sidebar resize grab band. Tracked separately from
+    /// `sidebar_resize_active` because the resize cursor must appear on *hover* as well as during
+    /// the drag, and because the editor surface has to stop claiming the text cursor while it does.
+    sidebar_resize_hovered: bool,
     scrollbar_drag: Option<ScrollbarDrag>,
     scroll_to_top_generation: u64,
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
@@ -5084,6 +5088,7 @@ impl WorkspaceWindow {
             available_fonts: available_fonts.clone(),
             font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(220.0)),
             sidebar_resize_active: false,
+            sidebar_resize_hovered: false,
             scrollbar_drag: None,
             scroll_to_top_generation: 0,
             pending_tab_close: HashMap::new(),
@@ -15047,6 +15052,18 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// True while the sidebar resize affordance owns the pointer cursor: the pointer is inside the
+    /// grab band, or a resize drag is running.
+    ///
+    /// GPUI resolves the pointer cursor from the last painted *hovered* request, and the editor
+    /// surface is painted after the sidebar, so the band's own `.cursor()` loses wherever the two
+    /// overlap — which is the half of the band that lies outside the sidebar. A window-level cursor
+    /// style is the one request that overrides every hitbox-scoped one, so the band promotes itself
+    /// to that while this is true.
+    fn sidebar_resize_owns_cursor(&self) -> bool {
+        self.sidebar_resize_active || self.sidebar_resize_hovered
+    }
+
     fn update_sidebar_resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if !self.sidebar_resize_active || event.pressed_button != Some(MouseButton::Left) {
             return;
@@ -17241,7 +17258,6 @@ impl WorkspaceWindow {
         self.reveal_pending_tree_file(&rows);
 
         let weak = cx.weak_entity();
-        let selected_node = self.vault.selected_node;
         let active_file = self.vault.active_file();
         let mut folder_child_counts = HashMap::<FileId, (usize, usize)>::new();
         for node in self.vault.tree.nodes.iter() {
@@ -17299,7 +17315,6 @@ impl WorkspaceWindow {
             render_telemetry::increment(Counter::SidebarTreeRowsMaterialized);
             let row = &rows_for_list[index];
             let id = row.node.id;
-            let selected = selected_node == Some(id);
             let active = active_file == Some(id);
             let is_folder = matches!(&row.node.kind, VaultNodeKind::Folder);
             let expanded = row.expanded;
@@ -17663,10 +17678,12 @@ impl WorkspaceWindow {
                         })
                         .child(tree_more),
                 );
+            // The only fixed row background belongs to the file open in the active tab. A row press —
+            // left or right — must not leave a highlight behind: the pointer highlight is the
+            // transient `hover` style above, and `vault.selected_node` stays a purely functional
+            // target for rename/delete rather than a visual state that outlives its gesture.
             if active {
                 line = line.bg(BG_SELECTED);
-            } else if selected {
-                line = line.bg(BG_HOVER);
             }
             let click_weak = weak.clone();
             let drop_weak = weak.clone();
@@ -17744,7 +17761,6 @@ impl WorkspaceWindow {
         self.reveal_pending_flat_file(&rows);
 
         let weak = cx.weak_entity();
-        let selected_node = self.vault.selected_node;
         let active_file = self.vault.active_file();
         let rename_edit = self.rename_edit.clone();
         let caret_visible = self.caret_visible;
@@ -17768,7 +17784,6 @@ impl WorkspaceWindow {
             render_telemetry::increment(Counter::SidebarFlatRowsMaterialized);
             let node = &rows_for_list[index];
             let id = node.id;
-            let selected = selected_node == Some(id);
             let active = active_file == Some(id);
             let display_name = match &node.kind {
                 VaultNodeKind::Markdown => node
@@ -18037,10 +18052,10 @@ impl WorkspaceWindow {
                         })
                         .child(more),
                 );
+            // See the tree row: the flat list also keeps its fixed background for the active tab's
+            // file only, so a press cannot pin a highlight to an unrelated row.
             if active {
                 row = row.bg(BG_SELECTED);
-            } else if selected {
-                row = row.bg(BG_HOVER);
             }
             let click_weak = weak.clone();
             let drop_weak = weak.clone();
@@ -18562,6 +18577,7 @@ impl WorkspaceWindow {
             div().w(rems(0.0 / 16.0)).h_full()
         } else {
             let width = self.app.settings.sidebar_width;
+            let sidebar_resize_cursor = self.sidebar_resize_owns_cursor();
             let body = if self.read_aloud_settings_open {
                 self.render_read_aloud_sidebar(cx)
             } else if self.search.mode == SearchMode::Global {
@@ -18685,7 +18701,29 @@ impl WorkspaceWindow {
                         .top(rems(0.0 / 16.0))
                         .bottom(rems(0.0 / 16.0))
                         .w(rems(SIDEBAR_RESIZE_GRAB_WIDTH / 16.0))
+                        // The band is a dead zone in the literal sense: everything behind it — tree
+                        // rows, flat rows, the toolbar, the footer, and the root's own listeners —
+                        // stops being hovered while the pointer is on it. Without this, moving along
+                        // the seam kept flashing the `hover` background of whatever row sat under it.
+                        // `BlockMouseExceptScroll` rather than a full block so the wheel still
+                        // reaches the list behind the seam.
+                        .block_mouse_except_scroll()
                         .cursor(CursorStyle::ResizeLeftRight)
+                        // `Div::cursor` is a hitbox-scoped request, and GPUI resolves the pointer
+                        // cursor from the last painted *hovered* request. The editor is painted after
+                        // the sidebar, so the band's own request loses on the half of the band that
+                        // lies outside the sidebar, and the editor's text cursor wins there. Tracking
+                        // the band's hover state lets the canvas below promote the resize cursor to a
+                        // window-level style, which is the one request that overrides every
+                        // hitbox-scoped one. Driving it from the band's own hover (rather than from the
+                        // pointer's position) keeps an occluding overlay in charge: a modal that blocks
+                        // the band clears the hover and the cursor with it.
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if this.sidebar_resize_hovered != *hovered {
+                                this.sidebar_resize_hovered = *hovered;
+                                cx.notify();
+                            }
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -18695,6 +18733,29 @@ impl WorkspaceWindow {
                                 cx.stop_propagation();
                                 this.begin_sidebar_resize(cx);
                             }),
+                        )
+                        // The band blocks hover for everything behind it, and the root is behind it —
+                        // so the root's `on_mouse_move` stops running while the pointer is on the
+                        // seam, which is exactly where a resize drag lives. The band therefore drives
+                        // the resize itself; the root keeps covering the case where the pointer has
+                        // outrun the band and is no longer over it. The release needs no counterpart
+                        // here: the root's `on_mouse_up_out` is a *capture*-phase listener gated on
+                        // the hitbox NOT being hovered, so it fires for a release over the band.
+                        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                            this.update_sidebar_resize(event, cx);
+                        }))
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |_, _, window, _| {
+                                    if sidebar_resize_cursor {
+                                        window
+                                            .set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                                    }
+                                },
+                            )
+                            .w(px(0.0))
+                            .h(px(0.0)),
                         )
                         .child(
                             // The dead zone is invisible by design (the sidebar border is the visual
@@ -27448,7 +27509,7 @@ impl Render for WorkspaceWindow {
             .text_color(TEXT)
             .track_focus(&self.focus_handle)
             .key_context("Workspace")
-            .when(self.sidebar_resize_active, |root| {
+            .when(self.sidebar_resize_owns_cursor(), |root| {
                 root.cursor(CursorStyle::ResizeLeftRight)
             })
             .when(self.scrollbar_drag.is_some(), |root| {

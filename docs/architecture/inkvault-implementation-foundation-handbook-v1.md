@@ -4698,6 +4698,27 @@ a quantity nobody owns is never recomputed.
   accent, invisible until hover or `sidebar_resize_active`). Tree rows and Flat rows act on
   mouse-down, so both handlers MUST return early while `sidebar_resize_active`; a press that begins a
   resize MUST NOT open a file or begin a rename.
+- The grab band is a dead zone for hover as well as for presses. It carries
+  `block_mouse_except_scroll()`, so nothing behind it — tree rows, flat rows, the sidebar toolbar
+  and footer, and the root itself — is hovered while the pointer is on the seam. Without it, moving
+  along the band kept flashing the `hover` background of whatever row sat under it. A full
+  `occlude()` would also cut the wheel off from the list behind the seam, so the block is
+  scroll-transparent on purpose.
+- A blocking band MUST drive the gesture it blocks. Blocking hover also removes the root from the
+  hovered set, and the root's `on_mouse_move` is where the resize used to live, so the band carries
+  its own `on_mouse_move` → `update_sidebar_resize`; the root keeps the case where the pointer has
+  outrun the band. No release handler is needed on the band: the root's `on_mouse_up_out` is a
+  capture-phase listener gated on the hitbox NOT being hovered, so it fires for a release over the
+  band and the existing release cleanup still runs exactly once.
+- A hitbox-scoped cursor cannot beat an element painted later, and the editor is painted after the
+  sidebar. Where the band's cursor must win over the editor's text cursor, the band MUST promote
+  itself to a window-level style (`Window::set_window_cursor_style`) for as long as
+  `sidebar_resize_owns_cursor()` holds — driven by the band's own hover state, so an overlay that
+  blocks the band clears both the hover and the cursor.
+- A row's fixed background is the active tab's file and nothing else. `vault.selected_node` is a
+  functional selection — the target of rename/delete — and MUST NOT be a visual input, because every
+  row press sets it and the highlight would then outlive the gesture that set it. The transient
+  highlight is the `hover` style alone.
 - Open question, not a closed rule. The report also stated that a restart was required. The
   highlight gate explains the vanishing highlight, but it does not prove that
   `ReadAloudState::stop()` tears the worker down cleanly enough to exclude a second, independent
