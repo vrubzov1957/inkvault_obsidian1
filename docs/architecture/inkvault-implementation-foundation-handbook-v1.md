@@ -4655,3 +4655,50 @@ ADR-0037 supersedes the wall-clock part of ADR-0035 and adds render-to-file cont
   in the launch panel. A cancel that only resets visible state is a defect, not a feature.
 - The running Start control is marked by label colour alone; an accent fill behind the link-coloured
   label reads as an error state and MUST NOT be reintroduced.
+
+## 35.26. Iteration 47 scroll geometry, drag-selection autoscroll, Read Aloud highlight continuity and resize dead zone amendment
+
+ADR-0039 fixes four field reports with one rule: a quantity computed from two sources flickers, and
+a quantity nobody owns is never recomputed.
+
+- Editor scroll chrome MUST resolve every frame through `editor_scrollbar_frame_units`, so the
+  scrollbar thumb and the minimap viewport marker cannot disagree. `total_units` and `visible_units`
+  come from the stable source-line estimate and MUST NOT change under a wheel gesture; `top_units`
+  comes from the observed prepaint capture whenever one exists. Do not reintroduce a
+  `if !rows_are_current { return None; }` gate on `editor_scrollbar_observed_units`: a wheel event is
+  applied during the paint phase, so that gate is false on almost every frame of a wheel gesture and
+  the two consumers then alternate between two formulas frame by frame — the reported thumb/marker
+  jerk.
+- Freshness gates only the claim that needs it. `at_real_bottom` is `last_item_fully_visible &&
+  rows_are_current`, because a stale capture describes where the viewport *was*; trusting it would
+  snap the thumb to the track end while the document still has scrollable distance left. A
+  one-frame-stale *position*, by contrast, is imperceptible and is the deliberate choice.
+- Drag-selection edge autoscroll is owned by the gesture. The window holds
+  `EditorDragAutoscroll { velocity, pointer, generation }` driven by a `cx.spawn` +
+  `Timer::after(EDITOR_DRAG_AUTOSCROLL_TICK)` loop. The band is
+  `min(EDITOR_DRAG_AUTOSCROLL_BAND, viewport_height / 2)` so a short editor still has a live middle,
+  and the velocity ramps linearly from zero at the inner edge to `EDITOR_DRAG_AUTOSCROLL_MAX_STEP` at
+  the viewport edge. The loop MUST stop at the document edge, on every mouse-up / mouse-up-out path,
+  in `begin_editor_selection` and in `end_editor_selection`, and a tick whose generation no longer
+  matches MUST exit without scrolling. Selection resolution outside the painted band uses
+  `editor_pointer_row_for_selection`, not the `None`-returning point lookup: a pointer beyond the
+  edge is a real selection position, not an absent one.
+- Read Aloud highlights an explicitly accepted stale revision. The predicate is
+  `plan.document_id == document_id && (plan.revision == revision || accepted_stale ==
+  Some((document_id, revision)))`, resolved through `read_aloud_highlight_for_revision`. "Keep Old
+  Text" deliberately keeps the old plan while the document revision has already advanced, so a gate
+  that only accepts `plan.revision == revision` suppresses the yellow background for the rest of the
+  session while playback stays correct — exactly the reported symptom. The acceptance is
+  (document, revision)-scoped and MUST NOT generalise: a later edit withdraws the highlight again
+  until the user answers the new prompt.
+- The sidebar resize affordance is a straddling band, not a border. `SIDEBAR_RESIZE_GRAB_WIDTH`
+  (11 px) is centred on the seam with `SIDEBAR_RESIZE_GRAB_OUTSIDE` (4 px) of it outside the
+  sidebar. `#sidebar-resize-handle` is the `SIDEBAR_RESIZE_GRAB_GROUP` hover group, calls
+  `cx.stop_propagation()` on mouse-down, and hosts the `#sidebar-resize-indicator` child (1 px
+  accent, invisible until hover or `sidebar_resize_active`). Tree rows and Flat rows act on
+  mouse-down, so both handlers MUST return early while `sidebar_resize_active`; a press that begins a
+  resize MUST NOT open a file or begin a rename.
+- Open question, not a closed rule. The report also stated that a restart was required. The
+  highlight gate explains the vanishing highlight, but it does not prove that
+  `ReadAloudState::stop()` tears the worker down cleanly enough to exclude a second, independent
+  defect in the stop/start path. Treat that as unverified until a trace shows otherwise.

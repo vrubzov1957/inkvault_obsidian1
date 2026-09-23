@@ -155,6 +155,15 @@ const INDEX_HEALTH_RECHECK_DELAY: Duration = Duration::from_millis(180);
 const SCROLLBAR_INSET: f32 = 4.0;
 const SCROLLBAR_WIDTH: f32 = 7.0;
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+// The sidebar's resize grab band. The visible affordance is the 1px sidebar border, but a 1px hit
+// area is impossible to hit reliably: a press one pixel inside it lands on a tree row, and tree rows
+// act on mouse-down (they select/activate the file), so "resizing the panel" used to open a note
+// instead. The band therefore straddles the border — most of it inside the sidebar, where it only
+// covers the row's own right padding, and a few pixels outside it, where it covers editor padding
+// that would otherwise place the caret at the start of a line.
+const SIDEBAR_RESIZE_GRAB_WIDTH: f32 = 11.0;
+const SIDEBAR_RESIZE_GRAB_OUTSIDE: f32 = 4.0;
+const SIDEBAR_RESIZE_GRAB_GROUP: &str = "sidebar-resize-grab";
 const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
 const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
 const TREE_DRAG_THRESHOLD_PX: f32 = 5.0;
@@ -173,6 +182,13 @@ const NORMAL_TOPBAR_HEIGHT: f32 = 48.0;
 const TABBAR_HEIGHT: f32 = 36.0;
 const GIT_HISTORY_POPUP_GAP: f32 = 4.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
+// Drag-selection edge autoscroll. The band is measured inward from the editor viewport edge: a
+// selection drag that reaches it scrolls continuously, so pulling the pointer past the bottom of the
+// window extends the selection instead of stopping at the last painted row. Speed ramps from zero at
+// the inner edge of the band to `MAX_STEP` once the pointer is past the viewport.
+const EDITOR_DRAG_AUTOSCROLL_BAND: f32 = 24.0;
+const EDITOR_DRAG_AUTOSCROLL_MAX_STEP: f32 = 24.0;
+const EDITOR_DRAG_AUTOSCROLL_TICK: Duration = Duration::from_millis(16);
 // Roughly three editor rows on either side absorb wheel bursts without shaping an extra
 // screenful. Nexus converged on the same small bounded-overdraw rule after profiling its large
 // virtualized terminal timeline.
@@ -4045,6 +4061,19 @@ struct EditorPointerRowLayout {
     visible_offset: usize,
 }
 
+/// The edge-autoscroll that keeps a drag-selection growing while the pointer is held at (or past)
+/// the top/bottom edge of the editor viewport.
+#[derive(Clone, Copy, Debug)]
+struct EditorDragAutoscroll {
+    /// Signed pixels per tick; positive scrolls the document forward (the viewport moves down).
+    velocity: f32,
+    /// The pointer position the selection keeps being extended to. The pointer does not have to move
+    /// for the selection to grow, so the position is remembered instead of re-read from an event.
+    pointer: Point<Pixels>,
+    /// Identifies the owning gesture; a newer gesture retires an older task.
+    generation: u64,
+}
+
 #[derive(Clone)]
 struct PendingEditorBlockLayout {
     layout: EditorTextLayout,
@@ -4760,6 +4789,10 @@ pub struct WorkspaceWindow {
     pending_git_rename: Option<PendingGitRenameDecision>,
     git_rename_in_flight: Option<GitRenameInFlight>,
     mouse_selection_anchor: Option<SourceOffset>,
+    /// Active drag-selection edge autoscroll, if the pointer is holding at an editor viewport edge.
+    /// Owned by the gesture so that releasing the button can always retire the task.
+    editor_drag_autoscroll: Option<EditorDragAutoscroll>,
+    editor_drag_autoscroll_generation: u64,
     context_menu: Option<ContextMenuState>,
     file_tooltip_generation: u64,
     file_tooltip_pending_key: Option<String>,
@@ -5032,6 +5065,8 @@ impl WorkspaceWindow {
             pending_git_rename: None,
             git_rename_in_flight: None,
             mouse_selection_anchor: None,
+            editor_drag_autoscroll: None,
+            editor_drag_autoscroll_generation: 0,
             context_menu: None,
             file_tooltip_generation: 0,
             file_tooltip_pending_key: None,
@@ -6383,6 +6418,28 @@ impl WorkspaceWindow {
             self.show_notice("Read Aloud could not restore the edited note position");
         }
         cx.notify();
+    }
+
+    /// Whether the editor should paint the Read Aloud highlight for `document_id` at `revision`.
+    ///
+    /// The active plan is revision-bound on purpose (ADR-0035: speech plans stay immutable after
+    /// edits), so an exact revision match is the ordinary case. The second accepted case is the
+    /// "Keep Old Text" answer to the edit-continuity prompt: the user explicitly chose to keep
+    /// listening to the immutable plan, so the highlight must keep following that plan's segments
+    /// even though the live document has moved on. Without it the highlight went dark for the rest
+    /// of the session — the worker kept playing and `current()` kept naming the right segment, but
+    /// this paint gate stayed false, which is exactly the reported "yellow background sometimes
+    /// disappears until the app is restarted".
+    fn read_aloud_highlights(&self, document_id: DocumentId, revision: Revision) -> bool {
+        read_aloud_highlight_for_revision(
+            self.read_aloud
+                .plan
+                .as_ref()
+                .map(|plan| (plan.document_id, plan.revision)),
+            self.read_aloud_accepted_stale_revision,
+            document_id,
+            revision,
+        )
     }
 
     fn keep_read_aloud_plan_after_document_change(&mut self, cx: &mut Context<Self>) {
@@ -8339,6 +8396,9 @@ impl WorkspaceWindow {
 
     fn begin_editor_selection(&mut self, line: usize, offset: SourceOffset, extend: bool) {
         self.reset_caret_blink();
+        // A fresh press always owns the gesture, so a task left over from an earlier drag can never
+        // keep scrolling against a new anchor.
+        self.stop_editor_drag_autoscroll();
         self.vertical_caret_column = None;
         self.vertical_caret_x = None;
         if self.search.mode == SearchMode::Global {
@@ -8440,6 +8500,120 @@ impl WorkspaceWindow {
 
     fn end_editor_selection(&mut self) {
         self.mouse_selection_anchor = None;
+        self.stop_editor_drag_autoscroll();
+    }
+
+    /// Signed pixels per autoscroll tick for a pointer at `pointer_y`, or `None` while the pointer
+    /// is far enough inside the viewport that the selection should not scroll by itself.
+    fn editor_drag_autoscroll_velocity(&self, pointer_y: f32) -> Option<f32> {
+        let bounds = self.editor_list.viewport_bounds();
+        editor_drag_autoscroll_step(
+            pointer_y,
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.height),
+        )
+    }
+
+    /// Start, retarget or stop the edge-autoscroll that belongs to the current drag-selection.
+    fn update_editor_drag_autoscroll(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(velocity) = self.editor_drag_autoscroll_velocity(f32::from(pointer.y)) else {
+            self.stop_editor_drag_autoscroll();
+            return;
+        };
+        if let Some(active) = self.editor_drag_autoscroll.as_mut() {
+            // The running task re-reads these every tick, so retargeting costs no second task.
+            active.velocity = velocity;
+            active.pointer = pointer;
+            return;
+        }
+        self.editor_drag_autoscroll_generation = self
+            .editor_drag_autoscroll_generation
+            .wrapping_add(1)
+            .max(1);
+        let generation = self.editor_drag_autoscroll_generation;
+        self.editor_drag_autoscroll = Some(EditorDragAutoscroll {
+            velocity,
+            pointer,
+            generation,
+        });
+        // An autoscroll is a user-owned scroll, so it has to win over a deferred edit reveal and over
+        // Read Aloud follow exactly like a wheel scroll does; otherwise both would fight the gesture.
+        self.disable_read_aloud_follow_for_manual_scroll();
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(EDITOR_DRAG_AUTOSCROLL_TICK).await;
+                let Ok(keep_running) = this.update(cx, |workspace, cx| {
+                    workspace.tick_editor_drag_autoscroll(generation, cx)
+                }) else {
+                    break;
+                };
+                if !keep_running {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One autoscroll tick. Returns whether the task should keep running.
+    ///
+    /// The tick scrolls first and then re-resolves the selection from the remembered pointer, so the
+    /// selection keeps growing while the pointer is held still — which is the whole point of the
+    /// feature, and impossible to express with `on_mouse_move` alone because a stationary pointer
+    /// produces no further move events.
+    fn tick_editor_drag_autoscroll(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
+        let Some(active) = self.editor_drag_autoscroll else {
+            return false;
+        };
+        if active.generation != generation {
+            return false;
+        }
+        if self.mouse_selection_anchor.is_none() || self.editor_is_historical_preview() {
+            self.editor_drag_autoscroll = None;
+            return false;
+        }
+        let before = self.editor_list.logical_scroll_top();
+        self.editor_list.scroll_by(px(active.velocity));
+        let after = self.editor_list.logical_scroll_top();
+        if after.item_ix == before.item_ix
+            && (f32::from(after.offset_in_item) - f32::from(before.offset_in_item)).abs() < 0.5
+        {
+            // The list is already against the document edge in this direction, so there is nothing
+            // left for the selection to grow into. Stop instead of spinning the frame loop.
+            self.editor_drag_autoscroll = None;
+            return false;
+        }
+        self.editor.top_visible_line = after.item_ix;
+        self.editor.scrolled_from_top =
+            after.item_ix > 0 || f32::from(after.offset_in_item).abs() > 0.5;
+        self.extend_editor_selection_to_pointer(active.pointer);
+        cx.notify();
+        true
+    }
+
+    fn stop_editor_drag_autoscroll(&mut self) {
+        self.editor_drag_autoscroll = None;
+    }
+
+    /// Extend the drag-selection to the row under `pointer`, falling back to the closest painted row
+    /// once the pointer has left the painted band.
+    fn extend_editor_selection_to_pointer(&mut self, pointer: Point<Pixels>) {
+        let Some(row) =
+            editor_pointer_row_for_selection(&self.editor_pointer_rows.borrow(), pointer)
+        else {
+            return;
+        };
+        let resolved = self.editor.current_projection().and_then(|map| {
+            let block = map.blocks.get(row.block_index)?;
+            Some((
+                row.line_index,
+                source_offset_for_pointer(block, row.layout.as_ref(), row.visible_offset, pointer),
+            ))
+        });
+        let Some((line_index, offset)) = resolved else {
+            return;
+        };
+        self.extend_editor_selection(line_index, offset);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -12324,22 +12498,27 @@ impl WorkspaceWindow {
             return (0.0, 1.0);
         }
         // A completed prepaint is the only place where wrapped/large editor rows have trustworthy
-        // physical heights. Use one coherent observation for both marker start and extent; if the
-        // list moved since those rows were captured, fall back to stable source-line estimates for
-        // this cold frame rather than mixing authorities and making the marker "breathe".
+        // physical heights, so the marker's *position* comes from the measured rows whenever a
+        // capture exists. Its *height* stays on the stable source-line authority, exactly like the
+        // scrollbar thumb: measured heights change whenever materialized rows are re-shaped (a
+        // selection drag, an inline reveal, a late image), and letting those drive the span made the
+        // marker resize mid-gesture. Resolving both through one helper also keeps the marker from
+        // alternating between the measured and the estimated authority frame by frame, which is what
+        // produced the "breathing" marker while scrolling with the wheel.
         let (total_source_units, stable_visible_units, stable_top_units) =
             self.editor_scrollbar_units(viewport_height, map.blocks.len());
-        let (top_source_units, visible_source_units) = self
-            .editor_scrollbar_observed_units(map.blocks.len())
-            .map(|(top, visible, at_bottom)| {
-                let top = if at_bottom {
-                    (total_source_units - visible).max(0.0)
-                } else {
-                    top
-                };
-                (top, visible)
-            })
-            .unwrap_or((stable_top_units, stable_visible_units));
+        let frame = editor_scrollbar_frame_units(
+            total_source_units,
+            stable_visible_units,
+            stable_top_units,
+            self.editor_scrollbar_observed_units(map.blocks.len()),
+        );
+        let top_source_units = if frame.at_real_bottom {
+            (frame.total_units - frame.visible_units).max(0.0)
+        } else {
+            frame.top_units
+        };
+        let visible_source_units = frame.visible_units;
         let total_visual = snapshot.visual_row_count.max(1) as f32;
         let start = crate::ui::minimap::visual_row_for_source_units(
             snapshot,
@@ -14950,10 +15129,19 @@ impl WorkspaceWindow {
         // has already been built. The stable source-unit thumb extent remains unchanged; observed
         // geometry is used only to map the thumb's *position* to the genuinely visible content.
         //
-        // Because they are one frame old, a "document end is visible" observation is only meaningful
-        // while the list has not moved since the capture. During a scroll gesture the rows describe
-        // where the viewport *was*, so trusting them would snap the thumb to the track end while the
-        // document still has scrollable distance left.
+        // A wheel tick moves `logical_scroll_top` during the paint phase, after this frame's render
+        // already sampled the offset, so the capture is stale on essentially every frame of a wheel
+        // gesture. That staleness is harmless for the *position*: the observation is one frame old
+        // at worst, which is imperceptible, and it still tracks the real rows far better than the
+        // constant-metric estimate. It is not harmless for the "document end is visible"
+        // observation: a stale capture describes where the viewport *was*, so trusting it would
+        // snap the thumb to the track end while the document still has scrollable distance left.
+        //
+        // Gating the whole observation on `rows_are_current` (as this used to do) made the thumb
+        // and the minimap marker alternate between the observed position and the stable estimate
+        // frame by frame during a wheel gesture — the "jumping/collapsing" marker the user
+        // reported. So the position is reported unconditionally and only the end-of-document flag
+        // stays gated.
         let rows_are_current = self
             .editor_pointer_rows_offset
             .borrow()
@@ -14964,9 +15152,6 @@ impl WorkspaceWindow {
                         .abs()
                         < 0.5
             });
-        if !rows_are_current {
-            return None;
-        }
         let rows = self.editor_pointer_rows.borrow();
         let mut seen = HashSet::new();
         let mut visible_units = 0.0_f32;
@@ -15011,7 +15196,9 @@ impl WorkspaceWindow {
         Some((
             top_units.clamp(0.0, total_units),
             visible_units.clamp(1.0, total_units),
-            last_item_fully_visible,
+            // Only a capture taken at the current scroll position may claim that the document end
+            // is on screen; see the comment above `rows_are_current`.
+            last_item_fully_visible && rows_are_current,
         ))
     }
 
@@ -15119,22 +15306,29 @@ impl WorkspaceWindow {
                 if max_top_units <= f32::EPSILON {
                     return None;
                 }
-                let (top_units, progress_visible_units, at_real_bottom) = self
-                    .editor_scrollbar_observed_units(item_count)
-                    .unwrap_or((stable_top_units, stable_visible_units, false));
+                let frame = editor_scrollbar_frame_units(
+                    total_units,
+                    stable_visible_units,
+                    stable_top_units,
+                    self.editor_scrollbar_observed_units(item_count),
+                );
                 // `at_real_bottom` is derived from the previous prepaint's painted rows, so during fast
                 // scrolling it can still describe the tail of an earlier frame. `editor_scrollbar_observed_units`
                 // only reports it while the list has not moved since that capture, which keeps the thumb from
                 // resting against the track end while the document still has scrollable distance left.
-                let progress = if at_real_bottom {
+                let progress = if frame.at_real_bottom {
                     1.0
                 } else {
-                    scrollbar_progress_from_units(top_units, total_units, progress_visible_units)
+                    scrollbar_progress_from_units(
+                        frame.top_units,
+                        frame.total_units,
+                        frame.visible_units,
+                    )
                 };
                 Some((
                     origin_y,
                     viewport_height,
-                    (stable_visible_units / total_units).clamp(0.0, 1.0),
+                    (frame.visible_units / frame.total_units).clamp(0.0, 1.0),
                     progress,
                 ))
             }
@@ -17482,6 +17676,13 @@ impl WorkspaceWindow {
                 move |event: &MouseDownEvent, window, app| {
                     app.stop_propagation();
                     let _ = click_weak.update(app, |this, cx| {
+                        // A row acts on mouse-down, so a press that lands on a row while the sidebar
+                        // width is being dragged must not select or activate anything. The grab band
+                        // above owns the gesture; this is the belt-and-braces guard for a pointer
+                        // that slipped off the band mid-drag.
+                        if this.sidebar_resize_active {
+                            return;
+                        }
                         this.begin_tree_drag_candidate(id, event.position, SidebarFileView::Tree);
                         if event.click_count >= 2 {
                             this.on_tree_double_click(id, cx);
@@ -17849,6 +18050,11 @@ impl WorkspaceWindow {
                 move |event: &MouseDownEvent, window, app| {
                     app.stop_propagation();
                     let _ = click_weak.update(app, |this, cx| {
+                        // See the tree row: a flat row also acts on mouse-down, so it must ignore a
+                        // press that belongs to the sidebar resize gesture.
+                        if this.sidebar_resize_active {
+                            return;
+                        }
                         if this.rename_edit.as_ref().is_some_and(|edit| {
                             edit.file_id == id && edit.surface == RenameSurface::Flat
                         }) {
@@ -18473,15 +18679,38 @@ impl WorkspaceWindow {
                 .child(
                     div()
                         .id("sidebar-resize-handle")
+                        .group(SIDEBAR_RESIZE_GRAB_GROUP)
                         .absolute()
-                        .right(rems(-2.0 / 16.0))
+                        .right(rems(-SIDEBAR_RESIZE_GRAB_OUTSIDE / 16.0))
                         .top(rems(0.0 / 16.0))
                         .bottom(rems(0.0 / 16.0))
-                        .w(rems(5.0 / 16.0))
+                        .w(rems(SIDEBAR_RESIZE_GRAB_WIDTH / 16.0))
                         .cursor(CursorStyle::ResizeLeftRight)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.begin_sidebar_resize(cx)),
+                            cx.listener(|this, _, _, cx| {
+                                // The grab band sits above the tree rows and the editor surface, so
+                                // this press already owns the gesture; stopping propagation keeps any
+                                // ancestor handler from also treating it as a click.
+                                cx.stop_propagation();
+                                this.begin_sidebar_resize(cx);
+                            }),
+                        )
+                        .child(
+                            // The dead zone is invisible by design (the sidebar border is the visual
+                            // affordance); the line appears on hover so the band is discoverable, and
+                            // stays up for the whole drag.
+                            div()
+                                .id("sidebar-resize-indicator")
+                                .absolute()
+                                .top(rems(0.0 / 16.0))
+                                .bottom(rems(0.0 / 16.0))
+                                .right(rems(SIDEBAR_RESIZE_GRAB_OUTSIDE / 16.0))
+                                .w(px(1.0))
+                                .invisible()
+                                .group_hover(SIDEBAR_RESIZE_GRAB_GROUP, |style| style.visible())
+                                .when(self.sidebar_resize_active, |line| line.visible())
+                                .bg(ACCENT),
                         ),
                 )
         };
@@ -26506,11 +26735,7 @@ impl Render for EditorSurface {
             Arc::from([])
         };
         if workspace.read_aloud.is_audible()
-            && workspace
-                .read_aloud
-                .plan
-                .as_ref()
-                .is_some_and(|plan| plan.document_id == document_id && plan.revision == revision)
+            && workspace.read_aloud_highlights(document_id, revision)
             && let Some(segment) = workspace.read_aloud.current()
         {
             let mut combined = search_matches.iter().cloned().collect::<Vec<_>>();
@@ -27024,7 +27249,12 @@ impl Render for EditorSurface {
                 if event.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                let Some(row) = editor_pointer_row_for_point(&move_rows.borrow(), event.position)
+                // A drag-selection resolves against the closest painted row, not only against the row
+                // under the pointer: once the pointer is pulled past the viewport edge the painted
+                // band no longer contains it, and dropping the gesture there is exactly what stopped
+                // the selection from following the pointer off-screen.
+                let Some(row) =
+                    editor_pointer_row_for_selection(&move_rows.borrow(), event.position)
                 else {
                     return;
                 };
@@ -27038,11 +27268,13 @@ impl Render for EditorSurface {
                     event.position,
                 );
                 let line_index = row.line_index;
+                let pointer = event.position;
                 let _ = move_weak.update(app, |workspace, cx| {
                     if historical_preview {
                         return;
                     }
                     workspace.extend_editor_selection(line_index, offset);
+                    workspace.update_editor_drag_autoscroll(pointer, cx);
                     cx.notify();
                 });
             })
@@ -27242,6 +27474,9 @@ impl Render for WorkspaceWindow {
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
                     this.end_search_input_drag();
+                    // Safety net: a drag-selection released anywhere in the window must not leave an
+                    // autoscroll task scrolling in the background.
+                    this.stop_editor_drag_autoscroll();
                 }),
             )
             .on_mouse_up_out(
@@ -27253,6 +27488,7 @@ impl Render for WorkspaceWindow {
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
                     this.end_search_input_drag();
+                    this.stop_editor_drag_autoscroll();
                 }),
             )
             .on_key_down(cx.listener(Self::on_key_down))
@@ -28352,6 +28588,42 @@ fn editor_pointer_row_for_point(
         .cloned()
 }
 
+/// Resolve the row a drag-selection should extend to.
+///
+/// Unlike the plain hit test this also answers for a pointer that has left the painted band — above
+/// the first painted row or below the last — because edge-autoscroll keeps growing the selection
+/// while the pointer is held still outside the viewport. `source_offset_for_pointer` clamps the
+/// horizontal lookup into the returned row, so a pointer below the band resolves to that row's end
+/// and one above it to that row's start, exactly like a text editor.
+fn editor_pointer_row_for_selection(
+    rows: &[EditorPointerRowLayout],
+    point: Point<Pixels>,
+) -> Option<EditorPointerRowLayout> {
+    if let Some(row) = editor_pointer_row_for_point(rows, point) {
+        return Some(row);
+    }
+    rows.iter()
+        .min_by(|left, right| {
+            pointer_row_vertical_distance(left, point)
+                .total_cmp(&pointer_row_vertical_distance(right, point))
+                .then_with(|| left.block_index.cmp(&right.block_index))
+        })
+        .cloned()
+}
+
+fn pointer_row_vertical_distance(row: &EditorPointerRowLayout, point: Point<Pixels>) -> f32 {
+    let y = f32::from(point.y);
+    let top = f32::from(row.bounds.top());
+    let bottom = f32::from(row.bounds.bottom());
+    if y < top {
+        top - y
+    } else if y > bottom {
+        y - bottom
+    } else {
+        0.0
+    }
+}
+
 fn source_offset_for_pointer(
     block: &VisualBlock,
     layout: Option<&EditorTextLayout>,
@@ -28817,6 +29089,109 @@ fn scaled_ui_text_px(ui_font_size: f32, base: f32) -> Pixels {
 fn ui_text_px(settings: &AppSettings, base: f32) -> Pixels {
     let scaled = scaled_ui_text_px(settings.ui_font_size, base);
     px(f32::from(scaled) * settings.ui_zoom)
+}
+
+/// Signed pixels per drag-selection autoscroll tick for a pointer at `pointer_y`, or `None` while the
+/// pointer is far enough inside the viewport that the selection should not scroll by itself.
+///
+/// Positive scrolls the document forward (the viewport moves down). Speed ramps from zero at the
+/// inner edge of the band to `EDITOR_DRAG_AUTOSCROLL_MAX_STEP` once the pointer is past the edge, so
+/// a drag that only grazes the band creeps while one pulled well outside scrolls at full speed.
+fn editor_drag_autoscroll_step(
+    pointer_y: f32,
+    viewport_top: f32,
+    viewport_height: f32,
+) -> Option<f32> {
+    if viewport_height <= 1.0 {
+        return None;
+    }
+    let bottom = viewport_top + viewport_height;
+    // Never let the two bands meet: on a very short viewport their inner edges would overlap and the
+    // pointer could never leave the autoscroll region.
+    let band = EDITOR_DRAG_AUTOSCROLL_BAND
+        .min(viewport_height / 2.0)
+        .max(1.0);
+    let (depth, direction) = if pointer_y < viewport_top + band {
+        ((viewport_top + band) - pointer_y, -1.0_f32)
+    } else if pointer_y > bottom - band {
+        (pointer_y - (bottom - band), 1.0_f32)
+    } else {
+        return None;
+    };
+    let ramp = (depth / band).clamp(0.0, 1.0);
+    Some(direction * EDITOR_DRAG_AUTOSCROLL_MAX_STEP * ramp)
+}
+
+/// Whether the Read Aloud highlight belongs to the document revision currently on screen.
+///
+/// `plan` is the `(document, revision)` the active speech plan was built from; `accepted_stale` is
+/// the live revision the user accepted when answering "Keep Old Text" to the edit-continuity
+/// prompt. Both are legal reasons to paint the highlight — the plan one because the plan and the
+/// document agree, the accepted one because the user explicitly chose to keep listening to the
+/// immutable plan. Anything else (another note, a revision that was never accepted, or no plan at
+/// all) means the ranges on screen and the ranges the worker is speaking no longer describe the
+/// same text, so the highlight is withheld until the prompt is answered.
+fn read_aloud_highlight_for_revision(
+    plan: Option<(DocumentId, Revision)>,
+    accepted_stale: Option<(DocumentId, Revision)>,
+    document_id: DocumentId,
+    revision: Revision,
+) -> bool {
+    let Some((plan_document_id, plan_revision)) = plan else {
+        return false;
+    };
+    plan_document_id == document_id
+        && (plan_revision == revision || accepted_stale == Some((document_id, revision)))
+}
+
+/// One frame of editor scrollbar and minimap-viewport geometry, resolved from a single authority
+/// per quantity so neither indicator can alternate formulas mid-gesture.
+#[derive(Clone, Copy, Debug)]
+struct EditorScrollbarFrameUnits {
+    /// Whole-document source-line units, from the stable source-unit estimate.
+    total_units: f32,
+    /// Visible source-line units, always from the stable estimate — see `editor_scrollbar_frame_units`.
+    visible_units: f32,
+    /// Source-line position of the viewport top, from the measured rows when a capture exists.
+    top_units: f32,
+    /// Whether the document end is genuinely on screen in this frame.
+    at_real_bottom: bool,
+}
+
+/// Resolve one frame of editor scrollbar / minimap geometry.
+///
+/// `observed` is the `(top_units, visible_units, at_real_bottom)` triple from
+/// `editor_scrollbar_observed_units`, i.e. the measured rows captured by the previous completed
+/// prepaint.
+///
+/// The extent deliberately keeps the stable source-unit authority: measured row heights change
+/// whenever materialized rows are re-shaped, and letting those measurements drive the thumb length
+/// or the minimap marker height made both of them resize while dragging a selection. The position is
+/// the one quantity that genuinely benefits from the measured rows, because the constant-metric
+/// estimate drifts on documents whose rows are not all the same height. It is therefore taken from
+/// the capture whenever one exists — the capture lags the list by at most one frame, which is
+/// imperceptible, and always preferring it is what removes the frame-by-frame alternation between
+/// two formulas that a wheel gesture used to produce.
+///
+/// `at_real_bottom` is passed through unchanged; the caller that produced it is responsible for
+/// withholding a stale end-of-document claim.
+fn editor_scrollbar_frame_units(
+    total_units: f32,
+    stable_visible_units: f32,
+    stable_top_units: f32,
+    observed: Option<(f32, f32, bool)>,
+) -> EditorScrollbarFrameUnits {
+    let (top_units, at_real_bottom) = match observed {
+        // The captured `visible_units` is intentionally ignored so the extent keeps one authority.
+        Some((observed_top_units, _, at_real_bottom)) => (observed_top_units, at_real_bottom),
+        None => (stable_top_units, false),
+    };
+    EditorScrollbarFrameUnits {
+        total_units,
+        visible_units: stable_visible_units,
+        top_units: top_units.clamp(0.0, total_units),
+        at_real_bottom,
+    }
 }
 
 fn scrollbar_progress_from_units(top_units: f32, total_units: f32, visible_units: f32) -> f32 {
@@ -29361,6 +29736,70 @@ mod tests {
         assert_eq!(minimap_wheel_scroll_distance(0.0), 0.0);
     }
 
+    /// Iteration 47: answering "Keep Old Text" to the edit-continuity prompt used to stop the
+    /// Read Aloud highlight for the rest of the session. The plan is deliberately immutable
+    /// (ADR-0035), so the paint gate has to accept the explicitly accepted live revision as well as
+    /// an exact plan/revision match — and it must still withhold the highlight after a *later*
+    /// edit, which is what makes the prompt appear again.
+    #[test]
+    fn read_aloud_highlight_follows_the_plan_and_an_explicitly_accepted_stale_revision() {
+        let spoken = DocumentId(7);
+        let other = DocumentId(8);
+        let plan = Some((spoken, Revision(3)));
+
+        // Ordinary case: the live document is still the revision the plan was built from.
+        assert!(read_aloud_highlight_for_revision(
+            plan,
+            None,
+            spoken,
+            Revision(3)
+        ));
+        // Another note is on screen; the highlight belongs to the spoken document only.
+        assert!(!read_aloud_highlight_for_revision(
+            plan,
+            None,
+            other,
+            Revision(3)
+        ));
+        // The note was edited and the prompt has not been answered yet (or "Update & Continue"
+        // replaced the plan at the new revision, in which case the plan tuple itself changes).
+        assert!(!read_aloud_highlight_for_revision(
+            plan,
+            None,
+            spoken,
+            Revision(4)
+        ));
+        // "Keep Old Text": the immutable plan keeps playing, so the highlight keeps following it.
+        assert!(read_aloud_highlight_for_revision(
+            plan,
+            Some((spoken, Revision(4))),
+            spoken,
+            Revision(4)
+        ));
+        // A later edit asks again, and the previous acceptance must not keep painting a plan whose
+        // ranges no longer describe the visible text.
+        assert!(!read_aloud_highlight_for_revision(
+            plan,
+            Some((spoken, Revision(4))),
+            spoken,
+            Revision(5)
+        ));
+        // A stale acceptance for a different note never leaks onto this one.
+        assert!(!read_aloud_highlight_for_revision(
+            plan,
+            Some((other, Revision(4))),
+            spoken,
+            Revision(4)
+        ));
+        // No active plan means no highlight, whatever the acceptance state says.
+        assert!(!read_aloud_highlight_for_revision(
+            None,
+            Some((spoken, Revision(4))),
+            spoken,
+            Revision(4)
+        ));
+    }
+
     #[test]
     fn live_temporary_edits_override_a_persisted_synced_status() {
         assert_eq!(
@@ -29383,6 +29822,180 @@ mod tests {
         assert!((scrollbar_progress_from_units(485.0, 1_000.0, 30.0) - 0.5).abs() < 0.0001);
         assert_eq!(scrollbar_progress_from_units(0.0, 1_000.0, 30.0), 0.0);
         assert_eq!(scrollbar_progress_from_units(0.0, 12.0, 12.0), 0.0);
+    }
+
+    /// Iteration 47: a wheel gesture must never make the scrollbar thumb or the minimap marker
+    /// alternate between the measured-row observation and the constant-metric estimate. GPUI applies
+    /// the wheel during the paint phase, so the captured rows are stale on essentially every frame of
+    /// a gesture; discarding the observation on exactly those frames made the position jump between
+    /// two formulas. The capture is one frame old at worst, so it must win unconditionally.
+    #[test]
+    fn editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture() {
+        // A source-line estimate that drifts from the measured rows, as it does on any document
+        // whose rows are not all the same height (code fences, wrapped lines, images).
+        const STABLE_STEP: f32 = 6.0;
+        const MEASURED_STEP: f32 = 6.4;
+        let stable = |tick: u32| (1_000.0_f32, 30.0_f32, tick as f32 * STABLE_STEP);
+        // The measured capture trails the list by one wheel tick.
+        let observed = |tick: u32| {
+            Some((
+                (tick as f32 - 1.0) * MEASURED_STEP,
+                44.0_f32,
+                // The list moved since the capture on every one of these frames.
+                false,
+            ))
+        };
+
+        let mut previous: Option<f32> = None;
+        for tick in 1..=40 {
+            let (total, visible, top) = stable(tick);
+            let frame = editor_scrollbar_frame_units(total, visible, top, observed(tick));
+            // The extent keeps one authority for the whole gesture.
+            assert_eq!(frame.visible_units, visible);
+            // ... and so does the position: the observation, never the estimate.
+            let expected = (tick as f32 - 1.0) * MEASURED_STEP;
+            assert!(
+                (frame.top_units - expected).abs() < 0.001,
+                "tick {tick} used the estimate instead of the measured capture"
+            );
+            assert!(!frame.at_real_bottom);
+            if let Some(previous) = previous {
+                // One wheel tick's worth of motion, not a jump between two formulas.
+                assert!(
+                    (frame.top_units - previous).abs() <= MEASURED_STEP + 0.001,
+                    "tick {tick} jumped from {previous} to {}",
+                    frame.top_units
+                );
+            }
+            previous = Some(frame.top_units);
+        }
+    }
+
+    /// Iteration 47: the measured capture supplies the position, but only a capture taken at the
+    /// current scroll position may claim that the document end is on screen.
+    #[test]
+    fn editor_scrollbar_frame_units_withhold_a_stale_document_end_claim() {
+        // The capture is current and the tail of the document is visible.
+        let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, Some((82.0, 44.0, true)));
+        assert!(frame.at_real_bottom);
+        assert!((frame.top_units - 82.0).abs() < 0.001);
+
+        // Same capture, but the list has moved since it was taken: the end claim is withheld while
+        // the position still comes from the measurement rather than the estimate.
+        let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, Some((82.0, 44.0, false)));
+        assert!(!frame.at_real_bottom);
+        assert!((frame.top_units - 82.0).abs() < 0.001);
+
+        // No usable capture at all: the stable estimate is the whole frame, and it can never claim
+        // the document end.
+        let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, None);
+        assert!(!frame.at_real_bottom);
+        assert!((frame.top_units - 70.0).abs() < 0.001);
+        assert!((frame.visible_units - 30.0).abs() < 0.001);
+
+        // The measured extent is never adopted, whichever branch resolved the position.
+        for observed in [Some((82.0, 44.0, false)), None] {
+            let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, observed);
+            assert!((frame.visible_units - 30.0).abs() < 0.001);
+        }
+    }
+
+    fn pointer_row(bounds: Bounds<Pixels>, block_index: usize) -> EditorPointerRowLayout {
+        EditorPointerRowLayout {
+            bounds,
+            block_index,
+            line_index: block_index,
+            layout: None,
+            visible_offset: 0,
+        }
+    }
+
+    fn row_bounds(top: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(
+            Point {
+                x: px(0.0),
+                y: px(top),
+            },
+            size(px(120.0), px(height)),
+        )
+    }
+
+    /// Iteration 47: a drag-selection must keep resolving a row once the pointer is pulled past the
+    /// painted band, otherwise the selection stops growing exactly when it should autoscroll.
+    #[test]
+    fn drag_selection_resolves_the_closest_row_outside_the_painted_band() {
+        let rows = [
+            pointer_row(row_bounds(100.0, 20.0), 0),
+            pointer_row(row_bounds(120.0, 20.0), 1),
+            pointer_row(row_bounds(140.0, 20.0), 2),
+        ];
+        let point = |y: f32| Point {
+            x: px(10.0),
+            y: px(y),
+        };
+
+        // Inside the band the plain hit test still wins.
+        let inside =
+            editor_pointer_row_for_selection(&rows, point(125.0)).expect("row under pointer");
+        assert_eq!(inside.block_index, 1);
+        assert!(editor_pointer_row_for_point(&rows, point(125.0)).is_some());
+
+        // Below the band the closest row is the last painted one, so the selection reaches its end.
+        let below =
+            editor_pointer_row_for_selection(&rows, point(400.0)).expect("closest row below");
+        assert_eq!(below.block_index, 2);
+        assert!(editor_pointer_row_for_point(&rows, point(400.0)).is_none());
+
+        // Above the band it is the first painted row, so the selection reaches its start.
+        let above =
+            editor_pointer_row_for_selection(&rows, point(-40.0)).expect("closest row above");
+        assert_eq!(above.block_index, 0);
+
+        // An empty band has nothing to resolve against.
+        assert!(editor_pointer_row_for_selection(&[], point(0.0)).is_none());
+    }
+
+    /// Iteration 47: autoscroll has to ramp in from the band's inner edge, stay off in the middle of
+    /// the viewport, and keep a usable direction on a viewport shorter than two bands.
+    #[test]
+    fn drag_selection_autoscroll_ramps_from_the_viewport_edges() {
+        // A 400px viewport at y = 100, so the bands are [100, 124] and [476, 500].
+        assert_eq!(editor_drag_autoscroll_step(300.0, 100.0, 400.0), None);
+        assert_eq!(editor_drag_autoscroll_step(124.0, 100.0, 400.0), None);
+        assert_eq!(editor_drag_autoscroll_step(476.0, 100.0, 400.0), None);
+
+        // Inside the bottom band the speed grows from the inner edge outward, and it saturates at the
+        // viewport edge instead of growing without bound as the pointer keeps moving away.
+        let grazing = editor_drag_autoscroll_step(480.0, 100.0, 400.0).expect("bottom band");
+        assert!(grazing > 0.0 && grazing < EDITOR_DRAG_AUTOSCROLL_MAX_STEP);
+        assert_eq!(
+            editor_drag_autoscroll_step(500.0, 100.0, 400.0),
+            Some(EDITOR_DRAG_AUTOSCROLL_MAX_STEP)
+        );
+        assert_eq!(
+            editor_drag_autoscroll_step(900.0, 100.0, 400.0),
+            Some(EDITOR_DRAG_AUTOSCROLL_MAX_STEP)
+        );
+
+        // The top band is the same ramp with the opposite sign.
+        let top_grazing = editor_drag_autoscroll_step(120.0, 100.0, 400.0).expect("top band");
+        assert!(top_grazing < 0.0 && top_grazing > -EDITOR_DRAG_AUTOSCROLL_MAX_STEP);
+        assert_eq!(
+            editor_drag_autoscroll_step(100.0, 100.0, 400.0),
+            Some(-EDITOR_DRAG_AUTOSCROLL_MAX_STEP)
+        );
+        assert_eq!(
+            editor_drag_autoscroll_step(-100.0, 100.0, 400.0),
+            Some(-EDITOR_DRAG_AUTOSCROLL_MAX_STEP)
+        );
+
+        // A viewport too short to hold two bands still autoscrolls instead of dead-locking: the bands
+        // are halved, so the midpoint is the only place that does not scroll.
+        assert!(editor_drag_autoscroll_step(0.0, 0.0, 20.0).is_some());
+        assert!(editor_drag_autoscroll_step(20.0, 0.0, 20.0).is_some());
+        assert_eq!(editor_drag_autoscroll_step(10.0, 0.0, 20.0), None);
+        // A viewport that has not been laid out yet never scrolls.
+        assert_eq!(editor_drag_autoscroll_step(0.0, 0.0, 0.0), None);
     }
 
     #[test]
