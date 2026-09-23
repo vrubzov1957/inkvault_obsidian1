@@ -191,11 +191,15 @@ hover.
   (only a pre-existing future-incompatibility notice for the `block` / `proc-macro-error2`
   dependency pair, not a lint).
 - `cargo fmt --all --check` → **passed**.
-- `cargo test --workspace --locked` → see the run log below.
-- `cargo deny check` → see the run log below.
-- `bash scripts/source-audit.sh` → see the run log below.
-- GUI gesture traces (wheel jitter, drag-autoscroll, Keep-Old-Text highlight, resize dead zone) →
-  **not-run**: they need a GPU host and a human at the pointer.
+- `cargo test --workspace --locked` → **452 passed; 0 failed** (after the spoken-text follow-up).
+- `just --justfile plugins/read-aloud/Justfile fmt-check` / `test` → **passed**, 18 tests;
+  `… Justfile build` → **passed** (`wasm32-wasip2`).
+- `cargo deny check` → **NOT RUN**: `cargo-deny` is not installed on this host
+  (`error: no such command: 'deny'`), so `just check` cannot complete here. Reported as not-run
+  rather than as passing.
+- `bash scripts/source-audit.sh` → **PASS=667 FAIL=0** (after the spoken-text guards).
+- GUI gesture traces (wheel jitter, drag-autoscroll, Keep-Old-Text highlight, resize dead zone,
+  spoken paragraph pauses) → **not-run**: they need a GPU host and a human at the pointer.
 
 ## Точные команды проверки
 
@@ -234,3 +238,95 @@ bash scripts/source-audit.sh
 - If a restart is still required for the Read Aloud highlight, trace `ReadAloudState::stop()` and the
   worker teardown — treat it as a separate defect.
 - Consider tuning `EDITOR_DRAG_AUTOSCROLL_BAND` / `_MAX_STEP` / `_TICK` from a real drag trace.
+
+## Spoken-text preparation (follow-up, same iteration)
+
+**Status: COMPLETE (compile + unit tests + plugin tests + audit verified; GUI listen-through pending)**
+
+### Diagnosis
+
+A field report: between the end of a paragraph and the heading that follows it the synthesizer
+produced **no pause at all** — the paragraph break had gone silent. Investigating that one symptom
+showed that the preparation of text for a TTS provider was implemented **twice, in two crates, with
+two different rule sets, and only one of them ran for any given provider.**
+
+1. **Two authorities decided where a sentence ends.** `inkvault-core::speech` finalized each spoken
+   unit; the `read-aloud` WASM plugin then re-derived the same decision from *lines*, for the
+   OpenAI-compatible path only. They disagreed on the terminal-mark set (`…`, `:` and `;` terminated a
+   line in the plugin but not in the host), on when to add a mark (alphanumeric tail vs.
+   not-already-terminal), and on coverage — Gemini, Edge and the system voice ran no second pass at
+   all. The same note therefore sounded different per provider. This is ADR-0039's defect class
+   (a quantity two consumers need, computed twice from two sources) applied to text.
+2. **The host's terminator only fired on an alphanumeric tail.** `Para dash —`, `Para comma,`,
+   `Para ellipsis…`, `Para bullet *` and `Para paren)` all reached the provider with **no terminal
+   mark whatsoever**. A paragraph with no terminal mark is one the synthesizer runs straight into the
+   next.
+3. **The reverse scan skipped closing quotes but not the whitespace in front of them.** For
+   `Para quote »` it skipped `»`, landed on the space, and stopped — no mark. Any quoted or bracketed
+   ending was affected whenever the source put a space before the closer.
+4. **A mark was only guaranteed for the last unit of a paragraph.** A provider chunk boundary can
+   fall between any two units, so a chunk could end mid-clause.
+5. **A paragraph that spoke nothing swallowed the paragraph break.** The paragraph counter advanced
+   only for blocks that produced characters, so an image-only paragraph handed the next paragraph the
+   same index as the previous one — and equal paragraphs are joined with a single space, not a blank
+   line.
+6. **Markdown the reading projection shows literally was spoken as symbols.** `##Heading` (no space
+   after the hashes), `__strong__` / `_em_` (no `_` delimiter in the projection), an inline `#tag`, and
+   a thematic break / setext underline all reached the synthesizer.
+
+### Что сделано
+
+- **The host is the single authority for *what is said*; the plugin owns *how it is sent*.**
+  `prepare_openai_tts_text` and `has_terminal_tts_punctuation` are deleted from
+  `plugins/read-aloud/src/lib.rs`; `normalize_transport_text` replaces them and does only what every
+  provider needs — one line-ending convention, no trailing horizontal whitespace, no run of blank
+  lines longer than one paragraph gap. It never invents punctuation. Its doc comment states the host
+  contract it now relies on.
+- **`finalize_spoken_unit` is the single sentence-final authority**, replacing `ensure_tts_terminal`.
+  It trims trailing whitespace, steps over the trailing run of closers **and whitespace**
+  (`spoken_significant_end`), and then leaves an existing sentence-final mark alone, **replaces** a
+  trailing clause/decoration mark with `.` (`is_spoken_droppable_tail`), or appends `.`. An ellipsis
+  is sentence-final and preserved — the requirement is the pause, not the character.
+- **Every unit is finalized**, not only the last of a paragraph. `spoken_slice_would_grow` tells the
+  emitter when finalization will add a character, so a slice at the `policy.max` budget still fits
+  `MAX_SPEECH_SEGMENT_CHARS` when it ends in a closer rather than a letter. A unit that finalizes to
+  the empty string is not emitted.
+- **`strip_spoken_markdown`** drops the syntax the reading projection shows literally: a standalone
+  run of `-` `=` `*` `_` `~` of length ≥ 3; a `#` at the start of a token; `*` / `_` runs bounded by
+  whitespace outside and text inside. `snake_case`, `SCREAMING_SNAKE`, `2*3`, `C#` and `F#` keep their
+  punctuation — speech only has to decide whether a character would be *read aloud* as a symbol.
+- **A silent block still advances the paragraph counter**, so the paragraph break survives an
+  image-only paragraph.
+- `plugins/read-aloud/dist/read-aloud.wasm` rebuilt (`just --justfile plugins/read-aloud/Justfile
+  build`). That directory is gitignored, so nothing about the artifact is committed.
+- The Iteration-45 guard `Iteration 45 speech cleanup is provider-neutral and terminates spoken
+  units` pinned `fn ensure_tts_terminal` by name -- the function this change replaces -- so it is
+  **restated** to pin `fn finalize_spoken_unit`. The invariant is unchanged and the frozen
+  Iteration-45 ADR is not edited; ADR-0040 records the divergence. This is the same treatment the
+  Iteration-31-era `tree selected style` guard received in the first half of this iteration.
+
+### Важные архитектурные решения
+
+1. One authority per layer. The host owns the spoken projection (structure, Markdown, paragraph
+   separation, sentence-final marks) because it is the only layer that knows the document; the plugin
+   owns the provider's transport. A plugin MUST NOT keep a second opinion about where a sentence ends.
+2. A guarantee is per unit, not per paragraph, when a chunk boundary can fall between units.
+3. "Significant character" has to step over closers *and* the whitespace in front of them; stepping
+   over only the closers makes a space the last significant character.
+4. Replace a trailing clause mark, do not append to it. Keep an ellipsis: the pause is the contract,
+   not the character.
+5. Speech's Markdown rules may be narrower than CommonMark, because the only question is whether a
+   character would be pronounced.
+6. The reading projection is left alone: `project_delimited` requires a matching pair, so underscore
+   emphasis cannot be added there without CommonMark flanking rules — a rendering change with its own
+   golden fixtures.
+
+### Checks (follow-up)
+
+- `cargo test -p inkvault-core --locked --lib` → **78 passed; 0 failed** (5 new speech tests).
+- `just --justfile plugins/read-aloud/Justfile fmt-check` → **passed**;
+  `… Justfile test` → **18 passed; 0 failed**.
+- `just --justfile plugins/read-aloud/Justfile build` → **passed** (`wasm32-wasip2`).
+- `cargo fmt --all --check` → **passed**; `cargo clippy --workspace --all-targets --all-features
+  --locked -- -D warnings` → **passed**; `cargo test --workspace --locked` → **452 passed;
+  0 failed**.

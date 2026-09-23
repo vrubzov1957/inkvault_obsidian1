@@ -165,7 +165,7 @@ fn openai_prepare(
     slot: &str,
     timeout_ms: u32,
 ) -> Result<PreparedRequest, ProviderError> {
-    let spoken_text = prepare_openai_tts_text(&input.text);
+    let spoken_text = normalize_transport_text(&input.text);
     let local_engine = origin == "loopback" && accepts_local_request_extensions(&input.model);
     let local_language = if local_engine {
         input
@@ -366,36 +366,44 @@ fn loopback_continuity_seed(input: &SynthesisInput, language: Option<&str>) -> u
     (hash & 0x7fff_ffff).max(1)
 }
 
-fn prepare_openai_tts_text(text: &str) -> String {
+/// The only text preparation the plugin performs.
+///
+/// The host owns *what is said*. `inkvault-core::speech` projects the note -- dropping Markdown
+/// syntax, separating paragraphs with a blank line and giving every spoken unit a sentence-final
+/// mark -- before any text reaches a plugin, and it does so once for every provider. The plugin owns
+/// *how it is sent*: provider selection, escaping, headers, seeds.
+///
+/// The plugin used to keep a second opinion here: a line-oriented pass that appended a full stop
+/// wherever a line was followed by a blank line, with its own idea of which marks count as terminal
+/// (`…`, `:`, `;` counted there but not in the host). That is exactly how the same note ends up
+/// spoken differently by different providers, because only the OpenAI-compatible path ran it. The
+/// second opinion is gone; the host is the single authority.
+///
+/// What is left is the transport-level normalisation every provider needs: one line-ending
+/// convention, no trailing horizontal whitespace, and no run of blank lines longer than one
+/// paragraph gap.
+fn normalize_transport_text(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let lines = normalized.split('\n').collect::<Vec<_>>();
-    let mut output = String::with_capacity(normalized.len() + lines.len());
-
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_end_matches(|ch| matches!(ch, ' ' | '\t'));
-        let trailing_whitespace = trimmed.len() != line.len();
-        let paragraph_break = index + 1 < lines.len() && lines[index + 1].trim().is_empty();
-        let explicit_break = trailing_whitespace || paragraph_break;
-
-        output.push_str(trimmed);
-        if explicit_break && !trimmed.is_empty() && !has_terminal_tts_punctuation(trimmed) {
-            output.push('.');
+    let mut output = String::with_capacity(normalized.len());
+    let mut blank_lines = 0usize;
+    let mut written = 0usize;
+    for line in normalized.split('\n') {
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            blank_lines += 1;
+            if blank_lines > 1 {
+                continue;
+            }
+        } else {
+            blank_lines = 0;
         }
-        if index + 1 < lines.len() {
+        if written > 0 {
             output.push('\n');
         }
+        output.push_str(trimmed);
+        written += 1;
     }
     output
-}
-
-fn has_terminal_tts_punctuation(line: &str) -> bool {
-    for ch in line.trim_end().chars().rev() {
-        if matches!(ch, '\"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}') {
-            continue;
-        }
-        return matches!(ch, '.' | '!' | '?' | '…' | ':' | ';');
-    }
-    false
 }
 
 fn gemini_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError> {
@@ -1069,7 +1077,10 @@ mod tests {
             );
             assert!(body.contains(&format!("\"model\":\"{model}\"")));
             assert!(!body.contains("Первая строка.  "));
-            assert!(body.contains("Первая строка.\\nВторая строка.\\n\\nТретий абзац"));
+            // Trailing horizontal whitespace is a Markdown hard break, not a sentence boundary: it
+            // is trimmed and the plugin adds no punctuation of its own, because the host owns the
+            // sentence-final marks.
+            assert!(body.contains("Первая строка\\nВторая строка\\n\\nТретий абзац"));
         }
     }
 
@@ -1263,14 +1274,25 @@ mod tests {
     }
 
     #[test]
-    fn openai_line_break_preparation_adds_only_missing_sentence_boundaries() {
+    fn transport_normalisation_never_invents_punctuation() {
+        // The host owns the sentence-final marks and the paragraph gaps, so the plugin must pass the
+        // text through unchanged apart from the line-ending convention. It used to append a full
+        // stop after any line that was followed by a blank line -- a second, differently-shaped
+        // authority for the same decision, applied to this provider only.
         assert_eq!(
-            prepare_openai_tts_text("One  \nTwo!\n\nThree:\n\nFour\nFive"),
-            "One.\nTwo!\n\nThree:\n\nFour\nFive"
+            normalize_transport_text("One  \nTwo!\n\nThree:\n\nFour\nFive"),
+            "One\nTwo!\n\nThree:\n\nFour\nFive"
         );
         assert_eq!(
-            prepare_openai_tts_text("Quoted »\n\nNext"),
-            "Quoted ».\n\nNext"
+            normalize_transport_text("Quoted »\n\nNext"),
+            "Quoted »\n\nNext"
+        );
+        assert_eq!(normalize_transport_text("a\r\nb\rc"), "a\nb\nc");
+        assert_eq!(normalize_transport_text("a\n\n\n\nb"), "a\n\nb");
+        assert_eq!(normalize_transport_text(""), "");
+        assert_eq!(
+            normalize_transport_text("Trailing newline\n"),
+            "Trailing newline\n"
         );
     }
 

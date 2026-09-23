@@ -195,6 +195,12 @@ fn project_segments(
         }
         let chars = normalize_spoken_chars(chars, source);
         if chars.is_empty() {
+            // A block with nothing speakable -- an image-only paragraph, a line of nothing but
+            // decoration -- is still a paragraph boundary. Not advancing here would hand the next
+            // block the same paragraph index as the previous one, and the packer joins equal
+            // paragraphs with a single space instead of a paragraph break: the break, and with it
+            // the pause, would silently disappear.
+            paragraph += 1;
             continue;
         }
         let first = units.len();
@@ -279,7 +285,73 @@ fn collect_run_chars(
     }
 }
 
+/// Decoration characters that form a thematic break or a setext underline when they stand alone.
+fn is_spoken_decoration(ch: char) -> bool {
+    matches!(ch, '-' | '=' | '*' | '_' | '~')
+}
+
+/// Drop the Markdown syntax that the reading projection does not already hide.
+///
+/// The projection hides what the reading view renders -- `**`, `~~`, backticks, a `# ` prefix, a
+/// list bullet -- and speech inherits that. What it does *not* hide is syntax the reading view also
+/// shows literally: a heading whose hashes are not followed by a space, an inline tag, underscore
+/// emphasis (the projection has no `_` delimiter), and a thematic break or setext underline. A
+/// synthesizer pronounces those characters as symbols, so the spoken projection drops them itself.
+///
+/// The rules are deliberately narrower than CommonMark. Speech only has to decide whether a
+/// character would be read aloud as a symbol, so a run with text on both sides is left alone:
+/// `snake_case` and `2*3` keep their punctuation, while `__strong__`, `##Heading`, `#tag`, `---`
+/// and `===` lose it.
+fn strip_spoken_markdown(chars: Vec<ProjectedChar>) -> Vec<ProjectedChar> {
+    let mut dropped = vec![false; chars.len()];
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index].ch;
+        let run_start = index;
+        while index < chars.len() && chars[index].ch == ch {
+            index += 1;
+        }
+        let run_end = index;
+        let before = run_start
+            .checked_sub(1)
+            .and_then(|previous| chars.get(previous))
+            .map(|item| item.ch);
+        let after = chars.get(run_end).map(|item| item.ch);
+        let before_space = before.is_none_or(char::is_whitespace);
+        let after_space = after.is_none_or(char::is_whitespace);
+        let drop_run = if is_spoken_decoration(ch)
+            && run_end - run_start >= 3
+            && before_space
+            && after_space
+        {
+            // A thematic break or a setext underline stands alone as a token of symbols.
+            true
+        } else if ch == '#' {
+            // A heading marker the projection could not hide (no space after the hashes) or an
+            // inline tag. A `#` inside a word stays: `C#`, `F#`.
+            before_space && after.is_some_and(|ch| !ch.is_whitespace())
+        } else if matches!(ch, '*' | '_') {
+            // An emphasis delimiter hugs its text and is bounded by whitespace on the outside:
+            // `__strong__` opens (whitespace before, text after) and closes (text before,
+            // whitespace after).
+            (before_space && after.is_some_and(|ch| !ch.is_whitespace()))
+                || (after_space && before.is_some_and(|ch| !ch.is_whitespace()))
+        } else {
+            false
+        };
+        if drop_run {
+            dropped[run_start..run_end].fill(true);
+        }
+    }
+    chars
+        .into_iter()
+        .zip(dropped)
+        .filter_map(|(item, dropped)| (!dropped).then_some(item))
+        .collect()
+}
+
 fn normalize_spoken_chars(chars: Vec<ProjectedChar>, source: &str) -> Vec<ProjectedChar> {
+    let chars = strip_spoken_markdown(chars);
     let mut output: Vec<ProjectedChar> = Vec::with_capacity(chars.len());
     let mut index = 0usize;
     while index < chars.len() {
@@ -387,16 +459,102 @@ fn project_block_units(
     }
 }
 
-fn ensure_tts_terminal(mut text: String) -> String {
-    let terminal = text
-        .trim_end()
-        .chars()
-        .rev()
-        .find(|ch| !matches!(ch, '"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}'));
-    if terminal.is_some_and(char::is_alphanumeric) {
-        text.push('.');
+/// Sentence-final marks. A synthesizer is only guaranteed to pause at these, which is why every
+/// spoken unit has to end with one.
+fn is_spoken_sentence_final(ch: char) -> bool {
+    matches!(ch, '.' | '!' | '?' | '…' | '。' | '！' | '？' | '．')
+}
+
+/// Closing quotes and brackets. A synthesizer never pronounces them and the sentence-final mark
+/// belongs outside them, so locating the last *significant* character has to step over them.
+fn is_spoken_closer(ch: char) -> bool {
+    matches!(
+        ch,
+        '"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}' | '〉' | '》' | '」' | '』'
+    )
+}
+
+/// Clause and decoration marks that would read as a stray symbol with a full stop merely appended
+/// after them (`слово,.`), so the full stop replaces them instead.
+fn is_spoken_droppable_tail(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | ';'
+            | ':'
+            | '—'
+            | '–'
+            | '-'
+            | '~'
+            | '*'
+            | '_'
+            | '•'
+            | '·'
+            | '/'
+            | '\\'
+            | '|'
+            | '+'
+            | '='
+            | '^'
+            | '#'
+            | '@'
+    )
+}
+
+/// Length of `chars` after the trailing run of closing quotes/brackets and whitespace. Everything
+/// at or beyond the result is never pronounced.
+fn spoken_significant_end(chars: &[char]) -> usize {
+    let mut end = chars.len();
+    while end > 0 && (is_spoken_closer(chars[end - 1]) || chars[end - 1].is_whitespace()) {
+        end -= 1;
     }
-    text
+    end
+}
+
+/// Give a spoken unit its sentence-final mark.
+///
+/// Every unit gets one, not only the last unit of a paragraph: a provider chunk boundary can fall
+/// between any two units, and a chunk that ends mid-clause is a chunk that ends without a pause.
+/// Returns an empty string when the unit has nothing significant left to say.
+///
+/// This used to append a full stop only when the last character was alphanumeric, which left every
+/// paragraph ending in a dash, a comma, an ellipsis, a bullet or a closing quote with **no**
+/// terminal mark at all -- and a paragraph with no terminal mark is a paragraph the synthesizer
+/// runs straight into the next one. That lookup also had a hole: it stepped over closing quotes
+/// without stepping over the whitespace in front of them, so `… quote »` stopped on the space and
+/// never terminated either.
+fn finalize_spoken_unit(text: String) -> String {
+    let trimmed = text.trim_end();
+    let chars = trimmed.chars().collect::<Vec<_>>();
+    let end = spoken_significant_end(&chars);
+    let Some(significant) = end.checked_sub(1).and_then(|index| chars.get(index)) else {
+        return String::new();
+    };
+    if is_spoken_sentence_final(*significant) {
+        return trimmed.to_owned();
+    }
+    let keep = if is_spoken_droppable_tail(*significant) {
+        end - 1
+    } else {
+        end
+    };
+    let mut output = chars[..keep].iter().collect::<String>();
+    let trimmed_len = output.trim_end().len();
+    output.truncate(trimmed_len);
+    output.push('.');
+    output
+}
+
+/// Whether finalizing this slice would make it one character longer, which the provider cap has to
+/// account for before the slice is emitted.
+fn spoken_slice_would_grow(chars: &[ProjectedChar]) -> bool {
+    let mut end = chars.len();
+    while end > 0 && (is_spoken_closer(chars[end - 1].ch) || chars[end - 1].ch.is_whitespace()) {
+        end -= 1;
+    }
+    match end.checked_sub(1).and_then(|index| chars.get(index)) {
+        Some(last) => !is_spoken_sentence_final(last.ch) && !is_spoken_droppable_tail(last.ch),
+        None => false,
+    }
 }
 
 fn push_unit_slices(
@@ -428,33 +586,38 @@ fn push_unit_slices(
         while slice_end > slice_start && chars[slice_end - 1].ch.is_whitespace() {
             slice_end -= 1;
         }
-        // `ensure_tts_terminal` appends a full stop to a slice that does not already end in
-        // punctuation, so a slice that spent the entire `policy.max` budget would leave here one
-        // character over it -- and a single unbroken run of text with no whitespace to split on
-        // (CJK prose, a long URL, a repeated character) is exactly the case that fills the budget.
-        // Give that character back while the slice bounds are still known, which is what keeps
-        // every emitted segment within `MAX_SPEECH_SEGMENT_CHARS`.
+        // `finalize_spoken_unit` may append a full stop, so a slice that spent the entire
+        // `policy.max` budget would leave here one character over it -- and a single unbroken run
+        // of text with no whitespace to split on (CJK prose, a long URL, a repeated character) is
+        // exactly the case that fills the budget. Give that character back while the slice bounds
+        // are still known, which is what keeps every emitted segment within
+        // `MAX_SPEECH_SEGMENT_CHARS`.
         if slice_end > slice_start
             && slice_end - slice_start >= policy.max
-            && chars[slice_end - 1].ch.is_alphanumeric()
+            && spoken_slice_would_grow(&chars[slice_start..slice_end])
         {
             slice_end -= 1;
         }
         if slice_start < slice_end {
-            let text = chars[slice_start..slice_end]
-                .iter()
-                .map(|item| item.ch)
-                .collect::<String>();
-            let text = ensure_tts_terminal(text);
-            output.push(SpeechUnit {
-                text,
-                source: SourceOffset(chars[slice_start].start)
-                    ..SourceOffset(chars[slice_end - 1].end),
-                paragraph,
-                hard_break_before: false,
-                force_chunk_start: false,
-                natural_sentence: whole_sentence && slice_start == start && slice_end == end,
-            });
+            let text = finalize_spoken_unit(
+                chars[slice_start..slice_end]
+                    .iter()
+                    .map(|item| item.ch)
+                    .collect::<String>(),
+            );
+            // A slice that was nothing but Markdown decoration has nothing to say; skipping it
+            // keeps the planner from emitting an empty segment.
+            if !text.is_empty() {
+                output.push(SpeechUnit {
+                    text,
+                    source: SourceOffset(chars[slice_start].start)
+                        ..SourceOffset(chars[slice_end - 1].end),
+                    paragraph,
+                    hard_break_before: false,
+                    force_chunk_start: false,
+                    natural_sentence: whole_sentence && slice_start == start && slice_end == end,
+                });
+            }
         }
         chunk = stop;
         while chunk < end && chars[chunk].ch.is_whitespace() {
@@ -956,6 +1119,157 @@ mod tests {
             plan.segments
                 .iter()
                 .all(|segment| segment.text.chars().count() <= MAX_SPEECH_SEGMENT_CHARS)
+        );
+    }
+
+    /// The marks a synthesizer is guaranteed to pause at. Nothing else is.
+    fn ends_with_pause(text: &str) -> bool {
+        text.trim_end()
+            .chars()
+            .last()
+            .is_some_and(|last| matches!(last, '.' | '!' | '?' | '…' | '。' | '！' | '？' | '．'))
+    }
+
+    fn spoken_text(source: &str) -> String {
+        let plan = build_speech_plan_with_policy(
+            &snap(source),
+            SourceOffset(0),
+            None,
+            SpeechChunkPolicy::default(),
+        );
+        plan.segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn every_paragraph_ends_with_a_pause_even_when_it_does_not_end_in_a_word() {
+        // Every one of these paragraphs used to reach the provider with no terminal mark at all,
+        // because the old terminator only fired when the last character was alphanumeric -- and it
+        // stepped over a closing quote without stepping over the whitespace in front of it, so
+        // `Para quote »` stopped on the space. A paragraph with no terminal mark is a paragraph the
+        // synthesizer runs straight into the next one: the reported missing pause.
+        let source = "Para period.\n\nPara dash —\n\nPara comma,\n\nPara ellipsis…\n\nPara colon:\n\nPara semicolon;\n\nPara paren)\n\nPara quote »\n\nPara bullet *\n\nSetext title\n===\n\nTail word";
+        let plan = build_speech_plan_with_policy(
+            &snap(source),
+            SourceOffset(0),
+            None,
+            SpeechChunkPolicy::default(),
+        );
+        let text = plan
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join("");
+        for paragraph in text.split("\n\n") {
+            assert!(
+                ends_with_pause(paragraph),
+                "paragraph has no pause at its end: {paragraph:?}"
+            );
+        }
+        assert!(text.contains("Para dash."));
+        assert!(text.contains("Para comma."));
+        assert!(text.contains("Para quote."));
+        assert!(text.contains("Para bullet."));
+        assert!(text.contains("Tail word."));
+        // An ellipsis is a sentence-final mark in its own right, so it is kept rather than rewritten:
+        // the requirement is the pause, not the character.
+        assert!(text.contains("Para ellipsis…"));
+    }
+
+    #[test]
+    fn every_provider_segment_ends_with_a_pause_so_a_chunk_boundary_never_cuts_a_clause() {
+        // A provider chunk boundary can fall between any two units, so *every* unit has to end with
+        // a mark -- not only the last one of a paragraph. A long document forces several segments.
+        let sentence = "A compact sentence with enough words to exercise batching. ";
+        let source = sentence.repeat(40);
+        let plan = build_speech_plan_with_policy(
+            &snap(&source),
+            SourceOffset(0),
+            None,
+            SpeechChunkPolicy::default(),
+        );
+        assert!(plan.segments.len() >= 2, "segments: {:?}", plan.segments);
+        for segment in &plan.segments {
+            assert!(
+                ends_with_pause(&segment.text),
+                "segment ends without a pause: {:?}",
+                segment.text
+            );
+        }
+    }
+
+    #[test]
+    fn spoken_text_never_carries_markdown_syntax_a_synthesizer_would_pronounce() {
+        // The reading projection hides what the reading view renders. What it shows literally --
+        // `##Heading`, `#tag`, `__strong__`, a thematic break, a setext underline -- used to reach
+        // the provider as symbols.
+        let source = "# Heading one\n\n##Heading no space\n\nPlain **bold** and *italic* and __strong__ and _em_ and ~~strike~~ and `code`.\n\nAn #tag inline\n\n---\n\nTitle\n===\n";
+        let text = spoken_text(source);
+        assert!(!text.contains('#'), "hash reached the provider: {text:?}");
+        assert!(
+            !text.contains('*'),
+            "asterisk reached the provider: {text:?}"
+        );
+        assert!(
+            !text.contains('_'),
+            "underscore reached the provider: {text:?}"
+        );
+        assert!(!text.contains('~'), "tilde reached the provider: {text:?}");
+        assert!(
+            !text.contains('`'),
+            "backtick reached the provider: {text:?}"
+        );
+        assert!(
+            !text.contains("---"),
+            "thematic break reached the provider: {text:?}"
+        );
+        assert!(
+            !text.contains("==="),
+            "setext underline reached the provider: {text:?}"
+        );
+        assert!(text.contains("Heading one."));
+        assert!(text.contains("Heading no space."));
+        assert!(text.contains("bold and italic and strong and em and strike and code."));
+        assert!(text.contains("An tag inline."));
+        assert!(text.contains("Title."));
+    }
+
+    #[test]
+    fn markdown_syntax_inside_a_word_is_left_alone() {
+        // Speech only has to decide whether a character would be read aloud as a symbol, so a run
+        // with text on both sides stays: an identifier is not emphasis, and `2*3` is not a bullet.
+        let text = spoken_text("Use snake_case and SCREAMING_SNAKE and 2*3 in C# and F#.\n");
+        assert!(
+            text.contains("snake_case"),
+            "identifier lost its underscore: {text:?}"
+        );
+        assert!(
+            text.contains("SCREAMING_SNAKE"),
+            "identifier lost its underscore: {text:?}"
+        );
+        assert!(
+            text.contains("2*3"),
+            "arithmetic lost its asterisk: {text:?}"
+        );
+        assert!(text.contains("C#"), "language name lost its hash: {text:?}");
+        assert!(text.contains("F#"), "language name lost its hash: {text:?}");
+    }
+
+    #[test]
+    fn a_block_with_nothing_to_say_still_separates_its_neighbours() {
+        // The paragraph counter only advanced for blocks that produced characters, so a paragraph
+        // that speaks nothing (an image-only line) handed the *next* paragraph the same index as the
+        // previous one -- and the packer joins equal paragraphs with a single space. The paragraph
+        // break, and with it the pause, disappeared.
+        let source = "First paragraph.\n\n![only an image](img.png)\n\nSecond paragraph.";
+        let text = spoken_text(source);
+        assert!(
+            text.contains("First paragraph.\n\nSecond paragraph."),
+            "an image-only paragraph swallowed the paragraph break: {text:?}"
         );
     }
 }

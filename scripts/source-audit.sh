@@ -1535,7 +1535,11 @@ check "Iteration 44 docs describe the local Vox handoff and preserve the TTS ABI
 # Iteration 45: reviewed OmniVoice ownership, provider-neutral spoken cleanup, explicit busy UI and
 # a bounded post-download player process.
 check "Iteration 45 keeps OmniVoice on the reviewed server anchor" bash -c 'gq -q "default_model: model.into" plugins/read-aloud/src/lib.rs && gq -q "input.model.eq_ignore_ascii_case(\"voxcpm2\")" plugins/read-aloud/src/lib.rs && gq -q "OmniVoice keeps the reviewed seed" plugins/read-aloud/src/lib.rs && gq -q "provider_instruction" plugins/read-aloud/src/lib.rs'
-check "Iteration 45 speech cleanup is provider-neutral and terminates spoken units" bash -c 'gq -q "fn ensure_tts_terminal" crates/core/src/speech.rs && gq -q "current.ch == '\'';'\''" crates/core/src/speech.rs && gq -q "speech_projection_terminates_lines_and_replaces_strong_clause_markers" crates/core/src/speech.rs'
+# Restated by Iteration 47 (ADR-0040): the terminator this guard pinned by name -- `ensure_tts_terminal`
+# -- was replaced by `finalize_spoken_unit`, which keeps the invariant the guard exists for (spoken
+# units end with a sentence-final mark) and widens it to every unit rather than only the last of a
+# paragraph. The provider-neutral cleanup clauses are untouched.
+check "Iteration 45 speech cleanup is provider-neutral and terminates spoken units" bash -c 'gq -q "fn finalize_spoken_unit" crates/core/src/speech.rs && gq -q "current.ch == '\'';'\''" crates/core/src/speech.rs && gq -q "speech_projection_terminates_lines_and_replaces_strong_clause_markers" crates/core/src/speech.rs'
 check "Iteration 45 loading UI blocks duplicate Start and animates without provider events" bash -c 'gq -q "let preparing = self.read_aloud.status == PlaybackStatus::Preparing" crates/app/src/ui/window.rs && gq -q "window.request_animation_frame()" crates/app/src/ui/window.rs && gq -q "Loading" crates/app/src/ui/window.rs && gq -q "let start_action = if active" crates/app/src/ui/window.rs'
 check "Iteration 45 bounds external player liveness and excludes paused time" bash -c 'gq -q "deadline: Instant" crates/app/src/plugins/read_aloud.rs && gq -q "map_or(300.0" crates/app/src/plugins/read_aloud.rs && gq -q "audio player exceeded the bounded playback deadline" crates/app/src/plugins/read_aloud.rs && gq -q "pause_started" crates/app/src/plugins/read_aloud.rs && gq -q "Duration::from_secs_f64" crates/app/src/plugins/read_aloud.rs'
 check "Iteration 45 architecture handbook and report are bundled" bash -c 'test -f docs/adr/0036-iteration-45-tts-input-liveness-and-reviewed-omnivoice.md && gq -q "ADR-0036" docs/adr/README.md && gq -q "35.24. Iteration 45" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-45-report.md'
@@ -1616,6 +1620,57 @@ for label, source, target in (("tree", body("render_tree"), "line"), ("flat", bo
     assert "bg(BG_HOVER)" in source, f"{label} row lost its hover background"
 PY2'
 check "Iteration 47 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0039-iteration-47-scroll-geometry-drag-autoscroll-and-resize-dead-zone.md && gq -q "ADR-0039" docs/adr/README.md && gq -q "35.26. Iteration 47" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-47-report.md'
+
+# Iteration 47 (spoken-text preparation): what a provider is asked to say is decided by the host and
+# only by the host. Two layers used to decide where a sentence ends -- `inkvault-core::speech` and
+# the read-aloud plugin's line-oriented pass, with different ideas of which marks terminate one -- so
+# the same note was spoken differently depending on which provider happened to be selected, because
+# only the OpenAI-compatible path ran the plugin's pass.
+check "Iteration 47 spoken text is finalized by one authority" bash -c 'gq -Fq "fn finalize_spoken_unit(" crates/core/src/speech.rs && gq -Fq "fn is_spoken_sentence_final(" crates/core/src/speech.rs && gq -Fq "fn is_spoken_droppable_tail(" crates/core/src/speech.rs && gq -Fq "fn spoken_significant_end(" crates/core/src/speech.rs && gq -Fq "fn spoken_slice_would_grow(" crates/core/src/speech.rs && gq -A40 "fn push_unit_slices" crates/core/src/speech.rs | grep -q "finalize_spoken_unit" && ! gq -q "ensure_tts_terminal" crates/core/src/speech.rs'
+# The old terminator only fired when the last character was alphanumeric, and it stepped over a
+# closing quote without stepping over the whitespace in front of it. Every paragraph ending in a
+# dash, comma, ellipsis, bullet or `… »` therefore reached the provider with no terminal mark at all,
+# which is a paragraph the synthesizer runs straight into the next one.
+check "Iteration 47 a paragraph ending in a non-word still gets its sentence-final mark" bash -c 'python3 - <<"PY5"
+from pathlib import Path
+text = Path("crates/core/src/speech.rs").read_text(encoding="utf-8")
+start = text.index("fn finalize_spoken_unit(")
+body = text[start : text.index("\n}\n", start)]
+assert "is_spoken_sentence_final(*significant)" in body, "the finalizer no longer accepts an existing sentence-final mark"
+assert "is_spoken_droppable_tail(*significant)" in body, "the finalizer no longer replaces a trailing clause mark"
+assert "output.push(" + chr(39) + "." + chr(39) + ")" in body, "the finalizer no longer appends a sentence-final mark"
+assert "spoken_significant_end(&chars)" in body, "the finalizer no longer steps over closers and whitespace"
+PY5'
+# The reading projection hides what the reading view renders. What the reading view shows literally
+# -- `##Heading`, `#tag`, `__strong__`, a thematic break, a setext underline -- used to be handed to
+# the synthesizer as symbols.
+check "Iteration 47 spoken text drops the markdown the reading projection shows literally" bash -c 'gq -q "fn strip_spoken_markdown" crates/core/src/speech.rs && gq -q "fn is_spoken_decoration" crates/core/src/speech.rs && gq -A3 "fn normalize_spoken_chars" crates/core/src/speech.rs | grep -q "strip_spoken_markdown(chars)" && python3 - <<"PY6"
+from pathlib import Path
+text = Path("crates/core/src/speech.rs").read_text(encoding="utf-8")
+start = text.index("fn strip_spoken_markdown(")
+body = text[start : text.index("\n}\n", start)]
+# A run with text on both sides is not a symbol a synthesizer would read out: `snake_case` and
+# `2*3` have to survive, and `C#` has to keep its hash.
+assert "is_none_or(char::is_whitespace)" in body, "the marker rules no longer test the token boundary"
+assert "before_space && after.is_some_and(|ch| !ch.is_whitespace())" in body, "the opening-marker rule is gone"
+assert "after_space && before.is_some_and(|ch| !ch.is_whitespace())" in body, "the closing-marker rule is gone"
+PY6'
+# The paragraph counter used to advance only for blocks that produced characters, so a paragraph
+# that speaks nothing (an image-only line) handed the next paragraph the same index as the previous
+# one -- and the packer joins equal paragraphs with a single space. The break, and the pause, vanished.
+check "Iteration 47 a block with nothing to say still advances the paragraph boundary" bash -c 'python3 - <<"PY7"
+from pathlib import Path
+text = Path("crates/core/src/speech.rs").read_text(encoding="utf-8")
+start = text.index("if chars.is_empty() {")
+block = text[start : text.index("\n        }", start)]
+assert "paragraph += 1;" in block, "a silent block no longer advances the paragraph counter"
+PY7'
+# The plugin owns how text is sent, not what is said. Its line-oriented pass invented sentence
+# boundaries with its own terminal-mark set (`…`, `:`, `;` counted there but not in the host), which
+# is exactly the drift the single authority exists to prevent.
+check "Iteration 47 the TTS plugin prepares transport only and re-derives no boundaries" bash -c 'gq -q "fn normalize_transport_text" plugins/read-aloud/src/lib.rs && gq -q "let spoken_text = normalize_transport_text(&input.text);" plugins/read-aloud/src/lib.rs && ! gq -q "prepare_openai_tts_text" plugins/read-aloud/src/lib.rs && ! gq -q "has_terminal_tts_punctuation" plugins/read-aloud/src/lib.rs && gq -q "transport_normalisation_never_invents_punctuation" plugins/read-aloud/src/lib.rs'
+check "Iteration 47 spoken-text invariants carry regression tests" bash -c 'gq -Fq "fn every_paragraph_ends_with_a_pause_even_when_it_does_not_end_in_a_word(" crates/core/src/speech.rs && gq -Fq "fn every_provider_segment_ends_with_a_pause_so_a_chunk_boundary_never_cuts_a_clause(" crates/core/src/speech.rs && gq -Fq "fn spoken_text_never_carries_markdown_syntax_a_synthesizer_would_pronounce(" crates/core/src/speech.rs && gq -Fq "fn markdown_syntax_inside_a_word_is_left_alone(" crates/core/src/speech.rs && gq -Fq "fn a_block_with_nothing_to_say_still_separates_its_neighbours(" crates/core/src/speech.rs'
+check "Iteration 47 TTS text preparation decision, handbook amendment and report are bundled" bash -c 'test -f docs/adr/0040-host-owned-spoken-text-preparation.md && gq -q "ADR-0040" docs/adr/README.md && gq -q "35.27. Iteration 47" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -q "Spoken-text preparation" docs/iteration_reports/inkvault-iteration-47-report.md'
 
 # JXA bridges a missing `NSDictionary` entry as a truthy ObjC `nil` placeholder, so a truthiness
 # test on `objectForKey` cannot distinguish "host set this variable" from "key is absent". The

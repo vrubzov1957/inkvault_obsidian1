@@ -4723,3 +4723,43 @@ a quantity nobody owns is never recomputed.
   highlight gate explains the vanishing highlight, but it does not prove that
   `ReadAloudState::stop()` tears the worker down cleanly enough to exclude a second, independent
   defect in the stop/start path. Treat that as unverified until a trace shows otherwise.
+
+## 35.27. Iteration 47 spoken-text preparation and sentence-final authority amendment
+
+- The host owns *what is said*; the plugin owns *how it is sent*. `inkvault-core::speech` is the
+  single authority for the spoken projection — Markdown syntax removal, paragraph separation and
+  sentence-final marks — and it does that work once, for every provider. A TTS plugin MUST NOT
+  re-derive sentence or paragraph boundaries, escaping or line-ending normalisation excepted. A
+  second opinion in the plugin is how the same note came to be spoken differently by different
+  providers, because only the OpenAI-compatible path ran one.
+- `finalize_spoken_unit` is the single sentence-final authority and every spoken unit goes through
+  it, not only the last unit of a paragraph: a provider chunk boundary can fall between any two
+  units, so the guarantee has to hold per unit. A unit that finalizes to the empty string is not
+  emitted.
+- A sentence-final mark is appended whenever the last **significant** character is not already one,
+  where "significant" means: after trimming trailing whitespace and stepping over the trailing run of
+  closing quotes/brackets *and the whitespace in front of them*. Skipping the closers without
+  skipping the whitespace in front of them is what left `… quote »` un-terminated, because the
+  reverse scan stopped on the space.
+- A trailing clause or decoration mark is **replaced** by the full stop rather than appended to
+  (`слово,.` is not what a synthesizer should be handed). An ellipsis is sentence-final and is
+  preserved: the requirement is the pause, not the character, and rewriting `I wonder…` to
+  `I wonder.` would change the author's text.
+- The spoken projection drops the Markdown the reading projection shows literally: a standalone run
+  of `-` `=` `*` `_` `~` of length ≥ 3, a `#` at the start of a token, and `*` / `_` emphasis
+  delimiters bounded by whitespace on the outside. The rule is narrower than CommonMark on purpose —
+  speech only has to decide whether a character would be read aloud as a symbol — so `snake_case`,
+  `SCREAMING_SNAKE`, `2*3`, `C#` and `F#` keep their punctuation. The reading projection itself is
+  unchanged: `project_delimited` needs a matching pair, so underscore emphasis cannot be added there
+  without CommonMark flanking rules, which is a rendering change with its own fixtures.
+- A block that produces no spoken characters still advances the paragraph counter. Advancing only
+  for blocks that produced characters handed the next paragraph the same index as the previous one,
+  and equal paragraphs are joined with a single space instead of a paragraph break — so an image-only
+  paragraph silently swallowed the pause around it.
+- A provider cap counts the mark that finalization will add. `spoken_slice_would_grow` reports
+  whether the last significant character is already sentence-final or is a droppable tail; a slice at
+  `policy.max` that would grow gives one character back, which is what keeps every emitted segment
+  within `MAX_SPEECH_SEGMENT_CHARS` even when the slice ends in a closer rather than a letter.
+- The read-aloud plugin's `dist/read-aloud.wasm` is a gitignored build output. A plugin source change
+  needs `just --justfile plugins/read-aloud/Justfile build` on the machine that runs the app;
+  `just check` does not build plugins.
