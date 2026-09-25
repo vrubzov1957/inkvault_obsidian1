@@ -53,6 +53,22 @@ fn parser_options() -> Options {
     options
 }
 
+/// How the Links appendix ends every line that another line follows.
+///
+/// A lone newline is a *soft* break: every Markdown renderer -- the in-app preview included --
+/// folds it away, so an appendix written with plain newlines renders as one long glued line. A hard
+/// break is the only way to keep one entry per rendered line without putting a blank line between
+/// them, and a blank line between entries would both split the block and turn the appendix into a
+/// column of separate paragraphs.
+///
+/// CommonMark spells a hard break two ways and this is the backslash one rather than two trailing
+/// spaces. Two spaces are invisible, so both the trailing-whitespace rule (MD009 runs with
+/// `br_spaces = 0`) and most editors' trim-on-save silently delete them and glue the appendix back
+/// together; the backslash says the same thing in a form that survives both. It is also what keeps
+/// the plugin's own output a fixed point -- cleaning an already-cleaned document must be a no-op,
+/// which it would not be if the appendix wrote the very whitespace the cleanup exists to remove.
+const APPENDIX_LINE_BREAK: &str = "\\\n";
+
 fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
     let full = mode == CleanupMode::Simplify;
     let mut structural_edits = Vec::new();
@@ -275,7 +291,9 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
     //
     // MD009 runs first so a line that held nothing but spaces is already blank when the blank-line
     // rule looks at it. The empty-item rule runs before the trailing-run anchor is computed because it
-    // can delete the very line that anchor would otherwise treat as the end of the document.
+    // can delete the very line that anchor would otherwise treat as the end of the document, and
+    // before the blank-line rule because a deleted line can make two blanks adjacent -- so the set of
+    // deleted lines is sorted once up front and handed to both.
     // Indentation is handled last, and only for the lines the list rules did not claim.
     collect_trailing_whitespace_edits(source, &protected_ranges, &hard_break_ranges, &mut edits);
     // A bare `-` under a paragraph is a setext heading underline, not an empty list item, so headings
@@ -283,15 +301,21 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
     let mut structural_skip = protected_ranges.clone();
     structural_skip.extend(heading_ranges);
     let structural_skip = merge_ranges(structural_skip);
-    dropped_line_starts.extend(collect_empty_list_item_edits(
-        source,
-        &structural_skip,
-        &mut edits,
-    ));
+    dropped_line_starts.sort_unstable();
+    dropped_line_starts.dedup();
+    let empty_item_drops =
+        collect_empty_list_item_edits(source, &structural_skip, &dropped_line_starts, &mut edits);
+    dropped_line_starts.extend(empty_item_drops);
     dropped_line_starts.sort_unstable();
     dropped_line_starts.dedup();
     let (content_end, terminated) = last_content_line_end(source, &dropped_line_starts);
-    collect_blank_line_run_edits(source, &protected_ranges, content_end, &mut edits);
+    collect_blank_line_run_edits(
+        source,
+        &protected_ranges,
+        &dropped_line_starts,
+        content_end,
+        &mut edits,
+    );
 
     // Leading indentation is a line-level rule. Keep it out of fenced code, HTML, tables and metadata,
     // and apply it before prose whitespace edits so an identical 0..N run is deleted rather than
@@ -318,10 +342,12 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
             appendix.push('\n');
         }
         appendix.push('\n');
-        appendix.push_str("Links:\n");
+        appendix.push_str("Links:");
         for (index, destination) in annotations.iter().enumerate() {
-            appendix.push_str(&format!("[{}] {}\n", index + 1, destination));
+            appendix.push_str(APPENDIX_LINE_BREAK);
+            appendix.push_str(&format!("[{}] {}", index + 1, destination));
         }
+        appendix.push('\n');
         appendix
     };
     if source[content_end..] != tail {
@@ -776,9 +802,15 @@ fn collect_trailing_whitespace_edits(
 /// A blank line carries no content outside a code block, so a run of them collapses to the first one.
 /// Lines at or past `content_end` are the trailing run, which the single-trailing-newline rule owns
 /// instead -- letting both rules write it would make their edits overlap.
+///
+/// `dropped` holds the lines other rules delete whole. They are skipped rather than walked: two
+/// blank lines that a deleted line used to separate are adjacent once it is gone, and a rule that
+/// only notices adjacency in the *source* would leave the document with two blanks in a row. That is
+/// both a rule violation and a second-pass fix, which the plugin's convergence guarantee forbids.
 fn collect_blank_line_run_edits(
     source: &str,
     protected: &[Range<usize>],
+    dropped: &[usize],
     content_end: usize,
     edits: &mut Vec<TextEdit>,
 ) {
@@ -787,6 +819,9 @@ fn collect_blank_line_run_edits(
     for line in source_lines(source) {
         if line.start >= content_end {
             break;
+        }
+        if dropped.binary_search(&line.start).is_ok() {
+            continue;
         }
         if protected.intersects(line.start, line.next) {
             previous_blank = false;
@@ -815,9 +850,14 @@ fn collect_blank_line_run_edits(
 /// *parent*, and removing the marker would re-parent the block -- a structural rewrite, not a
 /// whitespace cleanup. The rule recognises a parent the way CommonMark does: the next line with
 /// content is indented at least as far as the marker's own content column.
+///
+/// The exception to "delete the whole line" is a removal that would fuse two blocks; see
+/// `removing_line_needs_blank`. `already_dropped` must be ascending, and lists the lines other rules
+/// have already deleted so the neighbour test looks past them.
 fn collect_empty_list_item_edits(
     source: &str,
     skip: &[Range<usize>],
+    already_dropped: &[usize],
     edits: &mut Vec<TextEdit>,
 ) -> Vec<usize> {
     let lines = source_lines(source);
@@ -840,13 +880,73 @@ fn collect_empty_list_item_edits(
         if has_nested_content {
             continue;
         }
+        let replacement =
+            if removing_line_needs_blank(&lines, index, indentation, already_dropped, source) {
+                "\n"
+            } else {
+                ""
+            };
         dropped.push(line.start);
         edits.push(TextEdit {
             range: line.start..line.next,
-            replacement: String::new(),
+            replacement: replacement.into(),
         });
     }
     dropped
+}
+
+/// Whether deleting a whole line would fuse two blocks that need the blank line it leaves behind.
+///
+/// Removing `- ` outright is what keeps a tight list tight, so the line normally goes without a
+/// trace. That is only safe while what follows is another item of the same list, because the newline
+/// between two items is already a block boundary. When what follows is a different block, the newline
+/// is a *soft* break instead: `- a` over `Some paragraph` would swallow the paragraph as a lazy
+/// continuation of the item, and a paragraph over an item would glue the two into one paragraph --
+/// the "single newline where a break belongs" failure, invisible in the source and in the preview
+/// alike. The test is therefore whether the next surviving content line opens a list item at the
+/// dropped item's own indentation, which is how CommonMark tells a sibling from a new block.
+///
+/// A blank line already touching the dropped one is left to do the separating, and the line is simply
+/// removed: writing a second blank there would break the no-multiple-blanks rule the same cleanup
+/// enforces.
+fn removing_line_needs_blank(
+    lines: &[SourceLine],
+    index: usize,
+    indentation: usize,
+    already_dropped: &[usize],
+    source: &str,
+) -> bool {
+    let touches_a_blank = index == 0
+        || lines[index - 1].is_blank(source)
+        || index + 1 >= lines.len()
+        || lines[index + 1].is_blank(source);
+    if touches_a_blank {
+        return false;
+    }
+    let next = lines[index + 1..].iter().find(|candidate| {
+        !candidate.is_blank(source) && already_dropped.binary_search(&candidate.start).is_err()
+    });
+    next.is_some_and(|candidate| list_item_indent(candidate.content(source)) != Some(indentation))
+}
+
+/// Indentation of a line that opens a list item, or `None` when the line opens something else.
+///
+/// The "marker with content" counterpart of `bare_list_marker_len`. A marker is only a marker when
+/// whitespace or the end of the line follows it, which is what keeps `---` (a thematic break), `# head`
+/// (a heading) and plain prose out of the answer.
+fn list_item_indent(content: &str) -> Option<usize> {
+    let indentation = content.len() - content.trim_start_matches([' ', '\t']).len();
+    let rest = &content[indentation..];
+    let after_marker = if let Some(stripped) = rest.strip_prefix(['-', '*', '+']) {
+        stripped
+    } else {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits > 9 || !matches!(rest.as_bytes().get(digits), Some(b'.' | b')')) {
+            return None;
+        }
+        &rest[digits + 1..]
+    };
+    matches!(after_marker.as_bytes().first(), None | Some(b' ' | b'\t')).then_some(indentation)
 }
 
 /// Byte width of a bare list marker, or `None` when the line is not one.
@@ -1594,32 +1694,97 @@ mod tests {
         assert_eq!(apply(source, &output.edits), source);
     }
 
+    /// The Links appendix as the plugin writes it: a hard break after the `Links:` label and after
+    /// every entry another entry follows, so the block stays one paragraph without gluing.
+    fn appendix(entries: &[&str]) -> String {
+        let mut out = String::from("Links:");
+        for (index, destination) in entries.iter().enumerate() {
+            out.push_str(APPENDIX_LINE_BREAK);
+            out.push_str(&format!("[{}] {destination}", index + 1));
+        }
+        out.push('\n');
+        out
+    }
 
+    /// The Links appendix must not render as one glued line.
+    ///
+    /// A lone newline is a *soft* break, so `Links:` followed by one entry per line renders as a
+    /// single run of text in every renderer, the in-app preview included. Every appendix line that
+    /// another line follows therefore ends in a hard break. The assertion spells the bytes out rather
+    /// than going through `appendix`, so a change to the break form cannot make the test agree with
+    /// itself.
     #[test]
-    fn scratch_break_probe() {
-        let cases = [
-            "a  \nb\n",
-            "a\nb\n",
-            "a\n\nb\n",
-            "a\n\n\nb\n",
-            "a   \nb\n",
-            "a\\\nb\n",
-            "a  \n\nb\n",
-            "para one\npara two\n\npara three\n",
-            "- a\n- \n- b\n",
-            "para\n- \npara2\n",
-            "para\n\n- \n\npara2\n",
-            "one\n\ntwo\n\nthree\n",
-            "line one  \nline two  \nline three\n",
-            "text\n\n\n\nmore\n",
-            "# head\ntext\n",
-            "a\n\n  \n\nb\n",
-        ];
-        for case in cases {
-            for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
-                let out = apply(case, &transform(case, mode).edits);
-                println!("[{mode:?}]\n  in : {case:?}\n  out: {out:?}");
-            }
+    fn the_links_appendix_breaks_every_line_so_the_entries_do_not_glue() {
+        let source = "see [one](https://a.example) and [two](https://b.example)\n";
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert_eq!(
+                cleaned,
+                "see one [1] and two [2]\n\nLinks:\\\n[1] https://a.example\\\n[2] https://b.example\n",
+                "{mode:?}"
+            );
+            // One entry per line, and no blank line splitting the block into separate paragraphs.
+            assert!(!cleaned.contains("example\n\n["), "{mode:?} {cleaned:?}");
+            assert_eq!(cleaned.matches("\\\n").count(), 2, "{mode:?}");
+        }
+        // A single-entry appendix breaks after the label for the same reason.
+        let source = "see [one](https://a.example)\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(
+            cleaned,
+            format!("see one [1]\n\n{}", appendix(&["https://a.example"]))
+        );
+        assert_eq!(cleaned, "see one [1]\n\nLinks:\\\n[1] https://a.example\n");
+    }
+
+    /// Removing a whole line must not fuse the two lines it used to separate.
+    ///
+    /// Deleting `- ` outright is what keeps a tight list tight, but the newline it leaves behind is
+    /// only a block boundary between two items of one list. Anywhere else it is a soft break, so the
+    /// removal has to leave a blank line where the deleted line stood -- otherwise the paragraph
+    /// above swallows the list, or a paragraph becomes a lazy continuation of the item before it.
+    #[test]
+    fn removing_an_empty_item_never_glues_the_lines_it_separated() {
+        for (source, expected) in [
+            // Two blocks: the blank line has to come back.
+            ("alpha\n* \nbeta\n", "alpha\n\nbeta\n"),
+            ("alpha\n+ \nbeta\n", "alpha\n\nbeta\n"),
+            ("alpha\n1. \nbeta\n", "alpha\n\nbeta\n"),
+            // A paragraph must not be absorbed into the item above it as a lazy continuation.
+            ("- a\n- \nSome paragraph\n", "- a\n\nSome paragraph\n"),
+            ("- a\n- \nSome paragraph", "- a\n\nSome paragraph\n"),
+            // Sibling items are already separated by the line break: a blank here would make a tight
+            // list loose and change how it renders.
+            ("- a\n- \n- b\n", "- a\n- b\n"),
+            ("1. a\n1. \n1. b\n", "1. a\n1. b\n"),
+            ("- a\n  continued\n- \n- c\n", "- a\n  continued\n- c\n"),
+            // A blank line already touching the removed one does the separating; adding a second
+            // would break the no-multiple-blanks rule this same cleanup enforces.
+            ("alpha\n\n* \n\nbeta\n", "alpha\n\nbeta\n"),
+            ("- a\n- \n\nSome paragraph\n", "- a\n\nSome paragraph\n"),
+        ] {
+            let (cleaned, again) = apply_twice(source);
+            assert_eq!(cleaned, expected, "{source:?}");
+            assert_eq!(again, cleaned, "not settled after one pass: {source:?}");
+        }
+    }
+
+    /// A line another rule deletes must not leave two blank lines where it stood.
+    ///
+    /// The blank lines on either side of a deleted line are adjacent once it is gone, and a rule that
+    /// only compares neighbours in the *source* would miss them: the document would keep two blanks in
+    /// a row and need a second pass to settle, which the plugin's convergence guarantee forbids.
+    #[test]
+    fn deleting_a_line_never_leaves_two_blank_lines() {
+        for source in [
+            "a\n\n- \n\nb\n",
+            "a\n\n* \n\nb\n",
+            "a\n\n![p](data:image/png;base64,AAAA)\n\nb\n",
+            "a\n\n[c]: https://f.example\n\nb\n",
+        ] {
+            let (cleaned, again) = apply_twice(source);
+            assert_eq!(cleaned, "a\n\nb\n", "{source:?}");
+            assert_eq!(again, cleaned, "{source:?}");
         }
     }
 
@@ -1634,7 +1799,10 @@ mod tests {
         assert!(cleaned.contains("- **alpha** site [1]\n"));
         assert!(cleaned.contains("- `x   y`"));
         assert!(!cleaned.contains("AAAA"));
-        assert!(cleaned.contains("Links:\n[1] https://example.com\n"));
+        assert!(
+            cleaned.contains(&appendix(&["https://example.com"])),
+            "{cleaned:?}"
+        );
     }
 
     #[test]
@@ -1719,7 +1887,10 @@ mod tests {
         let source = "[docs](https://example.com/guide)";
         let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
         assert!(cleaned.contains("docs [1]"));
-        assert!(cleaned.contains("Links:\n[1] https://example.com/guide"));
+        assert!(
+            cleaned.contains(&appendix(&["https://example.com/guide"])),
+            "{cleaned:?}"
+        );
     }
 
     #[test]
@@ -1727,7 +1898,10 @@ mod tests {
         let source = "[pcp](https://192.0.0.9/status)";
         let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
         assert!(cleaned.contains("pcp [1]"));
-        assert!(cleaned.contains("Links:\n[1] https://192.0.0.9/status"));
+        assert!(
+            cleaned.contains(&appendix(&["https://192.0.0.9/status"])),
+            "{cleaned:?}"
+        );
     }
 
     #[test]
@@ -1773,22 +1947,20 @@ mod tests {
     /// none, one, or a whole run of them.
     #[test]
     fn the_links_appendix_owns_the_trailing_newline() {
+        let expected = format!("site [1]\n\n{}", appendix(&["https://example.com"]));
         for source in [
             "[site](https://example.com)",
             "[site](https://example.com)\n",
         ] {
             for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
                 let cleaned = apply(source, &transform(source, mode).edits);
-                assert_eq!(
-                    cleaned, "site [1]\n\nLinks:\n[1] https://example.com\n",
-                    "{mode:?} {source:?}"
-                );
+                assert_eq!(cleaned, expected, "{mode:?} {source:?}");
             }
         }
         // A document with a trailing blank-line run must not carry that run into the appendix.
         let source = "[site](https://example.com)\n\n\n";
         let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
-        assert_eq!(cleaned, "site [1]\n\nLinks:\n[1] https://example.com\n");
+        assert_eq!(cleaned, expected);
     }
 
     /// MD064 (`no-multiple-consecutive-spaces`). Runs of spaces inside content collapse to one, and a
