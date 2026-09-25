@@ -2,7 +2,9 @@ use crate::spotlight::{
     commands::SpotlightCommandMatch,
     model::{SpotlightItem, SpotlightItemKey, SpotlightScope},
 };
-use inkvault_core::{DocumentId, QueryGeneration, Revision, SourceOffset, quick_open::PathItem};
+use inkvault_core::{
+    DocumentId, FileId, QueryGeneration, Revision, SourceOffset, quick_open::PathItem,
+};
 use inkvault_search_index::{
     QueryInterpretation, SearchHit, SearchOptions, SearchScope, SearchStats,
 };
@@ -179,6 +181,72 @@ pub fn spotlight_results_surface_height(measured_content_height: f32, row_count:
         .clamp(SPOTLIGHT_RESULTS_MIN_HEIGHT, SPOTLIGHT_RESULTS_MAX_HEIGHT)
 }
 
+/// Which half of the sidebar search list a prepared row came from.
+///
+/// Navigation hits open the file directly; content hits carry the matched terms so the editor can
+/// highlight the occurrence after the jump. The two need different click behaviour, so a row records
+/// its own kind instead of the render closure re-deriving it from the row's position in the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchResultRowKind {
+    /// A navigation-first hit derived from the quick-open catalog.
+    Path,
+    /// A content hit published by the full-text index.
+    Content,
+}
+
+/// One prepared sidebar search row.
+///
+/// The sidebar result list is virtualized, so only the visible rows are materialized per frame. A
+/// row's content -- the display name, the single-line snippet and the highlight ranges inside it --
+/// does not depend on anything that changes per frame, so it is prepared once per result page
+/// instead of once per row per frame. Preparing it eagerly is what keeps a 500-hit search from
+/// recompiling one regex per term per row on every scroll frame, which is the reported fps collapse
+/// in the sidebar. It also removes the per-frame linear scan of the external workspace entries that
+/// resolving a display name used to perform once per row.
+#[derive(Clone, Debug)]
+pub struct SearchResultRow {
+    /// Navigation hit or content hit; decides what a click on the row does.
+    pub kind: SearchResultRowKind,
+    /// The file this row opens, resolved when the row was prepared.
+    pub file_id: Option<FileId>,
+    /// First line: the display name.
+    pub title: String,
+    /// Second line: the single-line snippet, or the folder detail for a navigation hit.
+    pub subtitle: String,
+    /// Highlight ranges *inside `subtitle`*.
+    pub highlights: Vec<Range<usize>>,
+    /// Relative path, for the pending jump.
+    pub path: String,
+    /// Matched terms, for the editor highlight after the jump.
+    pub terms: Arc<[String]>,
+    /// The match's byte range, when the hit carries one.
+    pub range_hint: Option<Range<usize>>,
+}
+
+/// The inputs [`SearchState::rows`] was prepared against.
+///
+/// A prepared row is only valid for the result set, the navigation catalog, the display-name catalog
+/// and the load window it was built from. Keeping the four in one value means "is the prepared list
+/// still current?" is a single comparison instead of four independent staleness checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedSearchRows {
+    /// Bumped whenever `global_paths` is replaced.
+    pub paths_epoch: u64,
+    /// Bumped whenever `global_results` is replaced or cleared.
+    pub results_epoch: u64,
+    /// Bumped whenever the external display-name catalog changes.
+    pub display_epoch: u64,
+    /// The load window the content rows were truncated to.
+    pub visible_limit: usize,
+}
+
+/// How many rows one "load more" step reveals in the sidebar result list.
+///
+/// The list is virtualized, so this is not a rendering limit: it bounds how much of a large result
+/// set is ever prepared and measured at once, and each step is proportional to one page rather than
+/// to the whole set.
+pub const SEARCH_RESULTS_PAGE: usize = 50;
+
 pub struct SearchState {
     pub mode: SearchMode,
     /// Logical text-input focus. Global search may remain visible while the editor owns typing.
@@ -204,6 +272,25 @@ pub struct SearchState {
     /// Nucleo quick-open catalog so every keystroke changes the visible list immediately.
     pub global_paths: Vec<PathItem>,
     pub global_results: Vec<SearchHit>,
+    /// The prepared sidebar rows, navigation hits first.
+    ///
+    /// This is the single list the sidebar renders and the single list `selected` indexes into, so
+    /// the row order is defined in exactly one place: `global_paths` order, then `global_results`
+    /// order truncated to [`Self::visible_limit`].
+    pub rows: Arc<[SearchResultRow]>,
+    /// The inputs [`Self::rows`] was prepared against. `None` until the first prepare.
+    pub prepared_rows: Option<PreparedSearchRows>,
+    /// How many content rows the sidebar list may show. Starts at one page and grows one page at a
+    /// time as the list is scrolled to its end, so a large result set is never prepared whole.
+    pub visible_limit: usize,
+    /// Bumped whenever `global_results` is replaced or cleared. `rows` is prepared against this
+    /// epoch, so a new query resets the prepared list instead of mixing two result sets.
+    pub results_epoch: u64,
+    /// Bumped whenever `global_paths` is replaced.
+    pub paths_epoch: u64,
+    /// Bumped whenever the external display-name catalog changes. Prepared rows cache resolved
+    /// display names, so a rename of an external mirror must invalidate them.
+    pub display_epoch: u64,
     pub selected: usize,
     pub generation: QueryGeneration,
     pub changed_at: Option<Instant>,
@@ -237,6 +324,114 @@ pub struct SearchState {
 }
 
 impl SearchState {
+    /// Replace the content hits, invalidating the prepared rows and resetting the load window.
+    ///
+    /// [`Self::rows`] is a prepared snapshot of both result halves, so replacing the hits marks it
+    /// stale -- and rewinds the load window with it -- so a new query starts from its own first page
+    /// instead of reusing another query's prepared rows. The stale snapshot is left in place rather
+    /// than emptied: the render that follows re-prepares before it reads, and an empty snapshot would
+    /// only make the list briefly disagree with the result count.
+    pub fn set_global_results(&mut self, hits: Vec<SearchHit>) {
+        self.global_results = hits;
+        self.prepared_rows = None;
+        self.visible_limit = SEARCH_RESULTS_PAGE;
+        self.results_epoch = self.results_epoch.wrapping_add(1);
+    }
+
+    /// Drop the content hits, invalidating the prepared rows only when there is something to drop.
+    ///
+    /// Guarded on `global_results` alone: navigation hits live in the same prepared snapshot but are
+    /// owned by [`Self::mark_paths_changed`], so clearing an already-empty content set must not churn
+    /// the rows that the navigation half prepared.
+    pub fn clear_global_results(&mut self) {
+        if self.global_results.is_empty() {
+            return;
+        }
+        self.set_global_results(Vec::new());
+    }
+
+    /// Note that the navigation-first catalog was replaced, so the prepared rows are stale.
+    pub fn mark_paths_changed(&mut self) {
+        self.paths_epoch = self.paths_epoch.wrapping_add(1);
+        self.prepared_rows = None;
+    }
+
+    /// Note that the external display-name catalog changed, so prepared titles are stale.
+    pub fn mark_display_changed(&mut self) {
+        self.display_epoch = self.display_epoch.wrapping_add(1);
+        self.prepared_rows = None;
+    }
+
+    /// The key [`Self::rows`] must have been prepared against to still be current.
+    #[must_use]
+    pub fn rows_key(&self) -> PreparedSearchRows {
+        PreparedSearchRows {
+            paths_epoch: self.paths_epoch,
+            results_epoch: self.results_epoch,
+            display_epoch: self.display_epoch,
+            visible_limit: self.visible_limit,
+        }
+    }
+
+    /// Every row the search produced, navigation hits first, ignoring the incremental load window.
+    ///
+    /// Selection is bounded by this rather than by the loaded prefix: the load window follows the
+    /// selection, not the other way around, so arrowing past the first page reveals the next one
+    /// instead of pinning the caret to the last loaded row.
+    #[must_use]
+    pub fn global_search_total_rows(&self) -> usize {
+        self.global_paths
+            .len()
+            .saturating_add(self.global_results.len())
+    }
+
+    /// How many rows the incremental load window currently covers.
+    #[must_use]
+    pub fn global_search_loaded_rows(&self) -> usize {
+        self.global_paths
+            .len()
+            .saturating_add(self.visible_limit.min(self.global_results.len()))
+    }
+
+    /// Reveal one more page of content hits. Returns whether the window actually grew.
+    pub fn reveal_next_result_page(&mut self) -> bool {
+        let loaded = self.visible_limit.min(self.global_results.len());
+        if loaded >= self.global_results.len() {
+            return false;
+        }
+        let next = loaded
+            .saturating_add(SEARCH_RESULTS_PAGE)
+            .min(self.global_results.len());
+        if next <= self.visible_limit {
+            return false;
+        }
+        self.visible_limit = next;
+        true
+    }
+
+    /// Grow the load window until `index` is loaded. Returns whether the window actually grew.
+    ///
+    /// Used when keyboard navigation moves the selection past the loaded prefix: the row has to
+    /// exist before it can be revealed, and one page is appended per call rather than the whole
+    /// remainder.
+    pub fn ensure_global_search_row_loaded(&mut self, index: usize) -> bool {
+        let Some(hit_index) = index.checked_sub(self.global_paths.len()) else {
+            return false;
+        };
+        if hit_index < self.visible_limit {
+            return false;
+        }
+        let pages = hit_index.saturating_add(1).div_ceil(SEARCH_RESULTS_PAGE);
+        let next = pages
+            .saturating_mul(SEARCH_RESULTS_PAGE)
+            .min(self.global_results.len());
+        if next <= self.visible_limit {
+            return false;
+        }
+        self.visible_limit = next;
+        true
+    }
+
     #[must_use]
     pub fn spotlight_len(&self) -> usize {
         if self.spotlight_scope.as_ref().is_some_and(|scope| {
@@ -426,6 +621,12 @@ impl Default for SearchState {
             spotlight_scope: None,
             global_paths: Vec::new(),
             global_results: Vec::new(),
+            rows: Arc::from([]),
+            prepared_rows: None,
+            visible_limit: SEARCH_RESULTS_PAGE,
+            results_epoch: 0,
+            paths_epoch: 0,
+            display_epoch: 0,
             selected: 0,
             generation: QueryGeneration(0),
             changed_at: None,
@@ -716,5 +917,198 @@ mod tests {
                 "a single frame covered the whole transition: {heights:?}"
             );
         }
+    }
+
+    fn content_hit(path: &str) -> SearchHit {
+        SearchHit {
+            generation: QueryGeneration(1),
+            index_file_id: 1,
+            relative_path: path.into(),
+            title: None,
+            snippet: "needle".into(),
+            terms: Arc::from(vec!["needle".to_owned()]),
+            match_range: None,
+            match_index: None,
+            match_count: None,
+            score: 0.0,
+            rank: Default::default(),
+        }
+    }
+
+    fn path_item(path: &str, id: u64) -> PathItem {
+        PathItem {
+            file_id: FileId(id),
+            kind: PathItemKind::Markdown,
+            relative_path: VaultRelativePath(path.into()),
+            file_name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            title: None,
+        }
+    }
+
+    #[test]
+    fn a_new_result_set_starts_from_one_page_and_invalidates_the_prepared_rows() {
+        let mut state = SearchState {
+            visible_limit: SEARCH_RESULTS_PAGE * 3,
+            ..SearchState::default()
+        };
+        state.rows = Arc::from(vec![SearchResultRow {
+            kind: SearchResultRowKind::Content,
+            file_id: None,
+            title: "stale".into(),
+            subtitle: String::new(),
+            highlights: Vec::new(),
+            path: "stale.md".into(),
+            terms: Arc::from(Vec::<String>::new()),
+            range_hint: None,
+        }]);
+        state.prepared_rows = Some(state.rows_key());
+        state.set_global_results(
+            (0..SEARCH_RESULTS_PAGE * 4)
+                .map(|i| content_hit(&format!("{i}.md")))
+                .collect(),
+        );
+
+        assert_eq!(state.visible_limit, SEARCH_RESULTS_PAGE);
+        assert!(
+            state.prepared_rows.is_none(),
+            "a new query must invalidate the previous result set's prepared rows"
+        );
+        assert_eq!(state.global_search_loaded_rows(), SEARCH_RESULTS_PAGE);
+        assert_eq!(state.global_search_total_rows(), SEARCH_RESULTS_PAGE * 4);
+    }
+
+    #[test]
+    fn the_load_window_grows_one_page_at_a_time_and_stops_at_the_last_hit() {
+        let mut state = SearchState::default();
+        state.set_global_results(
+            (0..SEARCH_RESULTS_PAGE * 2 + 7)
+                .map(|i| content_hit(&format!("{i}.md")))
+                .collect(),
+        );
+
+        assert_eq!(state.global_search_loaded_rows(), SEARCH_RESULTS_PAGE);
+        assert!(state.reveal_next_result_page());
+        assert_eq!(state.global_search_loaded_rows(), SEARCH_RESULTS_PAGE * 2);
+        // The last page is short, so the window lands exactly on the result count instead of
+        // overshooting into rows that do not exist.
+        assert!(state.reveal_next_result_page());
+        assert_eq!(
+            state.global_search_loaded_rows(),
+            SEARCH_RESULTS_PAGE * 2 + 7
+        );
+        assert_eq!(
+            state.global_search_loaded_rows(),
+            state.global_search_total_rows()
+        );
+        assert!(
+            !state.reveal_next_result_page(),
+            "a fully revealed result set must report that nothing more can be loaded"
+        );
+    }
+
+    #[test]
+    fn an_empty_result_set_never_grows_its_load_window() {
+        let mut state = SearchState::default();
+        state.set_global_results(Vec::new());
+        assert!(!state.reveal_next_result_page());
+        assert!(!state.ensure_global_search_row_loaded(0));
+        assert_eq!(state.global_search_loaded_rows(), 0);
+    }
+
+    #[test]
+    fn navigation_rows_are_never_part_of_the_content_load_window() {
+        let mut state = SearchState {
+            global_paths: vec![path_item("notes/a.md", 7), path_item("notes/b.md", 8)],
+            ..Default::default()
+        };
+        state.set_global_results(
+            (0..SEARCH_RESULTS_PAGE * 3)
+                .map(|i| content_hit(&format!("{i}.md")))
+                .collect(),
+        );
+
+        assert_eq!(state.global_search_loaded_rows(), 2 + SEARCH_RESULTS_PAGE);
+        assert_eq!(
+            state.global_search_total_rows(),
+            2 + SEARCH_RESULTS_PAGE * 3
+        );
+
+        // A navigation index is already loaded and must not move the content window.
+        let before = state.visible_limit;
+        assert!(!state.ensure_global_search_row_loaded(1));
+        assert_eq!(state.visible_limit, before);
+
+        // The last content row inside the window is loaded; the first row past it is not.
+        assert!(!state.ensure_global_search_row_loaded(2 + SEARCH_RESULTS_PAGE - 1));
+        assert_eq!(state.visible_limit, before);
+        assert!(state.ensure_global_search_row_loaded(2 + SEARCH_RESULTS_PAGE));
+        assert_eq!(state.visible_limit, SEARCH_RESULTS_PAGE * 2);
+    }
+
+    #[test]
+    fn selection_far_past_the_loaded_page_extends_the_window_to_cover_it() {
+        let mut state = SearchState::default();
+        state.set_global_results((0..500).map(|i| content_hit(&format!("{i}.md"))).collect());
+
+        // Selecting the 121st content row needs three pages, not one, so the row exists before the
+        // view tries to reveal it.
+        assert!(state.ensure_global_search_row_loaded(120));
+        assert_eq!(state.visible_limit, SEARCH_RESULTS_PAGE * 3);
+        assert!(state.global_search_loaded_rows() > 120);
+
+        // A row that is already loaded leaves the window alone.
+        assert!(!state.ensure_global_search_row_loaded(3));
+        assert_eq!(state.visible_limit, SEARCH_RESULTS_PAGE * 3);
+    }
+
+    #[test]
+    fn prepared_rows_are_keyed_on_both_epochs_and_the_load_window() {
+        let mut state = SearchState::default();
+        let key = state.rows_key();
+        state.set_global_results(vec![content_hit("a.md")]);
+        assert_ne!(state.rows_key(), key);
+
+        let key = state.rows_key();
+        state.mark_paths_changed();
+        assert_ne!(state.rows_key(), key);
+        assert!(
+            state.prepared_rows.is_none(),
+            "replacing the navigation catalog must drop the prepared rows"
+        );
+
+        let key = state.rows_key();
+        state.mark_display_changed();
+        assert_ne!(state.rows_key(), key);
+
+        let key = state.rows_key();
+        state.visible_limit = SEARCH_RESULTS_PAGE * 2;
+        assert_ne!(state.rows_key(), key);
+    }
+
+    #[test]
+    fn clearing_an_empty_result_set_does_not_churn_the_prepared_rows() {
+        let mut state = SearchState::default();
+        state.global_paths = vec![path_item("notes/a.md", 1)];
+        state.rows = Arc::from(vec![SearchResultRow {
+            kind: SearchResultRowKind::Path,
+            file_id: Some(FileId(1)),
+            title: "a".into(),
+            subtitle: String::new(),
+            highlights: Vec::new(),
+            path: "notes/a.md".into(),
+            terms: Arc::from(Vec::<String>::new()),
+            range_hint: None,
+        }]);
+        state.prepared_rows = Some(state.rows_key());
+        let epoch = state.results_epoch;
+        let key = state.prepared_rows;
+
+        state.clear_global_results();
+        assert_eq!(
+            state.results_epoch, epoch,
+            "clearing an already-empty content set must not invalidate the navigation rows"
+        );
+        assert_eq!(state.prepared_rows, key);
+        assert_eq!(state.rows.len(), 1);
     }
 }

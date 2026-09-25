@@ -7,10 +7,10 @@ pub mod vault_model;
 
 pub use app_model::{AppModel, WorkspaceBlockTarget};
 pub use editor_view_state::EditorViewState;
-pub use find_state::{FindOptions, FindState};
+pub use find_state::{FindField, FindOptions, FindState};
 pub use git_state::{ActiveGitFileStatus, GitUiState, HistoricalPreview, PendingGitCommit};
 pub use search_state::{
-    PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode, SearchState,
-    spotlight_results_surface_height,
+    PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode, SearchResultRow, SearchResultRowKind,
+    SearchState, spotlight_results_surface_height,
 };
 pub use vault_model::{TabId, VaultModel};

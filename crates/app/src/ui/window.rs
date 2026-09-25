@@ -11,9 +11,10 @@ use crate::{
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
-        ActiveGitFileStatus, AppModel, EditorViewState, FindOptions, FindState, GitUiState,
-        HistoricalPreview, PendingGitCommit, PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode,
-        SearchState, TabId, VaultModel, WorkspaceBlockTarget, spotlight_results_surface_height,
+        ActiveGitFileStatus, AppModel, EditorViewState, FindField, FindOptions, FindState,
+        GitUiState, HistoricalPreview, PendingGitCommit, PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR,
+        SearchMode, SearchResultRow, SearchResultRowKind, SearchState, TabId, VaultModel,
+        WorkspaceBlockTarget, spotlight_results_surface_height,
     },
     platform::paths::{
         move_prompt_options, plugin_prompt_options, theme_prompt_options, vault_prompt_options,
@@ -79,7 +80,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent,
     ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign, TextLayout,
     TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill, font,
-    img, list, prelude::*, px, rems, size,
+    img, list, prelude::*, px, relative, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -89,7 +90,8 @@ use inkvault_core::{
         visible_byte_to_source,
     },
     document::{
-        CoordinateMapper, Document, EditOutcome, EditorAdapter, encode_utf8, load_note_file,
+        CoordinateMapper, Document, EditOutcome, EditorAdapter, SourceTextEdit, encode_utf8,
+        load_note_file,
     },
     external_workspace::{
         DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
@@ -224,6 +226,12 @@ const SCROLL_TO_TOP_FRAMES: u8 = 9;
 const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
 const BASE_REM_SIZE: f32 = 16.0;
 const UI_ZOOM_STEP: f32 = 0.10;
+/// One press of `Cmd+=` / `Cmd+-` while the note text owns the keyboard.
+const EDITOR_FONT_SIZE_STEP: f32 = 1.0;
+/// Bounds shared with the Settings window's editor-font control so the shortcut and the control
+/// cannot disagree about what "as small/large as it goes" means.
+const EDITOR_FONT_SIZE_MIN: f32 = 12.0;
+const EDITOR_FONT_SIZE_MAX: f32 = 28.0;
 
 fn activity_rail_plugin_key(plugin_id: &str, command_id: &str) -> String {
     format!("{plugin_id}::{command_id}")
@@ -4097,6 +4105,11 @@ struct PluginCommandChoice {
 struct PluginCommandPicker {
     plugin_id: String,
     plugin_name: String,
+    /// Full file name of the document the chosen command will transform.
+    ///
+    /// The picker runs *before* the transform, so it cannot rely on the preview header to say what
+    /// the target is: the user is choosing a mode for a specific note and has to see which one.
+    target_file_name: Option<String>,
     commands: Vec<PluginCommandChoice>,
 }
 
@@ -4744,6 +4757,14 @@ pub struct WorkspaceWindow {
     flat_manual_epoch: u64,
     flat_list: ListState,
     flat_list_ids: Vec<FileId>,
+    /// Virtual list backing the sidebar search results. A 500-hit search must not materialize 500
+    /// rows per frame, so the results use the same `list()`/`ListState` virtualization the file
+    /// tree and flat list already use.
+    search_results_list: ListState,
+    /// The `(result epoch, search.selected)` pair the results list was last scrolled for. Keying on
+    /// the epoch is what separates "a new query must jump back to its first row" from "another page
+    /// was appended and the reader's scroll position must be left alone".
+    search_results_revealed: Option<(u64, usize)>,
     pending_sidebar_reveal: Option<FileId>,
     pending_sidebar_reveal_center: bool,
     pending_tree_scroll_restore: Option<VaultRelativePath>,
@@ -4834,6 +4855,10 @@ pub struct WorkspaceWindow {
     last_persisted_decorations: VaultDecorations,
     decorations_write_thread: Option<thread::JoinHandle<(VaultDecorations, Result<(), String>)>>,
     _theme_appearance_subscription: gpui::Subscription,
+    /// Re-checks the open document against disk whenever this window becomes active. The vault
+    /// watcher is the primary authority for external changes, but it cannot see a change that
+    /// landed while the process was suspended, so activation is the second, cheap safety net.
+    _window_activation_subscription: gpui::Subscription,
 }
 
 impl WorkspaceWindow {
@@ -4897,6 +4922,12 @@ impl WorkspaceWindow {
         let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
             theme::on_system_appearance(window.appearance(), cx);
         });
+        let window_activation_subscription =
+            cx.observe_window_activation(window, |this, window, _| {
+                if window.is_window_active() {
+                    this.revalidate_active_document_on_activation();
+                }
+            });
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(EVENT_PUMP).await;
@@ -5034,6 +5065,8 @@ impl WorkspaceWindow {
             flat_manual_epoch: 0,
             flat_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             flat_list_ids: Vec::new(),
+            search_results_list: ListState::new(0, ListAlignment::Top, px(SEARCH_RESULT_HEIGHT)),
+            search_results_revealed: None,
             pending_sidebar_reveal: None,
             pending_sidebar_reveal_center: false,
             pending_tree_scroll_restore: initial_tree_scroll_restore,
@@ -5109,6 +5142,7 @@ impl WorkspaceWindow {
             last_persisted_decorations,
             decorations_write_thread: None,
             _theme_appearance_subscription: theme_appearance_subscription,
+            _window_activation_subscription: window_activation_subscription,
         };
         if workspace.vault.tree_sort == TreeSortMode::Manual {
             workspace.ensure_manual_tree_order_seeded();
@@ -6575,9 +6609,20 @@ impl WorkspaceWindow {
         self.plugin_command_picker = Some(PluginCommandPicker {
             plugin_id,
             plugin_name,
+            target_file_name: self.active_document_file_name(),
             commands,
         });
         cx.notify();
+    }
+
+    /// Full file name -- extension included -- of the document a plugin transform would run against.
+    ///
+    /// `tab_label` deliberately shows the note stem the way Obsidian's tab chrome does, so the plugin
+    /// dialogs resolve the storage name themselves rather than reusing it.
+    fn active_document_file_name(&self) -> Option<String> {
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
+        document.relative_path.0.file_name().map(str::to_owned)
     }
 
     fn reload_plugin_catalog(&mut self, catalog: PluginCatalog, cx: &mut Context<Self>) {
@@ -7320,6 +7365,31 @@ impl WorkspaceWindow {
                 });
             }
         });
+    }
+
+    /// Re-check the open document against disk when this window regains focus.
+    ///
+    /// The vault watcher is the primary authority for external changes, and `ExternalObserved`
+    /// already decides correctly what to do with one: an unchanged fingerprint is a no-op, a clean
+    /// document reloads, and a dirty document is marked conflicted rather than clobbered. Nothing
+    /// in the app ever re-read the file on activation, though, so a change the watcher could not
+    /// deliver — the process was suspended, the platform coalesced a write into a rename, or the
+    /// event was dropped on a full channel — stayed invisible until the note was reopened. Routing
+    /// activation through the same observation path costs one fingerprint comparison per focus and
+    /// closes that gap without inventing a second reload policy.
+    fn revalidate_active_document_on_activation(&self) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(relative_path) = self
+            .vault
+            .documents
+            .get(&document_id)
+            .map(|document| document.relative_path.clone())
+        else {
+            return;
+        };
+        self.request_external_observation(document_id, relative_path);
     }
 
     fn reload_document_preserving_view(
@@ -8692,9 +8762,7 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let search_captures_keyboard = self.search.mode == SearchMode::Spotlight
-            || (self.search.mode == SearchMode::Global && self.search.input_focused);
-        if search_captures_keyboard {
+        if self.search_captures_keyboard() {
             if self.handle_search_key(event, window, cx) {
                 cx.stop_propagation();
                 cx.notify();
@@ -10068,15 +10136,11 @@ impl WorkspaceWindow {
                 true
             }
             "up" => {
-                self.search.selected = self.search.selected.saturating_sub(1);
+                self.move_global_search_selection(-1);
                 true
             }
             "down" => {
-                self.search.selected = self
-                    .search
-                    .selected
-                    .saturating_add(1)
-                    .min(self.current_search_len().saturating_sub(1));
+                self.move_global_search_selection(1);
                 true
             }
             "enter" => {
@@ -10315,6 +10379,17 @@ impl WorkspaceWindow {
         self.search.mode != SearchMode::None && self.search.input_focused
     }
 
+    /// Whether the search surface currently owns the keyboard.
+    ///
+    /// The Spotlight overlay always does; the sidebar search does only while its field is focused,
+    /// because the sidebar stays visible and usable after the field loses focus. `on_key_down` and
+    /// `zoom_shortcut_targets_editor` both route on this one answer.
+    #[must_use]
+    fn search_captures_keyboard(&self) -> bool {
+        self.search.mode == SearchMode::Spotlight
+            || (self.search.mode == SearchMode::Global && self.search.input_focused)
+    }
+
     fn normalized_search_input_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
         let total = self.search.query.encode_utf16().count();
         if range.start > total || range.end > total {
@@ -10378,6 +10453,9 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.search.input_focused = true;
+        // The two text surfaces are mutually exclusive: whichever one the user reaches for takes
+        // the keyboard, so a paste cannot land in a field that is no longer the visible target.
+        self.find.input_focused = false;
         let caret = self.search_input_utf16_for_point(event.position, window);
         let anchor = if event.modifiers.shift {
             let range = self
@@ -10495,7 +10573,7 @@ impl WorkspaceWindow {
                 self.refresh_spotlight_fast();
             }
             SearchMode::Global => {
-                self.search.global_results.clear();
+                self.search.clear_global_results();
                 self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
                 self.refresh_global_search_fast();
             }
@@ -10703,12 +10781,29 @@ impl WorkspaceWindow {
     fn current_search_len(&self) -> usize {
         match self.search.mode {
             SearchMode::Spotlight => self.search.spotlight_len(),
-            SearchMode::Global => self
-                .search
-                .global_paths
-                .len()
-                .saturating_add(self.search.global_results.len()),
+            SearchMode::Global => self.search.global_search_total_rows(),
             SearchMode::None => 0,
+        }
+    }
+
+    /// Move the sidebar search selection by `delta`, loading the page it lands on.
+    ///
+    /// The selection is bounded by the *full* result count rather than by the loaded prefix: arrowing
+    /// past the last loaded row widens the load window instead of pinning the selection, and the row
+    /// is scrolled into view by the next render.
+    fn move_global_search_selection(&mut self, delta: isize) {
+        let total = self.search.global_search_total_rows();
+        if total == 0 {
+            self.search.selected = 0;
+            return;
+        }
+        let moved = (self.search.selected as isize).saturating_add(delta);
+        self.search.selected = moved.clamp(0, total.saturating_sub(1) as isize) as usize;
+        if self
+            .search
+            .ensure_global_search_row_loaded(self.search.selected)
+        {
+            self.search_results_revealed = None;
         }
     }
 
@@ -10753,7 +10848,7 @@ impl WorkspaceWindow {
         match self.search.mode {
             SearchMode::Spotlight => self.refresh_spotlight_fast(),
             SearchMode::Global => {
-                self.search.global_results.clear();
+                self.search.clear_global_results();
                 self.refresh_global_search_fast();
             }
             SearchMode::None => {}
@@ -10769,7 +10864,7 @@ impl WorkspaceWindow {
         match self.search.mode {
             SearchMode::Spotlight => self.refresh_spotlight_fast(),
             SearchMode::Global => {
-                self.search.global_results.clear();
+                self.search.clear_global_results();
                 self.refresh_global_search_fast();
             }
             SearchMode::None => {}
@@ -10787,7 +10882,7 @@ impl WorkspaceWindow {
                 self.refresh_spotlight_fast();
             }
             SearchMode::Global => {
-                self.search.global_results.clear();
+                self.search.clear_global_results();
                 self.refresh_global_search_fast();
             }
             SearchMode::None => {}
@@ -10863,6 +10958,9 @@ impl WorkspaceWindow {
     }
 
     fn refresh_external_quick_open_items(&mut self) {
+        // Every external catalog change funnels through here, and a prepared search row caches the
+        // display name it resolved, so this is where those rows are told to re-resolve.
+        self.search.mark_display_changed();
         let Some(session) = self.external_workspace.as_ref() else {
             return;
         };
@@ -11055,6 +11153,7 @@ impl WorkspaceWindow {
         let query = self.search.query.trim();
         if query.is_empty() {
             self.search.global_paths.clear();
+            self.search.mark_paths_changed();
             self.search.spotlight_navigation_layout = None;
             return;
         }
@@ -11062,6 +11161,7 @@ impl WorkspaceWindow {
         self.search.spotlight_navigation_layout = None;
         if self.search.regex_search {
             self.search.global_paths.clear();
+            self.search.mark_paths_changed();
             return;
         }
         let mut paths = self
@@ -11087,6 +11187,7 @@ impl WorkspaceWindow {
             .filter(|item| item.kind == PathItemKind::Markdown)
             .take(12)
             .collect();
+        self.search.mark_paths_changed();
     }
 
     fn enter_spotlight_scope(&mut self, item: inkvault_core::quick_open::PathItem) {
@@ -11518,7 +11619,7 @@ impl WorkspaceWindow {
                         self.search.global_paths.retain(|item| {
                             !authoritative_paths.contains(item.relative_path.0.as_str())
                         });
-                        self.search.global_results = hits;
+                        self.search.set_global_results(hits);
                         if let Some(selected_path) = selected_path {
                             if let Some(index) = self.search.global_paths.iter().position(|item| {
                                 item.relative_path.0.as_str() == selected_path.as_str()
@@ -11538,6 +11639,10 @@ impl WorkspaceWindow {
                                     .min(self.current_search_len().saturating_sub(1));
                             }
                         }
+                        // Restoring the selection can land on a content row past the current load
+                        // window, so the window follows the selection here too.
+                        self.search
+                            .ensure_global_search_row_loaded(self.search.selected);
                     }
                     SearchMode::Spotlight => {
                         let selected_key = self.search.spotlight_key_at(self.search.selected);
@@ -11557,7 +11662,7 @@ impl WorkspaceWindow {
             } if generation == self.search.generation => {
                 match self.search.mode {
                     SearchMode::Spotlight => self.search.spotlight_content.clear(),
-                    SearchMode::Global => self.search.global_results.clear(),
+                    SearchMode::Global => self.search.clear_global_results(),
                     SearchMode::None => {}
                 }
                 self.app.status_message = Some(message);
@@ -11954,9 +12059,30 @@ impl WorkspaceWindow {
     fn open_find_in_file(&mut self, cx: &mut Context<Self>) {
         self.find.open = true;
         self.find.input_focused = true;
+        self.find.field = FindField::Query;
         self.search.input_focused = false;
         self.context_menu = None;
         self.reset_caret_blink();
+        cx.notify();
+    }
+
+    /// `Cmd+Alt+F`: open the bar with the replace row expanded.
+    fn open_find_replace(&mut self, cx: &mut Context<Self>) {
+        self.find.open = true;
+        self.find.replace_visible = true;
+        self.find.input_focused = true;
+        self.find.field = FindField::Replace;
+        self.search.input_focused = false;
+        self.context_menu = None;
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    fn toggle_find_replace_row(&mut self, cx: &mut Context<Self>) {
+        self.find.replace_visible = !self.find.replace_visible;
+        if !self.find.replace_visible {
+            self.find.field = FindField::Query;
+        }
         cx.notify();
     }
 
@@ -11966,40 +12092,213 @@ impl WorkspaceWindow {
         }
         self.find.open = false;
         self.find.input_focused = false;
+        self.find.field = FindField::Query;
         self.find.last_request = None;
         self.find.error = None;
         cx.notify();
     }
 
+    /// A query edit invalidates the match set. A replacement edit does not: the replacement text
+    /// never takes part in matching, so retyping it must not restart the search.
+    fn find_query_mutated(&mut self) {
+        self.find.active_index = 0;
+        self.find.last_request = None;
+        self.find.error = None;
+    }
+
     fn handle_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let mut query_changed = false;
+        match key {
             "escape" => {
                 self.close_find_in_file(cx);
                 return;
             }
             "enter" => {
-                self.navigate_find_match(!event.keystroke.modifiers.shift);
+                // Enter acts on the field it was pressed in: the query field steps to the next
+                // match, the replace field replaces the active match. That is the convention every
+                // replace-capable editor uses and it keeps the common case to one keystroke.
+                if self.find.field == FindField::Replace && self.find.replace_visible {
+                    self.replace_active_find_match(cx);
+                } else {
+                    self.navigate_find_match(!modifiers.shift);
+                    cx.notify();
+                }
                 return;
             }
-            "backspace" => {
-                self.find.query.pop();
+            "tab" if self.find.replace_visible => {
+                self.find.field = self.find.field.toggled();
             }
+            "backspace" => {
+                self.find.backspace_focused();
+                query_changed = self.find.field == FindField::Query;
+            }
+            "delete" => {
+                self.find.delete_focused();
+                query_changed = self.find.field == FindField::Query;
+            }
+            "left" => self.find.move_caret_left(),
+            "right" => self.find.move_caret_right(),
+            "home" => self.find.caret_to_start(),
+            "end" => self.find.caret_to_end(),
             _ => {
-                if !event.keystroke.modifiers.platform
-                    && !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.alt
-                {
-                    if let Some(text) = event.keystroke.key_char.as_deref() {
-                        self.find.query.push_str(text);
-                    }
+                if modifiers.platform || modifiers.control || modifiers.alt {
+                    // Every other chord belongs to an action binding -- paste, select-all, the
+                    // replace commands -- not to text entry in this field.
+                    return;
+                }
+                if let Some(text) = event.keystroke.key_char.as_deref() {
+                    self.find.insert_into_focused(text);
+                    query_changed = self.find.field == FindField::Query;
                 } else {
                     return;
                 }
             }
         }
-        self.find.active_index = 0;
-        self.find.last_request = None;
-        self.find.error = None;
+        if query_changed {
+            self.find_query_mutated();
+        }
+        cx.notify();
+    }
+
+    /// Replace the active match with the replacement text, as one undoable step.
+    ///
+    /// The replacement is inserted literally, never as a regex expansion: `$1` in the replacement
+    /// field is text a writer typed, not a capture reference, and this bar has no capture UI to
+    /// explain the difference. The caret lands after the insertion, so the re-dispatched match set
+    /// selects the first match at or after it -- which is exactly "replace and find next".
+    fn replace_active_find_match(&mut self, cx: &mut Context<Self>) {
+        let Some(range) = self.find.ranges.get(self.find.active_index).cloned() else {
+            self.show_notice("Nothing to replace");
+            cx.notify();
+            return;
+        };
+        let replacement = self.find.replace_query.clone();
+        self.apply_find_replacement(&[SourceTextEdit { range, replacement }], cx);
+    }
+
+    /// Replace every match in the current match set, as one undoable step.
+    fn replace_all_find_matches(&mut self, cx: &mut Context<Self>) {
+        let replacement = self.find.replace_query.clone();
+        let edits = self
+            .find
+            .ranges
+            .iter()
+            .cloned()
+            .map(|range| SourceTextEdit {
+                range,
+                replacement: replacement.clone(),
+            })
+            .collect::<Vec<_>>();
+        if edits.is_empty() {
+            self.show_notice("Nothing to replace");
+            cx.notify();
+            return;
+        }
+        self.apply_find_replacement(&edits, cx);
+    }
+
+    /// Apply a find/replace batch as one transaction on the active document.
+    ///
+    /// The match set is validated against the live revision first. `find.ranges` are byte offsets
+    /// into one revision of one document, so applying them to a different revision -- or a
+    /// different document -- would edit text the ranges no longer describe. One transaction rather
+    /// than one edit per match means a single Undo restores every replacement.
+    fn apply_find_replacement(&mut self, edits: &[SourceTextEdit], cx: &mut Context<Self>) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let revision = document.editor.revision();
+        if self.find.document != Some(document_id) || self.find.revision != Some(revision) {
+            self.show_notice("Find results are stale; nothing replaced");
+            cx.notify();
+            return;
+        }
+        let applied = self.vault.documents.get_mut(&document_id).map(|document| {
+            let result = document
+                .editor
+                .apply_batch_as_transaction(revision, edits)
+                .map_err(|error| error.to_string());
+            if matches!(result, Ok(Some(_))) {
+                document.mark_edited();
+            }
+            result
+        });
+        let count = edits.len();
+        match applied {
+            Some(Ok(Some(outcome))) => {
+                self.platform_edit_applied(document_id, &outcome, cx);
+                self.show_notice(if count == 1 {
+                    "Replaced 1 match · one Undo step".to_owned()
+                } else {
+                    format!("Replaced {count} matches · one Undo step")
+                });
+            }
+            Some(Ok(None)) => self.show_notice("Nothing to replace"),
+            Some(Err(error)) => self.show_notice(format!("Replace failed: {error}")),
+            None => self.show_notice("Find target document is no longer loaded"),
+        }
+        cx.notify();
+    }
+
+    /// Whether a keystroke or a paste in this bar belongs to the find fields rather than the note.
+    #[must_use]
+    fn find_accepts_platform_input(&self) -> bool {
+        self.find.open && self.find.input_focused
+    }
+
+    /// Paste into whichever find field has focus.
+    ///
+    /// A find field is one line: a pasted line ending would be invisible and would silently break
+    /// the query, so runs of line endings collapse to a single space -- the same rule the sidebar
+    /// search field uses.
+    fn paste_find_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return false;
+        };
+        let text = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        if text.is_empty() {
+            return false;
+        }
+        self.insert_find_text(&text)
+    }
+
+    /// Insert `text` at the focused find field's caret.
+    fn insert_find_text(&mut self, text: &str) -> bool {
+        self.find.insert_into_focused(text);
+        if self.find.field == FindField::Query {
+            self.find_query_mutated();
+        }
+        true
+    }
+
+    /// Platform text replacement (typing, paste, IME) into the focused find field.
+    ///
+    /// `range_utf16` is a UTF-16 range into the focused field when the platform supplies one, and
+    /// `None` when the insertion point is the caret. Both paths clamp onto `char` boundaries, so a
+    /// stale range cannot split a code point.
+    fn replace_find_text(&mut self, range_utf16: Option<Range<usize>>, new_text: &str) -> bool {
+        let range = match range_utf16 {
+            Some(range) => {
+                let text = self.find.focused_text();
+                let start = utf8_offset_for_utf16_in_str(text, range.start, false);
+                let end = utf8_offset_for_utf16_in_str(text, range.end, true);
+                start.min(end)..start.max(end)
+            }
+            None => {
+                let caret = self.find.focused_caret();
+                caret..caret
+            }
+        };
+        self.find.replace_in_focused(range, new_text);
+        if self.find.field == FindField::Query {
+            self.find_query_mutated();
+        }
+        true
     }
 
     fn set_find_options(&mut self, options: FindOptions, cx: &mut Context<Self>) {
@@ -12189,6 +12488,21 @@ impl WorkspaceWindow {
         self.open_find_in_file(cx);
     }
 
+    fn on_toggle_find_replace(
+        &mut self,
+        _: &ToggleFindReplace,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The action is a toggle: it opens the bar with the replace row when closed, and folds the
+        // row away when the bar is already showing it, so one shortcut covers both directions.
+        if self.find.open && self.find.replace_visible {
+            self.toggle_find_replace_row(cx);
+        } else {
+            self.open_find_replace(cx);
+        }
+    }
+
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
     }
@@ -12227,15 +12541,78 @@ impl WorkspaceWindow {
     }
 
     fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_ui_zoom(self.app.settings.ui_zoom + UI_ZOOM_STEP, window, cx);
+        if self.zoom_shortcut_targets_editor() {
+            self.step_editor_font_size(EDITOR_FONT_SIZE_STEP, cx);
+        } else {
+            self.set_ui_zoom(self.app.settings.ui_zoom + UI_ZOOM_STEP, window, cx);
+        }
     }
 
     fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_ui_zoom(self.app.settings.ui_zoom - UI_ZOOM_STEP, window, cx);
+        if self.zoom_shortcut_targets_editor() {
+            self.step_editor_font_size(-EDITOR_FONT_SIZE_STEP, cx);
+        } else {
+            self.set_ui_zoom(self.app.settings.ui_zoom - UI_ZOOM_STEP, window, cx);
+        }
     }
 
     fn on_zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_ui_zoom(1.0, window, cx);
+        if self.zoom_shortcut_targets_editor() {
+            self.set_editor_font_size(DEFAULT_EDITOR_FONT_SIZE, cx);
+        } else {
+            self.set_ui_zoom(1.0, window, cx);
+        }
+    }
+
+    /// Whether `Cmd`+`=` / `-` / `0` is meant for the note text rather than the application shell.
+    ///
+    /// GPUI dispatches a key binding before `on_key_down`, so the routing decision has to live in
+    /// the action handler. Every text field, overlay and modal in the workspace takes the keyboard
+    /// before the editor does; this predicate mirrors the early returns in `on_key_down`, and when
+    /// none of them is active the note text is the input target. In that state the shortcut resizes
+    /// the note's text — what a writer expects from the same keys a browser uses for page zoom —
+    /// and the application's own rem scale stays available from the Settings window.
+    #[must_use]
+    fn zoom_shortcut_targets_editor(&self) -> bool {
+        self.font_picker.is_none()
+            && self.spell_suggestion_menu.is_none()
+            && self.pending_git_rename.is_none()
+            && self.plugin_command_picker.is_none()
+            && self.pending_transform_preview.is_none()
+            && self.context_menu.is_none()
+            && !self.settings_open
+            && !self.vault_switcher_open
+            && !self.vault_switcher_accepts_platform_input()
+            && self.rename_edit.is_none()
+            && !(self.find.open && self.find.input_focused)
+            && !self.search_captures_keyboard()
+    }
+
+    /// Resize the note text by `delta` points.
+    ///
+    /// Row heights and shaped runs are derived from the editor font size, so a size change is a
+    /// typography change: the virtual list must be re-measured rather than keep heights measured at
+    /// the previous size. The Settings window already does exactly this through
+    /// `apply_to_workspace`, and this path reuses its invalidation.
+    fn step_editor_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_editor_font_size(self.app.settings.font_size + delta, cx);
+    }
+
+    fn set_editor_font_size(&mut self, requested: f32, cx: &mut Context<Self>) {
+        let font_size = requested.clamp(EDITOR_FONT_SIZE_MIN, EDITOR_FONT_SIZE_MAX);
+        if (self.app.settings.font_size - font_size).abs() < f32::EPSILON {
+            return;
+        }
+        let top_line = self.editor_list.logical_scroll_top().item_ix;
+        let top_source_line = self.editor.source_line_for_block_index(top_line);
+        self.app.settings.font_size = font_size;
+        self.editor_list_document = None;
+        self.editor_list_revision = None;
+        self.editor.pending_scroll_source_line = Some(top_source_line);
+        self.editor.pending_scroll_line = None;
+        self.persist_app_settings();
+        self.show_notice(format!("Editor font {} pt", font_size.round() as u32));
+        cx.notify();
     }
 
     fn toggle_reading_mode(&mut self, cx: &mut Context<Self>) {
@@ -15588,7 +15965,7 @@ impl WorkspaceWindow {
         self.search_mouse_selection_anchor_utf16 = None;
         *self.search_input_bounds.borrow_mut() = None;
         self.search.selected = 0;
-        self.search.global_results.clear();
+        self.search.clear_global_results();
         self.search.changed_at = Some(Instant::now());
         self.refresh_global_search_fast();
         window.focus(&self.focus_handle);
@@ -16079,6 +16456,11 @@ impl WorkspaceWindow {
             self.copy_vault_switcher_selection(cx)
         } else if self.search_accepts_platform_input() {
             self.copy_search_input_selection(cx)
+        } else if self.find_accepts_platform_input() {
+            // The find fields keep a caret but no selection, so there is nothing to copy. Claiming
+            // the keystroke here is the point: without this branch `Cmd+C` in the find bar would
+            // silently copy the note's selection instead.
+            false
         } else {
             self.copy_editor_selection(cx)
         };
@@ -16093,6 +16475,8 @@ impl WorkspaceWindow {
             self.cut_vault_switcher_selection(cx)
         } else if self.search_accepts_platform_input() {
             self.cut_search_input_selection(cx)
+        } else if self.find_accepts_platform_input() {
+            false
         } else {
             self.cut_editor_selection(cx)
         };
@@ -16107,6 +16491,8 @@ impl WorkspaceWindow {
             self.paste_vault_switcher_clipboard(cx)
         } else if self.search_accepts_platform_input() {
             self.paste_search_input_clipboard(cx)
+        } else if self.find_accepts_platform_input() {
+            self.paste_find_clipboard(cx)
         } else {
             self.paste_editor_clipboard(cx)
         };
@@ -16124,6 +16510,8 @@ impl WorkspaceWindow {
             self.paste_vault_switcher_clipboard(cx)
         } else if self.search_accepts_platform_input() {
             self.paste_search_input_clipboard(cx)
+        } else if self.find_accepts_platform_input() {
+            self.paste_find_clipboard(cx)
         } else {
             self.paste_editor_clipboard_literal(cx)
         };
@@ -16138,6 +16526,10 @@ impl WorkspaceWindow {
             self.select_all_vault_switcher()
         } else if self.search_accepts_platform_input() {
             self.select_all_search_input()
+        } else if self.find_accepts_platform_input() {
+            // See `on_copy`: the find fields have a caret but no selection model, so `Cmd+A` must
+            // not fall through and select the whole note.
+            false
         } else {
             self.select_all_editor()
         };
@@ -16513,6 +16905,11 @@ impl WorkspaceWindow {
     }
 
     fn mark_session_dirty(&mut self) {
+        // Session-level changes include the external mirror catalog, whose display names the prepared
+        // search rows cache. Bumping the epoch here as well as in `refresh_external_quick_open_items`
+        // costs one page of re-preparation on a discrete user action and removes the window in which
+        // an open search panel could keep showing a renamed mirror's old title.
+        self.search.mark_display_changed();
         self.sync_session_model();
         self.schedule_session_write();
     }
@@ -19782,146 +20179,281 @@ impl WorkspaceWindow {
         )
     }
 
+    /// Rebuild the prepared sidebar search rows when any of their inputs changed.
+    ///
+    /// The sidebar renders through `list()`, so this runs once per result page rather than once per
+    /// row per frame. Everything the old row loop recomputed every frame -- the display name, the
+    /// single-line snippet and, most expensively, one regex per matched term over that snippet -- is
+    /// resolved here and cached in [`SearchResultRow`]. The navigation half is prepared first, so a
+    /// row index maps straight onto `global_paths` and then onto `global_results`.
+    fn prepare_search_result_rows(&mut self) {
+        let key = self.search.rows_key();
+        if self.search.prepared_rows == Some(key) {
+            return;
+        }
+        let mut rows = Vec::with_capacity(self.search.global_search_loaded_rows());
+        for item in &self.search.global_paths {
+            rows.push(SearchResultRow {
+                kind: SearchResultRowKind::Path,
+                file_id: Some(item.file_id),
+                title: self.display_name_for_path(&item.relative_path, &item.file_name),
+                subtitle: self.display_path_item_detail(item),
+                highlights: Vec::new(),
+                path: item.relative_path.0.to_string(),
+                terms: Arc::from(Vec::<String>::new()),
+                range_hint: None,
+            });
+        }
+        let limit = self
+            .search
+            .visible_limit
+            .min(self.search.global_results.len());
+        for hit in &self.search.global_results[..limit] {
+            let subtitle = single_line_snippet(&hit.snippet);
+            rows.push(SearchResultRow {
+                kind: SearchResultRowKind::Content,
+                file_id: self
+                    .vault
+                    .tree
+                    .nodes
+                    .iter()
+                    .find(|node| node.relative_path.0.as_str() == hit.relative_path)
+                    .map(|node| node.id),
+                title: self.display_name_for_search_path(&hit.relative_path),
+                highlights: snippet_highlights(&subtitle, &hit.terms),
+                subtitle,
+                path: hit.relative_path.clone(),
+                terms: hit.terms.clone(),
+                range_hint: hit.match_range.clone(),
+            });
+        }
+        self.search.rows = Arc::from(rows);
+        self.search.prepared_rows = Some(key);
+    }
+
+    /// Reveal the next page of content hits when the last loaded row is already on screen.
+    ///
+    /// The sidebar loads results one page at a time so a search with thousands of hits never prepares
+    /// its whole tail. This runs from the render path rather than a scroll callback because the list
+    /// is scrolled by the wheel, the scrollbar and the keyboard alike, and only the render path sees
+    /// all three. Widening the window *before* the element tree is built means the newly revealed
+    /// rows belong to the same frame, so no `cx.notify()` is needed -- the draw phase refuses one.
+    fn reveal_search_results_page_when_visible(&mut self) -> bool {
+        if self.search.visible_limit >= self.search.global_results.len() {
+            return false;
+        }
+        let Some(last) = self.search.global_search_loaded_rows().checked_sub(1) else {
+            return false;
+        };
+        let viewport = self.search_results_list.viewport_bounds();
+        if viewport.size.height <= px(0.0) {
+            // Before the first layout there is no viewport to compare against; the next frame decides.
+            return false;
+        }
+        let Some(last_bounds) = self.search_results_list.bounds_for_item(last) else {
+            // The last loaded row was never measured, so it cannot be on screen either.
+            return false;
+        };
+        if last_bounds.top() >= viewport.bottom() {
+            return false;
+        }
+        self.search.reveal_next_result_page()
+    }
+
+    /// Keep the virtual list's item count in step with the prepared rows.
+    ///
+    /// Appending is a `splice` at the tail rather than a `reset`, so revealing the next page keeps the
+    /// scroll position the user is reading instead of snapping the list back to the top.
+    fn sync_search_results_list(&mut self, row_count: usize) {
+        let current = self.search_results_list.item_count();
+        if current == row_count {
+            return;
+        }
+        if row_count > current {
+            self.search_results_list
+                .splice(current..current, row_count - current);
+        } else {
+            self.search_results_list.splice(row_count..current, 0);
+        }
+    }
+
+    /// Scroll the selected row into view.
+    ///
+    /// Keyboard navigation moves the selection one row per key press, and a selection that walks off
+    /// the bottom of the list would leave the user without feedback. The reveal is skipped while the
+    /// selection has not moved, so a manual scroll away from it is not undone on every frame.
+    fn reveal_selected_search_result(&mut self) {
+        let selected = self.search.selected;
+        let revealed = (self.search.results_epoch, selected);
+        if self.search_results_revealed == Some(revealed) {
+            return;
+        }
+        if selected >= self.search.rows.len() {
+            // Not loaded yet; the key handler widens the window before moving the selection.
+            return;
+        }
+        self.search_results_list.scroll_to_reveal_item(selected);
+        self.search_results_revealed = Some(revealed);
+    }
+
+    /// Open the prepared sidebar search row the user activated.
+    ///
+    /// A navigation row just opens its file. A content row also queues the pending jump, so the
+    /// editor scrolls to and highlights the matched occurrence once the document has loaded.
+    fn activate_search_result_row(&mut self, row: &SearchResultRow, cx: &mut Context<Self>) {
+        let Some(file_id) = row.file_id else {
+            return;
+        };
+        self.search.pending_jump = match row.kind {
+            SearchResultRowKind::Path => None,
+            SearchResultRowKind::Content => Some(PendingSearchJump {
+                relative_path: row.path.clone(),
+                terms: row.terms.clone(),
+                range_hint: row.range_hint.clone(),
+            }),
+        };
+        self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+        self.search.input_focused = false;
+        cx.notify();
+    }
+
     fn render_global_search(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let _telemetry_scope = render_telemetry::scope(Stage::GlobalSearchBuild);
-        let mut results = div()
-            .id("global-search-scroll")
+        // The result list is virtualized: rows are prepared once per result page and only the visible
+        // ones are materialized per frame. `list()` measures the rows it is handed, so the item count
+        // has to be spliced before the element is built. The load window is widened first so this
+        // frame prepares and splices the newly revealed rows instead of lagging one frame behind them.
+        self.reveal_search_results_page_when_visible();
+        self.prepare_search_result_rows();
+        self.sync_search_results_list(self.search.rows.len());
+        self.reveal_selected_search_result();
+
+        let rows = self.search.rows.clone();
+        let selected_index = self.search.selected;
+        let weak = cx.weak_entity();
+        let sidebar_width = self.app.settings.sidebar_width;
+        let row_font_family = self.app.settings.tree_font_family.clone();
+        // `ui_text_px` already folds in the interface zoom, so the shaping size is its plain pixel
+        // value rather than a second multiplication.
+        let title_text_size = ui_text_px(&self.app.settings, 13.5);
+        let subtitle_text_size = ui_text_px(&self.app.settings, 12.0);
+        let title_shape_size = f32::from(title_text_size);
+        let subtitle_shape_size = f32::from(subtitle_text_size);
+        // Both lines sit inside the row's `px_3`, so the text budget is the sidebar minus that
+        // padding. Excerpting here keeps an over-long name or snippet from being shaped at full
+        // length only to be clipped by `overflow_hidden` on every frame.
+        let line_max_width = (sidebar_width - 24.0).max(48.0);
+        let results = list(
+            self.search_results_list.clone(),
+            move |index, window, _app| {
+                let _row_scope = render_telemetry::scope(Stage::GlobalSearchRowMaterialize);
+                render_telemetry::increment(Counter::GlobalSearchRowsMaterialized);
+                let Some(row) = rows.get(index) else {
+                    // The item count is spliced from the prepared snapshot, so a row can only be
+                    // missing if a rebuild landed between the splice and this paint. Draw an empty
+                    // row of the right height instead of panicking on the index.
+                    return div()
+                        .h(rems(SEARCH_RESULT_HEIGHT / 16.0))
+                        .into_any_element();
+                };
+                let selected = index == selected_index;
+                let title = trailing_ellipsis_to_width(
+                    window,
+                    &row.title,
+                    line_max_width,
+                    &row_font_family,
+                    title_shape_size,
+                );
+                let subtitle = trailing_ellipsis_to_width(
+                    window,
+                    &row.subtitle,
+                    line_max_width,
+                    &row_font_family,
+                    subtitle_shape_size,
+                );
+                // Excerpting can cut a highlight in half, so the ranges are re-clamped onto the
+                // excerpt's char boundaries instead of being handed to the text system as-is.
+                let highlights = row
+                    .highlights
+                    .iter()
+                    .filter_map(|range| {
+                        let start = clamp_char_boundary(&subtitle, range.start.min(subtitle.len()));
+                        let end = clamp_char_boundary(&subtitle, range.end.min(subtitle.len()));
+                        (start < end).then_some((
+                            start..end,
+                            HighlightStyle {
+                                color: Some(Hsla::from(TEXT)),
+                                background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
+                                ..Default::default()
+                            },
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                let mut line = div()
+                    .h(rems(SEARCH_RESULT_HEIGHT / 16.0))
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .child(
+                        div()
+                            .h(rems(20.0 / 16.0))
+                            .min_w(rems(0.0 / 16.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(title_text_size)
+                            .text_color(TEXT)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .h(rems(20.0 / 16.0))
+                            .min_w(rems(0.0 / 16.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(subtitle_text_size)
+                            .text_color(TEXT_MUTED)
+                            .child(StyledText::new(subtitle).with_highlights(highlights)),
+                    );
+                if selected {
+                    line = line.bg(BG_SELECTED);
+                }
+                let target = row.clone();
+                let row_weak = weak.clone();
+                line.id(SharedString::from(format!("search-result-{index}")))
+                    .on_click(move |_, _, app| {
+                        let target = target.clone();
+                        let _ = row_weak.update(app, |this, cx| {
+                            this.activate_search_result_row(&target, cx);
+                        });
+                    })
+                    .into_any_element()
+            },
+        )
+        .w_full()
+        .h_full();
+
+        let results = div()
+            .id("global-search-results")
+            .relative()
             .flex_1()
-            .overflow_y_scroll()
+            .min_h(rems(0.0 / 16.0))
+            .overflow_hidden()
+            // The virtual list owns the wheel gesture; this wrapper only observes it so the scroll
+            // distance telemetry that used to ride the scrolling container still reports.
             .on_scroll_wheel(|event: &ScrollWheelEvent, _, _| {
                 let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
                 render_telemetry::add(
                     Counter::GlobalSearchScrollDistancePx,
                     f32::from(delta.y).abs().round() as u64,
                 );
-            });
-        for (index, item) in self.search.global_paths.iter().enumerate() {
-            let _row_scope = render_telemetry::scope(Stage::GlobalSearchRowMaterialize);
-            render_telemetry::increment(Counter::GlobalSearchRowsMaterialized);
-            let selected = index == self.search.selected;
-            let detail = self.display_path_item_detail(item);
-            let mut row = div()
-                .id(SharedString::from(format!("search-fast-{index}")))
-                .h(rems(SEARCH_RESULT_HEIGHT / 16.0))
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(BORDER)
-                .flex()
-                .flex_col()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
-                .child(
-                    div()
-                        .h(rems(20.0 / 16.0))
-                        .min_w(rems(0.0 / 16.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(ui_text_px(&self.app.settings, 13.5))
-                        .text_color(TEXT)
-                        .child(self.display_name_for_path(&item.relative_path, &item.file_name)),
-                )
-                .child(
-                    div()
-                        .h(rems(20.0 / 16.0))
-                        .min_w(rems(0.0 / 16.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(ui_text_px(&self.app.settings, 12.0))
-                        .text_color(TEXT_MUTED)
-                        .child(detail),
-                );
-            if selected {
-                row = row.bg(BG_SELECTED);
-            }
-            let file_id = item.file_id;
-            row = row.on_click(cx.listener(move |this, _, _, cx| {
-                this.search.pending_jump = None;
-                this.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
-                this.search.input_focused = false;
-                cx.notify();
-            }));
-            results = results.child(row);
-        }
-        let fast_count = self.search.global_paths.len();
-        for (index, hit) in self.search.global_results.iter().enumerate() {
-            let _row_scope = render_telemetry::scope(Stage::GlobalSearchRowMaterialize);
-            render_telemetry::increment(Counter::GlobalSearchRowsMaterialized);
-            let row_index = fast_count.saturating_add(index);
-            let selected = row_index == self.search.selected;
-            let snippet_text = single_line_snippet(&hit.snippet);
-            let highlights = snippet_highlights(&snippet_text, &hit.terms)
-                .into_iter()
-                .map(|range| {
-                    (
-                        range,
-                        HighlightStyle {
-                            color: Some(Hsla::from(TEXT)),
-                            background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect::<Vec<_>>();
-            let snippet = StyledText::new(snippet_text).with_highlights(highlights);
-            let mut row = div()
-                .id(SharedString::from(format!("search-{row_index}")))
-                .h(rems(SEARCH_RESULT_HEIGHT / 16.0))
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(BORDER)
-                .flex()
-                .flex_col()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
-                .child(
-                    div()
-                        .h(rems(20.0 / 16.0))
-                        .min_w(rems(0.0 / 16.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(ui_text_px(&self.app.settings, 13.5))
-                        .text_color(TEXT)
-                        .child(self.display_name_for_search_path(&hit.relative_path)),
-                )
-                .child(
-                    div()
-                        .h(rems(20.0 / 16.0))
-                        .min_w(rems(0.0 / 16.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(ui_text_px(&self.app.settings, 12.0))
-                        .text_color(TEXT_MUTED)
-                        .child(snippet),
-                );
-            if selected {
-                row = row.bg(BG_SELECTED);
-            }
-            let file_id = self
-                .vault
-                .tree
-                .nodes
-                .iter()
-                .find(|node| node.relative_path.0.as_str() == hit.relative_path)
-                .map(|node| node.id);
-            let pending = PendingSearchJump {
-                relative_path: hit.relative_path.clone(),
-                terms: hit.terms.clone(),
-                range_hint: hit.match_range.clone(),
-            };
-            row = row.on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(file_id) = file_id {
-                    this.search.pending_jump = Some(pending.clone());
-                    this.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
-                    this.search.input_focused = false;
-                    cx.notify();
-                }
-            }));
-            results = results.child(row);
-        }
+            })
+            .child(results);
         let query = self.search.query.clone();
         let caret_utf16 = self.search_input_caret_utf16();
         let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
@@ -21473,15 +22005,96 @@ impl WorkspaceWindow {
         root.child(body)
     }
 
+    /// Move input focus to one of the find bar's fields, opening the replace row when the
+    /// replacement field is the target.
+    fn focus_find_field(&mut self, field: FindField, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = true;
+        self.find.input_focused = true;
+        self.find.field = field;
+        if field == FindField::Replace {
+            self.find.replace_visible = true;
+        }
+        self.search.input_focused = false;
+        window.focus(&self.focus_handle);
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    /// One of the find bar's two single-line fields.
+    ///
+    /// Both fields render the same way: the text before the caret, a caret bar, then the text
+    /// after. The placeholder sits after the caret so an empty field still shows where typing
+    /// lands. The fields carry a caret but no selection model -- see `on_copy`.
+    fn render_find_field(
+        &self,
+        field: FindField,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let zoom = self.app.settings.ui_zoom;
+        let focused = self.find.input_focused && self.find.field == field;
+        let (text, caret) = match field {
+            FindField::Query => (self.find.query.as_str(), self.find.query_caret),
+            FindField::Replace => (self.find.replace_query.as_str(), self.find.replace_caret),
+        };
+        let caret = caret.min(text.len());
+        let show_caret = focused && self.caret_visible;
+        let before = text[..caret].to_owned();
+        let after = text[caret..].to_owned();
+        let empty = text.is_empty();
+        let id = match field {
+            FindField::Query => "find-in-file-input",
+            FindField::Replace => "find-in-file-replace-input",
+        };
+        div()
+            .id(id)
+            .h(px(30.0 * zoom))
+            .w(px(188.0 * zoom))
+            .px_2()
+            .rounded_sm()
+            .bg(BG_ROOT)
+            .border_1()
+            .border_color(if focused { LINK } else { BORDER })
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor(CursorStyle::IBeam)
+            .text_size(ui_text_px(&self.app.settings, 11.5))
+            .text_color(if empty { TEXT_MUTED } else { TEXT })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| this.focus_find_field(field, window, cx)),
+            )
+            .child(div().flex_none().child(before))
+            .when(show_caret, |field| {
+                field.child(
+                    div()
+                        .flex_none()
+                        .w(rems(1.0 / 16.0))
+                        .h(px(16.0 * zoom))
+                        .bg(TEXT),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(if empty { placeholder.to_owned() } else { after }),
+            )
+    }
+
     fn render_find_in_file(
         &mut self,
         right: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let zoom = self.app.settings.ui_zoom;
-        let input_focused = self.find.input_focused;
         let query = self.find.query.clone();
         let total = self.find.ranges.len();
+        let replace_visible = self.find.replace_visible;
         let count_label = if let Some(error) = self.find.error.as_ref() {
             format!("Regex: {}", single_line_snippet(error))
         } else if query.is_empty() || total == 0 {
@@ -21490,46 +22103,9 @@ impl WorkspaceWindow {
             format!("{}/{}", self.find.active_index.min(total - 1) + 1, total)
         };
 
-        let input = div()
-            .id("find-in-file-input")
-            .h(px(30.0 * zoom))
-            .w(px(188.0 * zoom))
-            .px_2()
-            .rounded_sm()
-            .bg(BG_ROOT)
-            .border_1()
-            .border_color(if input_focused { LINK } else { BORDER })
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor(CursorStyle::IBeam)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.find.input_focused = true;
-                    this.search.input_focused = false;
-                    window.focus(&this.focus_handle);
-                    this.reset_caret_blink();
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(rems(0.0 / 16.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_size(ui_text_px(&self.app.settings, 11.5))
-                    .text_color(if query.is_empty() { TEXT_MUTED } else { TEXT })
-                    .child(if query.is_empty() {
-                        "Find".to_owned()
-                    } else {
-                        query
-                    }),
-            )
-            .when(input_focused && self.caret_visible, |input| {
-                input.child(div().w(rems(1.0 / 16.0)).h(px(16.0 * zoom)).bg(TEXT))
-            });
+        let query_field = self.render_find_field(FindField::Query, "Find", cx);
+        let replace_field =
+            replace_visible.then(|| self.render_find_field(FindField::Replace, "Replace with", cx));
 
         let case_active = self.find.options.case_sensitive;
         let word_active = self.find.options.whole_word;
@@ -21550,24 +22126,11 @@ impl WorkspaceWindow {
                 .child(label)
         };
 
-        div()
-            .id("find-in-file")
-            .absolute()
-            .top(px(10.0 * zoom))
-            .right(px(right))
-            .h(px(38.0 * zoom))
-            .px_1()
-            .rounded_md()
-            .bg(BG_TAB)
-            .border_1()
-            .border_color(BORDER)
-            .shadow_lg()
+        let query_row = div()
             .flex()
             .items_center()
             .gap_1()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
-            .child(input)
+            .child(query_field)
             .child(
                 option_button("find-case", "Aa", case_active).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -21641,6 +22204,27 @@ impl WorkspaceWindow {
             )
             .child(
                 div()
+                    .id("find-toggle-replace")
+                    .size(px(28.0 * zoom))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_find_replace_row(cx)))
+                    .child(icons::icon(
+                        if replace_visible {
+                            icons::CHEVRON_UP
+                        } else {
+                            icons::CHEVRON_DOWN
+                        },
+                        14.0,
+                        if replace_visible { LINK } else { ICON_MUTED },
+                    )),
+            )
+            .child(
+                div()
                     .id("find-close")
                     .size(px(28.0 * zoom))
                     .rounded_sm()
@@ -21651,7 +22235,71 @@ impl WorkspaceWindow {
                     .hover(|style| style.bg(BG_HOVER))
                     .on_click(cx.listener(|this, _, _, cx| this.close_find_in_file(cx)))
                     .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED)),
-            )
+            );
+
+        let replace_row = replace_field.map(|field| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(field)
+                .child(
+                    div()
+                        .id("find-replace-one")
+                        .h(px(28.0 * zoom))
+                        .px_2()
+                        .rounded_sm()
+                        .bg(BG_TAB)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(BG_HOVER))
+                        .text_size(ui_text_px(&self.app.settings, 10.5))
+                        .text_color(TEXT_MUTED)
+                        .on_click(cx.listener(|this, _, _, cx| this.replace_active_find_match(cx)))
+                        .child("Replace"),
+                )
+                .child(
+                    div()
+                        .id("find-replace-all")
+                        .h(px(28.0 * zoom))
+                        .px_2()
+                        .rounded_sm()
+                        .bg(BG_TAB)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(BG_HOVER))
+                        .text_size(ui_text_px(&self.app.settings, 10.5))
+                        .text_color(TEXT_MUTED)
+                        .on_click(cx.listener(|this, _, _, cx| this.replace_all_find_matches(cx)))
+                        .child("All"),
+                )
+        });
+
+        let mut bar = div()
+            .id("find-in-file")
+            .absolute()
+            .top(px(10.0 * zoom))
+            .right(px(right))
+            .p_1()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+            .child(query_row);
+        if let Some(replace_row) = replace_row {
+            bar = bar.child(replace_row);
+        }
+        bar
     }
 
     fn render_conflict_banner(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -24539,18 +25187,19 @@ impl WorkspaceWindow {
         let Some(picker) = self.plugin_command_picker.clone() else {
             return div().id("plugin-command-picker-empty");
         };
-        let command_count = picker.commands.len();
         let mut commands = div()
             .id("plugin-command-picker-scroll")
             .w_full()
             .flex()
             .flex_col()
             .gap_2()
-            // A two-command plugin such as Markdown Cleanup must size to its two complete cards.
-            // Only genuinely long command catalogs become a scroll viewport.
-            .when(command_count > 4, |commands| {
-                commands.max_h(rems(360.0 / 16.0)).overflow_y_scroll()
-            });
+            // The list is a scroll viewport with a bound of its own rather than one that only appears
+            // above some command count: the reported defect was the second card of a *two*-command
+            // plugin running past the dialog, and a count threshold cannot see that. A bound here,
+            // plus the card's own bound below, is what keeps every command reachable on a short
+            // window -- a fixed height alone would still overflow when the window is smaller than it.
+            .max_h(rems(400.0 / 16.0))
+            .overflow_y_scroll();
         for command in picker.commands {
             let plugin_id = picker.plugin_id.clone();
             let command_id = command.id.clone();
@@ -24608,8 +25257,13 @@ impl WorkspaceWindow {
                 div()
                     .w_full()
                     .max_w(rems(560.0 / 16.0))
+                    // Relative to the window, so the dialog shrinks with it instead of pushing its own
+                    // footer off the bottom edge.
+                    .max_h(relative(0.85))
                     .mx(px(28.0))
+                    .my(px(24.0))
                     .rounded_xl()
+                    .overflow_hidden()
                     .bg(BG_ROOT)
                     .border_1()
                     .border_color(BORDER)
@@ -24622,6 +25276,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .w_full()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -24639,6 +25294,37 @@ impl WorkspaceWindow {
                                             .text_color(TEXT_CHROME)
                                             .child(format!("Run {}", picker.plugin_name)),
                                     )
+                                    .when_some(picker.target_file_name.clone(), |header, name| {
+                                        header.child(
+                                            div()
+                                                .min_w(rems(0.0 / 16.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(ui_text_px(
+                                                            &self.app.settings,
+                                                            10.0,
+                                                        ))
+                                                        .text_color(TEXT_MUTED)
+                                                        .child("Target"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w(rems(0.0 / 16.0))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_size(ui_text_px(
+                                                            &self.app.settings,
+                                                            11.5,
+                                                        ))
+                                                        .text_color(TEXT)
+                                                        .child(name),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_size(ui_text_px(&self.app.settings, 10.0))
@@ -25963,6 +26649,17 @@ impl EntityInputHandler for WorkspaceWindow {
             let end = utf8_offset_for_utf16_in_str(&self.search.query, range.end, true);
             return self.search.query.get(start..end).map(str::to_owned);
         }
+        if self.find_accepts_platform_input() {
+            let text = self.find.focused_text();
+            let total = text.encode_utf16().count();
+            if range_utf16.start > total || range_utf16.end > total {
+                return None;
+            }
+            adjusted_range.replace(range_utf16.clone());
+            let start = utf8_offset_for_utf16_in_str(text, range_utf16.start, false);
+            let end = utf8_offset_for_utf16_in_str(text, range_utf16.end, true);
+            return text.get(start..end).map(str::to_owned);
+        }
         let document_id = self.vault.active_document?;
         let document = self.vault.documents.get(&document_id)?;
         let range = editor_source_range_from_utf16(&document.editor, &range_utf16)?;
@@ -25995,6 +26692,17 @@ impl EntityInputHandler for WorkspaceWindow {
             return Some(UTF16Selection {
                 range,
                 reversed: self.search.input_selection_reversed,
+            });
+        }
+        if self.find_accepts_platform_input() {
+            // A caret with no selection: the find fields are single-line and the platform only needs
+            // an insertion point to place the IME candidate window.
+            let text = self.find.focused_text();
+            let caret = self.find.focused_caret();
+            let caret_utf16 = text[..caret].encode_utf16().count();
+            return Some(UTF16Selection {
+                range: caret_utf16..caret_utf16,
+                reversed: false,
             });
         }
         if !ignore_disabled_input && !self.editor_accepts_platform_input() {
@@ -26038,6 +26746,12 @@ impl EntityInputHandler for WorkspaceWindow {
                 .as_ref()
                 .and_then(|range| self.normalized_search_input_utf16_range(range));
         }
+        if self.find_accepts_platform_input() {
+            // The find fields hold no marked-text state: they are single-line, and tracking a
+            // composition range there would only make the platform's unmark path reach into the
+            // note's IME state.
+            return None;
+        }
         let document_id = self.vault.active_document?;
         if self.ime_document != Some(document_id) {
             return None;
@@ -26054,6 +26768,11 @@ impl EntityInputHandler for WorkspaceWindow {
         }
         if self.search_accepts_platform_input() {
             self.search.input_marked_range_utf16 = None;
+            cx.notify();
+            return;
+        }
+        if self.find_accepts_platform_input() {
+            // Nothing to unmark, and the note's composition state is not this field's to clear.
             cx.notify();
             return;
         }
@@ -26076,6 +26795,12 @@ impl EntityInputHandler for WorkspaceWindow {
         }
         if self.search_accepts_platform_input() {
             if self.replace_search_input_text(range_utf16, new_text, None) {
+                cx.notify();
+            }
+            return;
+        }
+        if self.find_accepts_platform_input() {
+            if self.replace_find_text(range_utf16, new_text) {
                 cx.notify();
             }
             return;
@@ -26146,6 +26871,12 @@ impl EntityInputHandler for WorkspaceWindow {
                 Some(end..end)
             });
             if self.replace_search_input_text(range_utf16, new_text, marked_selection) {
+                cx.notify();
+            }
+            return;
+        }
+        if self.find_accepts_platform_input() {
+            if self.replace_find_text(range_utf16, new_text) {
                 cx.notify();
             }
             return;
@@ -26891,7 +27622,14 @@ impl Render for EditorSurface {
         let editor_list = list(workspace.editor_list.clone(), move |index, window, app| {
             let _telemetry_scope = render_telemetry::scope(Stage::EditorRowMaterialize);
             render_telemetry::increment(Counter::EditorRowsMaterialized);
-            let block = &map_for_list.blocks[index];
+            // The virtual list's item count is synced from `map_for_list.blocks.len()` by
+            // `prepare_editor_surface`, so an in-range index is the ordinary case. Resolve through
+            // `get` anyway: if the two ever disagree (a reload that shortens the document between
+            // the list sync and this prepaint), the row must degrade to blank rather than panic and
+            // take the whole window down mid-frame.
+            let Some(block) = map_for_list.blocks.get(index) else {
+                return div().into_any_element();
+            };
             let line_index = block.line_index;
             let dynamic_decorations = editor_block_has_dynamic_decorations(
                 block,
@@ -27559,6 +28297,7 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::on_search_all))
             .on_action(cx.listener(Self::on_find_in_file))
+            .on_action(cx.listener(Self::on_toggle_find_replace))
             .on_action(cx.listener(Self::on_open_link))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_vault_manager))

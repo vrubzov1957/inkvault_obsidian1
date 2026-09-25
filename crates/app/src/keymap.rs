@@ -9,6 +9,10 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-f", SearchAll, None),
         KeyBinding::new("cmd-f", FindInFile, None),
         KeyBinding::new("ctrl-f", FindInFile, None),
+        // The replace row lives in the same bar as find; `Cmd+Alt+F` is the shortcut every
+        // replace-capable editor uses and it does not collide with the macOS Hide binding.
+        KeyBinding::new("cmd-alt-f", ToggleFindReplace, None),
+        KeyBinding::new("ctrl-alt-f", ToggleFindReplace, None),
         KeyBinding::new("cmd-enter", OpenLink, None),
         KeyBinding::new("ctrl-enter", OpenLink, None),
         KeyBinding::new("cmd-=", ZoomIn, None),

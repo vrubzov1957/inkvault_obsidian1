@@ -66,7 +66,11 @@ impl Document {
     }
 
     pub fn reload_from_decoded(&mut self, decoded: DecodedText, fingerprint: ContentFingerprint) {
-        self.editor = EditorAdapter::new(&decoded.text);
+        // Advance the existing revision rather than rebuilding the adapter. `(document_id,
+        // revision)` is the identity every revision-addressed cache and every revision-bound
+        // speech plan keys on; a fresh adapter would reset it to `Revision(0)` and let the old
+        // content answer for the new one. See `EditorAdapter::reload_source`.
+        self.editor.reload_source(&decoded.text);
         self.disk.base_fingerprint = Some(fingerprint);
         self.disk.line_ending = decoded.line_ending;
         self.disk.had_utf8_bom = decoded.had_utf8_bom;

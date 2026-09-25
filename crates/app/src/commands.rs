@@ -14,6 +14,7 @@ actions!(
         QuickOpen,
         SearchAll,
         FindInFile,
+        ToggleFindReplace,
         OpenLink,
         OpenSettings,
         OpenVaultManager,

@@ -1774,6 +1774,60 @@ for name in ("manual-packages.yml", "release-macos.yml"):
     assert "dist/InkVault-" in text, (name, "must upload from dist/")
 PY2'
 
+# Iteration 48: in-note Find & Replace with platform-input routing, a virtualized sidebar result
+# list with an incremental load window, editor-scoped zoom shortcuts, an external reload that
+# advances the document revision, the published Markdown whitespace rule set, and a height-bounded
+# plugin command chooser that names its target.
+check "Iteration 48 in-note find owns a replace field and both fields take platform input" bash -c 'gq -q "pub enum FindField" crates/app/src/models/find_state.rs && gq -q "pub fn insert_into_focused" crates/app/src/models/find_state.rs && gq -q "pub fn replace_in_focused" crates/app/src/models/find_state.rs && gq -q "fn render_find_field" crates/app/src/ui/window.rs && gq -q "fn focus_find_field" crates/app/src/ui/window.rs && gq -q "fn open_find_replace" crates/app/src/ui/window.rs && gq -q "fn toggle_find_replace_row" crates/app/src/ui/window.rs && gq -q "fn on_toggle_find_replace" crates/app/src/ui/window.rs && gq -q "fn replace_active_find_match" crates/app/src/ui/window.rs && gq -q "fn replace_all_find_matches" crates/app/src/ui/window.rs && gq -q "ToggleFindReplace" crates/app/src/keymap.rs && gq -Fq "fn insertion_and_deletion_follow_the_focused_field(" crates/app/src/models/find_state.rs'
+check "Iteration 48 find paste is routed to the focused field instead of the editor" bash -c 'gq -q "fn find_accepts_platform_input" crates/app/src/ui/window.rs && gq -q "fn paste_find_clipboard" crates/app/src/ui/window.rs && python3 - <<"PY48A"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+for name in ("fn on_paste(", "fn on_paste_plain_text("):
+    start = source.index(name)
+    body = source[start:start + 1200]
+    assert "find_accepts_platform_input()" in body, (name, "must ask the find surface first")
+    assert "paste_find_clipboard" in body, (name, "must hand the paste to the focused find field")
+PY48A'
+check "Iteration 48 sidebar search results are virtualized over a prepared row snapshot" bash -c 'gq -q "pub struct SearchResultRow" crates/app/src/models/search_state.rs && gq -q "pub enum SearchResultRowKind" crates/app/src/models/search_state.rs && gq -q "pub struct PreparedSearchRows" crates/app/src/models/search_state.rs && gq -q "fn prepare_search_result_rows" crates/app/src/ui/window.rs && gq -q "fn sync_search_results_list" crates/app/src/ui/window.rs && gq -Fq "list(self.search_results_list.clone()" crates/app/src/ui/window.rs && python3 - <<"PY48B"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = source.index("fn render_global_search(")
+end = source.index("fn render_document_breadcrumbs(")
+body = source[start:end]
+assert "overflow_y_scroll" not in body, "the result list must not append every row to a scrolling div"
+assert "for (index, item) in self.search.global_paths.iter().enumerate()" not in body
+assert "snippet_highlights(" not in body, "highlights belong to the prepared page, not the frame"
+assert "rows.get(index)" in body, "a row must degrade instead of panicking on a stale index"
+PY48B'
+check "Iteration 48 the sidebar search load window grows one page at a time" bash -c 'gq -q "pub const SEARCH_RESULTS_PAGE" crates/app/src/models/search_state.rs && gq -q "pub fn reveal_next_result_page" crates/app/src/models/search_state.rs && gq -q "pub fn ensure_global_search_row_loaded" crates/app/src/models/search_state.rs && gq -q "pub fn global_search_total_rows" crates/app/src/models/search_state.rs && gq -q "pub fn rows_key" crates/app/src/models/search_state.rs && gq -q "fn reveal_search_results_page_when_visible" crates/app/src/ui/window.rs && gq -q "fn move_global_search_selection" crates/app/src/ui/window.rs && gq -Fq "fn the_load_window_grows_one_page_at_a_time_and_stops_at_the_last_hit(" crates/app/src/models/search_state.rs && gq -Fq "fn selection_far_past_the_loaded_page_extends_the_window_to_cover_it(" crates/app/src/models/search_state.rs && gq -Fq "fn navigation_rows_are_never_part_of_the_content_load_window(" crates/app/src/models/search_state.rs'
+check "Iteration 48 the zoom shortcuts resize the editor text rather than the interface" bash -c 'gq -q "const EDITOR_FONT_SIZE_STEP" crates/app/src/ui/window.rs && gq -q "fn zoom_shortcut_targets_editor" crates/app/src/ui/window.rs && gq -q "fn step_editor_font_size" crates/app/src/ui/window.rs && gq -Fq "self.step_editor_font_size(EDITOR_FONT_SIZE_STEP, cx);" crates/app/src/ui/window.rs && gq -Fq "self.step_editor_font_size(-EDITOR_FONT_SIZE_STEP, cx);" crates/app/src/ui/window.rs && python3 - <<"PY48C"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = source.index("fn on_zoom_in(")
+end = source.index("fn zoom_shortcut_targets_editor(")
+body = source[start:end]
+assert body.count("zoom_shortcut_targets_editor()") >= 2, "both zoom handlers must consult the target"
+PY48C'
+check "Iteration 48 an external reload advances the revision instead of reusing it" bash -c 'gq -q "pub fn reload_source" crates/core/src/document/editor_adapter.rs && gq -Fq "self.editor.reload_source(&decoded.text);" crates/core/src/document/model.rs && gq -Fq "fn reload_source_advances_the_revision_and_drops_history(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn consecutive_reloads_keep_the_revision_monotonic(" crates/core/src/document/editor_adapter.rs'
+check "Iteration 48 the open document is revalidated on activation and a missing editor row degrades" bash -c 'gq -q "fn revalidate_active_document_on_activation" crates/app/src/ui/window.rs && gq -Fq "cx.observe_window_activation(window" crates/app/src/ui/window.rs && gq -Fq "let Some(block) = map_for_list.blocks.get(index) else {" crates/app/src/ui/window.rs'
+check "Iteration 48 markdown cleanup implements the published whitespace rule set" bash -c 'gq -q "fn collect_trailing_whitespace_edits" crates/markdown-cleanup/src/lib.rs && gq -q "fn collect_blank_line_run_edits" crates/markdown-cleanup/src/lib.rs && gq -q "fn collect_empty_list_item_edits" crates/markdown-cleanup/src/lib.rs && gq -q "fn common_line_indentation" crates/markdown-cleanup/src/lib.rs && gq -q "fn last_content_line_end" crates/markdown-cleanup/src/lib.rs && gq -q "fn list_marker_padding_edit" crates/markdown-cleanup/src/lib.rs && gq -q "fn block_indentation" crates/markdown-cleanup/src/lib.rs && gq -q "fn bare_list_marker_len" crates/markdown-cleanup/src/lib.rs'
+check "Iteration 48 markdown cleanup keeps indentation structural and one owner per trailing run" bash -c 'python3 - <<"PY48D"
+from pathlib import Path
+source = Path("crates/markdown-cleanup/src/lib.rs").read_text(encoding="utf-8")
+assert "fn list_item_line_spans" in source, "the indentation rule must know which lines are lists"
+assert source.count("list_spans.intersects(line.start, line.next)") == 1, "exactly one list check in the indentation rule"
+assert source.count("hard_breaks.intersects(run.start, run.end)") == 1, "exactly one hard-break owner"
+start = source.index("fn collect_trailing_whitespace_edits(")
+end = source.index("fn collect_blank_line_run_edits(")
+body = source[start:end]
+assert r'"\\"' in body, "a real hard break is rewritten to the backslash form, never deleted"
+assert "dropped.binary_search" in source, "the dropped-line set is searched, not scanned per line"
+PY48D'
+check "Iteration 48 markdown cleanup rules carry regression tests" bash -c 'gq -Fq "fn trailing_whitespace_goes_but_an_explicit_hard_break_survives(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn runs_of_blank_lines_collapse_to_one(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_line_holding_only_a_marker_is_dropped_unless_it_owns_nested_content(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn list_marker_padding_is_tightened_to_one_space(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn tightening_marker_padding_never_reparents_a_neighbouring_line(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_document_ends_with_exactly_one_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn stripping_indentation_never_flattens_a_nested_list(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_setext_heading_underline_is_not_an_empty_list_item(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn the_links_appendix_owns_the_trailing_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn an_already_clean_document_is_left_byte_identical(" crates/markdown-cleanup/src/lib.rs'
+check "Iteration 48 the plugin command chooser names its target and is height bounded" bash -c 'gq -Fq "target_file_name: Option<String>," crates/app/src/ui/window.rs && gq -q "fn active_document_file_name" crates/app/src/ui/window.rs && gq -Fq "target_file_name: self.active_document_file_name()," crates/app/src/ui/window.rs && gq -Fq ".max_h(relative(0.85))" crates/app/src/ui/window.rs && gq -Fq ".max_h(rems(400.0 / 16.0))" crates/app/src/ui/window.rs && ! gq -q "when(command_count > 4" crates/app/src/ui/window.rs'
+check "Iteration 48 plugin readme documents the rule set it applies" bash -c 'gq -q "MD009" plugins/markdown-cleanup/README.md && gq -q "MD012" plugins/markdown-cleanup/README.md && gq -q "MD030" plugins/markdown-cleanup/README.md && gq -q "MD047" plugins/markdown-cleanup/README.md && gq -q "MD064" plugins/markdown-cleanup/README.md'
+check "Iteration 48 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0041-iteration-48-find-replace-virtualized-search-and-markdown-rule-set.md && gq -q "ADR-0041" docs/adr/README.md && gq -q "35.28. Iteration 48" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-48-report.md'
+
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))
 total_ms=$((audit_end_ms - audit_start_ms))

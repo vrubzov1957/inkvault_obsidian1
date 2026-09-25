@@ -36,7 +36,35 @@ adjacent manifest/illustration and copies the validated package assets into its 
 
 ## What the example demonstrates
 
-`Partial` removes base64 image embeddings, rewrites links to numbered annotations, removes leading indentation, collapses horizontal whitespace, and normalizes unordered bullets to `-` while preserving Markdown presentation and code. `Full` performs the same base cleanup and additionally removes headings, emphasis/strong/strikethrough/highlight presentation markers. Fenced/inline code, frontmatter, tables and non-base64 raw HTML stay protected. Both commands are preview-required.
+`Partial` removes base64 image embeddings, rewrites links to numbered annotations, and normalizes whitespace
+and list markers while preserving Markdown presentation and code. `Full` performs the same base cleanup and
+additionally removes headings, emphasis/strong/strikethrough/highlight presentation markers. Fenced/inline code,
+frontmatter, tables and non-base64 raw HTML stay protected. Both commands are preview-required.
+
+### Whitespace and structure rules
+
+The whitespace half follows the published Markdown lint rule set rather than an ad-hoc list, so each behaviour
+has a citable rule behind it:
+
+| Rule | Behaviour |
+| --- | --- |
+| MD009 `no-trailing-spaces` | No line keeps trailing whitespace. A run the parser actually reads as a hard break is rewritten to the backslash form instead of deleted, so the break survives without the spaces. |
+| MD012 `no-multiple-blanks` | Consecutive blank lines collapse to one, except inside a code fence. |
+| MD030 `list-marker-space` | Two to four spaces after a list marker tighten to one. Five or more are *not* padding -- CommonMark reads them as an indented code block -- and are left alone. |
+| MD047 `single-trailing-newline` | The document ends with exactly one newline. |
+| MD064 `no-multiple-consecutive-spaces` | Runs of spaces inside a line collapse to one. Leading indentation belongs to the indentation rule instead. |
+| MD004 `ul-style` | Unordered markers normalize to `-`. |
+
+Two further decisions are this plugin's own, because no published rule covers them:
+
+- **Indentation.** Pasted HTML arrives uniformly indented, so the artifact is the document's *common*
+  indentation. That amount is removed from every line the rules may touch, which is a uniform shift and therefore
+  cannot change the relative indentation that decides nesting. A line that is not part of a list then loses
+  whatever indentation is left; a line inside a list keeps its own, because there indentation *is* structure.
+- **Empty list items.** A line holding nothing but a list marker renders as a stray empty bullet and is almost
+  always a paste artifact, so the whole line is removed -- deleting the line rather than blanking it keeps the
+  surrounding list's tight/loose shape. An item whose next content line is indented to its own content column is
+  the *parent* of that content, and removing the marker would re-parent it, so that one is kept.
 
 The reusable engine is in `crates/markdown-cleanup`; the author-facing value types and bounds are in
 `sdk/rust/inkvault-plugin-sdk`; the canonical WIT contract is in `sdk/wit/document-transform.wit`.

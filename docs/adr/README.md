@@ -44,3 +44,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0038: In-process rich clipboard paste with a literal escape hatch](0038-in-process-rich-clipboard-paste.md)
 - [ADR-0039: Iteration 47 scroll geometry, drag-selection autoscroll, Read Aloud highlight continuity and the sidebar resize dead zone](0039-iteration-47-scroll-geometry-drag-autoscroll-and-resize-dead-zone.md)
 - [ADR-0040: Host-owned spoken-text preparation, and one sentence-final authority](0040-host-owned-spoken-text-preparation.md)
+- [ADR-0041: Iteration 48 in-note Find & Replace, a virtualized sidebar result list, editor-scoped zoom, reload identity and the published Markdown rule set](0041-iteration-48-find-replace-virtualized-search-and-markdown-rule-set.md)

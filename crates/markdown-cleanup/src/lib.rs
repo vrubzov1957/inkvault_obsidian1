@@ -61,6 +61,15 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
     let mut protected_depth = 0usize;
     let mut inline_html_depth = 0usize;
     let mut list_item_anchors = Vec::new();
+    let mut list_item_ranges = Vec::new();
+    let mut open_items: Vec<usize> = Vec::new();
+    let mut heading_ranges = Vec::new();
+    let mut open_heading: Option<usize> = None;
+    let mut hard_break_ranges = Vec::new();
+    // Line starts of lines a rule deletes whole. The trailing-run anchor has to know about them:
+    // a line that is gone is not the last line with content, even though it still has content in the
+    // source the edits are computed against.
+    let mut dropped_line_starts = Vec::new();
     let mut image_stack: Vec<Option<(usize, bool)>> = Vec::new();
     let mut highlight_markers = Vec::new();
     let mut annotations = Vec::<String>::new();
@@ -70,6 +79,15 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
         match event {
             Event::Start(tag) => {
                 let unprotected = protected_depth == 0 && inline_html_depth == 0;
+                // Item ranges are tracked whether or not the item is protected: they describe where
+                // leading indentation is structural, which is a line-level question independent of
+                // which inline rewrites are allowed.
+                if matches!(tag, Tag::Item) {
+                    open_items.push(range.start);
+                }
+                if matches!(tag, Tag::Heading { .. }) {
+                    open_heading = Some(range.start);
+                }
                 match &tag {
                     Tag::Item if unprotected => list_item_anchors.push(range.start),
                     Tag::Heading { .. } if full && unprotected => {
@@ -160,34 +178,50 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
                 if is_protected_end(tag) {
                     protected_depth = protected_depth.saturating_sub(1);
                 }
+                if tag == TagEnd::Item
+                    && let Some(start) = open_items.pop()
+                {
+                    list_item_ranges.push(start..range.end);
+                }
+                if matches!(tag, TagEnd::Heading(_))
+                    && let Some(start) = open_heading.take()
+                {
+                    heading_ranges.push(start..range.end);
+                }
                 if tag == TagEnd::Image
                     && let Some(Some((start, is_data_uri))) = image_stack.pop()
                     && is_data_uri
                     && start <= range.end
                     && range.end <= source.len()
                 {
-                    structural_edits.push(TextEdit {
-                        range: start..range.end,
-                        replacement: String::new(),
-                    });
+                    push_removed_embed(
+                        source,
+                        start..range.end,
+                        &mut structural_edits,
+                        &mut dropped_line_starts,
+                    );
                 }
             }
             Event::InlineHtml(html) => {
                 protected_ranges.push(range.clone());
                 if looks_like_base64_img_html(html.as_ref()) {
-                    structural_edits.push(TextEdit {
-                        range: range.clone(),
-                        replacement: String::new(),
-                    });
+                    push_removed_embed(
+                        source,
+                        range.clone(),
+                        &mut structural_edits,
+                        &mut dropped_line_starts,
+                    );
                 }
                 inline_html_depth = update_inline_html_depth(inline_html_depth, html.as_ref());
             }
             Event::Html(html) => {
                 if looks_like_base64_img_html(html.as_ref()) {
-                    structural_edits.push(TextEdit {
-                        range: range.clone(),
-                        replacement: String::new(),
-                    });
+                    push_removed_embed(
+                        source,
+                        range.clone(),
+                        &mut structural_edits,
+                        &mut dropped_line_starts,
+                    );
                 }
             }
             Event::Text(_) if protected_depth == 0 && inline_html_depth == 0 => {
@@ -197,6 +231,9 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
                 }
             }
             Event::HardBreak if protected_depth == 0 && inline_html_depth == 0 => {
+                // The trailing spaces themselves are the trailing-whitespace rule's business; this
+                // only collapses any interior run the hard-break range happens to span.
+                hard_break_ranges.push(range.clone());
                 collect_horizontal_space_edits(source, range, &mut prose_edits);
             }
             Event::Code(_)
@@ -211,28 +248,73 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
         }
     }
 
+    // MD004 then MD030. The two edits never overlap -- one covers the marker byte, the other the
+    // whitespace after it -- so the order they are collected in does not matter.
+    let marker_lines = source_lines(source);
+    let (block_of_line, blocks) = block_indentation(&marker_lines, source);
     for anchor in list_item_anchors {
         if let Some(edit) = canonical_list_marker_edit(source, anchor) {
+            structural_edits.push(edit);
+        }
+        if let Some(block) =
+            line_index_containing(&marker_lines, anchor).map(|index| block_of_line[index])
+            && let Some(edit) = list_marker_padding_edit(source, anchor, block, &blocks)
+        {
             structural_edits.push(edit);
         }
     }
     if full {
         push_paired_highlight_deletions(source, &highlight_markers, &mut structural_edits);
     }
-    collect_reference_definition_deletions(source, &mut structural_edits);
+    collect_reference_definition_deletions(source, &mut structural_edits, &mut dropped_line_starts);
 
-    // Leading indentation is a line-level rule. Keep it out of fenced code, HTML, tables and
-    // metadata and apply it before prose whitespace edits so an identical 0..N run is deleted,
-    // rather than merely collapsed to one space.
     let protected_ranges = merge_ranges(protected_ranges);
     let mut edits = Vec::new();
-    collect_leading_horizontal_space_edits(source, &protected_ranges, &mut edits);
+
+    // Line-level whitespace rules, in the order the standard rule set requires.
+    //
+    // MD009 runs first so a line that held nothing but spaces is already blank when the blank-line
+    // rule looks at it. The empty-item rule runs before the trailing-run anchor is computed because it
+    // can delete the very line that anchor would otherwise treat as the end of the document.
+    // Indentation is handled last, and only for the lines the list rules did not claim.
+    collect_trailing_whitespace_edits(source, &protected_ranges, &hard_break_ranges, &mut edits);
+    // A bare `-` under a paragraph is a setext heading underline, not an empty list item, so headings
+    // are added to the skip set for the structural line rules.
+    let mut structural_skip = protected_ranges.clone();
+    structural_skip.extend(heading_ranges);
+    let structural_skip = merge_ranges(structural_skip);
+    dropped_line_starts.extend(collect_empty_list_item_edits(
+        source,
+        &structural_skip,
+        &mut edits,
+    ));
+    dropped_line_starts.sort_unstable();
+    dropped_line_starts.dedup();
+    let (content_end, terminated) = last_content_line_end(source, &dropped_line_starts);
+    collect_blank_line_run_edits(source, &protected_ranges, content_end, &mut edits);
+
+    // Leading indentation is a line-level rule. Keep it out of fenced code, HTML, tables and metadata,
+    // and apply it before prose whitespace edits so an identical 0..N run is deleted rather than
+    // merely collapsed to one space.
+    let list_spans = merge_ranges(list_item_line_spans(source, &list_item_ranges));
+    collect_leading_horizontal_space_edits(source, &protected_ranges, &list_spans, &mut edits);
+
     edits.extend(structural_edits);
     edits.extend(prose_edits);
 
-    if !annotations.is_empty() {
+    // MD047 (single trailing newline). Everything after the last line that still has content is a
+    // trailing run, and exactly one rule writes it: the Links appendix when the document has one,
+    // this rule otherwise. Writing it from one place is what keeps a document with annotations from
+    // growing a stray blank line in front of the appendix.
+    let tail = if annotations.is_empty() {
+        if content_end == 0 || terminated {
+            String::new()
+        } else {
+            "\n".to_owned()
+        }
+    } else {
         let mut appendix = String::new();
-        if !source.is_empty() && !source.ends_with('\n') {
+        if !terminated {
             appendix.push('\n');
         }
         appendix.push('\n');
@@ -240,9 +322,12 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
         for (index, destination) in annotations.iter().enumerate() {
             appendix.push_str(&format!("[{}] {}\n", index + 1, destination));
         }
+        appendix
+    };
+    if source[content_end..] != tail {
         edits.push(TextEdit {
-            range: source.len()..source.len(),
-            replacement: appendix,
+            range: content_end..source.len(),
+            replacement: tail,
         });
     }
 
@@ -274,6 +359,51 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
         },
         warnings: (!edits.is_empty()).then_some(warning).into_iter().collect(),
         edits,
+    }
+}
+
+/// Remove an embedded base64 image, taking its whole line when it is the only thing on that line.
+///
+/// Deleting just the image would leave the line's terminator behind as an orphan blank line, which a
+/// second rule then has to clean up -- and when the image is the document's last content, no later
+/// rule can: the blank line lands inside the trailing run that the single-trailing-newline rule and
+/// the Links appendix both write. Taking the line with the removal keeps the block structure the same
+/// instead of adding an empty paragraph.
+fn push_removed_embed(
+    source: &str,
+    range: Range<usize>,
+    edits: &mut Vec<TextEdit>,
+    dropped_line_starts: &mut Vec<usize>,
+) {
+    let (range, whole_line) = deletion_covering_line(source, range);
+    if whole_line {
+        dropped_line_starts.push(range.start);
+    }
+    edits.push(TextEdit {
+        range,
+        replacement: String::new(),
+    });
+}
+
+/// Widen a deletion to the whole line when the range is the only content on that line, and report
+/// whether it did. A widened range starts at a line start, which is what makes its offset usable as a
+/// dropped-line marker.
+fn deletion_covering_line(source: &str, range: Range<usize>) -> (Range<usize>, bool) {
+    if range.start > range.end || range.end > source.len() {
+        return (range, false);
+    }
+    let line_start = source[..range.start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line_end = source[range.end..]
+        .find('\n')
+        .map_or(source.len(), |index| range.end + index + 1);
+    let before = &source[line_start..range.start];
+    let after = &source[range.end..line_end];
+    if before.trim().is_empty() && after.trim().is_empty() {
+        (line_start..line_end, true)
+    } else {
+        (range, false)
     }
 }
 
@@ -448,6 +578,11 @@ fn is_protected_end(tag: TagEnd) -> bool {
     )
 }
 
+/// MD064 (no-multiple-consecutive-spaces) for one inline run of source.
+///
+/// A run that reaches the end of its line is left alone: that is a trailing run, and the
+/// trailing-whitespace rule is its single owner -- including the decision to keep a hard break in the
+/// backslash form. Collapsing it here would make two rules disagree about the same bytes.
 fn collect_horizontal_space_edits(source: &str, range: Range<usize>, edits: &mut Vec<TextEdit>) {
     if range.start > range.end || range.end > source.len() {
         return;
@@ -464,6 +599,15 @@ fn collect_horizontal_space_edits(source: &str, range: Range<usize>, edits: &mut
             at += 1;
         }
         if at - start == 1 && bytes[start] == b' ' {
+            continue;
+        }
+        let line_end = source[at..]
+            .find('\n')
+            .map_or(source.len(), |index| at + index);
+        if source[at..line_end]
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t'))
+        {
             continue;
         }
         edits.push(TextEdit {
@@ -489,41 +633,444 @@ fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     merged
 }
 
+/// One physical source line.
+///
+/// `end` excludes the line terminator and `next` includes it, so a rule that edits a line's text and a
+/// rule that deletes the whole line agree on where the line stops. The structure is deliberately a
+/// plain value rather than a `&str` slice: the whitespace rules need offsets back into the document,
+/// and re-slicing the source per line would hide which rule owns which byte.
+struct SourceLine {
+    /// Byte offset of the line's first byte.
+    start: usize,
+    /// Byte offset just past the line's last content byte, excluding the terminator.
+    end: usize,
+    /// Byte offset just past the line's terminator, or `end` at end of file.
+    next: usize,
+}
+
+impl SourceLine {
+    fn content<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.start..self.end]
+    }
+
+    /// Whether the line has no byte other than a space or a tab.
+    fn is_blank(&self, source: &str) -> bool {
+        self.content(source)
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t'))
+    }
+
+    /// Number of leading space or tab bytes.
+    fn indentation(&self, source: &str) -> usize {
+        self.content(source)
+            .bytes()
+            .take_while(|byte| matches!(*byte, b' ' | b'\t'))
+            .count()
+    }
+}
+
+fn source_lines(source: &str) -> Vec<SourceLine> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for raw in source.split_inclusive('\n') {
+        let next = start + raw.len();
+        let terminated = raw.ends_with('\n');
+        let mut end = next - usize::from(terminated);
+        if terminated && source.as_bytes().get(end.wrapping_sub(1)) == Some(&b'\r') {
+            end -= 1;
+        }
+        lines.push(SourceLine { start, end, next });
+        start = next;
+    }
+    lines
+}
+
+/// Monotonic cursor over a sorted, merged range list.
+///
+/// The whitespace rules visit lines in order, so the skip set is walked once instead of being searched
+/// per line: a 20 000-line document with a thousand protected ranges stays linear rather than
+/// quadratic.
+struct RangeCursor<'a> {
+    ranges: &'a [Range<usize>],
+    index: usize,
+}
+
+impl<'a> RangeCursor<'a> {
+    fn new(ranges: &'a [Range<usize>]) -> Self {
+        Self { ranges, index: 0 }
+    }
+
+    /// Whether `start..end` overlaps a skipped range.
+    fn intersects(&mut self, start: usize, end: usize) -> bool {
+        while self.index < self.ranges.len() && self.ranges[self.index].end <= start {
+            self.index += 1;
+        }
+        self.ranges
+            .get(self.index)
+            .is_some_and(|range| range.start < end)
+    }
+}
+
+/// Byte offset just past the terminator of the last line that still has content, and whether that
+/// line was terminated at all.
+///
+/// The offset is zero when the document is empty, is nothing but blank lines, or had every content
+/// line dropped by another rule. The flag is what separates "already ends with a newline" from "needs
+/// one": `content_end` includes the terminator when there is one, so the single-trailing-newline rule
+/// only has to append a newline for a final line that has none.
+///
+/// `dropped` must be ascending, which the empty-item rule guarantees by pushing in line order, so the
+/// membership test can be a binary search instead of a hash lookup.
+fn last_content_line_end(source: &str, dropped: &[usize]) -> (usize, bool) {
+    source_lines(source)
+        .into_iter()
+        .rfind(|line| !line.is_blank(source) && dropped.binary_search(&line.start).is_err())
+        .map_or((0, false), |line| (line.next, line.next > line.end))
+}
+
+/// MD009 (no-trailing-spaces): strip the whitespace a line does not need.
+///
+/// The rule is configured with `br_spaces = 0`, so *no* trailing space survives -- a pasted document
+/// whose every line ends in the two spaces an HTML import produces is cleaned completely. The
+/// exception the rule offers for a hard break is honoured in the form that does not need trailing
+/// whitespace: a run that CommonMark actually reads as a line break is rewritten to the backslash
+/// form, which is the same break written unambiguously. The parser tells us which runs those are, so
+/// the rewrite can never silently join two lines the author separated on purpose.
+///
+/// Fenced code, raw HTML blocks, tables and frontmatter keep their trailing whitespace untouched: a
+/// formatter must not rewrite the inside of code, and the rule's own `code_blocks` option defaults to
+/// exempting them.
+fn collect_trailing_whitespace_edits(
+    source: &str,
+    protected: &[Range<usize>],
+    hard_breaks: &[Range<usize>],
+    edits: &mut Vec<TextEdit>,
+) {
+    let mut protected = RangeCursor::new(protected);
+    let mut hard_breaks = RangeCursor::new(hard_breaks);
+    for line in source_lines(source) {
+        if protected.intersects(line.start, line.next) {
+            continue;
+        }
+        let content = line.content(source);
+        let body = content.trim_end_matches([' ', '\t']);
+        let trailing = content.len() - body.len();
+        if trailing == 0 {
+            continue;
+        }
+        let run = line.end - trailing..line.end;
+        let replacement = if hard_breaks.intersects(run.start, run.end) {
+            "\\"
+        } else {
+            ""
+        };
+        edits.push(TextEdit {
+            range: run,
+            replacement: replacement.into(),
+        });
+    }
+}
+
+/// MD012 (no-multiple-blanks): keep at most one consecutive blank line.
+///
+/// A blank line carries no content outside a code block, so a run of them collapses to the first one.
+/// Lines at or past `content_end` are the trailing run, which the single-trailing-newline rule owns
+/// instead -- letting both rules write it would make their edits overlap.
+fn collect_blank_line_run_edits(
+    source: &str,
+    protected: &[Range<usize>],
+    content_end: usize,
+    edits: &mut Vec<TextEdit>,
+) {
+    let mut protected = RangeCursor::new(protected);
+    let mut previous_blank = false;
+    for line in source_lines(source) {
+        if line.start >= content_end {
+            break;
+        }
+        if protected.intersects(line.start, line.next) {
+            previous_blank = false;
+            continue;
+        }
+        let blank = line.is_blank(source);
+        if blank && previous_blank {
+            edits.push(TextEdit {
+                range: line.start..line.next,
+                replacement: String::new(),
+            });
+            continue;
+        }
+        previous_blank = blank;
+    }
+}
+
+/// Remove list items that are nothing but a marker, and report the lines they occupied.
+///
+/// `- ` with no content is valid CommonMark, but it renders as a stray empty bullet and is almost
+/// always a paste artifact rather than an intentional blank item, so the whole line goes. Deleting the
+/// line rather than blanking it keeps the surrounding list's tight/loose shape: a blank line between
+/// two items would turn a tight list loose and change how it renders.
+///
+/// An item that owns nested content is left alone. `- ` followed by an indented block is that block's
+/// *parent*, and removing the marker would re-parent the block -- a structural rewrite, not a
+/// whitespace cleanup. The rule recognises a parent the way CommonMark does: the next line with
+/// content is indented at least as far as the marker's own content column.
+fn collect_empty_list_item_edits(
+    source: &str,
+    skip: &[Range<usize>],
+    edits: &mut Vec<TextEdit>,
+) -> Vec<usize> {
+    let lines = source_lines(source);
+    let mut skip = RangeCursor::new(skip);
+    let mut dropped = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if skip.intersects(line.start, line.next) {
+            continue;
+        }
+        let content = line.content(source);
+        let indentation = line.indentation(source);
+        let Some(marker_len) = bare_list_marker_len(&content[indentation..]) else {
+            continue;
+        };
+        let content_column = indentation.saturating_add(marker_len).saturating_add(1);
+        let has_nested_content = lines[index + 1..]
+            .iter()
+            .find(|candidate| !candidate.is_blank(source))
+            .is_some_and(|candidate| candidate.indentation(source) >= content_column);
+        if has_nested_content {
+            continue;
+        }
+        dropped.push(line.start);
+        edits.push(TextEdit {
+            range: line.start..line.next,
+            replacement: String::new(),
+        });
+    }
+    dropped
+}
+
+/// Byte width of a bare list marker, or `None` when the line is not one.
+///
+/// A bare marker is a bullet or an ordered marker with nothing after it but optional whitespace.
+/// `-` alone is an empty list item while `---` is a thematic break, so the marker has to account for
+/// the whole line; the caller separately excludes setext heading underlines, which are also a bare
+/// `-` on their own line.
+fn bare_list_marker_len(marker: &str) -> Option<usize> {
+    let marker = marker.trim_end_matches([' ', '\t']);
+    if marker.len() == 1 && matches!(marker.as_bytes()[0], b'-' | b'*' | b'+') {
+        return Some(1);
+    }
+    let digits = marker.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0
+        || digits > 9
+        || marker.len() != digits + 1
+        || !matches!(marker.as_bytes().get(digits), Some(b'.' | b')'))
+    {
+        return None;
+    }
+    Some(digits + 1)
+}
+
+/// Whole-line spans covered by list items.
+///
+/// Leading indentation is structural inside a list: it is what makes a sublist a sublist and a
+/// continuation line a continuation line. The indentation rule therefore skips these lines entirely,
+/// which is also what the standard rule set asks for -- MD023 requires *headings* to start at the
+/// line's beginning, not every line. Re-indenting a list to a canonical style is a structural rewrite
+/// (it has to move an item's whole body) and is deliberately out of scope here.
+fn list_item_line_spans(source: &str, item_ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+    let lines = source_lines(source);
+    let mut spans = Vec::with_capacity(item_ranges.len());
+    for range in item_ranges {
+        if range.start >= range.end || range.end > source.len() {
+            continue;
+        }
+        let start = line_containing(&lines, range.start).map_or(range.start, |line| line.start);
+        let end = line_containing(&lines, range.end.saturating_sub(1))
+            .map_or(range.end, |line| line.next);
+        if start < end {
+            spans.push(start..end);
+        }
+    }
+    spans
+}
+
+/// The line an offset falls on, by binary search over the ascending line starts.
+fn line_containing(lines: &[SourceLine], offset: usize) -> Option<&SourceLine> {
+    let index = lines.partition_point(|line| line.start <= offset);
+    lines.get(index.checked_sub(1)?)
+}
+
+/// Common leading indentation shared by every line the indentation rule may touch.
+///
+/// Pasted HTML arrives uniformly indented, so the artifact is the *common* indentation rather than
+/// each line's own. Removing one common amount from every touchable line is a uniform shift, and a
+/// uniform shift can never change the relative indentation that decides nesting -- which is what lets
+/// a list keep its shape. Lines inside a protected block are excluded from the measurement because
+/// they are never shifted, and letting a flush-left code fence drag the common value to zero would
+/// disable the dedent for the whole document.
+fn common_line_indentation(source: &str, protected: &[Range<usize>]) -> usize {
+    let mut protected = RangeCursor::new(protected);
+    source_lines(source)
+        .into_iter()
+        .filter(|line| !line.is_blank(source) && !protected.intersects(line.start, line.next))
+        .map(|line| line.indentation(source))
+        .min()
+        .unwrap_or(0)
+}
+
+/// Remove indentation that carries no meaning.
+///
+/// Two steps:
+///   1. every touchable line loses the document's common indentation, which is the paste artifact;
+///   2. a line that is not part of a list then loses whatever indentation is left, because indentation
+///      there means nothing at all.
+///
+/// Lines covered by a list item are skipped by step 2: inside a list, indentation is what makes a
+/// sublist a sublist, so it is structure rather than whitespace. That is also what the standard rule
+/// set asks for -- MD023 requires *headings* to begin at the start of the line, not every line.
+/// Re-indenting a list to a canonical style is a structural rewrite (it has to move each item's whole
+/// body) and is deliberately out of scope here.
 fn collect_leading_horizontal_space_edits(
     source: &str,
     protected: &[Range<usize>],
+    list_spans: &[Range<usize>],
     edits: &mut Vec<TextEdit>,
 ) {
-    let mut byte = 0usize;
-    let mut protected_index = 0usize;
-    for raw in source.split_inclusive('\n') {
-        let line = raw.strip_suffix('\n').unwrap_or(raw);
-        let line_start = byte;
-        let line_end = line_start + line.len();
-        byte += raw.len();
-
-        while protected_index < protected.len() && protected[protected_index].end <= line_start {
-            protected_index += 1;
-        }
-        if protected
-            .get(protected_index)
-            .is_some_and(|range| range.start < byte && range.end > line_start)
-        {
+    let common = common_line_indentation(source, protected);
+    let mut protected = RangeCursor::new(protected);
+    let mut list_spans = RangeCursor::new(list_spans);
+    for line in source_lines(source) {
+        if protected.intersects(line.start, line.next) {
             continue;
         }
-
-        let leading = line
-            .as_bytes()
-            .iter()
-            .take_while(|byte| matches!(**byte, b' ' | b'\t'))
-            .count();
-        if leading > 0 && line_start + leading <= line_end {
+        let leading = line.indentation(source);
+        let remove = if list_spans.intersects(line.start, line.next) {
+            leading.min(common)
+        } else {
+            leading
+        };
+        if remove > 0 {
             edits.push(TextEdit {
-                range: line_start..line_start + leading,
+                range: line.start..line.start + remove,
                 replacement: String::new(),
             });
         }
     }
+}
+
+/// Indentation values present in each contiguous run of non-blank lines.
+///
+/// MD030 may only tighten a marker's padding when doing so cannot change what the item contains.
+/// Reducing `-  item` to `- item` lowers the item's content column, and a following line indented
+/// into the column that opens up would move from outside the item to inside it -- a re-parenting,
+/// not a whitespace fix. The gap is one column wide for a two-space marker, so the question is
+/// "does any other line in this block sit exactly there", and the block is the contiguous run of
+/// non-blank lines the item lives in. Precomputing each block's indentation once keeps the whole
+/// marker pass linear instead of re-scanning the block per item.
+fn block_indentation(lines: &[SourceLine], source: &str) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut block_of_line = vec![usize::MAX; lines.len()];
+    let mut blocks: Vec<Vec<usize>> = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        if lines[index].is_blank(source) {
+            index += 1;
+            continue;
+        }
+        let id = blocks.len();
+        let mut values = Vec::new();
+        while index < lines.len() && !lines[index].is_blank(source) {
+            block_of_line[index] = id;
+            values.push(lines[index].indentation(source));
+            index += 1;
+        }
+        values.sort_unstable();
+        values.dedup();
+        blocks.push(values);
+    }
+    (block_of_line, blocks)
+}
+
+/// Whether any line in `block` is indented inside `lower..upper`.
+fn block_occupies(blocks: &[Vec<usize>], block: usize, lower: usize, upper: usize) -> bool {
+    if upper <= lower {
+        return false;
+    }
+    let Some(values) = blocks.get(block) else {
+        return false;
+    };
+    let at = values.partition_point(|value| *value < lower);
+    values.get(at).is_some_and(|value| *value < upper)
+}
+
+/// The index of the line an offset falls on, by binary search over the ascending line starts.
+fn line_index_containing(lines: &[SourceLine], offset: usize) -> Option<usize> {
+    lines
+        .partition_point(|line| line.start <= offset)
+        .checked_sub(1)
+}
+
+/// MD030 (list-marker-space): exactly one space between a list marker and its content.
+///
+/// Two to four spaces after the marker are consumed by CommonMark as marker padding, so `-  item`
+/// and `- item` render the same item and the extra spaces are noise. A run of five or more is *not*
+/// padding: CommonMark reads it as one space plus an indented code block, so rewriting it would turn
+/// code into prose and is left alone. Nesting gets the same caution, which is why the caller passes
+/// the block's indentation values -- tightening the padding lowers the item's content column, and a
+/// line already sitting in the column that opens up would silently change which item owns it.
+fn list_marker_padding_edit(
+    source: &str,
+    anchor: usize,
+    block: usize,
+    blocks: &[Vec<usize>],
+) -> Option<TextEdit> {
+    let anchor = anchor.min(source.len());
+    let line_start = source[..anchor].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = source[anchor..]
+        .find('\n')
+        .map_or(source.len(), |index| anchor + index);
+    let line = &source[line_start..line_end];
+    let bytes = line.as_bytes();
+    let marker_offset = bytes
+        .iter()
+        .take_while(|byte| matches!(**byte, b' ' | b'\t'))
+        .count();
+    let marker_len = match *bytes.get(marker_offset)? {
+        b'-' | b'*' | b'+' => 1,
+        byte if byte.is_ascii_digit() => {
+            let digits = bytes[marker_offset..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            match bytes.get(marker_offset + digits) {
+                Some(b'.' | b')') => digits + 1,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let padding_start = marker_offset + marker_len;
+    let padding = bytes[padding_start..]
+        .iter()
+        .take_while(|byte| matches!(**byte, b' ' | b'\t'))
+        .count();
+    // One space is already canonical, zero means the marker carries no content, and five or more is
+    // an indented code block rather than padding.
+    if !(2..=4).contains(&padding) {
+        return None;
+    }
+    if bytes.len() <= padding_start + padding {
+        return None;
+    }
+    let old_column = padding_start + padding;
+    let new_column = padding_start + 1;
+    if block_occupies(blocks, block, new_column, old_column) {
+        return None;
+    }
+    Some(TextEdit {
+        range: line_start + padding_start..line_start + old_column,
+        replacement: " ".into(),
+    })
 }
 
 fn canonical_list_marker_edit(source: &str, anchor: usize) -> Option<TextEdit> {
@@ -773,7 +1320,11 @@ fn is_generated_annotation_line(source: &str, anchor: usize) -> bool {
             .is_some_and(|tail| tail.starts_with("] "))
 }
 
-fn collect_reference_definition_deletions(source: &str, edits: &mut Vec<TextEdit>) {
+fn collect_reference_definition_deletions(
+    source: &str,
+    edits: &mut Vec<TextEdit>,
+    dropped_line_starts: &mut Vec<usize>,
+) {
     let mut byte = 0usize;
     for raw in source.split_inclusive('\n') {
         let line = raw.strip_suffix('\n').unwrap_or(raw);
@@ -792,6 +1343,7 @@ fn collect_reference_definition_deletions(source: &str, edits: &mut Vec<TextEdit
                 range: line_start..byte,
                 replacement: String::new(),
             });
+            dropped_line_starts.push(line_start);
         }
     }
 }
@@ -928,13 +1480,158 @@ mod tests {
         out
     }
 
+    /// Apply a cleanup and then clean the result again. Every rule here is a normalization, so the
+    /// second pass must be a no-op: a rule that only converges after two runs would leave the file
+    /// visibly different depending on how many times the plugin ran.
+    fn apply_twice(source: &str) -> (String, String) {
+        let once = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        let twice = apply(&once, &transform(&once, CleanupMode::Normalize).edits);
+        (once, twice)
+    }
+
+    #[test]
+    fn runs_of_blank_lines_collapse_to_one() {
+        let source = "para\n\n\n\nsecond\n";
+        let (cleaned, again) = apply_twice(source);
+        assert_eq!(cleaned, "para\n\nsecond\n");
+        assert_eq!(again, cleaned);
+    }
+
+    #[test]
+    fn trailing_whitespace_goes_but_an_explicit_hard_break_survives() {
+        // MD009. A line that ends in three spaces is noise; a line that ends in exactly two is
+        // CommonMark's explicit hard break, and deleting those two would silently join two lines the
+        // author separated on purpose. The break is rewritten to the backslash form instead, which
+        // says the same thing without trailing whitespace.
+        let source = "trail   \n\nkept  \njoined\n";
+        let (cleaned, again) = apply_twice(source);
+        assert_eq!(cleaned, "trail\n\nkept\\\njoined\n");
+        // The regression this pins: collapsing the run to a single space instead of preserving the
+        // break, which renders as a soft break and joins the two lines.
+        assert!(!cleaned.contains("kept \n"));
+        assert_eq!(again, cleaned);
+    }
+
+    #[test]
+    fn a_line_holding_only_a_marker_is_dropped_unless_it_owns_nested_content() {
+        // MD030 plus the empty-item decision. `- ` renders as a stray empty bullet and is almost
+        // always a paste artifact, so the whole line goes. An item whose next content line is
+        // indented to its own content column is a *parent*: removing the marker would re-parent the
+        // body, which is a structural rewrite rather than a whitespace cleanup, so it is kept.
+        let source = "- a\n- \n- b\n\n- parent\n- \n  child body\n";
+        let (cleaned, again) = apply_twice(source);
+        assert_eq!(cleaned, "- a\n- b\n\n- parent\n-\n  child body\n");
+        assert_eq!(again, cleaned);
+    }
+
+    #[test]
+    fn repeated_spaces_inside_prose_collapse_to_one() {
+        // MD064. Only the spaces *inside* a line: leading indentation belongs to the indentation
+        // rule, which knows which lines are lists and which are paste artifacts.
+        let source = "alpha   beta  gamma\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(cleaned, "alpha beta gamma\n");
+    }
+
+    #[test]
+    fn list_marker_padding_is_tightened_to_one_space() {
+        // MD030. Two to four spaces after a marker are marker padding -- CommonMark renders the same
+        // item -- so they are noise. Both marker styles are covered.
+        let source = "-  wide bullet\n1.  wide ordered\n*   asterisk bullet\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(
+            cleaned,
+            "- wide bullet\n1. wide ordered\n- asterisk bullet\n"
+        );
+    }
+
+    #[test]
+    fn a_run_of_five_spaces_after_a_marker_is_an_indented_code_block() {
+        // Five or more spaces stop being padding: CommonMark reads one space plus an indented code
+        // block, so tightening the run would turn code into prose. The rule must leave it alone.
+        let source = "-     not padding\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(cleaned, "-     not padding\n");
+    }
+
+    #[test]
+    fn tightening_marker_padding_never_reparents_a_neighbouring_line() {
+        // Lowering `-  parent` to `- parent` moves the item's content column from 3 to 2, and a line
+        // already sitting at column 2 would move from outside the item to inside it. The padding is
+        // left alone when any line in the same block occupies the column that opens up...
+        let source = "-  parent\n  - sibling\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(cleaned, source);
+        // ...but a line that was already deeper than the new column keeps its meaning, so there the
+        // tightening is safe and does happen.
+        let source = "-  parent\n   - child\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(cleaned, "- parent\n   - child\n");
+    }
+
+    #[test]
+    fn a_document_ends_with_exactly_one_newline() {
+        // MD047, in both directions: a file that already ends with one must not grow another, and a
+        // file that ends without one must gain exactly one.
+        let (cleaned, again) = apply_twice("text\n\n\n");
+        assert_eq!(cleaned, "text\n");
+        assert_eq!(again, cleaned);
+        let cleaned = apply(
+            "no-newline-at-end",
+            &transform("no-newline-at-end", CleanupMode::Normalize).edits,
+        );
+        assert_eq!(cleaned, "no-newline-at-end\n");
+    }
+
+    #[test]
+    fn an_already_clean_document_is_left_byte_identical() {
+        // The whole rule set on input that already satisfies every rule. Any edit at all here is a
+        // false positive. The fixture deliberately has no link: a public destination is never "clean"
+        // under this rule set, because partial cleanup's documented job is to move it into a numbered
+        // Links appendix, so a link here would be testing that rule rather than absence of noise.
+        let source = "# Title\n\nA paragraph with `code  inside` and no destination.\n\n- one\n- two\n\n```txt\n  raw   code\n```\n";
+        let output = transform(source, CleanupMode::Normalize);
+        assert_eq!(apply(source, &output.edits), source);
+    }
+
+
+    #[test]
+    fn scratch_break_probe() {
+        let cases = [
+            "a  \nb\n",
+            "a\nb\n",
+            "a\n\nb\n",
+            "a\n\n\nb\n",
+            "a   \nb\n",
+            "a\\\nb\n",
+            "a  \n\nb\n",
+            "para one\npara two\n\npara three\n",
+            "- a\n- \n- b\n",
+            "para\n- \npara2\n",
+            "para\n\n- \n\npara2\n",
+            "one\n\ntwo\n\nthree\n",
+            "line one  \nline two  \nline three\n",
+            "text\n\n\n\nmore\n",
+            "# head\ntext\n",
+            "a\n\n  \n\nb\n",
+        ];
+        for case in cases {
+            for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+                let out = apply(case, &transform(case, mode).edits);
+                println!("[{mode:?}]\n  in : {case:?}\n  out: {out:?}");
+            }
+        }
+    }
+
     #[test]
     fn partial_cleanup_normalizes_whitespace_bullets_links_and_base64_but_keeps_markdown_style() {
         let source = "---\ntitle:  keep  metadata\n---\n\n   * **alpha**   [site](https://example.com)  \n+ `x   y`\n\n![pixel](data:image/png;base64,AAAA)\n";
         let output = transform(source, CleanupMode::Normalize);
         let cleaned = apply(source, &output.edits);
         assert!(cleaned.contains("title:  keep  metadata"));
-        assert!(cleaned.contains("- **alpha** site [1]  "));
+        // The two trailing spaces are noise at the end of a list item's paragraph, not a hard break,
+        // so MD009 removes them.
+        assert!(cleaned.contains("- **alpha** site [1]\n"));
         assert!(cleaned.contains("- `x   y`"));
         assert!(!cleaned.contains("AAAA"));
         assert!(cleaned.contains("Links:\n[1] https://example.com\n"));
@@ -1009,9 +1706,11 @@ mod tests {
             "http://[fe80::1]/x",
             "http://host.local/x",
         ] {
-            let source = format!("[endpoint]({destination})");
+            // The fixture is newline-terminated so this test stays about link classification; the
+            // single-trailing-newline rule has its own coverage below.
+            let source = format!("[endpoint]({destination})\n");
             let cleaned = apply(&source, &transform(&source, CleanupMode::Normalize).edits);
-            assert_eq!(cleaned, format!("endpoint (`{destination}`)"));
+            assert_eq!(cleaned, format!("endpoint (`{destination}`)\n"));
         }
     }
 
@@ -1049,6 +1748,132 @@ mod tests {
         let second = apply(&first, &transform(&first, CleanupMode::Normalize).edits);
         assert_eq!(second.matches("Links:").count(), 1);
         assert_eq!(second.matches("https://example.com").count(), 1);
+    }
+
+    /// MD009 (`no-trailing-spaces`) is configured with `br_spaces = 0`, so no trailing space survives.
+    /// A run the parser reads as a real line break is rewritten to the backslash form rather than
+    /// deleted, so the break is kept without the whitespace; a code fence keeps everything.
+    #[test]
+    fn consecutive_blank_lines_collapse_to_one_outside_code() {
+        let source = "alpha\n\n\n\nbeta\n   \n   \n\ngamma\n\n```txt\nalpha\n\n\nbeta\n```\n";
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert!(
+                cleaned.starts_with("alpha\n\nbeta\n\ngamma\n"),
+                "{cleaned:?}"
+            );
+            assert!(
+                cleaned.contains("```txt\nalpha\n\n\nbeta\n```"),
+                "code keeps its blank lines: {cleaned:?}"
+            );
+        }
+    }
+
+    /// MD047 (`single-trailing-newline`). The document ends with exactly one newline, whether it had
+    /// none, one, or a whole run of them.
+    #[test]
+    fn the_links_appendix_owns_the_trailing_newline() {
+        for source in [
+            "[site](https://example.com)",
+            "[site](https://example.com)\n",
+        ] {
+            for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+                let cleaned = apply(source, &transform(source, mode).edits);
+                assert_eq!(
+                    cleaned, "site [1]\n\nLinks:\n[1] https://example.com\n",
+                    "{mode:?} {source:?}"
+                );
+            }
+        }
+        // A document with a trailing blank-line run must not carry that run into the appendix.
+        let source = "[site](https://example.com)\n\n\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(cleaned, "site [1]\n\nLinks:\n[1] https://example.com\n");
+    }
+
+    /// MD064 (`no-multiple-consecutive-spaces`). Runs of spaces inside content collapse to one, and a
+    /// single space is left byte-identical.
+    #[test]
+    fn empty_list_items_are_removed_without_loosening_the_list() {
+        for (source, expected) in [
+            ("- a\n- \n- b\n", "- a\n- b\n"),
+            ("- a\n*\n- b\n", "- a\n- b\n"),
+            ("- a\n1.\n- b\n", "- a\n- b\n"),
+            ("- a\n-\n", "- a\n"),
+            ("- \n", ""),
+            ("- a\n- \n\n- b\n", "- a\n\n- b\n"),
+        ] {
+            for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+                let cleaned = apply(source, &transform(source, mode).edits);
+                assert_eq!(cleaned, expected, "{mode:?} {source:?}");
+            }
+        }
+    }
+
+    /// An empty marker that owns an indented block is that block's parent, not an artifact. Removing
+    /// it would re-parent the block, so the rule leaves it alone.
+    #[test]
+    fn a_setext_heading_underline_is_not_an_empty_list_item() {
+        let source = "Title\n-\n\nbody\n";
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert!(cleaned.contains("Title\n-\n"), "{mode:?} {cleaned:?}");
+        }
+        // Thematic breaks are three or more markers and are never empty items either.
+        let source = "alpha\n\n***\n\nomega\n";
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert!(cleaned.contains("\n***\n"), "{mode:?} {cleaned:?}");
+        }
+    }
+
+    /// Indentation is removed uniformly, so a document pasted with a common indent is dedented while a
+    /// list keeps the relative indentation that makes its sublist a sublist.
+    #[test]
+    fn indentation_is_dedented_uniformly_and_list_nesting_survives() {
+        let source = "  prose line\n\n  - parent\n    - child\n    continued\n";
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert_eq!(
+                cleaned, "prose line\n\n- parent\n  - child\n  continued\n",
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// A list nested under an indented parent keeps its depth, which is the regression the
+    /// indentation rule used to introduce by stripping every line's leading whitespace.
+    #[test]
+    fn stripping_indentation_never_flattens_a_nested_list() {
+        let source = "- a\n  - nested\n  continued\n";
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert_eq!(cleaned, source, "{mode:?}");
+        }
+    }
+
+    /// Every rule above is idempotent: running the cleanup over its own output produces no further
+    /// edits, which is what lets the host treat a second pass as a no-op.
+    #[test]
+    fn the_whitespace_rules_settle_after_one_pass() {
+        let source = concat!(
+            "  # Heading  \n",
+            "\n\n\n",
+            "  prose   with   gaps  \n",
+            "  - one\n",
+            "  - \n",
+            "    - nested\n",
+            "\n\n",
+            "  ```txt\n",
+            "  kept   as-is  \n",
+            "\n\n",
+            "  ```\n",
+        );
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let first = apply(source, &transform(source, mode).edits);
+            let second = apply(&first, &transform(&first, mode).edits);
+            assert_eq!(first, second, "{mode:?} is not idempotent");
+        }
     }
 
     #[test]

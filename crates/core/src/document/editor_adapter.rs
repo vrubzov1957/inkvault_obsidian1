@@ -61,6 +61,27 @@ impl EditorAdapter {
         }
     }
 
+    /// Replace the whole buffer from an external reload, **advancing** the revision instead of
+    /// minting a fresh one.
+    ///
+    /// `Revision` is the identity a document's content is addressed by. Every revision-addressed
+    /// cache (`EditorViewState::source_snapshot`, `projection_for_language`, `document_stats_label`),
+    /// the find-in-file paint gate, the spellcheck gate and the revision-bound speech plans
+    /// (ADR-0035) all treat `(document_id, revision)` as naming one immutable content. Rebuilding
+    /// the adapter with [`Self::new`] would reset the counter to `Revision(0)`, so two *different*
+    /// contents would share one identity: a cache filled before the reload would answer for the
+    /// content after it, and a plan or match set computed against the old text would still look
+    /// current. A reload therefore advances the revision exactly like an edit does, and the undo
+    /// history is discarded because it describes a buffer that no longer exists.
+    pub fn reload_source(&mut self, text: &str) {
+        self.rope = Rope::from(text);
+        self.cursor = Cursor::origin(false);
+        self.undo.clear();
+        self.redo.clear();
+        self.composition_undo = None;
+        self.revision.0 = self.revision.0.wrapping_add(1);
+    }
+
     #[must_use]
     pub fn revision(&self) -> Revision {
         self.revision
@@ -1044,6 +1065,39 @@ mod batch_edit_tests {
         assert!(editor.undo());
         assert_eq!(editor.source(), "* alpha  beta\n+ gamma\n");
         assert_eq!(editor.cursor_offset(), SourceOffset(7));
+    }
+
+    #[test]
+    fn reload_source_advances_the_revision_and_drops_history() {
+        let mut editor = EditorAdapter::new("hello");
+        editor.set_cursor(SourceOffset(5), false).unwrap();
+        let before = editor.revision();
+
+        editor.reload_source("hello world\nsecond line");
+
+        // The revision must move: `(document_id, revision)` is the identity every
+        // revision-addressed cache keys on, and a reload that reused the old revision would let a
+        // pre-reload snapshot answer for the post-reload content.
+        assert_ne!(editor.revision(), before);
+        assert_eq!(editor.source(), "hello world\nsecond line");
+        // The undo stack described the buffer that no longer exists.
+        assert!(!editor.undo());
+        assert_eq!(editor.source(), "hello world\nsecond line");
+        assert_eq!(editor.cursor_offset(), SourceOffset(0));
+    }
+
+    #[test]
+    fn consecutive_reloads_keep_the_revision_monotonic() {
+        let mut editor = EditorAdapter::new("one");
+        let start = editor.revision();
+        editor.reload_source("two");
+        let first = editor.revision();
+        editor.reload_source("three");
+        let second = editor.revision();
+
+        assert_eq!(first.0, start.0.wrapping_add(1));
+        assert_eq!(second.0, start.0.wrapping_add(2));
+        assert_eq!(editor.source(), "three");
     }
 
     #[test]

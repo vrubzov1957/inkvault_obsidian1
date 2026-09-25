@@ -4763,3 +4763,90 @@ a quantity nobody owns is never recomputed.
 - The read-aloud plugin's `dist/read-aloud.wasm` is a gitignored build output. A plugin source change
   needs `just --justfile plugins/read-aloud/Justfile build` on the machine that runs the app;
   `just check` does not build plugins.
+
+## 35.28. Iteration 48 in-note Find & Replace, virtualized sidebar search, editor-scoped zoom, reload identity and the published Markdown rule set amendment
+
+ADR-0041 closes seven field reports. Three of them are the defect class this handbook has already
+recorded twice — a quantity two consumers need, computed twice — and one is its cache-identity
+sibling: a key that does not change when the thing it describes does.
+
+- The Find surface owns two fields, not one. `FindState` carries `FindField { Query, Replace }` and a
+  per-field caret, and **every** platform text-input callback on the window asks
+  `find_accepts_platform_input()` before it resolves a target. Paste into the Find field is therefore
+  one case of one rule, not a special case: routing only `⌘V` would have left IME composition, marked
+  text and `replace_text_in_range` still editing the document behind a visually focused field.
+- A stale platform range is **clamped, never trusted**. `replace_in_focused` floors both ends of the
+  incoming range onto character boundaries, because the platform computes that range against a field
+  that may have changed since.
+- The sidebar result list is virtualized over a prepared page. `SearchState::rows` is an
+  `Arc<[SearchResultRow]>` snapshot rebuilt only when `rows_key()` changes — the navigation epoch, the
+  result epoch, the display-name epoch and the load window — and the render closure resolves one row
+  through `rows.get(index)`. Row content MUST NOT be recomputed per frame: `snippet_highlights`
+  compiles one regex per matched term, so a per-frame call is a per-frame thousand-regex cost on a
+  large result set, and that cost is what the report measured as sidebar *and* editor lag.
+- Prepared rows cache resolved display names, and that is a deliberate trade with a stated
+  invalidation. Resolving a name scans the external-workspace entry list, so `SearchState` carries a
+  `display_epoch` bumped from `mark_session_dirty` and `refresh_external_quick_open_items` — the two
+  places every external-catalog mutation passes through. A new place that changes a display name MUST
+  bump it, or an open search panel will keep showing the old title.
+- The load window is one page (`SEARCH_RESULTS_PAGE`) and **the selection is bounded by the full result
+  count, not by the loaded prefix**. `reveal_search_results_page_when_visible` widens the window from
+  the render path when the last loaded row is already on screen, and `move_global_search_selection`
+  widens it to cover the row the arrow keys land on. Bounding selection by the loaded prefix would make
+  ↓ stop dead at the 50th hit.
+- The reveal runs from render, *before* the element tree is built, on purpose: the list is scrolled by
+  the wheel, the scrollbar and the keyboard alike, and only the render path sees all three. Mutating
+  before the tree is built also keeps the newly revealed rows in the same frame, because the draw phase
+  refuses a `cx.notify()` — a scroll callback would have cost one frame per page.
+- GPUI dispatches key **bindings before** `on_key_down`, so a decision about which surface a shortcut
+  belongs to has to live in the action handler. `zoom_shortcut_targets_editor()` is that decision for
+  `⌘=` / `⌘-` / `⌘0`; a `key_context` scope would be a second, weaker copy of the same rule.
+- A reload is an identity change. `EditorAdapter::reload_source` **advances** the revision exactly like
+  an edit does. Rebuilding the adapter at `Revision(0)` made the document claim the revision a
+  pre-reload cache was built for, so `source_snapshot`, `projection_for_language` and
+  `document_stats_label` answered with the old content — the reported "only updates after refocusing".
+  No reload path may reuse a revision for different content.
+- An item count one frame ahead of the projection is a transient; a panic inside prepaint is not. The
+  editor list's row closure resolves through `get(index)` and degrades to an empty row. Any future
+  virtual list whose count is synced from one source and read from another MUST do the same.
+- Window activation re-routes through the same observation path as a file-change event. A change can be
+  missed entirely — the process was suspended, the platform coalesced a write into a rename, the
+  channel was full — and one fingerprint comparison per focus closes that gap without inventing a
+  second reload policy.
+- The Markdown-cleanup whitespace rules follow the published lint set, one rule each: MD009
+  (`br_spaces = 0`, with a real hard break rewritten to the **backslash** form rather than deleted),
+  MD012, MD030, MD047, MD064 and MD004. The plugin README carries the table; a new whitespace
+  behaviour MUST name the rule it implements, or say why no published rule covers it.
+- The indentation rule is a **uniform dedent**, not a per-line strip. The artifact in pasted HTML is
+  the document's common indentation, so that amount is removed from every touchable line — a uniform
+  shift cannot change the relative indentation that decides nesting. A line inside a list keeps its own
+  indentation, because there indentation *is* the structure. The previous per-line strip flattened
+  `- a` + `  - nested` into two siblings, which is a rendering change, not a cleanup. MD023 asks
+  *headings* to begin at the start of the line; it is not a rule about every line.
+- An empty list item is removed **unless it owns nested content**. `- ` renders as a stray empty
+  bullet, so the whole line goes; deleting the line rather than blanking it keeps the list's
+  tight/loose shape, because a blank line between two items turns a tight list loose. An item whose
+  next content line is indented to its own content column is that content's *parent*, and removing the
+  marker would re-parent it. A bare `-` under a paragraph is a setext heading underline and is excluded
+  through the parser's heading ranges — a line-based rule cannot tell the two apart on its own.
+- One owner per trailing run. The trailing-whitespace rule owns the end of a line, including the
+  hard-break decision; the single-trailing-newline rule owns the end of the file; the
+  consecutive-space rule skips a run that reaches the end of its line. Two rules deciding the same
+  bytes is exactly how the two-space hard break came to be preserved in one code path and collapsed in
+  another, and it is the defect class ADR-0039 named for pixels.
+- The tail of the document is written by exactly one rule, and the anchor for it MUST account for lines
+  another rule deletes whole. A removed base64 embed that sat alone on its line takes the line with it
+  and records its offset; otherwise the anchor lands on a line that is about to vanish and the Links
+  appendix grows an orphan blank line in front of it.
+- MD030 is applied only when tightening cannot re-parent a neighbouring line, and is deliberately *not*
+  extended to multi-line items; MD010 is deliberately not applied inside a code fence. Both would
+  require re-indenting or rewriting a body — a structural rewrite, not a whitespace cleanup.
+- A chooser that runs *before* a transform must name its own target. The plugin command picker shows
+  the active document's full file name, resolved from the document rather than from `tab_label`, which
+  shows the note stem the way Obsidian's tab chrome does. It is bounded in both dimensions: the command
+  list is always a scroll viewport with its own bound, and the card is bounded relative to the window.
+  A command-count threshold cannot see the reported case — the second card of a *two*-command plugin —
+  and a fixed height alone still overflows on a window smaller than it.
+- The plugin `dist/` trees are gitignored build outputs. An engine change needs
+  `just --justfile plugins/markdown-cleanup/Justfile build` on the machine that runs the app; `just
+  check` does not build plugins.
