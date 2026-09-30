@@ -4850,3 +4850,129 @@ sibling: a key that does not change when the thing it describes does.
 - The plugin `dist/` trees are gitignored build outputs. An engine change needs
   `just --justfile plugins/markdown-cleanup/Justfile build` on the machine that runs the app; `just
   check` does not build plugins.
+
+## 35.29. Iteration 49 find-bar viewport ownership, git-shaped cleanup diff, separator command, launchable links, search progress and preview amendment
+
+ADR-0042 closes eleven field reports. Three of them are the same defect class this handbook has
+already recorded: **a surface reacting to its data as though the reader had asked for it**. Two more
+are its layout sibling — a quantity two consumers need, computed twice, then read at one index.
+
+- **A re-application caused by the data a surface displays must not move the reader.** Only a request
+  from the reader may. `FindState::navigate_on_result` is set by exactly the three paths that mean
+  "take me to a hit" — the query edit, the option change and the replacement — and consumed once by
+  `apply_find_result` through `std::mem::take`. A result that arrived because the *document* changed
+  under an open bar refreshes the match set in place and never scrolls. Any future surface that
+  re-runs a query on a data revision MUST separate "the answer changed" from "the reader asked to go
+  somewhere".
+- **A side-by-side comparison is one aligned sequence, not two vectors read at one index.**
+  `TransformPreviewDiff::rows` is an `Arc<[TransformPreviewRow]>`, and a row is one *change*: a
+  deleted line carries `before: Some` and `after: None`, an inserted line the reverse, and the gap is
+  drawn rather than the next line. Pairing by raw index made every later row drift by one as soon as
+  an edit changed the line count. The alignment is a bounded hunk-local LCS
+  (`PREVIEW_ALIGNMENT_CELL_LIMIT`); above the budget the middle is paired positionally, because an
+  O(n·m) table over a document-wide hunk costs more than the transform it is previewing.
+- **A scroll viewport inside a flex column needs an explicit shrink allowance.** `min-height: auto`
+  refuses to shrink below content, so the viewport is pushed out of its card and the card's
+  `overflow_hidden` clips the last item instead of the viewport scrolling. The chooser's command list
+  is `.flex_initial().min_h(0).max_h(…)` + `.overflow_y_scroll()`. A command-count threshold cannot
+  see the reported case — the second card of a *two*-command plugin — and a fixed height alone still
+  overflows on a window smaller than it. A bound on each is what works.
+- **The separator command is a core editor operation, and it is idempotent by shape.** A thematic
+  break is written on its own paragraph with a blank line above and below, because that is the only
+  shape CommonMark reads as a break in every context: `---` directly under a paragraph is a setext
+  heading underline, and directly under a table row it is a delimiter row. A non-empty selection is
+  replaced by the break. The command is a **no-op when the caret's line already holds a break** —
+  `is_thematic_break_line` implements the CommonMark rule (three or more `-`, `*` or `_`, all the
+  same, spaces allowed between), not a prefix test — so the gesture cannot stack two rules. The caret
+  ends on the break line and the whole thing is one undoable transaction.
+- **The insertion point is before the caret line's own newline, and the suffix must account for it.**
+  Writing `"\n\n"` after the break opens a *second* blank line below the rule and makes the insertion
+  asymmetric with the single blank line above it. The suffix is `""` when the source already has a
+  blank line below and `"\n"` otherwise. This was caught by the unit tests written with the command,
+  which is why the command has unit tests at all.
+- **A link is marked by an underline as well as by colour.** Colour alone is not a signal every reader
+  can see, and on a light-on-light theme it is the only cue. The underline carries the *link* colour
+  so the two cues agree, and it is the plain underline the misspelling overlay later replaces with its
+  red wave, so a misspelled link still reads as a misspelling.
+- **A destination is split by scheme, positively.** `internal_link_at` keeps its vault meaning;
+  `external_link_at` is its complement; `is_external_target` is a positive list (`http://`,
+  `https://`, `mailto:`) so `javascript:`, `data:` and `file:` can never reach a launcher. An external
+  destination goes to `App::open_url`, GPUI's own platform hook — macOS `NSWorkspace openURL:`,
+  Windows `open_target`, Linux `open_uri` — so nothing passes through a shell and the workspace needs
+  **no second `unsafe_code` exception**; the only one stays where ADR-0038 put it. Adding a scheme is
+  the only way a new destination becomes launchable; a default-allow rule would be a vulnerability.
+- **A long-running query must say that it is running.** `SearchState::search_in_flight` is set when a
+  content query is dispatched and cleared by `apply_search_result` in every terminal arm under its own
+  generation guard. Frame demand is explicit in `tick`, and that cannot spin forever because the only
+  thing that clears the flag is a terminal worker result. `loading_spinner_glyph()` is the workspace's
+  single spinner implementation; a second copy is a second animation that drifts.
+- **An excerpt must contain the thing it is an excerpt of.** `trailing_ellipsis_to_width` keeps the
+  **head** of a string, so a mid-snippet match is pushed off the right edge and the row shows text
+  that does not contain the query. `excerpt_around_ranges_to_width` centres the match through
+  `match_centred_char_window` and *then* clips through the head-anchored helper, so the match cannot be
+  lost even when the character budget over-estimates. A file name keeps the head-anchored clip, which
+  is right for a name; a snippet does not.
+- **A hover card that needs file content reads it off the main thread, under a generation.** The index
+  does not keep note bodies, so the preview is read with `cx.background_spawn` while the hover delay
+  elapses. `file_tooltip_pending_preview` holds a read that lands before the card opens, and
+  `begin_file_tooltip` takes it only when the generation matches — so a fast disk cannot lose the
+  preview and a stale read cannot overwrite a newer card. A future reader who moves that read onto the
+  render path reintroduces a per-frame file read on hover.
+- **The preview window is bounded in two dimensions at once**: at most `SEARCH_PREVIEW_CONTEXT_CHARS`
+  (200) characters *and* at most `SEARCH_PREVIEW_CONTEXT_LINES` (5) newlines on each side, with line
+  structure preserved and the match ranges reported for highlighting. A character-only bound lets a
+  dense table fill the card; a line-only bound lets one long line fill it.
+- **One word segmenter.** `word_range_utf16` delegates to the existing `rename_word_range` and
+  converts the answer back into the field's UTF-16 offsets, so the sidebar search, the Find fields and
+  the rename field share one notion of what a word is. A second segmenter is a second answer to the
+  same question.
+- **The resize handle is neutral chrome, and the cursor is the signal.** `SCROLLBAR_THUMB` already
+  exists and is already tuned to be visible against the sidebar background in both themes. A saturated
+  accent flashing on every pass across the seam reads as an event rather than as something the pointer
+  is about to grab. The `ResizeLeftRight` cursor affordance is unchanged.
+- **The zoom chords have exactly one target and no fallback.** `set_ui_zoom` is deleted, not merely
+  unused: `on_zoom_in` / `on_zoom_out` / `on_zoom_reset` consult `zoom_shortcut_targets_editor()` and
+  resize the note text, and there is nothing else they can do. A predicate plus a fallback is how the
+  chord went on rescaling the shell in focus mode — the sidebar was hidden, its search field was still
+  focused from behind it, and the predicate therefore said "not the editor". `toggle_editor_focus_mode`
+  now clears `search.input_focused`, because a hidden field must not keep owning the keyboard. The rem
+  scale stays reachable from Settings ▸ Appearance ▸ Interface zoom, where the change is explicit.
+- **A pending scroll is queued, not started, and the queue is drained by the pump.** The caller is the
+  editor's render, and a render phase must not spawn a task that will invalidate the view it is
+  building — `WindowInvalidator` refuses `cx.notify()` during a draw. `request_animated_editor_scroll`
+  stores the target, `tick` calls `start_pending_editor_scroll_tween`. The one exception is a list just
+  rebuilt for a different document or revision: there is no "from" position that belongs to this note,
+  and tweening out of the previous note's line reads as a scroll of the wrong document. That decision
+  is `list_was_current`, computed **before** `sync_editor_list` resets the list. Any manual scroll
+  gesture cancels the tween, and so does a newer jump.
+- **A new note starts in the body, with the caret placed explicitly.** `AppEvent::ItemCreated` calls
+  `focus_editor_body_start()`; the header rename editor is not opened, because the name was already
+  chosen by the vault and validated on disk. The caret is placed rather than inherited, because a note
+  restored from a tab keeps that tab's saved caret. `F2` and a header click still rename, and managed
+  unsourced mirrors are left alone: their opaque UUID filename is hidden, their visible title comes
+  from content, and their body may open on generated text.
+- **A virtual list whose count is spliced from one source and whose rows are read from another MUST
+  degrade on a stale index.** The two Git lists now resolve through `get` and draw an empty row of the
+  right height. A commit replaces `git.changes` and `history_entries` from the worker result, so for
+  exactly one frame the count and the snapshot disagree — and a raw index there is a panic inside
+  paint. This is the same rule the editor, the sidebar search and the transform preview already
+  follow; the Git lists were the last two that did not.
+- **A test that shares a scratch directory with a parallel test is a flaky test.** `temp_repo()`
+  included only a nanosecond clock reading, and macOS's `SystemTime::now` granularity is coarser than
+  that, so back-to-back calls returned the same instant and two tests raced on `.git/index.lock` about
+  one run in three. A process-wide `AtomicU64` sequence makes the name unique even when the clock
+  repeats.
+- **The editing chords resolve through one ordered dispatch, and every text surface is in it.**
+  `on_select_all` and the clipboard handlers go rename field → vault switcher → sidebar search →
+  in-note Find → editor. `FindState` grows the selection model that makes this possible
+  (`query_anchor` / `replace_anchor`, `focused_selection`, `focused_selection_text`,
+  `set_focused_selection`, `select_all_focused`), and every mutation collapses the selection onto the
+  new caret. A caret alone cannot express `Cmd+A`, a copy or a double-click word selection, and the
+  platform asks for the selected range on every input callback.
+- **Guards describe the code that exists.** Six guards from earlier iterations were re-pointed rather
+  than deleted: three named the retired `before_lines`/`after_lines` pair, one named
+  `open_internal_link_at`, one named `focus_active_editor_start_after_rename`, and the zoom guard was
+  strengthened to assert the *absence* of the fallback it was written to prevent. A guard that fails
+  because an identifier was deliberately renamed is not evidence of a regression, and a guard that is
+  deleted to make the run green is worse than one that never existed.
+

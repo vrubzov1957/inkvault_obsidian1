@@ -36,6 +36,7 @@ actions!(
         ToggleHeading1,
         ToggleHeading2,
         ToggleHeading3,
+        InsertSeparator,
         ToggleReadAloud,
         ReadAloudPrevious,
         ReadAloudNext,

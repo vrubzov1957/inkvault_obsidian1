@@ -1,6 +1,6 @@
 use crate::commands::{
-    FindInFile, OpenLink, OpenSettings, OpenVaultManager, ToggleEditorFocus, ZoomIn, ZoomOut,
-    ZoomReset,
+    FindInFile, InsertSeparator, OpenLink, OpenSettings, OpenVaultManager, ToggleEditorFocus,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui::{App, Menu, MenuItem, SystemMenuType};
 
@@ -22,6 +22,10 @@ pub fn install(cx: &mut App) {
             items: vec![
                 MenuItem::action("Find in Note", FindInFile),
                 MenuItem::action("Open Link", OpenLink),
+                MenuItem::separator(),
+                // The chord alone would be undiscoverable: `Cmd+Alt+H` is not guessable and the
+                // command has no toolbar button, so the menu is where a writer finds it.
+                MenuItem::action("Insert Separator", InsertSeparator),
             ],
         },
         Menu {

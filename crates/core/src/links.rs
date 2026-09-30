@@ -23,7 +23,8 @@ pub struct InternalLink {
 ///
 /// This intentionally recognizes only the MVP link forms rendered by the display map. External
 /// schemes and same-note `#fragment` links are excluded because navigation here is vault-file
-/// navigation rather than browser launching or heading scrolling.
+/// navigation rather than browser launching or heading scrolling. [`external_link_at`] is the
+/// complement for the browser case.
 #[must_use]
 pub fn internal_link_at(source: &str, offset: SourceOffset) -> Option<InternalLink> {
     if let Some(link) = scan_wikilinks(source)
@@ -36,6 +37,30 @@ pub fn internal_link_at(source: &str, offset: SourceOffset) -> Option<InternalLi
         });
     }
 
+    let (target, source_range) = markdown_destination_at(source, offset)?;
+    is_internal_target(&target).then_some(InternalLink {
+        source_range,
+        target,
+    })
+}
+
+/// Return an absolute URL in a Markdown link containing `offset`, if there is one.
+///
+/// The complement of [`internal_link_at`]: same link forms, but only the destinations that name a
+/// scheme the operating system's link handler can open. A vault path is not a URL, and a
+/// `#fragment` addresses a heading in this note, so neither is returned here.
+#[must_use]
+pub fn external_link_at(source: &str, offset: SourceOffset) -> Option<String> {
+    let (target, _) = markdown_destination_at(source, offset)?;
+    is_external_target(&target).then_some(target)
+}
+
+/// The `[text](destination)` link containing `offset`, as its normalized destination and the byte
+/// range of the whole syntax.
+fn markdown_destination_at(
+    source: &str,
+    offset: SourceOffset,
+) -> Option<(String, Range<SourceOffset>)> {
     static MARKDOWN_LINK: OnceLock<Regex> = OnceLock::new();
     let re = MARKDOWN_LINK.get_or_init(|| {
         Regex::new(r"(?m)(^|[^!])\[([^\]\n]*)\]\(([^)\n]+)\)").expect("markdown link regex")
@@ -50,10 +75,7 @@ pub fn internal_link_at(source: &str, offset: SourceOffset) -> Option<InternalLi
         }
         let raw_target = capture.get(3)?.as_str().trim();
         let target = normalize_markdown_destination(raw_target)?;
-        is_internal_target(&target).then_some(InternalLink {
-            source_range: SourceOffset(syntax_start)..SourceOffset(syntax_end),
-            target,
-        })
+        Some((target, SourceOffset(syntax_start)..SourceOffset(syntax_end)))
     })
 }
 
@@ -80,6 +102,16 @@ fn is_internal_target(target: &str) -> bool {
         && !lower.starts_with("obsidian:")
         && !lower.starts_with("data:")
         && !lower.starts_with("javascript:")
+}
+
+/// Whether a destination names a scheme the system link handler may be asked to open.
+///
+/// Deliberately a positive list, not "anything that is not internal". Handing an arbitrary string
+/// to a launcher is how a `javascript:`, `data:` or `file:` destination becomes an execution or
+/// disclosure primitive; a scheme this function does not name is simply not opened.
+fn is_external_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
 }
 
 #[must_use]

@@ -319,7 +319,7 @@ check "unused set_editor_cursor helper removed" not_grep 'fn set_editor_cursor' 
 check "known rename reconcile preserves file identity" grep_q 'full_reconcile_after_rename' crates/core/src/vault/reconcile.rs
 check "note rename identity regression test exists" grep_q 'app_initiated_note_rename_preserves_file_identity_and_emits_rename_delta' crates/core/tests/vault_integration.rs
 check "folder rename descendant identity regression test exists" grep_q 'app_initiated_folder_rename_preserves_descendant_identities' crates/core/tests/vault_integration.rs
-check "search click preserves pending jump" grep_q 'this\.search\.pending_jump = Some\(pending\.clone\(\)\)' crates/app/src/ui/window.rs
+check "search click preserves pending jump" bash -c 'gq -q "pub struct PendingSearchJump" crates/app/src/models/search_state.rs && gq -q "self.search.pending_jump = Some(PendingSearchJump {" crates/app/src/ui/window.rs && gq -A4 "self.search.pending_jump = Some(PendingSearchJump {" crates/app/src/ui/window.rs | grep -q "range_hint: hit.match_range"'
 check "keyboard global-search activation preserves current match metadata" grep_q 'pending_jump = file_id\.map' crates/app/src/ui/window.rs
 check "search jump defers scrolling until list sync" grep_q 'pending_scroll_line' crates/app/src/models/editor_view_state.rs crates/app/src/ui/window.rs
 check "search jump chooses earliest current-source occurrence" grep_q 'locate_current_match_prefers_earliest_current_occurrence_across_terms' crates/search-index/tests/query_builder.rs
@@ -479,7 +479,7 @@ check "file tree uses a virtualized GPUI ListState" bash -c 'gq -q "tree_list: L
 check "tree and editor custom scroll thumbs use conditional logical metrics" bash -c 'gq -q "ScrollbarKind::Tree" crates/app/src/ui/window.rs && gq -q "ScrollbarKind::Editor" crates/app/src/ui/window.rs && gq -q "if visible_units >= total_units" crates/app/src/ui/window.rs && gq -q "if stable_visible_units >= total_units" crates/app/src/ui/window.rs'
 check "editor scrollbar uses stable whole-document source units independent from minimap" bash -c 'gq -q "editor_scrollbar_units" crates/app/src/ui/window.rs && gq -q "source_line_count" crates/app/src/ui/window.rs && gq -q "scrollbar_progress_from_units" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_started" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_ended" crates/app/src/ui/window.rs'
 check "tree projection is cached across editor scroll renders" bash -c 'gq -q "struct TreeProjectionCache" crates/app/src/ui/window.rs && gq -q "tree_projection_cache" crates/app/src/ui/window.rs'
-check "plugin transform comparison uses one paired virtualized preview list" bash -c 'gq -q "transform_diff_list: ListState" crates/app/src/ui/window.rs && gq -q "let diff = list(" crates/app/src/ui/window.rs && gq -q "before_lines.get(index)" crates/app/src/ui/window.rs && gq -q "after_lines.get(index)" crates/app/src/ui/window.rs && ! gq -q "transform_before_list: ListState" crates/app/src/ui/window.rs'
+check "plugin transform comparison uses one paired virtualized preview list" bash -c 'gq -q "transform_diff_list: ListState" crates/app/src/ui/window.rs && gq -q "let diff = list(" crates/app/src/ui/window.rs && gq -q "let row = rows.get(index);" crates/app/src/ui/window.rs && gq -q "row.and_then(|row| row.before.as_ref())" crates/app/src/ui/window.rs && gq -q "row.and_then(|row| row.after.as_ref())" crates/app/src/ui/window.rs && ! gq -q "transform_before_list: ListState" crates/app/src/ui/window.rs'
 check "minimap code rows preserve code surface background" bash -c 'gq -q "MinimapRowBackground::Code" crates/app/src/minimap/worker.rs && gq -q "code_background" crates/app/src/minimap/rasterizer.rs && gq -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
 check "minimap wheel uses accelerated editor ListState scrolling" bash -c 'gq -q "MINIMAP_WHEEL_SCROLL_MULTIPLIER" crates/app/src/ui/window.rs && gq -q "scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs && gq -q "self.editor_list.scroll_by" crates/app/src/ui/window.rs'
 check "workspace focus mode has an ADR and a transient block target" bash -c 'test -f docs/adr/0007-transient-workspace-block-focus-mode.md && gq -q "WorkspaceBlockTarget::Editor" crates/app/src/ui/window.rs && gq -q "FOCUS_EXPAND" crates/app/src/ui/icons.rs'
@@ -547,7 +547,7 @@ check "file find exposes case word regex next previous and close controls" bash 
 check "Cmd Ctrl F is bound to in-file find" bash -c 'gq -q "KeyBinding::new(\"cmd-f\", FindInFile" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-f\", FindInFile" crates/app/src/keymap.rs'
 check "list soft-wrap uses a source-derived hanging content anchor" bash -c 'gq -q "list_content_start" crates/core/src/display_map/model.rs && gq -q "hanging_prefix_byte" crates/app/src/ui/editor_block.rs && gq -q "body_text" crates/app/src/ui/window.rs'
 check "task checkbox click stays one editor transaction" bash -c 'gq -q "toggle_task_checkbox_at" crates/core/src/document/editor_adapter.rs && grep -q -e "task toggle is one undoable editor transaction" -e "task_checkbox_toggle" crates/core/tests/editor_properties.rs || gq -q "task_checkbox" crates/core/tests/editor_properties.rs'
-check "internal link detection and navigation are keyboard and pointer accessible" bash -c 'gq -q "internal_link_at" crates/core/src/links.rs && gq -q "KeyBinding::new(\"cmd-enter\", OpenLink" crates/app/src/keymap.rs && gq -q "open_internal_link_at" crates/app/src/ui/window.rs'
+check "internal link detection and navigation are keyboard and pointer accessible" bash -c 'gq -q "internal_link_at" crates/core/src/links.rs && gq -q "KeyBinding::new(\"cmd-enter\", OpenLink" crates/app/src/keymap.rs && gq -q "fn open_link_at" crates/app/src/ui/window.rs && gq -q "LinkDestination::Vault" crates/app/src/ui/window.rs'
 check "minimap preserves projected whitespace texture without a paint-segment cap" bash -c 'gq -q "minimap_uses_rendered_projection_not_raw_markdown_classification" crates/app/src/minimap/worker.rs && ! gq -q "MAX_SEGMENTS_PER_ROW" crates/app/src/minimap/worker.rs && gq -q "whitespace_gaps_remain_background_pixels" crates/app/src/minimap/rasterizer.rs'
 check "iteration-9 minimap follow-up records VS Code primary source" bash -c 'gq -q "github.com/microsoft/vscode" docs/architecture/inkvault-minimap-iteration-9-followup.md && gq -q "microsoft.github.io/monaco-editor" docs/architecture/inkvault-minimap-iteration-9-followup.md'
 check "rem zoom architecture decision is recorded" test -f docs/adr/0003-rem-based-application-zoom.md
@@ -870,7 +870,7 @@ check "editor and transform preview overdraw are bounded like viewport prefetch"
 check "32ms session capture does not request a second repaint for every crossed line" bash -c 'gq -A55 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "visual_state_changed" && ! gq -A55 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "return session_changed"'
 check "editor list does not deep-clone VisualBlock for every materialized row" bash -c '! gq -Fq "map_for_list.blocks[index].clone()" crates/app/src/ui/window.rs && gq -q "block_index: usize" crates/app/src/ui/window.rs && gq -q "fn block(&self) -> &VisualBlock" crates/app/src/ui/window.rs'
 check "code-copy payload allocation is deferred until click" bash -c 'gq -q "fn code_block_copy_range" crates/app/src/ui/window.rs && ! gq -q "fn code_block_copy_text" crates/app/src/ui/window.rs && gq -A70 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "on_click" && gq -A70 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "to_owned()"'
-check "plugin modals skip the fully occluded workspace and transform stores pre-split cached lines" bash -c 'gq -q "before_lines: Arc<\[crate::plugins::transform::TransformPreviewLine\]>" crates/app/src/ui/window.rs && gq -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window.rs && gq -q "let plugin_command_picker_open = self.plugin_command_picker.is_some()" crates/app/src/ui/window.rs && gq -A12 "let transform_preview_open" crates/app/src/ui/window.rs | grep -q "transform_preview_open || plugin_command_picker_open"'
+check "plugin modals skip the fully occluded workspace and transform stores pre-split cached lines" bash -c 'gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window.rs && gq -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window.rs && gq -q "let plugin_command_picker_open = self.plugin_command_picker.is_some()" crates/app/src/ui/window.rs && gq -A12 "let transform_preview_open" crates/app/src/ui/window.rs | grep -q "transform_preview_open || plugin_command_picker_open"'
 check "minimap has foreground wheel ownership and platform input is scoped to editor text surface" bash -c 'gq -q "editor-minimap-interaction" crates/app/src/ui/window.rs && gq -A30 "editor-minimap-interaction" crates/app/src/ui/window.rs | grep -q "stop_propagation" && gq -q "editor-scroll-surface" crates/app/src/ui/window.rs && gq -A75 "if editor_accepts_platform_input" crates/app/src/ui/window.rs | grep -q "window.handle_input"'
 check "minimap code gray differs from editor background and paints fenced surfaces" bash -c 'gq -q "background: bgra(BG_EDITOR)" crates/app/src/ui/minimap.rs && gq -q "code_background: bgra(MINIMAP_CODE_BG)" crates/app/src/ui/minimap.rs && gq -q "code_surface_is_visually_distinct_from_minimap_background" crates/app/src/ui/minimap.rs && gq -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
 check "Editor focus control is visible beside reading mode in the top command bar and has command/menu fallbacks" bash -c 'gq -A120 "fn render_topbar" crates/app/src/ui/window.rs | grep -q "render_reading_mode_control" && gq -A120 "fn render_topbar" crates/app/src/ui/window.rs | grep -q "render_editor_focus_control" && gq -q "ToggleEditorFocus" crates/app/src/commands.rs && gq -q "cmd-shift-enter.*ToggleEditorFocus" crates/app/src/keymap.rs && gq -q "Focus Editor.*ToggleEditorFocus" crates/app/src/platform/app_menu.rs && gq -q "editor.toggle_focus" crates/app/src/spotlight/commands.rs'
@@ -919,7 +919,7 @@ check "line numbers keep physical file identity separate from fenced-code local 
 check "code-block toggle is a GPUI action with section-key and ANSI physical-key bindings" bash -c 'gq -q "ToggleCodeBlock" crates/app/src/commands.rs && gq -q "cmd-§.*ToggleCodeBlock" crates/app/src/keymap.rs && gq -q "cmd-\`.*ToggleCodeBlock" crates/app/src/keymap.rs && gq -q "toggle_markdown_code_block" crates/core/src/document/editor_adapter.rs && gq -q "markdown_code_block_toggle_expands_selection_to_physical_lines_as_one_undo" crates/core/tests/editor_properties.rs'
 check "rename fields support UTF-8-safe selection clipboard and shaped mouse caret" bash -c 'gq -q "selection_anchor: Option<usize>" crates/app/src/ui/window.rs && gq -q "copy_rename_selection" crates/app/src/ui/window.rs && gq -q "paste_rename_clipboard" crates/app/src/ui/window.rs && gq -q "index_for_position(event.position)" crates/app/src/ui/window.rs && gq -q "rename_selection_replacement_is_utf8_safe" crates/app/src/ui/window.rs'
 check "Git history switches preserve a physical top-source-line anchor" bash -c 'gq -q "preview_source_line_anchor" crates/app/src/models/git_state.rs && gq -q "fn current_editor_top_source_line" crates/app/src/ui/window.rs && gq -q "pending_scroll_source_line = source_line_anchor" crates/app/src/ui/window.rs && gq -q "block_index_for_source_line(source_line)" crates/app/src/ui/window.rs && gq -q "block_index_for_source_line(999)" crates/core/tests/display_map_golden.rs'
-check "transform diff is host-derived once paired in one ListState and absent from guest ABI" bash -c 'gq -q "pub fn build_preview_diff" crates/app/src/plugins/transform.rs && gq -q "No frame replays edits" crates/app/src/plugins/transform.rs && gq -q "before_lines: Arc" crates/app/src/ui/window.rs && gq -q "transform_diff_list: ListState" crates/app/src/ui/window.rs && gq -q "plugin-transform-diff-scroll" crates/app/src/ui/window.rs && gq -q "ThemeColorRole::Success" crates/app/src/theme/mod.rs && ! tree_grep_q "diff" wit sdk/rust/inkvault-plugin-sdk/src'
+check "transform diff is host-derived once paired in one ListState and absent from guest ABI" bash -c 'gq -q "pub fn build_preview_diff" crates/app/src/plugins/transform.rs && gq -q "No frame replays edits" crates/app/src/plugins/transform.rs && gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window.rs && gq -q "transform_diff_list: ListState" crates/app/src/ui/window.rs && gq -q "plugin-transform-diff-scroll" crates/app/src/ui/window.rs && gq -q "ThemeColorRole::Success" crates/app/src/theme/mod.rs && ! tree_grep_q "diff" wit sdk/rust/inkvault-plugin-sdk/src'
 check "Iteration 21 correction removes obsolete compact preview dead code" bash -c '! gq -q "fn compact_preview" crates/app/src/plugins/transform.rs'
 check "line-number chrome never expands the authoritative readable editor width" bash -c 'gq -q "max_w(px(readable_width)).mx_auto()" crates/app/src/ui/window.rs && gq -q "code_local_gutter" crates/app/src/ui/window.rs && ! gq -q "max_w(px(readable_width + line_number_gutter_width" crates/app/src/ui/window.rs'
 check "plugin rail opens a host-owned command picker for multi-command transforms" bash -c 'gq -q "struct PluginCommandPicker" crates/app/src/ui/window.rs && gq -q "open_plugin_command_picker_or_run" crates/app/src/ui/window.rs && gq -q "plugin-command-picker" crates/app/src/ui/window.rs && gq -q "Choose a transform mode" crates/app/src/ui/window.rs'
@@ -992,7 +992,21 @@ PY2
 check "Iteration 25 bundled PT families are defaults and both editor presets are exposed" bash -c 'gq -q "BUNDLED_FONT_FAMILIES:.*PT Sans.*PT Mono.*Inter.*JetBrains Mono" crates/app/src/assets.rs && gq -q "DEFAULT_UI_FONT_FAMILY: &str = \"PT Sans\"" crates/core/src/session.rs && gq -q "DEFAULT_CODE_FONT_FAMILY: &str = \"PT Mono\"" crates/core/src/session.rs && gq -q "Font presets" crates/app/src/ui/window.rs && gq -q "apply_editor_font_preset" crates/app/src/ui/window.rs'
 
 check "Iteration 22 wrapped continuations preserve list and leading-indent paragraph alignment" bash -c 'gq -q "leading_indent_prefix_byte" crates/app/src/ui/editor_block.rs && gq -q "plain_leading_tabs_and_spaces_form_a_hanging_wrap_prefix" crates/app/src/ui/editor_block.rs && gq -q "or_else(|| leading_indent_prefix_byte(&text))" crates/app/src/ui/editor_block.rs && gq -q "let prefix_layout = EditorTextLayout::Rich(prefix.layout().clone())" crates/app/src/ui/window.rs && gq -q "plain_indented_continuations_keep_the_rendered_indent" crates/app/src/minimap/worker.rs'
-check "Iteration 22 small plugin command pickers fit complete cards without scrolling" bash -c 'gq -q "let command_count = picker.commands.len()" crates/app/src/ui/window.rs && gq -q "when(command_count > 4" crates/app/src/ui/window.rs && gq -A16 "let command_count = picker.commands.len()" crates/app/src/ui/window.rs | grep -q "overflow_y_scroll"'
+check "Iteration 22 small plugin command pickers fit complete cards without scrolling" bash -c 'gq -q "fn render_plugin_command_picker" crates/app/src/ui/window.rs && python3 - <<"PY22A"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = source.index(".id(\"plugin-command-picker-scroll\")")
+body = source[start:start + 1600]
+# The pre-Iteration-48 form of this rule was `when(command_count > 4, …overflow_y_scroll())`: a
+# count threshold decided whether the list scrolled. That threshold could not see the reported case
+# -- the second card of a *two*-command plugin running past the dialog -- so ADR-0041 replaced it
+# with a bound. The invariant this guard exists for is unchanged: a short command list must be
+# exactly its content height, so there is nothing to scroll and no card is clipped.
+assert ".flex_initial()" in body, "grow 0 keeps a short command list at its content height"
+assert ".flex_1()" not in body, "a growing viewport adds empty scrollable space below a short list"
+assert ".flex_grow()" not in body, "a growing viewport adds empty scrollable space below a short list"
+assert ".max_h(rems(400.0 / 16.0))" in body, "a long list is bounded so the dialog never runs past the window"
+PY22A'
 check "Iteration 24 titlebar drag ownership stays on intentionally blank top-command/tab-bar regions" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s=Path("crates/app/src/ui/window.rs").read_text()
@@ -1010,7 +1024,7 @@ check "Iteration 22 tree row hover spans full sidebar width" bash -c 'gq -A14 "f
 
 # Iteration 23: virtual filename title, non-navigating current-file Spotlight, robust packaging,
 # pinned plugin authoring preflight, local-link cleanup and managed external-file workspace.
-check "Iteration 25 inline filename title never mutates long names and rename reconciliation remaps scan-local FileIds" bash -c 'gq -q "fn render_inline_title_block" crates/app/src/ui/window.rs && ! gq -q "INLINE_TITLE_MAX_CHARS" crates/app/src/ui/window.rs && ! gq -q "Filename was truncated" crates/app/src/ui/window.rs && gq -q "pub fn remap_file_identity" crates/app/src/models/vault_model.rs && gq -A75 "fn apply_reconciled_vault" crates/app/src/ui/window.rs | grep -q "remap_file_identity" && gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window.rs | grep -q "begin_rename_on(file_id, RenameSurface::Header)"'
+check "Iteration 25 inline filename title never mutates long names and rename reconciliation remaps scan-local FileIds" bash -c 'gq -q "fn render_inline_title_block" crates/app/src/ui/window.rs && ! gq -q "INLINE_TITLE_MAX_CHARS" crates/app/src/ui/window.rs && ! gq -q "Filename was truncated" crates/app/src/ui/window.rs && gq -q "pub fn remap_file_identity" crates/app/src/models/vault_model.rs && gq -A75 "fn apply_reconciled_vault" crates/app/src/ui/window.rs | grep -q "remap_file_identity" && gq -q "begin_rename_on(file_id, RenameSurface::Header)" crates/app/src/ui/window.rs && gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window.rs | grep -q "focus_editor_body_start()" && ! gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window.rs | grep -q "begin_rename_on(file_id, RenameSurface::Header)"'
 check "Iteration 23 Spotlight current-file scope highlights without selectable navigation rows" bash -c 'gq -q "SearchCurrentFile" crates/app/src/spotlight/commands.rs && gq -q "CurrentFile" crates/app/src/spotlight/model.rs && gq -q "fn enter_current_file_spotlight_scope" crates/app/src/ui/window.rs && gq -q "Type text to highlight matches in yellow. Enter does not navigate." crates/app/src/ui/window.rs && gq -q "current_file_spotlight_scope_is_highlight_only_and_has_no_selectable_rows" crates/app/src/models/search_state.rs'
 check "Iteration 23 macOS packaging selects config explicitly and cross-platform release workflows stay manual" bash -c 'grep -q "scripts/package_macos.sh" Justfile .github/workflows/manual-packages.yml .github/workflows/release-macos.yml && grep -q "cargo packager --config" scripts/package_macos.sh && test -f scripts/package_portable.py && test -f scripts/install-portable.sh && test -f scripts/install-portable.ps1 && python3 - <<"PY2"
 from pathlib import Path
@@ -1509,7 +1523,7 @@ check "Iteration 40 architecture decision and report are bundled" bash -c 'test 
 # watcher-hint content verification and state-preserving sidebar/Git/TTS transitions.
 check "Iteration 41 search modes use bounded occurrence results and repaired Unicode fixtures" bash -c 'for f in search-regex search-match-case search-whole-word search-smart-match; do test -f "crates/app/assets/icons/$f.svg" || exit 1; gq -q "icons/$f.svg" crates/app/src/assets.rs || exit 1; gq -q "SEARCH_$(printf "%s" "${f#search-}" | tr "[:lower:]-" "[:upper:]_")" crates/app/src/ui/icons.rs || exit 1; done && gq -q "pub struct SearchOptions" crates/search-index/src/model.rs && gq -q "SEARCH_OCCURRENCE_LIMIT: usize = 500" crates/search-index/src/lib.rs && test -f "fixtures/search-eval/corpus/русский/порт.md" && ! find fixtures/search-eval/corpus -name "#U*" -print -quit | grep -q .'
 check "Iteration 41 minimap and spelling edits preserve completed-frame and revision coherence" bash -c 'gq -q "fn minimap_viewport_rows" crates/app/src/ui/window.rs && gq -q "editor_scrollbar_observed_units" crates/app/src/ui/window.rs && ! gq -q "fn minimap_interaction_height" crates/app/src/ui/window.rs && gq -q "fn rebase_source_ranges_after_edit" crates/app/src/ui/window.rs'
-check "Iteration 41 caret and input features include downstream wrap affinity and on-demand spelling suggestions" bash -c 'gq -q "fn caret_position_for_index" crates/app/src/ui/window.rs && gq -q "animate_far_offscreen_enter_to_caret" crates/app/src/ui/window.rs && gq -q "fn request_spell_suggestions" crates/app/src/ui/window.rs && gq -q "SuggestWord" crates/app/src/platform/windows.rs && gq -q "guessesForWordRange" crates/app/src/platform/macos.rs && gq -q "focus_active_editor_start_after_rename" crates/app/src/ui/window.rs && gq -q "apply_markdown_wrap(\"*\"" crates/app/src/ui/window.rs'
+check "Iteration 41 caret and input features include downstream wrap affinity and on-demand spelling suggestions" bash -c 'gq -q "fn caret_position_for_index" crates/app/src/ui/window.rs && gq -q "animate_far_offscreen_enter_to_caret" crates/app/src/ui/window.rs && gq -q "fn request_spell_suggestions" crates/app/src/ui/window.rs && gq -q "SuggestWord" crates/app/src/platform/windows.rs && gq -q "guessesForWordRange" crates/app/src/platform/macos.rs && gq -q "focus_editor_body_start" crates/app/src/ui/window.rs && gq -q "apply_markdown_wrap(\"*\"" crates/app/src/ui/window.rs'
 check "Iteration 41 architecture decision and handbook amendments are bundled" bash -c 'test -f docs/adr/0032-iteration-41-search-editor-geometry-and-runtime-coherence.md && gq -q "ADR-0032" docs/adr/README.md && gq -q "35.19. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -q "35.20. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
 check "Iteration 41 plain paste, trim and Flat rename preserve input/view ownership" bash -c 'gq -q "fn normalize_editor_paste_text" crates/app/src/ui/window.rs && gq -A35 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "normalize_editor_paste_text" && gq -q "normalize_rename_stem" crates/app/src/ui/window.rs && gq -q "RenameSurface::Flat" crates/app/src/ui/window.rs && gq -q "folder_max_width = (sidebar_width / 3.0)" crates/app/src/ui/window.rs'
 check "Iteration 41 watcher hints survive reconcile for loaded-document verification and reindex" bash -c 'gq -q "VaultWatcherReconciled" crates/app/src/app_events.rs && gq -q "revalidate_loaded_documents_from_hints" crates/app/src/ui/window.rs && gq -A80 "fn start_watcher_service" crates/app/src/ui/window.rs | grep -q "hinted_paths" && gq -q "fn reindex_vault_deltas" crates/app/src/ui/window.rs'
@@ -1788,7 +1802,7 @@ for name in ("fn on_paste(", "fn on_paste_plain_text("):
     assert "find_accepts_platform_input()" in body, (name, "must ask the find surface first")
     assert "paste_find_clipboard" in body, (name, "must hand the paste to the focused find field")
 PY48A'
-check "Iteration 48 sidebar search results are virtualized over a prepared row snapshot" bash -c 'gq -q "pub struct SearchResultRow" crates/app/src/models/search_state.rs && gq -q "pub enum SearchResultRowKind" crates/app/src/models/search_state.rs && gq -q "pub struct PreparedSearchRows" crates/app/src/models/search_state.rs && gq -q "fn prepare_search_result_rows" crates/app/src/ui/window.rs && gq -q "fn sync_search_results_list" crates/app/src/ui/window.rs && gq -Fq "list(self.search_results_list.clone()" crates/app/src/ui/window.rs && python3 - <<"PY48B"
+check "Iteration 48 sidebar search results are virtualized over a prepared row snapshot" bash -c 'gq -q "pub struct SearchResultRow" crates/app/src/models/search_state.rs && gq -q "pub enum SearchResultRowKind" crates/app/src/models/search_state.rs && gq -q "pub struct PreparedSearchRows" crates/app/src/models/search_state.rs && gq -q "fn prepare_search_result_rows" crates/app/src/ui/window.rs && gq -q "fn sync_search_results_list" crates/app/src/ui/window.rs && gq -Fq "let results = list(" crates/app/src/ui/window.rs && gq -Fq "self.search_results_list.clone()," crates/app/src/ui/window.rs && python3 - <<"PY48B"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 start = source.index("fn render_global_search(")
@@ -1807,6 +1821,8 @@ start = source.index("fn on_zoom_in(")
 end = source.index("fn zoom_shortcut_targets_editor(")
 body = source[start:end]
 assert body.count("zoom_shortcut_targets_editor()") >= 2, "both zoom handlers must consult the target"
+assert "set_ui_zoom" not in body, "the zoom shortcuts must not fall back to application zoom"
+assert "set_rem_size" not in body, "the zoom shortcuts must not rescale the window rem size"
 PY48C'
 check "Iteration 48 an external reload advances the revision instead of reusing it" bash -c 'gq -q "pub fn reload_source" crates/core/src/document/editor_adapter.rs && gq -Fq "self.editor.reload_source(&decoded.text);" crates/core/src/document/model.rs && gq -Fq "fn reload_source_advances_the_revision_and_drops_history(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn consecutive_reloads_keep_the_revision_monotonic(" crates/core/src/document/editor_adapter.rs'
 check "Iteration 48 the open document is revalidated on activation and a missing editor row degrades" bash -c 'gq -q "fn revalidate_active_document_on_activation" crates/app/src/ui/window.rs && gq -Fq "cx.observe_window_activation(window" crates/app/src/ui/window.rs && gq -Fq "let Some(block) = map_for_list.blocks.get(index) else {" crates/app/src/ui/window.rs'
@@ -1820,13 +1836,118 @@ assert source.count("hard_breaks.intersects(run.start, run.end)") == 1, "exactly
 start = source.index("fn collect_trailing_whitespace_edits(")
 end = source.index("fn collect_blank_line_run_edits(")
 body = source[start:end]
-assert r'"\\"' in body, "a real hard break is rewritten to the backslash form, never deleted"
+# The needle is the four characters `"\\"` -- the Rust source of a hard break. It is built from
+# chr() rather than written literally because this assertion lives inside a single-quoted `bash -c`
+# argument, and a Python single-quoted string here would terminate that argument: the guard was a
+# shell-quoting defect (`assert r\ in body`) that could never pass, so it reported nothing at all.
+quote = chr(34)
+backslash = chr(92)
+assert (quote + backslash * 2 + quote) in body, "a real hard break is rewritten to the backslash form, never deleted"
 assert "dropped.binary_search" in source, "the dropped-line set is searched, not scanned per line"
 PY48D'
 check "Iteration 48 markdown cleanup rules carry regression tests" bash -c 'gq -Fq "fn trailing_whitespace_goes_but_an_explicit_hard_break_survives(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn runs_of_blank_lines_collapse_to_one(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_line_holding_only_a_marker_is_dropped_unless_it_owns_nested_content(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn list_marker_padding_is_tightened_to_one_space(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn tightening_marker_padding_never_reparents_a_neighbouring_line(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_document_ends_with_exactly_one_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn stripping_indentation_never_flattens_a_nested_list(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_setext_heading_underline_is_not_an_empty_list_item(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn the_links_appendix_owns_the_trailing_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn an_already_clean_document_is_left_byte_identical(" crates/markdown-cleanup/src/lib.rs'
 check "Iteration 48 the plugin command chooser names its target and is height bounded" bash -c 'gq -Fq "target_file_name: Option<String>," crates/app/src/ui/window.rs && gq -q "fn active_document_file_name" crates/app/src/ui/window.rs && gq -Fq "target_file_name: self.active_document_file_name()," crates/app/src/ui/window.rs && gq -Fq ".max_h(relative(0.85))" crates/app/src/ui/window.rs && gq -Fq ".max_h(rems(400.0 / 16.0))" crates/app/src/ui/window.rs && ! gq -q "when(command_count > 4" crates/app/src/ui/window.rs'
 check "Iteration 48 plugin readme documents the rule set it applies" bash -c 'gq -q "MD009" plugins/markdown-cleanup/README.md && gq -q "MD012" plugins/markdown-cleanup/README.md && gq -q "MD030" plugins/markdown-cleanup/README.md && gq -q "MD047" plugins/markdown-cleanup/README.md && gq -q "MD064" plugins/markdown-cleanup/README.md'
 check "Iteration 48 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0041-iteration-48-find-replace-virtualized-search-and-markdown-rule-set.md && gq -q "ADR-0041" docs/adr/README.md && gq -q "35.28. Iteration 48" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-48-report.md'
+
+# Iteration 49: viewport ownership in the find bar, a git-shaped cleanup diff, the separator
+# command, underlined and launchable links, search progress plus a note preview, a neutral resize
+# handle, editor-only zoom, animated editor scrolling, the new-note caret, the post-commit list
+# crash, and search-field selection. These are source-level structural guards; the Cargo tests
+# named in each guard remain authoritative.
+check "Iteration 49 the find bar only moves the viewport when the query asks for it" bash -c 'gq -q "pub navigate_on_result: bool" crates/app/src/models/find_state.rs && gq -q "navigate_on_result: false," crates/app/src/models/find_state.rs && gq -Fq "let navigate = std::mem::take(&mut self.find.navigate_on_result);" crates/app/src/ui/window.rs && python3 - <<"PY49A"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = source.index("let navigate = std::mem::take(&mut self.find.navigate_on_result);")
+body = source[start:start + 900]
+assert "if navigate {" in body, "the scroll must be gated on an explicit request"
+assert "self.scroll_to_active_find_match();" in body, "the gated branch is what scrolls"
+tail = body.split("} else {", 1)[1]
+assert "scroll_to" not in tail, "a result that arrived because the document changed must not move the viewport"
+PY49A'
+check "Iteration 49 the cleanup preview pairs each change on one aligned row" bash -c 'gq -q "pub struct TransformPreviewRow" crates/app/src/plugins/transform.rs && gq -q "pub before: Option<TransformPreviewLine>," crates/app/src/plugins/transform.rs && gq -q "pub after: Option<TransformPreviewLine>," crates/app/src/plugins/transform.rs && gq -q "pub rows: Arc<\[TransformPreviewRow\]>" crates/app/src/plugins/transform.rs && gq -q "fn align_preview_rows" crates/app/src/plugins/transform.rs && gq -q "const PREVIEW_ALIGNMENT_CELL_LIMIT: usize = 250_000;" crates/app/src/plugins/transform.rs && ! gq -q "before_lines.get(index)" crates/app/src/ui/window.rs && ! gq -q "after_lines.get(index)" crates/app/src/ui/window.rs && gq -Fq "fn preview_diff_gives_a_deleted_line_its_own_row_instead_of_shifting_the_columns(" crates/app/src/plugins/transform.rs && gq -Fq "fn preview_diff_gives_an_inserted_block_rows_without_a_before_half(" crates/app/src/plugins/transform.rs && gq -Fq "fn preview_diff_alignment_is_bounded_on_a_document_wide_hunk(" crates/app/src/plugins/transform.rs'
+check "Iteration 49 the plugin command chooser keeps its last card fully visible" bash -c 'python3 - <<"PY49C"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = source.index(".id(\"plugin-command-picker-scroll\")")
+body = source[start:start + 1600]
+assert ".flex_initial()" in body, "the viewport must be allowed to shrink below its content"
+assert ".min_h(rems(0.0 / 16.0))" in body, "a flex item refuses to shrink without an explicit min height"
+assert ".max_h(rems(400.0 / 16.0))" in body, "the bound keeps a long command list inside the dialog"
+assert ".overflow_y_scroll()" in body, "a bound is only useful if the viewport scrolls"
+PY49C'
+check "Iteration 49 the separator command is bound and inserts a lone rule" bash -c 'gq -q "InsertSeparator," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"cmd-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "fn on_insert_separator" crates/app/src/ui/window.rs && gq -q "fn apply_markdown_separator" crates/app/src/ui/window.rs && gq -q "on_action(cx.listener(Self::on_insert_separator))" crates/app/src/ui/window.rs && gq -q "MenuItem::action(\"Insert Separator\", InsertSeparator)" crates/app/src/platform/app_menu.rs && gq -q "pub fn insert_markdown_separator" crates/core/src/document/editor_adapter.rs && gq -q "fn is_thematic_break_line" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_lands_between_blank_lines_on_a_content_line(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_adds_no_blank_line_when_the_neighbourhood_already_has_one(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_is_inert_on_a_line_that_already_holds_a_break(" crates/core/src/document/editor_adapter.rs'
+check "Iteration 49 links are underlined and web destinations open in the system browser" bash -c 'gq -q "pub fn external_link_at" crates/core/src/links.rs && gq -q "fn is_external_target" crates/core/src/links.rs && gq -q "TextStyleId::Link" crates/app/src/ui/editor_block.rs && gq -q "wavy: false" crates/app/src/ui/editor_block.rs && gq -q "enum LinkDestination" crates/app/src/ui/window.rs && gq -q "LinkDestination::External" crates/app/src/ui/window.rs && gq -q "cx.open_url(&url)" crates/app/src/ui/window.rs && ! gq -q "open_internal_link_at" crates/app/src/ui/window.rs && gq -Fq "fn external_link_at_is_the_complement_of_the_vault_link_lookup(" crates/core/tests/link_resolution.rs && gq -Fq "fn external_link_at_refuses_schemes_that_are_not_web_destinations(" crates/core/tests/link_resolution.rs'
+check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window.rs && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window.rs && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window.rs && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window.rs && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window.rs && gq -Fq "format!(\"{} Loading\", loading_spinner_glyph())" crates/app/src/ui/window.rs && gq -A4 "if self.search.mode == SearchMode::Global && self.search.search_in_flight {" crates/app/src/ui/window.rs | grep -q "changed = true;"'
+check "Iteration 49 a search row keeps its match on screen and its hover card carries the note" bash -c 'gq -q "fn excerpt_around_ranges_to_width" crates/app/src/ui/window.rs && gq -q "fn match_centred_char_window" crates/app/src/ui/window.rs && gq -q "pub fn search_preview_excerpt" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_CHARS: usize = 200;" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_LINES: usize = 5;" crates/app/src/ui/search_panel.rs && gq -q "fn begin_search_result_tooltip" crates/app/src/ui/window.rs && gq -q "fn attach_file_tooltip_preview" crates/app/src/ui/window.rs && gq -q "file_tooltip_pending_preview" crates/app/src/ui/window.rs && gq -q "const TOOLTIP_PREVIEW_LINE_CHARS: usize" crates/app/src/ui/window.rs && gq -q "fn search_result_tooltip_key" crates/app/src/ui/window.rs && gq -Fq "fn match_centred_window_never_clips_the_front_of_a_long_match(" crates/app/src/ui/window.rs && gq -Fq "fn preview_caps_context_by_characters_as_well_as_lines(" crates/app/src/ui/search_panel.rs && gq -Fq "fn preview_centres_on_the_hint_and_reports_the_match_inside_it(" crates/app/src/ui/search_panel.rs'
+check "Iteration 49 both search fields use a UTF-16 selection model with word and line clicks" bash -c 'gq -q "pub query_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub replace_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection_text" crates/app/src/models/find_state.rs && gq -q "pub fn set_focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn select_all_focused" crates/app/src/models/find_state.rs && gq -q "fn search_input_word_utf16" crates/app/src/ui/window.rs && gq -q "fn word_range_utf16" crates/app/src/ui/window.rs && gq -Fq "fn select_all_copies_and_replaces_the_whole_field(" crates/app/src/models/find_state.rs && gq -Fq "fn the_two_fields_keep_independent_selections(" crates/app/src/models/find_state.rs && gq -Fq "fn word_range_utf16_counts_astral_characters_as_surrogate_pairs(" crates/app/src/ui/window.rs && python3 - <<"PY49D"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    return source[start:start + 1 + rest.index("\n    fn ")]
+sidebar = body("begin_search_input_pointer")
+assert "event.click_count >= 3" in sidebar, "the third click selects the whole query"
+assert "event.click_count == 2" in sidebar, "the second click selects the word under the pointer"
+assert "search_input_word_utf16" in sidebar, "the word comes from the shared segmenter"
+find = body("begin_find_field_pointer")
+assert "self.find.select_all_focused();" in find, "the find field answers the third click too"
+assert "rename_word_range(self.find_field_text(field), offset)" in find, "and shares the same segmenter"
+PY49D'
+check "Iteration 49 the sidebar resize handle hovers in a neutral chrome colour" bash -c 'gq -A12 "id(\"sidebar-resize-indicator\")" crates/app/src/ui/window.rs | grep -q "bg(SCROLLBAR_THUMB)" && ! gq -A12 "id(\"sidebar-resize-indicator\")" crates/app/src/ui/window.rs | grep -q "bg(ACCENT)" && gq -q "SIDEBAR_RESIZE_GRAB_GROUP" crates/app/src/ui/window.rs && gq -q "CursorStyle::ResizeLeftRight" crates/app/src/ui/window.rs'
+check "Iteration 49 the zoom chords can never rescale the interface" bash -c '! gq -q "set_ui_zoom" crates/app/src/ui/window.rs && python3 - <<"PY49E"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+assert "set_ui_zoom" not in source, "the application-zoom fallback must be gone, not merely unused"
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    return source[start:start + 1 + rest.index("\n    fn ")]
+for name in ("on_zoom_in", "on_zoom_out", "on_zoom_reset"):
+    handler = body(name)
+    assert "zoom_shortcut_targets_editor()" in handler, name + " must consult the target"
+    assert ("step_editor_font_size" in handler) or ("set_editor_font_size" in handler), name + " must resize the note text"
+    assert "rem_size" not in handler, name + " must not touch the window scale"
+target = body("zoom_shortcut_targets_editor")
+assert "editor_focus_mode" not in target, "focus mode must not change what the chord means"
+PY49E'
+check "Iteration 49 every editor scroll is animated from the frame pump" bash -c 'gq -q "fn editor_scroll_tween_line" crates/app/src/ui/window.rs && gq -q "const EDITOR_SCROLL_TWEEN_FRAMES" crates/app/src/ui/window.rs && gq -q "fn request_animated_editor_scroll" crates/app/src/ui/window.rs && gq -q "fn start_pending_editor_scroll_tween" crates/app/src/ui/window.rs && gq -q "fn cancel_editor_scroll_tween" crates/app/src/ui/window.rs && gq -q "editor_scroll_tween_request" crates/app/src/ui/window.rs && python3 - <<"PY49F"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    return source[start:start + 1 + rest.index("\n    fn ")]
+prepare = body("prepare_editor_surface")
+assert prepare.count("request_animated_editor_scroll") >= 2, "both pending-scroll kinds must animate"
+assert "start_pending_editor_scroll_tween" not in prepare, "a tween must not be started inside a render"
+assert "start_pending_editor_scroll_tween(cx)" in body("tick"), "the frame pump is what starts the queued tween"
+PY49F'
+check "Iteration 49 a new note opens with the caret in the body rather than the title" bash -c 'gq -q "fn focus_editor_body_start" crates/app/src/ui/window.rs && gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window.rs | grep -q "focus_editor_body_start()" && ! gq -q "focus_active_editor_start_after_rename" crates/app/src/ui/window.rs'
+check "Iteration 49 a git worker result can never index a list past its snapshot" bash -c '! gq -q "rows\[index\]" crates/app/src/ui/window.rs && ! gq -q "entries\[index\]" crates/app/src/ui/window.rs && python3 - <<"PY49G"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    return source[start:start + 1 + rest.index("\n    fn ")]
+assert "rows.get(index)" in body("render_git_changes_sidebar"), "the change list must degrade on a stale index"
+assert "entries.get(index).cloned()" in body("render_git_history_popup"), "the history list must degrade too"
+PY49G'
+check "Iteration 49 the standard editing chords follow the focused search field" bash -c 'gq -q "fn on_select_all" crates/app/src/ui/window.rs && gq -q "fn select_all_search_input" crates/app/src/ui/window.rs && gq -q "fn select_all_find" crates/app/src/ui/window.rs && gq -q "fn copy_find_selection" crates/app/src/ui/window.rs && gq -q "fn cut_find_selection" crates/app/src/ui/window.rs && gq -q "fn paste_find_clipboard" crates/app/src/ui/window.rs && gq -q "fn search_captures_keyboard" crates/app/src/ui/window.rs && python3 - <<"PY49H"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    return source[start:start + 1 + rest.index("\n    fn ")]
+select_all = body("on_select_all")
+editor_at = select_all.index("select_all_editor()")
+assert select_all.index("select_all_search_input()") < editor_at, "a focused sidebar search field takes Cmd+A before the editor"
+assert select_all.index("select_all_find()") < editor_at, "a focused find field takes Cmd+A before the editor"
+PY49H'
+check "Iteration 49 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0042-iteration-49-find-viewport-ownership-git-shaped-cleanup-diff-and-search-preview.md && gq -q "ADR-0042" docs/adr/README.md && gq -q "35.29. Iteration 49" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-49-report.md'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

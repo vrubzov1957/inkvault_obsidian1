@@ -164,16 +164,41 @@ pub struct TransformPreviewLine {
     pub highlights: Vec<Range<usize>>,
 }
 
+/// One aligned row of the side-by-side preview.
+///
+/// The two halves of a row describe the *same* change, and either may be `None`: a deleted line has
+/// no `after` partner and an inserted line has no `before` partner. Rendering a gap rather than the
+/// next line is the whole point -- pairing the two sides by raw index made every later row drift by
+/// one as soon as an edit changed the line count, so a deleted line was shown opposite an unrelated
+/// line and the columns "ran away from each other".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransformPreviewRow {
+    pub before: Option<TransformPreviewLine>,
+    pub after: Option<TransformPreviewLine>,
+}
+
 #[derive(Clone, Debug)]
 pub struct TransformPreviewDiff {
-    pub before: Arc<[TransformPreviewLine]>,
-    pub after: Arc<[TransformPreviewLine]>,
+    pub rows: Arc<[TransformPreviewRow]>,
 }
+
+/// Largest line-count product for which the hunk-local LCS is run.
+///
+/// The alignment is bounded, not best-effort-unbounded: a cleanup that touches every line of a long
+/// note produces one hunk whose middle is the whole document, and an O(n·m) table there would cost
+/// more than the transform itself. Above this budget the middle is paired positionally, which is
+/// exactly the pairing a same-length hunk wants anyway.
+const PREVIEW_ALIGNMENT_CELL_LIMIT: usize = 250_000;
 
 /// Build a complete side-by-side diff once after output validation. The trusted edit plan is
 /// already sorted/non-overlapping, so both transformed text construction and line/range marking
 /// are linear in source + edits + actual line/edit intersections. No frame replays edits or scans
 /// every edit for every line.
+///
+/// The rows are produced by expanding each edit to whole lines, merging the expansions into hunks,
+/// and aligning each hunk's removed lines against its inserted lines. That is the same shape
+/// `git diff` produces: unchanged lines pair up, and a line-count change becomes an explicit gap
+/// instead of a shift.
 #[must_use]
 pub fn build_preview_diff(source: &str, edits: &[SourceTextEdit]) -> TransformPreviewDiff {
     let after = preview_after(source, edits);
@@ -189,10 +214,284 @@ pub fn build_preview_diff(source: &str, edits: &[SourceTextEdit]) -> TransformPr
         after_ranges.push(shifted_start..shifted_end);
         delta = delta.saturating_add(edit.replacement.len() as isize - (end - start) as isize);
     }
+    let before_lines = preview_lines_with_ranges(source, &before_ranges);
+    let after_lines = preview_lines_with_ranges(&after, &after_ranges);
+    let hunks = preview_hunks(source, edits);
     TransformPreviewDiff {
-        before: preview_lines_with_ranges(source, &before_ranges).into(),
-        after: preview_lines_with_ranges(&after, &after_ranges).into(),
+        rows: align_preview_rows(source, &after, &before_lines, &after_lines, &hunks).into(),
     }
+}
+
+/// A run of source bytes whose line-expanded edits overlap, with the matching range in the
+/// transformed text.
+#[derive(Clone, Copy, Debug)]
+struct PreviewHunk {
+    start: usize,
+    end: usize,
+    after_start: usize,
+    after_end: usize,
+}
+
+/// Byte offset of the first byte of the line containing `offset`.
+fn line_start_for_byte(text: &str, offset: usize) -> usize {
+    let offset = offset.min(text.len());
+    text[..offset].rfind('\n').map_or(0, |index| index + 1)
+}
+
+/// Byte offset just past the line containing `offset`, including its newline.
+fn line_end_for_byte(text: &str, offset: usize) -> usize {
+    let offset = offset.min(text.len());
+    text[offset..]
+        .find('\n')
+        .map_or(text.len(), |index| offset + index + 1)
+}
+
+/// The index `preview_lines_with_ranges` gives the line that contains `offset`.
+fn line_index_for_byte(text: &str, offset: usize) -> usize {
+    let offset = offset.min(text.len());
+    text[..offset].bytes().filter(|byte| *byte == b'\n').count()
+}
+
+/// Expand every edit to whole lines and merge the overlapping/adjacent expansions into hunks,
+/// tracking the byte range each hunk maps to in the transformed text.
+fn preview_hunks(source: &str, edits: &[SourceTextEdit]) -> Vec<PreviewHunk> {
+    let mut hunks = Vec::new();
+    let mut index = 0usize;
+    let mut source_cursor = 0usize;
+    let mut after_cursor = 0usize;
+    while index < edits.len() {
+        let start = line_start_for_byte(source, edits[index].range.start.0);
+        let mut end = line_end_for_byte(source, edits[index].range.end.0);
+        let mut last = index;
+        while last + 1 < edits.len()
+            && line_start_for_byte(source, edits[last + 1].range.start.0) <= end
+        {
+            last += 1;
+            end = end.max(line_end_for_byte(source, edits[last].range.end.0));
+        }
+        // The hunk's text on the transformed side: the unchanged bytes it still contains plus each
+        // edit's replacement. The unchanged bytes keep their length, so only the replacements
+        // differ -- and the bytes *before* the hunk are accounted for by `after_start`, never here.
+        let mut inserted = 0usize;
+        let mut position = start;
+        for edit in &edits[index..=last] {
+            let edit_start = edit.range.start.0.max(position);
+            inserted = inserted.saturating_add(edit_start - position);
+            inserted = inserted.saturating_add(edit.replacement.len());
+            position = edit.range.end.0.max(position);
+        }
+        inserted = inserted.saturating_add(end.saturating_sub(position));
+        let after_start = after_cursor + start.saturating_sub(source_cursor);
+        let after_end = after_start + inserted;
+        hunks.push(PreviewHunk {
+            start,
+            end,
+            after_start,
+            after_end,
+        });
+        source_cursor = end;
+        after_cursor = after_end;
+        index = last + 1;
+    }
+    hunks
+}
+
+/// Turn the two line vectors into aligned rows.
+fn align_preview_rows(
+    source: &str,
+    after: &str,
+    before_lines: &[TransformPreviewLine],
+    after_lines: &[TransformPreviewLine],
+    hunks: &[PreviewHunk],
+) -> Vec<TransformPreviewRow> {
+    let mut rows = Vec::with_capacity(before_lines.len().max(after_lines.len()));
+    let mut before_cursor = 0usize;
+    let mut after_cursor = 0usize;
+    for hunk in hunks {
+        let before_gap_end = line_index_for_byte(source, hunk.start);
+        let after_gap_end = line_index_for_byte(after, hunk.after_start);
+        // The unchanged run before the hunk is byte-identical on both sides, so its lines pair
+        // one-for-one and never need the alignment.
+        let mut before_index = before_cursor;
+        let mut after_index = after_cursor;
+        while before_index < before_gap_end && after_index < after_gap_end {
+            let line = before_lines.get(before_index).cloned();
+            rows.push(TransformPreviewRow {
+                before: line.clone(),
+                after: line,
+            });
+            before_index += 1;
+            after_index += 1;
+        }
+        // A line-count disagreement in the "unchanged" run would mean the hunk bounds are wrong;
+        // degrade to the aligned path rather than dropping or duplicating rows.
+        if before_index < before_gap_end || after_index < after_gap_end {
+            rows.extend(align_line_slices(
+                before_lines
+                    .get(before_index..before_gap_end)
+                    .unwrap_or(&[]),
+                after_lines.get(after_index..after_gap_end).unwrap_or(&[]),
+            ));
+        }
+        before_cursor = before_gap_end;
+        after_cursor = after_gap_end;
+
+        let before_hunk_end = line_index_for_byte(source, hunk.end);
+        let after_hunk_end = line_index_for_byte(after, hunk.after_end);
+        rows.extend(align_line_slices(
+            before_lines
+                .get(before_cursor..before_hunk_end)
+                .unwrap_or(&[]),
+            after_lines.get(after_cursor..after_hunk_end).unwrap_or(&[]),
+        ));
+        before_cursor = before_hunk_end;
+        after_cursor = after_hunk_end;
+    }
+    rows.extend(align_line_slices(
+        before_lines.get(before_cursor..).unwrap_or(&[]),
+        after_lines.get(after_cursor..).unwrap_or(&[]),
+    ));
+    rows
+}
+
+/// Align two line slices into rows, pairing a deleted line with a gap rather than with whatever
+/// line happens to sit at the same index.
+fn align_line_slices(
+    before: &[TransformPreviewLine],
+    after: &[TransformPreviewLine],
+) -> Vec<TransformPreviewRow> {
+    if before.is_empty() && after.is_empty() {
+        return Vec::new();
+    }
+    align_line_indices(before, after)
+        .into_iter()
+        .map(|(before_index, after_index)| TransformPreviewRow {
+            before: before_index.and_then(|index| before.get(index).cloned()),
+            after: after_index.and_then(|index| after.get(index).cloned()),
+        })
+        .collect()
+}
+
+fn align_line_indices(
+    before: &[TransformPreviewLine],
+    after: &[TransformPreviewLine],
+) -> Vec<(Option<usize>, Option<usize>)> {
+    let mut rows = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < before.len() && j < after.len() && before[i].text == after[j].text {
+        rows.push((Some(i), Some(j)));
+        i += 1;
+        j += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < before.len() - i
+        && suffix < after.len() - j
+        && before[before.len() - 1 - suffix].text == after[after.len() - 1 - suffix].text
+    {
+        suffix += 1;
+    }
+    let middle_before = &before[i..before.len() - suffix];
+    let middle_after = &after[j..after.len() - suffix];
+    for (before_index, after_index) in align_middle(middle_before, middle_after) {
+        rows.push((
+            before_index.map(|index| index + i),
+            after_index.map(|index| index + j),
+        ));
+    }
+    for offset in 0..suffix {
+        rows.push((
+            Some(before.len() - suffix + offset),
+            Some(after.len() - suffix + offset),
+        ));
+    }
+    rows
+}
+
+/// Pair the changed middle of a hunk.
+///
+/// Equal lines are matched by a longest-common-subsequence walk, and the leftovers on each side are
+/// then paired in order. Pairing the leftovers is what keeps a one-for-one modification such as
+/// `-  item` -> `- item` on a single row instead of splitting it into a deletion above an insertion,
+/// which is what a pure line diff would do and what would make the columns drift again.
+fn align_middle(
+    before: &[TransformPreviewLine],
+    after: &[TransformPreviewLine],
+) -> Vec<(Option<usize>, Option<usize>)> {
+    if before.is_empty() {
+        return (0..after.len()).map(|index| (None, Some(index))).collect();
+    }
+    if after.is_empty() {
+        return (0..before.len()).map(|index| (Some(index), None)).collect();
+    }
+    let matches = if before.len().saturating_mul(after.len()) <= PREVIEW_ALIGNMENT_CELL_LIMIT {
+        lcs_matches(before, after)
+    } else {
+        Vec::new()
+    };
+    let mut rows = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    for (match_i, match_j) in matches {
+        emit_positional_rows(&mut rows, i, match_i, j, match_j);
+        rows.push((Some(match_i), Some(match_j)));
+        i = match_i + 1;
+        j = match_j + 1;
+    }
+    emit_positional_rows(&mut rows, i, before.len(), j, after.len());
+    rows
+}
+
+/// Pair two runs positionally, emitting a gap on whichever side runs out first.
+fn emit_positional_rows(
+    rows: &mut Vec<(Option<usize>, Option<usize>)>,
+    before_from: usize,
+    before_to: usize,
+    after_from: usize,
+    after_to: usize,
+) {
+    let mut i = before_from;
+    let mut j = after_from;
+    while i < before_to || j < after_to {
+        rows.push(((i < before_to).then_some(i), (j < after_to).then_some(j)));
+        i += 1;
+        j += 1;
+    }
+}
+
+/// Longest common subsequence of the two line slices, as the matched index pairs in order.
+fn lcs_matches(
+    before: &[TransformPreviewLine],
+    after: &[TransformPreviewLine],
+) -> Vec<(usize, usize)> {
+    let n = before.len();
+    let m = after.len();
+    let stride = m + 1;
+    let mut table = vec![0u32; (n + 1) * stride];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            table[i * stride + j] = if before[i].text == after[j].text {
+                table[(i + 1) * stride + j + 1] + 1
+            } else {
+                table[(i + 1) * stride + j].max(table[i * stride + j + 1])
+            };
+        }
+    }
+    let mut matches = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < n && j < m {
+        if before[i].text == after[j].text {
+            matches.push((i, j));
+            i += 1;
+            j += 1;
+        } else if table[(i + 1) * stride + j] >= table[i * stride + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    matches
 }
 
 fn preview_lines_with_ranges(source: &str, ranges: &[Range<usize>]) -> Vec<TransformPreviewLine> {
@@ -309,12 +608,21 @@ mod tests {
             replacement: " ".into(),
         }];
         let diff = build_preview_diff(source, &edits);
-        assert!(diff.before[0].changed);
-        assert_eq!(diff.before[0].highlights, vec![5..7]);
-        assert!(diff.after[0].changed);
-        assert_eq!(diff.after[0].highlights, vec![5..6]);
-        assert!(!diff.before[1].changed);
-        assert!(!diff.after[1].changed);
+        let row = &diff.rows[0];
+        let before = row.before.as_ref().expect("row 0 has a before half");
+        let after = row.after.as_ref().expect("row 0 has an after half");
+        assert!(before.changed);
+        assert_eq!(before.highlights, vec![5..7]);
+        assert!(after.changed);
+        assert_eq!(after.highlights, vec![5..6]);
+        // An in-line edit keeps both halves on one row, and the untouched line stays untouched.
+        assert_eq!(diff.rows.len(), 3);
+        assert_eq!(
+            diff.rows[1].before.as_ref().map(|line| line.text.as_str()),
+            Some("keep")
+        );
+        assert!(!diff.rows[1].before.as_ref().expect("keep").changed);
+        assert!(!diff.rows[1].after.as_ref().expect("keep").changed);
     }
 
     #[test]
@@ -331,9 +639,76 @@ mod tests {
             },
         ];
         let diff = build_preview_diff(source, &edits);
-        assert!(diff.before[0].changed);
-        assert!(diff.after[0].changed);
-        assert!(diff.before[1].changed);
+        assert!(diff.rows[0].before.as_ref().expect("before").changed);
+        assert!(diff.rows[0].after.as_ref().expect("after").changed);
+        assert!(diff.rows[1].before.as_ref().expect("before").changed);
+    }
+
+    /// The reported defect: an edit that changes the line count shifted every later row by one, so a
+    /// deleted line was drawn opposite an unrelated line. A deleted line must own its row with an
+    /// empty right half, and the unchanged lines must stay on the same row as each other.
+    #[test]
+    fn preview_diff_gives_a_deleted_line_its_own_row_instead_of_shifting_the_columns() {
+        let source = "a\n\nb\n";
+        let edits = [SourceTextEdit {
+            range: SourceOffset(2)..SourceOffset(3),
+            replacement: String::new(),
+        }];
+        let diff = build_preview_diff(source, &edits);
+
+        assert_eq!(diff.rows.len(), 4);
+        assert_eq!(
+            diff.rows[0].before.as_ref().map(|l| l.text.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            diff.rows[0].after.as_ref().map(|l| l.text.as_str()),
+            Some("a")
+        );
+        // The removed blank line keeps the left column to itself.
+        assert_eq!(
+            diff.rows[1].before.as_ref().map(|l| l.text.as_str()),
+            Some("")
+        );
+        assert!(diff.rows[1].after.is_none());
+        // ... and `b` still lines up with `b` instead of sliding up one row.
+        assert_eq!(
+            diff.rows[2].before.as_ref().map(|l| l.text.as_str()),
+            Some("b")
+        );
+        assert_eq!(
+            diff.rows[2].after.as_ref().map(|l| l.text.as_str()),
+            Some("b")
+        );
+    }
+
+    /// The other direction: an inserted block owns rows whose *left* half is empty.
+    #[test]
+    fn preview_diff_gives_an_inserted_block_rows_without_a_before_half() {
+        let source = "intro\ntail\n";
+        let insert_at = "intro\n".len();
+        let edits = [SourceTextEdit {
+            range: SourceOffset(insert_at)..SourceOffset(insert_at),
+            replacement: "Links:\n- one\n- two\n".into(),
+        }];
+        let diff = build_preview_diff(source, &edits);
+
+        let inserted = diff
+            .rows
+            .iter()
+            .filter(|row| row.before.is_none() && row.after.is_some())
+            .count();
+        assert_eq!(
+            inserted, 3,
+            "three inserted lines, three rows with an empty left half"
+        );
+        // The document's own lines are never given a partner they do not have.
+        assert!(
+            diff.rows
+                .iter()
+                .any(|row| row.before.as_ref().is_some_and(|l| l.text == "tail")
+                    && row.after.as_ref().is_some_and(|l| l.text == "tail"))
+        );
     }
 
     #[test]
@@ -365,11 +740,35 @@ mod tests {
             replacement: "last line".into(),
         }];
         let diff = build_preview_diff(&source, &edits);
-        assert!(diff.before.len() > 10_000);
-        assert!(diff.after.len() > 10_000);
-        assert_eq!(diff.before[11_999].text, needle);
-        assert_eq!(diff.after[11_999].text, "last line");
-        assert!(diff.before[11_999].changed);
-        assert!(diff.after[11_999].changed);
+        assert!(diff.rows.len() > 10_000);
+        let last = &diff.rows[11_999];
+        assert_eq!(last.before.as_ref().map(|l| l.text.as_str()), Some(needle));
+        assert_eq!(
+            last.after.as_ref().map(|l| l.text.as_str()),
+            Some("last line")
+        );
+        assert!(last.before.as_ref().expect("before").changed);
+        assert!(last.after.as_ref().expect("after").changed);
+    }
+
+    /// A cleanup that rewrites every line is one huge hunk. The alignment must stay bounded instead
+    /// of allocating an O(n·m) table, and it must still pair the rows one-for-one.
+    #[test]
+    fn preview_diff_alignment_is_bounded_on_a_document_wide_hunk() {
+        let source = (0..2_000)
+            .map(|index| format!("-  item {index}\n"))
+            .collect::<String>();
+        let edits = source
+            .match_indices("-  ")
+            .map(|(index, _)| SourceTextEdit {
+                range: SourceOffset(index)..SourceOffset(index + 3),
+                replacement: "- ".into(),
+            })
+            .collect::<Vec<_>>();
+        let diff = build_preview_diff(&source, &edits);
+        assert_eq!(diff.rows.len(), 2_001);
+        for row in diff.rows.iter() {
+            assert!(row.before.is_some() && row.after.is_some());
+        }
     }
 }

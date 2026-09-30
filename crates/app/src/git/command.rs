@@ -552,6 +552,7 @@ mod tests {
         fs,
         path::PathBuf,
         process::Command,
+        sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -562,12 +563,24 @@ mod tests {
             .is_ok_and(|output| output.status.success())
     }
 
+    /// A private directory for one test's scratch repository.
+    ///
+    /// The clock alone does not separate two tests running in parallel: macOS's `SystemTime::now`
+    /// granularity is coarser than a nanosecond, so back-to-back calls return the same instant and
+    /// the two tests then share a repository -- racing on `.git/index.lock` and failing with "File
+    /// exists" roughly one run in three. A process-wide counter makes the name unique even when the
+    /// clock repeats.
     fn temp_repo() -> PathBuf {
+        static NEXT_REPO: AtomicU64 = AtomicU64::new(0);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        std::env::temp_dir().join(format!("inkvault-git-scope-{}-{nonce}", std::process::id()))
+        let sequence = NEXT_REPO.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "inkvault-git-scope-{}-{nonce}-{sequence}",
+            std::process::id()
+        ))
     }
 
     fn raw_git(root: &Path, args: &[&str]) -> Output {

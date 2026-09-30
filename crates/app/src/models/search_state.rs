@@ -312,6 +312,13 @@ pub struct SearchState {
     pub stats: SearchStats,
     pub spotlight_navigation_layout: Option<String>,
     pub indexing: Option<(usize, usize)>,
+    /// Whether a content query is with the search worker right now.
+    ///
+    /// The sidebar keeps its navigation-first rows on screen while the full-text query runs, so
+    /// without this the surface looks identical whether results are one keystroke away or the
+    /// worker is still chewing on a slow query. It is the one thing the user cannot otherwise
+    /// distinguish, so the field is rendered as a spinner rather than left as internal state.
+    pub search_in_flight: bool,
     pub pending_jump: Option<PendingSearchJump>,
     pub highlight_generation: u64,
     pub highlight_last_request: Option<(DocumentId, Revision, String, SearchOptions)>,
@@ -643,6 +650,7 @@ impl Default for SearchState {
             stats: SearchStats::default(),
             spotlight_navigation_layout: None,
             indexing: None,
+            search_in_flight: false,
             pending_jump: None,
             highlight_generation: 0,
             highlight_last_request: None,

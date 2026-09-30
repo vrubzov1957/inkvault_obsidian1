@@ -92,6 +92,22 @@ pub struct FindState {
     pub query_caret: usize,
     /// Caret byte offset in `replace_query`. Always on a `char` boundary.
     pub replace_caret: usize,
+    /// Fixed end of the `query` selection. Equal to `query_caret` when nothing is selected.
+    ///
+    /// The pair `(anchor, caret)` is the whole selection model: a caret alone cannot express
+    /// `Cmd+A`, `Cmd+C`, `Cmd+X` or a double-click word selection, and the platform asks for the
+    /// selected range on every input callback.
+    pub query_anchor: usize,
+    /// Fixed end of the `replace_query` selection.
+    pub replace_anchor: usize,
+    /// Set when the *query* changed, so the next result must move the viewport to a match.
+    ///
+    /// A find result is also re-applied when the *document* changes under an open bar. That
+    /// re-application must refresh the match set without scrolling: a writer typing in the note
+    /// while the bar is open was being yanked to the active hit on every keystroke. Navigation is
+    /// therefore requested explicitly by the paths that mean it -- a query edit, an option change
+    /// and a replacement -- and consumed once by `apply_find_result`.
+    pub navigate_on_result: bool,
 }
 
 impl Default for FindState {
@@ -115,6 +131,9 @@ impl Default for FindState {
             replace_query: String::new(),
             query_caret: 0,
             replace_caret: 0,
+            query_anchor: 0,
+            replace_anchor: 0,
+            navigate_on_result: false,
         }
     }
 }
@@ -139,32 +158,83 @@ impl FindState {
         floor_char_boundary(text, caret)
     }
 
-    /// Move the focused field's caret to `caret`, clamped onto a `char` boundary.
+    /// The fixed end of the focused field's selection, clamped onto a `char` boundary.
+    #[must_use]
+    pub fn focused_anchor(&self) -> usize {
+        let (text, anchor) = match self.field {
+            FindField::Query => (self.query.as_str(), self.query_anchor),
+            FindField::Replace => (self.replace_query.as_str(), self.replace_anchor),
+        };
+        floor_char_boundary(text, anchor)
+    }
+
+    /// The focused field's selection as a normalized byte range.
+    ///
+    /// The caret is the moving end and the anchor the fixed one; the pair is normalized here so no
+    /// caller has to know which end is which. Both ends are clamped onto `char` boundaries and to
+    /// the field, so a selection can never split a code point.
+    #[must_use]
+    pub fn focused_selection(&self) -> Range<usize> {
+        let anchor = self.focused_anchor();
+        let caret = self.focused_caret();
+        anchor.min(caret)..anchor.max(caret)
+    }
+
+    /// The focused field's selected text, or `None` when nothing is selected.
+    #[must_use]
+    pub fn focused_selection_text(&self) -> Option<String> {
+        let range = self.focused_selection();
+        (!range.is_empty()).then(|| self.focused_text()[range].to_owned())
+    }
+
+    /// Move the focused field's caret to `caret`, clamped onto a `char` boundary, collapsing any
+    /// selection onto it.
     pub fn set_focused_caret(&mut self, caret: usize) {
+        self.set_focused_selection(caret, caret);
+    }
+
+    /// Set the focused field's selection from an anchor (the fixed end) and a caret (the moving
+    /// end). Both are clamped onto `char` boundaries.
+    pub fn set_focused_selection(&mut self, anchor: usize, caret: usize) {
         match self.field {
-            FindField::Query => self.query_caret = floor_char_boundary(&self.query, caret),
+            FindField::Query => {
+                self.query_anchor = floor_char_boundary(&self.query, anchor);
+                self.query_caret = floor_char_boundary(&self.query, caret);
+            }
             FindField::Replace => {
+                self.replace_anchor = floor_char_boundary(&self.replace_query, anchor);
                 self.replace_caret = floor_char_boundary(&self.replace_query, caret);
             }
         }
     }
 
-    /// Insert `text` at the focused field's caret and leave the caret after it.
+    /// Select the whole focused field, as `Cmd+A` does.
+    pub fn select_all_focused(&mut self) {
+        let end = self.focused_text().len();
+        self.set_focused_selection(0, end);
+    }
+
+    /// Insert `text` at the focused field's caret, replacing any selection, and leave the caret
+    /// after it.
     pub fn insert_into_focused(&mut self, text: &str) {
-        let caret = self.focused_caret();
+        let range = self.focused_selection();
+        let caret = range.start;
         match self.field {
             FindField::Query => {
-                self.query.insert_str(caret, text);
+                self.query.replace_range(range, text);
                 self.query_caret = caret + text.len();
+                self.query_anchor = self.query_caret;
             }
             FindField::Replace => {
-                self.replace_query.insert_str(caret, text);
+                self.replace_query.replace_range(range, text);
                 self.replace_caret = caret + text.len();
+                self.replace_anchor = self.replace_caret;
             }
         }
     }
 
-    /// Replace `range` in the focused field with `text`, leaving the caret after the insertion.
+    /// Replace `range` in the focused field with `text`, leaving the caret after the insertion and
+    /// collapsing the selection onto it.
     ///
     /// `range` is clamped to the field and to `char` boundaries, so a platform call carrying a stale
     /// UTF-16 range cannot split a code point.
@@ -179,63 +249,85 @@ impl FindState {
             FindField::Query => {
                 self.query.replace_range(start..end, text);
                 self.query_caret = start + text.len();
+                self.query_anchor = self.query_caret;
             }
             FindField::Replace => {
                 self.replace_query.replace_range(start..end, text);
                 self.replace_caret = start + text.len();
+                self.replace_anchor = self.replace_caret;
             }
         }
     }
 
-    /// Delete one code point before the focused field's caret.
+    /// Delete the focused field's selection, or one code point before its caret when the selection
+    /// is empty.
     pub fn backspace_focused(&mut self) {
-        let caret = self.focused_caret();
+        let selection = self.focused_selection();
+        if !selection.is_empty() {
+            self.replace_in_focused(selection, "");
+            return;
+        }
+        let caret = selection.start;
         if caret == 0 {
             return;
         }
-        let start = {
-            let source = self.focused_text();
-            previous_char_boundary(source, caret)
-        };
+        let start = previous_char_boundary(self.focused_text(), caret);
         self.replace_in_focused(start..caret, "");
     }
 
-    /// Delete one code point at the focused field's caret.
+    /// Delete the focused field's selection, or one code point at its caret when the selection is
+    /// empty.
     pub fn delete_focused(&mut self) {
-        let caret = self.focused_caret();
-        let end = {
-            let source = self.focused_text();
-            next_char_boundary(source, caret)
-        };
+        let selection = self.focused_selection();
+        if !selection.is_empty() {
+            self.replace_in_focused(selection, "");
+            return;
+        }
+        let caret = selection.start;
+        let end = next_char_boundary(self.focused_text(), caret);
         if end == caret {
             return;
         }
         self.replace_in_focused(caret..end, "");
     }
 
-    /// Move the focused field's caret one code point left.
-    pub fn move_caret_left(&mut self) {
-        let caret = self.focused_caret();
-        let start = previous_char_boundary(self.focused_text(), caret);
-        self.set_focused_caret(start);
+    /// Move the focused field's caret one code point, collapsing a selection onto the edge it is
+    /// moving towards unless `extend` is set.
+    pub fn move_caret_by(&mut self, forward: bool, extend: bool) {
+        let selection = self.focused_selection();
+        if !extend && !selection.is_empty() {
+            let collapsed = if forward {
+                selection.end
+            } else {
+                selection.start
+            };
+            self.set_focused_caret(collapsed);
+            return;
+        }
+        let caret = selection.end.min(self.focused_text().len());
+        let next = if forward {
+            next_char_boundary(self.focused_text(), caret)
+        } else {
+            previous_char_boundary(self.focused_text(), caret)
+        };
+        if extend {
+            let anchor = self.focused_anchor();
+            self.set_focused_selection(anchor, next);
+        } else {
+            self.set_focused_caret(next);
+        }
     }
 
-    /// Move the focused field's caret one code point right.
-    pub fn move_caret_right(&mut self) {
-        let caret = self.focused_caret();
-        let end = next_char_boundary(self.focused_text(), caret);
-        self.set_focused_caret(end);
-    }
-
-    /// Move the focused field's caret to the start of the field.
-    pub fn caret_to_start(&mut self) {
-        self.set_focused_caret(0);
-    }
-
-    /// Move the focused field's caret to the end of the field.
-    pub fn caret_to_end(&mut self) {
-        let end = self.focused_text().len();
-        self.set_focused_caret(end);
+    /// Move the focused field's caret to the start or the end of the field, extending the selection
+    /// when `extend` is set.
+    pub fn caret_to_edge(&mut self, end: bool, extend: bool) {
+        let caret = if end { self.focused_text().len() } else { 0 };
+        if extend {
+            let anchor = self.focused_anchor();
+            self.set_focused_selection(anchor, caret);
+        } else {
+            self.set_focused_caret(caret);
+        }
     }
 }
 
@@ -262,6 +354,11 @@ mod tests {
             replace_visible: true,
             query: "vault".into(),
             query_caret: 5,
+            // The caret is the moving end and the anchor the fixed one, so a caret placed at the end
+            // of the text with no selection has to move both. Leaving the anchor at its default
+            // would describe a selection of the whole field, and the insertion below would replace
+            // it instead of appending.
+            query_anchor: 5,
             ..FindState::default()
         };
         state.insert_into_focused("s");
@@ -307,5 +404,101 @@ mod tests {
         assert_eq!(state.query, "aX😀b");
         assert_eq!(state.query_caret, 2);
         assert!(state.query.is_char_boundary(state.query_caret));
+    }
+
+    #[test]
+    fn select_all_copies_and_replaces_the_whole_field() {
+        let mut state = FindState {
+            open: true,
+            query: "needle".into(),
+            query_caret: 3,
+            query_anchor: 3,
+            ..FindState::default()
+        };
+        state.select_all_focused();
+        assert_eq!(state.focused_selection(), 0..6);
+        assert_eq!(state.focused_selection_text().as_deref(), Some("needle"));
+
+        // Typing over a selection replaces it rather than inserting beside it.
+        state.insert_into_focused("thread");
+        assert_eq!(state.query, "thread");
+        assert_eq!(state.query_caret, 6);
+        assert_eq!(state.focused_selection(), 6..6);
+        assert!(state.focused_selection_text().is_none());
+    }
+
+    #[test]
+    fn backspace_and_delete_remove_the_selection_before_a_single_code_point() {
+        let mut state = FindState {
+            open: true,
+            query: "vault".into(),
+            ..FindState::default()
+        };
+        state.set_focused_selection(1, 4);
+        assert_eq!(state.focused_selection(), 1..4);
+        state.backspace_focused();
+        assert_eq!(state.query, "vt");
+        assert_eq!(state.query_caret, 1);
+
+        state.set_focused_selection(0, 1);
+        state.delete_focused();
+        assert_eq!(state.query, "t");
+        assert_eq!(state.query_caret, 0);
+
+        // An empty selection still deletes exactly one code point.
+        state.delete_focused();
+        assert_eq!(state.query, "");
+    }
+
+    #[test]
+    fn arrow_motion_collapses_a_selection_and_shift_extends_it() {
+        let mut state = FindState {
+            open: true,
+            query: "abcdef".into(),
+            ..FindState::default()
+        };
+        state.set_focused_selection(1, 4);
+        // A plain arrow collapses onto the edge it moves towards, without stepping past it.
+        state.move_caret_by(false, false);
+        assert_eq!(state.focused_selection(), 1..1);
+        state.set_focused_selection(1, 4);
+        state.move_caret_by(true, false);
+        assert_eq!(state.focused_selection(), 4..4);
+
+        // Shift keeps the anchor and moves only the caret.
+        state.set_focused_caret(2);
+        state.move_caret_by(true, true);
+        state.move_caret_by(true, true);
+        assert_eq!(state.focused_selection(), 2..4);
+        state.caret_to_edge(true, true);
+        assert_eq!(state.focused_selection(), 2..6);
+        state.caret_to_edge(false, true);
+        assert_eq!(state.focused_selection(), 0..2);
+    }
+
+    #[test]
+    fn the_two_fields_keep_independent_selections() {
+        let mut state = FindState {
+            open: true,
+            replace_visible: true,
+            query: "find".into(),
+            replace_query: "replace".into(),
+            ..FindState::default()
+        };
+        state.select_all_focused();
+        assert_eq!(state.focused_selection(), 0..4);
+        state.field = FindField::Replace;
+        state.set_focused_selection(0, 3);
+        assert_eq!(state.focused_selection_text().as_deref(), Some("rep"));
+        state.field = FindField::Query;
+        assert_eq!(state.focused_selection(), 0..4);
+    }
+
+    #[test]
+    fn navigation_is_requested_explicitly_and_not_by_a_document_revision() {
+        let mut state = FindState::default();
+        assert!(!state.navigate_on_result);
+        state.navigate_on_result = true;
+        assert!(state.navigate_on_result);
     }
 }

@@ -58,8 +58,8 @@ use crate::{
         icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
         search_panel::{
-            SEARCH_INPUT_HEIGHT, SEARCH_RESULT_HEIGHT, result_file_name, single_line_snippet,
-            snippet_highlights,
+            SEARCH_INPUT_HEIGHT, SEARCH_RESULT_HEIGHT, result_file_name, search_preview_excerpt,
+            single_line_snippet, snippet_highlights,
         },
         shell::{
             ACCENT, BG_CODE, BG_EDITOR, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR,
@@ -99,7 +99,7 @@ use inkvault_core::{
         export_external_entry, export_external_entry_to, external_workspace_root,
         remove_external_entry_if_safe, save_external_session,
     },
-    links::{LinkResolution, internal_link_at, resolve_wikilink},
+    links::{LinkResolution, external_link_at, internal_link_at, resolve_wikilink},
     quick_open::{PathItem, PathItemKind},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
@@ -224,6 +224,11 @@ const MINIMAP_SCROLL_FRAMES: u8 = 9;
 const MINIMAP_SCROLL_FRAME: Duration = Duration::from_millis(14);
 const SCROLL_TO_TOP_FRAMES: u8 = 9;
 const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
+/// An in-document scroll tween. Nine frames of 14 ms is about 126 ms: long enough that the eye
+/// reads motion rather than a cut, short enough that the viewport has settled before the reader
+/// looks for what moved.
+const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 9;
+const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);
 const BASE_REM_SIZE: f32 = 16.0;
 const UI_ZOOM_STEP: f32 = 0.10;
 /// One press of `Cmd+=` / `Cmd+-` while the note text owns the keyboard.
@@ -232,6 +237,78 @@ const EDITOR_FONT_SIZE_STEP: f32 = 1.0;
 /// cannot disagree about what "as small/large as it goes" means.
 const EDITOR_FONT_SIZE_MIN: f32 = 12.0;
 const EDITOR_FONT_SIZE_MAX: f32 = 28.0;
+/// Base point size of the find bar's one-line fields. Shared by the renderer and the pointer hit
+/// test so a click resolves to the glyph the user actually sees.
+const FIND_FIELD_FONT_BASE: f32 = 11.5;
+
+/// Characters of a tooltip preview that are assumed to fit on one wrapped line.
+///
+/// Only used to size the placement estimate for the hover card, never to clip text: the card is
+/// content-sized, and this just decides whether a bottom-edge row needs the above/right fallback.
+/// The card is 24 rem wide at 11 pt, which is roughly 60 average-width characters.
+const TOOLTIP_PREVIEW_LINE_CHARS: usize = 60;
+
+/// Which slot of `find_input_bounds` a find field's hit-test bounds live in.
+fn find_field_slot(field: FindField) -> usize {
+    match field {
+        FindField::Query => 0,
+        FindField::Replace => 1,
+    }
+}
+
+/// The source line an editor scroll tween should be showing at `step` of `frames`.
+///
+/// The curve is a cubic ease-out, `1 - (1 - t)^3`: most of the distance is covered early and the
+/// last frames settle gently, which is what makes a jump read as travel instead of as a teleport.
+/// `scroll_editor_to_top` drives the same curve from the other end (its remaining distance decays
+/// as `(1 - t)^3` towards zero), and the minimap's click animation uses this function directly, so
+/// every animated scroll in the editor decelerates the same way.
+///
+/// Both directions saturate rather than wrap, so a tween can never overshoot its target even if a
+/// step lands on a rounding boundary.
+#[must_use]
+fn editor_scroll_tween_line(start_line: usize, target_line: usize, step: u8, frames: u8) -> usize {
+    let t = f32::from(step) / f32::from(frames.max(1));
+    let eased = 1.0 - (1.0 - t).powi(3);
+    if target_line >= start_line {
+        start_line.saturating_add(((target_line - start_line) as f32 * eased).round() as usize)
+    } else {
+        start_line.saturating_sub(((start_line - target_line) as f32 * eased).round() as usize)
+    }
+}
+
+/// How long one glyph of the shared `◐◓◑◒` busy indicator stays on screen.
+///
+/// Time-derived rather than counter-derived, so the two busy surfaces in the window (the Read Aloud
+/// launch panel and the sidebar search field) advance in step with each other and neither has to be
+/// told that a frame happened. The step is well above the pump interval, so a surface that is
+/// redrawn at pump cadence still shows a settled glyph rather than a shimmer.
+const SPINNER_GLYPH_STEP: Duration = Duration::from_millis(140);
+
+/// The busy glyph to draw right now.
+///
+/// The glyph is a pure function of the wall clock, so any redraw for any reason produces the same
+/// answer everywhere. All a busy surface has to do is keep frames coming: the Read Aloud launch
+/// panel asks for an animation frame while synthesis is pending, and the sidebar search field is
+/// kept turning by the event pump while a content query is outstanding.
+#[must_use]
+fn loading_spinner_glyph() -> &'static str {
+    const GLYPHS: [&str; 4] = ["◐", "◓", "◑", "◒"];
+    let step = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            (elapsed.as_millis() / SPINNER_GLYPH_STEP.as_millis()) as usize
+        });
+    GLYPHS[step % GLYPHS.len()]
+}
+
+/// The tooltip key for the search result at `index`.
+///
+/// One definition, used both by the hover that opens the card and by the leave that closes it: a key
+/// the two disagree about would leave a card stranded on screen.
+fn search_result_tooltip_key(index: usize) -> String {
+    format!("search-result-{index}")
+}
 
 fn activity_rail_plugin_key(plugin_id: &str, command_id: &str) -> String {
     format!("{plugin_id}::{command_id}")
@@ -603,6 +680,168 @@ fn trailing_ellipsis_to_width(
         }
     }
     format!("{}…", &value[..best])
+}
+
+/// A single-line excerpt of `value` that still contains `focus`, clipped to `max_width_px`.
+///
+/// [`trailing_ellipsis_to_width`] keeps the head of a string, which is the right cut for a file
+/// name but the wrong one for a search snippet: the match sits somewhere in the middle, and cutting
+/// from the left alone pushes it past the visible edge exactly when the reader needs to see it. This
+/// centres the excerpt on `focus` instead -- biased left of centre -- so a row's second line always
+/// shows the matched text, and returns every prepared `ranges` entry rebased onto the excerpt so the
+/// caller can highlight without re-scanning for terms on the render path.
+///
+/// The character budget comes from one measurement of the whole value
+/// (`average_advance = total_width / char_count`) rather than a per-character shaping loop, and the
+/// exact clip is then delegated back to [`trailing_ellipsis_to_width`], which only ever removes
+/// characters from the *tail*. That ordering is the whole trick: because the match is placed left of
+/// centre, a tail-only trim can never cut it off.
+#[must_use]
+fn excerpt_around_ranges_to_width(
+    window: &mut Window,
+    value: &str,
+    focus: Range<usize>,
+    ranges: &[Range<usize>],
+    max_width_px: f32,
+    font_family: &str,
+    font_size_px: f32,
+) -> (String, Vec<Range<usize>>) {
+    /// Head-anchored cut with every range rebased onto the shorter text.
+    fn head_cut(
+        window: &mut Window,
+        value: &str,
+        ranges: &[Range<usize>],
+        max_width_px: f32,
+        font_family: &str,
+        font_size_px: f32,
+    ) -> (String, Vec<Range<usize>>) {
+        let clipped =
+            trailing_ellipsis_to_width(window, value, max_width_px, font_family, font_size_px);
+        let rebased = ranges
+            .iter()
+            .filter_map(|range| {
+                let start = clamp_char_boundary(&clipped, range.start.min(clipped.len()));
+                let end = clamp_char_boundary(&clipped, range.end.min(clipped.len()));
+                (start < end).then_some(start..end)
+            })
+            .collect();
+        (clipped, rebased)
+    }
+
+    if value.is_empty() || max_width_px <= 0.5 {
+        return (String::new(), Vec::new());
+    }
+    // Nothing to centre on when the caller has no usable match: an empty range, a range past the
+    // end, or one that does not sit on char boundaries. The head cut is still the right answer.
+    let focus_is_real = focus.start < focus.end
+        && focus.end <= value.len()
+        && value.is_char_boundary(focus.start)
+        && value.is_char_boundary(focus.end);
+    if !focus_is_real {
+        return head_cut(
+            window,
+            value,
+            ranges,
+            max_width_px,
+            font_family,
+            font_size_px,
+        );
+    }
+    let total = shaped_single_line_width(window, value, font_family, font_size_px);
+    if total <= max_width_px {
+        return (value.to_owned(), ranges.to_vec());
+    }
+    let char_count = value.chars().count();
+    let focus_start_char = value[..focus.start].chars().count();
+    let focus_chars = value[focus.start..focus.end].chars().count().max(1);
+    let Some(char_window) = match_centred_char_window(
+        char_count,
+        focus_start_char,
+        focus_chars,
+        total,
+        max_width_px,
+    ) else {
+        return head_cut(
+            window,
+            value,
+            ranges,
+            max_width_px,
+            font_family,
+            font_size_px,
+        );
+    };
+    let (start_char, end_char) = (char_window.start, char_window.end);
+    let byte_at = |char_index: usize| {
+        value
+            .char_indices()
+            .nth(char_index)
+            .map_or(value.len(), |(index, _)| index)
+    };
+    let start_byte = byte_at(start_char);
+    let end_byte = byte_at(end_char);
+    let mut excerpt = String::new();
+    if start_char > 0 {
+        excerpt.push('…');
+    }
+    let body_offset = excerpt.len();
+    excerpt.push_str(&value[start_byte..end_byte]);
+    if end_char < char_count {
+        excerpt.push('…');
+    }
+    let clipped =
+        trailing_ellipsis_to_width(window, &excerpt, max_width_px, font_family, font_size_px);
+    let shift = body_offset as isize - start_byte as isize;
+    let rebased = ranges
+        .iter()
+        .filter_map(|range| {
+            let start =
+                clamp_char_boundary(&clipped, (range.start as isize + shift).max(0) as usize);
+            let end = clamp_char_boundary(&clipped, (range.end as isize + shift).max(0) as usize);
+            let end = end.min(clipped.len());
+            let start = start.min(end);
+            (start < end).then_some(start..end)
+        })
+        .collect();
+    (clipped, rebased)
+}
+
+/// Which char range of a value a match-centred excerpt should cover.
+///
+/// Split out of [`excerpt_around_ranges_to_width`] so the placement rule can be exercised without a
+/// text system: `total_width_px` is the measured width of the whole value, and the character budget
+/// follows from its average advance. `None` means there is nothing to centre on -- the value has no
+/// characters, the measurement is degenerate, or the focus is outside it -- and the caller falls
+/// back to its head-anchored cut.
+///
+/// The match is placed a third of the way in rather than exactly centred. That is what makes the
+/// caller's tail-only clip safe: if the average advance over-estimates the real budget the excerpt
+/// comes out too long, the clip trims it from the right, and the match is still far enough left to
+/// survive. Half the slack would put it on the boundary instead, where any over-estimate loses it.
+#[must_use]
+fn match_centred_char_window(
+    char_count: usize,
+    focus_start_char: usize,
+    focus_chars: usize,
+    total_width_px: f32,
+    max_width_px: f32,
+) -> Option<Range<usize>> {
+    if char_count == 0 || focus_chars == 0 || focus_start_char >= char_count || max_width_px <= 0.5
+    {
+        return None;
+    }
+    let average_advance = total_width_px / char_count as f32;
+    if !average_advance.is_finite() || average_advance <= 0.0 {
+        return None;
+    }
+    let budget = ((max_width_px / average_advance).floor() as usize).max(1);
+    let start = if focus_chars >= budget {
+        // The match alone fills the line; there is no slack to spend on leading context.
+        focus_start_char
+    } else {
+        focus_start_char.saturating_sub((budget - focus_chars) / 3)
+    };
+    let end = start.saturating_add(budget).min(char_count);
+    (start < end).then_some(start..end)
 }
 
 #[derive(Clone, Debug)]
@@ -4091,8 +4330,9 @@ struct PendingEditorBlockLayout {
 #[derive(Clone, Debug)]
 struct PendingTransformPreview {
     plan: TransformPlan,
-    before_lines: Arc<[crate::plugins::transform::TransformPreviewLine]>,
-    after_lines: Arc<[crate::plugins::transform::TransformPreviewLine]>,
+    /// Aligned side-by-side rows. One row is one *change*, so a deleted line carries a `None` after
+    /// half instead of being paired with whatever line sits at the same index.
+    rows: Arc<[crate::plugins::transform::TransformPreviewRow]>,
 }
 
 #[derive(Clone, Debug)]
@@ -4621,8 +4861,21 @@ struct FileTooltipOverlay {
     key: String,
     headline: SharedString,
     details: Vec<SharedString>,
+    /// Optional wrapped, match-highlighted excerpt of the note, shown under the details.
+    preview: Option<FileTooltipPreview>,
     anchor: Point<Pixels>,
     placement: FileTooltipPlacement,
+}
+
+/// The wrapped excerpt a file tooltip can carry, with the matched ranges inside `text`.
+///
+/// Kept as text plus ranges rather than a pre-built `StyledText` so the overlay stays plain data:
+/// the element is assembled during the render that shows it, and the placement estimate can measure
+/// the text without touching the text system.
+#[derive(Clone)]
+struct FileTooltipPreview {
+    text: SharedString,
+    highlights: Vec<Range<usize>>,
 }
 
 struct TtsRenderQueueTooltip {
@@ -4801,6 +5054,13 @@ pub struct WorkspaceWindow {
     /// of Spotlight/global search can be visible, so they intentionally share this input surface.
     search_input_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     search_mouse_selection_anchor_utf16: Option<usize>,
+    /// Hit-test geometry for the find bar's two one-line fields, indexed by `find_field_slot`.
+    ///
+    /// Both fields are painted in the same frame, so one shared cell would only ever describe the
+    /// last one painted; the slot is what lets a press on either field resolve to the right text.
+    find_input_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 2]>>,
+    /// The fixed end of a find-field drag-selection, in bytes into the focused field.
+    find_mouse_selection_anchor: Option<usize>,
     git_history_list: ListState,
     git_changes_list: ListState,
     caret_visible: bool,
@@ -4817,6 +5077,13 @@ pub struct WorkspaceWindow {
     context_menu: Option<ContextMenuState>,
     file_tooltip_generation: u64,
     file_tooltip_pending_key: Option<String>,
+    /// Excerpt for a tooltip whose hover delay has not elapsed yet.
+    ///
+    /// A search-result preview is read off the UI thread while the 450 ms hover delay runs, so it can
+    /// land before the overlay exists. Parking it here, tagged with the generation it was requested
+    /// for, lets the delay attach it instead of racing it. A stale entry can never be picked up:
+    /// generations only increase, and both `begin_file_tooltip` and `end_file_tooltip` bump one.
+    file_tooltip_pending_preview: Option<(u64, FileTooltipPreview)>,
     file_tooltip_overlay: Option<FileTooltipOverlay>,
     vault_switcher_open: bool,
     vault_switcher_query: String,
@@ -4837,6 +5104,18 @@ pub struct WorkspaceWindow {
     sidebar_resize_hovered: bool,
     scrollbar_drag: Option<ScrollbarDrag>,
     scroll_to_top_generation: u64,
+    /// Supersedes an in-flight editor scroll tween.
+    ///
+    /// Every jump to a new in-document position bumps this, and so does every gesture that moves
+    /// the viewport by hand, so a tween can neither outlive the request that started it nor fight a
+    /// drag. See `animate_editor_scroll_to_source_line`.
+    editor_scroll_tween_generation: u64,
+    /// A source line the next `tick` should animate to.
+    ///
+    /// The request is queued rather than started where it is made because the jump is decided during
+    /// the editor's render (that is where a pending scroll is turned into a line), and a render
+    /// phase must not start a task that will immediately invalidate the view it is building.
+    editor_scroll_tween_request: Option<usize>,
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
     pending_file_operation: Option<PendingFileOperation>,
     pending_vault_switch: Option<PendingVaultSwitch>,
@@ -4859,6 +5138,17 @@ pub struct WorkspaceWindow {
     /// watcher is the primary authority for external changes, but it cannot see a change that
     /// landed while the process was suspended, so activation is the second, cheap safety net.
     _window_activation_subscription: gpui::Subscription,
+}
+
+/// What a link under the caret resolves to, decided while the document is still borrowed.
+///
+/// The classification has to happen under the borrow, but the actions must not: the external branch
+/// calls into the platform and the vault branch navigates, and both mutate the workspace.
+enum LinkDestination {
+    /// A destination the operating system's link handler opens.
+    External(String),
+    /// A vault note, resolved against the tree the way a wikilink is.
+    Vault(VaultRelativePath, String),
 }
 
 impl WorkspaceWindow {
@@ -5093,6 +5383,8 @@ impl WorkspaceWindow {
             ime_marked_range: None,
             search_input_bounds: Rc::new(RefCell::new(None)),
             search_mouse_selection_anchor_utf16: None,
+            find_input_bounds: Rc::new(RefCell::new([None, None])),
+            find_mouse_selection_anchor: None,
             git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
             git_changes_list: ListState::new(0, ListAlignment::Top, px(160.0)),
             caret_visible: true,
@@ -5107,6 +5399,7 @@ impl WorkspaceWindow {
             context_menu: None,
             file_tooltip_generation: 0,
             file_tooltip_pending_key: None,
+            file_tooltip_pending_preview: None,
             file_tooltip_overlay: None,
             vault_switcher_open: false,
             vault_switcher_query: String::new(),
@@ -5124,6 +5417,8 @@ impl WorkspaceWindow {
             sidebar_resize_hovered: false,
             scrollbar_drag: None,
             scroll_to_top_generation: 0,
+            editor_scroll_tween_generation: 0,
+            editor_scroll_tween_request: None,
             pending_tab_close: HashMap::new(),
             pending_file_operation: None,
             pending_vault_switch: None,
@@ -5212,6 +5507,19 @@ impl WorkspaceWindow {
             self.persist_vault_presentation();
         }
         let mut changed = focus_cleared;
+        // Started here rather than where the jump was decided: the decision happens during the
+        // editor's render, and a render phase must not spawn a task that invalidates the view it is
+        // building. One pump of latency (at most `EVENT_PUMP`) is invisible, and the viewport has
+        // deliberately not moved in the meantime.
+        changed |= self.start_pending_editor_scroll_tween(cx);
+        // The sidebar search spinner is a time-derived glyph, so it only turns when the window
+        // redraws. The pump already wakes at `EVENT_PUMP` whether or not anything happened, so
+        // reporting a change here is all the frame demand it needs -- and it stops the moment the
+        // worker answers, because that is what clears the flag. Gated on the panel being on screen:
+        // a Spotlight query runs with no spinner to turn, and must not drive redraws for one.
+        if self.search.mode == SearchMode::Global && self.search.search_in_flight {
+            changed = true;
+        }
         while let Ok(event) = self.events_rx.try_recv() {
             self.apply_event(event);
             changed = true;
@@ -5634,6 +5942,10 @@ impl WorkspaceWindow {
         // callback from an earlier Enter/soft-wrap can snap the viewport back after the user has
         // already moved it manually.
         self.cancel_pending_caret_reveal();
+        // The same argument applies to an in-flight scroll tween: a find hit or a search jump may
+        // still be easing towards its target when the user takes over, and an animation that kept
+        // pulling the list would read as the viewport fighting the wheel.
+        self.cancel_editor_scroll_tween();
         let active = !matches!(
             self.read_aloud.status,
             PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
@@ -6838,18 +7150,14 @@ impl WorkspaceWindow {
                 tracing::debug!(
                     target: "inkvault::plugins",
                     request_id,
-                    before_rows = diff.before.len(),
-                    after_rows = diff.after.len(),
+                    preview_rows = diff.rows.len(),
                     elapsed_ms = elapsed.as_millis() as u64,
                     "complete transform preview prepared"
                 );
-                workspace
-                    .transform_diff_list
-                    .reset(diff.before.len().max(diff.after.len()));
+                workspace.transform_diff_list.reset(diff.rows.len());
                 workspace.pending_transform_preview = Some(PendingTransformPreview {
                     plan,
-                    before_lines: diff.before,
-                    after_lines: diff.after,
+                    rows: diff.rows,
                 });
                 workspace.show_notice("Transform preview ready");
                 cx.notify();
@@ -6998,11 +7306,17 @@ impl WorkspaceWindow {
                         .and_then(|session| session.entry_for_cache(&relative_path))
                         .is_some_and(|entry| entry.original_path.is_none());
                     if !is_unsourced_mirror {
-                        // Normal Obsidian-style notes enter the filename editor. Managed
-                        // unsourced mirrors instead keep their opaque UUID filename hidden and
-                        // derive their visible title from content, so focus stays in the editor.
-                        self.begin_rename_on(file_id, RenameSurface::Header);
-                        let _ = self.select_all_rename();
+                        // A new note opens with the caret in the body. The inline title is a virtual
+                        // row the editor draws above the source, so the rename editor that used to
+                        // open here owned the first keystrokes of a note the writer had just asked
+                        // for: the name had already been chosen by the vault and validated on disk,
+                        // and typing into the body is the only thing the gesture asked for. The
+                        // caret is placed explicitly because a note restored from a tab keeps that
+                        // tab's saved caret, which is not where a freshly created file should start.
+                        // `F2` and a click on the header still rename. Managed unsourced mirrors are
+                        // left alone: their opaque UUID filename is hidden, their visible title comes
+                        // from content, and their body may open on generated text.
+                        self.focus_editor_body_start();
                     }
                 }
                 self.mark_session_dirty();
@@ -9634,7 +9948,17 @@ impl WorkspaceWindow {
         format!("{base} renamed")
     }
 
-    fn focus_active_editor_start_after_rename(&mut self) {
+    /// Put the caret at the start of the note body and bring the viewport with it.
+    ///
+    /// The inline title is a virtual row the editor draws above the source, so "the first field"
+    /// and "the start of the body" are different places. Two gestures mean the latter: committing a
+    /// rename, which has just been typing in the title and should hand the note back to the body,
+    /// and creating a note, where the name is already chosen and the writer wants to write. This is
+    /// also where a stale caret is cleared — a restored tab carries the caret it was saved with, and
+    /// a freshly created file must not inherit one. The whole editor-side transient state is dropped
+    /// together with the cursor so no in-flight IME composition, drag anchor or vertical-motion
+    /// column survives a jump to the top of a different note.
+    fn focus_editor_body_start(&mut self) {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
@@ -9690,7 +10014,7 @@ impl WorkspaceWindow {
             let focus_editor = edit.focus_editor_after_commit;
             self.rename_edit = None;
             if focus_editor {
-                self.focus_active_editor_start_after_rename();
+                self.focus_editor_body_start();
             }
             return true;
         }
@@ -9749,7 +10073,7 @@ impl WorkspaceWindow {
             new_stem: edit.value,
         });
         if focus_editor {
-            self.focus_active_editor_start_after_rename();
+            self.focus_editor_body_start();
         }
         true
     }
@@ -10457,25 +10781,47 @@ impl WorkspaceWindow {
         // the keyboard, so a paste cannot land in a field that is no longer the visible target.
         self.find.input_focused = false;
         let caret = self.search_input_utf16_for_point(event.position, window);
-        let anchor = if event.modifiers.shift {
-            let range = self
-                .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
-                .unwrap_or(caret..caret);
-            if self.search.input_selection_reversed {
-                range.end
-            } else {
-                range.start
-            }
+        // Only a plain press starts a drag selection; the word and select-all gestures are complete
+        // on mouse-down, exactly like the find bar and the rename field.
+        self.search_mouse_selection_anchor_utf16 = None;
+        if event.click_count >= 3 {
+            // A one-line field has no line to select, so the third click means "all of it".
+            let end = self.search.query.encode_utf16().count();
+            self.set_search_input_selection(0, end);
+        } else if event.click_count == 2 {
+            let word = self.search_input_word_utf16(caret);
+            self.set_search_input_selection(word.start, word.end);
         } else {
-            caret
-        };
-        self.set_search_input_selection(anchor, caret);
-        self.search_mouse_selection_anchor_utf16 = Some(anchor);
+            let anchor = if event.modifiers.shift {
+                let range = self
+                    .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
+                    .unwrap_or(caret..caret);
+                if self.search.input_selection_reversed {
+                    range.end
+                } else {
+                    range.start
+                }
+            } else {
+                caret
+            };
+            self.set_search_input_selection(anchor, caret);
+            self.search_mouse_selection_anchor_utf16 = Some(anchor);
+        }
         self.reset_caret_blink();
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
+    /// The UTF-16 range of the word under `caret_utf16` in the sidebar search field.
+    ///
+    /// The query is segmented as a string and the answer converted back into the field's UTF-16
+    /// offsets, so this field shares the segmenter the find bar and the rename field already use --
+    /// `rename_word_range` despite its name -- instead of growing a second notion of what a word is.
+    fn search_input_word_utf16(&self, caret_utf16: usize) -> Range<usize> {
+        word_range_utf16(&self.search.query, caret_utf16)
+    }
+
+    /// Extend the sidebar search selection while the left button is held.
     fn update_search_input_drag(
         &mut self,
         event: &MouseMoveEvent,
@@ -11546,6 +11892,11 @@ impl WorkspaceWindow {
             self.search.last_dispatched_scope = scope;
             self.search.last_dispatched_forced_raw = forced_raw;
             self.search.last_dispatched_options = options;
+            // The navigation-first rows stay on screen while the full-text query runs, so the
+            // sidebar looks the same whether results are a keystroke away or the worker is still
+            // busy. This flag is the only thing that distinguishes the two, and it drives the
+            // spinner next to the field.
+            self.search.search_in_flight = true;
             return true;
         }
         false
@@ -11560,6 +11911,10 @@ impl WorkspaceWindow {
                 indexed_documents,
                 stats,
             } if generation == self.search.generation => {
+                // The answer to the current query landed, so the spinner comes down. A result for
+                // an older generation is a superseded request and must not clear a newer one's
+                // spinner, which is why this sits inside the generation guard.
+                self.search.search_in_flight = false;
                 if self.app.diagnostics || render_telemetry::enabled() {
                     let vault_markdown_files = self
                         .vault
@@ -11660,6 +12015,7 @@ impl WorkspaceWindow {
                 generation,
                 message,
             } if generation == self.search.generation => {
+                self.search.search_in_flight = false;
                 match self.search.mode {
                     SearchMode::Spotlight => self.search.spotlight_content.clear(),
                     SearchMode::Global => self.search.clear_global_results(),
@@ -11667,8 +12023,16 @@ impl WorkspaceWindow {
                 }
                 self.app.status_message = Some(message);
             }
-            SearchWorkerResult::Cancelled { .. }
-            | SearchWorkerResult::Results { .. }
+            // A cancellation for the *current* generation is a terminal answer: the worker was
+            // interrupted before it produced anything, and nothing else is coming. One for an older
+            // generation is a superseded request whose replacement is still running, so the spinner
+            // stays up until that replacement answers.
+            SearchWorkerResult::Cancelled { generation } => {
+                if generation == self.search.generation {
+                    self.search.search_in_flight = false;
+                }
+            }
+            SearchWorkerResult::Results { .. }
             | SearchWorkerResult::InvalidQuery { .. }
             | SearchWorkerResult::Failed { .. } => {}
         }
@@ -12104,6 +12468,9 @@ impl WorkspaceWindow {
         self.find.active_index = 0;
         self.find.last_request = None;
         self.find.error = None;
+        // A query edit is a navigation request: the first match at or after the caret is what the
+        // writer is asking for. A *document* revision re-dispatch is not, and must not scroll.
+        self.find.navigate_on_result = true;
     }
 
     fn handle_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -12138,10 +12505,12 @@ impl WorkspaceWindow {
                 self.find.delete_focused();
                 query_changed = self.find.field == FindField::Query;
             }
-            "left" => self.find.move_caret_left(),
-            "right" => self.find.move_caret_right(),
-            "home" => self.find.caret_to_start(),
-            "end" => self.find.caret_to_end(),
+            // A plain arrow collapses a selection onto the edge it moves towards; `Shift` keeps the
+            // anchor and moves the caret, which is the selection gesture every text field has.
+            "left" => self.find.move_caret_by(false, modifiers.shift),
+            "right" => self.find.move_caret_by(true, modifiers.shift),
+            "home" => self.find.caret_to_edge(false, modifiers.shift),
+            "end" => self.find.caret_to_edge(true, modifiers.shift),
             _ => {
                 if modifiers.platform || modifiers.control || modifiers.alt {
                     // Every other chord belongs to an action binding -- paste, select-all, the
@@ -12232,6 +12601,10 @@ impl WorkspaceWindow {
         match applied {
             Some(Ok(Some(outcome))) => {
                 self.platform_edit_applied(document_id, &outcome, cx);
+                // "Replace and find next": the caret now sits after the insertion, and the
+                // re-dispatched match set has to re-anchor on it and reveal it. That is a
+                // navigation request even though the query did not change.
+                self.find.navigate_on_result = true;
                 self.show_notice(if count == 1 {
                     "Replaced 1 match · one Undo step".to_owned()
                 } else {
@@ -12265,6 +12638,38 @@ impl WorkspaceWindow {
             return false;
         }
         self.insert_find_text(&text)
+    }
+
+    /// Copy the focused find field's selection, if any.
+    fn copy_find_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.find.focused_selection_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    /// Cut the focused find field's selection, if any.
+    fn cut_find_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.find.focused_selection_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let range = self.find.focused_selection();
+        self.find.replace_in_focused(range, "");
+        if self.find.field == FindField::Query {
+            self.find_query_mutated();
+        }
+        true
+    }
+
+    /// `Cmd+A` inside the find bar selects the focused field's text, never the note's.
+    fn select_all_find(&mut self) -> bool {
+        if self.find.focused_text().is_empty() {
+            return false;
+        }
+        self.find.select_all_focused();
+        true
     }
 
     /// Insert `text` at the focused find field's caret.
@@ -12309,6 +12714,7 @@ impl WorkspaceWindow {
         self.find.active_index = 0;
         self.find.last_request = None;
         self.find.error = None;
+        self.find.navigate_on_result = true;
         cx.notify();
     }
 
@@ -12370,17 +12776,27 @@ impl WorkspaceWindow {
         self.find.result_options = result.options;
         self.find.error = result.error;
         self.find.ranges = result.ranges;
+        // Consume the navigation request once. A result that arrives because the *document* changed
+        // under an open bar refreshes the match set in place: it must not re-anchor the active
+        // index on the caret and it must not scroll, or typing in the note while the bar is open
+        // yanks the viewport to the active hit on every keystroke.
+        let navigate = std::mem::take(&mut self.find.navigate_on_result);
         if self.find.ranges.is_empty() {
             self.find.active_index = 0;
             return true;
         }
-        self.find.active_index = self
-            .find
-            .ranges
-            .iter()
-            .position(|range| range.start.0 >= cursor)
-            .unwrap_or(0);
-        self.scroll_to_active_find_match();
+        if navigate {
+            self.find.active_index = self
+                .find
+                .ranges
+                .iter()
+                .position(|range| range.start.0 >= cursor)
+                .unwrap_or(0);
+            self.scroll_to_active_find_match();
+        } else {
+            // The old index may point past a match set that just shrank; clamp instead of trusting.
+            self.find.active_index = self.find.active_index.min(self.find.ranges.len() - 1);
+        }
         true
     }
 
@@ -12432,39 +12848,58 @@ impl WorkspaceWindow {
         self.editor.pending_scroll_line = None;
     }
 
-    fn open_internal_link_at(&mut self, offset: SourceOffset, cx: &mut Context<Self>) -> bool {
+    /// Activate the link under `offset`, returning whether there was a link there at all.
+    ///
+    /// A destination with an openable scheme goes to the system URL handler -- the same call a
+    /// browser makes, so the user's default browser and mail client are honoured. Anything else is
+    /// a vault path and resolves against the note tree.
+    fn open_link_at(&mut self, offset: SourceOffset, cx: &mut Context<Self>) -> bool {
         let Some(document_id) = self.vault.active_document else {
             return false;
         };
-        let Some((current_path, target)) =
-            self.vault.documents.get(&document_id).and_then(|document| {
-                let source = document.editor.source();
-                internal_link_at(&source, offset)
-                    .map(|link| (document.relative_path.clone(), link.target))
-            })
-        else {
+        let destination = self.vault.documents.get(&document_id).and_then(|document| {
+            let source = document.editor.source();
+            if let Some(link) = internal_link_at(&source, offset) {
+                return Some(LinkDestination::Vault(
+                    document.relative_path.clone(),
+                    link.target,
+                ));
+            }
+            external_link_at(&source, offset).map(LinkDestination::External)
+        });
+        let Some(destination) = destination else {
             return false;
         };
 
-        match resolve_wikilink(&self.vault.tree, &current_path, &target) {
-            LinkResolution::Resolved(file_id) => {
-                self.search.pending_jump = None;
-                self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
-                cx.notify();
+        match destination {
+            LinkDestination::External(url) => {
+                // `App::open_url` is GPUI's own platform hook: macOS goes through
+                // `NSWorkspace openURL:`, so the destination never passes through a shell.
+                cx.open_url(&url);
                 true
             }
-            LinkResolution::Ambiguous(matches) => {
-                self.show_notice(format!(
-                    "Link is ambiguous: {target} ({} matching notes)",
-                    matches.len()
-                ));
-                cx.notify();
-                true
-            }
-            LinkResolution::Missing => {
-                self.show_notice(format!("Link target not found: {target}"));
-                cx.notify();
-                true
+            LinkDestination::Vault(current_path, target) => {
+                match resolve_wikilink(&self.vault.tree, &current_path, &target) {
+                    LinkResolution::Resolved(file_id) => {
+                        self.search.pending_jump = None;
+                        self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                        cx.notify();
+                        true
+                    }
+                    LinkResolution::Ambiguous(matches) => {
+                        self.show_notice(format!(
+                            "Link is ambiguous: {target} ({} matching notes)",
+                            matches.len()
+                        ));
+                        cx.notify();
+                        true
+                    }
+                    LinkResolution::Missing => {
+                        self.show_notice(format!("Link target not found: {target}"));
+                        cx.notify();
+                        true
+                    }
+                }
             }
         }
     }
@@ -12478,8 +12913,8 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        if !self.open_internal_link_at(offset, cx) {
-            self.show_notice("No internal link at caret");
+        if !self.open_link_at(offset, cx) {
+            self.show_notice("No link at caret");
             cx.notify();
         }
     }
@@ -12516,51 +12951,21 @@ impl WorkspaceWindow {
         self.open_vault_manager(window, cx);
     }
 
-    fn set_ui_zoom(&mut self, requested: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let top_line = self.editor_list.logical_scroll_top().item_ix;
-        let previous = self.app.settings.ui_zoom;
-        let zoom = requested.clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
-        if (previous - zoom).abs() < f32::EPSILON {
-            return;
-        }
-        self.app.settings.ui_zoom = zoom;
-        window.set_rem_size(px(BASE_REM_SIZE * zoom));
-        // Tree rows are fixed in rem units, so cached ListState measurements must not survive a
-        // global rem-scale change. Rebuild its lightweight row geometry on the next render.
-        self.tree_list.reset(0);
-        self.tree_list_ids.clear();
-        // Direct-pixel editor metrics and rem-based shell metrics change together. Reset the
-        // virtual list so cached row heights cannot survive the scale transition.
-        self.editor.invalidate_projection();
-        self.editor_list_document = None;
-        self.editor_list_revision = None;
-        self.editor.pending_scroll_line = Some(top_line);
-        self.persist_app_settings();
-        self.show_notice(format!("Zoom {}%", (zoom * 100.0).round() as u32));
-        cx.notify();
-    }
-
-    fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
         if self.zoom_shortcut_targets_editor() {
             self.step_editor_font_size(EDITOR_FONT_SIZE_STEP, cx);
-        } else {
-            self.set_ui_zoom(self.app.settings.ui_zoom + UI_ZOOM_STEP, window, cx);
         }
     }
 
-    fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
         if self.zoom_shortcut_targets_editor() {
             self.step_editor_font_size(-EDITOR_FONT_SIZE_STEP, cx);
-        } else {
-            self.set_ui_zoom(self.app.settings.ui_zoom - UI_ZOOM_STEP, window, cx);
         }
     }
 
-    fn on_zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
         if self.zoom_shortcut_targets_editor() {
             self.set_editor_font_size(DEFAULT_EDITOR_FONT_SIZE, cx);
-        } else {
-            self.set_ui_zoom(1.0, window, cx);
         }
     }
 
@@ -12569,9 +12974,15 @@ impl WorkspaceWindow {
     /// GPUI dispatches a key binding before `on_key_down`, so the routing decision has to live in
     /// the action handler. Every text field, overlay and modal in the workspace takes the keyboard
     /// before the editor does; this predicate mirrors the early returns in `on_key_down`, and when
-    /// none of them is active the note text is the input target. In that state the shortcut resizes
-    /// the note's text — what a writer expects from the same keys a browser uses for page zoom —
-    /// and the application's own rem scale stays available from the Settings window.
+    /// none of them is active the note text is the input target.
+    ///
+    /// The shortcuts resize the note text and nothing else. The application's own rem scale is a
+    /// window-layout setting rather than a typography one: rescaling the whole interface from a
+    /// chord pressed while the caret sits in a note is a change the user did not ask for and cannot
+    /// see the extent of until the shell reflows. It stays reachable from Settings ▸ Appearance ▸
+    /// Interface zoom, where the change is explicit and the percentage is visible. The predicate is
+    /// still consulted, so the chord stays inert while a modal or a text field owns the keyboard —
+    /// it just has no second target to fall back to.
     #[must_use]
     fn zoom_shortcut_targets_editor(&self) -> bool {
         self.font_picker.is_none()
@@ -12952,6 +13363,70 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Drop any in-flight editor scroll animation.
+    ///
+    /// A tween is a suggestion about where the viewport should be; the moment the user moves it
+    /// themselves the suggestion is wrong, and an animation that kept pulling the list back would
+    /// fight the drag. Every manual-scroll gesture calls this, and so does a newer jump.
+    fn cancel_editor_scroll_tween(&mut self) {
+        self.editor_scroll_tween_request = None;
+        self.editor_scroll_tween_generation = self.editor_scroll_tween_generation.wrapping_add(1);
+    }
+
+    /// Queue an animated move of the editor viewport to `target_source_line`.
+    ///
+    /// The request is stored, not started: the caller is the editor's render, where the pending
+    /// scroll is resolved into a line, and a render phase must not spawn a task that will invalidate
+    /// the view it is in the middle of building. `tick` starts the tween on the next pump, which is
+    /// one frame later at most and leaves the viewport exactly where it was in the meantime.
+    ///
+    /// Storing the request also cancels whatever was already running, so the new tween starts from
+    /// wherever the previous one had reached instead of from its original start line.
+    fn request_animated_editor_scroll(&mut self, target_source_line: usize) {
+        if self.editor_list.item_count() == 0 {
+            return;
+        }
+        self.cancel_editor_scroll_tween();
+        self.editor_scroll_tween_request = Some(target_source_line);
+    }
+
+    /// Start the tween queued by [`Self::request_animated_editor_scroll`], if there is one.
+    ///
+    /// Returns whether a tween was started, so the caller can report a change and get a repaint.
+    fn start_pending_editor_scroll_tween(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(target_source_line) = self.editor_scroll_tween_request.take() else {
+            return false;
+        };
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        if self.editor_list.item_count() == 0 {
+            return false;
+        }
+        let start_source_line = self.current_editor_top_source_line(document_id);
+        let frames = EDITOR_SCROLL_TWEEN_FRAMES;
+        let generation = self.editor_scroll_tween_generation;
+        cx.spawn(async move |this, cx| {
+            for step in 1..=frames {
+                Timer::after(EDITOR_SCROLL_TWEEN_FRAME).await;
+                let _ = this.update(cx, move |workspace, cx| {
+                    if workspace.editor_scroll_tween_generation != generation {
+                        return;
+                    }
+                    let line = editor_scroll_tween_line(
+                        start_source_line,
+                        target_source_line,
+                        step,
+                        frames,
+                    );
+                    workspace.scroll_editor_to_source_line(line, cx);
+                });
+            }
+        })
+        .detach();
+        true
+    }
+
     fn animate_editor_to_minimap_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
         let Some(document_id) = self.vault.active_document else {
             return;
@@ -12978,17 +13453,12 @@ impl WorkspaceWindow {
                     if workspace.minimap_scroll_generation != generation {
                         return;
                     }
-                    let t = f32::from(step) / f32::from(MINIMAP_SCROLL_FRAMES);
-                    let eased = 1.0 - (1.0 - t).powi(3);
-                    let source_line = if target_line >= start_line {
-                        start_line.saturating_add(
-                            ((target_line - start_line) as f32 * eased).round() as usize,
-                        )
-                    } else {
-                        start_line.saturating_sub(
-                            ((start_line - target_line) as f32 * eased).round() as usize,
-                        )
-                    };
+                    let source_line = editor_scroll_tween_line(
+                        start_line,
+                        target_line,
+                        step,
+                        MINIMAP_SCROLL_FRAMES,
+                    );
                     workspace.scroll_editor_to_source_line(source_line, cx);
                 });
             }
@@ -13714,7 +14184,7 @@ impl WorkspaceWindow {
                             new_stem: pending.new_stem,
                         });
                         if focus_editor {
-                            self.focus_active_editor_start_after_rename();
+                            self.focus_editor_body_start();
                         }
                     }
                     Err(message) => {
@@ -15222,10 +15692,17 @@ impl WorkspaceWindow {
             self.file_tooltip_overlay = None;
             cx.notify();
         }
+        // A preview read off the UI thread can beat the hover delay; see the field's comment.
+        let preview = self
+            .file_tooltip_pending_preview
+            .take()
+            .filter(|(requested, _)| *requested == generation)
+            .map(|(_, preview)| preview);
         let tooltip = FileTooltipOverlay {
             key,
             headline,
             details,
+            preview,
             anchor: window.mouse_position(),
             placement,
         };
@@ -15245,6 +15722,29 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    /// Attach a hover preview to the tooltip `generation` belongs to.
+    ///
+    /// Called from the background read that produced it. The tooltip may already be on screen, in
+    /// which case the preview is added in place and the card grows; if the hover delay has not
+    /// elapsed yet it is parked for `begin_file_tooltip` to pick up. Either way the generation check
+    /// is the whole safety property: a preview for a hover the pointer has already left is dropped.
+    fn attach_file_tooltip_preview(
+        &mut self,
+        generation: u64,
+        preview: FileTooltipPreview,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_tooltip_generation != generation {
+            return;
+        }
+        let Some(overlay) = self.file_tooltip_overlay.as_mut() else {
+            self.file_tooltip_pending_preview = Some((generation, preview));
+            return;
+        };
+        overlay.preview = Some(preview);
+        cx.notify();
+    }
+
     fn end_file_tooltip(&mut self, key: &str, cx: &mut Context<Self>) {
         let owns_pending = self.file_tooltip_pending_key.as_deref() == Some(key);
         let owns_visible = self
@@ -15256,9 +15756,60 @@ impl WorkspaceWindow {
         }
         self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);
         self.file_tooltip_pending_key = None;
+        self.file_tooltip_pending_preview = None;
         if self.file_tooltip_overlay.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Show the hover card for a sidebar search result.
+    ///
+    /// The card opens with the same name/path pair the file rows use, so the two lists read alike,
+    /// and then adds the part a file row cannot have: an excerpt of the note around the match, with
+    /// the match highlighted. That needs the note's text, which the search index deliberately does
+    /// not keep, so it is read off the UI thread. The card therefore appears at the normal hover
+    /// delay and grows by one wrapped paragraph when the read lands; a hover that ends first is
+    /// dropped by the generation check in [`Self::attach_file_tooltip_preview`].
+    fn begin_search_result_tooltip(
+        &mut self,
+        row: &SearchResultRow,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_file_tooltip(
+            search_result_tooltip_key(index),
+            SharedString::from(row.title.clone()),
+            vec![SharedString::from(row.path.clone())],
+            FileTooltipPlacement::Sidebar,
+            window,
+            cx,
+        );
+        let generation = self.file_tooltip_generation;
+        let root = self.vault.root.clone();
+        let relative = VaultRelativePath(row.path.clone().into());
+        let terms = row.terms.to_vec();
+        let range_hint = row.range_hint.clone();
+        let read = cx.background_spawn(async move {
+            let body = std::fs::read_to_string(root.resolve(&relative)).ok()?;
+            search_preview_excerpt(&body, &terms, range_hint)
+        });
+        cx.spawn(async move |this, cx| {
+            let Some((text, highlights)) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, move |workspace, cx| {
+                workspace.attach_file_tooltip_preview(
+                    generation,
+                    FileTooltipPreview {
+                        text: SharedString::from(text),
+                        highlights,
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
     fn render_file_tooltip_overlay(&self, window: &mut Window) -> gpui::Div {
@@ -15279,8 +15830,21 @@ impl WorkspaceWindow {
         let tooltip_width = 26.0 * BASE_REM_SIZE * zoom;
         // This is deliberately a conservative placement estimate, not a clipping height. The card
         // itself remains content-sized, while bottom-edge rows choose the above/right fallback.
-        let estimated_height = ((104.0 + tooltip.details.len() as f32 * 34.0) * zoom)
-            .min((viewport_height - gap * 2.0).max(40.0));
+        let preview_lines = tooltip.preview.as_ref().map_or(0, |preview| {
+            preview
+                .text
+                .split('\n')
+                .map(|line| {
+                    line.chars()
+                        .count()
+                        .div_ceil(TOOLTIP_PREVIEW_LINE_CHARS)
+                        .max(1)
+                })
+                .sum::<usize>()
+        });
+        let estimated_height =
+            ((104.0 + tooltip.details.len() as f32 * 34.0 + preview_lines as f32 * 18.0) * zoom)
+                .min((viewport_height - gap * 2.0).max(40.0));
         let anchor_x = f32::from(tooltip.anchor.x);
         let anchor_y = f32::from(tooltip.anchor.y);
         let max_x = (viewport_width - tooltip_width - gap).max(gap);
@@ -15349,6 +15913,29 @@ impl WorkspaceWindow {
                     .whitespace_normal()
                     .text_color(TEXT_MUTED)
                     .child(detail),
+            );
+        }
+        if let Some(preview) = tooltip.preview.as_ref() {
+            // Wrapped, unlike the details above: a preview is a passage of prose, and the whole point
+            // of the card is to show the reader the sentence the match lives in. The explicit
+            // newlines the excerpt preserved become line breaks because the text is not collapsed.
+            card = card.child(
+                div()
+                    .max_w(rems(24.0))
+                    .whitespace_normal()
+                    .text_color(TEXT_MUTED)
+                    .child(StyledText::new(preview.text.clone()).with_highlights(
+                        preview.highlights.iter().cloned().map(|range| {
+                            (
+                                range,
+                                HighlightStyle {
+                                    color: Some(Hsla::from(TEXT)),
+                                    background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
+                                    ..Default::default()
+                                },
+                            )
+                        }),
+                    )),
             );
         }
         card
@@ -16139,6 +16726,36 @@ impl WorkspaceWindow {
         }
     }
 
+    /// `Cmd+Alt+H`: insert a thematic break as its own paragraph, with a blank line above and
+    /// below. The editor adapter owns the shape; this handler owns the same target rules every
+    /// other formatting command uses.
+    fn apply_markdown_separator(&mut self, cx: &mut Context<Self>) {
+        if !self.formatting_targets_editor() {
+            return;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let edited = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| {
+                let edited = matches!(document.editor.insert_markdown_separator(), Ok(Some(_)));
+                if edited {
+                    document.mark_edited();
+                }
+                edited
+            });
+        if edited {
+            self.editor.dirty_since.insert(document_id, Instant::now());
+            self.app.status_message = None;
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
+            cx.notify();
+        }
+    }
+
     fn apply_markdown_heading(&mut self, level: usize, cx: &mut Context<Self>) {
         if !self.formatting_targets_editor() {
             return;
@@ -16238,6 +16855,10 @@ impl WorkspaceWindow {
 
     fn on_toggle_heading_3(&mut self, _: &ToggleHeading3, _: &mut Window, cx: &mut Context<Self>) {
         self.apply_markdown_heading(3, cx);
+    }
+
+    fn on_insert_separator(&mut self, _: &InsertSeparator, _: &mut Window, cx: &mut Context<Self>) {
+        self.apply_markdown_separator(cx);
     }
     fn copy_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editor_is_historical_preview() {
@@ -16457,10 +17078,7 @@ impl WorkspaceWindow {
         } else if self.search_accepts_platform_input() {
             self.copy_search_input_selection(cx)
         } else if self.find_accepts_platform_input() {
-            // The find fields keep a caret but no selection, so there is nothing to copy. Claiming
-            // the keystroke here is the point: without this branch `Cmd+C` in the find bar would
-            // silently copy the note's selection instead.
-            false
+            self.copy_find_selection(cx)
         } else {
             self.copy_editor_selection(cx)
         };
@@ -16476,7 +17094,7 @@ impl WorkspaceWindow {
         } else if self.search_accepts_platform_input() {
             self.cut_search_input_selection(cx)
         } else if self.find_accepts_platform_input() {
-            false
+            self.cut_find_selection(cx)
         } else {
             self.cut_editor_selection(cx)
         };
@@ -16527,9 +17145,9 @@ impl WorkspaceWindow {
         } else if self.search_accepts_platform_input() {
             self.select_all_search_input()
         } else if self.find_accepts_platform_input() {
-            // See `on_copy`: the find fields have a caret but no selection model, so `Cmd+A` must
-            // not fall through and select the whole note.
-            false
+            // The find bar owns its own selection, so `Cmd+A` here selects the field, never the
+            // whole note behind it.
+            self.select_all_find()
         } else {
             self.select_all_editor()
         };
@@ -18518,7 +19136,15 @@ impl WorkspaceWindow {
         let list_view = list(
             self.git_changes_list.clone(),
             move |index, _window, _app| {
-                let change = &rows[index];
+                // The list's item count is spliced from `self.git.changes` and this closure reads a
+                // clone of it. A commit replaces `git.changes` from the worker result, so the count
+                // and this snapshot can disagree for exactly one frame -- and a raw index is a panic
+                // inside paint when they do, which is the crash reported after a commit. Degrade to
+                // an empty row of the right height instead, the same rule the editor, search and
+                // transform-preview lists already follow.
+                let Some(change) = rows.get(index) else {
+                    return div().h(rems(34.0 / 16.0)).w_full().into_any_element();
+                };
                 let path = change.path.clone();
                 let status = if change.untracked {
                     "U".to_owned()
@@ -19157,7 +19783,12 @@ impl WorkspaceWindow {
                         .child(
                             // The dead zone is invisible by design (the sidebar border is the visual
                             // affordance); the line appears on hover so the band is discoverable, and
-                            // stays up for the whole drag.
+                            // stays up for the whole drag. The colour is the neutral scrollbar thumb
+                            // rather than the accent: this is chrome the pointer is about to grab,
+                            // not a state the user asked for, and a saturated accent flashing on
+                            // every pass across the seam reads as an event. The thumb token is
+                            // already tuned to be visible against the sidebar background in both
+                            // themes, so the line still shows up without shouting.
                             div()
                                 .id("sidebar-resize-indicator")
                                 .absolute()
@@ -19168,7 +19799,7 @@ impl WorkspaceWindow {
                                 .invisible()
                                 .group_hover(SIDEBAR_RESIZE_GRAB_GROUP, |style| style.visible())
                                 .when(self.sidebar_resize_active, |line| line.visible())
-                                .bg(ACCENT),
+                                .bg(SCROLLBAR_THUMB),
                         ),
                 )
         };
@@ -20364,29 +20995,30 @@ impl WorkspaceWindow {
                     &row_font_family,
                     title_shape_size,
                 );
-                let subtitle = trailing_ellipsis_to_width(
+                // The snippet is windowed around its first match instead of being truncated from
+                // the left, so the occurrence the row is about is always on screen. The helper
+                // hands back every prepared highlight already rebased onto the excerpt, so no term
+                // is re-scanned for on the render path.
+                let (subtitle, highlight_ranges) = excerpt_around_ranges_to_width(
                     window,
                     &row.subtitle,
+                    row.highlights.first().cloned().unwrap_or(0..0),
+                    &row.highlights,
                     line_max_width,
                     &row_font_family,
                     subtitle_shape_size,
                 );
-                // Excerpting can cut a highlight in half, so the ranges are re-clamped onto the
-                // excerpt's char boundaries instead of being handed to the text system as-is.
-                let highlights = row
-                    .highlights
-                    .iter()
-                    .filter_map(|range| {
-                        let start = clamp_char_boundary(&subtitle, range.start.min(subtitle.len()));
-                        let end = clamp_char_boundary(&subtitle, range.end.min(subtitle.len()));
-                        (start < end).then_some((
-                            start..end,
+                let highlights = highlight_ranges
+                    .into_iter()
+                    .map(|range| {
+                        (
+                            range,
                             HighlightStyle {
                                 color: Some(Hsla::from(TEXT)),
                                 background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
                                 ..Default::default()
                             },
-                        ))
+                        )
                     })
                     .collect::<Vec<_>>();
                 let mut line = div()
@@ -20425,7 +21057,20 @@ impl WorkspaceWindow {
                 }
                 let target = row.clone();
                 let row_weak = weak.clone();
-                line.id(SharedString::from(format!("search-result-{index}")))
+                let hover_row = row.clone();
+                let hover_weak = weak.clone();
+                let tooltip_key = search_result_tooltip_key(index);
+                let tooltip_key_hover = tooltip_key.clone();
+                line.id(SharedString::from(tooltip_key))
+                    .on_hover(move |hovered, window, app| {
+                        let _ = hover_weak.update(app, |this, cx| {
+                            if *hovered {
+                                this.begin_search_result_tooltip(&hover_row, index, window, cx);
+                            } else {
+                                this.end_file_tooltip(&tooltip_key_hover, cx);
+                            }
+                        });
+                    })
                     .on_click(move |_, _, app| {
                         let target = target.clone();
                         let _ = row_weak.update(app, |this, cx| {
@@ -20551,6 +21196,12 @@ impl WorkspaceWindow {
                             .text_size(ui_text_px(&self.app.settings, 14.0))
                             .text_color(prompt_color)
                             .when(self.search.input_focused, |input| input.bg(BG_TAB))
+                            // Room for the busy glyph is reserved only while it is on screen, so a
+                            // long query is clipped a few pixels earlier rather than the field
+                            // being permanently narrowed for a glyph that is usually absent.
+                            .when(self.search.search_in_flight, |input| {
+                                input.pr(rems(20.0 / 16.0))
+                            })
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -20574,6 +21225,25 @@ impl WorkspaceWindow {
                                     ),
                             )
                             .child(prompt_after)
+                            .when(self.search.search_in_flight, |input| {
+                                // Emitted after the query text so the glyph paints above it. The
+                                // panel keeps its navigation-first rows on screen while the worker
+                                // runs, so this is the only place the surface can show that a
+                                // content query is still outstanding.
+                                input.child(
+                                    div()
+                                        .absolute()
+                                        .right(rems(6.0 / 16.0))
+                                        .top(rems(0.0 / 16.0))
+                                        .bottom(rems(0.0 / 16.0))
+                                        .w(rems(14.0 / 16.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(ICON_MUTED)
+                                        .child(loading_spinner_glyph()),
+                                )
+                            })
                             .child(
                                 canvas(
                                     move |bounds, _, _| {
@@ -21194,6 +21864,19 @@ impl WorkspaceWindow {
             self.sidebar_resize_active = false;
             self.scrollbar_drag = None;
             self.minimap_pointer_gesture = None;
+            // Focus mode hides the sidebar, so the search field it was holding has to give the
+            // keyboard back. `search.input_focused` is read directly by the key routing in
+            // `on_key_down`, by `zoom_shortcut_targets_editor` and by the search-input platform
+            // callbacks; clearing it here keeps every one of those readers honest instead of asking
+            // each to know which surfaces are currently on screen. Without it a search field focused
+            // before the toggle keeps owning the keyboard from behind a hidden sidebar, which is how
+            // `Cmd`+`=` went on rescaling the whole interface while the user was looking at nothing
+            // but the note. The find bar and the vault switcher stay on screen in focus mode, so
+            // their focus is deliberately left alone.
+            if self.search.input_focused {
+                self.search.input_focused = false;
+                self.reset_caret_blink();
+            }
             self.persist_vault_presentation();
             cx.notify();
         }
@@ -21323,7 +22006,12 @@ impl WorkspaceWindow {
             list(
                 self.git_history_list.clone(),
                 move |index, _window, _app| {
-                    let entry = entries[index].clone();
+                    // Same rule as the change list: the count is spliced from `history_entries` and
+                    // this closure reads a clone of it, and a commit result replaces that snapshot
+                    // from the worker. Degrade instead of indexing.
+                    let Some(entry) = entries.get(index).cloned() else {
+                        return div().h(px(row_height)).w_full().into_any_element();
+                    };
                     let oid_for_preview = entry.oid.clone();
                     let oid_for_restore = entry.oid.clone();
                     let selected = selected_oid.as_deref() == Some(entry.oid.as_str());
@@ -21870,6 +22558,11 @@ impl WorkspaceWindow {
         );
         render_telemetry::set(Counter::EditorSourceBytes, source.len() as u64);
         render_telemetry::set(Counter::EditorProjectionBlocks, map.blocks.len() as u64);
+        // Whether the virtual list already describes this exact document and revision. `sync_editor_list`
+        // resets it when either changed, and a reset list has no meaningful "from" position to
+        // animate out of -- see the pending-scroll block below.
+        let list_was_current = self.editor_list_document == Some(document_id)
+            && self.editor_list_revision == Some(revision);
         self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
         if self.editor.pending_caret_reveal_source_line.is_some()
             && !(self.editor.pending_caret_reveal_document == Some(document_id)
@@ -21880,11 +22573,19 @@ impl WorkspaceWindow {
             // geometry reclaim scroll ownership after navigation or another edit.
             self.cancel_pending_caret_reveal();
         }
+        // A pending scroll names a place the reader asked to be taken to -- a find hit, a search
+        // result, a link target, a restored viewport. It animates, so the reader keeps their
+        // bearings instead of finding themselves somewhere else with no sense of how far they
+        // travelled. The exception is a list that was just rebuilt for a different document or
+        // revision: there is no "from" position that belongs to this note, and tweening out of the
+        // previous note's line would read as a scroll of the wrong document.
         if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
             let item_count = self.editor_list.item_count();
             if item_count == 0 {
                 self.editor.top_visible_line = 0;
                 self.editor.scrolled_from_top = false;
+            } else if list_was_current {
+                self.request_animated_editor_scroll(source_line);
             } else {
                 let item_ix = map
                     .block_index_for_source_line(source_line)
@@ -21902,6 +22603,8 @@ impl WorkspaceWindow {
             if item_count == 0 {
                 self.editor.top_visible_line = 0;
                 self.editor.scrolled_from_top = false;
+            } else if list_was_current {
+                self.request_animated_editor_scroll(self.editor.source_line_for_block_index(line));
             } else {
                 let line = line.min(item_count - 1);
                 self.editor_list.scroll_to(ListOffset {
@@ -22020,11 +22723,113 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// The text of one find field, without moving focus.
+    fn find_field_text(&self, field: FindField) -> &str {
+        match field {
+            FindField::Query => self.find.query.as_str(),
+            FindField::Replace => self.find.replace_query.as_str(),
+        }
+    }
+
+    /// The byte offset in one find field that lies under `point`.
+    ///
+    /// Mirrors the sidebar field's hit test: the stored bounds come from a canvas inset to the
+    /// field's text box, so `origin.x` is where the first glyph starts. A press past the last glyph
+    /// clamps to the end of the field rather than to an unbounded offset.
+    fn find_input_byte_for_point(
+        &self,
+        field: FindField,
+        point: Point<Pixels>,
+        window: &mut Window,
+    ) -> usize {
+        let text = self.find_field_text(field);
+        let Some(bounds) = self.find_input_bounds.borrow()[find_field_slot(field)] else {
+            return text.len();
+        };
+        let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
+        let ui_font = font(self.app.settings.ui_font_family.clone());
+        let font_id = window.text_system().resolve_font(&ui_font);
+        let font_size = ui_text_px(&self.app.settings, FIND_FIELD_FONT_BASE);
+        let mut width = 0.0_f32;
+        let mut offset = 0usize;
+        for (index, ch) in text.char_indices() {
+            let advance = window
+                .text_system()
+                .advance(font_id, font_size, ch)
+                .map(|advance| f32::from(advance.width))
+                .unwrap_or(f32::from(font_size) * 0.5);
+            if x < width + advance * 0.5 {
+                return index;
+            }
+            width += advance;
+            offset = index + ch.len_utf8();
+        }
+        offset
+    }
+
+    /// Press inside one find field: focus it, then place the caret, extend the existing selection
+    /// with `Shift`, or select the word under the pointer on a double click and the whole field on a
+    /// triple click -- the gestures every text field in the app already answers.
+    fn begin_find_field_pointer(
+        &mut self,
+        field: FindField,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_find_field(field, window, cx);
+        let offset = self.find_input_byte_for_point(field, event.position, window);
+        self.find_mouse_selection_anchor = None;
+        if event.click_count >= 3 {
+            self.find.select_all_focused();
+        } else if event.click_count == 2 {
+            let range = rename_word_range(self.find_field_text(field), offset);
+            self.find.set_focused_selection(range.start, range.end);
+        } else {
+            let anchor = if event.modifiers.shift {
+                self.find.focused_anchor()
+            } else {
+                offset
+            };
+            self.find.set_focused_selection(anchor, offset);
+            self.find_mouse_selection_anchor = Some(anchor);
+        }
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    /// Extend a find-field selection while the left button is held, which is what makes the
+    /// double-click word selection draggable.
+    fn update_find_field_drag(
+        &mut self,
+        field: FindField,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left)
+            || !self.find_accepts_platform_input()
+            || self.find.field != field
+        {
+            return;
+        }
+        let Some(anchor) = self.find_mouse_selection_anchor else {
+            return;
+        };
+        let caret = self.find_input_byte_for_point(field, event.position, window);
+        if self.find.focused_selection() != (anchor.min(caret)..anchor.max(caret)) {
+            self.find.set_focused_selection(anchor, caret);
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
     /// One of the find bar's two single-line fields.
     ///
-    /// Both fields render the same way: the text before the caret, a caret bar, then the text
-    /// after. The placeholder sits after the caret so an empty field still shows where typing
-    /// lands. The fields carry a caret but no selection model -- see `on_copy`.
+    /// Both fields render the same way: the text before the selection, the selection itself, a
+    /// caret bar when nothing is selected, then the text after. The placeholder sits after the
+    /// caret so an empty field still shows where typing lands. A transparent canvas inset to the
+    /// text box records the field's geometry for the pointer hit test.
     fn render_find_field(
         &self,
         field: FindField,
@@ -22039,15 +22844,26 @@ impl WorkspaceWindow {
         };
         let caret = caret.min(text.len());
         let show_caret = focused && self.caret_visible;
-        let before = text[..caret].to_owned();
-        let after = text[caret..].to_owned();
+        // A selection is only drawn for the field that owns the keyboard; the other field's anchor
+        // is stale by definition and showing it would claim a selection that no chord can act on.
+        let selection = if focused {
+            self.find.focused_selection()
+        } else {
+            caret..caret
+        };
+        let head = text[..selection.start].to_owned();
+        let selected = text[selection.start..selection.end].to_owned();
+        let tail = text[selection.end..].to_owned();
         let empty = text.is_empty();
         let id = match field {
             FindField::Query => "find-in-file-input",
             FindField::Replace => "find-in-file-replace-input",
         };
+        let input_bounds = self.find_input_bounds.clone();
+        let slot = find_field_slot(field);
         div()
             .id(id)
+            .relative()
             .h(px(30.0 * zoom))
             .w(px(188.0 * zoom))
             .px_2()
@@ -22060,15 +22876,31 @@ impl WorkspaceWindow {
             .overflow_hidden()
             .whitespace_nowrap()
             .cursor(CursorStyle::IBeam)
-            .text_size(ui_text_px(&self.app.settings, 11.5))
+            .text_size(ui_text_px(&self.app.settings, FIND_FIELD_FONT_BASE))
             .text_color(if empty { TEXT_MUTED } else { TEXT })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| this.focus_find_field(field, window, cx)),
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.begin_find_field_pointer(field, event, window, cx);
+                }),
             )
-            .child(div().flex_none().child(before))
-            .when(show_caret, |field| {
-                field.child(
+            .on_mouse_move(
+                cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+                    this.update_find_field_drag(field, event, window, cx);
+                }),
+            )
+            .child(div().flex_none().child(head))
+            .when(!selected.is_empty(), |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .rounded_sm()
+                        .bg(EDITOR_SELECTION_BG)
+                        .child(selected),
+                )
+            })
+            .when(show_caret && selection.is_empty(), |row| {
+                row.child(
                     div()
                         .flex_none()
                         .w(rems(1.0 / 16.0))
@@ -22082,7 +22914,20 @@ impl WorkspaceWindow {
                     .min_w(rems(0.0 / 16.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(if empty { placeholder.to_owned() } else { after }),
+                    .child(if empty { placeholder.to_owned() } else { tail }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        input_bounds.borrow_mut()[slot] = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(8.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(8.0 / 16.0)),
             )
     }
 
@@ -22384,14 +23229,8 @@ impl WorkspaceWindow {
             // so it remains visibly animated even when no worker event arrives for several seconds.
             window.request_animation_frame();
         }
-        let spinner = ["◐", "◓", "◑", "◒"];
-        let spinner_index = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                (elapsed.as_millis() / 140) as usize % spinner.len()
-            });
         let start_label = if preparing {
-            format!("{} Loading", spinner[spinner_index])
+            format!("{} Loading", loading_spinner_glyph())
         } else if active {
             "Running".into()
         } else {
@@ -25198,6 +26037,15 @@ impl WorkspaceWindow {
             // plugin running past the dialog, and a count threshold cannot see that. A bound here,
             // plus the card's own bound below, is what keeps every command reachable on a short
             // window -- a fixed height alone would still overflow when the window is smaller than it.
+            //
+            // `flex_initial` (grow 0, shrink 1, basis auto) plus `min_h(0)` is what makes the bound
+            // work. A flex item's default `min-height: auto` refuses to shrink below its content, so
+            // the viewport was pushed out of the card and the card's `overflow_hidden` clipped the
+            // last command instead of the viewport scrolling -- the reported "bottom item is cut
+            // off". Shrinking is allowed, growing is not, so a two-command dialog still hugs its
+            // content on a tall window.
+            .flex_initial()
+            .min_h(rems(0.0 / 16.0))
             .max_h(rems(400.0 / 16.0))
             .overflow_y_scroll();
         for command in picker.commands {
@@ -25364,15 +26212,17 @@ impl WorkspaceWindow {
         } else {
             preview.plan.summary.clone()
         };
-        let before_lines = preview.before_lines.clone();
-        let after_lines = preview.after_lines.clone();
+        let rows = preview.rows.clone();
         let preview_font_family = self.app.settings.editor_font_family.clone();
         let preview_font_size = ui_text_px(&self.app.settings, 10.5);
         let diff = list(
             self.transform_diff_list.clone(),
             move |index, _window, _cx| {
-                let before = before_lines.get(index);
-                let after = after_lines.get(index);
+                // One aligned row, not two independent line vectors read at the same index: a row
+                // whose `before` is `None` is an insertion and draws an empty left cell.
+                let row = rows.get(index);
+                let before = row.and_then(|row| row.before.as_ref());
+                let after = row.and_then(|row| row.after.as_ref());
 
                 let before_highlights = before
                     .into_iter()
@@ -26539,7 +27389,7 @@ impl WorkspaceWindow {
                                             new_stem: pending.new_stem,
                                         });
                                         if focus_editor {
-                                            this.focus_active_editor_start_after_rename();
+                                            this.focus_editor_body_start();
                                         }
                                         cx.notify();
                                     }))
@@ -26559,7 +27409,7 @@ impl WorkspaceWindow {
                                             to: pending.to,
                                         });
                                         if focus_editor {
-                                            this.focus_active_editor_start_after_rename();
+                                            this.focus_editor_body_start();
                                         }
                                         cx.notify();
                                     }))
@@ -26695,14 +27545,16 @@ impl EntityInputHandler for WorkspaceWindow {
             });
         }
         if self.find_accepts_platform_input() {
-            // A caret with no selection: the find fields are single-line and the platform only needs
-            // an insertion point to place the IME candidate window.
+            // The field's real selection, not a bare caret: the platform's own copy path, the IME
+            // candidate window and `Cmd+A` all read this, so it has to agree with what the bar
+            // draws. `reversed` records which end the caret is on, which is the anchor comparison.
             let text = self.find.focused_text();
-            let caret = self.find.focused_caret();
-            let caret_utf16 = text[..caret].encode_utf16().count();
+            let selection = self.find.focused_selection();
+            let start = text[..selection.start].encode_utf16().count();
+            let end = text[..selection.end].encode_utf16().count();
             return Some(UTF16Selection {
-                range: caret_utf16..caret_utf16,
-                reversed: false,
+                range: start..end,
+                reversed: self.find.focused_anchor() > self.find.focused_caret(),
             });
         }
         if !ignore_disabled_input && !self.editor_accepts_platform_input() {
@@ -28023,7 +28875,7 @@ impl Render for EditorSurface {
                             cx.notify();
                             return;
                         }
-                        if open_link && workspace.open_internal_link_at(offset, cx) {
+                        if open_link && workspace.open_link_at(offset, cx) {
                             return;
                         }
                         let task_click = event.click_count == 1
@@ -28319,6 +29171,7 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_toggle_heading_1))
             .on_action(cx.listener(Self::on_toggle_heading_2))
             .on_action(cx.listener(Self::on_toggle_heading_3))
+            .on_action(cx.listener(Self::on_insert_separator))
             .on_action(cx.listener(Self::on_toggle_read_aloud))
             .on_action(cx.listener(Self::on_read_aloud_previous))
             .on_action(cx.listener(Self::on_read_aloud_next))
@@ -29551,6 +30404,22 @@ fn rename_word_range(value: &str, cursor: usize) -> Range<usize> {
         end = next;
     }
     start..end
+}
+
+/// The UTF-16 range of the word under `caret_utf16` in a one-line field's text.
+///
+/// The one-line search fields address their text in UTF-16 code units (that is what the platform
+/// text-input protocol hands them), while word segmentation is a byte-oriented job on `&str`. This
+/// bridges the two in one place, so the sidebar field, the find bar and the rename field all answer
+/// a double click with the same range.
+#[must_use]
+fn word_range_utf16(value: &str, caret_utf16: usize) -> Range<usize> {
+    if value.is_empty() {
+        return 0..0;
+    }
+    let caret_byte = utf8_offset_for_utf16_in_str(value, caret_utf16, false);
+    let word = rename_word_range(value, caret_byte);
+    value[..word.start].encode_utf16().count()..value[..word.end].encode_utf16().count()
 }
 
 fn apply_rename_pointer_press(edit: &mut RenameEdit, cursor: usize, event: &MouseDownEvent) {
@@ -30840,6 +31709,43 @@ mod tests {
     }
 
     #[test]
+    fn word_range_utf16_matches_the_rename_segmenter_in_field_offsets() {
+        // "alpha beta" in UTF-16 offsets: the same word the rename field would pick, expressed in
+        // the units the one-line search fields actually address.
+        assert_eq!(word_range_utf16("alpha beta", 2), 0..5);
+        assert_eq!(word_range_utf16("alpha beta", 7), 6..10);
+        assert_eq!(word_range_utf16("alpha", 0), 0..5);
+        assert_eq!(word_range_utf16("", 0), 0..0);
+    }
+
+    #[test]
+    fn word_range_utf16_counts_astral_characters_as_surrogate_pairs() {
+        // "😀" is two UTF-16 units, so the offsets of everything after it shift by one relative to
+        // its character index -- exactly the conversion the search field depends on.
+        let value = "😀 word";
+        assert_eq!(value.encode_utf16().count(), 7);
+        assert_eq!(word_range_utf16(value, 4), 3..7);
+        assert_eq!(word_range_utf16(value, 0), 0..2);
+    }
+
+    #[test]
+    fn word_range_utf16_stays_inside_the_field_and_on_its_boundaries() {
+        for value in ["alpha beta", "тест file", "😀 word", "a", "  ", ""] {
+            let total = value.encode_utf16().count();
+            for caret in 0..=total {
+                let range = word_range_utf16(value, caret);
+                assert!(range.start <= range.end, "{value:?} @{caret} -> {range:?}");
+                assert!(range.end <= total, "{value:?} @{caret} -> {range:?}");
+                // Both ends must be splittable into UTF-16, which for a scalar value means they land
+                // on char boundaries of the original text.
+                let start = utf8_offset_for_utf16_in_str(value, range.start, false);
+                let end = utf8_offset_for_utf16_in_str(value, range.end, false);
+                assert!(value.is_char_boundary(start) && value.is_char_boundary(end));
+            }
+        }
+    }
+
+    #[test]
     fn code_block_header_controls_are_owned_only_by_opening_fence() {
         let source = "```shell\ncommand\n```";
         let map = inkvault_core::display_map::build_display_map(source, Revision(1), usize::MAX);
@@ -30878,6 +31784,84 @@ mod tests {
             inactive_rounding,
             vec![(true, false), (false, false), (false, true)]
         );
+    }
+
+    #[test]
+    fn match_centred_window_keeps_the_match_and_spends_the_slack_before_it() {
+        // A 400-char value whose 10-char match sits in the middle, measured at 10 px per char, in a
+        // 300 px line: the budget is 30 chars, so the window is 30 chars wide and the 20 chars of
+        // slack are spent a third before the match.
+        let window = match_centred_char_window(400, 200, 10, 4000.0, 300.0).expect("window");
+        assert_eq!(window.end - window.start, 30);
+        assert!(
+            window.start <= 200 && window.end >= 210,
+            "the match must stay inside the excerpt: {window:?}"
+        );
+        assert_eq!(window.start, 200 - (30 - 10) / 3);
+    }
+
+    #[test]
+    fn match_centred_window_places_the_match_left_of_centre() {
+        // Placing the match left of centre is what lets the caller clip the tail without losing it.
+        let window = match_centred_char_window(400, 200, 4, 4000.0, 300.0).expect("window");
+        let before = 200 - window.start;
+        let after = window.end - 204;
+        assert!(
+            before < after,
+            "expected more context after the match than before it: {before} vs {after}"
+        );
+    }
+
+    #[test]
+    fn match_centred_window_never_clips_the_front_of_a_long_match() {
+        // A match longer than the whole line keeps its head rather than its middle: the reader needs
+        // the beginning of the occurrence, and the caller's tail clip must not eat into it.
+        let window = match_centred_char_window(400, 100, 80, 4000.0, 100.0).expect("window");
+        assert_eq!(window.start, 100);
+        assert_eq!(window.end, 110);
+    }
+
+    #[test]
+    fn match_centred_window_clamps_at_the_end_of_the_value() {
+        let window = match_centred_char_window(20, 18, 2, 400.0, 300.0).expect("window");
+        assert_eq!(window.end, 20);
+        assert!(window.start < 18);
+    }
+
+    #[test]
+    fn match_centred_window_refuses_degenerate_inputs() {
+        // Nothing to centre on: an empty value, an empty match, a match past the end, a degenerate
+        // measurement and a line with no room all fall back to the caller's head-anchored cut.
+        assert_eq!(match_centred_char_window(0, 0, 0, 0.0, 300.0), None);
+        assert_eq!(match_centred_char_window(10, 2, 0, 100.0, 300.0), None);
+        assert_eq!(match_centred_char_window(10, 10, 1, 100.0, 300.0), None);
+        assert_eq!(match_centred_char_window(10, 2, 1, 0.0, 300.0), None);
+        assert_eq!(match_centred_char_window(10, 2, 1, 100.0, 0.0), None);
+    }
+
+    #[test]
+    fn match_centred_window_is_a_strict_subrange_of_the_value() {
+        for char_count in [1usize, 2, 7, 40, 400] {
+            for focus_start in 0..char_count {
+                for focus_chars in [1usize, 3, char_count] {
+                    let Some(window) = match_centred_char_window(
+                        char_count,
+                        focus_start,
+                        focus_chars,
+                        10.0 * char_count as f32,
+                        300.0,
+                    ) else {
+                        continue;
+                    };
+                    assert!(window.start < window.end, "{window:?}");
+                    assert!(window.end <= char_count, "{window:?} exceeds {char_count}");
+                    assert!(
+                        window.start <= focus_start,
+                        "the window must not start after the match: {window:?} focus={focus_start}"
+                    );
+                }
+            }
+        }
     }
 }
 

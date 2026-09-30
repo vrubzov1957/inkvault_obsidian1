@@ -429,6 +429,18 @@ fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> Highlig
     if style == TextStyleId::Code && !all_visible_text_is_code {
         highlight.background_color = Some(Hsla::from(BG_CODE));
     }
+    // A link is marked by an underline as well as by colour. Colour alone is not a signal every
+    // reader can see, and it is the only cue that survives a light-on-light theme; the underline
+    // carries the link colour rather than the text colour so the two cues agree. This is the plain
+    // underline the misspelling overlay later replaces with its red wave, so a misspelled link
+    // still reads as a misspelling.
+    if matches!(style, TextStyleId::Link) {
+        highlight.underline = Some(UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(Hsla::from(color(style))),
+            wavy: false,
+        });
+    }
     if matches!(
         style,
         TextStyleId::Heading1

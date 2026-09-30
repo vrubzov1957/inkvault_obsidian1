@@ -74,6 +74,10 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-2", ToggleHeading2, None),
         KeyBinding::new("cmd-alt-3", ToggleHeading3, None),
         KeyBinding::new("ctrl-alt-3", ToggleHeading3, None),
+        // Obsidian's own "Insert horizontal rule" chord. `Cmd+Alt+H` sits in the same `Cmd+Alt+`
+        // family as the heading shortcuts and collides with none of them.
+        KeyBinding::new("cmd-alt-h", InsertSeparator, None),
+        KeyBinding::new("ctrl-alt-h", InsertSeparator, None),
         KeyBinding::new("cmd-alt-space", ToggleReadAloud, None),
         KeyBinding::new("ctrl-alt-space", ToggleReadAloud, None),
         KeyBinding::new("cmd-alt-left", ReadAloudPrevious, None),

@@ -337,6 +337,57 @@ impl EditorAdapter {
         ))
     }
 
+    /// Insert a Markdown thematic break as a paragraph of its own.
+    ///
+    /// The break is written with a blank line above and below it, because that is the only shape
+    /// CommonMark reads as a thematic break in every context: a `---` directly under a paragraph is
+    /// a setext heading underline, and a `---` directly under a table row is a delimiter row. A
+    /// non-empty selection is replaced by the break itself, which is what "turn this into a rule"
+    /// means.
+    ///
+    /// The caret ends on the break line, and the command is a no-op when the caret's line already
+    /// holds a break -- so the gesture cannot stack two rules on top of each other.
+    pub fn insert_markdown_separator(&mut self) -> CoreResult<Option<EditOutcome>> {
+        if let Some((a, b)) = self.selection().filter(|(a, b)| a != b) {
+            let start = a.0.min(b.0);
+            let end = a.0.max(b.0);
+            let outcome = self.replace(start..end, "---")?;
+            self.set_cursor(SourceOffset(start + 3), false)?;
+            return Ok(Some(outcome));
+        }
+
+        let source = self.source();
+        let cursor = self.cursor.offset();
+        let line_start = source[..cursor].rfind('\n').map_or(0, |index| index + 1);
+        let line_end = source[cursor..]
+            .find('\n')
+            .map_or(source.len(), |index| cursor + index);
+        let line = &source[line_start..line_end];
+
+        if is_thematic_break_line(line) {
+            return Ok(None);
+        }
+
+        // A blank caret line already separates the neighbours, so it only needs one newline in
+        // front of the break; a line holding content needs a blank line added above it.
+        let line_is_blank = line.trim().is_empty();
+        // The insertion point sits *before* the caret line's own newline, so that newline is still
+        // there afterwards and already terminates whatever the insertion leaves open. The suffix
+        // therefore only has to end the break line itself -- one newline -- except when the source
+        // already has a blank line directly below, in which case the break line's terminator is all
+        // that is missing and the suffix is empty. Writing `"\n\n"` here instead would open a second
+        // blank line below the rule, which is the asymmetry the "blank lines above and below"
+        // contract exists to prevent.
+        let rest = &source[line_end..];
+        let blank_line_below = rest.len() >= 2 && rest.starts_with("\n\n");
+        let prefix = if line_is_blank { "\n" } else { "\n\n" };
+        let suffix = if blank_line_below { "" } else { "\n" };
+        let insertion = format!("{prefix}---{suffix}");
+        let outcome = self.replace(line_end..line_end, &insertion)?;
+        self.set_cursor(SourceOffset(line_end + prefix.len() + 3), false)?;
+        Ok(Some(outcome))
+    }
+
     /// Toggle a Markdown task marker at `offset` as one editor transaction. The offset must fall
     /// inside an existing `[ ]`, `[x]`, or `[X]` task marker on a list item.
     pub fn toggle_task_checkbox_at(
@@ -1033,6 +1084,30 @@ fn markdown_heading_prefix_len(line: &str) -> Option<usize> {
         .map(|_| hashes + 1)
 }
 
+/// CommonMark thematic break: three or more `-`, `*` or `_`, all the same, spaces allowed between.
+///
+/// The same rule the display map uses to render a rule, kept here so the insert command can tell
+/// whether the caret is already on one.
+fn is_thematic_break_line(line: &str) -> bool {
+    let mut marker = None::<char>;
+    let mut count = 0usize;
+    for ch in line.trim().chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(expected) if expected != ch => return false,
+            Some(_) => {}
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
 #[cfg(test)]
 mod batch_edit_tests {
     use super::*;
@@ -1142,5 +1217,118 @@ mod batch_edit_tests {
             Err(BatchEditError::InvalidUtf8Boundary { .. })
         ));
         assert_eq!(editor.source(), "aéz");
+    }
+
+    #[test]
+    fn is_thematic_break_line_accepts_only_commonmark_breaks() {
+        for line in ["---", "- - -", "-----", "***", "* * *", "___", "  ---  "] {
+            assert!(is_thematic_break_line(line), "{line:?} is a thematic break");
+        }
+        for line in [
+            "",
+            "--",
+            "**",
+            "__",
+            "-*-",
+            "--x",
+            "***a",
+            "text",
+            "- - - - x",
+        ] {
+            assert!(
+                !is_thematic_break_line(line),
+                "{line:?} is not a thematic break"
+            );
+        }
+    }
+
+    #[test]
+    fn separator_lands_between_blank_lines_on_a_content_line() {
+        let mut editor = EditorAdapter::new("alpha\nbeta\n");
+        editor.set_cursor(SourceOffset(5), false).unwrap();
+
+        let outcome = editor
+            .insert_markdown_separator()
+            .unwrap()
+            .expect("changed");
+
+        // One blank line above and one below: the only shape CommonMark reads as a break in every
+        // context, and the shape the writer asked for. The line's own newline already terminates
+        // whatever follows, so the suffix must not add a second blank line.
+        assert_eq!(editor.source(), "alpha\n\n---\n\nbeta\n");
+        assert_eq!(outcome.revision, Revision(1));
+        // The caret ends on the break line, ready for the next keystroke.
+        assert_eq!(editor.cursor_offset(), SourceOffset(10));
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "alpha\nbeta\n");
+    }
+
+    #[test]
+    fn separator_reuses_an_existing_blank_line_instead_of_stacking_one() {
+        let mut editor = EditorAdapter::new("alpha\n\nbeta\n");
+        editor.set_cursor(SourceOffset(6), false).unwrap();
+
+        editor
+            .insert_markdown_separator()
+            .unwrap()
+            .expect("changed");
+
+        assert_eq!(editor.source(), "alpha\n\n---\n\nbeta\n");
+    }
+
+    #[test]
+    fn separator_adds_no_blank_line_when_the_neighbourhood_already_has_one() {
+        // alpha, blank, blank, beta -- the caret sits on the first blank line, which is the line
+        // that becomes the rule. Both sides already own a blank line, so the command must add none.
+        let mut editor = EditorAdapter::new("alpha\n\n\nbeta\n");
+        editor.set_cursor(SourceOffset(6), false).unwrap();
+
+        editor
+            .insert_markdown_separator()
+            .unwrap()
+            .expect("changed");
+
+        assert_eq!(editor.source(), "alpha\n\n---\n\nbeta\n");
+    }
+
+    #[test]
+    fn separator_closes_a_document_that_has_no_trailing_newline() {
+        let mut editor = EditorAdapter::new("alpha");
+        editor.set_cursor(SourceOffset(5), false).unwrap();
+
+        editor
+            .insert_markdown_separator()
+            .unwrap()
+            .expect("changed");
+
+        // The break still ends the file with exactly one newline, so the file stays a valid
+        // Markdown document rather than gaining a dangling empty last line.
+        assert_eq!(editor.source(), "alpha\n\n---\n");
+    }
+
+    #[test]
+    fn separator_replaces_a_non_empty_selection_with_the_break_alone() {
+        let mut editor = EditorAdapter::new("alpha\nbeta\n");
+        editor.select(SourceOffset(6), SourceOffset(10)).unwrap();
+
+        editor
+            .insert_markdown_separator()
+            .unwrap()
+            .expect("changed");
+
+        // "turn this into a rule" means the selected text becomes the rule, not that the rule is
+        // inserted next to it.
+        assert_eq!(editor.source(), "alpha\n---\n");
+        assert_eq!(editor.cursor_offset(), SourceOffset(9));
+    }
+
+    #[test]
+    fn separator_is_inert_on_a_line_that_already_holds_a_break() {
+        let mut editor = EditorAdapter::new("alpha\n- - -\nbeta\n");
+        editor.set_cursor(SourceOffset(8), false).unwrap();
+
+        assert!(editor.insert_markdown_separator().unwrap().is_none());
+        assert_eq!(editor.source(), "alpha\n- - -\nbeta\n");
+        assert_eq!(editor.revision(), Revision(0));
     }
 }
