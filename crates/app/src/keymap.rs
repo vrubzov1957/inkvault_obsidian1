@@ -33,6 +33,10 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-s", SaveNote, None),
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("ctrl-w", CloseTab, None),
+        // Ctrl+Tab / Ctrl+Shift+Tab is the tab-cycling convention every tabbed app shares. It is
+        // deliberately not Cmd+Tab on macOS: that is the system application switcher.
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
         KeyBinding::new("f2", RenameSelected, None),
         KeyBinding::new("cmd-\\", ToggleSidebar, None),
         KeyBinding::new("ctrl-\\", ToggleSidebar, None),

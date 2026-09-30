@@ -39,6 +39,9 @@ pub const READ_ALOUD_MINIMIZE: &str = "icons/read-aloud-minimize.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
 pub const MORE: &str = "icons/more.svg";
 pub const CHECK: &str = "icons/check.svg";
+/// The padlock painted inside a locked tab. A locked tab refuses to close and refuses to change
+/// the file it shows, so the glyph has to be visible without hovering or opening a menu.
+pub const LOCK: &str = "icons/lock.svg";
 
 /// Every bundled icon path, listed through the constants above so this array cannot drift from
 /// them. `assets::Assets` is a whitelist: a path that is missing there resolves to `None` and the
@@ -89,6 +92,7 @@ pub const ALL: &[&str] = &[
     FOCUS_EXPAND,
     MORE,
     CHECK,
+    LOCK,
 ];
 
 #[must_use]

@@ -646,33 +646,54 @@ for regression in ("whitespace_on_both_sides_of_an_emphasis_run_lands_outside_th
                    "emphasis_that_never_receives_content_leaves_no_stray_delimiters"):
     assert regression in rich, f"the {regression} regression must stay covered"
 PY6'
-check "the single unsafe-code exception is confined to the macOS pasteboard reader" bash -c 'python3 - <<"PY4"
+check "unsafe-code exceptions are confined to the two audited platform modules" bash -c 'python3 - <<"PY4"
 from pathlib import Path
 
-allowed = "crates/app/src/rich_clipboard.rs"
+# The workspace denies unsafe code. Exactly two modules opt back in, and both are pinned by path, so
+# a third exception anywhere else in the tree fails here rather than at review time. The pasteboard
+# reader is the original (Iteration 38/41); the media session joined it in Iteration 50 because the
+# `MediaPlayer` remote-command API is reachable only through Objective-C message sends, which
+# `objc2` exposes as `unsafe fn`. ADR-0043 records the trade and the alternatives it rejected.
+pasteboard = "crates/app/src/rich_clipboard.rs"
+media_session = "crates/app/src/platform/media_session.rs"
+allowed = {pasteboard, media_session}
 
-# The workspace denies unsafe code; the one module that opts back in is pinned by path, so a
-# second exception anywhere else in the tree fails here rather than at review time.
 lint = Path("Cargo.toml").read_text()
 assert "unsafe_code = \"deny\"" in lint, "the workspace must deny unsafe code by default"
-assert "unsafe_code = \"forbid\"" not in lint, "forbid cannot be relaxed by the audited module"
+assert "unsafe_code = \"forbid\"" not in lint, "forbid cannot be relaxed by the audited modules"
 
 offenders = []
 for path in sorted(Path(".").rglob("*.rs")):
     if {"target", "dist", ".git"} & set(path.parts):
         continue
     if "allow(unsafe_code)" in path.read_text(encoding="utf-8", errors="replace"):
-        if path.as_posix() != allowed:
+        if path.as_posix() not in allowed:
             offenders.append(path.as_posix())
-assert not offenders, f"unsafe_code may only be allowed in {allowed}: {offenders}"
+assert not offenders, f"unsafe_code may only be allowed in {sorted(allowed)}: {offenders}"
 
-rich = Path(allowed).read_text()
+rich = Path(pasteboard).read_text()
 assert rich.count("#![allow(unsafe_code)]") == 1, "exactly one module may opt in"
 start = rich.index("mod macos_pasteboard {")
 body = rich[start:rich.index("\n}\n", start)]
 assert "#![allow(unsafe_code)]" in body, "the allowance must sit on the pasteboard module"
 assert body.count("unsafe {") == 1, "the exception must stay a single expression"
 assert "NSPasteboardTypeHTML" in body and "NSPasteboardTypeRTF" in body
+
+# The media session allowance is bounded the same way: one inner attribute, on the macOS module, and
+# no unsafe code anywhere in the platform-neutral half of the file. Without this second half a
+# future edit could move the allowance to the top of the module and quietly widen it to the whole
+# file, which is exactly the drift pinning by path exists to prevent.
+media = Path(media_session).read_text()
+assert media.count("#![allow(unsafe_code)]") == 1, "exactly one module may opt in"
+assert media.index("mod macos {") < media.index("#![allow(unsafe_code)]"), (
+    "the allowance must sit on the macOS module, not on the file"
+)
+assert media[: media.index("mod macos {")].count("unsafe {") == 0, (
+    "the platform-neutral half of the media session must not use unsafe"
+)
+# The exception has to buy what it claims: the two framework entry points the module exists for.
+for symbol in ("MPRemoteCommandCenter", "addTargetWithHandler", "MPNowPlayingInfoCenter", "setPlaybackState"):
+    assert symbol in media, f"the media-session exception exists for {symbol}"
 PY4'
 check "settings open in a standalone GPUI window" bash -c 'gq -q "pub struct SettingsWindow" crates/app/src/ui/window.rs && gq -q "pub fn open_settings_window" crates/app/src/bootstrap.rs && gq -A35 "fn open_settings" crates/app/src/ui/window.rs | grep -q "open_settings_window"'
 
@@ -1948,6 +1969,171 @@ assert select_all.index("select_all_search_input()") < editor_at, "a focused sid
 assert select_all.index("select_all_find()") < editor_at, "a focused find field takes Cmd+A before the editor"
 PY49H'
 check "Iteration 49 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0042-iteration-49-find-viewport-ownership-git-shaped-cleanup-diff-and-search-preview.md && gq -q "ADR-0042" docs/adr/README.md && gq -q "35.29. Iteration 49" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-49-report.md'
+
+# Iteration 50: a host-owned OS media session that mirrors Read Aloud, tab locking with a
+# right-click menu, and spelling corrections above Cut/Copy/Paste. These are source-level
+# structural guards; the Cargo tests named in each guard remain authoritative.
+check "Iteration 50 the media-session platform handler only enqueues an event" bash -c 'python3 - <<"PY50A"
+from pathlib import Path
+source = Path("crates/app/src/platform/media_session.rs").read_text(encoding="utf-8")
+# The whole module is GPUI-free. The handler runs on a thread this crate does not own, so any
+# reach into the UI from here would be a re-entrant mutation, not merely a layering slip.
+assert "use gpui" not in source, "the media session must not import GPUI"
+assert "gpui::" not in source, "the media session must not name GPUI types"
+start = source.index("RcBlock::new(")
+handler = source[start:source.index("MPRemoteCommandHandlerStatus::Success", start)]
+assert "try_send" in handler, "the handler must hand the event to a channel"
+for forbidden in ("cx.", "workspace.", "self.", "Context<", "Window"):
+    assert forbidden not in handler, f"the handler must not touch UI state: {forbidden}"
+assert "events.try_send(event)" in handler, "the enqueue must be the whole handler body"
+PY50A'
+check "Iteration 50 the media-session capability constant is honest about the platform" bash -c 'tree_grep_q -u "pub enum MediaSessionEvent" crates/app/src/platform/media_session.rs && tree_grep_q -u "Toggle," crates/app/src/platform/media_session.rs && tree_grep_q -u "pub fn bounded_label" crates/app/src/platform/media_session.rs && tree_grep_q -u "pub const METADATA_LABEL_CHARS" crates/app/src/platform/media_session.rs && gq -q "objc2-media-player" crates/app/Cargo.toml && gq -q "pub mod media_session;" crates/app/src/platform/mod.rs && ! gq -q "^souvlaki" crates/app/Cargo.toml && python3 - <<"PY50G"
+from pathlib import Path
+source = Path("crates/app/src/platform/media_session.rs").read_text(encoding="utf-8")
+# The constant is the only thing the rest of the app may consult about whether a real platform
+# session exists, so it has to be derived from the target rather than asserted.
+assert "pub const MEDIA_SESSION_IS_WIRED: bool = cfg!(target_os = \"macos\")" in source, (
+    "the capability constant must be derived from the platform, not hardcoded"
+)
+manifest = Path("crates/app/Cargo.toml").read_text(encoding="utf-8")
+start = manifest.index("objc2-media-player")
+entry = manifest[start:start + 400]
+assert "default-features = false" in entry, "the artwork and bitflags paths stay out of the build"
+for feature in ("MPRemoteCommandCenter", "MPRemoteCommandEvent", "MPNowPlayingInfoCenter", "block2"):
+    assert feature in entry, f"the manifest must enable {feature}"
+PY50G'
+check "Iteration 50 the media session mirrors Read Aloud instead of owning a second copy" bash -c 'python3 - <<"PY50B"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    # Trim trailing documentation so the next method comment cannot satisfy an assertion here.
+    return chunk[: chunk.rindex("}") + 1]
+tick = body("tick")
+assert "drain_media_session_events" in tick, "the pump must drain the session channel"
+assert "sync_media_session()" in tick, "the pump must mirror the state back out"
+assert tick.index("drain_media_session_events") < tick.index("sync_media_session()"), (
+    "apply the inbound gesture before mirroring the resulting state"
+)
+drain = body("drain_media_session_events")
+for entry in ("toggle_read_aloud", "move_read_aloud", "stop_read_aloud"):
+    assert entry in drain, f"a transport event must reuse {entry}"
+assert "MediaSessionEvent::Next" in drain and "MediaSessionEvent::Previous" in drain
+sync = body("sync_media_session")
+assert "MEDIA_SESSION_IS_WIRED" in sync, "an unwired platform must not publish anything"
+assert "set_metadata" in sync and "set_playback" in sync, "both halves of the tile are derived"
+PY50B'
+check "Iteration 50 a tab lock constrains closing and content but never focus" bash -c 'python3 - <<"PY50C"
+from pathlib import Path
+source = Path("crates/app/src/models/vault_model.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    # Trim trailing documentation so the next method comment cannot satisfy an assertion here.
+    return chunk[: chunk.rindex("}") + 1]
+# What the lock stops: a locked tab refuses to close and refuses to change the file it shows.
+assert "locked" in body("close_tab"), "closing a locked tab must be refused"
+assert "return false" in body("close_tab")
+for guarded in ("navigate_active", "go_back", "go_forward"):
+    assert "active_tab_is_locked" in body(guarded), f"{guarded} must respect the lock"
+# What the lock must NOT stop: reaching the tab, and moving it. A lock that hid its own tab from
+# the keyboard would be a reachability bug wearing a safety badge.
+assert "locked" not in body("activate_tab"), "focusing a locked tab stays allowed"
+assert "locked" not in body("move_tab"), "a locked tab may still be reordered"
+assert "locked" not in body("activate_next_tab"), "cycling must not skip a locked tab"
+assert "pub fn tab_is_locked" in source and "pub fn set_tab_locked" in source
+assert "pub fn tabs_for_close_others" in source
+assert "pub fn tabs_for_close_to_the_right" in source
+assert "fn closable_tab_ids" in source, "both bulk scopes share one definition"
+PY50C'
+check "Iteration 50 the tab menu closes, locks and moves without bypassing the save path" bash -c 'gq -q "Tab(TabId)," crates/app/src/ui/window.rs && gq -q "context-tab-close\"" crates/app/src/ui/window.rs && gq -q "context-tab-close-others\"" crates/app/src/ui/window.rs && gq -q "context-tab-close-right\"" crates/app/src/ui/window.rs && gq -q "context-tab-lock\"" crates/app/src/ui/window.rs && gq -q "context-tab-move-left\"" crates/app/src/ui/window.rs && gq -q "context-tab-move-right\"" crates/app/src/ui/window.rs && python3 - <<"PY50D"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    # Trim trailing documentation so the next method comment cannot satisfy an assertion here.
+    return chunk[: chunk.rindex("}") + 1]
+# A bulk close is a loop over the single-close entry point, never a bulk mutation: a tab holding
+# unsaved edits has to reach the same confirmation path a lone close uses.
+bulk = body("request_close_tabs")
+assert "self.request_close_tab(tab_id, cx)" in bulk, "each candidate goes through the single-close path"
+assert "self.vault.close_tab" not in bulk, "the bulk helper must not mutate the model directly"
+assert "pending_tab_close" not in bulk, "the deferral belongs to request_close_tab alone"
+# The refusal has to explain itself; the model refusal is the backstop, not the message.
+close = body("request_close_tab")
+assert "tab_is_locked" in close and "show_notice" in close, "a refused close must say why"
+nav = body("navigate_to_file")
+assert "active_tab_is_locked" in nav and "show_notice" in nav, "a refused navigation must say why"
+assert "NavigationDisposition::CurrentTab" in nav, "opening a new tab is not blocked by a lock"
+PY50D'
+check "Iteration 50 spelling corrections lead the editor context menu" bash -c 'gq -q "struct ContextMenuSpelling" crates/app/src/ui/window.rs && gq -q "const CONTEXT_MENU_SPELLING_ROWS: usize = 3;" crates/app/src/ui/window.rs && gq -q "fn editor_offset_for_pointer" crates/app/src/ui/window.rs && gq -q "fn request_context_menu_spelling" crates/app/src/ui/window.rs && gq -q "fn apply_context_menu_spelling" crates/app/src/ui/window.rs && gq -q "fn replace_spelling" crates/app/src/ui/window.rs && gq -q "fn spell_suggestion_request_at" crates/app/src/ui/window.rs && python3 - <<"PY50E"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    # Trim trailing documentation so the next method comment cannot satisfy an assertion here.
+    return chunk[: chunk.rindex("}") + 1]
+arm = source[source.index("ContextMenuTarget::Editor => {"):]
+arm = arm[:arm.index("ContextMenuTarget::Document => {")]
+assert "context-spelling" in arm, "the suggestion block belongs to the editor arm"
+assert arm.index("context-spelling") < arm.index("context-cut"), (
+    "corrections sit above Cut/Copy/Paste, which is the whole point of the feature"
+)
+assert arm.index("context-cut") < arm.index("context-copy"), "the existing rows keep their order"
+assert "Checking spelling" in arm, "an in-flight request shows a placeholder instead of blocking"
+# Right-click must not move the caret, so the offset comes from the painted rows and is carried on
+# the menu rather than read back from the selection.
+assert "editor_offset_for_pointer" in body("request_context_menu_spelling") or "SourceOffset" in body("request_context_menu_spelling")
+assert "cursor_offset" not in body("request_context_menu_spelling"), "the caret is not consulted"
+# One answer, one surface: opening either spelling surface retires the other.
+assert "spell_suggestion_pending = None" in body("request_context_menu_spelling")
+assert "context_menu = None" in body("request_spell_suggestions")
+# Both entry points share the request builder and the replacement guard.
+assert "spell_suggestion_request_at" in body("request_spell_suggestions")
+assert "replace_spelling" in body("apply_selected_spell_suggestion")
+assert "replace_spelling" in body("apply_context_menu_spelling")
+guard = body("replace_spelling")
+assert "revision() != revision" in guard, "a stale revision must be refused"
+assert "!= Some(word)" in guard, "a range that no longer holds its word must be refused"
+PY50E'
+check "Iteration 50 the tab strip shows the lock and offers both reorder entry points" bash -c 'gq -q "pub const LOCK: &str = \"icons/lock.svg\";" crates/app/src/ui/icons.rs && gq -q "icons/lock.svg" crates/app/src/assets.rs && test -f crates/app/assets/icons/lock.svg && gq -q "LOCK," crates/app/src/ui/icons.rs && gq -q "icons::LOCK" crates/app/src/ui/window.rs && gq -q "NextTab," crates/app/src/commands.rs && gq -q "PreviousTab," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"ctrl-tab\", NextTab" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-shift-tab\", PreviousTab" crates/app/src/keymap.rs && gq -q "on_action(cx.listener(Self::on_next_tab))" crates/app/src/ui/window.rs && gq -q "fn cycle_tab" crates/app/src/ui/window.rs && gq -Fq "fn cycling_wraps_in_both_directions(" crates/app/src/models/vault_model.rs && gq -Fq "fn cycling_has_nowhere_to_go_in_a_strip_shorter_than_two(" crates/app/src/models/vault_model.rs && python3 - <<"PY50F"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+tabbar = source[source.index("fn render_tabbar("):]
+tabbar = tabbar[:tabbar.index("\n    fn ")]
+assert "MouseButton::Right" in tabbar, "the tab itself is the right-click target"
+assert "ContextMenuTarget::Tab(tab_id)" in tabbar, "the menu is bound to the tab under the pointer"
+assert "icons::LOCK" in tabbar, "the padlock has to be visible without opening the menu"
+assert "request_close_tab(tab_id, cx)" in tabbar, "the close button stays clickable so it can explain"
+PY50F'
+check "Iteration 50 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0043-iteration-50-system-media-session-tab-locking-and-context-menu-spelling.md && gq -q "ADR-0043" docs/adr/README.md && gq -q "35.30. Iteration 50" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-50-report.md'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

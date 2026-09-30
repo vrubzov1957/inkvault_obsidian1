@@ -39,6 +39,29 @@ security-framework = "=3.7.0"
 # objc2-core-text and objc2-core-video as well. Features are additive across the graph, so turning
 # the default set off here cannot disable anything gpui's own edge enables.
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+# Register InkVault as the OS "Now Playing" app so the media keys (the keyboard pause key, the
+# forward/back transport buttons, AirPods, Control Center) drive the host-owned Read Aloud playback
+# instead of going to whichever other app happens to own the slot. `MPRemoteCommandCenter` is the
+# only way to receive `togglePlayPause` / `nextTrack` / `previousTrack`, and `MPNowPlayingInfoCenter`
+# is what makes the app visible to the system in the first place.
+#
+# Same reasoning as `objc2-app-kit` above: this is the modern `objc2` family, and every one of its
+# requirements (`objc2 >=0.6.2,<0.8.0`, `objc2-foundation ^0.3.2`, `block2 >=0.6.1,<0.8.0`) is
+# already resolved in this lock, so it adds no second copy of anything. `default-features = false`
+# keeps out the artwork path, which would drag in `objc2-app-kit`'s `NSImage`, `objc2-av-foundation`,
+# `objc2-core-media` and `bitflags` for a feature the Control Center tile does not need.
+#
+# `souvlaki` was the alternative and was rejected: it would add a third `core-graphics` and `cocoa`
+# major, a fourth `windows` major, and on Linux either a native libdbus dependency or a second async
+# runtime. See ADR-0043.
+objc2-media-player = { version = "=0.3.2", default-features = false, features = ["std", "block2", "MPRemoteCommandCenter", "MPRemoteCommand", "MPRemoteCommandEvent", "MPNowPlayingInfoCenter", "MPMediaItem"] }
+# The remote-command handlers are Objective-C blocks, and the info dictionary is an `NSDictionary`
+# of `NSString` keys. Both crates are already in the graph through `objc2-app-kit`; naming them
+# directly is what lets this crate build those values, and `block2` is also required as a *feature*
+# of `objc2-media-player` above because its `addTargetWithHandler` is gated on it.
+objc2 = { version = "=0.6.4", default-features = false, features = ["std"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSDictionary", "NSValue"] }
+block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 
 [lints]
 workspace = true

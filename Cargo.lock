@@ -3192,13 +3192,17 @@ name = "inkvault-app"
 version = "0.1.0"
 dependencies = [
  "async-channel 2.5.0",
+ "block2",
  "directories",
  "gpui",
  "image",
  "inkvault-core",
  "inkvault-plugin-runtime",
  "inkvault-search-index",
+ "objc2",
  "objc2-app-kit",
+ "objc2-foundation",
+ "objc2-media-player",
  "regex",
  "security-framework",
  "serde",
@@ -4230,6 +4234,18 @@ dependencies = [
  "bitflags 2.13.1",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-media-player"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85f2a98483f6e76313cb85a5a185eaa3cda86a177b13a8852d56cbd0085bf635"
+dependencies = [
+ "bitflags 2.13.1",
+ "block2",
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]

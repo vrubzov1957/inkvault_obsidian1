@@ -19,6 +19,12 @@ pub struct NavigationTab {
     pub current_file: Option<FileId>,
     pub back: Vec<FileId>,
     pub forward: Vec<FileId>,
+    /// A locked tab is pinned: it refuses to close and refuses to change which file it shows.
+    ///
+    /// The flag lives on the tab rather than in a side table so a tab cannot be moved, closed and
+    /// reopened while leaving a stale lock behind. Persisted in the session, so a lock survives a
+    /// restart the way the tab order does.
+    pub locked: bool,
 }
 
 pub struct VaultModel {
@@ -224,6 +230,12 @@ impl VaultModel {
             return self.active_tab.expect("active tab checked above");
         }
         let tab_id = self.active_tab.expect("active tab checked above");
+        // Backstop for the lock. The caller is expected to check `active_tab_is_locked` first so it
+        // can tell the user why nothing happened; refusing here as well is what stops a future call
+        // site from quietly switching the file inside a pinned tab.
+        if self.active_tab_is_locked() {
+            return tab_id;
+        }
         if let Some(tab) = self.active_tab_mut() {
             if let Some(current_file) = tab.current_file {
                 tab.back.push(current_file);
@@ -244,6 +256,7 @@ impl VaultModel {
             current_file: Some(file_id),
             back: Vec::new(),
             forward: Vec::new(),
+            locked: false,
         });
         self.active_tab = Some(id);
         self.sync_active_document();
@@ -260,6 +273,7 @@ impl VaultModel {
             current_file: None,
             back: Vec::new(),
             forward: Vec::new(),
+            locked: false,
         });
         self.active_tab = Some(id);
         self.sync_active_document();
@@ -275,7 +289,20 @@ impl VaultModel {
         true
     }
 
+    /// Whether the active tab refuses to change which file it shows.
+    ///
+    /// The lock pins a tab's *content*, not the user's ability to look at it: focusing a locked tab
+    /// is always allowed, and this is what the navigation entry points check before replacing the
+    /// file inside it.
+    #[must_use]
+    pub fn active_tab_is_locked(&self) -> bool {
+        self.active_tab().is_some_and(|tab| tab.locked)
+    }
+
     pub fn go_back(&mut self) -> Option<FileId> {
+        if self.active_tab_is_locked() {
+            return None;
+        }
         let tab = self.active_tab_mut()?;
         let target = tab.back.pop()?;
         if let Some(current_file) = tab.current_file {
@@ -288,6 +315,9 @@ impl VaultModel {
     }
 
     pub fn go_forward(&mut self) -> Option<FileId> {
+        if self.active_tab_is_locked() {
+            return None;
+        }
         let tab = self.active_tab_mut()?;
         let target = tab.forward.pop()?;
         if let Some(current_file) = tab.current_file {
@@ -303,6 +333,12 @@ impl VaultModel {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
             return false;
         };
+        // Backstop for the lock. The caller is expected to check `tab_is_locked` first so it can
+        // tell the user why nothing happened; refusing here as well is what stops a future close
+        // path from quietly dropping a pinned tab.
+        if self.tabs[index].locked {
+            return false;
+        }
         let was_active = self.active_tab == Some(tab_id);
         self.tabs.remove(index);
         if was_active {
@@ -313,6 +349,87 @@ impl VaultModel {
         }
         self.sync_active_document();
         true
+    }
+
+    /// Whether this tab refuses to close and refuses to change the file it shows.
+    #[must_use]
+    pub fn tab_is_locked(&self, tab_id: TabId) -> bool {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .is_some_and(|tab| tab.locked)
+    }
+
+    /// Lock or unlock one tab. Returns whether the flag changed.
+    pub fn set_tab_locked(&mut self, tab_id: TabId, locked: bool) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        if tab.locked == locked {
+            return false;
+        }
+        tab.locked = locked;
+        true
+    }
+
+    /// The tab's position in the strip, or `None` when it is not open.
+    #[must_use]
+    pub fn tab_index(&self, tab_id: TabId) -> Option<usize> {
+        self.tabs.iter().position(|tab| tab.id == tab_id)
+    }
+
+    /// Move one tab to `to_index`, clamped into the strip. Returns whether the order changed.
+    ///
+    /// A locked tab *may* be reordered: the lock is about closing and about which file the tab
+    /// shows, not about where the strip puts it. Reordering changes neither.
+    pub fn move_tab(&mut self, tab_id: TabId, to_index: usize) -> bool {
+        let Some(from_index) = self.tab_index(tab_id) else {
+            return false;
+        };
+        let to_index = to_index.min(self.tabs.len().saturating_sub(1));
+        if from_index == to_index {
+            return false;
+        }
+        let tab = self.tabs.remove(from_index);
+        self.tabs.insert(to_index, tab);
+        true
+    }
+
+    /// The tabs "Close Others" would close: every tab but `keep`, skipping locked ones.
+    ///
+    /// Returned rather than applied, so the caller runs each close through the same
+    /// save-confirmation path a single close uses. Applying the list here would discard unsaved
+    /// edits without ever asking, which is the one thing a bulk close must not do.
+    #[must_use]
+    pub fn tabs_for_close_others(&self, keep: TabId) -> Vec<TabId> {
+        closable_tab_ids(&self.tabs, keep, TabCloseScope::Others)
+    }
+
+    /// The tabs "Close to the Right" would close: everything after `anchor`, skipping locked ones.
+    ///
+    /// Returned rather than applied, for the same reason as [`Self::tabs_for_close_others`].
+    #[must_use]
+    pub fn tabs_for_close_to_the_right(&self, anchor: TabId) -> Vec<TabId> {
+        closable_tab_ids(&self.tabs, anchor, TabCloseScope::ToTheRight)
+    }
+
+    /// Activate the tab after (or, at the end, before) the active one.
+    ///
+    /// Locked tabs are **not** skipped. [`Self::active_tab_is_locked`] states the invariant: the
+    /// lock pins a tab's content, not the user's ability to reach it. Skipping would make a pinned
+    /// tab unreachable from the keyboard, which is a reachability bug dressed up as protection —
+    /// and it would let a lock on one tab change how the keyboard moves between all the others.
+    pub fn activate_next_tab(&mut self, delta: isize) -> bool {
+        let Some(active) = self.active_tab else {
+            return false;
+        };
+        let Some(index) = self.tab_index(active) else {
+            return false;
+        };
+        let Some(target) = cycled_tab_index(self.tabs.len(), index, delta) else {
+            return false;
+        };
+        self.activate_tab(self.tabs[target].id)
     }
 
     pub fn remove_files_from_navigation(&mut self, removed: &HashSet<FileId>) {
@@ -402,6 +519,7 @@ impl VaultModel {
                     .iter()
                     .filter_map(|file_id| self.path_for_file(*file_id))
                     .collect(),
+                locked: tab.locked,
             });
         }
 
@@ -443,6 +561,7 @@ fn restore_tabs(
                 current_path: path.clone(),
                 back: Vec::new(),
                 forward: Vec::new(),
+                locked: false,
             })
             .collect::<Vec<_>>()
     } else {
@@ -468,6 +587,7 @@ fn restore_tabs(
                 .iter()
                 .filter_map(|path| tree.by_path(path).map(|node| node.id))
                 .collect(),
+            locked: flow.locked,
         });
     }
 
@@ -516,9 +636,64 @@ fn path_items(tree: &VaultTreeSnapshot) -> Vec<PathItem> {
         .collect()
 }
 
+/// Which tabs a bulk close is aimed at, relative to the tab the gesture started from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabCloseScope {
+    /// Every tab except the anchor.
+    Others,
+    /// Every tab after the anchor.
+    ToTheRight,
+}
+
+/// The tabs a bulk close removes: `scope` limited to `anchor`, skipping locked tabs.
+///
+/// Pure, so the rule can be tested without a vault, and so both bulk commands share one definition
+/// of "which tabs does this close". Two loops would be two chances for the two menus to disagree
+/// about whether a locked tab counts.
+fn closable_tab_ids(tabs: &[NavigationTab], anchor: TabId, scope: TabCloseScope) -> Vec<TabId> {
+    let Some(anchor_index) = tabs.iter().position(|tab| tab.id == anchor) else {
+        return Vec::new();
+    };
+    tabs.iter()
+        .enumerate()
+        .filter(|(index, tab)| match scope {
+            TabCloseScope::Others => tab.id != anchor,
+            TabCloseScope::ToTheRight => *index > anchor_index,
+        })
+        .filter(|(_, tab)| !tab.locked)
+        .map(|(_, tab)| tab.id)
+        .collect()
+}
+
+/// The index `delta` steps from `index` in a strip of `len`, wrapping at both ends.
+///
+/// `None` when there is nowhere to go: an empty or single-tab strip, or an `index` outside it. Only
+/// the sign of `delta` is meaningful, which is what lets the two keyboard directions share one
+/// definition of "the neighbour" instead of two off-by-one candidates.
+fn cycled_tab_index(len: usize, index: usize, delta: isize) -> Option<usize> {
+    if len < 2 || index >= len {
+        return None;
+    }
+    Some(if delta < 0 {
+        index.checked_sub(1).unwrap_or(len - 1)
+    } else {
+        (index + 1) % len
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tab(id: u64, file: Option<u64>, locked: bool) -> NavigationTab {
+        NavigationTab {
+            id: TabId(id),
+            current_file: file.map(FileId),
+            back: Vec::new(),
+            forward: Vec::new(),
+            locked,
+        }
+    }
 
     #[test]
     fn history_switches_content_inside_one_tab() {
@@ -527,6 +702,7 @@ mod tests {
             current_file: Some(FileId(1)),
             back: Vec::new(),
             forward: Vec::new(),
+            locked: false,
         };
         tab.back
             .push(tab.current_file.expect("test tab has a file"));
@@ -542,9 +718,88 @@ mod tests {
             current_file: None,
             back: Vec::new(),
             forward: Vec::new(),
+            locked: false,
         };
         tab.current_file = Some(FileId(9));
         assert!(tab.back.is_empty());
         assert_eq!(tab.current_file, Some(FileId(9)));
+    }
+
+    #[test]
+    fn closing_others_spares_the_anchor_and_every_locked_tab() {
+        let tabs = [
+            tab(1, Some(1), false),
+            tab(2, Some(2), true),
+            tab(3, Some(3), false),
+        ];
+        assert_eq!(
+            closable_tab_ids(&tabs, TabId(1), TabCloseScope::Others),
+            vec![TabId(3)],
+            "the anchor and the pinned tab must both survive"
+        );
+    }
+
+    #[test]
+    fn closing_to_the_right_never_reaches_left_and_skips_locked_tabs() {
+        let tabs = [
+            tab(1, Some(1), false),
+            tab(2, Some(2), false),
+            tab(3, Some(3), true),
+            tab(4, Some(4), false),
+        ];
+        assert_eq!(
+            closable_tab_ids(&tabs, TabId(2), TabCloseScope::ToTheRight),
+            vec![TabId(4)],
+            "tabs to the left are out of scope and the pinned tab is spared"
+        );
+        assert_eq!(
+            closable_tab_ids(&tabs, TabId(1), TabCloseScope::ToTheRight),
+            vec![TabId(2), TabId(4)]
+        );
+    }
+
+    #[test]
+    fn a_bulk_close_from_an_unknown_anchor_removes_nothing() {
+        let tabs = [tab(1, Some(1), false), tab(2, Some(2), false)];
+        assert!(closable_tab_ids(&tabs, TabId(99), TabCloseScope::Others).is_empty());
+        assert!(closable_tab_ids(&tabs, TabId(99), TabCloseScope::ToTheRight).is_empty());
+    }
+
+    #[test]
+    fn a_fully_locked_strip_closes_nothing() {
+        let tabs = [tab(1, Some(1), true), tab(2, Some(2), true)];
+        assert!(closable_tab_ids(&tabs, TabId(1), TabCloseScope::Others).is_empty());
+        assert!(closable_tab_ids(&tabs, TabId(1), TabCloseScope::ToTheRight).is_empty());
+    }
+
+    #[test]
+    fn cycling_wraps_in_both_directions() {
+        assert_eq!(cycled_tab_index(3, 0, 1), Some(1));
+        assert_eq!(
+            cycled_tab_index(3, 2, 1),
+            Some(0),
+            "forward wraps to the first tab"
+        );
+        assert_eq!(
+            cycled_tab_index(3, 0, -1),
+            Some(2),
+            "backward wraps to the last tab"
+        );
+        assert_eq!(cycled_tab_index(3, 2, -1), Some(1));
+    }
+
+    #[test]
+    fn cycling_has_nowhere_to_go_in_a_strip_shorter_than_two() {
+        assert_eq!(cycled_tab_index(0, 0, 1), None);
+        assert_eq!(
+            cycled_tab_index(1, 0, 1),
+            None,
+            "a single tab is already the only stop"
+        );
+        assert_eq!(
+            cycled_tab_index(3, 3, 1),
+            None,
+            "an index outside the strip has no neighbour"
+        );
     }
 }

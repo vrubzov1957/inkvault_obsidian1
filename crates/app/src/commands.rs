@@ -10,6 +10,8 @@ actions!(
         NewFolder,
         SaveNote,
         CloseTab,
+        NextTab,
+        PreviousTab,
         RenameSelected,
         QuickOpen,
         SearchAll,

@@ -553,6 +553,12 @@ pub struct SessionTab {
     pub back: Vec<VaultRelativePath>,
     #[serde(default)]
     pub forward: Vec<VaultRelativePath>,
+    /// A locked tab refuses to close and refuses to switch the file it shows.
+    ///
+    /// Defaulted so a session written before tab locking existed deserializes in place with every
+    /// tab unlocked, which is the state such a session was actually left in.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1345,6 +1351,7 @@ mod tests {
                 current_path: path("docs/a.md"),
                 back: vec![path("docs/older.md")],
                 forward: vec![],
+                locked: false,
             }],
             per_file_cursor_and_scroll_lru: vec![FileCursorScrollState {
                 path: path("docs/a.md"),

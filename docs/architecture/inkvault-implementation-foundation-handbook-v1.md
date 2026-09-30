@@ -4976,3 +4976,95 @@ are its layout sibling — a quantity two consumers need, computed twice, then r
   because an identifier was deliberately renamed is not evidence of a regression, and a guard that is
   deleted to make the run green is worse than one that never existed.
 
+## 35.30. Iteration 50 host-owned OS media session, tab locking and context-menu spelling amendment
+
+ADR-0043 closes three field reports. One is a capability the workspace had no integration for at all,
+one is a navigation-model gap, and one is a second entry point into a pipeline that already existed.
+
+- **An OS-level capability is owned by the host, behind one neutral interface, with a capability
+  constant that tells the truth.** `crates/app/src/platform/media_session.rs` exposes
+  `MediaSession`, `MediaSessionEvent` and `MEDIA_SESSION_IS_WIRED`, and selects a backend by
+  `#[cfg(target_os = "macos")]`. The constant is `cfg!(target_os = "macos")` — **derived from the
+  target, never asserted** — in the shape ADR-0038 established for
+  `rich_clipboard::PASTE_READS_RICH_TEXT`. Windows (SMTC) and Linux (MPRIS) are stubs that say so.
+  Nothing in the UI may claim a session the build does not have.
+- **A dependency that would add a duplicate major or a second runtime is refused on measured
+  evidence, and the evidence is written down.** `souvlaki` was the obvious cross-platform choice and
+  is rejected: against the committed lock it would add a third `core-graphics` and a third `cocoa`
+  major, a fourth `windows` major, and on Linux either a native `libdbus-1` dependency or a second
+  `zbus` major **plus a second async runtime** (its `use_zbus` backend spawns its own thread and a
+  `pollster` executor). That is the same shape as the "a second scheduler/lifecycle is an ADR-level
+  runtime change" rule. `objc2-media-player` costs **+12 lock lines, one package, zero duplicate
+  majors**. The rejection and its numbers live in the manifest comment and the ADR, so the evaluation
+  is not repeated by the next reader.
+- **A second `unsafe_code` exception is allowed; an *unnoticed* one is not.** `unsafe_code` is `deny`,
+  not `forbid`, and ADR-0038's guard exists so a second exception cannot appear without being named.
+  The guard now pins **both** files by path, asserts the allowance sits on the `macos` submodule
+  rather than the file, and asserts the platform-neutral half of the file contains no `unsafe` at all
+  — so a future edit cannot move the allowance to the top and widen it to everything below.
+- **A platform callback runs on a thread we do not own, so it may only enqueue.** The handler
+  installed by `attach` does one thing: `events.try_send(event)`. It never touches the workspace,
+  because that would be a re-entrant mutation of an entity the UI is midway through using. The pump
+  drains the channel in `tick` and calls the entry points the toolbar and the keyboard already use.
+  The module is GPUI-free and an audit guard asserts it — no `use gpui`, no `gpui::`, and no
+  `cx.`/`workspace.`/`self.` inside the handler.
+- **A mirror is derived once per pump, not pushed from every transition site.** There are many Read
+  Aloud transition sites and one `sync_media_session`. Deriving both the metadata and the playback
+  state from the single state machine means a new Read Aloud path cannot leave the tile stale, and
+  the steady state costs two equality comparisons. `Idle`/`Error`/`Finished` all map to `Stopped`,
+  which releases the now-playing slot: a frozen tile would keep the media keys captured by an
+  application that is not playing.
+- **`MPNowPlayingInfoPropertyPlaybackRate` is load-bearing.** `1.0` while playing and `0.0` while
+  paused is what lets the system advance the scrubber itself between publishes. Without it the tile
+  shows a frozen position.
+- **A lock constrains what may happen to a tab, never the user's ability to reach it.** A locked tab
+  refuses to close (`close_tab`) and refuses to change the file it shows (`navigate_active`,
+  `go_back`, `go_forward`), while `activate_tab`, `activate_next_tab` and `move_tab` are untouched.
+  Two consequences a coarser rule would get wrong: **cycling must not skip a locked tab** (that makes
+  it keyboard-unreachable — a reachability bug wearing a safety badge — and lets a lock on one tab
+  change how the keyboard moves between all the others), and **a locked tab may be reordered**
+  (position is neither closing nor content). The model refuses as a backstop; the UI checks first,
+  because only the UI can say why nothing happened.
+- **A bulk close is a query plus a loop, never a bulk mutation.** `tabs_for_close_others` and
+  `tabs_for_close_to_the_right` *return* candidates, sharing one definition of "which tabs does this
+  close" (`closable_tab_ids` / `TabCloseScope`) so the two menu rows cannot disagree about whether a
+  locked tab counts. The window then runs each candidate through `request_close_tab`, because a tab
+  holding unsaved edits has to reach the same save-confirmation path a lone close uses. A mutating
+  `close_other_tabs` would have been shorter and would have discarded work the user was never asked
+  about. Locked tabs are **skipped and counted**, not used to refuse the whole command, and the
+  summary says `Closed N of M` with `waiting for save` and `locked` appended — a deferred close is not
+  a closed tab.
+- **A refused gesture has to explain itself, so the affordance stays.** The locked tab keeps a
+  clickable close button, dimmed, next to a padlock; hiding the button would remove the explanation
+  the field report asked for. `show_notice` was already the workspace's corner popup, so no second
+  toast surface was added.
+- **A second entry point shares the pipeline, never the state.** The editor's right-click menu reuses
+  `spell_suggestion_request_at` (the range lookup, the revision guard, the not-caught-up refusal) and
+  `replace_spelling` (document exists, revision matches, the range still spells the word) — but keeps
+  its own `ContextMenuSpelling` slot, because one slot would let whichever entry point fired last
+  steal the other's answer and the two surfaces have different lifetimes. Opening either retires the
+  other.
+- **A right-click must not move the caret, so the pointer resolves its own offset.** The editor menu
+  cannot ask the caret where the pointer is. `editor_offset_for_pointer` redoes the hit test against
+  the rows painted during prepaint — using the **plain** hit test, not the drag-selection variant: a
+  pointer outside the painted band has no word under it, and guessing the nearest row would offer
+  corrections for a word the user never clicked.
+- **"Still checking", "nothing to offer" and "here are the answers" are three different states.**
+  `suggestions: Option<Arc<[String]>>` distinguishes them: `None` shows one placeholder row replaced
+  in place (the menu never blocks on the worker), `Some(empty)` shows no row at all and leaves a plain
+  Cut/Copy/Paste menu, `Some(non-empty)` shows up to `CONTEXT_MENU_SPELLING_ROWS` (3) rows **above**
+  Cut/Copy/Paste — above, because fixing the word is why the menu was opened.
+- **A guard that reads a fixed line window after a function is asserting geometry, not behaviour.**
+  Hoisting `checked_row` and expanding the editor's height estimate pushed three older guards
+  (`context menu explicitly occludes underlying hitboxes`, `Iteration 25 document menu clamps to the
+  live window viewport`, `Iteration 26 document menu is anchored below its topbar trigger`) out of
+  their `-A35`/`-A70`/`-A80` windows without changing any behaviour. The guards were left intact and
+  the **code** was moved: the shared closure now sits after the clamp block where it is still in
+  scope, and the height computation is a named free function called on one line. Weakening a guard to
+  accommodate an insertion would remove the only thing watching that geometry.
+- **Dead code is resolved by making it live or deleting it, never by an `allow`.** `activate_next_tab`
+  was written by the tab work but had no caller. It is now bound to `Ctrl+Tab` / `Ctrl+Shift+Tab` —
+  the tab-cycling convention every tabbed application shares, deliberately not `Cmd+Tab` on macOS,
+  which is the system application switcher — and its skip-locked behaviour was corrected to match
+  `active_tab_is_locked`'s own documentation.
+

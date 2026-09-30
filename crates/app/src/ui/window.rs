@@ -1,3 +1,6 @@
+use crate::platform::media_session::{
+    MediaSession, MediaSessionEvent, MediaSessionMetadata, MediaSessionPlayback,
+};
 use crate::{
     app_events::AppEvent,
     bootstrap::{self, WorkspaceInit},
@@ -1567,13 +1570,48 @@ enum ContextMenuTarget {
     Tree(FileId, SidebarFileView),
     SidebarSort(SidebarFileView),
     Document,
+    /// The tab strip. The id is the tab the gesture started on, which is *not* necessarily the
+    /// active tab: "Close to the Right" and "Lock" are about the tab under the pointer.
+    Tab(TabId),
 }
 
 #[derive(Clone, Debug)]
 struct ContextMenuState {
     position: Point<Pixels>,
     target: ContextMenuTarget,
+    /// Set when the editor menu was opened over a misspelled word.
+    spelling: Option<ContextMenuSpelling>,
 }
+
+/// A spelling request raised by the editor's right-click menu rather than by `Alt+Enter`.
+///
+/// Deliberately a second slot instead of a reuse of [`PendingSpellSuggestion`] /
+/// [`SpellSuggestionMenu`]: those two describe the caret-anchored popup, and one shared slot would
+/// let whichever entry point fired last steal the other's answer. The context menu also needs a
+/// different lifetime — it is anchored to the pointer and outlives the click that opened it.
+#[derive(Clone, Debug)]
+struct ContextMenuSpelling {
+    request: SpellSuggestionRequest,
+    /// `None` while the worker is still thinking. `Some(empty)` means the answer arrived and had
+    /// nothing to offer, which is different from "still checking" and has to render differently.
+    suggestions: Option<Arc<[String]>>,
+}
+
+/// How many corrections the editor's right-click menu offers above Cut/Copy/Paste.
+///
+/// The worker computes up to `MAX_SUGGESTIONS`; a context menu is a quick-fix surface, and the
+/// user asked for the top one to three, so the tail is left to the `Alt+Enter` popup.
+const CONTEXT_MENU_SPELLING_ROWS: usize = 3;
+
+/// Stable element ids for the suggestion rows, indexed by row.
+///
+/// Element ids have to be `&'static str`, and a suggestion's own text is neither static nor
+/// unique, so the row's position is what identifies it.
+const CONTEXT_MENU_SPELLING_ROW_IDS: [&str; CONTEXT_MENU_SPELLING_ROWS] = [
+    "context-spelling-0",
+    "context-spelling-1",
+    "context-spelling-2",
+];
 
 #[derive(Clone, Debug)]
 struct PendingSpellSuggestion {
@@ -5075,6 +5113,14 @@ pub struct WorkspaceWindow {
     editor_drag_autoscroll: Option<EditorDragAutoscroll>,
     editor_drag_autoscroll_generation: u64,
     context_menu: Option<ContextMenuState>,
+    /// The host-owned OS media session, and the transport commands it delivers.
+    ///
+    /// The session is a *mirror* of `read_aloud`, never a second copy of it: `sync_media_session`
+    /// derives both the metadata and the playback state from the one read-aloud state machine on
+    /// every pump, and the two setters ignore a value they already hold. That is why there is no
+    /// transition site to forget — a new read-aloud path cannot leave the tile stale.
+    media_session: MediaSession,
+    media_session_events: Receiver<MediaSessionEvent>,
     file_tooltip_generation: u64,
     file_tooltip_pending_key: Option<String>,
     /// Excerpt for a tooltip whose hover delay has not elapsed yet.
@@ -5249,6 +5295,10 @@ impl WorkspaceWindow {
         let settings_section = SettingsSection::from_preference(app.settings.last_settings_section);
         let font_catalog = FontCatalogWorker::spawn(available_fonts.clone());
         let git_worker = GitWorker::spawn(init.root.native.clone(), 32);
+        // Register with the OS media session before the first frame, so a transport key pressed
+        // while Read Aloud is already speaking is never dropped. The session publishes nothing until
+        // the first `set_playback`, so opening a vault does not take the now playing slot.
+        let (media_session, media_session_events) = MediaSession::new();
         let minimap_worker = MinimapWorker::spawn(4);
         let inline_image_worker = InlineImageWorker::spawn(8);
         let plugin_store = PluginStore::system();
@@ -5397,6 +5447,8 @@ impl WorkspaceWindow {
             editor_drag_autoscroll: None,
             editor_drag_autoscroll_generation: 0,
             context_menu: None,
+            media_session,
+            media_session_events,
             file_tooltip_generation: 0,
             file_tooltip_pending_key: None,
             file_tooltip_pending_preview: None,
@@ -5655,6 +5707,11 @@ impl WorkspaceWindow {
             self.app.settings.read_aloud.follow = false;
             changed = true;
         }
+        // The OS transport controls. Draining them here rather than from the platform callback is
+        // what keeps the handler off the UI thread; `sync_media_session` then mirrors whatever the
+        // commands did back out, so the tile and the app can never disagree.
+        changed |= self.drain_media_session_events(cx);
+        self.sync_media_session();
         while let Ok(result) = self.minimap_worker.results.try_recv() {
             changed |= self.apply_minimap_result(result);
         }
@@ -6397,6 +6454,113 @@ impl WorkspaceWindow {
             self.read_aloud.status = PlaybackStatus::Error;
             self.read_aloud.error = Some("speech worker queue is busy".into());
         }
+    }
+
+    /// The vault's folder name, for the media session's album line.
+    fn vault_display_name(&self) -> String {
+        self.vault
+            .root
+            .native
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Vault")
+            .to_owned()
+    }
+
+    /// Apply the transport commands the OS media session delivered since the last frame.
+    ///
+    /// The platform handler runs on a thread this crate does not own, so it only pushes into a
+    /// channel; this is where those commands become read-aloud actions. Each one routes into the
+    /// same entry point the toolbar button and the keyboard shortcut already use, so the media keys
+    /// cannot grow a second, subtly different behaviour.
+    fn drain_media_session_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.media_session_events.try_recv() {
+            match event {
+                // The pause key and the headphone button arrive as one toggle, which is exactly
+                // what the toolbar's play/pause control means.
+                MediaSessionEvent::Toggle => self.toggle_read_aloud(cx),
+                // The system only offers a distinct Play when it believes we are paused, so acting
+                // only from `Paused` keeps a stray Play from starting speech the user never asked
+                // for.
+                MediaSessionEvent::Play => {
+                    if self.read_aloud.status == PlaybackStatus::Paused {
+                        self.toggle_read_aloud(cx);
+                    }
+                }
+                MediaSessionEvent::Pause => {
+                    if matches!(
+                        self.read_aloud.status,
+                        PlaybackStatus::Preparing | PlaybackStatus::Playing
+                    ) {
+                        self.toggle_read_aloud(cx);
+                    }
+                }
+                // The forward transport button is "next chunk", which for a queue of spoken
+                // segments is what a track skip means.
+                MediaSessionEvent::Next => self.move_read_aloud(1, false, cx),
+                MediaSessionEvent::Previous => self.move_read_aloud(-1, false, cx),
+                MediaSessionEvent::Stop => self.stop_read_aloud(cx),
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// Mirror the read-aloud state into the OS media session.
+    ///
+    /// Called once per pump. Both setters ignore a value they already hold, so the steady state
+    /// costs two comparisons and publishes nothing; the framework dictionary is rebuilt only when
+    /// the chunk, the state or the note actually changed. Deriving both values here — rather than
+    /// pushing them from each read-aloud transition — is what makes a stale tile impossible: there
+    /// is no path that can forget.
+    fn sync_media_session(&self) {
+        if !crate::platform::media_session::MEDIA_SESSION_IS_WIRED {
+            return;
+        }
+        let stopped = matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Error | PlaybackStatus::Finished
+        );
+        if !stopped && let Some(segment) = self.read_aloud.current() {
+            // The chunk's own audio length, when the worker measured it. An unknown length is left
+            // unknown: the tile then shows an indeterminate position, which is honest for generated
+            // speech rather than a progress bar that never moves.
+            let duration = self
+                .read_aloud
+                .buffer_item(self.read_aloud.index)
+                .metrics
+                .and_then(|metrics| metrics.audio_seconds)
+                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                .map(Duration::from_secs_f64);
+            self.media_session.set_metadata(&MediaSessionMetadata {
+                title: segment.text.clone(),
+                artist: self
+                    .active_document_file_name()
+                    .unwrap_or_else(|| "Untitled".into()),
+                album: self.vault_display_name(),
+                duration,
+            });
+        }
+        // Elapsed-within-chunk is not tracked by the UI, and does not need to be: the system
+        // advances the position itself from the playback rate, so zero is the honest value.
+        let playback = if stopped {
+            // `Error` and `Finished` are silent, so they release the slot rather than leaving a
+            // frozen tile in Control Center claiming something is being read.
+            MediaSessionPlayback::Stopped
+        } else if self.read_aloud.status == PlaybackStatus::Paused {
+            MediaSessionPlayback::Paused {
+                elapsed: Duration::ZERO,
+            }
+        } else {
+            // `Preparing` is already audible intent: the tile has to appear the moment the user asks
+            // for speech, not one synthesis later, or the pause key has nothing to address while the
+            // first chunk is still being rendered.
+            MediaSessionPlayback::Playing {
+                elapsed: Duration::ZERO,
+            }
+        };
+        self.media_session.set_playback(playback);
     }
 
     fn toggle_read_aloud(&mut self, cx: &mut Context<Self>) {
@@ -8413,6 +8577,17 @@ impl WorkspaceWindow {
         if !matches!(&node.kind, VaultNodeKind::Markdown) {
             return;
         }
+        // A locked tab is pinned to the file it shows. Refusing here rather than only inside the
+        // model is what lets the user be told why the click did nothing. Navigating to the file the
+        // tab already shows is not a content change, so it stays allowed; opening a new tab is
+        // likewise untouched, because the lock is a statement about *this* tab.
+        if matches!(disposition, NavigationDisposition::CurrentTab)
+            && self.vault.active_tab_is_locked()
+            && self.vault.active_file() != Some(file_id)
+        {
+            self.show_notice("Tab is locked — unlock it first");
+            return;
+        }
         let relative_path = node.relative_path.clone();
         self.capture_active_view_state();
         self.reset_git_view_for_navigation();
@@ -8500,6 +8675,17 @@ impl WorkspaceWindow {
     }
 
     fn navigate_history(&mut self, back: bool) {
+        // Only warn when the history step would otherwise have happened: a locked tab with nothing
+        // to go back to should stay silent rather than claim the lock is what stopped it.
+        let has_history = if back {
+            self.vault.can_go_back()
+        } else {
+            self.vault.can_go_forward()
+        };
+        if has_history && self.vault.active_tab_is_locked() {
+            self.show_notice("Tab is locked — unlock it first");
+            return;
+        }
         self.capture_active_view_state();
         self.search.pending_jump = None;
         self.reset_git_view_for_navigation();
@@ -8731,7 +8917,11 @@ impl WorkspaceWindow {
     }
 
     fn open_context_menu(&mut self, target: ContextMenuTarget, position: Point<Pixels>) {
-        self.context_menu = Some(ContextMenuState { position, target });
+        self.context_menu = Some(ContextMenuState {
+            position,
+            target,
+            spelling: None,
+        });
     }
 
     fn open_tree_context_menu(
@@ -12228,46 +12418,59 @@ impl WorkspaceWindow {
         ))
     }
 
-    fn request_spell_suggestions(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Build a suggestion request for the misspelled range containing `offset`.
+    ///
+    /// Shared by the `Alt+Enter` popup (which passes the caret) and the editor context menu (which
+    /// passes the pointer under the right-click). Both entry points have to agree on what "the
+    /// word here" means, on the revision they are asking about, and on refusing when the
+    /// spellcheck pass has not caught up with the buffer — so the rule lives in one place.
+    fn spell_suggestion_request_at(&self, offset: usize) -> Option<SpellSuggestionRequest> {
         if !self.app.settings.spellcheck || self.editor_is_historical_preview() {
-            return false;
+            return None;
         }
-        let Some(document_id) = self.vault.active_document else {
-            return false;
-        };
-        let Some(document) = self.vault.documents.get(&document_id) else {
-            return false;
-        };
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
         let revision = document.editor.revision();
         if self.spellcheck_document != Some(document_id)
             || self.spellcheck_revision != Some(revision)
         {
-            return false;
+            return None;
         }
-        let cursor = document.editor.cursor_offset().0;
-        let Some(range) = self
+        let range = self
             .spellcheck_ranges
             .iter()
             .find(|range| {
-                (range.start.0 <= cursor && cursor < range.end.0)
-                    || (cursor == range.end.0 && range.start.0 < cursor)
+                (range.start.0 <= offset && offset < range.end.0)
+                    || (offset == range.end.0 && range.start.0 < offset)
             })
-            .cloned()
+            .cloned()?;
+        let word = document
+            .editor
+            .source()
+            .get(range.start.0..range.end.0)?
+            .to_owned();
+        if word.chars().all(char::is_whitespace) {
+            return None;
+        }
+        Some(SpellSuggestionRequest {
+            document_id,
+            revision,
+            range,
+            word,
+        })
+    }
+
+    fn request_spell_suggestions(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(cursor) = self
+            .vault
+            .active_document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+            .map(|document| document.editor.cursor_offset().0)
         else {
             return false;
         };
-        let source = document.editor.source();
-        let Some(word) = source.get(range.start.0..range.end.0).map(str::to_owned) else {
+        let Some(request) = self.spell_suggestion_request_at(cursor) else {
             return false;
-        };
-        if word.chars().all(char::is_whitespace) {
-            return false;
-        }
-        let request = SpellSuggestionRequest {
-            document_id,
-            revision,
-            range: range.clone(),
-            word,
         };
         if self
             .spellcheck_worker
@@ -12291,7 +12494,52 @@ impl WorkspaceWindow {
         true
     }
 
+    /// Ask for corrections for the misspelled word under the pointer and attach them to the open
+    /// editor context menu.
+    ///
+    /// Right-clicking must not move the caret, so the caller resolves the offset from the painted
+    /// rows and hands it here; the caret is never consulted. A failure to queue the request is
+    /// silent on purpose — the menu is already open and still useful, and a notice would land on
+    /// top of the very menu the user is reading.
+    fn request_context_menu_spelling(&mut self, offset: SourceOffset, cx: &mut Context<Self>) {
+        let Some(request) = self.spell_suggestion_request_at(offset.0) else {
+            return;
+        };
+        if self
+            .spellcheck_worker
+            .suggestion_requests
+            .try_send(request.clone())
+            .is_err()
+        {
+            return;
+        }
+        // A pending `Alt+Enter` popup and this menu are two answers to the same question, and only
+        // one of them can own the next result. The newer surface wins so the answer cannot be
+        // painted into a popup the user has already left.
+        self.spell_suggestion_pending = None;
+        self.spell_suggestion_menu = None;
+        if let Some(menu) = self.context_menu.as_mut() {
+            menu.spelling = Some(ContextMenuSpelling {
+                request,
+                suggestions: None,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Route one worker answer to whichever spelling surface asked for it.
+    ///
+    /// Only one surface can be waiting at a time: opening either one clears the other, so the
+    /// pending popup and the context menu can never both be mid-request.
     fn apply_spell_suggestion_result(&mut self, result: SpellSuggestionResult) -> bool {
+        if self.spell_suggestion_pending.is_some() {
+            return self.apply_spell_popup_result(result);
+        }
+        self.apply_context_menu_spelling_result(result)
+    }
+
+    /// Deliver a suggestion answer to the caret-anchored `Alt+Enter` popup.
+    fn apply_spell_popup_result(&mut self, result: SpellSuggestionResult) -> bool {
         let Some(pending) = self.spell_suggestion_pending.take() else {
             return false;
         };
@@ -12339,6 +12587,63 @@ impl WorkspaceWindow {
         true
     }
 
+    /// Deliver a suggestion answer to the open editor context menu.
+    ///
+    /// The guards mirror the popup's, because the menu's remembered range is exactly as
+    /// revision-bound as the popup's caret: the answer has to be about the request the menu made,
+    /// the document still has to be the active one at that revision, and the source under the
+    /// remembered range still has to spell the word that was asked about. A stale answer is
+    /// dropped rather than painted over text that has since moved.
+    fn apply_context_menu_spelling_result(&mut self, result: SpellSuggestionResult) -> bool {
+        let Some(request) = self
+            .context_menu
+            .as_ref()
+            .and_then(|menu| menu.spelling.as_ref())
+            .map(|spelling| spelling.request.clone())
+        else {
+            return false;
+        };
+        if result.document_id != request.document_id
+            || result.revision != request.revision
+            || result.range != request.range
+            || result.word != request.word
+        {
+            return false;
+        }
+        let current_matches =
+            self.vault
+                .documents
+                .get(&result.document_id)
+                .is_some_and(|document| {
+                    document.editor.revision() == result.revision
+                        && document
+                            .editor
+                            .source()
+                            .get(result.range.start.0..result.range.end.0)
+                            .is_some_and(|value| value == result.word)
+                });
+        if self.vault.active_document != Some(result.document_id) || !current_matches {
+            return false;
+        }
+        let failed = result.error.is_some();
+        let Some(spelling) = self
+            .context_menu
+            .as_mut()
+            .and_then(|menu| menu.spelling.as_mut())
+        else {
+            return false;
+        };
+        // Recording an empty answer is what retires the "Checking spelling…" row: an error and a
+        // genuine "no corrections" both mean the menu has nothing more to show, but both are
+        // different from "still waiting", and only the answer can say which.
+        spelling.suggestions = Some(if failed {
+            Arc::from(Vec::<String>::new())
+        } else {
+            result.suggestions
+        });
+        true
+    }
+
     fn apply_selected_spell_suggestion(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let Some(menu) = self.spell_suggestion_menu.clone() else {
             return false;
@@ -12346,31 +12651,80 @@ impl WorkspaceWindow {
         let Some(replacement) = menu.suggestions.get(index).cloned() else {
             return false;
         };
-        let Some(document) = self.vault.documents.get_mut(&menu.document_id) else {
-            self.spell_suggestion_menu = None;
+        // The popup closes before the edit lands. `mark_edited` and `platform_edit_applied` can
+        // both trigger a redraw, and the popup must not be painted over text that already changed.
+        self.spell_suggestion_menu = None;
+        self.replace_spelling(
+            menu.document_id,
+            menu.revision,
+            &menu.source_range,
+            &menu.word,
+            &replacement,
+            cx,
+        )
+    }
+
+    /// Apply one correction chosen from the editor's right-click menu.
+    ///
+    /// A second entry point into [`Self::replace_spelling`], not a second implementation: the
+    /// menu's remembered range is validated exactly like the popup's, so a click can only ever fix
+    /// the word it was offered for.
+    fn apply_context_menu_spelling(&mut self, replacement: &str, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.context_menu.clone() else {
             return false;
         };
-        if document.editor.revision() != menu.revision {
-            self.spell_suggestion_menu = None;
+        let Some(spelling) = menu.spelling.as_ref() else {
+            return false;
+        };
+        self.context_menu = None;
+        self.replace_spelling(
+            spelling.request.document_id,
+            spelling.request.revision,
+            &spelling.request.range,
+            &spelling.request.word,
+            replacement,
+            cx,
+        )
+    }
+
+    /// Replace `word` at `source_range` with `replacement`, refusing a stale target.
+    ///
+    /// The guards both entry points share live here: the document still has to exist, still be at
+    /// the revision the request was made against, and still spell the word at the remembered
+    /// range. A range that no longer holds its word is dropped instead of overwriting whatever
+    /// moved into its place — which is the whole reason the request carries a revision at all.
+    fn replace_spelling(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        source_range: &Range<SourceOffset>,
+        word: &str,
+        replacement: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(document) = self.vault.documents.get_mut(&document_id) else {
+            return false;
+        };
+        if document.editor.revision() != revision {
             return false;
         }
-        let source = document.editor.source();
-        if source.get(menu.source_range.start.0..menu.source_range.end.0)
-            != Some(menu.word.as_str())
+        if document
+            .editor
+            .source()
+            .get(source_range.start.0..source_range.end.0)
+            != Some(word)
         {
-            self.spell_suggestion_menu = None;
             return false;
         }
-        let outcome = match document.editor.replace(
-            menu.source_range.start.0..menu.source_range.end.0,
-            &replacement,
-        ) {
+        let outcome = match document
+            .editor
+            .replace(source_range.start.0..source_range.end.0, replacement)
+        {
             Ok(outcome) => outcome,
             Err(_) => return false,
         };
         document.mark_edited();
-        self.spell_suggestion_menu = None;
-        self.platform_edit_applied(menu.document_id, &outcome, cx);
+        self.platform_edit_applied(document_id, &outcome, cx);
         true
     }
 
@@ -17181,7 +17535,123 @@ impl WorkspaceWindow {
             self.sync_reveal_to_active_cursor();
         }
     }
+    /// Close the tabs "Close Others" would close, keeping `anchor`.
+    ///
+    /// The candidate list comes from the model, which already excludes locked tabs. The ones it
+    /// excluded are counted here so the summary can say so instead of silently doing less than the
+    /// label promised.
+    fn request_close_other_tabs(&mut self, anchor: TabId, cx: &mut Context<Self>) {
+        if self.vault.tab_index(anchor).is_none() {
+            return;
+        }
+        let candidates = self.vault.tabs_for_close_others(anchor);
+        let skipped_locked = self
+            .vault
+            .tabs
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(candidates.len());
+        self.request_close_tabs(candidates, skipped_locked, "No other tabs to close", cx);
+    }
+
+    /// Close the tabs "Close to the Right" would close, starting after `anchor`.
+    fn request_close_tabs_to_the_right(&mut self, anchor: TabId, cx: &mut Context<Self>) {
+        let total = self.vault.tabs.len();
+        let Some(index) = self.vault.tab_index(anchor) else {
+            return;
+        };
+        let candidates = self.vault.tabs_for_close_to_the_right(anchor);
+        let to_the_right = total.saturating_sub(index + 1);
+        let skipped_locked = to_the_right.saturating_sub(candidates.len());
+        self.request_close_tabs(candidates, skipped_locked, "No tabs to the right", cx);
+    }
+
+    /// Run a bulk close through [`Self::request_close_tab`] once per candidate.
+    ///
+    /// Deliberately a loop over the single-close entry point rather than a bulk mutation: a tab
+    /// holding unsaved edits has to reach the same `pending_tab_close` / save-confirmation path a
+    /// lone close uses, otherwise "Close Others" would discard work the user was never asked about.
+    /// The summary reports what actually happened — a deferred close is not a closed tab.
+    fn request_close_tabs(
+        &mut self,
+        candidates: Vec<TabId>,
+        skipped_locked: usize,
+        empty_message: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if candidates.is_empty() {
+            self.show_notice(if skipped_locked > 0 {
+                "Tab is locked — unlock it first"
+            } else {
+                empty_message
+            });
+            cx.notify();
+            return;
+        }
+        let requested = candidates.len();
+        let before = self.vault.tabs.len();
+        for tab_id in candidates {
+            self.request_close_tab(tab_id, cx);
+        }
+        let closed = before.saturating_sub(self.vault.tabs.len());
+        let deferred = requested.saturating_sub(closed);
+        let mut message = format!("Closed {closed} of {requested} tabs");
+        if deferred > 0 {
+            message.push_str(&format!("; {deferred} waiting for save"));
+        }
+        if skipped_locked > 0 {
+            message.push_str(&format!("; {skipped_locked} locked"));
+        }
+        self.show_notice(message);
+        cx.notify();
+    }
+
+    /// Flip one tab's lock and persist the strip.
+    ///
+    /// The lock is a session-level fact, so it goes through the same dirty-marking path as any
+    /// other tab-strip change rather than being written immediately.
+    fn toggle_tab_lock(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let was_locked = self.vault.tab_is_locked(tab_id);
+        if !self.vault.set_tab_locked(tab_id, !was_locked) {
+            return;
+        }
+        self.show_notice(if was_locked {
+            "Tab unlocked"
+        } else {
+            "Tab locked — it cannot be closed or navigated away"
+        });
+        self.mark_session_dirty();
+        cx.notify();
+    }
+
+    /// Move one tab one slot left (`delta < 0`) or right.
+    ///
+    /// A locked tab may be reordered: the lock is about closing and about which file the tab shows,
+    /// neither of which a position change touches.
+    fn move_tab_by(&mut self, tab_id: TabId, delta: isize, cx: &mut Context<Self>) {
+        let Some(index) = self.vault.tab_index(tab_id) else {
+            return;
+        };
+        let target = if delta < 0 {
+            index.saturating_sub(1)
+        } else {
+            index.saturating_add(1)
+        };
+        if !self.vault.move_tab(tab_id, target) {
+            return;
+        }
+        self.mark_session_dirty();
+        cx.notify();
+    }
+
     fn request_close_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        // The lock is checked here rather than only in the model so the user is told *why* nothing
+        // happened; the model's own refusal stays as the backstop for callers that forget.
+        if self.vault.tab_is_locked(tab_id) {
+            self.show_notice("Tab is locked — unlock it first");
+            cx.notify();
+            return;
+        }
         let document_id = self
             .vault
             .tabs
@@ -17253,6 +17723,30 @@ impl WorkspaceWindow {
             return;
         };
         self.request_close_tab(tab_id, cx);
+    }
+
+    fn on_next_tab(&mut self, _: &NextTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_tab(1, cx);
+    }
+
+    fn on_previous_tab(&mut self, _: &PreviousTab, _: &mut Window, cx: &mut Context<Self>) {
+        self.cycle_tab(-1, cx);
+    }
+
+    /// Focus the neighbouring tab in the strip.
+    ///
+    /// Only the focus moves: the model decides which tab is next, and it does not skip locked tabs
+    /// because reaching a tab is not something a lock is allowed to prevent. Routing through
+    /// `activate_tab_flow` is what keeps the editor, the sidebar reveal and the session in step.
+    fn cycle_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.vault.activate_next_tab(delta) {
+            return;
+        }
+        let Some(tab_id) = self.vault.active_tab else {
+            return;
+        };
+        self.activate_tab_flow(tab_id);
+        cx.notify();
     }
 
     fn on_new_note(&mut self, _: &NewNote, _: &mut Window, cx: &mut Context<Self>) {
@@ -21589,6 +22083,7 @@ impl WorkspaceWindow {
                 let tab_id = tab.id;
                 let file_id = tab.current_file;
                 let active = self.vault.active_tab == Some(tab_id);
+                let locked = tab.locked;
                 let label = file_id
                     .and_then(|file_id| {
                         self.vault
@@ -21653,6 +22148,9 @@ impl WorkspaceWindow {
                             .whitespace_nowrap()
                             .child(label),
                     );
+                // A locked tab keeps its close button: the user asked to be *told* why closing is
+                // refused, so the affordance has to stay clickable. Dimming it carries the state
+                // without removing the explanation, and the padlock next to it says why.
                 let close = div()
                     .id(SharedString::from(format!("tab-close-{}", tab_id.0)))
                     .size(rems(26.0 / 16.0))
@@ -21664,7 +22162,10 @@ impl WorkspaceWindow {
                     .justify_center()
                     .text_color(TEXT_MUTED)
                     .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                    .when(locked, |button| button.opacity(0.35))
+                    .when(!locked, |button| {
+                        button.hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.request_close_tab(tab_id, cx)))
                     .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED));
                 tabs = tabs.child(
@@ -21687,7 +22188,29 @@ impl WorkspaceWindow {
                             BG_TAB_INACTIVE
                         })
                         .child(select)
-                        .child(close),
+                        .when(locked, |row| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .mr_1()
+                                    .flex()
+                                    .items_center()
+                                    .child(icons::icon(icons::LOCK, 12.0, ICON_MUTED)),
+                            )
+                        })
+                        .child(close)
+                        // The tab's own menu. Right-click is bound on the whole tab, not on the
+                        // label, so the padlock and the padding around it are part of the target.
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                this.open_context_menu(
+                                    ContextMenuTarget::Tab(tab_id),
+                                    event.position,
+                                );
+                                cx.notify();
+                            }),
+                        ),
                 );
             }
         }
@@ -26741,10 +27264,13 @@ impl WorkspaceWindow {
         let edge = 8.0 * zoom;
         let menu_width = 232.0 * zoom;
         let estimated_height = match &menu.target {
-            ContextMenuTarget::Editor => 142.0 * zoom,
+            ContextMenuTarget::Editor => (142.0 + spelling_block_height(&menu)) * zoom,
             ContextMenuTarget::Document => 148.0 * zoom,
             ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
             ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
+            // Close / Close Others / Close to the Right, separator, Lock, separator, Move Left /
+            // Move Right: seven 30px rows plus two 9px separators and the panel's 8px padding.
+            ContextMenuTarget::Tab(_) => 236.0 * zoom,
         };
         let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
             f32::from(menu.position.x) - menu_width + 30.0 * zoom
@@ -26764,8 +27290,66 @@ impl WorkspaceWindow {
         let top = desired_top.clamp(edge, max_top);
         panel = panel.left(px(left)).top(px(top));
 
+        // Shared by the Document arm and the Tab arm: a row whose leading slot either holds a check
+        // glyph or stays empty, so the labels line up whether or not the row is the checked one.
+        // Defined here rather than beside `item_base` so the menu's geometry stays one screenful.
+        let checked_row = |id: &'static str, label: &'static str, checked: bool| {
+            item_base(id)
+                .gap_2()
+                .child(
+                    div()
+                        .w(rems(1.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked, |slot| {
+                            slot.child(icons::icon(icons::CHECK, 14.0, TEXT_CHROME))
+                        }),
+                )
+                .child(label)
+        };
+
         match menu.target {
             ContextMenuTarget::Editor => {
+                // A misspelled word under the pointer puts its corrections at the very top: fixing
+                // the word is why the menu was opened, and burying it under Cut/Copy/Paste would
+                // make the shortest path the longest one.
+                if let Some(spelling) = menu.spelling.as_ref() {
+                    match spelling.suggestions.as_ref() {
+                        Some(suggestions) if !suggestions.is_empty() => {
+                            for (slot, suggestion) in CONTEXT_MENU_SPELLING_ROW_IDS
+                                .into_iter()
+                                .zip(suggestions.iter())
+                            {
+                                let replacement = suggestion.clone();
+                                panel = panel.child(
+                                    item_base(slot).child(replacement.clone()).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.apply_context_menu_spelling(&replacement, cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                                );
+                            }
+                            panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                        }
+                        // The answer arrived and offered nothing. The menu keeps working as a
+                        // plain Cut/Copy/Paste menu rather than growing a row that says so.
+                        Some(_) => {}
+                        // Never block the menu on the worker: the row is replaced in place when
+                        // the answer lands, because the menu reads its state on every paint.
+                        None => {
+                            panel = panel
+                                .child(
+                                    item_base("context-spelling-pending")
+                                        .text_color(TEXT_MUTED)
+                                        .child("Checking spelling…"),
+                                )
+                                .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                        }
+                    }
+                }
                 panel = panel
                     .child(item_base("context-cut").child("Cut").on_click(cx.listener(
                         |this, _, _, cx| {
@@ -26815,22 +27399,6 @@ impl WorkspaceWindow {
             ContextMenuTarget::Document => {
                 let reading_checked = self.app.settings.reading_mode;
                 let source_checked = self.app.settings.show_markdown_source;
-                let checked_row = |id: &'static str, label: &'static str, checked: bool| {
-                    item_base(id)
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(rems(1.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(checked, |slot| {
-                                    slot.child(icons::icon(icons::CHECK, 14.0, TEXT_CHROME))
-                                }),
-                        )
-                        .child(label)
-                };
                 panel = panel
                     .child(
                         checked_row("context-document-reading", "Reading mode", reading_checked)
@@ -26885,6 +27453,75 @@ impl WorkspaceWindow {
                                 })),
                         );
                 }
+            }
+            ContextMenuTarget::Tab(tab_id) => {
+                let locked = self.vault.tab_is_locked(tab_id);
+                // Both reorder rows stay visible when they cannot fire, greyed out rather than
+                // removed, so the menu keeps a stable shape and the tab's position is legible from
+                // which of the two is dimmed.
+                let index = self.vault.tab_index(tab_id);
+                let can_move_left = index.is_some_and(|index| index > 0);
+                let can_move_right = index.is_some_and(|index| index + 1 < self.vault.tabs.len());
+                panel = panel
+                    .child(
+                        item_base("context-tab-close")
+                            .child("Close")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.request_close_tab(tab_id, cx);
+                            })),
+                    )
+                    .child(
+                        item_base("context-tab-close-others")
+                            .child("Close Others")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.request_close_other_tabs(tab_id, cx);
+                            })),
+                    )
+                    .child(
+                        item_base("context-tab-close-right")
+                            .child("Close to the Right")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.request_close_tabs_to_the_right(tab_id, cx);
+                            })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        checked_row(
+                            "context-tab-lock",
+                            if locked { "Unlock" } else { "Lock" },
+                            locked,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.toggle_tab_lock(tab_id, cx);
+                        })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-tab-move-left")
+                            .child("Move Left")
+                            .when(!can_move_left, |row| row.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                if can_move_left {
+                                    this.move_tab_by(tab_id, -1, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        item_base("context-tab-move-right")
+                            .child("Move Right")
+                            .when(!can_move_right, |row| row.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                if can_move_right {
+                                    this.move_tab_by(tab_id, 1, cx);
+                                }
+                            })),
+                    );
             }
             ContextMenuTarget::SidebarSort(view) => {
                 let current = match view {
@@ -28809,6 +29446,8 @@ impl Render for EditorSurface {
         let out_weak = workspace_weak.clone();
         let context_weak = workspace_weak.clone();
         let context_focus = focus_handle.clone();
+        let context_rows = workspace.editor_pointer_rows.clone();
+        let context_map = map.clone();
         let scroll_follow_weak = workspace_weak.clone();
         let mut editor_scroll_surface = div()
             .id("editor-scroll-surface")
@@ -28939,6 +29578,8 @@ impl Render for EditorSurface {
                 MouseButton::Right,
                 move |event: &MouseDownEvent, window, app| {
                     window.focus(&context_focus);
+                    let rows = context_rows.clone();
+                    let map = context_map.clone();
                     let _ = context_weak.update(app, |workspace, cx| {
                         if workspace.rename_edit.is_some() && !workspace.commit_rename() {
                             cx.notify();
@@ -28948,6 +29589,15 @@ impl Render for EditorSurface {
                             workspace.search.input_focused = false;
                         }
                         workspace.open_context_menu(ContextMenuTarget::Editor, event.position);
+                        // Offer corrections when the pointer landed on a misspelled word. The
+                        // offset comes from the painted rows rather than from the caret, because a
+                        // right-click must not move the selection; a pointer that hit no word
+                        // simply leaves the menu as a plain Cut/Copy/Paste menu.
+                        if let Some(offset) =
+                            editor_offset_for_pointer(&rows.borrow(), &map, event.position)
+                        {
+                            workspace.request_context_menu_spelling(offset, cx);
+                        }
                         cx.notify();
                     });
                 },
@@ -29160,6 +29810,8 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_new_note))
             .on_action(cx.listener(Self::on_new_folder))
             .on_action(cx.listener(Self::on_close_tab))
+            .on_action(cx.listener(Self::on_next_tab))
+            .on_action(cx.listener(Self::on_previous_tab))
             .on_action(cx.listener(Self::on_rename_selected))
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_redo))
@@ -30239,6 +30891,47 @@ fn editor_pointer_row_for_point(
         })
         .min_by_key(|row| row.block_index)
         .cloned()
+}
+
+/// The extra height the editor context menu needs for its spelling block.
+///
+/// A still-pending request shows one placeholder row, a resolved one shows up to
+/// `CONTEXT_MENU_SPELLING_ROWS` rows, and a resolved-but-empty one shows nothing at all — so the
+/// estimate has to be computed from what is actually there rather than from a fixed allowance.
+/// A free function rather than an inline `match` so the menu's geometry stays one screenful.
+fn spelling_block_height(menu: &ContextMenuState) -> f32 {
+    let Some(spelling) = menu.spelling.as_ref() else {
+        return 0.0;
+    };
+    match spelling.suggestions.as_ref() {
+        Some(suggestions) if !suggestions.is_empty() => {
+            suggestions.len().min(CONTEXT_MENU_SPELLING_ROWS) as f32 * 30.0 + 9.0
+        }
+        Some(_) => 0.0,
+        None => 39.0,
+    }
+}
+
+/// The source offset under `point`, resolved from the rows painted during prepaint.
+///
+/// The editor's right-click path cannot ask the selection where the pointer is, because a
+/// right-click must not move the caret. It therefore redoes the hit test against the same row
+/// geometry a drag-selection uses — but with the plain hit test, not the selection variant: a
+/// pointer outside the painted band has no word under it, and guessing the nearest row would
+/// offer corrections for a word the user never clicked.
+fn editor_offset_for_pointer(
+    rows: &[EditorPointerRowLayout],
+    map: &DisplayMap,
+    point: Point<Pixels>,
+) -> Option<SourceOffset> {
+    let row = editor_pointer_row_for_point(rows, point)?;
+    let block = map.blocks.get(row.block_index)?;
+    Some(source_offset_for_pointer(
+        block,
+        row.layout.as_ref(),
+        row.visible_offset,
+        point,
+    ))
 }
 
 /// Resolve the row a drag-selection should extend to.
