@@ -44,20 +44,29 @@ fn main() {
     }
     let _diagnostics_guard = diagnostics::init(diagnostics_enabled);
     render_telemetry::init_from_env();
-    Application::new()
-        .with_assets(assets::Assets)
-        .run(move |cx: &mut App| {
-            assets::register_bundled_fonts(cx);
-            keymap::bind(cx);
-            platform::app_menu::install(cx);
-            cx.activate(true);
-            bootstrap::launch(
-                cx,
-                LaunchOptions {
-                    paths: paths.clone(),
-                    diagnostics: diagnostics_enabled,
-                    clear_derived_cache,
-                },
-            );
-        });
+    let application = Application::new().with_assets(assets::Assets);
+    // A registered `.md` association delivers the open through the platform, not through `argv`:
+    // macOS LaunchServices posts `application:openURLs:`, and Windows and the Linux desktop do the
+    // equivalent. GPUI's callback is handed no `App` and no window and may run on the platform
+    // thread, so it only deposits paths into a process-global queue; `WorkspaceWindow::tick` drains
+    // them and routes each one into the live session.
+    application.on_open_urls(|urls| {
+        platform::open_requests::queue_open_paths(platform::open_requests::file_urls_to_paths(
+            urls,
+        ));
+    });
+    application.run(move |cx: &mut App| {
+        assets::register_bundled_fonts(cx);
+        keymap::bind(cx);
+        platform::app_menu::install(cx);
+        cx.activate(true);
+        bootstrap::launch(
+            cx,
+            LaunchOptions {
+                paths: paths.clone(),
+                diagnostics: diagnostics_enabled,
+                clear_derived_cache,
+            },
+        );
+    });
 }

@@ -167,6 +167,16 @@ Set `INKVAULT_INSTALL_DIR` to change the destination or `INKVAULT_RELEASE_TAG` t
 
 ## Markdown file association
 
-Iteration 23 deliberately does **not** register `.md` / `.markdown` as a system association yet. Direct executable file arguments already route regular text files through ADR-0010's managed external-file workspace instead of treating their parent folder as a vault.
+Iteration 51 registers `.md` / `.markdown` as a system association, resolving the deferral Iteration 23 recorded (ADR-0044). Opening a Markdown file from the file manager opens it in the managed external-file workspace: an opaque mirror is created with a unique id, the session metadata links it back to the original, and the original is only written on an explicit save. Direct executable file arguments keep working the same way through ADR-0010.
 
-For GPUI 0.2.2, macOS Finder/LaunchServices file opens are delivered through `Application::on_open_urls`, not merely command-line arguments. A robust association therefore also needs routing of repeated OS-open events into the already-open managed external workspace without acquiring a second vault lock. That lifecycle cannot be interaction-tested in this artifact environment, so publishing a system association now would violate the fail-closed requirement. Enable the packaging association only after the target-host callback/lock smoke test is implemented and passes.
+The two pieces the deferral was waiting for now exist. First, the platform callback: for GPUI 0.2.2, macOS Finder/LaunchServices file opens are delivered through `Application::on_open_urls`, not merely command-line arguments, and it is registered on the `Application` value in `crates/app/src/main.rs` before `run`. The callback is handed no `App` and no window and may run on the platform thread, so it only converts the values to paths and queues them in `crates/app/src/platform/open_requests.rs`. Second, the routing: the workspace pump drains that queue and imports into the live window when it already owns the managed external workspace — the process already holds that vault's lock, so no second lock is acquired — and otherwise hands the request to the ordinary external-file entry point, which still fails closed if the lock is held.
+
+Where the association is declared:
+
+| platform | mechanism | payload |
+|---|---|---|
+| macOS | `fileAssociations` in `packager.json`, emitted by cargo-packager as `CFBundleDocumentTypes` | `extensions: ["md","markdown"]`, `name: "Markdown Document"`, `role: "editor"` |
+| Linux | `inkvault.desktop` + `install-associations.sh` inside the portable archive | `MimeType=text/markdown;text/x-markdown;`, then `xdg-mime default inkvault.desktop` |
+| Windows | `install-associations.ps1` inside the portable archive | `HKCU\Software\Classes\.md` → `InkVault.md` → `shell\open\command` |
+
+The macOS payload was verified by running the packager against a scratch configuration and reading the emitted `Info.plist`, which contained `CFBundleTypeExtensions = [md, markdown]` and `CFBundleTypeRole = Editor`. The Linux and Windows payloads were verified by building both archives and inspecting their contents. Actually installing an association on a target host and observing the file manager deliver a file to a running instance is still **not** verified here — this environment cannot run the GUI — and remains the target-host smoke test this section has always asked for.

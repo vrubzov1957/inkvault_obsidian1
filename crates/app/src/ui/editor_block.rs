@@ -12,6 +12,12 @@ use inkvault_core::{
 };
 use std::{ops::Range, sync::Arc};
 
+/// Opacity of the Read Aloud "line being spoken" band. It is deliberately lower than the chunk
+/// highlight's, so the band reads as a lighter yellow *inside* the spoken chunk instead of being
+/// indistinguishable from it. No new theme role is introduced: the band is the same yellow the
+/// chunk uses, at a lower alpha.
+const READ_ALOUD_LINE_ALPHA: f32 = 0.32;
+
 #[derive(Clone, Debug, Default)]
 pub struct BlockDecorations {
     pub selection: Option<Range<SourceOffset>>,
@@ -19,6 +25,12 @@ pub struct BlockDecorations {
     pub caret_visible: bool,
     pub search_matches: Arc<[Range<SourceOffset>]>,
     pub misspellings: Arc<[Range<SourceOffset>]>,
+    /// The source line Read Aloud most likely is speaking right now, derived from the elapsed
+    /// fraction of the current chunk's audio. It is a hint, not an authority: the whole spoken chunk
+    /// is already highlighted, and this marks the band inside it. Composed after `search_matches` so
+    /// the band stays distinguishable inside the chunk, and before the selection so an explicit
+    /// selection still wins.
+    pub read_aloud_line: Option<Range<SourceOffset>>,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +213,24 @@ pub fn prepare_with_document_language(
                 }
             })
         });
+        let visible_read_aloud_line = source_range.as_ref().and_then(|source_range| {
+            decorations.read_aloud_line.as_ref().and_then(|line| {
+                let line_start = line.start.0.max(source_range.start.0);
+                let line_end = line.end.0.min(source_range.end.0);
+                if line_start >= line_end {
+                    return None;
+                }
+                if !replacement
+                    && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
+                {
+                    Some(line_start - source_range.start.0..line_end - source_range.start.0)
+                } else {
+                    // Replacements collapse a source range to one visible token, so a line that
+                    // touches any part of it marks the whole replacement.
+                    Some(0..value.len())
+                }
+            })
+        });
         let visible_search_matches = source_range.as_ref().map_or_else(Vec::new, |source_range| {
             decorations
                 .search_matches
@@ -259,6 +289,7 @@ pub fn prepare_with_document_language(
                 syntax_spans: &syntax_spans,
                 search_matches: &visible_search_matches,
                 misspellings: &visible_misspellings,
+                read_aloud_line: visible_read_aloud_line.as_ref(),
                 selection: visible_selection.as_ref(),
             },
         );
@@ -459,6 +490,7 @@ struct HighlightOverlays<'a> {
     syntax_spans: &'a [syntax::SyntaxHighlight],
     search_matches: &'a [Range<usize>],
     misspellings: &'a [Range<usize>],
+    read_aloud_line: Option<&'a Range<usize>>,
     selection: Option<&'a Range<usize>>,
 }
 
@@ -473,6 +505,7 @@ fn push_composed_highlights(
         syntax_spans,
         search_matches,
         misspellings,
+        read_aloud_line,
         selection,
     } = overlays;
     let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
@@ -480,7 +513,8 @@ fn push_composed_highlights(
         2 + syntax_spans.len() * 2
             + search_matches.len() * 2
             + misspellings.len() * 2
-            + selection_boundary_count,
+            + selection_boundary_count
+            + if read_aloud_line.is_some() { 2 } else { 0 },
     );
     boundaries.push(0);
     boundaries.push(len);
@@ -495,6 +529,10 @@ fn push_composed_highlights(
     for misspelling in misspellings {
         boundaries.push(misspelling.start.min(len));
         boundaries.push(misspelling.end.min(len));
+    }
+    if let Some(line) = read_aloud_line {
+        boundaries.push(line.start.min(len));
+        boundaries.push(line.end.min(len));
     }
     if let Some(selection) = selection {
         boundaries.push(selection.start.min(len));
@@ -531,6 +569,11 @@ fn push_composed_highlights(
                 color: Some(Hsla::from(ERROR)),
                 wavy: true,
             });
+        }
+        if read_aloud_line.is_some_and(|line| line.start <= start && end <= line.end) {
+            highlight.background_color = Some(Hsla::from(
+                SEARCH_MATCH_BG.with_alpha(READ_ALOUD_LINE_ALPHA),
+            ));
         }
         if selection.is_some_and(|selection| selection.start <= start && end <= selection.end) {
             highlight.background_color = Some(Hsla::from(EDITOR_SELECTION_BG));
@@ -679,6 +722,7 @@ mod tests {
             caret_visible: true,
             search_matches: Arc::from([]),
             misspellings: Arc::from([]),
+            read_aloud_line: None,
         };
         let prepared = prepare(&block, &decorations);
         assert_eq!(prepared.text, "hello");
@@ -771,6 +815,7 @@ mod tests {
                 caret_visible: false,
                 search_matches: Arc::from([]),
                 misspellings: Arc::from([]),
+                read_aloud_line: None,
             },
         );
         let mut cursor = 0;
@@ -808,6 +853,7 @@ mod tests {
                 caret_visible: false,
                 search_matches: Arc::from([SourceOffset(0)..SourceOffset(5)]),
                 misspellings: Arc::from([]),
+                read_aloud_line: None,
             },
         );
         assert!(prepared.highlights.iter().any(|(range, style)| {
@@ -845,6 +891,7 @@ mod tests {
                 caret_visible: false,
                 search_matches: Arc::from([]),
                 misspellings: Arc::from([SourceOffset(6)..SourceOffset(11)]),
+                read_aloud_line: None,
             },
         );
         assert!(prepared.highlights.iter().any(|(range, style)| {

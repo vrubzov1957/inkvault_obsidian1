@@ -15,6 +15,69 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Markdown file association for the portable archives. macOS gets its association from
+# `fileAssociations` in packager.json (cargo-packager writes CFBundleDocumentTypes into the bundle's
+# Info.plist); the Linux and Windows archives are not installed by a package manager, so they ship the
+# desktop entry / registry script the user runs once. Both are user-scoped and idempotent.
+LINUX_DESKTOP_ENTRY = """[Desktop Entry]
+Type=Application
+Name=InkVault
+Comment=Local-first Markdown vault editor
+Exec=inkvault %F
+Terminal=false
+Categories=Office;TextEditor;
+MimeType=text/markdown;text/x-markdown;
+StartupWMClass=io.inkvault.app
+"""
+
+LINUX_INSTALL_SCRIPT = """#!/usr/bin/env bash
+# Register InkVault as this user's default Markdown handler. Run once from the extracted directory.
+# Idempotent: re-running only rewrites the same desktop entry.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+app_dir="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$app_dir"
+# Resolve Exec to the extracted location, because a portable archive is not on PATH.
+sed "s|^Exec=.*|Exec=$here/inkvault %F|" "$here/inkvault.desktop" > "$app_dir/inkvault.desktop"
+chmod 0644 "$app_dir/inkvault.desktop"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$app_dir" || true
+if command -v xdg-mime >/dev/null 2>&1; then
+  xdg-mime default inkvault.desktop text/markdown
+  xdg-mime default inkvault.desktop text/x-markdown
+fi
+printf 'InkVault registered as the Markdown handler (desktop entry: %s)\\n' "$app_dir/inkvault.desktop"
+"""
+
+WINDOWS_INSTALL_SCRIPT = """# Register InkVault as the Markdown handler for the current user. Run once from the extracted
+# directory. Idempotent: every key is created with -Force.
+$ErrorActionPreference = 'Stop'
+$exe = Join-Path $PSScriptRoot 'inkvault.exe'
+if (-not (Test-Path -LiteralPath $exe)) {
+    throw 'inkvault.exe was not found next to this script'
+}
+$progId = 'InkVault.md'
+New-Item -Path "HKCU:\\Software\\Classes\\.md" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\\Software\\Classes\\.md" -Name '(Default)' -Value $progId
+New-Item -Path "HKCU:\\Software\\Classes\\$progId\\shell\\open\\command" -Force | Out-Null
+Set-ItemProperty -Path "HKCU:\\Software\\Classes\\$progId" -Name '(Default)' -Value 'Markdown Document'
+Set-ItemProperty -Path "HKCU:\\Software\\Classes\\$progId\\shell\\open\\command" -Name '(Default)' -Value ('"' + $exe + '" "%1"')
+Write-Host "InkVault registered as the .md handler"
+"""
+
+
+def write_association_files(stage: Path, platform: str) -> None:
+    """Ship the per-platform association payload for the portable archives."""
+    if platform == "linux":
+        (stage / "inkvault.desktop").write_text(LINUX_DESKTOP_ENTRY, encoding="utf-8")
+        script = stage / "install-associations.sh"
+        script.write_text(LINUX_INSTALL_SCRIPT, encoding="utf-8")
+        script.chmod(0o755)
+    elif platform == "windows":
+        (stage / "install-associations.ps1").write_text(
+            WINDOWS_INSTALL_SCRIPT, encoding="utf-8"
+        )
+
+
 
 def workspace_version() -> str:
     text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
@@ -99,6 +162,7 @@ def main() -> None:
             shutil.copy2(args.binary, target)
             if args.platform != "windows":
                 target.chmod(target.stat().st_mode | 0o111)
+            write_association_files(stage_root, args.platform)
 
             if args.platform == "windows":
                 output = out_dir / f"InkVault-windows-{arch}.zip"

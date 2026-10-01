@@ -5068,3 +5068,55 @@ one is a navigation-model gap, and one is a second entry point into a pipeline t
   which is the system application switcher — and its skip-locked behaviour was corrected to match
   `active_tab_is_locked`'s own documentation.
 
+
+## 35.31. Iteration 51 inline-title scroll, minimap drift lock, `.md` association and spoken-line amendment
+
+ADR-0044 closes six field reports. Four are small UI corrections, one is the platform registration
+Iteration 23 deliberately deferred, and one is a heuristic the requirement itself asks to keep
+approximate. This section is append-only; nothing above it changes.
+
+- **A clipped single-line field owns no scroll state; it derives its offset from the caret.** The
+  inline title reuses `rename_scroll_offset` and the file-tree rename's shifted text box verbatim.
+  Its width is not persisted the way `settings.sidebar_width` is, so the row captures its own painted
+  bounds through the same `Rc<RefCell<Option<Bounds<Pixels>>>>` seam the minimap uses. Because the
+  offset is recomputed from the caret every frame, "reset to show the start of the name" is not a
+  separate behaviour to implement — it is what a caret at index 0 already produces.
+- **Two indicators of the same position must be pinned by placement, not by a second geometry path.**
+  A drifting minimap places its retained window so the viewport marker lands on the scrollbar thumb's
+  own fraction. The marker keeps being painted from the viewport rows, so the atlas stays a pure
+  transform and a document that fits keeps its previous behaviour exactly. The window cannot scroll
+  past its own end, so the lock is inexact in the last few percent of a very long document; that is
+  documented rather than papered over.
+- **A navigation gesture follows the regime it is in.** On a drifting minimap a panel fraction no
+  longer names a stable document position, so a track click pages instead of teleporting; on a
+  document that fits, the exact jump is kept.
+- **A transient mode remembers panel visibility instead of recomputing it.** Editor fullscreen
+  minimises the Read Aloud palette and restores it only if it was on screen when the mode began. The
+  transition is a pure function, the remembered flag doubles as the idempotence guard, and **every**
+  path that ends the mode routes through the one helper — the toggle, the empty-workspace tick and the
+  last-tab close all end it.
+- **A platform capability is registered where the platform delivers it, and routed where the lock
+  lives.** `App::on_open_urls` is registered on `Application` in `main.rs`; the callback is handed no
+  `App` and may run off the UI thread, so it only converts and queues paths. The workspace pump
+  routes: into the live window when that window already owns the managed external workspace (the
+  process already holds that lock), otherwise to the ordinary external-file entry point. This is the
+  lifecycle ADR-0023 refused to ship blind, and it is why the association could be registered at all.
+- **A URL we cannot open is refused, not rewritten.** A non-`localhost` `file://` authority is
+  dropped rather than turned into a local path that does not exist, and a scheme this application does
+  not handle is not treated as a path.
+- **Follow owns what it moves, and one comparison detects the user taking it back.** Read Aloud follow
+  now places the caret at each chunk start — a caret, never a selection — and records the offset it
+  wrote. The pump turns follow off when the live caret differs from that recorded offset. One rule in
+  one place covers typing, clicking, IME and commands; a per-input-site hook would have had to be
+  added to every one of them and would still have missed the next input path.
+- **A heuristic that cannot be exact must be cheap, bounded and visibly approximate.** The "line being
+  spoken" band is derived from the only real number the provider publishes — the chunk's measured
+  audio duration — applied to the chunk's own source span. It is cached and replaced only when the
+  line changes, so a ten-second chunk costs one comparison per pump rather than a repaint per frame.
+  It is painted inside the authoritative chunk highlight, never instead of it, and it disappears
+  rather than guessing when the duration is unknown.
+- **A guard that forbids a capability must be retired with the capability, not weakened.** The
+  Iteration 23 assertion that `packager.json` contains no `fileAssociations` is replaced by positive
+  assertions on the exact JSON shape, because the shape is what cargo-packager turns into
+  `CFBundleDocumentTypes` — verified by running the packager and reading the emitted `Info.plist`,
+  not by reading its documentation.

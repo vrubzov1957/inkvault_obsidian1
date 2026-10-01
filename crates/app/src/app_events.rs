@@ -1,7 +1,7 @@
 use inkvault_core::{
     DocumentId, FileId, VaultRelativePath,
     document::DecodedText,
-    external_workspace::ExternalEntry,
+    external_workspace::{ExternalEntry, ExternalWorkspaceSession},
     save::ContentFingerprint,
     vault::{VaultDelta, VaultTreeSnapshot},
 };
@@ -42,6 +42,14 @@ pub enum AppEvent {
     },
     ExternalWorkspaceEntryCreated {
         entry: ExternalEntry,
+    },
+    /// A whole managed-external session was re-imported while that workspace was already the live
+    /// one (an operating-system file-open request routed into the running window). Replacing the
+    /// session wholesale is deliberate: an import also refreshes existing entries' fingerprints and
+    /// repairs mirrors that moved, and merging entry-by-entry into the live clone would write those
+    /// refreshes back out.
+    ExternalWorkspaceReplaced {
+        session: Box<ExternalWorkspaceSession>,
     },
     ExternalObserved {
         document_id: DocumentId,

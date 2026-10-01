@@ -4,6 +4,7 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod media_session;
+pub mod open_requests;
 pub mod paths;
 #[cfg(target_os = "windows")]
 pub mod windows;

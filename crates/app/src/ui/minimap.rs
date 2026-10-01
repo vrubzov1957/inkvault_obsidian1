@@ -63,6 +63,15 @@ impl MinimapTextureCache {
         (start, end.max((start + 1.0 / visible).min(1.0)))
     }
 
+    /// Whether the atlas is currently clipped to a sliding window, i.e. the document has more visual
+    /// rows than the panel can show at the fixed pitch. The painter decides between a sliding window
+    /// and a top-pinned atlas from exactly this predicate, and the pointer gesture has to pick the
+    /// matching navigation model, so it lives with the geometry that owns it.
+    #[must_use]
+    pub fn is_drifting(&self, snapshot: &MinimapSnapshot) -> bool {
+        snapshot.visual_row_count > self.visible_visual_rows.max(1)
+    }
+
     fn image_for_snapshot(
         &mut self,
         snapshot: &MinimapSnapshot,
@@ -109,6 +118,7 @@ pub fn render(
     snapshot: Arc<MinimapSnapshot>,
     viewport_start_row: f32,
     viewport_end_row: f32,
+    marker_fraction: Option<f32>,
     theme_generation: u64,
     texture_cache: Rc<RefCell<MinimapTextureCache>>,
 ) -> impl IntoElement {
@@ -136,6 +146,7 @@ pub fn render(
                     visible_visual_rows.max(1),
                     viewport_start_row,
                     viewport_end_row,
+                    marker_fraction,
                     cache.window_start_visual_row,
                 )
             };
@@ -256,11 +267,28 @@ pub fn stable_viewport_visual_span(
     (visual_end - visual_start).max(1.0)
 }
 
+/// Pick the sticky window start for the retained minimap atlas.
+///
+/// The atlas is at most `MAX_MINIMAP_ROWS` rows and is clipped to a sliding window of
+/// `visible_rows`, so a document taller than the panel has to decide *where* that window sits. Two
+/// regimes, and the caller decides which one applies by supplying `marker_fraction`:
+///
+/// - `Some(fraction)` — the editor scrollbar is on screen, so the minimap can be locked to it. The
+///   window is placed so the viewport's first visual row lands at exactly `fraction` of the panel,
+///   which is also where the scrollbar thumb's top edge sits. The viewport marker is still painted
+///   from the viewport rows themselves, so this single placement is what makes the marker and the
+///   scrollbar thumb coincide: `(viewport_start - start) / visible_rows == fraction`. The clamp to
+///   `max_start` is the only case where they can diverge, and it can only bite within the last few
+///   percent of the document (the window cannot scroll past its own end).
+/// - `None` — no scrollbar (a document that fits, or a chrome-less surface). Fall back to the
+///   margin follow: nudge the window only when the viewport approaches an edge, with hysteresis from
+///   `previous_start` so the atlas never oscillates between two windows.
 fn follow_window_start(
     total_rows: u32,
     visible_rows: u32,
     viewport_start: f32,
     viewport_end: f32,
+    marker_fraction: Option<f32>,
     previous_start: u32,
 ) -> u32 {
     let total_rows = total_rows.max(1);
@@ -269,12 +297,19 @@ fn follow_window_start(
         return 0;
     }
     let max_start = total_rows - visible_rows;
+    let viewport_start = viewport_start.max(0.0);
+
+    if let Some(marker_fraction) = marker_fraction {
+        let lead = marker_fraction.clamp(0.0, 1.0) * visible_rows as f32;
+        return (viewport_start - lead).round().clamp(0.0, max_start as f32) as u32;
+    }
+
     let margin = ((visible_rows as f32) * MINIMAP_FOLLOW_MARGIN_FRACTION)
         .round()
         .max(4.0) as u32;
     let margin = margin.min(visible_rows.saturating_sub(1) / 2);
     let mut start = previous_start.min(max_start);
-    let viewport_start = viewport_start.max(0.0).floor() as u32;
+    let viewport_start = viewport_start.floor() as u32;
     let viewport_end = viewport_end.max(viewport_start as f32).ceil() as u32;
 
     if viewport_start < start.saturating_add(margin) {
@@ -330,7 +365,9 @@ mod tests {
 
     #[test]
     fn short_minimap_never_scrolls_into_blank_panel_space() {
-        assert_eq!(follow_window_start(80, 400, 60.0, 80.0, 30), 0);
+        assert_eq!(follow_window_start(80, 400, 60.0, 80.0, None, 30), 0);
+        // A document that fits never drifts, with or without a scrollbar to lock to.
+        assert_eq!(follow_window_start(80, 400, 60.0, 80.0, Some(0.5), 30), 0);
     }
 
     #[test]
@@ -393,14 +430,67 @@ mod tests {
 
     #[test]
     fn long_minimap_follows_smoothly_without_quantized_texture_jumps() {
+        // The margin-follow regime (no scrollbar to lock to) keeps its hysteresis: the window only
+        // moves once the viewport approaches an edge, and then by at most a couple of rows.
         let visible = 100;
-        assert_eq!(follow_window_start(1000, visible, 10.0, 30.0, 0), 0);
-        assert_eq!(follow_window_start(1000, visible, 60.0, 75.0, 0), 0);
-        let shifted = follow_window_start(1000, visible, 82.0, 96.0, 0);
+        assert_eq!(follow_window_start(1000, visible, 10.0, 30.0, None, 0), 0);
+        assert_eq!(follow_window_start(1000, visible, 60.0, 75.0, None, 0), 0);
+        let shifted = follow_window_start(1000, visible, 82.0, 96.0, None, 0);
         assert!(shifted > 0);
         assert!(shifted < 82);
-        let next = follow_window_start(1000, visible, 83.0, 97.0, shifted);
+        let next = follow_window_start(1000, visible, 83.0, 97.0, None, shifted);
         assert!(next >= shifted);
         assert!(next.saturating_sub(shifted) <= 2);
+    }
+
+    /// The scrollbar-locked regime. The invariant that matters is not the window start itself but
+    /// the marker position it produces: `(viewport_start - start) / visible_rows` must equal the
+    /// fraction the editor scrollbar thumb sits at. These assertions are written against that
+    /// fraction so a future change to the formula cannot silently break the visual lock.
+    #[test]
+    fn drift_window_places_the_viewport_on_the_scrollbar_fraction() {
+        let total = 10_000u32;
+        let visible = 1_000u32;
+        for fraction in [0.0f32, 0.25, 0.5, 0.9] {
+            // `viewport_start` is whatever the editor reports for the same scroll position; the
+            // lock must hold for every one of them.
+            let viewport_start = (fraction * (total - visible) as f32).round();
+            let start = follow_window_start(total, visible, viewport_start, 0.0, Some(fraction), 0);
+            let painted = (viewport_start - start as f32) / visible as f32;
+            assert!(
+                (painted - fraction).abs() <= 0.001,
+                "fraction {fraction} painted at {painted}"
+            );
+        }
+    }
+
+    #[test]
+    fn drift_window_never_scrolls_past_the_end_of_the_document() {
+        let total = 1_000u32;
+        let visible = 200u32;
+        let max_start = total - visible;
+        // A marker fraction of 1.0 is the extreme case: the window cannot move past its own end, so
+        // the placement is clamped rather than allowed to run off the atlas.
+        let start = follow_window_start(total, visible, 900.0, 1_000.0, Some(1.0), 0);
+        assert!(start <= max_start);
+        let start = follow_window_start(total, visible, 5.0, 25.0, Some(0.0), 0);
+        assert_eq!(start, 5);
+        // The top of the document is the one place the lock is exact for free.
+        assert_eq!(
+            follow_window_start(total, visible, 0.0, 20.0, Some(0.0), 0),
+            0
+        );
+    }
+
+    /// Scrolling down by one viewport must move the window by the same amount, otherwise the atlas
+    /// would appear to slip under the pointer during a drag. This is what "drift algorithm" has to
+    /// keep: a monotone, unit-slope response to the editor's own scroll position.
+    #[test]
+    fn drift_window_tracks_the_viewport_one_to_one() {
+        let total = 5_000u32;
+        let visible = 500u32;
+        let first = follow_window_start(total, visible, 2_000.0, 2_200.0, Some(0.4), 0);
+        let second = follow_window_start(total, visible, 2_010.0, 2_210.0, Some(0.4), first);
+        assert_eq!(second as i64 - first as i64, 10);
     }
 }

@@ -67,7 +67,17 @@ Source checked 2026-09-06:
 
 Iteration 23 uses `cargo packager --config packager.json --release`, keeps `.app` + `.dmg` and adds portable archives for Linux/Windows/macOS. GitHub workflows are manual-only while this packaging surface is being validated.
 
-GPUI 0.2.2 also exposes `Application::on_open_urls`, which is the platform hook needed for Finder/LaunchServices file-open events on macOS. Merely declaring an association would be unsafe here: the first external-file window owns a single managed-vault lock, so a repeated OS-open event must be routed into that live workspace rather than bootstrapping a second copy. Because this environment cannot compile or interaction-test that lifecycle, Iteration 23 deliberately leaves the package association disabled instead of registering a potentially broken default viewer.
+GPUI 0.2.2 also exposes `Application::on_open_urls`, which is the platform hook needed for Finder/LaunchServices file-open events on macOS. Merely declaring an association would be unsafe here: the first external-file window owns a single managed-vault lock, so a repeated OS-open event must be routed into that live workspace rather than bootstrapping a second copy. Because this environment cannot compile or interaction-test that lifecycle, the **association was deferred** in Iteration 23 rather than registering a potentially broken default viewer.
+
+### 4.1. Update (Iteration 51): the deferral is resolved
+
+The two things this section named as missing now exist, so the association is registered (ADR-0044).
+
+- **The platform callback is wired.** `App::on_open_urls` is registered on the `Application` value in `crates/app/src/main.rs`, before `run`. GPUI hands that callback no `App` and no window, and may invoke it from the platform thread, so it only converts the values to paths and deposits them in a process-global queue (`crates/app/src/platform/open_requests.rs`). Nothing else is allowed to happen there.
+- **A repeated open is routed into the live workspace, so no second lock is taken.** `WorkspaceWindow::tick` drains the queue. When the running window already owns the managed external workspace it imports the file in place — the process already holds that vault's lock, so the refusal this section feared cannot happen. When the running window is a different vault, the request goes to the ordinary external-file entry point, which opens the managed workspace in its own window and still fails closed with the existing landing error if the lock is held.
+- **Registration is per platform.** macOS gets `fileAssociations` in `packager.json`, which cargo-packager turns into `CFBundleDocumentTypes` (verified by running the packager and reading the emitted `Info.plist`). The Linux and Windows portable archives carry the payload the user runs once, because a portable archive has no package manager to do it.
+
+What is **not** verified: installing an association on a real host and observing Finder hand a file to a running instance. This environment cannot run the GUI, so that remains a target-host smoke test.
 
 The same published GPUI 0.2.2 API exposes `App::prompt_for_new_path(&Path, Option<&str>) -> Receiver<Result<Option<PathBuf>>>`, which is the native save-dialog seam used for first attachment of an unsourced mirror. Cancelling returns `None`, so the durable mirror can remain untouched rather than being converted into a failed/empty external save.
 

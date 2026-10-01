@@ -1069,7 +1069,7 @@ for name in ("manual-packages.yml", "release-macos.yml"):
     for trigger in ("push:", "pull_request:", "schedule:"):
         assert trigger not in text, (path, trigger)
 PY2'
-check "Iteration 23 package config keeps APP and DMG while unsafe system associations stay deferred" bash -c 'python3 - <<"PY2"
+check "Iteration 51 package config declares the Markdown association while cargo-packager formats stay APP-only" bash -c 'python3 - <<"PY2"
 import json
 from pathlib import Path
 c=json.loads(Path("packager.json").read_text())
@@ -1083,11 +1083,36 @@ assert "dmg" not in c["formats"], "packager.json must not ask cargo-packager for
 packaging = Path("scripts/package_macos.sh").read_text()
 assert "hdiutil create" in packaging, "the macOS script must write the disk image with hdiutil"
 assert "export INKVAULT_FORMATS=app" in packaging, "the script must pin the packager to the app format"
-assert "fileAssociations" not in c
+# Iteration 51 registers the association that Iteration 23 deferred. The exact JSON shape matters:
+# cargo-packager 0.11.8 derives its Config with `rename_all = "camelCase"` and
+# `deny_unknown_fields`, and FileAssociation names the extension list `extensions` (not `ext`), with
+# `role` required. Measured by running the packager against a scratch config and reading the emitted
+# Info.plist, which contained CFBundleTypeExtensions ["md", "markdown"] and CFBundleTypeRole Editor.
+associations = c["fileAssociations"]
+assert len(associations) == 1, associations
+assert associations[0]["extensions"] == ["md", "markdown"], associations[0]
+assert associations[0]["role"] == "editor", associations[0]
+# Assert against the payload the script would actually write, not its source text: the registry key
+# is written inside a Python string literal, so the source carries an escaped `Software\\Classes`
+# while the emitted script carries `Software\Classes`. Reading the constant removes that ambiguity.
+import importlib.util
+spec = importlib.util.spec_from_file_location("inkvault_package_portable", "scripts/package_portable.py")
+portable = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(portable)
+assert "MimeType=text/markdown;text/x-markdown;" in portable.LINUX_DESKTOP_ENTRY, "Linux archive must carry a desktop entry"
+assert "Exec=inkvault %F" in portable.LINUX_DESKTOP_ENTRY, "the desktop entry must take file arguments"
+assert "xdg-mime default inkvault.desktop text/markdown" in portable.LINUX_INSTALL_SCRIPT, "Linux install script must claim the mime type"
+assert "Software\\Classes" in portable.WINDOWS_INSTALL_SCRIPT, "Windows archive must register the association under HKCU"
+assert "HKCU:" in portable.WINDOWS_INSTALL_SCRIPT, "and it must be a per-user registration"
+assert "shell\\open\\command" in portable.WINDOWS_INSTALL_SCRIPT, "and it must name the open verb"
 release=Path("docs/release/cross-platform-packaging.md").read_text()
 research=Path("docs/architecture/inkvault-iteration-23-inline-title-external-files-research.md").read_text()
 assert "Application::on_open_urls" in release
-assert "association disabled" in research
+# The research doc is the record of the Iteration 23 deferral *and* of Iteration 51 resolving it, so
+# it must carry both halves and must no longer claim the association is disabled.
+assert "association was deferred" in research, "the research doc must record the Iteration 23 deferral"
+assert "the deferral is resolved" in research, "and that Iteration 51 resolved it"
+assert "association disabled" not in research, "the stale Iteration 23 claim must be gone"
 PY2'
 check "Iteration 23 plugin authoring preflight pins rustup toolchain and WASI target" bash -c 'gq -q "TOOLCHAIN=\"1.98.0\"" scripts/plugin-preflight.sh && gq -q "TARGET=\"wasm32-wasip2\"" scripts/plugin-preflight.sh && gq -q "PLUGIN_TOOLCHAIN={{toolchain}} bash.*scripts/plugin-cargo.sh" plugins/markdown-cleanup/Justfile && gq -q "just cargo build.*--target wasm32-wasip2" plugins/markdown-cleanup/Justfile && gq -q "plugin-sample-preflight" Justfile && gq -q "wasm32-wasip2" docs/plugins/quickstart.md'
 check "Iteration 23 cleanup keeps localhost and non-routable HTTP links inline as code" bash -c 'gq -q "fn is_local_or_non_routable_url" crates/markdown-cleanup/src/lib.rs && gq -q "fn local_link_replacement" crates/markdown-cleanup/src/lib.rs && gq -q "localhost_and_private_links_stay_inline_as_code_instead_of_annotations" crates/markdown-cleanup/src/lib.rs && gq -q "special_non_routable_ranges_are_not_moved_to_links_appendix" crates/markdown-cleanup/src/lib.rs && gq -q "public_links_keep_existing_numbered_annotation_behavior" crates/markdown-cleanup/src/lib.rs'
@@ -2134,6 +2159,72 @@ assert "icons::LOCK" in tabbar, "the padlock has to be visible without opening t
 assert "request_close_tab(tab_id, cx)" in tabbar, "the close button stays clickable so it can explain"
 PY50F'
 check "Iteration 50 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0043-iteration-50-system-media-session-tab-locking-and-context-menu-spelling.md && gq -q "ADR-0043" docs/adr/README.md && gq -q "35.30. Iteration 50" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-50-report.md'
+
+
+# Iteration 51: caret-scrolled inline title, scrollbar-locked minimap drift with page navigation,
+# Read Aloud panel memory across editor fullscreen, the .md system association with external-open
+# routing, Read Aloud follow owning the caret, and the heuristic "line being spoken" highlight.
+check "Iteration 51 inline title scrolls with the caret and resets to the start of the name" bash -c 'gq -q "inline_title_bounds" crates/app/src/ui/window.rs && gq -q "inline_title_rename_scroll_keeps_the_caret_inside_the_clipped_row" crates/app/src/ui/window.rs && gq -q "short_inline_title_name_never_scrolls" crates/app/src/ui/window.rs && python3 - <<"PY51A"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+title = s[s.index("fn render_inline_title_block"):s.index("#[allow(clippy::too_many_arguments)]", s.index("fn render_inline_title_block"))]
+# The editing branch must reuse the tree rename geometry and shift the text box, otherwise a long
+# name still clips and the caret still runs off the right edge.
+assert "rename_scroll_offset" in title, "the inline title must reuse the tree rename scroll geometry"
+assert ".left(px(-rename_scroll))" in title, "the inline title text box must be shifted by the offset"
+assert "inline_title_bounds" in title, "the offset must be computed against the painted row width"
+assert "bounds_capture" in title, "the row must capture its painted width"
+PY51A'
+check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "drift_window_places_the_viewport_on_the_scrollbar_fraction" crates/app/src/ui/minimap.rs && gq -q "editor_scrollbar_thumb_fraction" crates/app/src/ui/window.rs && gq -q "minimap_is_drifting" crates/app/src/ui/window.rs && gq -q "page_editor_viewport" crates/app/src/ui/window.rs && python3 - <<"PY51B"
+from pathlib import Path
+ui = Path("crates/app/src/ui/minimap.rs").read_text()
+# The marker keeps being painted from the viewport rows; the lock is a placement, not a second
+# geometry path, so a short document is unchanged and the atlas stays a pure transform.
+assert "fn follow_window_start(" in ui
+assert "marker_fraction: Option<f32>" in ui
+window = Path("crates/app/src/ui/window.rs").read_text()
+gesture = window[window.index("fn begin_minimap_gesture"):window.index("fn editor_is_historical_preview")]
+assert "minimap_is_drifting()" in gesture, "the track click must branch on the drift regime"
+assert "page_editor_viewport" in gesture, "a drifting minimap pages instead of teleporting"
+assert "animate_editor_to_minimap_ratio" in gesture, "a short document keeps the exact jump"
+PY51B'
+check "Iteration 51 editor fullscreen remembers and restores the Read Aloud panel" bash -c 'gq -q "read_aloud_panel_was_open" crates/app/src/ui/window.rs && gq -q "fn sync_editor_focus_mode_panels" crates/app/src/ui/window.rs && gq -q "fn focus_mode_panel_transition" crates/app/src/ui/window.rs && gq -q "editor_fullscreen_remembers_whether_read_aloud_was_visible" crates/app/src/ui/window.rs && python3 - <<"PY51C"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+# Focus mode can end without the toggle (last tab closed, empty-workspace repair), so every clear
+# site has to route through the same helper or the remembered flag goes stale.
+toggle = s[s.index("fn toggle_editor_focus_mode"):s.index("fn render_scroll_to_top_control")]
+assert "sync_editor_focus_mode_panels" in toggle
+tick = s[s.index("fn tick(&mut self"):s.index("fn drain_open_requests")]
+assert "sync_editor_focus_mode_panels(false)" in tick
+close = s[s.index("fn close_tab(&mut self"):]
+close = close[:close.index("\n    fn ")]
+assert "sync_editor_focus_mode_panels(false)" in close
+PY51C'
+check "Iteration 51 .md association registers on all three platforms and routes a repeated open" bash -c 'gq -q "open_requests" crates/app/src/platform/mod.rs && gq -q "queue_open_paths" crates/app/src/main.rs && gq -q "file_urls_to_paths" crates/app/src/main.rs && gq -q "fn drain_open_requests" crates/app/src/ui/window.rs && gq -q "fn spawn_import_external_paths" crates/app/src/ui/window.rs && gq -q "ExternalWorkspaceReplaced" crates/app/src/app_events.rs && grep -q "pub fn queue_open_paths" crates/app/src/platform/open_requests.rs && grep -q "fn file_url_to_path" crates/app/src/platform/open_requests.rs && grep -q "file_urls_become_local_paths_and_plain_paths_pass_through" crates/app/src/platform/open_requests.rs && grep -q "non_local_file_urls_and_empty_values_are_refused" crates/app/src/platform/open_requests.rs'
+check "Iteration 51 Read Aloud follow owns the caret and any hand-made caret move ends it" bash -c 'gq -q "read_aloud_follow_caret" crates/app/src/ui/window.rs && gq -q "fn disable_read_aloud_follow_for_manual_caret" crates/app/src/ui/window.rs && python3 - <<"PY51D"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+follow = s[s.index("fn ensure_current_read_aloud_visible"):s.index("fn queue_read_aloud_window")]
+assert "self.read_aloud.follow" in follow, "the caret must only move while follow is on"
+assert "set_cursor(placed, false)" in follow, "follow places a caret, not a selection"
+assert "read_aloud_follow_caret = Some(placed)" in follow
+pump = s[s.index("fn tick(&mut self"):s.index("fn drain_open_requests")]
+assert "disable_read_aloud_follow_for_manual_caret" in pump, "the pump must own the comparison"
+PY51D'
+check "Iteration 51 spoken-line estimate is heuristic, allocation-light and revision-bound" bash -c 'gq -q "fn estimate_read_aloud_line" crates/app/src/ui/window.rs && gq -q "fn update_read_aloud_line" crates/app/src/ui/window.rs && gq -q "fn read_aloud_offset_in_chunk" crates/app/src/ui/window.rs && gq -q "fn source_line_range_at" crates/app/src/ui/window.rs && gq -q "spoken_line_estimate_maps_audio_fraction_onto_the_chunk_characters" crates/app/src/ui/window.rs && gq -q "spoken_line_estimate_names_the_line_containing_the_offset" crates/app/src/ui/window.rs && gq -q "READ_ALOUD_LINE_ALPHA" crates/app/src/ui/editor_block.rs && gq -q "pub read_aloud_line: Option<Range<SourceOffset>>" crates/app/src/ui/editor_block.rs && python3 - <<"PY51E"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+estimate = s[s.index("fn estimate_read_aloud_line"):s.index("fn open_read_aloud_panel")]
+# The estimate must come from the published audio duration and the source span of the chunk, and it
+# must be gated on the chunk that is actually audible.
+assert "audio_seconds" in estimate
+assert "is_audible()" in estimate
+assert "read_aloud_started_index" in estimate
+update = s[s.index("fn update_read_aloud_line"):s.index("fn open_read_aloud_panel")]
+assert "if estimate == self.read_aloud_line" in update, "a repaint is requested only when the line moves"
+PY51E'
+check "Iteration 51 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0044-iteration-51-inline-title-scroll-minimap-drift-md-association-and-spoken-line.md && gq -q "ADR-0044" docs/adr/README.md && gq -q "35.31. Iteration 51" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-51-report.md'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

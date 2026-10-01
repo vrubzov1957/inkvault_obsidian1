@@ -100,7 +100,7 @@ use inkvault_core::{
         DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
         create_unsourced_mirror_entry, discard_external_entry, display_name_from_source,
         export_external_entry, export_external_entry_to, external_workspace_root,
-        remove_external_entry_if_safe, save_external_session,
+        prepare_external_workspace, remove_external_entry_if_safe, save_external_session,
     },
     links::{LinkResolution, external_link_at, internal_link_at, resolve_wikilink},
     quick_open::{PathItem, PathItemKind},
@@ -135,6 +135,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     thread,
@@ -171,6 +172,9 @@ const SIDEBAR_RESIZE_GRAB_OUTSIDE: f32 = 4.0;
 const SIDEBAR_RESIZE_GRAB_GROUP: &str = "sidebar-resize-grab";
 const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
 const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
+/// Vertical padding the inline title reserves under its single text line. Kept as a constant so the
+/// rename scroll can reason about the same row box the renderer builds.
+const INLINE_TITLE_BOTTOM_PADDING: f32 = 4.0;
 const TREE_DRAG_THRESHOLD_PX: f32 = 5.0;
 const ACTIVITY_RAIL_DRAG_THRESHOLD_PX: f32 = 5.0;
 const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER: [&str; 5] = [
@@ -5012,6 +5016,22 @@ pub struct WorkspaceWindow {
     read_aloud_backend: SpeechBackend,
     /// Central floating Read Aloud launch/control palette opened from the activity rail.
     read_aloud_panel_open: bool,
+    /// Remembered Read Aloud palette visibility across an editor-fullscreen period. Focus mode is
+    /// transient (ADR-0007), so the panel is minimised rather than closed on entry and this flag is
+    /// what tells the exit whether it may come back. A panel the user closed before entering stays
+    /// closed: the flag is only set when the palette was actually on screen.
+    read_aloud_panel_was_open: bool,
+    /// The caret offset Read Aloud follow last placed, while it owns the caret. The pump compares
+    /// the live caret against it to detect a caret the user moved by hand, which ends follow.
+    read_aloud_follow_caret: Option<SourceOffset>,
+    /// When the currently audible chunk started, and which chunk it was. Together with the chunk's
+    /// measured audio duration these are the only inputs to the "line being spoken" estimate.
+    read_aloud_chunk_started_at: Option<Instant>,
+    read_aloud_started_index: Option<usize>,
+    /// Cached estimate of the source line Read Aloud is speaking right now, with the document and
+    /// revision it was derived from. Refreshed by the event pump and only replaced when the *line*
+    /// changes, so the heuristic costs one comparison per pump rather than a repaint per frame.
+    read_aloud_line: Option<(DocumentId, Revision, Range<SourceOffset>)>,
     /// Detailed provider/chunk/buffer settings shown in the ordinary left sidebar.
     read_aloud_settings_open: bool,
     sidebar_panel_mode: SidebarPanelMode,
@@ -5035,6 +5055,12 @@ pub struct WorkspaceWindow {
     /// Exact painted hit surface. Minimap gestures must not borrow editor-list bounds because the
     /// status row, borders and minimap inset make those coordinate systems subtly different.
     minimap_interaction_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Exact painted width of the virtual filename row. The inline title reuses the file-tree
+    /// rename, but unlike the tree it has no persisted width of its own: the editor column is
+    /// resizable, minimap-dependent and zoom-scaled. Capturing the last painted bounds is the same
+    /// seam the minimap uses, and it is the only way the caret can be kept inside a clipped
+    /// single-line field without measuring layout during render.
+    inline_title_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     minimap_pointer_gesture: Option<MinimapPointerGesture>,
     minimap_scroll_generation: u64,
     font_catalog: FontCatalogWorker,
@@ -5366,6 +5392,11 @@ impl WorkspaceWindow {
             read_aloud_render_queue: VecDeque::new(),
             read_aloud_backend: SpeechBackend::System,
             read_aloud_panel_open: false,
+            read_aloud_panel_was_open: false,
+            read_aloud_follow_caret: None,
+            read_aloud_chunk_started_at: None,
+            read_aloud_started_index: None,
+            read_aloud_line: None,
             read_aloud_settings_open: false,
             sidebar_panel_mode: SidebarPanelMode::Tree,
             pending_tts_consent: None,
@@ -5392,6 +5423,7 @@ impl WorkspaceWindow {
                 crate::ui::minimap::MinimapTextureCache::default(),
             )),
             minimap_interaction_bounds: Rc::new(RefCell::new(None)),
+            inline_title_bounds: Rc::new(RefCell::new(None)),
             minimap_pointer_gesture: None,
             minimap_scroll_generation: 0,
             font_catalog,
@@ -5557,6 +5589,7 @@ impl WorkspaceWindow {
         };
         if focus_cleared {
             self.persist_vault_presentation();
+            self.sync_editor_focus_mode_panels(false);
         }
         let mut changed = focus_cleared;
         // Started here rather than where the jump was decided: the decision happens during the
@@ -5608,6 +5641,11 @@ impl WorkspaceWindow {
             let observed = self.read_aloud.observe_worker_event(&event);
             match &event.kind {
                 SpeakEventKind::Started if self.read_aloud.started(&event) => {
+                    // The only timing the provider publishes is the chunk's measured audio duration
+                    // (arriving with `Prepared`). Anchoring the wall clock at the audible boundary
+                    // is therefore the whole of the position estimate.
+                    self.read_aloud_chunk_started_at = Some(Instant::now());
+                    self.read_aloud_started_index = Some(self.read_aloud.index);
                     if self.read_aloud.follow {
                         self.ensure_current_read_aloud_visible();
                     }
@@ -5705,8 +5743,15 @@ impl WorkspaceWindow {
         {
             self.read_aloud.follow = false;
             self.app.settings.read_aloud.follow = false;
+            self.read_aloud_follow_caret = None;
             changed = true;
         }
+        // Follow places the caret itself at every chunk boundary, so a caret found anywhere else is
+        // a caret the user moved. One comparison covers every input path — typing, clicking, IME,
+        // navigation commands, plugins — without each of them having to know follow exists.
+        changed |= self.disable_read_aloud_follow_for_manual_caret();
+        changed |= self.update_read_aloud_line();
+        changed |= self.drain_open_requests(cx);
         // The OS transport controls. Draining them here rather than from the platform callback is
         // what keeps the handler off the UI thread; `sync_media_session` then mirrors whatever the
         // commands did back out, so the tile and the app can never disagree.
@@ -5987,6 +6032,9 @@ impl WorkspaceWindow {
             );
         self.read_aloud.follow = follow;
         self.app.settings.read_aloud.follow = follow;
+        // Any previously placed caret belongs to the session that just ended. Clearing it here means
+        // the next comparison is against a placement this session actually made.
+        self.read_aloud_follow_caret = None;
         if reveal_current {
             self.ensure_current_read_aloud_visible();
         }
@@ -6010,8 +6058,183 @@ impl WorkspaceWindow {
         if active && self.read_aloud.follow {
             self.read_aloud.follow = false;
             self.app.settings.read_aloud.follow = false;
+            self.read_aloud_follow_caret = None;
             self.persist_app_settings();
         }
+    }
+
+    /// A caret the user moved by hand ends follow, exactly like a manual scroll does.
+    ///
+    /// Follow writes the caret itself at every chunk boundary, so the rule is a comparison against
+    /// the offset follow last placed: any other position means the user took the caret back. The
+    /// comparison lives here, in the pump, rather than at each input site, so keyboard motion, mouse
+    /// clicks, IME commits, navigation commands and plugin edits are all covered by one rule — and it
+    /// cannot fire from follow's own placement, because that placement records what it wrote.
+    ///
+    /// Returns whether follow was turned off, so the caller can request a repaint.
+    fn disable_read_aloud_follow_for_manual_caret(&mut self) -> bool {
+        if !self.read_aloud.follow {
+            return false;
+        }
+        let active = !matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
+        );
+        if !active {
+            // Nothing is playing, so no placement is pending. Drop the stale reference rather than
+            // letting it disable follow the moment playback restarts.
+            self.read_aloud_follow_caret = None;
+            return false;
+        }
+        let Some(placed) = self.read_aloud_follow_caret else {
+            return false;
+        };
+        let Some(plan) = self.read_aloud.plan.as_ref() else {
+            return false;
+        };
+        let moved = self
+            .vault
+            .documents
+            .get(&plan.document_id)
+            .is_some_and(|document| document.editor.cursor_offset() != placed);
+        if !moved {
+            return false;
+        }
+        self.read_aloud.follow = false;
+        self.app.settings.read_aloud.follow = false;
+        self.read_aloud_follow_caret = None;
+        self.persist_app_settings();
+        true
+    }
+
+    /// The source line Read Aloud is most likely speaking right now.
+    ///
+    /// The provider publishes no word-level timings, so the estimate uses the one number that is
+    /// real: the chunk's measured audio duration, which arrives with `SpeakEventKind::Prepared` and
+    /// is kept per segment in the buffer. Elapsed wall-clock seconds over that duration gives a
+    /// fraction, the fraction is applied to the chunk's own source byte span, and the resulting
+    /// offset names a source line. It is a hint for the reader, not an authority — the whole spoken
+    /// chunk is already highlighted, and this only marks the band inside it.
+    fn estimate_read_aloud_line(&self) -> Option<(DocumentId, Revision, Range<SourceOffset>)> {
+        if !self.read_aloud.is_audible() {
+            return None;
+        }
+        let plan = self.read_aloud.plan.as_ref()?;
+        let started_at = self.read_aloud_chunk_started_at?;
+        if self.read_aloud_started_index != Some(self.read_aloud.index) {
+            // The logical index moved on without a fresh `Started` (a seek, or a completion the
+            // pump has not seen yet), so the anchored clock no longer describes this chunk.
+            return None;
+        }
+        let segment = self.read_aloud.current()?;
+        let audio_seconds = self
+            .read_aloud
+            .buffer_item(self.read_aloud.index)
+            .metrics
+            .and_then(|metrics| metrics.audio_seconds)?;
+        if !audio_seconds.is_finite() || audio_seconds <= 0.0 {
+            return None;
+        }
+        let fraction = started_at.elapsed().as_secs_f64() / audio_seconds;
+        let document = self.vault.documents.get(&plan.document_id)?;
+        let source = document.editor.source();
+        let span_start = segment.source.start.0.min(source.len());
+        let span_end = segment.source.end.0.min(source.len()).max(span_start);
+        let byte = read_aloud_offset_in_chunk(span_start, span_end, fraction)?;
+        let range = source_line_range_at(&source, byte)?;
+        Some((plan.document_id, plan.revision, range))
+    }
+
+    /// Refresh the cached estimate and report whether the highlighted *line* changed.
+    ///
+    /// Reporting a change only when the line moves is the entire cost control: a ten-second chunk
+    /// costs one comparison per event pump instead of a repaint per frame, and no glyph is re-shaped
+    /// until the band actually lands on a different row.
+    fn update_read_aloud_line(&mut self) -> bool {
+        let estimate = self.estimate_read_aloud_line();
+        if estimate == self.read_aloud_line {
+            return false;
+        }
+        self.read_aloud_line = estimate;
+        true
+    }
+
+    /// Route file-open requests delivered by the operating system.
+    ///
+    /// A request is routed into *this* window when this window already owns the managed external
+    /// workspace: that is the workspace the file belongs in, the process already holds its vault
+    /// lock, and taking a second one would fail closed. Otherwise the request goes to the ordinary
+    /// external-file entry point, which opens the managed workspace in its own window.
+    fn drain_open_requests(&mut self, cx: &mut Context<Self>) -> bool {
+        let paths = crate::platform::open_requests::take_open_requests()
+            .into_iter()
+            .filter(|path| path.is_file())
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return false;
+        }
+        if self.external_workspace.is_some() {
+            self.spawn_import_external_paths(paths);
+        } else {
+            let settings = self.app.settings.clone();
+            let diagnostics = self.app.diagnostics;
+            cx.spawn(async move |_, cx| {
+                let _ = cx.update(|cx| {
+                    bootstrap::prepare_external_and_open(paths, settings, diagnostics, false, cx)
+                });
+            })
+            .detach();
+        }
+        true
+    }
+
+    /// Import external paths into the live managed workspace without taking a second vault lock.
+    ///
+    /// The import itself is file I/O and runs off the UI thread, exactly like the create-note path.
+    /// It reports back through the ordinary event pipeline, so the tree refresh, the mirror
+    /// metadata, the language binding and the final navigation all go through the same handlers a
+    /// freshly created mirror uses.
+    fn spawn_import_external_paths(&mut self, paths: Vec<PathBuf>) {
+        let tx = self.events_tx.clone();
+        let root = self.vault.root.clone();
+        let baseline = self.vault.tree.clone();
+        thread::spawn(move || {
+            let prepared = match prepare_external_workspace(&paths) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let _ = tx.send_blocking(AppEvent::OperationFailed {
+                        message: format!("Could not open the external file: {error}"),
+                    });
+                    return;
+                }
+            };
+            let active = prepared.active_relative_path.clone();
+            let _ = tx.send_blocking(AppEvent::ExternalWorkspaceReplaced {
+                session: Box::new(prepared.session),
+            });
+            match full_reconcile(&root, &baseline) {
+                Ok((tree, deltas)) => {
+                    let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                }
+                Err(error) => {
+                    let _ = tx.send_blocking(AppEvent::OperationFailed {
+                        message: format!("Opened the external file, but refresh failed: {error}"),
+                    });
+                }
+            }
+            if let Some(relative_path) = active {
+                let display_name = relative_path
+                    .0
+                    .file_stem()
+                    .unwrap_or_else(|| relative_path.0.as_str())
+                    .to_owned();
+                let _ = tx.send_blocking(AppEvent::ItemCreated {
+                    relative_path,
+                    open_note: true,
+                    display_name,
+                });
+            }
+        });
     }
 
     fn open_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
@@ -6344,19 +6567,42 @@ impl WorkspaceWindow {
         let Some(plan) = self.read_aloud.plan.as_ref() else {
             return;
         };
+        let document_id = plan.document_id;
         let Some(segment) = self.read_aloud.current() else {
             return;
         };
-        let Some(document) = self.vault.documents.get(&plan.document_id) else {
+        let chunk_start = segment.source.start;
+        let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
         let source = document.editor.source();
-        let byte = segment.source.start.0.min(source.len());
+        let byte = chunk_start.0.min(source.len());
         let line = source[..byte]
             .bytes()
             .filter(|value| *value == b'\n')
             .count();
         self.editor.pending_scroll_source_line = Some(line);
+        if !self.read_aloud.follow {
+            return;
+        }
+        // Follow owns the caret while it is on: each chunk boundary puts the caret at the start of
+        // the chunk about to be spoken, so the next keystroke lands where the user is listening.
+        // `modify: false` keeps it a plain caret — a selection would swallow the next keystroke and
+        // would also read as an edit intent the user never expressed.
+        //
+        // The offset is recorded so the pump can tell follow's own placement apart from a caret the
+        // user moved by hand, and it is only recorded when the editor actually accepted it: a plan
+        // pinned to a superseded revision can name an offset the live document no longer has, and
+        // claiming a placement that did not happen would disable follow on the next pump.
+        let placed = SourceOffset(byte);
+        let accepted = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| document.editor.set_cursor(placed, false).is_ok());
+        if accepted {
+            self.read_aloud_follow_caret = Some(placed);
+        }
     }
 
     fn queue_read_aloud_window(&mut self, generation: u64) {
@@ -7525,6 +7771,30 @@ impl WorkspaceWindow {
                     }
                     self.index_health_due = Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY);
                 }
+            }
+            AppEvent::ExternalWorkspaceReplaced { session } => {
+                if self.external_workspace.is_none() {
+                    // The window stopped being the managed workspace while the import ran. The
+                    // import is already durable on disk, so the next open of that workspace picks it
+                    // up; adopting it here would misrepresent this window's root.
+                    return;
+                }
+                let languages = session
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.cache_relative_path.clone(), entry.language.clone()))
+                    .collect::<Vec<_>>();
+                self.external_workspace = Some(*session);
+                let mut language_changed = false;
+                for (path, language) in languages {
+                    language_changed |= self.vault_metadata.set_document_language(path, language);
+                }
+                if language_changed {
+                    self.persist_vault_metadata();
+                    self.editor.invalidate_projection();
+                }
+                self.refresh_external_quick_open_items();
+                self.index_health_due = Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY);
             }
             AppEvent::ExternalObserved {
                 document_id,
@@ -13683,6 +13953,39 @@ impl WorkspaceWindow {
         (start, end.max((start + 1.0).min(total_visual)))
     }
 
+    /// The editor scrollbar thumb's top edge as a fraction of the editor viewport height.
+    ///
+    /// The minimap panel and the editor viewport are one flex row of the same height, so this
+    /// fraction is directly usable as a minimap-panel fraction. It is the single number that lets a
+    /// drifting minimap stay visually locked to the scrollbar: the minimap places its retained
+    /// window so its own viewport marker lands on this fraction instead of on an 18 % follow margin
+    /// of its own invention. `None` means the editor has no scrollbar at all (the document fits),
+    /// which is exactly the case where the minimap must keep its own short-document geometry and a
+    /// click must jump to the exact place the user pointed at.
+    fn editor_scrollbar_thumb_fraction(&self) -> Option<f32> {
+        let (_origin_y, viewport_height, visible_fraction, progress) =
+            self.scrollbar_metrics(ScrollbarKind::Editor)?;
+        let (thumb_top, _thumb_height) = vertical_scrollbar_geometry(
+            viewport_height,
+            visible_fraction,
+            progress,
+            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
+        )?;
+        (viewport_height > 0.5).then(|| (thumb_top / viewport_height).clamp(0.0, 1.0))
+    }
+
+    /// Whether the minimap is currently drifting, i.e. the document is taller than the panel can
+    /// show at the fixed visual-row pitch. This is the same predicate the painter uses to decide
+    /// between a sliding window and a top-pinned atlas, expressed on the app side so the pointer
+    /// gesture can pick the matching navigation model.
+    fn minimap_is_drifting(&self) -> bool {
+        let Some(snapshot) = self.minimap_snapshot.as_ref() else {
+            return false;
+        };
+        let cache = self.minimap_texture_cache.borrow();
+        cache.is_drifting(snapshot)
+    }
+
     fn minimap_target_source_line(&self, ratio: f32) -> Option<usize> {
         let ratio = ratio.clamp(0.0, 1.0);
         if let Some(snapshot) = self.minimap_snapshot.as_ref() {
@@ -13848,6 +14151,35 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Move the editor by one viewport — the same distance a `PageUp`/`PageDown` press would cover.
+    ///
+    /// Used by the minimap's track click while the minimap is drifting. It deliberately goes through
+    /// the same `scroll_by` + logical-top bookkeeping the accelerated minimap wheel uses, so the
+    /// scrollbar, the minimap marker and `EditorViewState` stay on one authority.
+    fn page_editor_viewport(&mut self, direction: f32, cx: &mut Context<Self>) {
+        if self.vault.active_document.is_none()
+            || self.editor_is_historical_preview()
+            || self.editor_list.item_count() == 0
+        {
+            return;
+        }
+        let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
+        if viewport_height <= 0.5 {
+            return;
+        }
+        self.disable_read_aloud_follow_for_manual_scroll();
+        self.cancel_editor_scroll_tween();
+        self.minimap_scroll_generation = self.minimap_scroll_generation.wrapping_add(1).max(1);
+        self.scroll_to_top_generation = self.scroll_to_top_generation.wrapping_add(1);
+        self.editor_list
+            .scroll_by(px(direction.signum() * viewport_height));
+        let top = self.editor_list.logical_scroll_top();
+        self.editor.top_visible_line = top.item_ix;
+        self.editor.scrolled_from_top =
+            top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
+        cx.notify();
+    }
+
     fn minimap_pointer_ratio(&self, pointer_y: f32) -> Option<f32> {
         let bounds = self.minimap_interaction_bounds.borrow().as_ref().copied()?;
         let height = f32::from(bounds.size.height);
@@ -13886,7 +14218,21 @@ impl WorkspaceWindow {
             // plain click cannot be lost when the pointer-up lands on an overlay/root fallback.
             // Marker drags remain thresholded below, matching a normal scrollbar interaction.
             self.minimap_pointer_gesture = None;
-            self.animate_editor_to_minimap_ratio(local_ratio, cx);
+            if self.minimap_is_drifting() {
+                // A drifting minimap is locked to the scrollbar, so a panel fraction no longer names
+                // a stable document position: the atlas under the pointer is a sliding window that
+                // has already been placed for the current viewport. Clicking above the marker pages
+                // up and below it pages down, which is the gesture the same surface has in Sublime
+                // Text. A document that fits keeps the exact-jump behaviour below.
+                let direction = if local_ratio < marker_start {
+                    -1.0
+                } else {
+                    1.0
+                };
+                self.page_editor_viewport(direction, cx);
+            } else {
+                self.animate_editor_to_minimap_ratio(local_ratio, cx);
+            }
             return;
         }
         let marker_height_fraction = (marker_end - marker_start).clamp(0.0, 1.0);
@@ -17958,9 +18304,15 @@ impl WorkspaceWindow {
             return;
         }
         if self.vault.active_file().is_none() {
-            self.app
+            let focus_cleared = self
+                .app
                 .workspace_block_focus
                 .clear_if_active(WorkspaceBlockTarget::Editor);
+            if focus_cleared {
+                // Closing the last tab ends focus mode without a toggle, so the Read Aloud palette
+                // has to be restored from here too.
+                self.sync_editor_focus_mode_panels(false);
+            }
         }
         self.vault.selected_node = self.vault.active_file();
         self.request_sidebar_reveal_for_active_file();
@@ -22366,6 +22718,33 @@ impl WorkspaceWindow {
             .is_active(WorkspaceBlockTarget::Editor)
     }
 
+    /// Keep the transient panel composition coherent with the editor's fullscreen mode.
+    ///
+    /// Focus mode hides the sidebar, the tab strip and the status bar, but the Read Aloud palette is
+    /// a floating overlay that would otherwise keep covering the fullscreen editor. Entering focus
+    /// mode therefore *minimises* it — `minimize` semantics on purpose, because hiding a palette must
+    /// never stop an active speech session — and leaving restores it only when it was on screen when
+    /// focus mode began. A panel the user had closed stays closed.
+    ///
+    /// The remembered flag is also the idempotence guard: after the first call the palette is
+    /// already hidden, so a repeated call cannot overwrite the remembered state with `false`.
+    ///
+    /// Focus mode can end outside `toggle_editor_focus_mode` (the last tab closing, or the tick that
+    /// repairs an empty workspace), so every path that clears it routes through here instead of
+    /// restoring the panel itself.
+    fn sync_editor_focus_mode_panels(&mut self, focus_active: bool) {
+        let (panel_open, remembered) = focus_mode_panel_transition(
+            self.read_aloud_panel_open,
+            self.read_aloud_panel_was_open,
+            focus_active,
+        );
+        self.read_aloud_panel_open = panel_open;
+        self.read_aloud_panel_was_open = remembered;
+        if focus_active {
+            self.read_aloud_settings_open = false;
+        }
+    }
+
     fn toggle_editor_focus_mode(&mut self, cx: &mut Context<Self>) {
         let already_active = self.editor_focus_mode_active();
         if !already_active && self.vault.active_file().is_none() {
@@ -22401,6 +22780,7 @@ impl WorkspaceWindow {
                 self.reset_caret_blink();
             }
             self.persist_vault_presentation();
+            self.sync_editor_focus_mode_panels(self.editor_focus_mode_active());
             cx.notify();
         }
     }
@@ -28569,6 +28949,7 @@ fn editor_block_has_dynamic_decorations(
     selection: Option<&Range<SourceOffset>>,
     search_matches: &[Range<SourceOffset>],
     misspellings: &[Range<SourceOffset>],
+    read_aloud_line: Option<&Range<SourceOffset>>,
 ) -> bool {
     let block_start = block.source.start.0;
     let block_end = block.source.end.0;
@@ -28580,6 +28961,8 @@ fn editor_block_has_dynamic_decorations(
         || misspellings
             .iter()
             .any(|range| range.start.0 < block_end && range.end.0 > block_start)
+        || read_aloud_line
+            .is_some_and(|range| range.start.0 < block_end && range.end.0 > block_start)
 }
 
 fn editor_block_is_shaped_line_eligible(prepared: &editor_block::PreparedBlock) -> bool {
@@ -28988,6 +29371,13 @@ impl Render for EditorSurface {
         } else {
             (0.0, 1.0)
         };
+        // Lock the drifting minimap to the editor scrollbar. `None` (no scrollbar: the document
+        // fits) leaves the minimap on its own short-document geometry.
+        let minimap_marker_fraction = if minimap_visible {
+            workspace.editor_scrollbar_thumb_fraction()
+        } else {
+            None
+        };
         let map_for_list = map.clone();
         let source_for_list = source.clone();
         let block_count = map.blocks.len();
@@ -29031,6 +29421,15 @@ impl Render for EditorSurface {
         } else {
             Arc::from([])
         };
+        // The spoken-line band is revision-bound like every other decoration: an estimate derived
+        // from a superseded revision would paint a range the live document does not have.
+        let read_aloud_line = workspace
+            .read_aloud_line
+            .as_ref()
+            .filter(|(line_document, line_revision, _)| {
+                *line_document == document_id && *line_revision == revision
+            })
+            .map(|(_, _, range)| range.clone());
         let document_language = workspace.document_language_for_path(&document.relative_path);
         let document_syntax_language = document_language.syntax_language().map(str::to_owned);
         let document_code_like = document_language.is_code();
@@ -29126,6 +29525,7 @@ impl Render for EditorSurface {
                 selection.as_ref(),
                 search_matches.as_ref(),
                 misspellings.as_ref(),
+                read_aloud_line.as_ref(),
             );
             let (prepared, prepared_key) = if dynamic_decorations {
                 render_telemetry::increment(Counter::EditorRowsDynamic);
@@ -29135,6 +29535,7 @@ impl Render for EditorSurface {
                     caret_visible,
                     search_matches: search_matches.clone(),
                     misspellings: misspellings.clone(),
+                    read_aloud_line: read_aloud_line.clone(),
                 };
                 let prepared = {
                     let _prepare_scope = render_telemetry::scope(Stage::EditorDynamicPrepare);
@@ -29258,6 +29659,7 @@ impl Render for EditorSurface {
                 render_inline_title_block(
                     row_workspace_entity.read(app),
                     row_workspace_weak.clone(),
+                    window,
                 )
             });
             let (mut element, text_layout) = render_editor_block(
@@ -29427,6 +29829,7 @@ impl Render for EditorSurface {
                         snapshot,
                         minimap_viewport_start,
                         minimap_viewport_end,
+                        minimap_marker_fraction,
                         theme_generation,
                         minimap_texture_cache.clone(),
                     ))
@@ -29892,6 +30295,7 @@ fn inline_title_styled_text(value: String, selection: Option<Range<usize>>) -> S
 fn render_inline_title_block(
     workspace: &WorkspaceWindow,
     weak: gpui::WeakEntity<WorkspaceWindow>,
+    window: &mut Window,
 ) -> gpui::Stateful<gpui::Div> {
     let Some(file_id) = workspace.vault.active_file() else {
         return div().id("editor-inline-title");
@@ -29919,16 +30323,36 @@ fn render_inline_title_block(
         .w_full()
         .h(px(INLINE_TITLE_ROW_HEIGHT * zoom))
         .flex_none()
-        .pb(px(4.0 * zoom))
+        .pb(px(INLINE_TITLE_BOTTOM_PADDING * zoom))
         .overflow_hidden()
         .whitespace_nowrap()
         .text_size(px(font_size))
-        .line_height(px((INLINE_TITLE_ROW_HEIGHT - 4.0) * zoom))
+        .line_height(px(
+            (INLINE_TITLE_ROW_HEIGHT - INLINE_TITLE_BOTTOM_PADDING) * zoom
+        ))
         .text_color(TEXT)
         .font_family(workspace.app.settings.editor_font_family.clone());
 
+    // Painted bounds of this row. The editing branch needs the real width to keep the caret inside
+    // a clipped single-line field, and the row is resizable/zoom-scaled/minimap-dependent, so there
+    // is no persisted number to read instead. Same seam as `minimap_interaction_bounds`.
+    let title_bounds = workspace.inline_title_bounds.clone();
+    let bounds_capture = canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| {
+            *title_bounds.borrow_mut() = Some(bounds);
+        },
+    )
+    .absolute()
+    .top(rems(0.0 / 16.0))
+    .right(rems(0.0 / 16.0))
+    .bottom(rems(0.0 / 16.0))
+    .left(rems(0.0 / 16.0));
+
     if workspace.editor_is_historical_preview() || external_entry.is_some() {
-        return title.child(inline_title_styled_text(filename, None));
+        return title
+            .child(inline_title_styled_text(filename, None))
+            .child(bounds_capture);
     }
 
     if let Some(edit) = workspace
@@ -29939,6 +30363,47 @@ fn render_inline_title_block(
         let cursor = clamp_char_boundary(&edit.value, edit.cursor);
         let text = inline_title_styled_text(edit.value.clone(), rename_selection_range(edit));
         let layout = text.layout().clone();
+        // The virtual filename is a clipped single-line field, so without a horizontal offset a long
+        // name hides both its tail and the caret that is editing it. Reuse the file-tree rename
+        // geometry verbatim (same shaped width, same 8 px right guard) against this row's painted
+        // width, so both rename surfaces scroll identically.
+        //
+        // The line is shaped here rather than measured through `TextLayout`: `position_for_index`
+        // and `bounds` only answer after the element has been prepainted, and the offset has to be
+        // known while the element is being *built*. Shaping is also what the tree rename does, and
+        // the run is bold because the virtual filename is bold in every state.
+        let shape_font = font(workspace.app.settings.editor_font_family.clone()).bold();
+        let shape_runs = [TextRun {
+            len: edit.value.len(),
+            font: shape_font,
+            color: Hsla::from(TEXT),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let shaped = window.text_system().shape_line(
+            edit.value.clone().into(),
+            px(font_size),
+            &shape_runs,
+            None,
+        );
+        let text_width = f32::from(shaped.width);
+        let caret_x = f32::from(shaped.x_for_index(cursor));
+        // Until the row has been measured (only the first frame of a rename that started before any
+        // paint) the offset stays 0 and the box keeps its natural width, so the name still starts at
+        // the left edge. Every later frame has the real width.
+        let (rename_scroll, rename_inner_width) = workspace
+            .inline_title_bounds
+            .borrow()
+            .as_ref()
+            .map(|bounds| {
+                let viewport_width = f32::from(bounds.size.width);
+                (
+                    rename_scroll_offset(caret_x, text_width, viewport_width),
+                    text_width.max(viewport_width) + 2.0,
+                )
+            })
+            .unwrap_or((0.0, text_width + 2.0));
         let caret_layout = layout.clone();
         let click_layout = layout.clone();
         let drag_layout = layout;
@@ -30025,8 +30490,17 @@ fn render_inline_title_block(
                     cx.notify();
                 });
             })
-            .child(text)
-            .when_some(caret, |title, caret| title.child(caret));
+            .child(
+                // The caret canvas is a child of this shifted box, so it travels with the text and
+                // keeps painting at the same index. This mirrors the file-tree rename exactly.
+                div()
+                    .relative()
+                    .left(px(-rename_scroll))
+                    .w(px(rename_inner_width))
+                    .flex_none()
+                    .child(text)
+                    .when_some(caret, |content, caret| content.child(caret)),
+            );
     } else {
         let click_text = inline_title_styled_text(filename.clone(), None);
         let click_layout = click_text.layout().clone();
@@ -30093,7 +30567,7 @@ fn render_inline_title_block(
             .child(click_text);
     }
 
-    title
+    title.child(bounds_capture)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -31817,6 +32291,59 @@ fn selected_character_count(
         .map(|selected| selected.chars().count())
 }
 
+/// Pure form of the editor-fullscreen panel memory, so the transition table is testable without a
+/// live window. Returns `(panel_open, remembered_visibility)`.
+///
+/// Entering focus mode always hides the palette and remembers whether it was visible; leaving
+/// restores it only when it was. Because `remembered` is returned unchanged while focus mode is
+/// active, a repeated entry cannot overwrite the memory with the already-minimised state.
+/// Map an elapsed fraction of a spoken chunk onto a byte offset inside that chunk's own source span.
+///
+/// Deliberately crude: with no word-level timings, the fraction of the audio is treated as the
+/// fraction of the chunk's characters. The result is clamped into the span, so the estimate can never
+/// name a position outside the chunk that produced it.
+#[must_use]
+fn read_aloud_offset_in_chunk(span_start: usize, span_end: usize, fraction: f64) -> Option<usize> {
+    if span_end <= span_start {
+        return None;
+    }
+    let span = span_end - span_start;
+    let offset = (span as f64 * fraction.clamp(0.0, 1.0)).round() as usize;
+    Some(span_start + offset.min(span))
+}
+
+/// The byte range of the source line containing `byte`, excluding the newline itself.
+///
+/// `byte` is snapped to a character boundary first, because the estimate is derived from an audio
+/// fraction and can land inside a multi-byte character. An empty line yields `None` rather than an
+/// empty range: there would be nothing to paint.
+#[must_use]
+fn source_line_range_at(source: &str, byte: usize) -> Option<Range<SourceOffset>> {
+    if source.is_empty() {
+        return None;
+    }
+    let byte = clamp_char_boundary(source, byte.min(source.len()));
+    let start = source[..byte].rfind('\n').map_or(0, |index| index + 1);
+    let end = source[byte..]
+        .find('\n')
+        .map_or(source.len(), |index| byte + index);
+    (start < end).then_some(SourceOffset(start)..SourceOffset(end))
+}
+
+fn focus_mode_panel_transition(
+    panel_open: bool,
+    remembered: bool,
+    focus_active: bool,
+) -> (bool, bool) {
+    if focus_active {
+        (false, remembered || panel_open)
+    } else if remembered {
+        (true, false)
+    } else {
+        (panel_open, false)
+    }
+}
+
 fn path_is_within(path: &VaultRelativePath, parent: &VaultRelativePath) -> bool {
     path.0.strip_prefix(&parent.0).is_ok()
 }
@@ -32736,6 +33263,102 @@ mod iteration27_rename_tests {
         let scroll = rename_scroll_offset(130.0, 260.0, 100.0);
         assert!(130.0 - scroll <= 100.0);
         assert!(130.0 - scroll >= 0.0);
+    }
+
+    /// The inline title reuses the tree's rename geometry, but unlike the tree it has no persisted
+    /// width: the offset is only defined once the row has been measured. These are the three states
+    /// that matter — a name shorter than the row must not scroll at all, a caret past the right edge
+    /// must scroll exactly far enough to clear the 8 px guard, and the offset may never exceed
+    /// `text_width - viewport_width` or the start of the name would be pushed off the left edge.
+    #[test]
+    fn inline_title_rename_scroll_keeps_the_caret_inside_the_clipped_row() {
+        // Cursor at the very start of a long name: the start of the name stays visible.
+        assert_eq!(rename_scroll_offset(0.0, 900.0, 400.0), 0.0);
+        // Cursor at the tail: scroll so the caret sits `right_guard` inside the right edge.
+        let scroll = rename_scroll_offset(880.0, 900.0, 400.0);
+        assert_eq!(scroll, 880.0 - (400.0 - 8.0));
+        // The offset is capped at the overflow, so the leftmost characters are never clipped away.
+        let capped = rename_scroll_offset(900.0, 900.0, 400.0);
+        assert_eq!(capped, 500.0);
+    }
+
+    /// The "line being spoken" heuristic, end to end on the pure parts: a fraction of the audio
+    /// becomes a fraction of the chunk's characters, and that offset becomes a source line. The
+    /// worked example is the one the requirement is written against — 4.1 s of a 10 s chunk with
+    /// 1000 characters is roughly the 410th character.
+    #[test]
+    fn spoken_line_estimate_maps_audio_fraction_onto_the_chunk_characters() {
+        let chunk = "x".repeat(1_000);
+        let start = 0usize;
+        let end = chunk.len();
+        let byte = read_aloud_offset_in_chunk(start, end, 4.1 / 10.0).expect("non-empty span");
+        assert_eq!(byte, 410);
+        assert_eq!(read_aloud_offset_in_chunk(start, end, 0.0), Some(0));
+        assert_eq!(read_aloud_offset_in_chunk(start, end, 1.0), Some(1_000));
+        // Out-of-range fractions clamp instead of running off the chunk.
+        assert_eq!(read_aloud_offset_in_chunk(start, end, -3.0), Some(0));
+        assert_eq!(read_aloud_offset_in_chunk(start, end, 7.5), Some(1_000));
+        // An empty span has nothing to point at.
+        assert_eq!(read_aloud_offset_in_chunk(12, 12, 0.5), None);
+    }
+
+    #[test]
+    fn spoken_line_estimate_names_the_line_containing_the_offset() {
+        let source = "alpha\nbeta\ngamma";
+        assert_eq!(
+            source_line_range_at(source, 0),
+            Some(SourceOffset(0)..SourceOffset(5))
+        );
+        // Anywhere inside "beta" names "beta", not the newline before or after it.
+        assert_eq!(
+            source_line_range_at(source, 7),
+            Some(SourceOffset(6)..SourceOffset(10))
+        );
+        assert_eq!(
+            source_line_range_at(source, 10),
+            Some(SourceOffset(6)..SourceOffset(10))
+        );
+        assert_eq!(
+            source_line_range_at(source, source.len()),
+            Some(SourceOffset(11)..SourceOffset(16))
+        );
+        // A multi-byte character must not be split by the estimate.
+        let unicode = "привет\nмир";
+        let inside = unicode.find('р').expect("cyrillic");
+        let snapped = source_line_range_at(unicode, inside + 1).expect("line");
+        assert_eq!(snapped, SourceOffset(0)..SourceOffset(12));
+        assert_eq!(source_line_range_at("", 0), None);
+        // An empty line has nothing to paint.
+        assert_eq!(source_line_range_at("a\n\nb", 2), None);
+    }
+
+    #[test]
+    fn short_inline_title_name_never_scrolls() {
+        assert_eq!(rename_scroll_offset(120.0, 130.0, 400.0), 0.0);
+    }
+
+    /// Editor fullscreen must hide the Read Aloud palette and bring it back only when it was on
+    /// screen before, so that a palette the user closed is not resurrected by a fullscreen round
+    /// trip. It also has to be idempotent: focus mode can be re-entered without an intervening exit
+    /// (the toggle, the empty-workspace tick and the last-tab close all call it).
+    #[test]
+    fn editor_fullscreen_remembers_whether_read_aloud_was_visible() {
+        // Open palette, enter, leave: it comes back.
+        let (open, remembered) = focus_mode_panel_transition(true, false, true);
+        assert!(!open && remembered);
+        let (open, remembered) = focus_mode_panel_transition(open, remembered, false);
+        assert!(open && !remembered);
+        // Closed palette, enter, leave: it stays closed.
+        let (open, remembered) = focus_mode_panel_transition(false, false, true);
+        assert!(!open && !remembered);
+        let (open, remembered) = focus_mode_panel_transition(open, remembered, false);
+        assert!(!open && !remembered);
+        // Re-entering while already in focus mode cannot overwrite the memory with `false`.
+        let (open, remembered) = focus_mode_panel_transition(true, false, true);
+        let (open, remembered) = focus_mode_panel_transition(open, remembered, true);
+        assert!(!open && remembered);
+        let (open, _) = focus_mode_panel_transition(open, remembered, false);
+        assert!(open);
     }
 
     #[test]
