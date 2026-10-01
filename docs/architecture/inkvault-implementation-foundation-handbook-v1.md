@@ -5306,3 +5306,37 @@ append-only; nothing above it changes.
 - **In an 80-bit extended float, the exponent bias is 16383 and the mantissa carries an explicit integer
   bit.** A field layout is not a guess either: `COMM`'s fields were read off a real render, and the
   decoder was checked against one — `say` writes 22050 Hz as `400dac44000000000000`.
+
+## 35.36. Iteration 53 (third pass) — an MPEG audio stream is cut at a frame boundary
+
+Amends `35.35` by ADR-0049. The resume-at-position rule from `35.35` stands; what changes is which
+artifacts the cut accepts.
+
+- **A default is not a configuration.** `35.35` reasoned that the resume was survivable because the macOS
+  system voice renders AIFF-C, "which is the default". This build's own settings file names the
+  `loopback-openai` provider instead, and that provider answers in MP3 — so the artifact the host was
+  handed was the one the cut refused, every time. A rule whose truth depends on which provider the user
+  selected is a rule about one configuration, not about the feature. Before reasoning about "the default
+  path", read the settings the build actually ships with.
+- **A format the host can parse is a format the host can cut.** MPEG audio is a chain of self-contained
+  frames, so it is cut at a frame boundary with no decoder and no re-encoding — the same walk the
+  duration reader already performed. "There is no PCM to locate without a decoder" was true of the
+  *samples* and false of the *container*: the frames are addressable even when the samples are not.
+- **One decode, two readers.** The frame-header decode lives in `mp3_frame_at` and both the duration
+  reader and the cut call it. A second copy is how two readers agree today and drift on the next change
+  to either table.
+- **A label the host wrote must not decide what the host can parse.** The plugin layer labels every
+  OpenAI-compatible response `mp3` whatever the server sent. The cut is chosen from the file's magic, not
+  from `PreparedAudioFile.extension`; otherwise a server that ignores `response_format` would have a
+  perfectly cuttable WAV refused on the strength of the host's own label.
+- **A refusal must be for a reason that cannot be worked around, not for one that can.** Free-format and
+  reserved bitrates declare no frame length, so those stay refused; so do compressed AIFF-C, foreign
+  containers, and positions outside the stream. Everything else the host can parse, it cuts.
+- **A seam is acceptable; a restart is not.** MPEG Layer III's bit reservoir means the first frame kept
+  can decode imperfectly — about one frame, once per resume. The alternative was replaying the whole chunk
+  from its beginning, which is the report that produced this amendment. Bound the imperfection and state
+  it; do not trade a bounded seam for an unbounded one.
+- **Verify a format fix against the artifact, not a fixture.** The cut was checked against the stream the
+  configured provider actually returns (MPEG-2 Layer III, 24 kHz, 97 frames): the offset lands past the
+  ID3v2 tag at a frame boundary, and `/usr/bin/afinfo` reads the result back as a well-formed `MPG3`
+  stream whose packet count is exactly the original minus the frames dropped.

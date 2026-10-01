@@ -1129,50 +1129,89 @@ impl PreparedAudio {
     ///
     /// The platform player cannot seek — macOS `afplay` accepts `-t`/`-r`/`-q`/`-v` and no start
     /// offset (checked against `/usr/bin/afplay -h` on macOS 26) — so a pause that takes the player
-    /// away can only be survived at a position by handing the player a *shorter file*. The samples
-    /// are located with [`pcm_payload`], which understands the two containers this application
-    /// produces and nothing else. Anything it rejects — a provider's MP3, a foreign or truncated
-    /// header — answers `None`, and the caller replays the chunk from its beginning instead of
-    /// playing samples that are not what the highlight claims.
+    /// away can only be survived at a position by handing the player a *shorter file*. Two kinds of
+    /// artifact can be shortened without decoding anything:
     ///
-    /// The result is always a WAV: one output format means the player, the duration reader and the
-    /// recorder all keep seeing what they already understand, whatever the source container was.
+    /// * a PCM container ([`pcm_payload`]: RIFF/WAVE and AIFF/AIFF-C), cut at a sample frame and
+    ///   re-headed as WAV;
+    /// * an MPEG audio stream, cut at a *frame* boundary and left as MPEG audio, because MPEG audio
+    ///   frames are independently addressed ([`mp3_cut_offset`]).
+    ///
+    /// The second kind is not a nicety. The plugin layer labels every OpenAI-compatible response
+    /// `mp3` (`container_finish`), and Edge synthesis answers in MP3 too, so refusing MP3 outright
+    /// meant a pause could never be survived at a position for either of them — the chunk restarted
+    /// from its beginning every time, which is exactly the report this cut answers.
+    ///
+    /// The container is therefore decided by the **bytes**, not by the extension the render was
+    /// filed under: a server that ignores the requested `response_format` must not have its audio
+    /// mistaken for something the host refuses to cut.
+    ///
+    /// Anything else — a foreign or truncated header, a compressed AIFF-C, a free-format MPEG
+    /// stream — still answers `None`, and the caller replays the chunk from its beginning rather
+    /// than playing samples that are not what the highlight claims.
     #[must_use]
     pub fn trimmed_from(&self, offset: Duration) -> Option<PreparedAudio> {
         if offset.is_zero() {
             return None;
         }
         let bytes = fs::read(&self.inner.path).ok()?;
-        let payload = pcm_payload(&bytes).ok()?;
-        let frame_bytes = usize::from(payload.channels) * 2;
-        // Round down to a whole frame: resuming a fraction of a frame early repeats a sliver of
-        // audio, while rounding up would silently skip words.
-        let frames = (offset.as_secs_f64() * f64::from(payload.sample_rate)).floor();
-        if !frames.is_finite() || frames <= 0.0 {
-            return None;
+        if let Ok(payload) = pcm_payload(&bytes) {
+            return cut_pcm_artifact(&bytes, payload, offset);
         }
-        let skip = (frames as usize).checked_mul(frame_bytes)?;
-        if skip >= payload.data_len {
-            return None;
-        }
-        let samples =
-            bytes.get(payload.data_start + skip..payload.data_start + payload.data_len)?;
-        let samples = pcm16_little_endian(samples, payload.big_endian);
-        let mut trimmed = wav_header(payload.sample_rate, payload.channels, samples.len()).ok()?;
-        trimmed.extend_from_slice(&samples);
-        let path = audio_temp_path("wav").ok()?;
-        if write_private(&path, &trimmed).is_err() {
-            let _ = fs::remove_file(&path);
-            return None;
-        }
-        Some(PreparedAudio {
-            inner: Arc::new(PreparedAudioFile {
-                path,
-                extension: "wav",
-                byte_len: trimmed.len() as u64,
-            }),
-        })
+        cut_mp3_artifact(&bytes, offset)
     }
+}
+
+/// The PCM artifact that begins `offset` seconds in, re-headed as a WAV.
+///
+/// The result is a WAV for every PCM source: one output format means the player, the duration reader
+/// and the recorder all keep seeing what they already understand, whatever the source container was.
+fn cut_pcm_artifact(bytes: &[u8], payload: PcmPayload, offset: Duration) -> Option<PreparedAudio> {
+    let frame_bytes = usize::from(payload.channels) * 2;
+    // Round down to a whole frame: resuming a fraction of a frame early repeats a sliver of audio,
+    // while rounding up would silently skip words.
+    let frames = (offset.as_secs_f64() * f64::from(payload.sample_rate)).floor();
+    if !frames.is_finite() || frames <= 0.0 {
+        return None;
+    }
+    let skip = (frames as usize).checked_mul(frame_bytes)?;
+    if skip >= payload.data_len {
+        return None;
+    }
+    let samples = bytes.get(payload.data_start + skip..payload.data_start + payload.data_len)?;
+    let samples = pcm16_little_endian(samples, payload.big_endian);
+    let mut trimmed = wav_header(payload.sample_rate, payload.channels, samples.len()).ok()?;
+    trimmed.extend_from_slice(&samples);
+    write_cut_artifact("wav", &trimmed)
+}
+
+/// The MPEG audio stream that begins `offset` seconds in, still MPEG audio.
+///
+/// The tail is handed to the player unchanged: MPEG audio carries no sample index to rewrite, and a
+/// player reading it from a frame boundary needs no header to make sense of it.
+fn cut_mp3_artifact(bytes: &[u8], offset: Duration) -> Option<PreparedAudio> {
+    let start = mp3_cut_offset(bytes, offset.as_secs_f64())?;
+    let trimmed = bytes.get(start..)?;
+    if trimmed.is_empty() {
+        return None;
+    }
+    write_cut_artifact("mp3", trimmed)
+}
+
+/// Write a cut artifact to a private temp file, or `None` when the write fails.
+fn write_cut_artifact(extension: &'static str, bytes: &[u8]) -> Option<PreparedAudio> {
+    let path = audio_temp_path(extension).ok()?;
+    if write_private(&path, bytes).is_err() {
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    Some(PreparedAudio {
+        inner: Arc::new(PreparedAudioFile {
+            path,
+            extension,
+            byte_len: bytes.len() as u64,
+        }),
+    })
 }
 
 pub fn prepare_audio(output: TtsSynthesisOutput) -> Result<PreparedAudio, TtsHostError> {
@@ -1864,61 +1903,130 @@ fn strip_mp3_chunk_tags(bytes: &[u8]) -> &[u8] {
     }
 }
 
+/// One MPEG audio frame header, as both the duration reader and the cut need it.
+struct Mp3Frame {
+    /// Bytes this frame occupies, padding slot included.
+    len: usize,
+    /// Seconds of audio this frame decodes to.
+    seconds: f64,
+}
+
+/// Parse the MPEG audio frame header that starts at `cursor`, or `None` when none does.
+///
+/// Only Layer III is accepted, because that is what every provider in this workspace emits, and a
+/// header whose fields are the reserved or free-format values declares no frame length at all —
+/// guessing one would desynchronise the walk and every offset it produced afterwards.
+fn mp3_frame_at(bytes: &[u8], cursor: usize) -> Option<Mp3Frame> {
+    let header = u32::from_be_bytes(bytes.get(cursor..cursor + 4)?.try_into().ok()?);
+    if header & 0xffe0_0000 != 0xffe0_0000 {
+        return None;
+    }
+    let version = (header >> 19) & 0b11;
+    let layer = (header >> 17) & 0b11;
+    let bitrate_index = ((header >> 12) & 0x0f) as usize;
+    let sample_index = ((header >> 10) & 0x03) as usize;
+    let padding = ((header >> 9) & 1) as usize;
+    if layer != 0b01
+        || matches!(version, 0b01)
+        || bitrate_index == 0
+        || bitrate_index == 15
+        || sample_index == 3
+    {
+        return None;
+    }
+    let sample_rates = match version {
+        0b11 => [44_100usize, 48_000, 32_000],
+        0b10 => [22_050usize, 24_000, 16_000],
+        0b00 => [11_025usize, 12_000, 8_000],
+        _ => return None,
+    };
+    let bitrates_mpeg1 = [
+        0usize, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    let bitrates_mpeg2 = [
+        0usize, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+    let bitrate_kbps = if version == 0b11 {
+        bitrates_mpeg1[bitrate_index]
+    } else {
+        bitrates_mpeg2[bitrate_index]
+    };
+    let sample_rate = sample_rates[sample_index];
+    let samples_per_frame = if version == 0b11 { 1152usize } else { 576usize };
+    let coefficient = if version == 0b11 { 144usize } else { 72usize };
+    let len = coefficient.saturating_mul(bitrate_kbps.saturating_mul(1000)) / sample_rate + padding;
+    if len < 4 {
+        return None;
+    }
+    Some(Mp3Frame {
+        len,
+        seconds: samples_per_frame as f64 / sample_rate as f64,
+    })
+}
+
 fn mp3_duration_seconds(bytes: &[u8]) -> Option<f64> {
     let bytes = strip_id3_prefix(bytes);
     let mut cursor = 0usize;
     let mut seconds = 0.0f64;
     let mut frames = 0usize;
     while cursor + 4 <= bytes.len() {
-        let header = u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().ok()?);
-        if header & 0xffe0_0000 != 0xffe0_0000 {
+        let Some(frame) = mp3_frame_at(bytes, cursor) else {
             cursor += 1;
             continue;
-        }
-        let version = (header >> 19) & 0b11;
-        let layer = (header >> 17) & 0b11;
-        let bitrate_index = ((header >> 12) & 0x0f) as usize;
-        let sample_index = ((header >> 10) & 0x03) as usize;
-        let padding = ((header >> 9) & 1) as usize;
-        if layer != 0b01
-            || matches!(version, 0b01)
-            || bitrate_index == 0
-            || bitrate_index == 15
-            || sample_index == 3
-        {
-            cursor += 1;
-            continue;
-        }
-        let sample_rates = match version {
-            0b11 => [44_100usize, 48_000, 32_000],
-            0b10 => [22_050usize, 24_000, 16_000],
-            0b00 => [11_025usize, 12_000, 8_000],
-            _ => return None,
         };
-        let bitrates_mpeg1 = [
-            0usize, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-        ];
-        let bitrates_mpeg2 = [
-            0usize, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
-        ];
-        let bitrate_kbps = if version == 0b11 {
-            bitrates_mpeg1[bitrate_index]
-        } else {
-            bitrates_mpeg2[bitrate_index]
-        };
-        let sample_rate = sample_rates[sample_index];
-        let samples_per_frame = if version == 0b11 { 1152usize } else { 576usize };
-        let coefficient = if version == 0b11 { 144usize } else { 72usize };
-        let frame_len =
-            coefficient.saturating_mul(bitrate_kbps.saturating_mul(1000)) / sample_rate + padding;
-        if frame_len < 4 || cursor.saturating_add(frame_len) > bytes.len() {
+        if cursor.saturating_add(frame.len) > bytes.len() {
             break;
         }
-        seconds += samples_per_frame as f64 / sample_rate as f64;
+        seconds += frame.seconds;
         frames += 1;
-        cursor += frame_len;
+        cursor += frame.len;
     }
     (frames > 0).then_some(seconds)
+}
+
+/// The byte offset at which the MPEG audio frame *containing* `seconds` begins.
+///
+/// MPEG audio is a chain of self-contained frames, so a stream can be cut at a frame boundary
+/// without decoding a single sample — the only way a resume can survive on a platform player that
+/// cannot seek, for the container this host cannot turn into PCM.
+///
+/// The frame is chosen by rounding down, exactly as the PCM cut does: the resumed audio repeats at
+/// most one frame (about 26 ms at 44.1 kHz) rather than skipping the words that fall inside it.
+///
+/// Two limits are deliberate and are reported as `None` so the caller falls back to replaying the
+/// chunk from its beginning:
+///
+/// * a position before the first frame ends leaves nothing to cut;
+/// * an MPEG bit reservoir means the first frame kept may reference main data that lived in the
+///   frames just dropped. That costs one frame's worth of fidelity at the seam — a fraction of a
+///   syllable — where the alternative is the whole chunk from its beginning.
+///
+/// `None` also covers bytes that are not an MPEG audio stream at all.
+fn mp3_cut_offset(bytes: &[u8], seconds: f64) -> Option<usize> {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    let stripped = strip_id3_prefix(bytes);
+    // An ID3v2 tag is metadata rather than audio: the walk has to start at the first frame, and the
+    // offset it returns has to index the whole file the player is handed.
+    let base = bytes.len().checked_sub(stripped.len())?;
+    let mut cursor = 0usize;
+    let mut elapsed = 0.0f64;
+    while cursor + 4 <= stripped.len() {
+        let Some(frame) = mp3_frame_at(stripped, cursor) else {
+            cursor += 1;
+            continue;
+        };
+        if cursor.saturating_add(frame.len) > stripped.len() {
+            break;
+        }
+        if elapsed + frame.seconds > seconds {
+            return (cursor > 0).then_some(base + cursor);
+        }
+        elapsed += frame.seconds;
+        cursor += frame.len;
+    }
+    None
 }
 
 fn pcm_to_wav(sample_rate: u32, channels: u8, pcm: Vec<u8>) -> Result<Vec<u8>, TtsHostError> {
@@ -2367,11 +2475,9 @@ mod tests {
 
     #[test]
     fn an_artifact_the_host_cannot_cut_is_refused_rather_than_guessed() {
-        // A compressed provider payload has no PCM to locate without a decoder, and an unknown
-        // container declares no layout at all. Both must refuse: a guessed byte offset would play
-        // samples that are not the position the highlight claims.
-        let mp3 = prepared(&[0xff, 0xfb, 0x90, 0x64, 0, 0, 0, 0], "mp3");
-        assert!(mp3.trimmed_from(Duration::from_secs(1)).is_none());
+        // A compressed AIFF-C has no PCM to locate without a decoder, and an unknown container
+        // declares no layout at all. Both must refuse: a guessed byte offset would play samples that
+        // are not the position the highlight claims.
         let foreign = prepared(&[0u8; 64], "bin");
         assert!(foreign.trimmed_from(Duration::from_secs(1)).is_none());
         let compressed = prepared(&aifc(&samples(1004), b"ima4", true), "aiff");
@@ -2380,6 +2486,10 @@ mod tests {
                 .trimmed_from(Duration::from_secs_f64(0.125))
                 .is_none()
         );
+        // An MPEG stream too short to hold one whole frame declares no audio either, so there is no
+        // frame boundary to cut at.
+        let truncated = prepared(&[0xff, 0xfb, 0x90, 0x64, 0, 0, 0, 0], "mp3");
+        assert!(truncated.trimmed_from(Duration::from_secs(1)).is_none());
 
         // A position at the very start needs no trim, and one past the end has nothing to play.
         let wav = prepared(
@@ -2388,6 +2498,110 @@ mod tests {
         );
         assert!(wav.trimmed_from(Duration::ZERO).is_none());
         assert!(wav.trimmed_from(Duration::from_secs(10)).is_none());
+    }
+
+    /// `frames` MPEG-1 Layer III frames at 128 kbps / 44.1 kHz — the shape the OpenAI-compatible and
+    /// Edge providers both answer in.
+    ///
+    /// Every frame is a real 417-byte frame: the header carries the bitrate and sample-rate indices
+    /// that make the walk land exactly on the next one, and the body is filler, because the cut is a
+    /// byte operation that never looks inside a frame.
+    fn mp3_stream(frames: usize) -> Vec<u8> {
+        const FRAME_LEN: usize = 417;
+        let mut stream = Vec::with_capacity(frames * FRAME_LEN);
+        for _ in 0..frames {
+            stream.extend_from_slice(&[0xff, 0xfb, 0x90, 0x00]);
+            stream.extend_from_slice(&[0u8; FRAME_LEN - 4]);
+        }
+        stream
+    }
+
+    /// One frame at 44.1 kHz is `1152 / 44100` seconds, so 40 frames is just over a second.
+    const MP3_FRAME_LEN: usize = 417;
+
+    #[test]
+    fn a_resume_cuts_an_mp3_at_a_frame_boundary() {
+        let stream = mp3_stream(40);
+        let source = prepared(&stream, "mp3");
+
+        // 0.5 s falls inside frame 19 (frame 19 starts at 19 * 1152 / 44100 = 0.4963 s).
+        let trimmed = source
+            .trimmed_from(Duration::from_secs_f64(0.5))
+            .expect("an MPEG stream can be cut");
+        // The cut stays MPEG audio: there is no sample index to rewrite, and the player reads it
+        // from the frame boundary without a header.
+        assert_eq!(trimmed.inner.extension, "mp3");
+        let cut = fs::read(&trimmed.inner.path).expect("read the cut");
+        assert_eq!(
+            cut,
+            stream[19 * MP3_FRAME_LEN..],
+            "the cut must start at a frame boundary"
+        );
+        assert!(cut.len() < stream.len());
+
+        // Rounding down keeps the frame the position falls inside, so the cut begins at or before
+        // the position asked for and less than one frame before it: no word is skipped, and at most
+        // one frame is repeated.
+        let frame_seconds = 1152.0 / 44_100.0;
+        let start_seconds = 19.0 * frame_seconds;
+        assert!(start_seconds <= 0.5);
+        assert!(0.5 < start_seconds + frame_seconds);
+
+        // The cut and the duration reader share one frame parser, so they must agree about the same
+        // bytes.
+        let duration = mp3_duration_seconds(&stream).expect("a frame walk yields a duration");
+        assert!((duration - 40.0 * frame_seconds).abs() < 1e-9);
+
+        // A position before the first frame ends has nothing to cut, and neither does one past the
+        // end of the stream.
+        assert!(
+            source
+                .trimmed_from(Duration::from_secs_f64(0.001))
+                .is_none()
+        );
+        assert!(source.trimmed_from(Duration::from_secs(10)).is_none());
+    }
+
+    #[test]
+    fn an_mp3_cut_measures_from_the_first_frame_past_the_id3_tag() {
+        // An ID3v2 tag is metadata, not audio: the walk starts at the first frame, and the offset it
+        // returns still indexes the whole file the player is handed.
+        let tag_len = 1_000usize;
+        let mut file = Vec::new();
+        file.extend_from_slice(b"ID3\x04\x00\x00");
+        file.extend_from_slice(&[0, 0, ((tag_len >> 7) & 0x7f) as u8, (tag_len & 0x7f) as u8]);
+        file.extend_from_slice(&vec![0u8; tag_len]);
+        let audio_start = file.len();
+        let stream = mp3_stream(40);
+        file.extend_from_slice(&stream);
+
+        let trimmed = prepared(&file, "mp3")
+            .trimmed_from(Duration::from_secs_f64(0.5))
+            .expect("an MPEG stream behind an ID3 tag can be cut");
+        let cut = fs::read(&trimmed.inner.path).expect("read the cut");
+        assert_eq!(cut, stream[19 * MP3_FRAME_LEN..]);
+        assert_eq!(cut.len(), file.len() - audio_start - 19 * MP3_FRAME_LEN);
+    }
+
+    #[test]
+    fn the_cut_follows_the_bytes_not_the_extension_the_render_was_filed_under() {
+        // The plugin layer labels every OpenAI-compatible response `mp3` whatever the server
+        // actually sent, and a server that ignores the requested `response_format` is ordinary
+        // enough that the wrong label must not be what decides whether a pause survives at a
+        // position.
+        let all = samples(1004);
+        let mislabelled = prepared(&pcm_to_wav(8_000, 1, pcm_body(&all, false)).unwrap(), "mp3");
+        let trimmed = mislabelled
+            .trimmed_from(Duration::from_secs_f64(EXACT_HALF_FRAME_PAST_1000))
+            .expect("a WAV is cut as PCM whatever it was filed under");
+        assert_eq!(trimmed.inner.extension, "wav");
+        assert_eq!(trimmed_pcm(&trimmed), expected_pcm(&all[1000..]));
+
+        let mislabelled = prepared(&mp3_stream(40), "wav");
+        let trimmed = mislabelled
+            .trimmed_from(Duration::from_secs_f64(0.5))
+            .expect("an MPEG stream is cut as MPEG audio whatever it was filed under");
+        assert_eq!(trimmed.inner.extension, "mp3");
     }
 
     #[test]

@@ -156,7 +156,7 @@ bounded playback deadline (minimum 120 s) is skipped entirely while paused.
 
 ### 3. A checkmark row names the state
 
-`checked_row("context-tab-lock", if locked { "Locked" } else { "Unlocked" }, locked)`. The rule is the
+`checked_row("context-tab-lock", if locked { "Locked" } else { "Lock" }, locked)`. The rule is the
 one ADR-0043 established for the spelling rows: when the row itself renders the truth, the label
 describes the truth. Both halves change, not just the one the report named — "Lock" next to a tick is
 the same contradiction as "Unlock" next to a tick, and leaving one of them would make the pair read as

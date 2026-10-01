@@ -2505,6 +2505,7 @@ check "Iteration 53 a resume plays the paused position instead of the top of the
   gq -q "started_offset: Duration" crates/app/src/plugins/read_aloud.rs &&
   gq -q "resume_offset: Option<(usize, Duration)>" crates/app/src/plugins/read_aloud.rs &&
   gq -q "a_second_pause_keeps_the_position_the_first_resume_trimmed_to" crates/app/src/plugins/read_aloud.rs &&
+  gq -q "a_resume_hands_the_player_a_file_trimmed_to_the_paused_position" crates/app/src/plugins/read_aloud.rs &&
   gq -q "SpeakEventKind::Started {" crates/app/src/ui/window.rs &&
   python3 - <<"PY53C"
 from pathlib import Path
@@ -2615,6 +2616,61 @@ assert "pcm16_little_endian(samples, payload.big_endian)" in s
 swap = body("pcm16_little_endian")
 assert "if big_endian {" in swap, "only a big-endian payload needs its samples exchanged"
 PY53D'
+check "Iteration 53 the artifact slicer also cuts an MPEG audio stream at a frame boundary" bash -c '
+  gq -q "fn mp3_frame_at" crates/app/src/plugins/tts_host.rs &&
+  gq -q "fn mp3_cut_offset" crates/app/src/plugins/tts_host.rs &&
+  gq -q "fn cut_mp3_artifact" crates/app/src/plugins/tts_host.rs &&
+  gq -q "a_resume_cuts_an_mp3_at_a_frame_boundary" crates/app/src/plugins/tts_host.rs &&
+  gq -q "an_mp3_cut_measures_from_the_first_frame_past_the_id3_tag" crates/app/src/plugins/tts_host.rs &&
+  gq -q "the_cut_follows_the_bytes_not_the_extension_the_render_was_filed_under" crates/app/src/plugins/tts_host.rs &&
+  python3 - <<"PY53F"
+from pathlib import Path
+
+s = Path("crates/app/src/plugins/tts_host.rs").read_text()
+
+
+def body(name):
+    start = s.index("fn " + name)
+    return s[start : s.index("\nfn ", start + 1)]
+
+
+# The container is still decided by the bytes. The plugin layer labels every OpenAI-compatible
+# response `mp3` whatever the server actually sent, so a server that ignores the requested
+# response_format must not have its audio mistaken for a container the host refuses to cut.
+trim = body("trimmed_from")
+assert "pcm_payload(&bytes)" in trim, "the PCM containers are tried first"
+assert "cut_mp3_artifact(&bytes, offset)" in trim, "an MPEG stream is the other cuttable artifact"
+
+# MPEG audio is a chain of self-contained frames, so the cut is a byte offset at a frame boundary.
+cut = body("mp3_cut_offset")
+assert "mp3_frame_at(stripped, cursor)" in cut, "the walk must use the shared frame parser"
+assert "elapsed + frame.seconds > seconds" in cut, "the frame containing the position is the one kept"
+assert "(cursor > 0).then_some(base + cursor)" in cut, (
+    "a position before the first frame ends leaves nothing to cut"
+)
+assert "bytes.len().checked_sub(stripped.len())" in cut, (
+    "an ID3v2 tag is metadata, so the returned offset still indexes the whole file"
+)
+
+# One parser, two readers. A second copy of the header decode is how the duration and the cut would
+# silently disagree about the same bytes.
+assert s.count("let sample_rates = match version {") == 1, (
+    "the frame header must be decoded in exactly one place"
+)
+assert "mp3_frame_at(bytes, cursor)" in body("mp3_duration_seconds"), (
+    "the duration reader must use the shared parser"
+)
+frame = body("mp3_frame_at")
+# MPEG-2 (and 2.5) Layer III carries half the samples of MPEG-1 in a frame and reads a different
+# bitrate table. Decoding an MPEG-2 header with the MPEG-1 numbers desynchronises the walk, and the
+# provider this application talks to answers in exactly that: 24 kHz MPEG-2 Layer III.
+assert "let samples_per_frame = if version == 0b11 { 1152usize } else { 576usize };" in frame
+assert "let coefficient = if version == 0b11 { 144usize } else { 72usize };" in frame
+assert "bitrates_mpeg2" in frame, "MPEG-2 bitrates are a separate table"
+assert "bitrate_index == 0" in frame and "bitrate_index == 15" in frame, (
+    "free-format and reserved bitrates declare no frame length"
+)
+PY53F'
 check "Iteration 53 the band covers the row the character is painted on" bash -c '
   gq -q "fn wrapped_row_index" crates/app/src/ui/window.rs &&
   gq -q "fn starts_a_wrapped_row" crates/app/src/ui/window.rs &&
@@ -2660,8 +2716,8 @@ call = s[s.rindex("checked_row(", 0, start) : s.index(")", start)]
 # The row carries a comment quoting the labels it replaced, and a comment is not the code. Assert on
 # the code only, or the guard would fail on its own explanation.
 code = "\n".join(line for line in call.splitlines() if not line.strip().startswith("//"))
-assert "if locked { \"Locked\" } else { \"Unlocked\" }" in code, code
-# The quoted literals, not the substring: "Unlocked" contains "Unlock", and "Locked" contains "Lock".
+assert "if locked { \"Locked\" } else { \"Lock\" }" in code, code
+# The quoted literals, not the substring: "Lock" contains "Unlock", and "Locked" contains "Lock".
 assert "\"Unlock\"" not in code, "the action label must be gone"
 assert "\"Lock\"" not in code, "the action label must be gone"
 PY52C'
@@ -2760,7 +2816,7 @@ PY52D'
 check "Iteration 51 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0044-iteration-51-inline-title-scroll-minimap-drift-md-association-and-spoken-line.md && gq -q "ADR-0044" docs/adr/README.md && gq -q "35.31. Iteration 51" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-51-report.md'
 check "Iteration 52 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0045-iteration-52-spoken-line-band-in-chunk-clock-and-right-pane.md && gq -q "ADR-0045" docs/adr/README.md && gq -q "35.32. Iteration 52" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-52-report.md'
 check "Iteration 52 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0046-iteration-52-corrections-spoken-band-over-the-chunk-and-drained-player.md && gq -q "ADR-0046" docs/adr/README.md && gq -q "35.33. Iteration 52 correction" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && tree_grep_q -u "Post-test corrections" docs/iteration_reports/inkvault-iteration-52-report.md'
-check "Iteration 53 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0047-iteration-53-pause-takes-the-player-spoken-projection-and-row-band-extent.md && gq -q "ADR-0047" docs/adr/README.md && gq -q "35.34. Iteration 53" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/adr/0048-iteration-53-corrections-resume-at-position-and-the-row-the-band-covers.md && gq -q "ADR-0048" docs/adr/README.md && gq -q "35.35. Iteration 53 (second pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-53-report.md'
+check "Iteration 53 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0047-iteration-53-pause-takes-the-player-spoken-projection-and-row-band-extent.md && gq -q "ADR-0047" docs/adr/README.md && gq -q "35.34. Iteration 53" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/adr/0048-iteration-53-corrections-resume-at-position-and-the-row-the-band-covers.md && gq -q "ADR-0048" docs/adr/README.md && gq -q "35.35. Iteration 53 (second pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/adr/0049-iteration-53-third-pass-an-mpeg-audio-stream-is-cut-at-a-frame-boundary.md && gq -q "ADR-0049" docs/adr/README.md && gq -q "35.36. Iteration 53 (third pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-53-report.md'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

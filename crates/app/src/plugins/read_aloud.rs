@@ -1397,8 +1397,9 @@ fn start_prepared(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
         Ok(PreparedPayload::Audio(audio)) => {
             // The player cannot seek, so a resume plays a file trimmed to the paused offset.
             // `trimmed_from` answers `None` for a payload it cannot cut exactly (a compressed
-            // provider render), and the chunk then replays from its beginning — and reports a zero
-            // offset, so the clock and the band follow the audio rather than the intent.
+            // AIFF-C render, a free-format MPEG stream), and the chunk then replays from its
+            // beginning — and reports a zero offset, so the clock and the band follow the audio
+            // rather than the intent.
             let (audio, started_offset) = match audio.trimmed_from(resume_offset) {
                 Some(trimmed) => (trimmed, resume_offset),
                 None => (audio, Duration::ZERO),
@@ -2421,6 +2422,92 @@ mod tests {
             .expect("the resume publishes its position");
         assert_eq!(index, 4);
         assert!(offset >= Duration::from_secs_f64(3.5));
+    }
+
+    /// A four-second cuttable artifact, as the host's own PCM→WAV path builds one.
+    fn four_second_wav() -> tts_host::PreparedAudio {
+        tts_host::prepare_audio(TtsSynthesisOutput {
+            format: TtsAudioFormat::PcmS16Le,
+            pcm: Some(TtsPcmInfo {
+                sample_rate_hz: 8_000,
+                channels: 1,
+            }),
+            audio: vec![0u8; 8_000 * 2 * 4],
+        })
+        .expect("a PCM render becomes a prepared artifact")
+    }
+
+    /// The whole point of the pause: the chunk is not replayed from its beginning.
+    ///
+    /// The two tests above stop at the state a resume *records*. This one carries that record all
+    /// the way through `start_prepared` — the single place a chunk becomes audible — and checks the
+    /// player it produces: the artifact it was handed is shorter than the original by the paused
+    /// offset, and the `Started` it publishes carries the same offset so the app-side clock follows
+    /// the audio instead of snapping back to zero.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_resume_hands_the_player_a_file_trimmed_to_the_paused_position() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = WorkerState {
+            generation: Some(1),
+            next_segment: Some(4),
+            ..WorkerState::default()
+        };
+        let audio = four_second_wav();
+        let original_bytes = audio.byte_len();
+        state.cache.insert(
+            4,
+            CachedPreparedAudio {
+                request: request(1, 4),
+                audio: audio.clone(),
+                metrics: SynthesisMetrics {
+                    audio_seconds: Some(4.0),
+                    ..SynthesisMetrics::default()
+                },
+                last_used: 0,
+            },
+        );
+
+        // Play the chunk, let 1.5 s of it elapse, then pause from the transport control.
+        let mut active = playing_child(1, 4, Duration::ZERO);
+        active.started_at = Instant::now() - Duration::from_secs_f64(1.5);
+        state.playing = Some(active);
+        pause_worker(&mut state);
+
+        resume_worker(&mut state, &tx);
+        assert!(
+            start_prepared(&mut state, &tx),
+            "the resume must start the chunk again"
+        );
+
+        let active = state
+            .playing
+            .as_ref()
+            .expect("the resumed chunk is playing");
+        assert_eq!(active.request.segment_index, 4);
+        assert!(
+            active.started_offset >= Duration::from_secs_f64(1.5),
+            "the resumed player must begin where the pause stopped it, not at the start: {:?}",
+            active.started_offset
+        );
+        let handed = active
+            ._prepared_audio
+            .as_ref()
+            .expect("the resumed player is handed a file");
+        assert!(
+            handed.byte_len() < original_bytes,
+            "the artifact must be cut: {} vs {original_bytes}",
+            handed.byte_len()
+        );
+        assert!(
+            rx.try_iter().any(|event| matches!(
+                event.kind,
+                SpeakEventKind::Started { offset } if offset >= Duration::from_secs_f64(1.5)
+            )),
+            "the Started event must publish the resumed offset"
+        );
+        // Take the stand-in player away before the test ends.
+        state.playing = None;
     }
 
     #[test]

@@ -432,3 +432,131 @@ The tree was confirmed pristine after the probe: `find . -name "*.probebak"` emp
 brace/paren balance identical to the index for all three touched source files.
 
 
+## 8. Third pass — the packaged build came back with the same item, and the cause was the configured provider
+
+### 8.0 The report, verbatim
+
+> On playback it's still the same — every time we press pause and then play from the system, it starts from
+> the beginning of the current chunk. Find what the issue is, why we can't implement it — either we're breaking
+> position saving, or we previously broke the transition to the next chunk at the end. Can you check and properly
+> rework the states and the handling of playback/restoration. Also within the current iteration. (We committed
+> the previous one so as not to lose it, don't be surprised.)
+
+The baseline moved: `f369f58` ("feat: add right-hand outline pane and read-aloud line styling") contains the
+whole second pass — `read_aloud.rs` +328, `tts_host.rs` +396 — and the tree was clean.
+
+### 8.1 The second pass's mechanism is sound; the cut is not
+
+Reading order first, to avoid re-litigating a fix that was already right: `drain_media_session_events` →
+`toggle_read_aloud` → `ReadAloudWorker::resume` → `resume_worker` → `accept_request`/`materialize_cached_request`
+→ `start_prepared` → `trimmed_from`. Every link is present and coherent, and `pause_worker`'s
+`started_offset + started_at.elapsed()` is the accumulated position ADR-0048 specified.
+
+A new test was written to settle it rather than argue it:
+`a_resume_hands_the_player_a_file_trimmed_to_the_paused_position` builds a real 4-second WAV through
+`tts_host::prepare_audio`, puts it in the session cache, plays it with `started_at` 1.5 s in the past,
+pauses, resumes, and calls `start_prepared`. It asserts the resumed `PlayingChild.started_offset >= 1.5 s`,
+that the artifact it was handed is *shorter* than the original, and that `Started { offset }` carries the
+same offset. **It passes.** So the resume path is not what is broken.
+
+`trimmed_from` is. It accepted exactly two containers — RIFF/WAVE and AIFF/AIFF-C, both via `pcm_payload`
+— and answered `None` for everything else, which `start_prepared` turns into
+`(audio, Duration::ZERO)`: the whole file, an honest zero, and a chunk that restarts from its first
+syllable.
+
+### 8.2 The provider is not the default the ADR reasoned about
+
+ADR-0048 justified the two-container cut with "the macOS system voice, which is the default", and that
+clause is the bug. The build's own settings file —
+`~/Library/Application Support/io.inkvault.InkVault/settings.json` — says:
+
+```json
+"read_aloud": { "plugin_id": "inkvault.read-aloud", "provider": "loopback-openai",
+                "voice": "chernyak", "model": "omnivoice", "speed": 1.1, … }
+```
+
+`loopback-openai` is the OpenAI-compatible `/v1/audio/speech` provider, and
+`plugins/read-aloud/src/lib.rs`'s `container_finish` labels every response from it `AudioFormat::Mp3` —
+the request body it sends asks for `"response_format":"mp3"`. So the artifact the host was handed was MP3,
+`pcm_payload` refused it, and the chunk restarted on every pause. `Edge` answers in MP3 too. The one path
+that worked was the one nobody was using.
+
+Confirmed against the provider directly: `POST http://192.168.3.60:7733/v1/audio/speech` answers 19 389
+bytes of **MPEG-2 Layer III at 24 kHz**, 97 frames, 2.328 s, behind a 45-byte ID3v2 tag.
+
+### 8.3 What changed
+
+- `mp3_frame_at(bytes, cursor)` — the frame-header decode, extracted from the walk
+  `mp3_duration_seconds` already performed, returning a frame's length and its duration. Both readers now
+  call it; a second copy is how two readers agree today and drift tomorrow.
+- `mp3_cut_offset(bytes, seconds)` — the byte offset of the frame *containing* `seconds`, rounding down
+  like the PCM cut so at most one frame is repeated and no word is skipped. The ID3v2 prefix is skipped by
+  the walk and added back to the offset, which indexes the whole file.
+- `cut_mp3_artifact` — writes the tail as an `.mp3` artifact. No re-heading: MPEG audio carries no sample
+  index to rewrite and the player needs no container header to read from a frame boundary.
+- `trimmed_from` — tries `pcm_payload` first, falls through to the MPEG cut, and chooses from the file's
+  **magic**, never from `PreparedAudioFile.extension`. The plugin labels every OpenAI-compatible response
+  `mp3` whatever the server sent, so a label the host itself wrote must not decide what the host can parse.
+- `cut_pcm_artifact` / `write_cut_artifact` — the PCM path and the temp-file write, split out so the two
+  containers share one writer.
+- Two comments corrected: `reset_read_aloud_clock`'s doc and `toggle_read_aloud`'s `Paused` arm both still
+  said a resume anchors the clock "at zero". They still drop the estimate — the worker is the authority —
+  but `Started` anchors it at the offset the worker actually cut to.
+
+### 8.4 Verified against the real artifact, not a fixture
+
+The Rust cut was run on the provider's own bytes (via a throwaway probe module, since removed):
+
+```
+len=19389 duration=Some(2.328)
+seconds=0.5 offset=Some(3741)   seconds=1 offset=Some(8037)   seconds=2 offset=Some(17541)
+bytes_after_cut=15648   cut_duration=Some(1.848)
+```
+
+`/usr/bin/afinfo` reads the cut as `MPG3`, 1 ch, 24 kHz, **77 packets** — exactly 97 − 20, so the cut is
+frame-aligned and nothing was resampled. The original `afinfo` reports "audio bytes: 19344" and the cut
+reports "audio bytes: 15648", which is `19389 − 45 − 3696`: the ID3 tag and 20 whole frames.
+
+### 8.5 Tests and guard
+
+- `a_resume_cuts_an_mp3_at_a_frame_boundary` — 40 synthetic 417-byte frames at 128 kbps/44.1 kHz; the cut
+  at 0.5 s is exactly `stream[19 * 417..]`, stays `.mp3`, keeps the frame the position falls inside, is
+  itself a well-formed stream (`mp3_duration_seconds` agrees), and refuses a position before the first
+  frame and one past the end.
+- `an_mp3_cut_measures_from_the_first_frame_past_the_id3_tag` — a 1 000-byte ID3v2 tag is skipped by the
+  walk and added back to the offset.
+- `the_cut_follows_the_bytes_not_the_extension_the_render_was_filed_under` — a WAV labelled `mp3` is cut
+  as PCM; an MPEG stream labelled `wav` is cut as MPEG audio.
+- `an_artifact_the_host_cannot_cut_is_refused_rather_than_guessed` — rewritten. Its old premise ("a
+  provider's MP3 has no PCM to locate") is exactly what this pass reverses; it now refuses a foreign
+  container, a compressed AIFF-C `ima4`, and an MPEG stream too short to hold one whole frame.
+- New guard `Iteration 53 the artifact slicer also cuts an MPEG audio stream at a frame boundary`, proved
+  non-vacuous by 19 mutation cases: **`non-vacuous 19/19`** (`cases.iteration-53-mp3-cut.json`).
+- The existing `Iteration 53 a resume plays the paused position …` guard gained the new end-to-end test
+  name, and the bundle guard gained ADR-0049 and `35.36`.
+
+### 8.6 Bar (third pass)
+
+| Command | Result |
+| --- | --- |
+| `bash -n scripts/source-audit.sh` | `SYNTAX OK` |
+| `bash ./scripts/source-audit.sh` | `PASS=722 FAIL=0` (721 before; +1 guard) |
+| guard probe, `cases.iteration-53-mp3-cut.json` (19 cases) | `non-vacuous 19/19` |
+| `cargo fmt --all` then `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | clean |
+| `cargo test --workspace --locked` | 570 passed / 0 failed (566 before; +4 tests) |
+| `cargo deny check` | not-run — not installed on this host; no crate was added |
+| GUI pause→play on the packaged build | not-run — this environment cannot drive the OS transport |
+
+`git status` after the probe shows only the four intended files: `read_aloud.rs`, `tts_host.rs`,
+`window.rs`, `source-audit.sh`.
+
+### 8.7 What the state machine needed, and what it did not
+
+The user asked whether the position memory or the completion advance had been broken. Neither had:
+`poll_playback` still advances on a clean exit and on nothing else, and a resumed player still reaches a
+clean exit when its *shorter* file ends — so the auto-advance to the next chunk is untouched, and the
+per-frame `Finished`-on-a-clean-exit rule from ADR-0046 §2 stands. `PausedChunk`,
+`WorkerState.resume_offset`, `PlayingChild.started_offset` and `SpeakEventKind::Started { offset }` all
+stand as ADR-0048 left them. The defect was never in the states; it was in what the cut would accept, and
+that is the one thing this pass changes.

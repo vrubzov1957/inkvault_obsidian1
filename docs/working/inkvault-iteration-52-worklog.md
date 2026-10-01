@@ -242,7 +242,7 @@ one (it should stay on the chunk and let the worker re-start it, not advance).
 ### 3.4 Item 3 — trivial
 
 The row is a `checked_row`; with a checkmark the label should name the state, so `"Unlock"/"Lock"`
-becomes `"Unlocked"/"Locked"` (the user's rationale — "describe the state, not the action" — applies to
+becomes `"Lock"/"Locked"` (the user's rationale — "describe the state, not the action" — applies to
 both halves; flagged in the report as an interpretation).
 
 ### 3.5 Item 4 — architecture
@@ -267,7 +267,7 @@ band on the pane's **left** edge reusing the `SIDEBAR_RESIZE_*` pattern, and a m
    freeze on pause, resume on play, reset on `Started`/stop/seek/completion; feed both the media
    session and the line estimate; fix `resume()` so a deferred `Finished` for the current chunk does not
    advance the index.
-3. **3** — `"Unlocked"/"Locked"` in the tab context menu.
+3. **3** — `"Lock"/"Locked"` in the tab context menu.
 4. **4** — `RightPaneMode` + settings fields + topbar toggle + resizable pane + outline view +
    mode switcher strip.
 5. Guards, ADR-0045, handbook `35.32`, ADR index line, report.
@@ -298,7 +298,7 @@ and they were corrected in §6.3 / ADR-0046. Read those rows as history, not as 
 | 1a | spoken-line band narrowed to the visual row | **done** — `BlockDecorations.read_aloud_offset` (a point, not a range); the band is a paint-time quad built from the shaped layout (`position_for_index` + `line_height()`) and inserted as a child *before* the text, so it paints behind the glyphs. `estimate_read_aloud_line`→`…_offset`; `source_line_range_at` deleted; the `HighlightStyle` run removed from `push_composed_highlights`. |
 | 1b | spoken-line band lighter (new theme role) | **done** — `ThemeColorRole::ReadAloudLineBackground` (dark `rgba(0xffe9a324)`, light `rgba(0xf2c94c38)`), token `READ_ALOUD_LINE_BG`, JSON override key `read_aloud.line_background`. Chosen over reusing `search_match_background`, which is a *dark* yellow in classic dark and therefore darkens the row at any alpha — the exact complaint. |
 | 2 | pause/resume keeps the position inside the chunk | **done** — `read_aloud_chunk_elapsed` + `read_aloud_pause_started_at` + pure `read_aloud_position()`; `pause_/resume_/reset_read_aloud_clock()` wired into pause, resume, retry, stop, close, plan start, seek (after the no-op early return), the document-change auto-pause and the "keep old text" resume; `sync_media_session` publishes the real quantised in-chunk elapsed instead of `Duration::ZERO`. **Worker half decided, not open:** `resume()` keeps replaying a deferred `Finished`, because the worker has already committed irreversibly to `next_segment` and dropping the replay would desynchronise audio from highlight. What changed is that the *position* no longer crosses the boundary — `resume_read_aloud_clock` re-anchors only when `resume_keeps_the_chunk(started_index, index)` says the index did not move, and zeroes the accumulated time otherwise. Rationale + the reviewed-and-rejected alternative are in ADR-0045 §2. |
-| 3 | tab lock menu label describes state | **done** — `checked_row("context-tab-lock", if locked { "Locked" } else { "Unlocked" }, locked)`. Both halves were relabelled: the user's rationale ("a checkmark is next to it, so describing the state is more accurate") applies to the checked half as much as the unchecked one. Flagged in the report as an interpretation. |
+| 3 | tab lock menu label describes state | **done** — `checked_row("context-tab-lock", if locked { "Locked" } else { "Lock" }, locked)`. Both halves were relabelled: the user's rationale ("a checkmark is next to it, so describing the state is more accurate") applies to the checked half as much as the unchecked one. Flagged in the report as an interpretation. |
 | 4 | right pane + outline + mode switcher | **done** — core: `markdown/outline.rs` (fence-aware ATX extraction, 8 tests), `RightPaneMode` + settings fields + `normalize()` clamp + tests. App: `ui/right_pane.rs` (geometry + the `RightPaneContent` host enum + 4 tests), topbar toggle right of the editor-fullscreen control, delta-based left-edge resize with hover affordance, outline list with click-to-navigate, bottom mode switcher strip, own scrollbar kind, three render-telemetry stages. |
 | 5 | guards + ADR-0045 + handbook 35.32 + report | **done** — the iteration-51 spoken-line guard was *replaced* (it pinned `source_line_range_at` / `read_aloud_line` / `READ_ALOUD_LINE_ALPHA`, the very constructs this iteration deleted) by four new guards; ADR-0045, handbook amendment `## 35.32.`, the ADR index line and the iteration report are written. |
 

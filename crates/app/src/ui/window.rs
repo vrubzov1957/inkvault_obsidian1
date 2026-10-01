@@ -6276,7 +6276,8 @@ impl WorkspaceWindow {
     /// start a fresh position; carrying a stale one across them is exactly the state leak this clock
     /// exists to avoid. A resume belongs on that list because the platform player cannot seek: the
     /// pause takes the player away, so the resumed chunk is a new playback of the same text, and the
-    /// `Started` that follows anchors the clock at zero.
+    /// `Started` that follows anchors the clock at the offset the worker actually restarted from —
+    /// which is the paused position, not zero, whenever the artifact could be cut.
     fn reset_read_aloud_clock(&mut self) {
         self.read_aloud_chunk_started_at = None;
         self.read_aloud_chunk_elapsed = Duration::ZERO;
@@ -7014,9 +7015,12 @@ impl WorkspaceWindow {
             }
             PlaybackStatus::Paused => {
                 if self.read_aloud.resume() {
-                    // The resume starts the chunk again from its beginning (the platform player
-                    // cannot seek, so the pause took the player away rather than freezing it), which
-                    // means the position goes back to zero. The `Started` that follows anchors it.
+                    // The platform player cannot seek, so the pause took the player away rather than
+                    // freezing it, and the resume rebuilds playback from the position the pause
+                    // recorded. Dropping the in-chunk estimate here is still right — the worker is
+                    // the authority on where the audio actually restarts, and the `Started` that
+                    // follows carries the offset it cut to (zero when the artifact could not be cut)
+                    // and anchors the clock there.
                     self.reset_read_aloud_clock();
                     self.read_aloud_worker.resume();
                 }
@@ -28604,7 +28608,7 @@ impl WorkspaceWindow {
                             // The row carries a checkmark, so the label names the *state* the tab is
                             // in rather than the action a click would take. "Unlock"/"Lock" read as
                             // commands next to a tick that already says which one is true.
-                            if locked { "Locked" } else { "Unlocked" },
+                            if locked { "Locked" } else { "Lock" },
                             locked,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {

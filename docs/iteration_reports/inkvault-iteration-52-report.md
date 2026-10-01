@@ -111,7 +111,7 @@ skipped entirely while paused.
 
 ### 3. The tab lock row names the state
 
-`checked_row("context-tab-lock", if locked { "Locked" } else { "Unlocked" }, locked)`. Both halves
+`checked_row("context-tab-lock", if locked { "Locked" } else { "Lock" }, locked)`. Both halves
 change, not just the one the report named: "Lock" next to a tick is the same contradiction as "Unlock"
 next to a tick, and changing one of the pair would make the pair read as "the checked one is the
 action". This is the rule ADR-0043 already set for the spelling rows.
@@ -415,7 +415,7 @@ Manual verification of the four items (needs a GUI):
    seconds is plenty), press play — the **same** chunk is spoken again from its start, and the highlight
    stays on that chunk instead of skipping ahead. Then let a chunk end normally: the band and the media
    scrubber reset at the new chunk.
-3. Right-click a tab: the row reads "Locked" / "Unlocked" and the tick agrees with it.
+3. Right-click a tab: the row reads "Locked" / "Lock" and the tick agrees with it.
 4. Press the panel button, which is now **to the left of** the editor-fullscreen control: the right pane
    appears with an outline of the note's headings, and fullscreen stays the rightmost control in the
    strip as the pane opens and closes. Click a heading — the editor jumps there and the caret lands on
