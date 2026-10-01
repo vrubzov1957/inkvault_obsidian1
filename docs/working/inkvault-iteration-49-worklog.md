@@ -1,5 +1,7 @@
 # Iteration 49 — working doc (research map + execution log)
 
+**Date:** 2026-09-30  
+
 > This is the **working document** for iteration 49. It exists so the task survives context
 > compression: it records where every reported problem lives, what the fix is, and how far it got.
 > It is not the frozen handbook and not an ADR. The iteration report is
@@ -340,5 +342,3 @@ Two probe lessons worth keeping: a mutation that only *extends* an identifier (`
 `open_link_at_probe`) is invisible to a substring guard, and a comment inserted before a function is
 outside a function-body slice. Both produced a false "vacuous" reading until the mutation was made
 to actually break the asserted property.
-
-

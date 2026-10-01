@@ -68,6 +68,15 @@ pub struct SpeechSegment {
     /// excluded blocks such as fenced code.
     pub source: Range<SourceOffset>,
     pub source_ranges: Vec<Range<SourceOffset>>,
+    /// One source byte for each character of `text`, in order.
+    ///
+    /// `text` is not a slice of the source: it drops the Markdown a synthesizer would read aloud as
+    /// symbols, collapses whitespace and appends a terminal full stop. A caller that wants to know
+    /// where in the document the voice has got to therefore cannot interpolate over `source` -- the
+    /// characters it would count there are never spoken, so the estimate runs ahead of the voice.
+    /// This is the projection the planner already built to produce `text`, kept so the mapping
+    /// stays exact instead of being re-derived (and re-derived differently) by the caller.
+    pub spoken_source: Vec<SourceOffset>,
     pub paragraph: usize,
     pub paragraph_end: usize,
     pub kind: SpeechSegmentKind,
@@ -91,6 +100,8 @@ struct ProjectedChar {
 #[derive(Clone, Debug)]
 struct SpeechUnit {
     text: String,
+    /// Per-character source projection for `text`; see [`SpeechSegment::spoken_source`].
+    spoken_source: Vec<SourceOffset>,
     source: Range<SourceOffset>,
     paragraph: usize,
     hard_break_before: bool,
@@ -502,19 +513,26 @@ fn is_spoken_droppable_tail(ch: char) -> bool {
 
 /// Length of `chars` after the trailing run of closing quotes/brackets and whitespace. Everything
 /// at or beyond the result is never pronounced.
-fn spoken_significant_end(chars: &[char]) -> usize {
+fn spoken_significant_end(chars: &[ProjectedChar]) -> usize {
     let mut end = chars.len();
-    while end > 0 && (is_spoken_closer(chars[end - 1]) || chars[end - 1].is_whitespace()) {
+    while end > 0 && (is_spoken_closer(chars[end - 1].ch) || chars[end - 1].ch.is_whitespace()) {
         end -= 1;
     }
     end
 }
 
-/// Give a spoken unit its sentence-final mark.
+/// Give a spoken unit its sentence-final mark, and project every character it keeps back to the
+/// source byte it came from.
 ///
-/// Every unit gets one, not only the last unit of a paragraph: a provider chunk boundary can fall
-/// between any two units, and a chunk that ends mid-clause is a chunk that ends without a pause.
-/// Returns an empty string when the unit has nothing significant left to say.
+/// The text and the projection are produced together because they are one decision: whichever
+/// characters survive the tail trim are exactly the ones with an entry in the map, and the appended
+/// full stop is the single character with no source of its own. Two functions would mean two copies
+/// of the trim rule, and the copy that drifts is always the one nobody looks at.
+///
+/// Every unit gets a sentence-final mark, not only the last unit of a paragraph: a provider chunk
+/// boundary can fall between any two units, and a chunk that ends mid-clause is a chunk that ends
+/// without a pause. Returns an empty text and an empty map when the unit has nothing significant
+/// left to say.
 ///
 /// This used to append a full stop only when the last character was alphanumeric, which left every
 /// paragraph ending in a dash, a comma, an ellipsis, a bullet or a closing quote with **no**
@@ -522,35 +540,46 @@ fn spoken_significant_end(chars: &[char]) -> usize {
 /// runs straight into the next one. That lookup also had a hole: it stepped over closing quotes
 /// without stepping over the whitespace in front of them, so `… quote »` stopped on the space and
 /// never terminated either.
-fn finalize_spoken_unit(text: String) -> String {
-    let trimmed = text.trim_end();
-    let chars = trimmed.chars().collect::<Vec<_>>();
-    let end = spoken_significant_end(&chars);
+fn finalize_spoken_unit(chars: &[ProjectedChar]) -> (String, Vec<SourceOffset>) {
+    let end = spoken_significant_end(chars);
     let Some(significant) = end.checked_sub(1).and_then(|index| chars.get(index)) else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
-    if is_spoken_sentence_final(*significant) {
-        return trimmed.to_owned();
-    }
-    let keep = if is_spoken_droppable_tail(*significant) {
-        end - 1
-    } else {
+    let sentence_final = is_spoken_sentence_final(significant.ch);
+    let keep = if sentence_final || !is_spoken_droppable_tail(significant.ch) {
         end
+    } else {
+        end - 1
     };
-    let mut output = chars[..keep].iter().collect::<String>();
-    let trimmed_len = output.trim_end().len();
-    output.truncate(trimmed_len);
-    output.push('.');
-    output
+    let mut kept = &chars[..keep];
+    while kept.last().is_some_and(|item| item.ch.is_whitespace()) {
+        kept = &kept[..kept.len() - 1];
+    }
+    let mut text = kept.iter().map(|item| item.ch).collect::<String>();
+    let mut spoken_source = kept
+        .iter()
+        .map(|item| SourceOffset(item.start))
+        .collect::<Vec<_>>();
+    if !sentence_final {
+        // The full stop is not in the source. Anchor it to the end of the last character actually
+        // spoken, so an estimate that lands on it resolves to the same row as the word before it
+        // rather than to whatever follows the unit.
+        let anchor = match kept.last() {
+            Some(last) => SourceOffset(last.end),
+            None => chars
+                .first()
+                .map_or(SourceOffset(0), |item| SourceOffset(item.start)),
+        };
+        text.push('.');
+        spoken_source.push(anchor);
+    }
+    (text, spoken_source)
 }
 
 /// Whether finalizing this slice would make it one character longer, which the provider cap has to
 /// account for before the slice is emitted.
 fn spoken_slice_would_grow(chars: &[ProjectedChar]) -> bool {
-    let mut end = chars.len();
-    while end > 0 && (is_spoken_closer(chars[end - 1].ch) || chars[end - 1].ch.is_whitespace()) {
-        end -= 1;
-    }
+    let end = spoken_significant_end(chars);
     match end.checked_sub(1).and_then(|index| chars.get(index)) {
         Some(last) => !is_spoken_sentence_final(last.ch) && !is_spoken_droppable_tail(last.ch),
         None => false,
@@ -599,17 +628,13 @@ fn push_unit_slices(
             slice_end -= 1;
         }
         if slice_start < slice_end {
-            let text = finalize_spoken_unit(
-                chars[slice_start..slice_end]
-                    .iter()
-                    .map(|item| item.ch)
-                    .collect::<String>(),
-            );
+            let (text, spoken_source) = finalize_spoken_unit(&chars[slice_start..slice_end]);
             // A slice that was nothing but Markdown decoration has nothing to say; skipping it
             // keeps the planner from emitting an empty segment.
             if !text.is_empty() {
                 output.push(SpeechUnit {
                     text,
+                    spoken_source,
                     source: SourceOffset(chars[slice_start].start)
                         ..SourceOffset(chars[slice_end - 1].end),
                     paragraph,
@@ -630,6 +655,7 @@ fn pack_speech_units(units: &[SpeechUnit], policy: SpeechChunkPolicy) -> Vec<Spe
     #[derive(Default)]
     struct PendingChunk {
         text: String,
+        spoken_source: Vec<SourceOffset>,
         source_ranges: Vec<Range<SourceOffset>>,
         paragraph: Option<usize>,
         paragraph_end: usize,
@@ -643,6 +669,7 @@ fn pack_speech_units(units: &[SpeechUnit], policy: SpeechChunkPolicy) -> Vec<Spe
         }
         let Some(first_source) = pending.source_ranges.first().cloned() else {
             pending.text.clear();
+            pending.spoken_source.clear();
             return;
         };
         let last_source = pending
@@ -653,6 +680,7 @@ fn pack_speech_units(units: &[SpeechUnit], policy: SpeechChunkPolicy) -> Vec<Spe
         let paragraph = pending.paragraph.unwrap_or(0);
         output.push(SpeechSegment {
             text: std::mem::take(&mut pending.text),
+            spoken_source: std::mem::take(&mut pending.spoken_source),
             source: first_source.start..last_source.end,
             source_ranges: std::mem::take(&mut pending.source_ranges),
             paragraph,
@@ -683,13 +711,23 @@ fn pack_speech_units(units: &[SpeechUnit], policy: SpeechChunkPolicy) -> Vec<Spe
 
     fn append_unit(pending: &mut PendingChunk, unit: &SpeechUnit) {
         if !pending.text.is_empty() {
-            if pending.paragraph_end == unit.paragraph {
-                pending.text.push(' ');
+            // The separator is spoken -- a synthesizer pauses on it -- so it takes a place in the
+            // projection as well, or the map would fall one entry short of the text for every unit
+            // boundary and the estimate would drift by the number of units in the chunk. It belongs
+            // to the gap between two units, and anchoring it to the start of the unit it introduces
+            // keeps the map non-decreasing.
+            let separator = if pending.paragraph_end == unit.paragraph {
+                " "
             } else {
-                pending.text.push_str("\n\n");
+                "\n\n"
+            };
+            pending.text.push_str(separator);
+            for _ in 0..separator.chars().count() {
+                pending.spoken_source.push(unit.source.start);
             }
         }
         pending.text.push_str(&unit.text);
+        pending.spoken_source.extend_from_slice(&unit.spoken_source);
         pending.source_ranges.push(unit.source.clone());
         pending.paragraph.get_or_insert(unit.paragraph);
         pending.paragraph_end = unit.paragraph;
@@ -941,6 +979,74 @@ mod tests {
         assert!(text.contains("Heading."));
         assert!(text.contains("bold label"));
         assert!(text.contains("escaped"));
+    }
+
+    /// The projection is what lets the in-chunk estimate count speech instead of source. Three
+    /// things have to hold at once for every chunk: one entry per spoken character, no entry ever
+    /// moving backwards, and every entry inside the envelope of the chunk it describes. The heading
+    /// case is the reason the projection exists — an estimate interpolating over the source span
+    /// starts at the `#`, which the synthesizer never says.
+    #[test]
+    fn spoken_projection_covers_the_spoken_text_with_source_bytes() {
+        let source = "---\ntitle: hidden\n---\n# Heading: intro\n\nA **bold** [label](https://example.com) word.\n";
+        let s = snap(source);
+        let p =
+            build_speech_plan_with_policy(&s, SourceOffset(0), None, SpeechChunkPolicy::default());
+        assert!(!p.segments.is_empty());
+        for segment in &p.segments {
+            assert_eq!(
+                segment.spoken_source.len(),
+                segment.text.chars().count(),
+                "one entry per spoken character: {:?}",
+                segment.text
+            );
+            assert!(
+                segment
+                    .spoken_source
+                    .windows(2)
+                    .all(|pair| pair[0] <= pair[1]),
+                "the projection must not move backwards: {:?}",
+                segment.spoken_source
+            );
+            assert!(
+                segment
+                    .spoken_source
+                    .iter()
+                    .all(|byte| segment.source.start <= *byte && *byte <= segment.source.end),
+                "every entry belongs to the chunk it describes: {:?} vs {:?}",
+                segment.spoken_source,
+                segment.source
+            );
+        }
+        let heading = p
+            .segments
+            .iter()
+            .find(|segment| segment.text.starts_with("Heading"))
+            .expect("the heading is spoken");
+        assert_eq!(
+            heading.spoken_source[0],
+            SourceOffset(source.find('H').expect("the heading has an H")),
+            "the first spoken character is the H, not the heading marker in front of it"
+        );
+        // The divergence that matters is *inside* a chunk: the estimate interpolates across the
+        // whole chunk, so every stripped character in front of the current word pulls it ahead. Here
+        // the two emphasis runs are two bytes each, and the spoken text starts them at index 2.
+        let paragraph = p
+            .segments
+            .iter()
+            .find(|segment| segment.text.contains("bold label"))
+            .expect("the emphasis paragraph is spoken");
+        let bold_in_text = paragraph.text.find("bold").expect("bold survives as text");
+        let bold_in_source = source.find("bold").expect("bold is in the source");
+        assert_eq!(
+            paragraph.spoken_source[bold_in_text],
+            SourceOffset(bold_in_source)
+        );
+        assert_ne!(
+            paragraph.source.start.0 + bold_in_text,
+            bold_in_source,
+            "the source span would have named the wrong byte"
+        );
     }
 
     #[test]

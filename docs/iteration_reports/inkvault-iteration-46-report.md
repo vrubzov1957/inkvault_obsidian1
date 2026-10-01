@@ -1,5 +1,6 @@
 # InkVault — Iteration 46 report
 
+**Date:** 2026-09-19  
 **Status: COMPLETE (native compile verified; GUI/TTS runtime traces still pending)**
 
 История: первая попытка (1.5 мин, ChatGPT) дала лишь частичный результат — cancellable retry path,

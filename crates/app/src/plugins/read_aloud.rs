@@ -92,7 +92,15 @@ pub enum SpeakEventKind {
     Cached,
     CacheEvicted,
     Cleared,
-    Started,
+    /// The chunk is now audible, starting `offset` seconds into its own audio.
+    ///
+    /// The offset is not always zero: a resume replays a chunk the pause interrupted, and the
+    /// platform player has no seek, so the worker hands it a file trimmed to the paused position.
+    /// The worker is therefore the authority on where the audio starts, and the UI seeds its
+    /// in-chunk clock from this number rather than assuming a fresh chunk.
+    Started {
+        offset: Duration,
+    },
     Finished(Result<(), String>),
 }
 
@@ -170,10 +178,33 @@ enum WorkerRequest {
     Stop,
 }
 
+/// The chunk a pause took off the player, and how far into it the audio had already got.
+///
+/// The offset is the only thing that survives a pause: the player itself is killed (it cannot be
+/// frozen in place without the audio device draining the samples it had already queued), so a resume
+/// has to rebuild playback from a number rather than from a suspended process.
+struct PausedChunk {
+    request: SpeakRequest,
+    offset: Duration,
+}
+
+/// A platform player we started and have **not** killed.
+///
+/// That "not killed" part is the whole of the completion rule. Pause takes the player away (see
+/// `pause_worker`), and `Stop`/`SkipTo` take it away too, so a child that is still here has never
+/// been signalled by us: if it exits with success it reached the end of its own input, and the chunk
+/// was spoken. No duration, no tolerance, no inference.
 struct PlayingChild {
     child: Child,
     request: SpeakRequest,
     started_at: Instant,
+    /// How far into the chunk this player's own input begins.
+    ///
+    /// Zero for a chunk played from its start, and the paused position for a player handed a file
+    /// the resume trimmed. Without it a second pause in the same chunk would measure its offset
+    /// from the trimmed player's start and quietly rewind the position by everything the earlier
+    /// pauses had already covered.
+    started_offset: Duration,
     deadline: Instant,
     /// Keeps the private prepared file alive until the platform player has finished.
     _prepared_audio: Option<tts_host::PreparedAudio>,
@@ -246,7 +277,16 @@ struct WorkerState {
     generation: Option<u64>,
     next_segment: Option<usize>,
     paused: bool,
-    pause_started: Option<Instant>,
+    /// The chunk a pause took off the player, kept so a resume can start it again at the position it
+    /// had reached. Pause *kills* the player rather than stopping it, so nothing survives on the
+    /// process side to continue.
+    paused_chunk: Option<PausedChunk>,
+    /// Where the next start of this segment should begin, as `(segment_index, offset)`.
+    ///
+    /// Set by `resume_worker` and consumed by the `start_prepared` that follows, which is the single
+    /// place a chunk becomes audible. It is keyed by segment so a seek landing between the pause and
+    /// the resume cannot apply a stale position to a different chunk.
+    resume_offset: Option<(usize, Duration)>,
     waiting: VecDeque<QueuedSynthesis>,
     synthesis: Vec<PendingSynthesis>,
     prepared: BTreeMap<usize, PreparedSpeech>,
@@ -568,7 +608,7 @@ impl ReadAloudState {
                     item.state = BufferItemState::Empty;
                 }
             }
-            SpeakEventKind::Started => {
+            SpeakEventKind::Started { .. } => {
                 item.state = BufferItemState::Playing;
                 item.retry = None;
             }
@@ -589,7 +629,7 @@ impl ReadAloudState {
             || event.document_id != plan.document_id
             || event.revision != plan.revision
             || event.segment_index != self.index
-            || !matches!(&event.kind, SpeakEventKind::Started)
+            || !matches!(&event.kind, SpeakEventKind::Started { .. })
         {
             return false;
         }
@@ -766,7 +806,7 @@ fn handle_worker_request(state: &mut WorkerState, request: WorkerRequest, tx: &S
             segment_index,
         } => skip_worker_to(state, generation, segment_index, tx),
         WorkerRequest::Pause => pause_worker(state),
-        WorkerRequest::Resume => resume_worker(state),
+        WorkerRequest::Resume => resume_worker(state, tx),
         WorkerRequest::Stop => reset_worker(state),
     }
 }
@@ -858,6 +898,10 @@ fn skip_worker_to(
     }
     state.next_segment = Some(segment_index);
     state.paused = false;
+    // A seek is an explicit "play this chunk", so any paused position is dropped: the target starts
+    // at its beginning even if the pause happened to be inside that same segment.
+    state.paused_chunk = None;
+    state.resume_offset = None;
     state.last_boundary = None;
     if render_telemetry::enabled() {
         eprintln!(
@@ -940,6 +984,11 @@ fn poll_playback(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
             }
             // Dropping `PlayingChild` releases its playback reference; the bounded session cache may keep the file alive.
             state.playing = None;
+            // A clean exit is a finished chunk, with nothing to qualify it: this child was never
+            // killed by us (pause, stop and skip all take it away), so reaching the end of its input
+            // is the only way it can exit successfully. Iteration 52 tried to infer "the pause
+            // drained it" from the measured duration instead; that guess fired on genuine
+            // completions and replayed the same chunk forever.
             if status.success() {
                 let next_index = request.segment_index.saturating_add(1);
                 let next_state = if state.prepared.contains_key(&next_index) {
@@ -1331,19 +1380,37 @@ fn start_prepared(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
         boundary.generation == request.generation
             && boundary.segment_index.saturating_add(1) == request.segment_index
     });
+    // A resume leaves its position here; anything else means the chunk starts at its beginning.
+    let resume_offset = match state.resume_offset {
+        Some((index, offset)) if index == expected => offset,
+        _ => Duration::ZERO,
+    };
+    state.resume_offset = None;
     let spawn_started = Instant::now();
     let playback = match prepared.payload {
         Err(error) => Err(error),
+        // The live `say`/`PowerShell` process plays from the text, so it has nothing to slice; a
+        // resume on that path is the restart it always was.
         Ok(PreparedPayload::System) => spawn_system_speech(&request)
-            .map(|child| (child, None, "live-system-process"))
+            .map(|child| (child, None, Duration::ZERO, "live-system-process"))
             .map_err(|error| error.to_string()),
-        Ok(PreparedPayload::Audio(audio)) => tts_host::spawn_prepared_audio(&audio)
-            .map(|child| (child, Some(audio), "prepared-audio"))
-            .map_err(|error| error.to_string()),
+        Ok(PreparedPayload::Audio(audio)) => {
+            // The player cannot seek, so a resume plays a file trimmed to the paused offset.
+            // `trimmed_from` answers `None` for a payload it cannot cut exactly (a compressed
+            // provider render), and the chunk then replays from its beginning — and reports a zero
+            // offset, so the clock and the band follow the audio rather than the intent.
+            let (audio, started_offset) = match audio.trimmed_from(resume_offset) {
+                Some(trimmed) => (trimmed, resume_offset),
+                None => (audio, Duration::ZERO),
+            };
+            tts_host::spawn_prepared_audio(&audio)
+                .map(|child| (child, Some(audio), started_offset, "prepared-audio"))
+                .map_err(|error| error.to_string())
+        }
     };
     let spawn_elapsed = spawn_started.elapsed();
     match playback {
-        Ok((child, prepared_audio, playback_mode)) => {
+        Ok((child, prepared_audio, started_offset, playback_mode)) => {
             if render_telemetry::enabled() {
                 let boundary_ms =
                     boundary.map(|boundary| boundary.observed_at.elapsed().as_secs_f64() * 1_000.0);
@@ -1361,16 +1428,28 @@ fn start_prepared(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
                 );
             }
             state.last_boundary = None;
-            send_event(tx, &request, SpeakEventKind::Started);
+            send_event(
+                tx,
+                &request,
+                SpeakEventKind::Started {
+                    offset: started_offset,
+                },
+            );
+            // The deadline bounds a *resumed* player by the audio that is left, not by the whole
+            // chunk: a chunk resumed near its end must not be allowed to sit for the full duration
+            // again before the pipeline decides the player is stuck.
+            let remaining_seconds =
+                audio_seconds.map(|seconds| (seconds - started_offset.as_secs_f64()).max(0.0));
             state.playing = Some(PlayingChild {
                 child,
                 request,
                 started_at: Instant::now(),
+                started_offset,
                 // WAV/PCM gives us an exact duration. Compressed providers (notably Edge MP3)
                 // may not, but they still need a liveness boundary: one stuck platform player
                 // must not pin the whole sequential playback pipeline for 20–30 minutes.
                 deadline: Instant::now()
-                    + Duration::from_secs_f64(audio_seconds.map_or(300.0, |seconds| {
+                    + Duration::from_secs_f64(remaining_seconds.map_or(300.0, |seconds| {
                         (seconds * 2.0 + 30.0).clamp(120.0, 7_200.0)
                     })),
                 _prepared_audio: prepared_audio,
@@ -1385,38 +1464,64 @@ fn start_prepared(state: &mut WorkerState, tx: &Sender<SpeakEvent>) -> bool {
     true
 }
 
+/// Stop the audio **now**, by taking the player away.
+///
+/// This used to send `SIGSTOP`, which freezes the process and not the audio device: the samples
+/// afplay had already handed to CoreAudio kept playing, so the voice ran on while the app-side clock
+/// froze — the highlight drifted behind the voice by however much of the device queue drained, and a
+/// pause long enough to drain that queue left a player that exited with success, indistinguishable
+/// from a finished chunk. Both of those are consequences of the same wrong idea (that a stopped
+/// process is a stopped sound), so both go away with it.
+///
+/// Killing has one cost, and it is the platform's: `afplay` cannot seek. The chunk is therefore kept
+/// here together with **how far into it the audio had got**, measured from the player's own start
+/// instant — the same instant the UI anchored its in-chunk clock to — so the resume can rebuild
+/// playback at that position instead of at the beginning.
+///
+/// The position is the player's own start offset **plus** the time it has been running, because a
+/// player the previous resume trimmed already begins partway into the chunk. Measuring only the
+/// elapsed time would rewind the chunk by everything the earlier pauses covered, so a user who
+/// pauses twice would hear the same passage three times.
 fn pause_worker(state: &mut WorkerState) {
     state.paused = true;
-    state.pause_started.get_or_insert_with(Instant::now);
-    if let Some(active) = state.playing.as_ref() {
+    if let Some(mut active) = state.playing.take() {
+        let offset = active.started_offset + active.started_at.elapsed();
+        let _ = active.child.kill();
+        let _ = active.child.wait();
         #[cfg(target_os = "windows")]
         if active._prepared_audio.is_some() {
-            let _ = tts_host::pause_prepared_audio(&active.child);
-        } else {
-            signal(&active.child, "-STOP");
+            tts_host::cleanup_prepared_audio_control(&active.child);
         }
-        #[cfg(not(target_os = "windows"))]
-        signal(&active.child, "-STOP");
+        // `_prepared_audio`'s RAII drops the private file here; the bounded session cache owns the
+        // reusable copy that the restart below slices.
+        state.paused_chunk = Some(PausedChunk {
+            request: active.request,
+            offset,
+        });
     }
 }
 
-fn resume_worker(state: &mut WorkerState) {
+/// Start the paused chunk again, from the position the pause interrupted it at.
+///
+/// The re-queued request goes through the ordinary admission path, so a cached render is reused
+/// without re-synthesising and a miss falls back to synthesis; `resume_offset` rides alongside and
+/// is consumed by `start_prepared`, which is where the offset can actually be applied. The `Started`
+/// that follows carries the same offset, so the app-side clock seeds the resumed position rather
+/// than zero and the band stays where the voice is.
+fn resume_worker(state: &mut WorkerState, tx: &Sender<SpeakEvent>) {
     state.paused = false;
-    if let Some(paused_at) = state.pause_started.take()
-        && let Some(active) = state.playing.as_mut()
-    {
-        active.deadline += paused_at.elapsed();
-    }
-    if let Some(active) = state.playing.as_ref() {
-        #[cfg(target_os = "windows")]
-        if active._prepared_audio.is_some() {
-            let _ = tts_host::resume_prepared_audio(&active.child);
-        } else {
-            signal(&active.child, "-CONT");
-        }
-        #[cfg(not(target_os = "windows"))]
-        signal(&active.child, "-CONT");
-    }
+    let Some(paused) = state.paused_chunk.take() else {
+        return;
+    };
+    let segment_index = paused.request.segment_index;
+    let offset = paused.offset;
+    state.next_segment = Some(segment_index);
+    state.last_boundary = None;
+    handle_worker_request(state, WorkerRequest::Queue(Box::new(paused.request)), tx);
+    // Recorded *after* the admission path, not before it: a request whose generation differs from
+    // the worker's own makes that path reset the worker, and a position recorded first would be
+    // discarded along with the rest of the stale state.
+    state.resume_offset = Some((segment_index, offset));
 }
 
 fn send_finished(tx: &Sender<SpeakEvent>, request: &SpeakRequest, outcome: Result<(), String>) {
@@ -1460,7 +1565,8 @@ fn reset_worker(state: &mut WorkerState) {
     state.generation = None;
     state.next_segment = None;
     state.paused = false;
-    state.pause_started = None;
+    state.paused_chunk = None;
+    state.resume_offset = None;
     state.waiting.clear();
     for pending in state.synthesis.drain(..) {
         pending.cancellation.cancel();
@@ -1505,20 +1611,6 @@ fn spawn_system_speech(request: &SpeakRequest) -> Result<Child, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("system speech backend unavailable: {error}"))
-}
-
-fn signal(child: &Child, signal: &str) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("/bin/kill")
-            .arg(signal)
-            .arg(child.id().to_string())
-            .status();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (child, signal);
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1872,6 +1964,7 @@ mod tests {
                     text: "a".into(),
                     source: SourceOffset(0)..SourceOffset(1),
                     source_ranges: vec![SourceOffset(0)..SourceOffset(1)],
+                    spoken_source: vec![SourceOffset(0)],
                     paragraph: 0,
                     paragraph_end: 0,
                     kind: SpeechSegmentKind::Sentence,
@@ -1880,6 +1973,7 @@ mod tests {
                     text: "b".into(),
                     source: SourceOffset(2)..SourceOffset(3),
                     source_ranges: vec![SourceOffset(2)..SourceOffset(3)],
+                    spoken_source: vec![SourceOffset(2)],
                     paragraph: 1,
                     paragraph_end: 1,
                     kind: SpeechSegmentKind::Sentence,
@@ -2041,7 +2135,9 @@ mod tests {
             document_id: DocumentId(1),
             revision: Revision(2),
             segment_index: 0,
-            kind: SpeakEventKind::Started,
+            kind: SpeakEventKind::Started {
+                offset: Duration::ZERO,
+            },
         }));
         assert!(state.pause());
 
@@ -2127,7 +2223,9 @@ mod tests {
             document_id: DocumentId(1),
             revision: Revision(2),
             segment_index: 0,
-            kind: SpeakEventKind::Started,
+            kind: SpeakEventKind::Started {
+                offset: Duration::ZERO,
+            },
         }));
         assert!(!state.should_prefetch_third());
         assert!(state.observe_worker_event(&ready(1, 1.0, 2.0)));
@@ -2203,6 +2301,128 @@ mod tests {
         }));
     }
 
+    /// A real child process to stand in for the platform player.
+    ///
+    /// `pause_worker` is defined by what it does to a process, so a test that hand-writes
+    /// `state.playing` instead of holding a live child would assert the shape of the state rather
+    /// than the behaviour the pause is named for — and would not notice a pause that stopped
+    /// remembering the process it took away.
+    fn idle_child() -> Child {
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "ping -n 30 127.0.0.1 > NUL"]);
+            command
+        };
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a stand-in player")
+    }
+
+    fn playing_child(
+        generation: u64,
+        segment_index: usize,
+        started_offset: Duration,
+    ) -> PlayingChild {
+        PlayingChild {
+            child: idle_child(),
+            request: request(generation, segment_index),
+            started_at: Instant::now(),
+            started_offset,
+            deadline: Instant::now() + Duration::from_secs(300),
+            _prepared_audio: None,
+        }
+    }
+
+    /// The auto-advance defect, on its structural part. A clean exit is a finished chunk *because*
+    /// the only player the worker holds is one it has never killed — so pause takes the player away
+    /// and remembers its chunk, and a resume queues that chunk again. Nothing infers anything from a
+    /// duration, which is what the previous iteration got wrong: its guess fired on genuine
+    /// completions and replayed the same chunk forever.
+    #[test]
+    fn a_pause_takes_the_chunk_and_a_resume_queues_it_again() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut state = WorkerState {
+            generation: Some(1),
+            next_segment: Some(4),
+            ..WorkerState::default()
+        };
+
+        // A pause with no player has nothing to restart: the chunk had already finished and been
+        // handed on, so a resume must not resurrect it.
+        pause_worker(&mut state);
+        assert!(state.paused);
+        assert!(state.paused_chunk.is_none());
+
+        // A pause that took a player remembers exactly that chunk, and the resume queues it again.
+        state.paused = false;
+        state.playing = Some(playing_child(1, 4, Duration::ZERO));
+        pause_worker(&mut state);
+        assert!(state.playing.is_none(), "the player must be taken away");
+        let paused = state
+            .paused_chunk
+            .as_ref()
+            .expect("a pause remembers the chunk");
+        assert_eq!(paused.request.segment_index, 4);
+        state.next_segment = None;
+        resume_worker(&mut state, &tx);
+        assert!(!state.paused);
+        assert!(state.paused_chunk.is_none());
+        assert_eq!(state.next_segment, Some(4));
+        assert_eq!(state.waiting.len(), 1, "the paused chunk is queued again");
+        assert_eq!(state.waiting[0].request.segment_index, 4);
+        assert!(
+            rx.try_iter()
+                .all(|event| !matches!(event.kind, SpeakEventKind::Finished(_))),
+            "a restart must not publish a completion"
+        );
+    }
+
+    /// The position a pause records is the position *in the chunk*, not the running time of the
+    /// player that happened to be holding it.
+    ///
+    /// A resume hands the platform player a file trimmed to the paused offset, so the next pause is
+    /// looking at a player that already begins partway in. Measuring only `started_at.elapsed()`
+    /// would drop that part, and every pause in a chunk would rewind the position by the offset the
+    /// previous resume had trimmed to — three pauses would replay the passage three times.
+    #[test]
+    fn a_second_pause_keeps_the_position_the_first_resume_trimmed_to() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut state = WorkerState::default();
+        let mut active = playing_child(1, 4, Duration::from_secs_f64(2.5));
+        active.started_at = Instant::now() - Duration::from_secs(1);
+        state.playing = Some(active);
+
+        pause_worker(&mut state);
+
+        let paused = state
+            .paused_chunk
+            .as_ref()
+            .expect("a pause remembers the chunk");
+        assert!(
+            paused.offset >= Duration::from_secs_f64(3.5),
+            "the trimmed position must survive: {:?}",
+            paused.offset
+        );
+        // The resume carries that position to `start_prepared`, keyed by the segment it belongs to
+        // so a seek landing in between cannot apply it to a different chunk.
+        resume_worker(&mut state, &tx);
+        let (index, offset) = state
+            .resume_offset
+            .expect("the resume publishes its position");
+        assert_eq!(index, 4);
+        assert!(offset >= Duration::from_secs_f64(3.5));
+    }
+
     #[test]
     fn highlight_becomes_audible_only_after_worker_started_event() {
         let mut state = ReadAloudState::default();
@@ -2213,7 +2433,9 @@ mod tests {
             document_id: DocumentId(1),
             revision: Revision(2),
             segment_index: 0,
-            kind: SpeakEventKind::Started,
+            kind: SpeakEventKind::Started {
+                offset: Duration::ZERO,
+            },
         }));
         assert!(state.is_audible());
         assert_eq!(state.status, PlaybackStatus::Playing);

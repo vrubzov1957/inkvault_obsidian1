@@ -12,6 +12,10 @@ pub const EDIT: &str = "icons/edit.svg";
 pub const FOLDER_PLUS: &str = "icons/folder-plus.svg";
 pub const SORT: &str = "icons/sort.svg";
 pub const PANEL_LEFT: &str = "icons/panel-left.svg";
+/// Mirror of [`PANEL_LEFT`], for the right-hand pane's toggle.
+pub const PANEL_RIGHT: &str = "icons/panel-right.svg";
+/// The right pane's outline mode: one full-width row over indented children.
+pub const OUTLINE: &str = "icons/outline.svg";
 pub const CLOSE: &str = "icons/x.svg";
 pub const ARROW_LEFT: &str = "icons/arrow-left.svg";
 pub const ARROW_RIGHT: &str = "icons/arrow-right.svg";
@@ -65,6 +69,8 @@ pub const ALL: &[&str] = &[
     FOLDER_PLUS,
     SORT,
     PANEL_LEFT,
+    PANEL_RIGHT,
+    OUTLINE,
     CLOSE,
     ARROW_LEFT,
     ARROW_RIGHT,

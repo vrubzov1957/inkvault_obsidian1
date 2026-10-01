@@ -13,6 +13,11 @@ pub const SPOTLIGHT_FRECENCY_LIMIT: usize = 200;
 pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 280.0;
+/// The right pane is narrower than the left sidebar by default: it holds navigation chrome, not the
+/// vault tree.
+pub const RIGHT_PANE_MIN_WIDTH: f32 = 160.0;
+pub const RIGHT_PANE_MAX_WIDTH: f32 = 480.0;
+pub const RIGHT_PANE_DEFAULT_WIDTH: f32 = 240.0;
 pub const UI_ZOOM_MIN: f32 = 0.75;
 pub const UI_ZOOM_MAX: f32 = 1.50;
 pub const MINIMAP_DEFAULT_WIDTH: f32 = 48.0;
@@ -77,6 +82,37 @@ pub enum MinimapMode {
     Off,
     Auto,
     Always,
+}
+
+/// What the right-hand pane is showing.
+///
+/// One variant today. It exists as an enum rather than a bool because the pane is a host for
+/// several possible contents — an outline now, a chat panel or a plugin-contributed surface later —
+/// and every one of those is a mode of the same pane, sharing its width, its toggle and its
+/// position in the window. Adding one must not mean a second pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightPaneMode {
+    /// Headings of the active note, each one a navigation target.
+    #[default]
+    Outline,
+}
+
+impl RightPaneMode {
+    /// Every mode the pane can show, in the order the switcher presents them.
+    pub const ALL: &'static [Self] = &[Self::Outline];
+
+    /// Human-readable name for the switcher's tooltip.
+    ///
+    /// The *persisted* identifier is the serde name (`"outline"`, from `rename_all = "snake_case"`),
+    /// which is what a settings file and a future plugin manifest would name. This is the label the
+    /// user reads, so the two are deliberately separate: renaming one must not migrate the other.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Outline => "Outline",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +342,11 @@ pub struct AppSettings {
     pub show_markdown_source: bool,
     /// Show the navigation-flow tab strip below the workspace command bar.
     pub show_tabs: bool,
+    /// Show the right-hand pane. Its width is independent of the left sidebar's.
+    pub right_pane_visible: bool,
+    pub right_pane_width: f32,
+    /// Which content the right pane shows. See [`RightPaneMode`].
+    pub right_pane_mode: RightPaneMode,
     pub minimap_width: f32,
     pub minimap_max_columns: usize,
     /// Last settings category visited in either settings surface.
@@ -342,6 +383,9 @@ impl Default for AppSettings {
             limit_editor_width: true,
             show_markdown_source: true,
             show_tabs: false,
+            right_pane_visible: false,
+            right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
+            right_pane_mode: RightPaneMode::Outline,
             minimap_width: MINIMAP_DEFAULT_WIDTH,
             minimap_max_columns: 96,
             last_settings_section: SettingsSectionPreference::General,
@@ -394,6 +438,9 @@ impl AppSettings {
         self.sidebar_width = self
             .sidebar_width
             .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        self.right_pane_width = self
+            .right_pane_width
+            .clamp(RIGHT_PANE_MIN_WIDTH, RIGHT_PANE_MAX_WIDTH);
         self.font_size = self.font_size.clamp(12.0, 28.0);
         self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
         self.tree_font_size = self.tree_font_size.clamp(10.0, 22.0);
@@ -1153,6 +1200,65 @@ mod tests {
         assert_eq!(
             settings.read_aloud.chunk_target_chars,
             crate::speech::CHUNK_TARGET_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn right_pane_defaults_hidden_with_its_own_width_and_clamps_independently() {
+        let mut settings = AppSettings::default();
+        // The pane is opt-in: an install that never opened it must not grow a new column.
+        assert!(!settings.right_pane_visible);
+        assert_eq!(settings.right_pane_width, RIGHT_PANE_DEFAULT_WIDTH);
+        assert_eq!(settings.right_pane_mode, RightPaneMode::Outline);
+
+        settings.right_pane_width = 1.0;
+        settings.normalize();
+        assert_eq!(settings.right_pane_width, RIGHT_PANE_MIN_WIDTH);
+        settings.right_pane_width = 100_000.0;
+        settings.normalize();
+        assert_eq!(settings.right_pane_width, RIGHT_PANE_MAX_WIDTH);
+
+        // The two panes own their widths separately: normalising one must not touch the other.
+        settings.sidebar_width = SIDEBAR_MAX_WIDTH;
+        settings.right_pane_width = RIGHT_PANE_MIN_WIDTH;
+        settings.normalize();
+        assert_eq!(settings.sidebar_width, SIDEBAR_MAX_WIDTH);
+        assert_eq!(settings.right_pane_width, RIGHT_PANE_MIN_WIDTH);
+    }
+
+    #[test]
+    fn right_pane_settings_round_trip_and_an_absent_field_falls_back_to_the_default() {
+        let settings = AppSettings {
+            right_pane_visible: true,
+            right_pane_width: 333.0,
+            right_pane_mode: RightPaneMode::Outline,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("serialize");
+        let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize");
+        assert!(parsed.right_pane_visible);
+        assert_eq!(parsed.right_pane_width, 333.0);
+
+        // A settings file written before the pane existed has no key at all; the container-level
+        // `#[serde(default)]` is what keeps that load working instead of failing closed.
+        let legacy = format!(r#"{{"schema":{APP_SETTINGS_SCHEMA},"theme":"dark"}}"#);
+        let parsed: AppSettings = serde_json::from_str(&legacy).expect("legacy deserialize");
+        assert!(!parsed.right_pane_visible);
+        assert_eq!(parsed.right_pane_width, RIGHT_PANE_DEFAULT_WIDTH);
+        assert_eq!(parsed.right_pane_mode, RightPaneMode::Outline);
+    }
+
+    #[test]
+    fn every_right_pane_mode_has_a_label_and_a_stable_wire_name() {
+        for mode in RightPaneMode::ALL {
+            assert!(!mode.label().is_empty());
+        }
+        assert!(RightPaneMode::ALL.contains(&RightPaneMode::default()));
+        // The persisted name is the contract with an existing settings file: a mode that is renamed
+        // in the UI must keep the name it was written under.
+        assert_eq!(
+            serde_json::to_string(&RightPaneMode::Outline).expect("serialize"),
+            "\"outline\""
         );
     }
 

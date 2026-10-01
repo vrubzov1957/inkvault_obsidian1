@@ -60,6 +60,7 @@ use crate::{
         },
         icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
+        right_pane::{self, RightPaneContent},
         search_panel::{
             SEARCH_INPUT_HEIGHT, SEARCH_RESULT_HEIGHT, result_file_name, search_preview_excerpt,
             single_line_snippet, snippet_highlights,
@@ -67,8 +68,8 @@ use crate::{
         shell::{
             ACCENT, BG_CODE, BG_EDITOR, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR,
             BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER, CODE, EDITOR_SELECTION_BG,
-            ERROR, ICON, ICON_MUTED, LINK, SCROLLBAR_THUMB, SEARCH_MATCH_BG, SUCCESS, TEXT,
-            TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY, WARNING,
+            ERROR, ICON, ICON_MUTED, LINK, READ_ALOUD_LINE_BG, SCROLLBAR_THUMB, SEARCH_MATCH_BG,
+            SUCCESS, TEXT, TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -103,6 +104,7 @@ use inkvault_core::{
         prepare_external_workspace, remove_external_entry_if_safe, save_external_session,
     },
     links::{LinkResolution, external_link_at, internal_link_at, resolve_wikilink},
+    markdown::{OutlineHeading, active_outline_index, source_line_index_at},
     quick_open::{PathItem, PathItemKind},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
@@ -112,7 +114,7 @@ use inkvault_core::{
         AppSettings, DEFAULT_CODE_FONT_FAMILY, DEFAULT_EDITOR_FONT_FAMILY,
         DEFAULT_EDITOR_FONT_SIZE, DEFAULT_TREE_FONT_FAMILY, DEFAULT_TREE_FONT_SIZE,
         DEFAULT_UI_FONT_FAMILY, DEFAULT_UI_FONT_SIZE, MINIMAP_WIDTH_MAX, MINIMAP_WIDTH_MIN,
-        MINIMAP_WIDTH_STEP, MinimapMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
+        MINIMAP_WIDTH_STEP, MinimapMode, RightPaneMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
         SIDEBAR_MIN_WIDTH, SettingsSectionPreference, ThemeModePreference, ThemeSelection,
         TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, next_read_aloud_style,
         read_aloud_style_label, save_settings, save_vault_session,
@@ -4096,6 +4098,9 @@ enum ScrollbarKind {
     Tree,
     Editor,
     GitHistory,
+    /// The right pane's outline list. A separate kind rather than a reuse of `Tree` because the two
+    /// lists have different row heights and different `ListState`s.
+    RightPane,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4217,6 +4222,18 @@ struct EditorShapedLineLayout {
     line_height: Pixels,
 }
 
+/// The index of the **visual row** that `byte` starts, from the byte each wrap boundary opens.
+///
+/// A boundary byte opens the row *below* it: gpui paints the glyph that sits exactly on a boundary
+/// at the start of the next row (`WrappedLine::paint` resets the glyph origin to `origin.x` and
+/// advances y when it reaches the boundary). Its own `TextLayout::position_for_index` resolves that
+/// same byte to the row *above* instead, which is the disagreement `caret_position_for_index`
+/// already documents — so the count is "at or before", and everything that has to agree with the
+/// paint asks this rather than re-deriving it.
+fn wrapped_row_index(boundaries: impl Iterator<Item = usize>, byte: usize) -> usize {
+    boundaries.filter(|&boundary| boundary <= byte).count()
+}
+
 #[derive(Clone)]
 enum EditorTextLayout {
     Rich(TextLayout),
@@ -4261,6 +4278,29 @@ impl EditorTextLayout {
         }
     }
 
+    /// Whether `index` sits exactly on a soft-wrap boundary — that is, whether it is the first byte
+    /// of a continuation row rather than the last byte of the row above it.
+    ///
+    /// GPUI's own `position_for_index` resolves equality to the **upstream** row, while the glyph
+    /// itself is painted at the start of the row **below** (`WrappedLine::paint` resets the glyph
+    /// origin to `origin.x` and advances y when it reaches the boundary). Everything in the editor
+    /// that has to agree with the paint therefore asks this first.
+    fn starts_a_wrapped_row(&self, index: usize) -> bool {
+        let Self::Rich(layout) = self else {
+            return false;
+        };
+        layout.line_layout_for_index(index).is_some_and(|wrapped| {
+            wrapped.wrap_boundaries.iter().any(|boundary| {
+                wrapped
+                    .unwrapped_layout
+                    .runs
+                    .get(boundary.run_ix)
+                    .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+                    .is_some_and(|glyph| glyph.index == index)
+            })
+        })
+    }
+
     /// Caret affinity differs from selection geometry at an exact soft-wrap boundary: GPUI's
     /// `position_for_index` resolves equality to the upstream visual line, while editors normally
     /// show a collapsed active caret at the downstream start of the continuation line.
@@ -4269,22 +4309,67 @@ impl EditorTextLayout {
         let Self::Rich(layout) = self else {
             return Some(position);
         };
-        let wrapped = layout.line_layout_for_index(index)?;
-        let is_soft_wrap_boundary = wrapped.wrap_boundaries.iter().any(|boundary| {
-            wrapped
-                .unwrapped_layout
-                .runs
-                .get(boundary.run_ix)
-                .and_then(|run| run.glyphs.get(boundary.glyph_ix))
-                .is_some_and(|glyph| glyph.index == index)
-        });
-        if !is_soft_wrap_boundary {
+        if !self.starts_a_wrapped_row(index) {
             return Some(position);
         }
         Some(Point::new(
             layout.bounds().origin.x,
             position.y + layout.line_height(),
         ))
+    }
+
+    /// The **visual row** that `index` starts on, as `(top, width)` in window coordinates: where
+    /// the row's band begins vertically, and how wide its text is.
+    ///
+    /// `bounds()` answers neither question. The row is rendered `w_full()`, so the layout's width is
+    /// the *container* and a short line would band the whole column; and the layout's top is the
+    /// block's, not the row's. A `VisualBlock` is one source line, so the rows inside it exist only
+    /// in the shaped line's wrap boundaries — this walks them to find the row's first and last byte
+    /// and asks the unwrapped layout for the x of each.
+    ///
+    /// The returned x is deliberately **not** part of this: every wrapped row is painted from the
+    /// layout's left edge (`WrappedLine::paint` resets the glyph origin to `origin.x` at a boundary),
+    /// so the row's x is `bounds.left()` and its width is the difference of the two glyph x values.
+    /// Returning the absolute x of the row's first byte instead put the band at the *wrap point* of
+    /// the unwrapped line — the right-hand half of a short continuation row, over the empty space
+    /// past its text.
+    ///
+    /// The row is identified by **counting the wrap boundaries at or before `index`**, not by
+    /// dividing a y coordinate: `TextLayout::position_for_index` returns an *absolute* point seeded
+    /// from `bounds.origin`, so `y / line_height` is not a row index for any block that is not at the
+    /// top of the viewport. `at or before` is also the boundary convention the paint uses — the
+    /// character on a boundary opens the row below — which is why the top comes from
+    /// `caret_position_for_index` rather than from `position_for_index`.
+    ///
+    /// The last byte of the line resolves to `LineLayout::width`, which is the line's *natural* text
+    /// width (`WrappedLineLayout::width` is `wrap_width.min(unwrapped.width)`), so the final row of a
+    /// wrapped paragraph comes out at its own text width rather than the container's.
+    fn spoken_row_extent(&self, index: usize) -> Option<(Pixels, Pixels)> {
+        let Self::Rich(layout) = self else {
+            return None;
+        };
+        let wrapped = layout.line_layout_for_index(index)?;
+        let line = &wrapped.unwrapped_layout;
+        let boundary_byte = |boundary_ix: usize| -> Option<usize> {
+            let boundary = wrapped.wrap_boundaries().get(boundary_ix)?;
+            line.runs
+                .get(boundary.run_ix)
+                .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+                .map(|glyph| glyph.index)
+        };
+        let row_ix = wrapped_row_index(
+            (0..wrapped.wrap_boundaries().len()).filter_map(boundary_byte),
+            index,
+        );
+        let start_byte = if row_ix == 0 {
+            0
+        } else {
+            boundary_byte(row_ix - 1)?
+        };
+        let end_byte = boundary_byte(row_ix).unwrap_or(line.len);
+        let width = (line.x_for_index(end_byte) - line.x_for_index(start_byte)).max(px(0.0));
+        let top = self.caret_position_for_index(index)?.y;
+        Some((top, width))
     }
 
     fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
@@ -5026,12 +5111,27 @@ pub struct WorkspaceWindow {
     read_aloud_follow_caret: Option<SourceOffset>,
     /// When the currently audible chunk started, and which chunk it was. Together with the chunk's
     /// measured audio duration these are the only inputs to the "line being spoken" estimate.
+    ///
+    /// `read_aloud_chunk_started_at` is the *running* anchor only: it is cleared while paused and
+    /// re-anchored on resume, and whatever it accumulated before the pause is folded into
+    /// `read_aloud_chunk_elapsed`. A bare `Instant::elapsed` would keep counting while the audio was
+    /// suspended, so a paused chunk would report a position ahead of the audio and drag both the
+    /// spoken-line band and the media-session scrubber with it.
     read_aloud_chunk_started_at: Option<Instant>,
     read_aloud_started_index: Option<usize>,
-    /// Cached estimate of the source line Read Aloud is speaking right now, with the document and
-    /// revision it was derived from. Refreshed by the event pump and only replaced when the *line*
+    /// Audible time already accumulated inside the current chunk, i.e. the position the audio will
+    /// resume from. Reset on every chunk transition, stop and seek.
+    read_aloud_chunk_elapsed: Duration,
+    /// `Some` exactly while the session is paused, so the running anchor is known to be stopped.
+    read_aloud_pause_started_at: Option<Instant>,
+    /// Cached estimate of the source offset Read Aloud is speaking right now, with the document and
+    /// revision it was derived from. Refreshed by the event pump and only replaced when the *offset*
     /// changes, so the heuristic costs one comparison per pump rather than a repaint per frame.
-    read_aloud_line: Option<(DocumentId, Revision, Range<SourceOffset>)>,
+    ///
+    /// A point, not a line range: the band is one *visual row*, and a source line that soft-wraps
+    /// into several rows cannot name that row. The renderer resolves the offset against the shaped
+    /// layout, which is the only place the wrap points exist.
+    read_aloud_offset: Option<(DocumentId, Revision, SourceOffset)>,
     /// Detailed provider/chunk/buffer settings shown in the ordinary left sidebar.
     read_aloud_settings_open: bool,
     sidebar_panel_mode: SidebarPanelMode,
@@ -5174,6 +5274,26 @@ pub struct WorkspaceWindow {
     /// `sidebar_resize_active` because the resize cursor must appear on *hover* as well as during
     /// the drag, and because the editor surface has to stop claiming the text cursor while it does.
     sidebar_resize_hovered: bool,
+    /// True while the right pane's resize band owns the pointer gesture.
+    right_pane_resize_active: bool,
+    /// See `sidebar_resize_hovered`: the resize cursor must appear on hover as well as mid-drag, and
+    /// the editor must stop claiming the text cursor while the pointer is on the seam.
+    right_pane_resize_hovered: bool,
+    /// `(pointer_x, width)` in logical pixels, captured when the pane drag started.
+    ///
+    /// The drag is delta-based because the pane is docked to the window's right edge and
+    /// `MouseMoveEvent` carries no window size, so an absolute pointer x cannot yield a width. See
+    /// `right_pane::width_after_drag`.
+    right_pane_resize_origin: Option<(f32, f32)>,
+    /// Virtual list backing the right pane's outline.
+    ///
+    /// The pane rebuilds every frame it is visible, so its rows are virtualized exactly like the
+    /// tree's: an outline of a few thousand headings must not build a few thousand elements per
+    /// frame.
+    outline_list: ListState,
+    /// Heading offsets currently spliced into `outline_list`, so a re-render can splice only the
+    /// changed range instead of resetting the scroll position.
+    outline_list_offsets: Vec<usize>,
     scrollbar_drag: Option<ScrollbarDrag>,
     scroll_to_top_generation: u64,
     /// Supersedes an in-flight editor scroll tween.
@@ -5396,7 +5516,9 @@ impl WorkspaceWindow {
             read_aloud_follow_caret: None,
             read_aloud_chunk_started_at: None,
             read_aloud_started_index: None,
-            read_aloud_line: None,
+            read_aloud_chunk_elapsed: Duration::ZERO,
+            read_aloud_pause_started_at: None,
+            read_aloud_offset: None,
             read_aloud_settings_open: false,
             sidebar_panel_mode: SidebarPanelMode::Tree,
             pending_tts_consent: None,
@@ -5499,6 +5621,11 @@ impl WorkspaceWindow {
             font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(220.0)),
             sidebar_resize_active: false,
             sidebar_resize_hovered: false,
+            right_pane_resize_active: false,
+            right_pane_resize_hovered: false,
+            right_pane_resize_origin: None,
+            outline_list: ListState::new(0, ListAlignment::Top, px(240.0)),
+            outline_list_offsets: Vec::new(),
             scrollbar_drag: None,
             scroll_to_top_generation: 0,
             editor_scroll_tween_generation: 0,
@@ -5640,11 +5767,17 @@ impl WorkspaceWindow {
         while let Ok(event) = self.read_aloud_worker.results.try_recv() {
             let observed = self.read_aloud.observe_worker_event(&event);
             match &event.kind {
-                SpeakEventKind::Started if self.read_aloud.started(&event) => {
+                SpeakEventKind::Started { offset } if self.read_aloud.started(&event) => {
                     // The only timing the provider publishes is the chunk's measured audio duration
-                    // (arriving with `Prepared`). Anchoring the wall clock at the audible boundary
-                    // is therefore the whole of the position estimate.
+                    // (arriving with `Prepared`). Anchoring the audible clock at the boundary is
+                    // therefore the whole of the position estimate — and the position it starts at
+                    // is the worker's, not an assumption: a fresh chunk reports zero, while a
+                    // resume reports the offset it trimmed the audio to. Seeding from the event is
+                    // what keeps the band on the voice after a pause instead of snapping back to the
+                    // top of a chunk that is still being spoken from the middle.
                     self.read_aloud_chunk_started_at = Some(Instant::now());
+                    self.read_aloud_chunk_elapsed = *offset;
+                    self.read_aloud_pause_started_at = None;
                     self.read_aloud_started_index = Some(self.read_aloud.index);
                     if self.read_aloud.follow {
                         self.ensure_current_read_aloud_visible();
@@ -5666,7 +5799,7 @@ impl WorkspaceWindow {
                 | SpeakEventKind::Cached
                 | SpeakEventKind::CacheEvicted
                 | SpeakEventKind::Cleared => {}
-                SpeakEventKind::Started => {}
+                SpeakEventKind::Started { .. } => {}
             }
             changed = true;
         }
@@ -5724,6 +5857,7 @@ impl WorkspaceWindow {
                 PlaybackStatus::Preparing | PlaybackStatus::Playing
             );
             if self.read_aloud.pause() {
+                self.pause_read_aloud_clock();
                 self.read_aloud_worker.pause();
             }
             self.pending_read_aloud_document_change = Some(PendingReadAloudDocumentChange {
@@ -5750,7 +5884,7 @@ impl WorkspaceWindow {
         // a caret the user moved. One comparison covers every input path — typing, clicking, IME,
         // navigation commands, plugins — without each of them having to know follow exists.
         changed |= self.disable_read_aloud_follow_for_manual_caret();
-        changed |= self.update_read_aloud_line();
+        changed |= self.update_read_aloud_offset();
         changed |= self.drain_open_requests(cx);
         // The OS transport controls. Draining them here rather than from the platform callback is
         // what keeps the handler off the UI thread; `sync_media_session` then mirrors whatever the
@@ -6107,20 +6241,74 @@ impl WorkspaceWindow {
         true
     }
 
-    /// The source line Read Aloud is most likely speaking right now.
+    /// Audible time already spent inside the chunk being spoken.
+    ///
+    /// This is the "position inside the chunk" the rest of Read Aloud is written against: the
+    /// spoken-line estimate, and the elapsed the OS media session is told. It advances only while
+    /// the session is actually audible — `pause_read_aloud_clock` moves the running anchor into
+    /// `read_aloud_chunk_elapsed`, so a pause freezes the value instead of letting it race ahead of
+    /// the suspended audio.
+    fn read_aloud_elapsed_in_chunk(&self) -> Duration {
+        read_aloud_position(
+            self.read_aloud_chunk_elapsed,
+            self.read_aloud_running_anchor(),
+        )
+    }
+
+    /// The still-growing part of the in-chunk position, or `None` while the session is paused.
+    fn read_aloud_running_anchor(&self) -> Option<Duration> {
+        self.read_aloud_chunk_started_at
+            .filter(|_| self.read_aloud_pause_started_at.is_none())
+            .map(|started| started.elapsed())
+    }
+
+    /// Freeze the in-chunk clock at the moment the user pauses.
+    fn pause_read_aloud_clock(&mut self) {
+        self.read_aloud_chunk_elapsed = read_aloud_position(
+            self.read_aloud_chunk_elapsed,
+            self.read_aloud_running_anchor(),
+        );
+        self.read_aloud_chunk_started_at = None;
+        self.read_aloud_pause_started_at = Some(Instant::now());
+    }
+
+    /// Drop the in-chunk position. Chunk transitions, completion, stop, seeks **and a resume** all
+    /// start a fresh position; carrying a stale one across them is exactly the state leak this clock
+    /// exists to avoid. A resume belongs on that list because the platform player cannot seek: the
+    /// pause takes the player away, so the resumed chunk is a new playback of the same text, and the
+    /// `Started` that follows anchors the clock at zero.
+    fn reset_read_aloud_clock(&mut self) {
+        self.read_aloud_chunk_started_at = None;
+        self.read_aloud_chunk_elapsed = Duration::ZERO;
+        self.read_aloud_pause_started_at = None;
+        self.read_aloud_started_index = None;
+    }
+
+    /// The source offset Read Aloud is most likely speaking right now.
     ///
     /// The provider publishes no word-level timings, so the estimate uses the one number that is
     /// real: the chunk's measured audio duration, which arrives with `SpeakEventKind::Prepared` and
-    /// is kept per segment in the buffer. Elapsed wall-clock seconds over that duration gives a
-    /// fraction, the fraction is applied to the chunk's own source byte span, and the resulting
-    /// offset names a source line. It is a hint for the reader, not an authority — the whole spoken
-    /// chunk is already highlighted, and this only marks the band inside it.
-    fn estimate_read_aloud_line(&self) -> Option<(DocumentId, Revision, Range<SourceOffset>)> {
+    /// is kept per segment in the buffer. Elapsed audible seconds over that duration gives a
+    /// fraction, and the fraction selects a position inside the chunk. It is a hint for the reader,
+    /// not an authority — the whole spoken chunk is already highlighted, and this only marks the
+    /// band inside it.
+    ///
+    /// The fraction is applied to the chunk's *spoken* characters, not to its source bytes. The
+    /// two differ by exactly the Markdown the planner strips before the text reaches the
+    /// synthesizer, and counting those characters as speech is what made the band run ahead of the
+    /// voice. `segment.spoken_source` is the planner's own per-character projection, so the count
+    /// and the position come from the same place rather than from a second, weaker copy of the
+    /// stripping rules.
+    ///
+    /// The offset is snapped to a character boundary here, because the projection names the byte a
+    /// character *starts* at and the caller's layout indexes by byte.
+    fn estimate_read_aloud_offset(&self) -> Option<(DocumentId, Revision, SourceOffset)> {
         if !self.read_aloud.is_audible() {
             return None;
         }
         let plan = self.read_aloud.plan.as_ref()?;
-        let started_at = self.read_aloud_chunk_started_at?;
+        // No running anchor: the session is paused, or the chunk has not become audible yet.
+        self.read_aloud_chunk_started_at?;
         if self.read_aloud_started_index != Some(self.read_aloud.index) {
             // The logical index moved on without a fresh `Started` (a seek, or a completion the
             // pump has not seen yet), so the anchored clock no longer describes this chunk.
@@ -6135,27 +6323,25 @@ impl WorkspaceWindow {
         if !audio_seconds.is_finite() || audio_seconds <= 0.0 {
             return None;
         }
-        let fraction = started_at.elapsed().as_secs_f64() / audio_seconds;
+        let fraction = self.read_aloud_elapsed_in_chunk().as_secs_f64() / audio_seconds;
+        let byte = read_aloud_offset_in_chunk(&segment.spoken_source, fraction)?;
         let document = self.vault.documents.get(&plan.document_id)?;
         let source = document.editor.source();
-        let span_start = segment.source.start.0.min(source.len());
-        let span_end = segment.source.end.0.min(source.len()).max(span_start);
-        let byte = read_aloud_offset_in_chunk(span_start, span_end, fraction)?;
-        let range = source_line_range_at(&source, byte)?;
-        Some((plan.document_id, plan.revision, range))
+        let byte = clamp_char_boundary(&source, byte.min(source.len()));
+        Some((plan.document_id, plan.revision, SourceOffset(byte)))
     }
 
-    /// Refresh the cached estimate and report whether the highlighted *line* changed.
+    /// Refresh the cached estimate and report whether the highlighted *offset* changed.
     ///
-    /// Reporting a change only when the line moves is the entire cost control: a ten-second chunk
+    /// Reporting a change only when the offset moves is the entire cost control: a ten-second chunk
     /// costs one comparison per event pump instead of a repaint per frame, and no glyph is re-shaped
     /// until the band actually lands on a different row.
-    fn update_read_aloud_line(&mut self) -> bool {
-        let estimate = self.estimate_read_aloud_line();
-        if estimate == self.read_aloud_line {
+    fn update_read_aloud_offset(&mut self) -> bool {
+        let estimate = self.estimate_read_aloud_offset();
+        if estimate == self.read_aloud_offset {
             return false;
         }
-        self.read_aloud_line = estimate;
+        self.read_aloud_offset = estimate;
         true
     }
 
@@ -6255,6 +6441,7 @@ impl WorkspaceWindow {
         self.read_aloud_accepted_stale_revision = None;
         self.read_aloud.stop();
         self.read_aloud_worker.stop();
+        self.reset_read_aloud_clock();
         self.read_aloud_panel_open = false;
         self.read_aloud_settings_open = false;
         cx.notify();
@@ -6523,6 +6710,9 @@ impl WorkspaceWindow {
         self.read_aloud_accepted_stale_revision = None;
         self.read_aloud_backend = backend;
         if let Some((generation, _)) = self.read_aloud.start(plan) {
+            // A new plan is a new chunk sequence: the position from whatever was spoken before must
+            // not leak into the first chunk of this one.
+            self.reset_read_aloud_clock();
             self.queue_read_aloud_window(generation);
             true
         } else {
@@ -6788,23 +6978,26 @@ impl WorkspaceWindow {
                 duration,
             });
         }
-        // Elapsed-within-chunk is not tracked by the UI, and does not need to be: the system
-        // advances the position itself from the playback rate, so zero is the honest value.
+        // The elapsed is the UI's own in-chunk position, quantised to whole seconds. It has to be
+        // published: with the rate the system advances its scrubber itself, so a constant zero let
+        // the tile's position drift away from the audio — and a tile whose position runs past the
+        // chunk's own duration is what lets the system treat a chunk as ended and offer the next
+        // transport action while the user is still listening to this one. Whole seconds are the
+        // quantisation because `set_playback` publishes on change only: a sub-second value would
+        // rebuild the framework dictionary every pump, which is the allocation this module promises
+        // never to put on a per-frame path.
+        let elapsed = Duration::from_secs(self.read_aloud_elapsed_in_chunk().as_secs());
         let playback = if stopped {
             // `Error` and `Finished` are silent, so they release the slot rather than leaving a
             // frozen tile in Control Center claiming something is being read.
             MediaSessionPlayback::Stopped
         } else if self.read_aloud.status == PlaybackStatus::Paused {
-            MediaSessionPlayback::Paused {
-                elapsed: Duration::ZERO,
-            }
+            MediaSessionPlayback::Paused { elapsed }
         } else {
             // `Preparing` is already audible intent: the tile has to appear the moment the user asks
             // for speech, not one synthesis later, or the pause key has nothing to address while the
             // first chunk is still being rendered.
-            MediaSessionPlayback::Playing {
-                elapsed: Duration::ZERO,
-            }
+            MediaSessionPlayback::Playing { elapsed }
         };
         self.media_session.set_playback(playback);
     }
@@ -6813,16 +7006,25 @@ impl WorkspaceWindow {
         match self.read_aloud.status {
             PlaybackStatus::Preparing | PlaybackStatus::Playing => {
                 if self.read_aloud.pause() {
+                    // Freeze the in-chunk position *before* the worker is told, so the estimate and
+                    // the media session stop advancing at the same instant the audio does.
+                    self.pause_read_aloud_clock();
                     self.read_aloud_worker.pause();
                 }
             }
             PlaybackStatus::Paused => {
                 if self.read_aloud.resume() {
+                    // The resume starts the chunk again from its beginning (the platform player
+                    // cannot seek, so the pause took the player away rather than freezing it), which
+                    // means the position goes back to zero. The `Started` that follows anchors it.
+                    self.reset_read_aloud_clock();
                     self.read_aloud_worker.resume();
                 }
             }
             PlaybackStatus::Error => {
                 if let Some((generation, _)) = self.read_aloud.retry_current_preserving_buffer() {
+                    // A retry replays the chunk from its start, so the recorded position goes too.
+                    self.reset_read_aloud_clock();
                     self.read_aloud_worker
                         .skip_to(generation, self.read_aloud.index);
                     self.queue_read_aloud_window(generation);
@@ -7092,6 +7294,8 @@ impl WorkspaceWindow {
         let Some((generation, _)) = self.read_aloud.seek_preserving_buffer(segment_index) else {
             return;
         };
+        // A seek lands on a different chunk, so the position from the previous one is meaningless.
+        self.reset_read_aloud_clock();
         self.read_aloud_worker.skip_to(generation, segment_index);
         self.queue_read_aloud_window(generation);
         if self.read_aloud.follow {
@@ -7141,6 +7345,7 @@ impl WorkspaceWindow {
         self.read_aloud_accepted_stale_revision = None;
         self.read_aloud.stop();
         self.read_aloud_worker.stop();
+        self.reset_read_aloud_clock();
         cx.notify();
     }
 
@@ -7170,6 +7375,7 @@ impl WorkspaceWindow {
         let backend = self.read_aloud_backend.clone();
         self.read_aloud.stop();
         self.read_aloud_worker.stop();
+        self.reset_read_aloud_clock();
         self.read_aloud_accepted_stale_revision = None;
         if self.start_read_aloud_plan(plan, backend) {
             self.show_notice(
@@ -7215,6 +7421,7 @@ impl WorkspaceWindow {
             .unwrap_or(pending.observed_revision);
         self.read_aloud_accepted_stale_revision = Some((pending.document_id, accepted_revision));
         if pending.resume_after_keep && self.read_aloud.resume() {
+            self.reset_read_aloud_clock();
             self.read_aloud_worker.resume();
         }
         self.show_notice("Read Aloud kept the existing immutable speech plan");
@@ -16750,6 +16957,88 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Whether the right pane is showing.
+    ///
+    /// The setting is the single source of truth — unlike the left sidebar there is no runtime
+    /// mirror, because nothing outside this window previews the pane. `AppSettings::normalize` and
+    /// `save_settings` already run on every change, and a vault's presentation settings deliberately
+    /// do not carry the pane (it is app chrome, not vault state), so a mirror would only be a second
+    /// place for the two to disagree.
+    fn right_pane_visible(&self) -> bool {
+        self.app.settings.right_pane_visible
+    }
+
+    fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
+        self.set_right_pane_visible(!self.app.settings.right_pane_visible, cx);
+    }
+
+    fn set_right_pane_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.app.settings.right_pane_visible == visible {
+            return;
+        }
+        self.app.settings.right_pane_visible = visible;
+        if !visible {
+            // A hidden pane cannot be dragged, and a stale grab hover would keep promoting the
+            // resize cursor over the editor.
+            self.right_pane_resize_active = false;
+            self.right_pane_resize_hovered = false;
+            self.right_pane_resize_origin = None;
+        }
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn set_right_pane_mode(&mut self, mode: RightPaneMode, cx: &mut Context<Self>) {
+        if self.app.settings.right_pane_mode == mode {
+            return;
+        }
+        self.app.settings.right_pane_mode = mode;
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    fn begin_right_pane_resize(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        let zoom = self.app.settings.ui_zoom.max(UI_ZOOM_MIN);
+        self.right_pane_resize_active = true;
+        self.right_pane_resize_origin = Some((
+            f32::from(event.position.x) / zoom,
+            self.app.settings.right_pane_width,
+        ));
+        cx.notify();
+    }
+
+    /// See `sidebar_resize_owns_cursor` — the pane's band straddles the seam, so half of it lies over
+    /// the editor, whose hitbox-scoped cursor request would otherwise win.
+    fn right_pane_resize_owns_cursor(&self) -> bool {
+        self.right_pane_resize_active || self.right_pane_resize_hovered
+    }
+
+    fn update_right_pane_resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.right_pane_resize_active || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some((start_x, start_width)) = self.right_pane_resize_origin else {
+            return;
+        };
+        let zoom = self.app.settings.ui_zoom.max(UI_ZOOM_MIN);
+        let x = f32::from(event.position.x) / zoom;
+        let width = right_pane::width_after_drag(start_width, x - start_x);
+        if (self.app.settings.right_pane_width - width).abs() >= 0.5 {
+            self.app.settings.right_pane_width = width;
+            cx.notify();
+        }
+    }
+
+    fn end_right_pane_resize(&mut self, cx: &mut Context<Self>) {
+        if !self.right_pane_resize_active {
+            return;
+        }
+        self.right_pane_resize_active = false;
+        self.right_pane_resize_origin = None;
+        self.persist_app_settings();
+        cx.notify();
+    }
+
     fn editor_scrollbar_units(&self, viewport_height: f32, item_count: usize) -> (f32, f32, f32) {
         // Keep the thumb geometry independent from GPUI's incrementally measured row bounds.
         // Selection/caret changes can re-shape materialized rows; using those live measurements for
@@ -17039,6 +17328,35 @@ impl WorkspaceWindow {
                     (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
                 ))
             }
+            ScrollbarKind::RightPane => {
+                let bounds = self.outline_list.viewport_bounds();
+                let origin_y = f32::from(bounds.origin.y);
+                let viewport_height = f32::from(bounds.size.height);
+                let item_count = self.outline_list.item_count();
+                if viewport_height <= 0.5 || item_count == 0 {
+                    return None;
+                }
+                // The outline rows are a fixed height, so the same unit arithmetic as the tree
+                // applies; only the pitch differs.
+                let row_height =
+                    (right_pane::RIGHT_PANE_ROW_HEIGHT * self.app.settings.ui_zoom).max(1.0);
+                let total_units = item_count as f32;
+                let visible_units = (viewport_height / row_height).max(1.0).min(total_units);
+                if visible_units >= total_units {
+                    return None;
+                }
+                let top = self.outline_list.logical_scroll_top();
+                let item_ix = top.item_ix.min(item_count.saturating_sub(1));
+                let within = (f32::from(top.offset_in_item).abs() / row_height).clamp(0.0, 0.999);
+                let top_units = item_ix as f32 + within;
+                let max_top_units = total_units - visible_units;
+                Some((
+                    origin_y,
+                    viewport_height,
+                    (visible_units / total_units).clamp(0.0, 1.0),
+                    (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
+                ))
+            }
         }
     }
 
@@ -17068,6 +17386,7 @@ impl WorkspaceWindow {
                 self.editor_list.scrollbar_drag_started();
             }
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_started(),
+            ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_started(),
         }
         self.scrollbar_drag = Some(ScrollbarDrag {
             kind,
@@ -17146,6 +17465,23 @@ impl WorkspaceWindow {
                     });
                 }
             }
+            ScrollbarKind::RightPane => {
+                let item_count = self.outline_list.item_count();
+                if item_count > 0 {
+                    let row_height =
+                        (right_pane::RIGHT_PANE_ROW_HEIGHT * self.app.settings.ui_zoom).max(1.0);
+                    let visible_units = (viewport_height / row_height)
+                        .max(1.0)
+                        .min(item_count as f32);
+                    let max_top_units = (item_count as f32 - visible_units).max(0.0);
+                    let item_ix = ((max_top_units * target_progress).round() as usize)
+                        .min(item_count.saturating_sub(1));
+                    self.outline_list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.0),
+                    });
+                }
+            }
         }
         cx.notify();
     }
@@ -17158,6 +17494,7 @@ impl WorkspaceWindow {
             ScrollbarKind::Tree => self.tree_list.scrollbar_drag_ended(),
             ScrollbarKind::Editor => self.editor_list.scrollbar_drag_ended(),
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_ended(),
+            ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_ended(),
         }
         cx.notify();
     }
@@ -17171,6 +17508,7 @@ impl WorkspaceWindow {
             ScrollbarKind::Tree => "tree-scrollbar-thumb",
             ScrollbarKind::Editor => "editor-scrollbar-thumb",
             ScrollbarKind::GitHistory => "git-history-scrollbar-thumb",
+            ScrollbarKind::RightPane => "right-pane-scrollbar-thumb",
         };
         let Some((_origin_y, viewport_height, visible_fraction, progress)) =
             self.scrollbar_metrics(kind)
@@ -20652,6 +20990,395 @@ impl WorkspaceWindow {
         div().h_full().flex().child(rail).child(content)
     }
 
+    /// The right pane: header, mode body, mode switcher, and the resize band on its left edge.
+    ///
+    /// The pane is pure chrome around [`RightPaneContent`]. It knows how wide it is, how it is
+    /// dragged, and which mode is selected; it does not know what any mode shows. See
+    /// `ui::right_pane` for why that split exists.
+    fn render_right_pane(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let _telemetry_scope = render_telemetry::scope(Stage::RightPaneBuild);
+        let mode = self.app.settings.right_pane_mode;
+        let width = self.app.settings.right_pane_width;
+        let text_size = ui_text_px(&self.app.settings, 11.5);
+        let resize_cursor = self.right_pane_resize_owns_cursor();
+        let body = self.render_right_pane_body(mode, cx);
+        let switcher = self.render_right_pane_switcher(cx);
+        div()
+            .relative()
+            .w(rems(width / 16.0))
+            .h_full()
+            .flex_none()
+            .border_l_1()
+            .border_color(BORDER)
+            .bg(BG_SIDEBAR)
+            .flex()
+            .flex_col()
+            .child(right_pane::header(mode.label(), text_size))
+            .child(body)
+            .child(switcher)
+            .child(
+                div()
+                    .id("right-pane-resize-handle")
+                    .group(right_pane::RIGHT_PANE_RESIZE_GRAB_GROUP)
+                    .absolute()
+                    // The band straddles the pane's left seam: it starts outside the pane, over the
+                    // editor, so the seam is grabbable from both sides. Mirrors the sidebar's band,
+                    // which straddles its right seam for the same reason.
+                    .left(rems(-right_pane::RIGHT_PANE_RESIZE_GRAB_OUTSIDE / 16.0))
+                    .top(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .w(rems(right_pane::RIGHT_PANE_RESIZE_GRAB_WIDTH / 16.0))
+                    .block_mouse_except_scroll()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    // The band owns the drag itself: it blocks hover for everything behind it,
+                    // including the root's `on_mouse_move`, and the seam is exactly where a resize
+                    // drag lives. The root covers the case where the pointer has outrun the band.
+                    // The release needs no counterpart here — the root's `on_mouse_up_out` is a
+                    // capture-phase listener gated on the hitbox NOT being hovered.
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if this.right_pane_resize_hovered != *hovered {
+                            this.right_pane_resize_hovered = *hovered;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.begin_right_pane_resize(event, cx);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        this.update_right_pane_resize(event, cx);
+                    }))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                if resize_cursor {
+                                    window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                                }
+                            },
+                        )
+                        .w(px(0.0))
+                        .h(px(0.0)),
+                    )
+                    .child(
+                        // Invisible by design (the pane's own left border is the affordance); the
+                        // line appears on hover so the band is discoverable, and stays up for the
+                        // whole drag. Neutral thumb colour, not the accent: see the sidebar's band.
+                        div()
+                            .id("right-pane-resize-indicator")
+                            .absolute()
+                            .top(rems(0.0 / 16.0))
+                            .bottom(rems(0.0 / 16.0))
+                            .left(rems(right_pane::RIGHT_PANE_RESIZE_GRAB_OUTSIDE / 16.0))
+                            .w(px(1.0))
+                            .invisible()
+                            .group_hover(right_pane::RIGHT_PANE_RESIZE_GRAB_GROUP, |style| {
+                                style.visible()
+                            })
+                            .when(self.right_pane_resize_active, |line| line.visible())
+                            .bg(SCROLLBAR_THUMB),
+                    ),
+            )
+    }
+
+    /// Turn the selected mode into the content the pane frames.
+    ///
+    /// This `match` is the pane's extension seam. A new mode — an AI chat, a plugin-contributed
+    /// surface — adds a `RightPaneMode` variant and one arm here; the frame, the toggle, the drag,
+    /// the persistence and the switcher are all inherited unchanged.
+    fn render_right_pane_body(&mut self, mode: RightPaneMode, cx: &mut Context<Self>) -> gpui::Div {
+        match self.right_pane_content(mode) {
+            RightPaneContent::Outline { headings, active } => {
+                self.render_outline_pane(&headings, active, cx)
+            }
+            RightPaneContent::Empty(reason) => {
+                right_pane::message_body(reason, ui_text_px(&self.app.settings, 11.5))
+            }
+        }
+    }
+
+    fn right_pane_content(&mut self, mode: RightPaneMode) -> RightPaneContent {
+        match mode {
+            RightPaneMode::Outline => self.right_pane_outline(mode),
+        }
+    }
+
+    /// The outline of the active note, or the reason there is none.
+    fn right_pane_outline(&mut self, mode: RightPaneMode) -> RightPaneContent {
+        let Some(document_id) = self.vault.active_document else {
+            return RightPaneContent::Empty("No note is open");
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return RightPaneContent::Empty("No note is open");
+        };
+        let revision = document.editor.revision();
+        // Both caches are revision-addressed, so a frame that only scrolls or moves the caret clones
+        // an `Arc` instead of rescanning the note twice.
+        let source = self
+            .editor
+            .source_snapshot(document_id, revision, || document.editor.source());
+        let headings = self.editor.outline_snapshot(document_id, revision, &source);
+        if headings.is_empty() {
+            return RightPaneContent::Empty(right_pane::empty_message(mode));
+        }
+        let active =
+            self.vault.documents.get(&document_id).and_then(|document| {
+                active_outline_index(&headings, document.editor.cursor_offset())
+            });
+        RightPaneContent::Outline { headings, active }
+    }
+
+    fn render_outline_pane(
+        &mut self,
+        headings: &Arc<[OutlineHeading]>,
+        active: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        self.sync_outline_list_rows(headings);
+        let rows = headings.clone();
+        let weak = cx.weak_entity();
+        let font_family = self.app.settings.tree_font_family.clone();
+        let font_size = ui_text_px(&self.app.settings, 12.0);
+        let shape_size = f32::from(font_size);
+        let width = self.app.settings.right_pane_width;
+        let scrollbar = self.render_scrollbar(ScrollbarKind::RightPane, cx);
+        let outline = list(self.outline_list.clone(), move |index, window, _app| {
+            let _row_scope = render_telemetry::scope(Stage::RightPaneRowMaterialize);
+            render_telemetry::increment(Counter::RightPaneRowsMaterialized);
+            let Some(heading) = rows.get(index) else {
+                // The item count is spliced from the prepared headings, so a row can only be missing
+                // if a rebuild landed between the splice and this paint. Draw an empty row of the
+                // right height instead of panicking on the index.
+                return div()
+                    .h(rems(right_pane::RIGHT_PANE_ROW_HEIGHT / 16.0))
+                    .into_any_element();
+            };
+            let is_active = active == Some(index);
+            let indent = right_pane::outline_row_indent(heading.level);
+            // The heading is shaped to the pane's own text lane, so an over-long title is ellipsized
+            // at the same place a resize would leave it rather than being clipped by the pane edge.
+            let text_width = (width - indent - 16.0).max(24.0);
+            let label = trailing_ellipsis_to_width(
+                window,
+                &heading.text,
+                text_width,
+                &font_family,
+                shape_size,
+            );
+            let offset = heading.offset;
+            let click_weak = weak.clone();
+            div()
+                .id(("outline-row", index))
+                .h(rems(right_pane::RIGHT_PANE_ROW_HEIGHT / 16.0))
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .pl(px(indent))
+                .pr_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(font_size)
+                .text_color(if is_active { TEXT } else { TEXT_MUTED })
+                .hover(|style| style.bg(BG_HOVER))
+                .when(is_active, |row| row.bg(BG_SELECTED))
+                .child(label)
+                .on_mouse_down(MouseButton::Left, move |_, window, app| {
+                    app.stop_propagation();
+                    let _ = click_weak.update(app, |this, cx| {
+                        this.activate_outline_heading(offset, window, cx);
+                    });
+                })
+                .into_any_element()
+        })
+        .w_full()
+        .h_full()
+        .py_1();
+
+        div()
+            .relative()
+            .w_full()
+            .h_full()
+            .flex_1()
+            .min_h(rems(0.0 / 16.0))
+            .child(outline)
+            .child(scrollbar)
+    }
+
+    /// Splice the outline list to the headings currently in the note.
+    ///
+    /// Rows are keyed by heading offset, which is unique within a document and stable across an edit
+    /// that does not touch the heading, so typing below a heading does not reset the pane's scroll.
+    fn sync_outline_list_rows(&mut self, headings: &[OutlineHeading]) {
+        let next_ids = headings
+            .iter()
+            .map(|heading| heading.offset.0)
+            .collect::<Vec<_>>();
+        if self.outline_list_offsets == next_ids {
+            return;
+        }
+        if self.outline_list_offsets.is_empty() {
+            self.outline_list.reset(next_ids.len());
+            self.outline_list_offsets = next_ids;
+            return;
+        }
+
+        let old_len = self.outline_list_offsets.len();
+        let new_len = next_ids.len();
+        let prefix = self
+            .outline_list_offsets
+            .iter()
+            .zip(next_ids.iter())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let max_suffix = old_len.min(new_len).saturating_sub(prefix);
+        let suffix = self
+            .outline_list_offsets
+            .iter()
+            .rev()
+            .zip(next_ids.iter().rev())
+            .take(max_suffix)
+            .take_while(|(old, new)| old == new)
+            .count();
+        self.outline_list.splice(
+            prefix..old_len.saturating_sub(suffix),
+            new_len.saturating_sub(prefix).saturating_sub(suffix),
+        );
+        self.outline_list_offsets = next_ids;
+    }
+
+    /// Jump the editor to a heading.
+    ///
+    /// Reuses the search-jump path (`apply_pending_search_jump`): place the caret, then hand the
+    /// source line to the editor's scroll request, so a heading click lands exactly where a search
+    /// result click lands — including the projection invalidation and the caret reveal.
+    fn activate_outline_heading(
+        &mut self,
+        offset: SourceOffset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let revision = document.editor.revision();
+        let source = self
+            .editor
+            .source_snapshot(document_id, revision, || document.editor.source());
+        let line = source_line_index_at(&source, offset);
+        let Some(document) = self.vault.documents.get_mut(&document_id) else {
+            return;
+        };
+        if document.editor.set_cursor(offset, false).is_err() {
+            return;
+        }
+        self.editor.reveal_line = line;
+        self.editor.pending_scroll_source_line = Some(line);
+        self.editor.pending_scroll_line = None;
+        self.editor.invalidate_projection();
+        self.reset_caret_blink();
+        // The click was a navigation request, so the keyboard belongs to the editor afterwards —
+        // the same hand-off a file-tree click performs.
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// The mode switcher at the bottom of the pane.
+    ///
+    /// Sized to the sidebar toolbar's create/follow controls and centred, so one mode sits in the
+    /// middle of the strip and several stay a centred group.
+    fn render_right_pane_switcher(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let active_mode = self.app.settings.right_pane_mode;
+        let mut strip = div()
+            .h(rems(right_pane::RIGHT_PANE_SWITCHER_HEIGHT / 16.0))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .border_t_1()
+            .border_color(BORDER);
+        for mode in RightPaneMode::ALL {
+            strip = strip.child(self.right_pane_mode_button(*mode, *mode == active_mode, cx));
+        }
+        strip
+    }
+
+    fn right_pane_mode_button(
+        &self,
+        mode: RightPaneMode,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let tooltip = mode.label();
+        div()
+            .id(right_pane::mode_button_id(mode))
+            .size(rems(right_pane::RIGHT_PANE_SWITCH_SIZE / 16.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tooltip),
+                })
+                .into()
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.set_right_pane_mode(mode, cx)))
+            .child(icons::icon(
+                right_pane::mode_icon(mode),
+                right_pane::RIGHT_PANE_SWITCH_ICON,
+                if active { ACCENT } else { ICON_MUTED },
+            ))
+    }
+
+    /// The topbar toggle, placed to the right of the editor-fullscreen control.
+    ///
+    /// Always enabled: the pane hosts modes that may not need a note, so an empty pane with a
+    /// reason is a better answer than a dead control.
+    fn render_right_pane_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let active = self.right_pane_visible();
+        let tooltip = if active {
+            "Hide right pane"
+        } else {
+            "Show right pane"
+        };
+        div()
+            .id("right-pane-control")
+            .w(rems(36.0 / 16.0))
+            .h(rems(30.0 / 16.0))
+            .flex_none()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tooltip),
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_right_pane(cx)))
+            .child(icons::icon(
+                icons::PANEL_RIGHT,
+                16.0,
+                if active { ACCENT } else { TEXT_MUTED },
+            ))
+    }
+
     fn sidebar_follow_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let enabled = self.vault.session.sidebar_follow_active_file;
         let tooltip = if enabled {
@@ -22387,6 +23114,9 @@ impl WorkspaceWindow {
             .child(self.render_git_navigation_controls(cx))
             .child(self.render_reading_mode_control(cx))
             .child(self.render_document_more_control(cx))
+            // The pane toggle sits to the *left* of the editor-fullscreen control: fullscreen is the
+            // rightmost thing in the strip, so it stays put as the pane opens and closes.
+            .child(self.render_right_pane_control(cx))
             .child(self.render_editor_focus_control(cx));
 
         div()
@@ -27871,7 +28601,10 @@ impl WorkspaceWindow {
                     .child(
                         checked_row(
                             "context-tab-lock",
-                            if locked { "Unlock" } else { "Lock" },
+                            // The row carries a checkmark, so the label names the *state* the tab is
+                            // in rather than the action a click would take. "Unlock"/"Lock" read as
+                            // commands next to a tick that already says which one is true.
+                            if locked { "Locked" } else { "Unlocked" },
                             locked,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -28949,7 +29682,7 @@ fn editor_block_has_dynamic_decorations(
     selection: Option<&Range<SourceOffset>>,
     search_matches: &[Range<SourceOffset>],
     misspellings: &[Range<SourceOffset>],
-    read_aloud_line: Option<&Range<SourceOffset>>,
+    read_aloud_offset: Option<SourceOffset>,
 ) -> bool {
     let block_start = block.source.start.0;
     let block_end = block.source.end.0;
@@ -28961,8 +29694,9 @@ fn editor_block_has_dynamic_decorations(
         || misspellings
             .iter()
             .any(|range| range.start.0 < block_end && range.end.0 > block_start)
-        || read_aloud_line
-            .is_some_and(|range| range.start.0 < block_end && range.end.0 > block_start)
+        // The spoken-row band is painted from the shaped layout, so the row that carries it must
+        // stay on the rich path where a `TextLayout` exists.
+        || read_aloud_offset.is_some_and(|offset| offset.0 >= block_start && offset.0 <= block_end)
 }
 
 fn editor_block_is_shaped_line_eligible(prepared: &editor_block::PreparedBlock) -> bool {
@@ -29422,14 +30156,14 @@ impl Render for EditorSurface {
             Arc::from([])
         };
         // The spoken-line band is revision-bound like every other decoration: an estimate derived
-        // from a superseded revision would paint a range the live document does not have.
-        let read_aloud_line = workspace
-            .read_aloud_line
+        // from a superseded revision would paint a band the live document does not have.
+        let read_aloud_offset = workspace
+            .read_aloud_offset
             .as_ref()
-            .filter(|(line_document, line_revision, _)| {
-                *line_document == document_id && *line_revision == revision
+            .filter(|(offset_document, offset_revision, _)| {
+                *offset_document == document_id && *offset_revision == revision
             })
-            .map(|(_, _, range)| range.clone());
+            .map(|(_, _, offset)| *offset);
         let document_language = workspace.document_language_for_path(&document.relative_path);
         let document_syntax_language = document_language.syntax_language().map(str::to_owned);
         let document_code_like = document_language.is_code();
@@ -29525,7 +30259,7 @@ impl Render for EditorSurface {
                 selection.as_ref(),
                 search_matches.as_ref(),
                 misspellings.as_ref(),
-                read_aloud_line.as_ref(),
+                read_aloud_offset,
             );
             let (prepared, prepared_key) = if dynamic_decorations {
                 render_telemetry::increment(Counter::EditorRowsDynamic);
@@ -29535,7 +30269,7 @@ impl Render for EditorSurface {
                     caret_visible,
                     search_matches: search_matches.clone(),
                     misspellings: misspellings.clone(),
-                    read_aloud_line: read_aloud_line.clone(),
+                    read_aloud_offset,
                 };
                 let prepared = {
                     let _prepare_scope = render_telemetry::scope(Stage::EditorDynamicPrepare);
@@ -30072,6 +30806,12 @@ impl Render for WorkspaceWindow {
             let sidebar =
                 (!editor_focus_active && self.app.sidebar_visible).then(|| self.render_sidebar(cx));
             let editor = self.render_editor(cx);
+            // Focus mode owns the whole width, the same way it hides the sidebar and the status bar.
+            // The topbar toggle stays visible in focus mode (like the focus control itself, which has
+            // to stay reachable to leave the mode); it flips the setting, and the pane appears when
+            // focus exits.
+            let right_pane = (!editor_focus_active && self.right_pane_visible())
+                .then(|| self.render_right_pane(cx));
             let status = (!editor_focus_active).then(|| self.render_status());
             let quick_open = self.render_spotlight(window, cx);
             let notice = self.render_notice();
@@ -30122,7 +30862,8 @@ impl Render for WorkspaceWindow {
                                             .child(editor),
                                     )
                                     .when_some(status, |column, status| column.child(status)),
-                            ),
+                            )
+                            .when_some(right_pane, |body, pane| body.child(pane)),
                     )
                     .child(quick_open)
                     .child(notice)
@@ -30152,15 +30893,17 @@ impl Render for WorkspaceWindow {
             .text_color(TEXT)
             .track_focus(&self.focus_handle)
             .key_context("Workspace")
-            .when(self.sidebar_resize_owns_cursor(), |root| {
-                root.cursor(CursorStyle::ResizeLeftRight)
-            })
+            .when(
+                self.sidebar_resize_owns_cursor() || self.right_pane_resize_owns_cursor(),
+                |root| root.cursor(CursorStyle::ResizeLeftRight),
+            )
             .when(self.scrollbar_drag.is_some(), |root| {
                 root.cursor(CursorStyle::ResizeUpDown)
             })
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.update_scrollbar_drag(event, cx);
                 this.update_sidebar_resize(event, cx);
+                this.update_right_pane_resize(event, cx);
                 this.update_minimap_drag(event, cx);
                 this.update_tree_drag(event, cx);
                 this.update_activity_rail_drag(event, cx);
@@ -30171,6 +30914,7 @@ impl Render for WorkspaceWindow {
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
                     this.end_scrollbar_drag(cx);
                     this.end_sidebar_resize(cx);
+                    this.end_right_pane_resize(cx);
                     this.finish_minimap_gesture(Some(f32::from(event.position.y)), cx);
                     // A release over tree whitespace has no row drop target. Do not keep a stale
                     // drag candidate alive into the next pointer gesture. Row mouse-up handlers
@@ -30188,6 +30932,7 @@ impl Render for WorkspaceWindow {
                 cx.listener(|this, _, _, cx| {
                     this.end_scrollbar_drag(cx);
                     this.end_sidebar_resize(cx);
+                    this.end_right_pane_resize(cx);
                     this.finish_minimap_gesture(None, cx);
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
@@ -31167,11 +31912,53 @@ fn render_editor_block(
                 let text = StyledText::new(prepared.text.clone())
                     .with_highlights(prepared.highlights.clone());
                 let layout = text.layout().clone();
+                // The "line being spoken" band is one *visual row*, so it cannot be an entry in
+                // `prepared.highlights`: those are byte ranges over the row's text, and the wrap
+                // points that would split a long source line into rows only exist once the layout
+                // has shaped it. It is painted here instead, from the shaped layout.
+                let band = prepared.read_aloud_byte.map(|byte| {
+                    let band_layout = EditorTextLayout::Rich(layout.clone());
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            // No extent means no band. Falling back to the container width would
+                            // paint a stripe across the whole column -- a wrong answer rather than a
+                            // degraded one, and exactly the defect this replaced.
+                            let Some((top, width)) = band_layout.spoken_row_extent(byte) else {
+                                return;
+                            };
+                            // The row begins at the layout's left edge -- gpui paints every wrapped
+                            // row from `origin.x` -- so the band needs the row's top and width and
+                            // nothing else. The top comes from the same row index as the width, so
+                            // the two can never disagree by a row.
+                            window.paint_quad(fill(
+                                gpui::Bounds::new(
+                                    gpui::Point::new(band_layout.bounds().left(), top),
+                                    size(width, band_layout.line_height()),
+                                ),
+                                READ_ALOUD_LINE_BG.rgba(),
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0))
+                    .size_full()
+                });
                 text_layout = Some(PendingEditorBlockLayout {
                     layout: EditorTextLayout::Rich(layout),
                     visible_offset: 0,
                 });
                 row = row.child(text);
+                // The band is added *after* the text child, not before it. The spoken chunk is
+                // already painted as an opaque `search_match` background by the text element
+                // itself, so a sibling placed before it is covered completely — which is exactly
+                // why the band was invisible over the chunk. Painting it on top makes it composite
+                // over the chunk colour and therefore visible in both themes; the cost is the faint
+                // tint it leaves on the glyphs of that one row.
+                if let Some(band) = band {
+                    row = row.child(band);
+                }
             }
             if let Some(caret_byte) = caret_byte
                 && let Some(caret_layout) =
@@ -32291,45 +33078,40 @@ fn selected_character_count(
         .map(|selected| selected.chars().count())
 }
 
+/// The source byte a spoken fraction of the chunk names.
+///
+/// `spoken_source` is the planner's own projection — one source byte per character of the segment
+/// text — so this counts exactly the characters the synthesizer is given. Interpolating over the
+/// segment's source span instead counted the Markdown the planner strips, which is never spoken and
+/// therefore pulled the estimate ahead of the voice; and because the fraction is a fraction of
+/// *audio*, an over-counted character is a character the band reaches early.
+///
+/// An empty projection has nothing to point at. The fraction clamps, so an overshoot names the last
+/// spoken character rather than one past it — one past the end is what let the band land outside
+/// the row that is being read.
+#[must_use]
+fn read_aloud_offset_in_chunk(spoken_source: &[SourceOffset], fraction: f64) -> Option<usize> {
+    let last = spoken_source.len().checked_sub(1)?;
+    let index = (last as f64 * fraction.clamp(0.0, 1.0)).round() as usize;
+    Some(spoken_source[index.min(last)].0)
+}
+
+/// The position inside the chunk being spoken, from the frozen part and the still-running part.
+///
+/// `running` is `None` exactly while the session is paused, which is what makes a pause *freeze* the
+/// position: the accumulated part is returned untouched instead of growing with wall time. Keeping
+/// this pure is what lets the freeze be tested without a live window.
+#[must_use]
+fn read_aloud_position(accumulated: Duration, running: Option<Duration>) -> Duration {
+    accumulated + running.unwrap_or(Duration::ZERO)
+}
+
 /// Pure form of the editor-fullscreen panel memory, so the transition table is testable without a
 /// live window. Returns `(panel_open, remembered_visibility)`.
 ///
 /// Entering focus mode always hides the palette and remembers whether it was visible; leaving
 /// restores it only when it was. Because `remembered` is returned unchanged while focus mode is
 /// active, a repeated entry cannot overwrite the memory with the already-minimised state.
-/// Map an elapsed fraction of a spoken chunk onto a byte offset inside that chunk's own source span.
-///
-/// Deliberately crude: with no word-level timings, the fraction of the audio is treated as the
-/// fraction of the chunk's characters. The result is clamped into the span, so the estimate can never
-/// name a position outside the chunk that produced it.
-#[must_use]
-fn read_aloud_offset_in_chunk(span_start: usize, span_end: usize, fraction: f64) -> Option<usize> {
-    if span_end <= span_start {
-        return None;
-    }
-    let span = span_end - span_start;
-    let offset = (span as f64 * fraction.clamp(0.0, 1.0)).round() as usize;
-    Some(span_start + offset.min(span))
-}
-
-/// The byte range of the source line containing `byte`, excluding the newline itself.
-///
-/// `byte` is snapped to a character boundary first, because the estimate is derived from an audio
-/// fraction and can land inside a multi-byte character. An empty line yields `None` rather than an
-/// empty range: there would be nothing to paint.
-#[must_use]
-fn source_line_range_at(source: &str, byte: usize) -> Option<Range<SourceOffset>> {
-    if source.is_empty() {
-        return None;
-    }
-    let byte = clamp_char_boundary(source, byte.min(source.len()));
-    let start = source[..byte].rfind('\n').map_or(0, |index| index + 1);
-    let end = source[byte..]
-        .find('\n')
-        .map_or(source.len(), |index| byte + index);
-    (start < end).then_some(SourceOffset(start)..SourceOffset(end))
-}
-
 fn focus_mode_panel_transition(
     panel_open: bool,
     remembered: bool,
@@ -33288,48 +34070,75 @@ mod iteration27_rename_tests {
     /// 1000 characters is roughly the 410th character.
     #[test]
     fn spoken_line_estimate_maps_audio_fraction_onto_the_chunk_characters() {
-        let chunk = "x".repeat(1_000);
-        let start = 0usize;
-        let end = chunk.len();
-        let byte = read_aloud_offset_in_chunk(start, end, 4.1 / 10.0).expect("non-empty span");
+        let spoken = (0..1_000).map(SourceOffset).collect::<Vec<_>>();
+        let byte = read_aloud_offset_in_chunk(&spoken, 4.1 / 10.0).expect("non-empty projection");
         assert_eq!(byte, 410);
-        assert_eq!(read_aloud_offset_in_chunk(start, end, 0.0), Some(0));
-        assert_eq!(read_aloud_offset_in_chunk(start, end, 1.0), Some(1_000));
+        assert_eq!(read_aloud_offset_in_chunk(&spoken, 0.0), Some(0));
+        // The last spoken character, never one past it: a byte beyond the last character is a byte
+        // outside the text being read, which is where the band was landing.
+        assert_eq!(read_aloud_offset_in_chunk(&spoken, 1.0), Some(999));
         // Out-of-range fractions clamp instead of running off the chunk.
-        assert_eq!(read_aloud_offset_in_chunk(start, end, -3.0), Some(0));
-        assert_eq!(read_aloud_offset_in_chunk(start, end, 7.5), Some(1_000));
-        // An empty span has nothing to point at.
-        assert_eq!(read_aloud_offset_in_chunk(12, 12, 0.5), None);
+        assert_eq!(read_aloud_offset_in_chunk(&spoken, -3.0), Some(0));
+        assert_eq!(read_aloud_offset_in_chunk(&spoken, 7.5), Some(999));
+        // An empty projection has nothing to point at.
+        assert_eq!(read_aloud_offset_in_chunk(&[], 0.5), None);
     }
 
+    /// Pausing must freeze the in-chunk position rather than let it keep growing with wall time.
+    /// The freeze is expressed as `running = None`, so this is the whole of the guarantee.
     #[test]
-    fn spoken_line_estimate_names_the_line_containing_the_offset() {
-        let source = "alpha\nbeta\ngamma";
+    fn paused_read_aloud_position_is_frozen_at_the_pause() {
+        let frozen = Duration::from_millis(4_100);
+        // While running, the anchor keeps adding to the frozen part.
         assert_eq!(
-            source_line_range_at(source, 0),
-            Some(SourceOffset(0)..SourceOffset(5))
+            read_aloud_position(frozen, Some(Duration::from_millis(900))),
+            Duration::from_millis(5_000)
         );
-        // Anywhere inside "beta" names "beta", not the newline before or after it.
+        // While paused there is no running part, so the value stays exactly where the pause left it
+        // no matter how long the user waits.
+        assert_eq!(read_aloud_position(frozen, None), frozen);
+        // Resuming re-anchors from the frozen value, so the position continues instead of restarting.
         assert_eq!(
-            source_line_range_at(source, 7),
-            Some(SourceOffset(6)..SourceOffset(10))
+            read_aloud_position(frozen, Some(Duration::from_millis(1))),
+            Duration::from_millis(4_101)
         );
-        assert_eq!(
-            source_line_range_at(source, 10),
-            Some(SourceOffset(6)..SourceOffset(10))
-        );
-        assert_eq!(
-            source_line_range_at(source, source.len()),
-            Some(SourceOffset(11)..SourceOffset(16))
-        );
-        // A multi-byte character must not be split by the estimate.
-        let unicode = "привет\nмир";
-        let inside = unicode.find('р').expect("cyrillic");
-        let snapped = source_line_range_at(unicode, inside + 1).expect("line");
-        assert_eq!(snapped, SourceOffset(0)..SourceOffset(12));
-        assert_eq!(source_line_range_at("", 0), None);
-        // An empty line has nothing to paint.
-        assert_eq!(source_line_range_at("a\n\nb", 2), None);
+    }
+
+    /// The band's row is the row the character is *painted* on, and a wrap boundary byte is painted
+    /// at the start of the row **below** it.
+    ///
+    /// Both of the band's defects came from this byte belonging to two different rows in two
+    /// different computations: the row index has to agree with `WrappedLine::paint`, which resets
+    /// the glyph origin to `origin.x` and advances y *at* the boundary, rather than with
+    /// `TextLayout::position_for_index`, which resolves that byte to the row above.
+    #[test]
+    fn a_wrap_boundary_byte_opens_the_row_below_it() {
+        let boundaries = [10usize, 24, 40];
+        assert_eq!(wrapped_row_index(boundaries.into_iter(), 0), 0);
+        assert_eq!(wrapped_row_index(boundaries.into_iter(), 9), 0);
+        // The boundary byte itself is the first byte of the next row, not the last of this one.
+        assert_eq!(wrapped_row_index(boundaries.into_iter(), 10), 1);
+        assert_eq!(wrapped_row_index(boundaries.into_iter(), 23), 1);
+        assert_eq!(wrapped_row_index(boundaries.into_iter(), 24), 2);
+        assert_eq!(wrapped_row_index(boundaries.into_iter(), 40), 3);
+        // Past the last boundary the row index is the row count, which is what the caller clamps
+        // the end byte with.
+        assert_eq!(wrapped_row_index(boundaries.into_iter(), 4_096), 3);
+        // A line that never wrapped is one row, whatever byte it is asked about.
+        assert_eq!(wrapped_row_index(std::iter::empty(), 12), 0);
+    }
+
+    /// The estimate is a *point* now, and it is a point in the **spoken** text. A chunk whose source
+    /// carries markup the synthesizer never sees must not have that markup counted, or the band
+    /// runs ahead of the voice by exactly the amount of markup in front of the current word.
+    #[test]
+    fn spoken_estimate_ignores_the_markup_the_synthesizer_never_sees() {
+        // `## Heading.` in the source: the `##` and the space are stripped before synthesis, so the
+        // projection is six characters long and starts at the byte the `H` sits on.
+        let spoken = [7usize, 8, 9, 10, 11, 12].map(SourceOffset).to_vec();
+        assert_eq!(read_aloud_offset_in_chunk(&spoken, 0.0), Some(7));
+        assert_eq!(read_aloud_offset_in_chunk(&spoken, 0.5), Some(10));
+        assert_eq!(read_aloud_offset_in_chunk(&spoken, 1.0), Some(12));
     }
 
     #[test]

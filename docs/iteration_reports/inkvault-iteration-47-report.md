@@ -1,5 +1,6 @@
 # InkVault — Iteration 47 report
 
+**Date:** 2026-09-23  
 **Status: COMPLETE (native compile + tests + audit verified; GUI gesture traces still pending)**
 
 ## Diagnosis

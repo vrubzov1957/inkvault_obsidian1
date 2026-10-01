@@ -5,6 +5,7 @@ use inkvault_core::{
         build_reading_display_map, inline_reveal_spans_at,
     },
     external_workspace::DocumentLanguage,
+    markdown::{OutlineHeading, outline_headings},
 };
 use std::{collections::HashMap, ops::Range, sync::Arc, time::Instant};
 
@@ -20,6 +21,13 @@ struct DocumentStatsCache {
     document_id: DocumentId,
     revision: Revision,
     label: String,
+}
+
+#[derive(Clone)]
+struct OutlineCache {
+    document_id: DocumentId,
+    revision: Revision,
+    headings: Arc<[OutlineHeading]>,
 }
 
 #[derive(Clone)]
@@ -62,6 +70,7 @@ pub struct EditorViewState {
     pub scrolled_from_top: bool,
     source_snapshot: Option<SourceSnapshotCache>,
     document_stats: Option<DocumentStatsCache>,
+    outline: Option<OutlineCache>,
     projection: Option<ProjectionCache>,
 }
 
@@ -124,6 +133,35 @@ impl EditorViewState {
             label: label.clone(),
         });
         label
+    }
+
+    /// Cache the heading outline by source revision.
+    ///
+    /// The right pane rebuilds on every frame it is visible, and the outline is a full line scan of
+    /// the note. Revision-addressing it means scroll- and caret-only frames clone an `Arc` instead of
+    /// rescanning, while any edit naturally misses. Deliberately the same shape as
+    /// [`Self::document_stats_label`]: the pane reads both in the same frame, and two caches with
+    /// different invalidation rules would be a bug waiting to happen.
+    pub fn outline_snapshot(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        source: &str,
+    ) -> Arc<[OutlineHeading]> {
+        if let Some(cache) = &self.outline
+            && cache.document_id == document_id
+            && cache.revision == revision
+        {
+            return cache.headings.clone();
+        }
+
+        let headings = Arc::<[OutlineHeading]>::from(outline_headings(source));
+        self.outline = Some(OutlineCache {
+            document_id,
+            revision,
+            headings: headings.clone(),
+        });
+        headings
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -292,6 +330,27 @@ mod tests {
         assert_eq!(first, "Words: 2   Characters: 7");
         assert_eq!(cached, first);
         assert_eq!(refreshed, "Words: 3   Characters: 13");
+    }
+
+    #[test]
+    fn outline_snapshot_is_revision_and_document_addressed() {
+        let mut state = EditorViewState::default();
+        let source = "# One\ntext\n## Two\n";
+        let first = state.outline_snapshot(DocumentId(1), Revision(1), source);
+        let cached = state.outline_snapshot(DocumentId(1), Revision(1), "### ignored\n");
+        assert_eq!(first.len(), 2);
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert_eq!(cached[1].text, "Two");
+
+        // An edit advances the revision and the outline must follow it.
+        let refreshed = state.outline_snapshot(DocumentId(1), Revision(2), "# Only\n");
+        assert_eq!(refreshed.len(), 1);
+        assert!(!Arc::ptr_eq(&first, &refreshed));
+
+        // So must switching documents at the same revision number.
+        let other = state.outline_snapshot(DocumentId(2), Revision(2), "## A\n## B\n");
+        assert_eq!(other.len(), 2);
+        assert!(!Arc::ptr_eq(&refreshed, &other));
     }
 
     #[test]

@@ -101,6 +101,8 @@ pub struct ThemeStyleRefinement {
     pub search_match_background: Option<ColorSpec>,
     #[serde(rename = "markdown.highlight_background")]
     pub markdown_highlight_background: Option<ColorSpec>,
+    #[serde(rename = "read_aloud.line_background")]
+    pub read_aloud_line_background: Option<ColorSpec>,
     #[serde(rename = "warning")]
     pub warning: Option<ColorSpec>,
     #[serde(rename = "error")]
@@ -138,6 +140,14 @@ pub struct ThemeColors {
     pub minimap_code_block_background: Rgba,
     pub search_match_background: Rgba,
     pub markdown_highlight_background: Rgba,
+    /// Band over the Read Aloud "line being spoken". A light yellow in both palettes.
+    ///
+    /// The band is composited **on top of** the spoken chunk's own highlight, which is an opaque
+    /// dark yellow (`search_match_background`), so the alpha has to be high enough to shift an
+    /// already-yellow background — a value tuned to sit invisibly on the plain editor background is
+    /// invisible here. The sign still differs per theme: the light band lifts the dark chunk colour
+    /// and deepens the pale one.
+    pub read_aloud_line_background: Rgba,
     pub border: Rgba,
     pub scrollbar_thumb: Rgba,
     pub text: Rgba,
@@ -182,6 +192,7 @@ impl ThemeColors {
             minimap_code_block_background: rgba(0x343a44ff),
             search_match_background: rgba(0x6f5d24ff),
             markdown_highlight_background: rgba(0x5f5224cc),
+            read_aloud_line_background: rgba(0xffe9a33c),
             border: rgba(0x35393fff),
             scrollbar_thumb: rgba(0x70778099),
             text: rgba(0xdadadaff),
@@ -226,6 +237,7 @@ impl ThemeColors {
             minimap_code_block_background: rgba(0xdde3eaff),
             search_match_background: rgba(0xf2d96b99),
             markdown_highlight_background: rgba(0xffe98acc),
+            read_aloud_line_background: rgba(0xf2c94c4d),
             border: rgba(0xd0d5ddff),
             scrollbar_thumb: rgba(0x7b849080),
             text: rgba(0x24292fff),
@@ -325,6 +337,7 @@ impl ThemeColors {
             markdown_highlight_background,
             "markdown.highlight_background"
         );
+        apply!(read_aloud_line_background, "read_aloud.line_background");
         apply!(warning, "warning");
         apply!(error, "error");
         apply!(success, "success");

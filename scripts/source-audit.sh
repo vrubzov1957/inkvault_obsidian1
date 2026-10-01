@@ -1336,7 +1336,7 @@ s = Path("crates/app/src/minimap/rasterizer.rs").read_text()
 assert "#[cfg(test)]\n#[must_use]\nfn rasterize(" in s
 assert "pub fn rasterize(" not in s
 PY2'
-check "Iteration 31 correction batches TTS across paragraphs while preserving hard exclusion boundaries" bash -c 'gq -q "source_ranges: Vec<Range<SourceOffset>>" crates/core/src/speech.rs && gq -q "paragraph_end: usize" crates/core/src/speech.rs && gq -Fq "pending.text.push_str(\"\n\n\")" crates/core/src/speech.rs && gq -q "append_group" crates/core/src/speech.rs && gq -q "short_paragraphs_batch_across_block_boundaries_toward_provider_target" crates/core/src/speech.rs && gq -q "excluded_code_is_a_hard_batch_boundary_and_never_part_of_highlight_ranges" crates/core/src/speech.rs'
+check "Iteration 31 correction batches TTS across paragraphs while preserving hard exclusion boundaries" bash -c 'gq -q "source_ranges: Vec<Range<SourceOffset>>" crates/core/src/speech.rs && gq -q "paragraph_end: usize" crates/core/src/speech.rs && gq -Fq "let separator = if pending.paragraph_end == unit.paragraph {" crates/core/src/speech.rs && gq -Fq "pending.text.push_str(separator);" crates/core/src/speech.rs && gq -q "append_group" crates/core/src/speech.rs && gq -q "short_paragraphs_batch_across_block_boundaries_toward_provider_target" crates/core/src/speech.rs && gq -q "excluded_code_is_a_hard_batch_boundary_and_never_part_of_highlight_ranges" crates/core/src/speech.rs'
 check "Iteration 31 correction gives floating TTS traffic-light health without verbose preparing text" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s=Path("crates/app/src/ui/window.rs").read_text()
@@ -1601,7 +1601,10 @@ check "Iteration 45 keeps OmniVoice on the reviewed server anchor" bash -c 'gq -
 # paragraph. The provider-neutral cleanup clauses are untouched.
 check "Iteration 45 speech cleanup is provider-neutral and terminates spoken units" bash -c 'gq -q "fn finalize_spoken_unit" crates/core/src/speech.rs && gq -q "current.ch == '\'';'\''" crates/core/src/speech.rs && gq -q "speech_projection_terminates_lines_and_replaces_strong_clause_markers" crates/core/src/speech.rs'
 check "Iteration 45 loading UI blocks duplicate Start and animates without provider events" bash -c 'gq -q "let preparing = self.read_aloud.status == PlaybackStatus::Preparing" crates/app/src/ui/window.rs && gq -q "window.request_animation_frame()" crates/app/src/ui/window.rs && gq -q "Loading" crates/app/src/ui/window.rs && gq -q "let start_action = if active" crates/app/src/ui/window.rs'
-check "Iteration 45 bounds external player liveness and excludes paused time" bash -c 'gq -q "deadline: Instant" crates/app/src/plugins/read_aloud.rs && gq -q "map_or(300.0" crates/app/src/plugins/read_aloud.rs && gq -q "audio player exceeded the bounded playback deadline" crates/app/src/plugins/read_aloud.rs && gq -q "pause_started" crates/app/src/plugins/read_aloud.rs && gq -q "Duration::from_secs_f64" crates/app/src/plugins/read_aloud.rs'
+# Restated by Iteration 53 (ADR-0048): the pause still takes the player away and still remembers the
+# chunk, but what it remembers is now the chunk *and the position the audio had reached*, so the
+# field is `paused_chunk` rather than a bare `resume_request`.
+check "Iteration 45 bounds external player liveness and a pause takes the player away" bash -c 'gq -q "deadline: Instant" crates/app/src/plugins/read_aloud.rs && gq -q "map_or(300.0" crates/app/src/plugins/read_aloud.rs && gq -q "audio player exceeded the bounded playback deadline" crates/app/src/plugins/read_aloud.rs && gq -q "state.paused_chunk = Some(PausedChunk" crates/app/src/plugins/read_aloud.rs && ! gq -q "pause_started" crates/app/src/plugins/read_aloud.rs && gq -q "Duration::from_secs_f64" crates/app/src/plugins/read_aloud.rs'
 check "Iteration 45 architecture handbook and report are bundled" bash -c 'test -f docs/adr/0036-iteration-45-tts-input-liveness-and-reviewed-omnivoice.md && gq -q "ADR-0036" docs/adr/README.md && gq -q "35.24. Iteration 45" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-45-report.md'
 
 # Iteration 46: a stalled UI frame must not be able to wedge the TTS worker, retry backoff must stay
@@ -1696,10 +1699,10 @@ from pathlib import Path
 text = Path("crates/core/src/speech.rs").read_text(encoding="utf-8")
 start = text.index("fn finalize_spoken_unit(")
 body = text[start : text.index("\n}\n", start)]
-assert "is_spoken_sentence_final(*significant)" in body, "the finalizer no longer accepts an existing sentence-final mark"
-assert "is_spoken_droppable_tail(*significant)" in body, "the finalizer no longer replaces a trailing clause mark"
-assert "output.push(" + chr(39) + "." + chr(39) + ")" in body, "the finalizer no longer appends a sentence-final mark"
-assert "spoken_significant_end(&chars)" in body, "the finalizer no longer steps over closers and whitespace"
+assert "is_spoken_sentence_final(significant.ch)" in body, "the finalizer no longer accepts an existing sentence-final mark"
+assert "is_spoken_droppable_tail(significant.ch)" in body, "the finalizer no longer replaces a trailing clause mark"
+assert "text.push(" + chr(39) + "." + chr(39) + ")" in body, "the finalizer no longer appends a sentence-final mark"
+assert "spoken_significant_end(chars)" in body, "the finalizer no longer steps over closers and whitespace"
 PY5'
 # The reading projection hides what the reading view renders. What the reading view shows literally
 # -- `##Heading`, `#tag`, `__strong__`, a thematic break, a setext underline -- used to be handed to
@@ -2212,19 +2215,552 @@ assert "read_aloud_follow_caret = Some(placed)" in follow
 pump = s[s.index("fn tick(&mut self"):s.index("fn drain_open_requests")]
 assert "disable_read_aloud_follow_for_manual_caret" in pump, "the pump must own the comparison"
 PY51D'
-check "Iteration 51 spoken-line estimate is heuristic, allocation-light and revision-bound" bash -c 'gq -q "fn estimate_read_aloud_line" crates/app/src/ui/window.rs && gq -q "fn update_read_aloud_line" crates/app/src/ui/window.rs && gq -q "fn read_aloud_offset_in_chunk" crates/app/src/ui/window.rs && gq -q "fn source_line_range_at" crates/app/src/ui/window.rs && gq -q "spoken_line_estimate_maps_audio_fraction_onto_the_chunk_characters" crates/app/src/ui/window.rs && gq -q "spoken_line_estimate_names_the_line_containing_the_offset" crates/app/src/ui/window.rs && gq -q "READ_ALOUD_LINE_ALPHA" crates/app/src/ui/editor_block.rs && gq -q "pub read_aloud_line: Option<Range<SourceOffset>>" crates/app/src/ui/editor_block.rs && python3 - <<"PY51E"
+check "Iteration 52 spoken-line band is one visual row painted from the shaped layout" bash -c '
+  gq -q "fn estimate_read_aloud_offset" crates/app/src/ui/window.rs &&
+  gq -q "fn update_read_aloud_offset" crates/app/src/ui/window.rs &&
+  gq -q "fn read_aloud_offset_in_chunk" crates/app/src/ui/window.rs &&
+  gq -q "fn spoken_row_extent" crates/app/src/ui/window.rs &&
+  gq -q "spoken_estimate_ignores_the_markup_the_synthesizer_never_sees" crates/app/src/ui/window.rs &&
+  tree_not_grep_q "fn source_line_range_at" crates/app/src/ui/window.rs &&
+  tree_grep_q -u "pub read_aloud_byte: Option<usize>" crates/app/src/ui/editor_block.rs &&
+  tree_grep_q -u "read_aloud_estimate_maps_the_source_offset_onto_the_visible_row" crates/app/src/ui/editor_block.rs &&
+  tree_not_grep_q -u "READ_ALOUD_LINE_ALPHA" crates/app/src/ui/editor_block.rs &&
+  python3 - <<"PY52A"
 from pathlib import Path
+
+window = Path("crates/app/src/ui/window.rs").read_text()
+band_start = window.index("let band = prepared.read_aloud_byte.map")
+band_end = window.index("if let Some(caret_byte) = caret_byte", band_start)
+band = window[band_start:band_end]
+# The band is a quad over one wrapped row, computed from the shaped layout...
+assert "spoken_row_extent(byte)" in band, "the band must come from the shaped layout"
+assert "line_height()" in band, "the band must be exactly one visual row tall"
+# ...sized by the text of the row itself, not by the w_full container the layout was given. There is
+# no container-width fallback left: a row whose extent cannot be derived means no band, because a
+# stripe across the whole column is a wrong answer rather than a degraded one.
+assert "bounds.size.width" not in band, "the band must have no container-width fallback"
+assert "let Some((top, width)) = band_layout.spoken_row_extent(byte) else {" in band, (
+    "a missing row extent must paint nothing"
+)
+quad = band[band.index("window.paint_quad(fill(") : band.index("READ_ALOUD_LINE_BG.rgba()")]
+assert "size(width, band_layout.line_height())" in quad, "the band must use the row extent width"
+# The x of a wrapped row is the layout left edge and nothing else. Adding an offset -- the x of the
+# first byte of the row *inside the unwrapped line*, which is the wrap point -- put the band on the
+# right-hand half of a short continuation row, over the empty space past its text.
+assert "gpui::Point::new(band_layout.bounds().left(), top)" in quad, (
+    "the band must start at the layout left edge and use the row extent top"
+)
+assert "start_x" not in quad, "the wrap-point x must not come back"
+assert "READ_ALOUD_LINE_BG.rgba()" in band, "the band must use the dedicated role"
+# The band is added *after* the text child, so it composites over the opaque chunk highlight.
+# A sibling placed before the text is covered by that highlight, which is what made the band
+# invisible while the chunk was spoken.
+assert "row = row.child(band)" in band, "the band must be added as its own child"
+text_child = band.index("row = row.child(text);")
+assert text_child < band.index("row = row.child(band)"), (
+    "the band must be painted over the text, not under the chunk highlight"
+)
+
+extent = window[
+    window.index("fn spoken_row_extent") : window.index("\n    fn ", window.index("fn spoken_row_extent") + 10)
+]
+# The row boundaries inside one source line exist only in the wrap boundaries of the shaped line; a
+# regression that reads the layout width instead would band the whole column again.
+assert "wrap_boundaries()" in extent, "the row extent must come from the wrap boundaries"
+assert "x_for_index" in extent, "the row extent must come from the glyph x of the unwrapped layout"
+# The row index is the number of wrap boundaries at or before the index. Deriving it from
+# `position_for_index(index, line_height).y / line_height` instead divides an *absolute* y by a row
+# height, so for every block whose origin is not the window origin the quotient runs past the last
+# row, the boundary lookup returns `None`, and the band falls back to the whole column -- the defect
+# this shape exists to prevent.
+# The row index must not be divided out of a coordinate. `caret_position_for_index` is the *shared*
+# rule and legitimately appears here -- it is where the boundary convention lives -- so the check
+# names the raw call and the division rather than the substring, which the caret helper also carries.
+assert "self.position_for_index" not in extent, "the row index must not come from an absolute y"
+assert "/ line_height" not in extent, "the row index must not be divided out of a coordinate"
+assert "wrap_boundaries().len()" in extent, "the row index must be counted over the boundaries"
+assert "wrapped_row_index(" in extent, "the row index must be counted, not divided"
+# The top of the row and its width come from that one row index. Taking the top from
+# `position_for_index(byte).y` instead resolved a byte sitting exactly on a wrap boundary to the row
+# *above*, while the boundary convention used for the width put it on the row below -- a band one
+# row away from the width it was drawn with.
+assert "caret_position_for_index(index)?.y" in extent, (
+    "the row top must follow the same boundary convention as the row index"
+)
+
+block = Path("crates/app/src/ui/editor_block.rs").read_text()
+# The band is no longer a highlight run: a byte range there is replayed on every visual row the
+# block wraps into, which is the defect this shape exists to prevent.
+assert "pub read_aloud_offset: Option<SourceOffset>" in block
+assert "read_aloud_line: Option<Range<SourceOffset>>" not in block
+composed_start = block.index("fn push_composed_highlights")
+composed = block[composed_start:block.index("#[cfg(test)]", composed_start)]
+assert "read_aloud" not in composed, "the band must not be a HighlightStyle run"
+
+theme = Path("crates/app/src/theme/mod.rs").read_text()
+model = Path("crates/app/src/theme/model.rs").read_text()
+assert theme.count("ReadAloudLineBackground") >= 3, "role enum, color() arm and the role list"
+assert "read_aloud_line_background: Rgba" in model
+assert model.count("read_aloud_line_background: rgba(") >= 2, "both palettes must define it"
+# The key is written twice -- once on the serde rename of the refinement field, once in the
+# apply! call that binds it. Asserting only that the string appears *somewhere* in the file
+# cannot fail when the apply! key alone is renamed, so each site is pinned by its own shape.
+assert "#[serde(rename = \"read_aloud.line_background\")]" in model, "the JSON override key"
+assert "apply!(read_aloud_line_background, \"read_aloud.line_background\");" in model, "the apply! key"
+# The band composites *over* the opaque chunk highlight, so its alpha has to move an already-yellow
+# background rather than merely tint the editor background.
+assert "read_aloud_line_background: rgba(0xffe9a33c)" in model, "the dark band alpha"
+assert "read_aloud_line_background: rgba(0xf2c94c4d)" in model, "the light band alpha"
+assert "READ_ALOUD_LINE_BG" in Path("crates/app/src/ui/shell.rs").read_text()
+PY52A'
+check "Iteration 52 in-chunk position freezes on pause and resets at every chunk boundary" bash -c '
+  gq -q "fn read_aloud_elapsed_in_chunk" crates/app/src/ui/window.rs &&
+  gq -q "fn pause_read_aloud_clock" crates/app/src/ui/window.rs &&
+  gq -q "fn reset_read_aloud_clock" crates/app/src/ui/window.rs &&
+  gq -q "paused_read_aloud_position_is_frozen_at_the_pause" crates/app/src/ui/window.rs &&
+  python3 - <<"PY52B"
+from pathlib import Path
+
 s = Path("crates/app/src/ui/window.rs").read_text()
-estimate = s[s.index("fn estimate_read_aloud_line"):s.index("fn open_read_aloud_panel")]
-# The estimate must come from the published audio duration and the source span of the chunk, and it
-# must be gated on the chunk that is actually audible.
-assert "audio_seconds" in estimate
-assert "is_audible()" in estimate
-assert "read_aloud_started_index" in estimate
-update = s[s.index("fn update_read_aloud_line"):s.index("fn open_read_aloud_panel")]
-assert "if estimate == self.read_aloud_line" in update, "a repaint is requested only when the line moves"
-PY51E'
+
+
+def body(name):
+    start = s.index("fn " + name)
+    return s[start : s.index("\n    fn ", start + 10)]
+
+
+toggle = body("toggle_read_aloud(")
+pause_arm = toggle.index("PlaybackStatus::Preparing | PlaybackStatus::Playing")
+paused_arm = toggle.index("PlaybackStatus::Paused", pause_arm)
+# Each assertion is scoped to its own arm. Searching the whole toggle instead would find the call in
+# the *other* arm -- the `Error` arm resets the clock too -- and an ordering assertion satisfied by a
+# different arm is an assertion that cannot fail.
+playing_arm = toggle[pause_arm:paused_arm]
+# The clock freezes before the worker is told, so the estimate and the media session stop
+# advancing at the same instant the audio does.
+assert playing_arm.index("pause_read_aloud_clock()") < playing_arm.index(
+    "read_aloud_worker.pause()"
+), "pause must freeze the clock before the worker is signalled"
+paused_body = toggle[paused_arm : toggle.index("PlaybackStatus::Error", paused_arm)]
+assert paused_body.index("read_aloud.resume()") < paused_body.index("reset_read_aloud_clock()"), (
+    "resume must re-anchor only after the state machine has decided the chunk"
+)
+
+# Every boundary resets it. Stop, close and a fresh plan are the three the user named; a seek is the
+# fourth place the chunk can change without a `Started` event.
+for name in (
+    "stop_read_aloud",
+    "close_read_aloud_panel",
+    "start_read_aloud_plan",
+):
+    assert "reset_read_aloud_clock()" in body(name), name + " must reset the in-chunk clock"
+
+seek = body("seek_read_aloud_to")
+seek_return = seek.index("return;")
+assert "seek_preserving_buffer" in seek
+assert seek.index("reset_read_aloud_clock()") > seek_return, (
+    "a no-op seek onto the playing chunk must keep its position; only a real seek resets"
+)
+
+# The media session is told the real in-chunk elapsed instead of a constant zero.
+media = body("sync_media_session")
+assert "read_aloud_elapsed_in_chunk()" in media
+assert "Duration::ZERO" not in media
+
+# A resume restarts the chunk from its beginning, because the platform player cannot seek and the
+# pause therefore took the player away rather than freezing it. There is no partial position to
+# keep, so the rule is a reset -- and the function that used to keep one must be gone.
+reset = body("reset_read_aloud_clock")
+assert "read_aloud_chunk_started_at = None" in reset
+assert "read_aloud_chunk_elapsed = Duration::ZERO" in reset
+assert "read_aloud_pause_started_at = None" in reset
+assert "read_aloud_started_index = None" in reset
+assert "resume_read_aloud_clock" not in s, "a resume cannot keep a position the player lost"
+assert "resume_keeps_the_chunk" not in s, "the partial-resume rule is gone with the player"
+PY52B'
+check "Iteration 53 a pause takes the player and a resume queues the same chunk again" bash -c '
+  gq -q "fn pause_worker" crates/app/src/plugins/read_aloud.rs &&
+  gq -q "fn resume_worker" crates/app/src/plugins/read_aloud.rs &&
+  gq -q "a_pause_takes_the_chunk_and_a_resume_queues_it_again" crates/app/src/plugins/read_aloud.rs &&
+  ! gq -q "fn playback_ended_early" crates/app/src/plugins/read_aloud.rs &&
+  ! gq -q "fn audible_elapsed" crates/app/src/plugins/read_aloud.rs &&
+  ! gq -q "a_clean_exit_short_of_the_chunk_is_not_a_finished_chunk" crates/app/src/plugins/read_aloud.rs &&
+  python3 - <<"PY53A"
+from pathlib import Path
+
+s = Path("crates/app/src/plugins/read_aloud.rs").read_text()
+
+
+def body(name):
+    start = s.index("fn " + name)
+    return s[start : s.index("\nfn ", start + 10)]
+
+
+# A chunk that finished is a chunk whose player we never killed. The duration heuristic is gone
+# entirely: it inferred "the pause drained this player" from a measured length, fired on genuine
+# completions, and replayed the same chunk forever. No duration, no tolerance, no inference.
+poll = body("poll_playback")
+assert "playback_ended_early" not in poll, "the duration inference must not come back"
+assert "audio_seconds" not in poll, "completion must not consult the measured length"
+assert "if status.success() {" in poll, "a clean exit is the whole completion rule"
+assert "let next_index = request.segment_index.saturating_add(1);" in poll
+assert "audible_elapsed" not in s, "the audible-time clock has no owner left"
+
+# Pause takes the player away, so the audio really stops. A `SIGSTOP`ped platform player keeps
+# draining the device queue, which is what made the highlight drift behind a sound the app believed
+# was frozen -- and what left a successfully-exiting player behind, indistinguishable from a chunk
+# that had finished.
+pause = body("pause_worker")
+assert "state.playing.take()" in pause, "a pause must take the player"
+assert "active.child.kill()" in pause, "a pause must kill the player, not merely stop it"
+assert "state.paused_chunk = Some(PausedChunk" in pause, "a pause must remember the chunk"
+# What it remembers is a *position in the chunk*, not the running time of the player holding it.
+# A player a previous resume trimmed already begins partway in, so measuring only the elapsed time
+# would rewind the chunk by every offset the earlier pauses had already covered.
+assert "active.started_offset + active.started_at.elapsed()" in pause, (
+    "the paused position must include the offset this player was started at"
+)
+
+# Resume re-queues that exact chunk through the ordinary admission path, so a cached render is
+# reused. It must not publish `Finished`: the UI keeps the chunk it is on, and a `Finished` here is
+# precisely what advanced past it.
+resume = body("resume_worker")
+assert "state.paused_chunk.take()" in resume
+assert "state.next_segment = Some(segment_index)" in resume
+assert "WorkerRequest::Queue(Box::new(paused.request))" in resume
+assert "send_finished" not in resume, "a resume must not publish Finished"
+assert "segment_index.saturating_add(1)" not in resume, "a resume must not advance the chunk"
+# The position is recorded after the admission path, which resets the worker when the generations
+# differ. Recording it first would let that reset discard it.
+assert resume.index("WorkerRequest::Queue") < resume.index("state.resume_offset = Some("), (
+    "the resumed position must survive the admission path"
+)
+
+# The worker state no longer carries a clock that existed only to keep a stopped process honest.
+assert "paused_total" not in s
+assert "paused_at" not in s
+PY53A'
+check "Iteration 53 the in-chunk estimate counts spoken characters, not source bytes" bash -c '
+  gq -q "spoken_source: Vec<SourceOffset>" crates/core/src/speech.rs &&
+  gq -q "spoken_projection_covers_the_spoken_text_with_source_bytes" crates/core/src/speech.rs &&
+  gq -q "fn read_aloud_offset_in_chunk" crates/app/src/ui/window.rs &&
+  python3 - <<"PY53B"
+from pathlib import Path
+
+speech = Path("crates/core/src/speech.rs").read_text()
+window = Path("crates/app/src/ui/window.rs").read_text()
+
+# The planner owns the projection, because only the planner knows which characters survived the
+# Markdown strip. It is produced by the same function that produces the text, so the two cannot
+# drift: one decision, one place.
+#
+# Three structures carry it -- the unit that builds it, the chunk that concatenates it, and the
+# segment the app reads it from -- so a count cannot pin them: dropping one still leaves two. Each
+# site is asserted by its own shape instead.
+assert "pub spoken_source: Vec<SourceOffset>,\n    pub paragraph: usize," in speech, (
+    "the segment must carry the projection"
+)
+assert "    /// Per-character source projection for `text`; see [`SpeechSegment::spoken_source`].\n    spoken_source: Vec<SourceOffset>," in speech, (
+    "the unit must carry the projection"
+)
+assert "        spoken_source: Vec<SourceOffset>,\n        source_ranges: Vec<Range<SourceOffset>>," in speech, (
+    "the chunk under construction must carry the projection"
+)
+assert "fn finalize_spoken_unit(chars: &[ProjectedChar]) -> (String, Vec<SourceOffset>) {" in speech, (
+    "the text and its projection must be produced together"
+)
+assert "let (text, spoken_source) = finalize_spoken_unit(&chars[slice_start..slice_end]);" in speech
+
+# The chunk packer concatenates the map exactly as it concatenates the text, including the
+# separator the synthesizer pauses on. A missing separator entry would leave the map one entry
+# shorter than the text per unit boundary, and every later position would drift.
+append = speech[speech.index("fn append_unit(") : speech.index("fn append_group(")]
+assert "pending.text.push_str(separator);" in append
+assert "pending.spoken_source.push(unit.source.start);" in append, (
+    "the spoken separator must take a place in the projection too"
+)
+assert "pending.spoken_source.extend_from_slice(&unit.spoken_source);" in append
+flush = speech[speech.index("fn flush(output: &mut Vec<SpeechSegment>") : speech.index("fn pending_len(")]
+assert "spoken_source: std::mem::take(&mut pending.spoken_source)" in flush
+assert "pending.spoken_source.clear();" in flush, "the discarded-chunk path must clear it too"
+
+# The estimate indexes the projection. Interpolating over the segment source span counted the
+# Markdown the planner strips, which is never spoken, so the estimate ran ahead of the voice by
+# exactly the markup in front of the current word.
+estimate = window[
+    window.index("fn estimate_read_aloud_offset") : window.index("fn update_read_aloud_offset")
+]
+assert "read_aloud_offset_in_chunk(&segment.spoken_source, fraction)" in estimate
+assert "span_start" not in estimate and "span_end" not in estimate, (
+    "the estimate must not interpolate over the raw source span"
+)
+mapping = window[
+    window.index("fn read_aloud_offset_in_chunk") : window.index("fn read_aloud_position")
+]
+assert "let last = spoken_source.len().checked_sub(1)?;" in mapping, "an empty projection has no point"
+assert "index.min(last)" in mapping, "the last spoken character, never one past it"
+PY53B'
+check "Iteration 53 a resume plays the paused position instead of the top of the chunk" bash -c '
+  gq -q "struct PausedChunk" crates/app/src/plugins/read_aloud.rs &&
+  gq -q "started_offset: Duration" crates/app/src/plugins/read_aloud.rs &&
+  gq -q "resume_offset: Option<(usize, Duration)>" crates/app/src/plugins/read_aloud.rs &&
+  gq -q "a_second_pause_keeps_the_position_the_first_resume_trimmed_to" crates/app/src/plugins/read_aloud.rs &&
+  gq -q "SpeakEventKind::Started {" crates/app/src/ui/window.rs &&
+  python3 - <<"PY53C"
+from pathlib import Path
+
+s = Path("crates/app/src/plugins/read_aloud.rs").read_text()
+window = Path("crates/app/src/ui/window.rs").read_text()
+
+
+def body(name):
+    start = s.index("fn " + name)
+    return s[start : s.index("\nfn ", start + 10)]
+
+
+# The event says where the audio begins, because the worker is the only party that knows: a fresh
+# chunk begins at zero, and a resume begins at the position it trimmed to. A UI that assumed zero
+# would snap the band back to the top of a chunk that is being spoken from the middle.
+assert "    Started {\n        offset: Duration,\n    }," in s, (
+    "the start event must carry the position the audio begins at"
+)
+start = body("start_prepared")
+# Asserted as two facts rather than one string, because rustfmt is free to wrap the call.
+assert "SpeakEventKind::Started {" in start, "the chunk must become audible through the start event"
+assert "offset: started_offset," in start, "the start event must carry the position the audio begins at"
+# The position belongs to one segment: a seek landing between the pause and the resume must not
+# apply a stale offset to whatever chunk is being started next.
+assert "Some((index, offset)) if index == expected => offset" in start, (
+    "the resumed position must be keyed by the segment it belongs to"
+)
+assert "state.resume_offset = None;" in start, "the position must be consumed once"
+# The player cannot seek, so the only way to start a file at a position is to hand it a shorter
+# file. The trim happens in the one arm that owns a file; the live-process arm has nothing to cut.
+assert "audio.trimmed_from(resume_offset)" in start
+# The offset the trim could not apply is reported as zero rather than as the intent, so the clock
+# and the band follow the audio that is actually playing.
+assert "None => (audio, Duration::ZERO)," in start, (
+    "an untrimmable artifact must report the position it really starts at"
+)
+# A resumed player is bounded by the audio it has left, not by the whole chunk again.
+assert "seconds - started_offset.as_secs_f64()" in start, (
+    "the playback deadline must be the remaining audio"
+)
+
+# The UI seeds the in-chunk clock from the event instead of assuming a fresh chunk.
+pump = window[
+    window.index("SpeakEventKind::Started { offset } if self.read_aloud.started(&event)") :
+    window.index("SpeakEventKind::Prepared(_) if observed")
+]
+assert "self.read_aloud_chunk_elapsed = *offset;" in pump, (
+    "the in-chunk clock must be seeded from the position the worker reported"
+)
+assert "self.read_aloud_chunk_elapsed = Duration::ZERO;" not in pump, (
+    "the clock must not assume the chunk restarted"
+)
+PY53C'
+check "Iteration 53 the artifact slicer cuts both PCM containers the application produces" bash -c '
+  gq -q "fn pcm_payload" crates/app/src/plugins/tts_host.rs &&
+  gq -q "fn aiff_pcm_payload" crates/app/src/plugins/tts_host.rs &&
+  gq -q "fn aiff_sample_rate" crates/app/src/plugins/tts_host.rs &&
+  gq -q "fn pcm16_little_endian" crates/app/src/plugins/tts_host.rs &&
+  gq -q "pub fn trimmed_from" crates/app/src/plugins/tts_host.rs &&
+  gq -q "a_resume_trims_a_wav_to_the_paused_frame" crates/app/src/plugins/tts_host.rs &&
+  gq -q "a_resume_trims_a_big_endian_aiff_into_a_little_endian_wav" crates/app/src/plugins/tts_host.rs &&
+  gq -q "an_artifact_the_host_cannot_cut_is_refused_rather_than_guessed" crates/app/src/plugins/tts_host.rs &&
+  python3 - <<"PY53D"
+from pathlib import Path
+
+s = Path("crates/app/src/plugins/tts_host.rs").read_text()
+
+
+def body(name):
+    start = s.index("fn " + name)
+    return s[start : s.index("\nfn ", start + 1)]
+
+
+# The containers are recognised by their magic, not by the file extension the producer happened to
+# set: the extension is a label the host writes, and a mislabelled payload would then be cut with
+# the arithmetic of the wrong container.
+payload = body("pcm_payload")
+assert "b\"RIFF\" && &bytes[8..12] == b\"WAVE\"" in payload, "RIFF/WAVE must be recognised"
+assert "b\"FORM\"" in payload and "b\"AIFF\" | b\"AIFC\"" in payload, "AIFF/AIFF-C must be recognised"
+assert "extension" not in payload, "the container must be sniffed, not taken from the extension"
+
+# The `say` render is AIFF-C: `COMM` is `channels`(2), `numSampleFrames`(4), `sampleSize`(2),
+# `sampleRate`(10), `compressionType`(4). Reading the channel count two bytes late found the frame
+# count instead and refused every real render, so each field is pinned by its own offset.
+aiff = body("aiff_pcm_payload")
+assert "bytes[format_start..format_start + 2]" in aiff, "the channel count is the first field"
+assert "bytes[format_start + 6..format_start + 8]" in aiff, "the sample size is the third field"
+assert "bytes[format_start + 8..format_start + 18]" in aiff, "the sample rate is the fourth field"
+assert "bytes.get(format_start + 18..format_start + 22)" in aiff, "the compression type follows it"
+# `SSND` pads the front of its own sound data, so the payload is not simply the rest of the chunk.
+assert "sound_start\n        .checked_add(8)" in aiff, "the payload starts after the SSND header"
+assert "len.checked_sub(offset)" in aiff, "the SSND offset shortens the payload"
+# Byte order is a property of the compression type, and getting it wrong plays noise.
+assert "Some(b\"NONE\" | b\"twos\") => true" in aiff, "twos/NONE are big-endian"
+assert "Some(b\"sowt\") => false" in aiff, "sowt is little-endian"
+
+# The sample rate is an 80-bit extended float. Verified against a real render: `say` writes 22050
+# as `400dac44000000000000`, which this decodes to exactly 22050.
+rate = body("aiff_sample_rate")
+assert "16_383" in rate, "the exponent bias must be the extended-float one"
+assert "0x7fff" in rate, "a non-finite rate must be refused, not truncated"
+
+# Both containers are cut into one output format, so the player, the duration reader and the
+# recorder keep seeing what they already understand.
+assert "wav_header(payload.sample_rate, payload.channels, samples.len())" in s
+assert "pcm16_little_endian(samples, payload.big_endian)" in s
+swap = body("pcm16_little_endian")
+assert "if big_endian {" in swap, "only a big-endian payload needs its samples exchanged"
+PY53D'
+check "Iteration 53 the band covers the row the character is painted on" bash -c '
+  gq -q "fn wrapped_row_index" crates/app/src/ui/window.rs &&
+  gq -q "fn starts_a_wrapped_row" crates/app/src/ui/window.rs &&
+  gq -q "a_wrap_boundary_byte_opens_the_row_below_it" crates/app/src/ui/window.rs &&
+  python3 - <<"PY53E"
+from pathlib import Path
+
+s = Path("crates/app/src/ui/window.rs").read_text()
+
+
+def body(name):
+    start = s.index("fn " + name)
+    return s[start : s.index("\n    fn ", start + 10)]
+
+
+# One rule, one place. A byte sitting exactly on a wrap boundary is painted at the start of the row
+# *below* it (gpui resets the glyph origin there), while `position_for_index` resolves it to the row
+# above -- so the count is "at or before", and the caret and the band both ask for it rather than
+# each deriving their own answer.
+rule = s[s.index("fn wrapped_row_index") : s.index("enum EditorTextLayout")]
+assert "boundaries.filter(|&boundary| boundary <= byte).count()" in rule, (
+    "a boundary byte must open the row below it"
+)
+caret = body("caret_position_for_index")
+assert "self.starts_a_wrapped_row(index)" in caret, "the caret rule must be the shared one"
+assert "wrap_boundaries" not in caret, "the caret must not re-derive the boundary test"
+# The vertical extent of the band comes from that same rule, so its top and its width can never disagree
+# by a row -- which is exactly what a `position_for_index(byte).y` top did at a boundary byte.
+extent = body("spoken_row_extent")
+assert "self.caret_position_for_index(index)?.y" in extent, (
+    "the band top must use the downstream row convention"
+)
+assert "wrapped_row_index(" in extent, "the band width must use the same row index"
+PY53E'
+check "Iteration 52 tab lock menu names the state the tab is in" bash -c '
+  gq -q "fn toggle_tab_lock" crates/app/src/ui/window.rs &&
+  python3 - <<"PY52C"
+from pathlib import Path
+
+s = Path("crates/app/src/ui/window.rs").read_text()
+start = s.index("\"context-tab-lock\"")
+call = s[s.rindex("checked_row(", 0, start) : s.index(")", start)]
+# The row carries a comment quoting the labels it replaced, and a comment is not the code. Assert on
+# the code only, or the guard would fail on its own explanation.
+code = "\n".join(line for line in call.splitlines() if not line.strip().startswith("//"))
+assert "if locked { \"Locked\" } else { \"Unlocked\" }" in code, code
+# The quoted literals, not the substring: "Unlocked" contains "Unlock", and "Locked" contains "Lock".
+assert "\"Unlock\"" not in code, "the action label must be gone"
+assert "\"Lock\"" not in code, "the action label must be gone"
+PY52C'
+check "Iteration 52 right pane is resizable, host-shaped and outline-first" bash -c '
+  test -f crates/app/src/ui/right_pane.rs &&
+  test -f crates/core/src/markdown/outline.rs &&
+  tree_grep_q -u "pub fn width_after_drag" crates/app/src/ui/right_pane.rs &&
+  tree_grep_q -u "pub enum RightPaneContent" crates/app/src/ui/right_pane.rs &&
+  tree_grep_q -u "pub fn outline_headings" crates/core/src/markdown/outline.rs &&
+  gq -q "fn render_right_pane" crates/app/src/ui/window.rs &&
+  gq -q "fn render_right_pane_body" crates/app/src/ui/window.rs &&
+  gq -q "fn render_right_pane_switcher" crates/app/src/ui/window.rs &&
+  gq -q "fn render_right_pane_control" crates/app/src/ui/window.rs &&
+  gq -q "fn begin_right_pane_resize" crates/app/src/ui/window.rs &&
+  gq -q "fn update_right_pane_resize" crates/app/src/ui/window.rs &&
+  gq -q "fn end_right_pane_resize" crates/app/src/ui/window.rs &&
+  gq -q "fn sync_outline_list_rows" crates/app/src/ui/window.rs &&
+  gq -q "fn activate_outline_heading" crates/app/src/ui/window.rs &&
+  gq -q "ScrollbarKind::RightPane" crates/app/src/ui/window.rs &&
+  gq -q "PANEL_RIGHT" crates/app/src/ui/icons.rs &&
+  gq -q "OUTLINE" crates/app/src/ui/icons.rs &&
+  gq -q "icons/panel-right.svg" crates/app/src/assets.rs &&
+  gq -q "icons/outline.svg" crates/app/src/assets.rs &&
+  test -f crates/app/assets/icons/panel-right.svg &&
+  test -f crates/app/assets/icons/outline.svg &&
+  python3 - <<"PY52D"
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window.rs").read_text()
+session = Path("crates/core/src/session.rs").read_text()
+pane = Path("crates/app/src/ui/right_pane.rs").read_text()
+
+
+def body(name):
+    start = window.index("fn " + name)
+    return window[start : window.index("\n    fn ", start + 10)]
+
+
+# Settings: the pane is opt-in, keeps its own width, and normalise clamps it independently.
+assert "pub right_pane_visible: bool" in session
+assert "pub right_pane_width: f32" in session
+assert "pub right_pane_mode: RightPaneMode" in session
+assert "pub const RIGHT_PANE_MIN_WIDTH" in session
+normalize = session[session.index("pub fn normalize") : session.index("\n    pub fn ", session.index("pub fn normalize"))]
+assert "self.right_pane_width = self" in normalize
+assert "RIGHT_PANE_MIN_WIDTH, RIGHT_PANE_MAX_WIDTH" in normalize
+assert "right_pane_visible: false" in session, "the pane must default to hidden"
+
+# The pane is a host: one mode dispatch table, one content enum, no per-mode pane.
+assert "RightPaneMode::ALL" in window
+assert "RightPaneContent::Outline { headings, active }" in window
+assert "right_pane::mode_icon(mode)" in window
+assert "right_pane::width_after_drag" in window
+
+# The mode switcher marks the active mode with the accent and the rest muted.
+switcher = body("right_pane_mode_button")
+assert "if active { ACCENT } else { ICON_MUTED }" in switcher, switcher
+
+# The toggle sits to the *left* of the editor-fullscreen control, so fullscreen stays the rightmost
+# thing in the strip as the pane opens and closes.
+topbar = body("render_topbar")
+focus = topbar.index("self.render_editor_focus_control(cx)")
+assert topbar.index("self.render_right_pane_control(cx)") < focus
+
+# The pane is a sibling of the editor column, after it, and focus mode hides it like the sidebar.
+shell = window[window.index("let sidebar ="):window.index("let quick_open =")]
+assert "right_pane = (!editor_focus_active && self.right_pane_visible())" in shell, shell
+assert "self.render_right_pane(cx)" in shell
+layout = window[window.index("when_some(status, |column, status| column.child(status))"):]
+assert layout.index("when_some(right_pane, |body, pane| body.child(pane))") < 2000
+
+# The resize drag is delta-based off the width captured at begin, because the pane is docked right
+# and `MouseMoveEvent` carries no window size.
+begin = body("begin_right_pane_resize")
+assert "right_pane_resize_origin" in begin and "event.position.x" in begin
+update = body("update_right_pane_resize")
+assert "right_pane::width_after_drag(start_width, x - start_x)" in update
+
+# Clicking a heading navigates: the offset is resolved to the *source line* it lives on, and that
+# line is what the editor scrolls to. Resolving it to anything else (a constant, a row index)
+# still compiles and still moves the caret, so the resolution is asserted rather than the call.
+activate = body("activate_outline_heading")
+assert "source_line_index_at(&source, offset)" in activate, activate
+assert "self.editor.pending_scroll_source_line = Some(line)" in activate
+assert "document.editor.set_cursor(offset, false)" in activate
+
+# Geometry that must stay in the pane module rather than being re-inlined at the call sites.
+for helper in (
+    "pub const RIGHT_PANE_RESIZE_GRAB_GROUP",
+    "pub const RIGHT_PANE_SWITCH_SIZE",
+    "pub fn outline_row_indent",
+    "pub fn mode_button_id",
+):
+    assert helper in pane, helper
+PY52D'
 check "Iteration 51 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0044-iteration-51-inline-title-scroll-minimap-drift-md-association-and-spoken-line.md && gq -q "ADR-0044" docs/adr/README.md && gq -q "35.31. Iteration 51" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-51-report.md'
+check "Iteration 52 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0045-iteration-52-spoken-line-band-in-chunk-clock-and-right-pane.md && gq -q "ADR-0045" docs/adr/README.md && gq -q "35.32. Iteration 52" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-52-report.md'
+check "Iteration 52 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0046-iteration-52-corrections-spoken-band-over-the-chunk-and-drained-player.md && gq -q "ADR-0046" docs/adr/README.md && gq -q "35.33. Iteration 52 correction" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && tree_grep_q -u "Post-test corrections" docs/iteration_reports/inkvault-iteration-52-report.md'
+check "Iteration 53 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0047-iteration-53-pause-takes-the-player-spoken-projection-and-row-band-extent.md && gq -q "ADR-0047" docs/adr/README.md && gq -q "35.34. Iteration 53" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/adr/0048-iteration-53-corrections-resume-at-position-and-the-row-the-band-covers.md && gq -q "ADR-0048" docs/adr/README.md && gq -q "35.35. Iteration 53 (second pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-53-report.md'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

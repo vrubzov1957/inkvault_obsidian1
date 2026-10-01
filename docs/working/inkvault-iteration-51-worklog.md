@@ -1,5 +1,7 @@
 # Iteration 51 — working doc (task map + findings + execution log)
 
+**Date:** 2026-10-01  
+
 Written **before** any edit so the work survives context loss. Read §0 first, then the item you are
 resuming in §3, then §6 for what is already done.
 
@@ -477,9 +479,18 @@ reads — `grep -c` the anchor first.
   `install-associations.sh` for Linux and `install-associations.ps1` for Windows; both archives were
   built into `/tmp` and their contents inspected.
 
-### 5.2 If you are resuming this iteration
+### 5.2 Closing status — iteration 51 is complete
 
-Everything above is written and compiles. The remaining work is exactly item 7:
-`bash ./scripts/source-audit.sh` (then probe every **new** guard for non-vacuity), the four-command
-verification bar, the report at `docs/iteration_reports/inkvault-iteration-51-report.md`, and the
-result zip. The new audit guards are the block after the `35.30. Iteration 50` bundling guard.
+Everything above is written, compiles, and has been verified. Item 7 is **done**:
+
+- `bash ./scripts/source-audit.sh` → `PASS=710 FAIL=0`; the new guards are the block after the
+  `35.30. Iteration 50` bundling guard.
+- Guard non-vacuity probe `/tmp/guard_probe51b.py` → **8/8 non-vacuous** (clean=pass → injected=fail →
+  restored=pass for every new or changed guard). This supersedes the earlier 4/8 reading from
+  `/tmp/guard_probe51.py`; the two failing mutations were replaced with ones that actually destroy the
+  guarded construct (see §5, "Guard probes lie in two specific ways").
+- Verification bar: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets --locked
+  -- -D warnings` exit 0; `cargo test --workspace --locked` 540 passed / 0 failed.
+- Report: `docs/iteration_reports/inkvault-iteration-51-report.md`.
+- **No result zip** — the maintainer has repo access, so the archive is not produced (per instruction).
+- Landed as commit `8504876`.

@@ -101,6 +101,8 @@ impl AssetSource for Assets {
             "icons/folder-plus.svg" => Some(include_bytes!("../assets/icons/folder-plus.svg")),
             "icons/sort.svg" => Some(include_bytes!("../assets/icons/sort.svg")),
             "icons/panel-left.svg" => Some(include_bytes!("../assets/icons/panel-left.svg")),
+            "icons/panel-right.svg" => Some(include_bytes!("../assets/icons/panel-right.svg")),
+            "icons/outline.svg" => Some(include_bytes!("../assets/icons/outline.svg")),
             "icons/bookmark.svg" => Some(include_bytes!("../assets/icons/bookmark.svg")),
             "icons/more.svg" => Some(include_bytes!("../assets/icons/more.svg")),
             "icons/check.svg" => Some(include_bytes!("../assets/icons/check.svg")),

@@ -1123,6 +1123,56 @@ impl PreparedAudio {
     pub fn byte_len(&self) -> u64 {
         self.inner.byte_len
     }
+
+    /// A playback artifact that begins `offset` seconds into this one, or `None` when that cannot be
+    /// done exactly.
+    ///
+    /// The platform player cannot seek — macOS `afplay` accepts `-t`/`-r`/`-q`/`-v` and no start
+    /// offset (checked against `/usr/bin/afplay -h` on macOS 26) — so a pause that takes the player
+    /// away can only be survived at a position by handing the player a *shorter file*. The samples
+    /// are located with [`pcm_payload`], which understands the two containers this application
+    /// produces and nothing else. Anything it rejects — a provider's MP3, a foreign or truncated
+    /// header — answers `None`, and the caller replays the chunk from its beginning instead of
+    /// playing samples that are not what the highlight claims.
+    ///
+    /// The result is always a WAV: one output format means the player, the duration reader and the
+    /// recorder all keep seeing what they already understand, whatever the source container was.
+    #[must_use]
+    pub fn trimmed_from(&self, offset: Duration) -> Option<PreparedAudio> {
+        if offset.is_zero() {
+            return None;
+        }
+        let bytes = fs::read(&self.inner.path).ok()?;
+        let payload = pcm_payload(&bytes).ok()?;
+        let frame_bytes = usize::from(payload.channels) * 2;
+        // Round down to a whole frame: resuming a fraction of a frame early repeats a sliver of
+        // audio, while rounding up would silently skip words.
+        let frames = (offset.as_secs_f64() * f64::from(payload.sample_rate)).floor();
+        if !frames.is_finite() || frames <= 0.0 {
+            return None;
+        }
+        let skip = (frames as usize).checked_mul(frame_bytes)?;
+        if skip >= payload.data_len {
+            return None;
+        }
+        let samples =
+            bytes.get(payload.data_start + skip..payload.data_start + payload.data_len)?;
+        let samples = pcm16_little_endian(samples, payload.big_endian);
+        let mut trimmed = wav_header(payload.sample_rate, payload.channels, samples.len()).ok()?;
+        trimmed.extend_from_slice(&samples);
+        let path = audio_temp_path("wav").ok()?;
+        if write_private(&path, &trimmed).is_err() {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(PreparedAudio {
+            inner: Arc::new(PreparedAudioFile {
+                path,
+                extension: "wav",
+                byte_len: trimmed.len() as u64,
+            }),
+        })
+    }
 }
 
 pub fn prepare_audio(output: TtsSynthesisOutput) -> Result<PreparedAudio, TtsHostError> {
@@ -1615,6 +1665,186 @@ fn wav_pcm_info(bytes: &[u8]) -> Result<WavPcmInfo, TtsHostError> {
     })
 }
 
+/// The 16-bit PCM samples of a playback artifact, and where they sit inside it.
+///
+/// This exists for exactly one caller: cutting a chunk's audio at a position, which a pause needs
+/// because the platform player cannot seek. Only the two containers this application can produce
+/// are recognised — RIFF/WAVE (every plugin render, and the host's own `pcm_to_wav`) and
+/// AIFF/AIFF-C (`/usr/bin/say -o`, the macOS system voice). A provider's MP3 has no PCM to locate
+/// without a decoder and an unknown header declares no layout at all, so both are refused rather
+/// than guessed at.
+#[derive(Clone, Copy, Debug)]
+struct PcmPayload {
+    sample_rate: u32,
+    channels: u8,
+    /// Offset of the first sample byte.
+    data_start: usize,
+    /// Length of the samples in bytes.
+    data_len: usize,
+    /// The samples are stored big-endian, as `AIFF` and `AIFC`'s `NONE`/`twos` are.
+    big_endian: bool,
+}
+
+fn pcm_payload(bytes: &[u8]) -> Result<PcmPayload, TtsHostError> {
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        let info = wav_pcm_info(bytes)?;
+        return Ok(PcmPayload {
+            sample_rate: info.sample_rate,
+            channels: info.channels,
+            data_start: info.data_start,
+            data_len: info.data_len,
+            big_endian: false,
+        });
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"FORM" && matches!(&bytes[8..12], b"AIFF" | b"AIFC") {
+        return aiff_pcm_payload(bytes);
+    }
+    Err(TtsHostError::Playback(
+        "the playback artifact is not a PCM container the host can cut".into(),
+    ))
+}
+
+/// Locate the PCM payload of an `AIFF`/`AIFC` file such as the one `/usr/bin/say -o` writes.
+///
+/// Two chunks matter: `COMM` (format) and `SSND` (samples). Both carry big-endian fields, and
+/// `SSND`'s own `offset` pads the front of the sound data — so the payload is
+/// `SSND start + 8 + offset` for `SSND size - 8 - offset` bytes, not simply the rest of the chunk.
+fn aiff_pcm_payload(bytes: &[u8]) -> Result<PcmPayload, TtsHostError> {
+    let compressed = &bytes[8..12] == b"AIFC";
+    let mut cursor = 12usize;
+    let mut format = None;
+    let mut sound = None;
+    while cursor.saturating_add(8) <= bytes.len() {
+        let id = &bytes[cursor..cursor + 4];
+        let size = u32::from_be_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        let start = cursor + 8;
+        let end = start.saturating_add(size);
+        if end > bytes.len() {
+            return Err(TtsHostError::Playback("AIFF chunk is truncated".into()));
+        }
+        if id == b"COMM" && size >= 18 {
+            format = Some(start);
+        } else if id == b"SSND" && size >= 8 {
+            sound = Some((start, size));
+        }
+        cursor = end.saturating_add(size & 1);
+    }
+    let format_start =
+        format.ok_or_else(|| TtsHostError::Playback("AIFF has no usable COMM chunk".into()))?;
+    let (sound_start, sound_size) =
+        sound.ok_or_else(|| TtsHostError::Playback("AIFF has no SSND chunk".into()))?;
+
+    // `COMM` is `channels` (2), `numSampleFrames` (4), `sampleSize` (2), `sampleRate` (10), and —
+    // in AIFF-C — `compressionType` (4). The sample count is not read: `SSND`'s own size is what
+    // bounds the samples that can actually be cut.
+    let channel_count =
+        u16::from_be_bytes(bytes[format_start..format_start + 2].try_into().unwrap());
+    let sample_bits = u16::from_be_bytes(
+        bytes[format_start + 6..format_start + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let sample_rate = aiff_sample_rate(&bytes[format_start + 8..format_start + 18])?;
+    // `NONE` and `twos` are the same 16-bit signed big-endian samples under two names; `sowt` is
+    // the byte-swapped (little-endian) spelling of exactly the same data. Anything else — `ima4`,
+    // `MAC3`, a decoded-not-PCM payload — has no samples this can copy.
+    let big_endian = if compressed {
+        match bytes.get(format_start + 18..format_start + 22) {
+            Some(b"NONE" | b"twos") => true,
+            Some(b"sowt") => false,
+            _ => {
+                return Err(TtsHostError::Playback(
+                    "the AIFF-C sound is compressed, so it has no PCM to cut".into(),
+                ));
+            }
+        }
+    } else {
+        true
+    };
+
+    let offset =
+        u32::from_be_bytes(bytes[sound_start..sound_start + 4].try_into().unwrap()) as usize;
+    let data_start = sound_start
+        .checked_add(8)
+        .and_then(|start| start.checked_add(offset))
+        .ok_or_else(|| TtsHostError::Playback("AIFF sound offset overflows".into()))?;
+    let data_len = sound_size
+        .checked_sub(8)
+        .and_then(|len| len.checked_sub(offset))
+        .ok_or_else(|| TtsHostError::Playback("AIFF sound offset is past its own chunk".into()))?;
+    let channels = u8::try_from(channel_count)
+        .ok()
+        .filter(|channels| (1..=2).contains(channels))
+        .ok_or_else(|| TtsHostError::Playback("AIFF channel count is invalid".into()))?;
+    if data_start.saturating_add(data_len) > bytes.len() {
+        return Err(TtsHostError::Playback(
+            "AIFF sound data is truncated".into(),
+        ));
+    }
+    if sample_bits != 16
+        || !(8_000..=192_000).contains(&sample_rate)
+        || !data_len.is_multiple_of(usize::from(channels) * 2)
+    {
+        return Err(TtsHostError::Playback(
+            "cutting a playback artifact supports 16-bit PCM only".into(),
+        ));
+    }
+    Ok(PcmPayload {
+        sample_rate,
+        channels,
+        data_start,
+        data_len,
+        big_endian,
+    })
+}
+
+/// The sample rate in an `AIFF` `COMM` chunk: an 80-bit IEEE-754 extended float, big-endian.
+///
+/// The sign bit is ignored rather than honoured — a negative sample rate is nonsense, and the
+/// caller's range check rejects it — so this only has to be right about the exponent bias (16383)
+/// and the explicit integer bit the 64-bit mantissa carries.
+fn aiff_sample_rate(bytes: &[u8]) -> Result<u32, TtsHostError> {
+    let bytes: [u8; 10] = bytes
+        .get(..10)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| TtsHostError::Playback("AIFF sample rate is truncated".into()))?;
+    let exponent = u16::from_be_bytes([bytes[0] & 0x7f, bytes[1]]);
+    let mantissa = u64::from_be_bytes(bytes[2..10].try_into().unwrap());
+    if exponent == 0x7fff {
+        return Err(TtsHostError::Playback(
+            "AIFF sample rate is not finite".into(),
+        ));
+    }
+    let rate = if exponent == 0 && mantissa == 0 {
+        0.0
+    } else {
+        (mantissa as f64) * 2f64.powi(i32::from(exponent) - 16_383 - 63)
+    };
+    let rate = rate.round();
+    if !rate.is_finite() || rate < 1.0 || rate > f64::from(u32::MAX) {
+        return Err(TtsHostError::Playback(
+            "AIFF sample rate is out of range".into(),
+        ));
+    }
+    Ok(rate as u32)
+}
+
+/// The same 16-bit samples in little-endian order, which is what a WAV holds.
+///
+/// A `sowt` artifact is already little-endian, so the copy is the whole job; `twos`/`NONE` need
+/// every sample's two bytes exchanged. This is one pass over the samples of a single chunk — a few
+/// hundred kilobytes at most — on a path that runs once per resume, never per frame.
+fn pcm16_little_endian(samples: &[u8], big_endian: bool) -> Vec<u8> {
+    let mut bytes = samples.to_vec();
+    if big_endian {
+        // The caller has already checked that the payload is a whole number of 16-bit frames.
+        for sample in bytes.as_chunks_mut::<2>().0 {
+            sample.swap(0, 1);
+        }
+    }
+    bytes
+}
+
 fn strip_id3_prefix(bytes: &[u8]) -> &[u8] {
     if bytes.len() < 10 || &bytes[..3] != b"ID3" {
         return bytes;
@@ -1992,6 +2222,172 @@ mod tests {
                 .count()
                 <= 96
         );
+    }
+
+    /// A prepared artifact backed by a real private temp file, so `trimmed_from` exercises the same
+    /// read-and-rewrite path the worker uses rather than an in-memory shortcut.
+    fn prepared(bytes: &[u8], extension: &'static str) -> PreparedAudio {
+        let path = audio_temp_path(extension).expect("temp path");
+        write_private(&path, bytes).expect("write the artifact");
+        PreparedAudio {
+            inner: Arc::new(PreparedAudioFile {
+                path,
+                extension,
+                byte_len: bytes.len() as u64,
+            }),
+        }
+    }
+
+    /// `0.125 s` at 8000 Hz is exactly 1000 frames, and both values are exact binary fractions, so
+    /// the frame arithmetic below is not measuring floating-point rounding.
+    const EXACT_HALF_FRAME_PAST_1000: f64 = 0.125 + 0.5 / 8000.0;
+
+    fn samples(frame_count: usize) -> Vec<i16> {
+        (0..frame_count)
+            .map(|frame| frame as i16 * 7 - 3000)
+            .collect()
+    }
+
+    fn pcm_body(samples: &[i16], big_endian: bool) -> Vec<u8> {
+        let mut body = Vec::with_capacity(samples.len() * 2);
+        for sample in samples {
+            body.extend_from_slice(&if big_endian {
+                sample.to_be_bytes()
+            } else {
+                sample.to_le_bytes()
+            });
+        }
+        body
+    }
+
+    /// The little-endian rendering of `samples`, which is what every trimmed artifact must hold.
+    fn expected_pcm(samples: &[i16]) -> Vec<u8> {
+        pcm_body(samples, false)
+    }
+
+    fn aiff_chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut chunk = Vec::with_capacity(8 + body.len() + 1);
+        chunk.extend_from_slice(id);
+        chunk.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    /// An `AIFC` file shaped like the one `/usr/bin/say -o` writes: `FVER`, a `COMM` whose sample
+    /// rate is an 80-bit extended float and whose compression type names the sample order, and an
+    /// `SSND` carrying the samples.
+    fn aifc(samples: &[i16], compression: &[u8; 4], big_endian: bool) -> Vec<u8> {
+        // 8000 Hz as AIFF stores it. The encoding was verified against a real render: `say` writes
+        // 22050 Hz as `400dac44000000000000`, which decodes to exactly 22050.
+        const RATE_8000: [u8; 10] = [0x40, 0x0b, 0xfa, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let mut comm = Vec::new();
+        comm.extend_from_slice(&1u16.to_be_bytes());
+        comm.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        comm.extend_from_slice(&16u16.to_be_bytes());
+        comm.extend_from_slice(&RATE_8000);
+        comm.extend_from_slice(compression);
+        // The compression name, a Pascal string padded to an even length, exactly as the real
+        // files carry one.
+        let name = b"not compressed";
+        comm.push(name.len() as u8);
+        comm.extend_from_slice(name);
+        comm.push(0);
+
+        let pcm = pcm_body(samples, big_endian);
+        let mut ssnd = Vec::with_capacity(8 + pcm.len());
+        ssnd.extend_from_slice(&0u32.to_be_bytes());
+        ssnd.extend_from_slice(&0u32.to_be_bytes());
+        ssnd.extend_from_slice(&pcm);
+
+        let mut form = Vec::new();
+        form.extend_from_slice(b"AIFC");
+        form.extend_from_slice(&aiff_chunk(b"FVER", &0x0000_a280u32.to_be_bytes()));
+        form.extend_from_slice(&aiff_chunk(b"COMM", &comm));
+        // `say` pads its renders with an odd-sized `FLLR` chunk, which is where the chunk walker's
+        // even-alignment rule earns its keep: a walker that forgot the pad byte would read the next
+        // chunk id one byte early and never find `SSND`.
+        form.extend_from_slice(&aiff_chunk(b"FLLR", &[0u8; 11]));
+        form.extend_from_slice(&aiff_chunk(b"SSND", &ssnd));
+
+        let mut file = Vec::with_capacity(8 + form.len());
+        file.extend_from_slice(b"FORM");
+        file.extend_from_slice(&(form.len() as u32).to_be_bytes());
+        file.extend_from_slice(&form);
+        file
+    }
+
+    fn trimmed_pcm(audio: &PreparedAudio) -> Vec<u8> {
+        let bytes = fs::read(&audio.inner.path).expect("read the trimmed artifact");
+        let info = wav_pcm_info(&bytes).expect("the trimmed artifact is a WAV");
+        assert_eq!(info.sample_rate, 8_000);
+        assert_eq!(info.channels, 1);
+        assert_eq!(audio.inner.extension, "wav");
+        bytes[info.data_start..info.data_start + info.data_len].to_vec()
+    }
+
+    #[test]
+    fn a_resume_trims_a_wav_to_the_paused_frame() {
+        let all = samples(1004);
+        let source = prepared(&pcm_to_wav(8_000, 1, pcm_body(&all, false)).unwrap(), "wav");
+
+        let trimmed = source
+            .trimmed_from(Duration::from_secs_f64(EXACT_HALF_FRAME_PAST_1000))
+            .expect("a WAV can be cut");
+        // Half a frame past 1000 rounds *down*: resuming a fraction early repeats a sliver of
+        // audio, where rounding up would silently drop a word.
+        assert_eq!(trimmed_pcm(&trimmed), expected_pcm(&all[1000..]));
+    }
+
+    #[test]
+    fn a_resume_trims_a_big_endian_aiff_into_a_little_endian_wav() {
+        let all = samples(1004);
+        let source = prepared(&aifc(&all, b"twos", true), "aiff");
+
+        let trimmed = source
+            .trimmed_from(Duration::from_secs_f64(EXACT_HALF_FRAME_PAST_1000))
+            .expect("a `twos` AIFF-C can be cut");
+        // The system voice renders AIFF-C `twos` (big-endian). Playing those bytes as a WAV would
+        // be noise, so the samples are exchanged into the little-endian order a WAV declares.
+        assert_eq!(trimmed_pcm(&trimmed), expected_pcm(&all[1000..]));
+    }
+
+    #[test]
+    fn a_resume_trims_a_little_endian_aiff_without_swapping_its_samples() {
+        let all = samples(1004);
+        let source = prepared(&aifc(&all, b"sowt", false), "aiff");
+
+        let trimmed = source
+            .trimmed_from(Duration::from_secs_f64(EXACT_HALF_FRAME_PAST_1000))
+            .expect("a `sowt` AIFF-C can be cut");
+        assert_eq!(trimmed_pcm(&trimmed), expected_pcm(&all[1000..]));
+    }
+
+    #[test]
+    fn an_artifact_the_host_cannot_cut_is_refused_rather_than_guessed() {
+        // A compressed provider payload has no PCM to locate without a decoder, and an unknown
+        // container declares no layout at all. Both must refuse: a guessed byte offset would play
+        // samples that are not the position the highlight claims.
+        let mp3 = prepared(&[0xff, 0xfb, 0x90, 0x64, 0, 0, 0, 0], "mp3");
+        assert!(mp3.trimmed_from(Duration::from_secs(1)).is_none());
+        let foreign = prepared(&[0u8; 64], "bin");
+        assert!(foreign.trimmed_from(Duration::from_secs(1)).is_none());
+        let compressed = prepared(&aifc(&samples(1004), b"ima4", true), "aiff");
+        assert!(
+            compressed
+                .trimmed_from(Duration::from_secs_f64(0.125))
+                .is_none()
+        );
+
+        // A position at the very start needs no trim, and one past the end has nothing to play.
+        let wav = prepared(
+            &pcm_to_wav(8_000, 1, pcm_body(&samples(1004), false)).unwrap(),
+            "wav",
+        );
+        assert!(wav.trimmed_from(Duration::ZERO).is_none());
+        assert!(wav.trimmed_from(Duration::from_secs(10)).is_none());
     }
 
     #[test]

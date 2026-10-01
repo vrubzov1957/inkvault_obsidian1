@@ -6,6 +6,7 @@ pub mod file_tree;
 pub mod icons;
 pub mod minimap;
 pub mod quick_open;
+pub mod right_pane;
 pub mod search_panel;
 pub mod shell;
 pub mod sidebar;

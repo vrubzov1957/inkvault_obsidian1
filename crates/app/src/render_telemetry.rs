@@ -32,6 +32,8 @@ pub enum Stage {
     SidebarTreeRowMaterialize,
     SidebarFlatBuild,
     SidebarFlatRowMaterialize,
+    RightPaneBuild,
+    RightPaneRowMaterialize,
     GlobalSearchBuild,
     GlobalSearchRowMaterialize,
     SpotlightBuild,
@@ -41,7 +43,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::WorkspaceBuild,
         Self::EditorHostBuild,
         Self::EditorPrepareSurface,
@@ -58,6 +60,8 @@ impl Stage {
         Self::SidebarTreeRowMaterialize,
         Self::SidebarFlatBuild,
         Self::SidebarFlatRowMaterialize,
+        Self::RightPaneBuild,
+        Self::RightPaneRowMaterialize,
         Self::GlobalSearchBuild,
         Self::GlobalSearchRowMaterialize,
         Self::SpotlightBuild,
@@ -88,6 +92,8 @@ impl Stage {
             Self::SidebarTreeRowMaterialize => "sidebar.tree_row",
             Self::SidebarFlatBuild => "sidebar.flat_build",
             Self::SidebarFlatRowMaterialize => "sidebar.flat_row",
+            Self::RightPaneBuild => "right_pane.build",
+            Self::RightPaneRowMaterialize => "right_pane.row",
             Self::GlobalSearchBuild => "search.global_build",
             Self::GlobalSearchRowMaterialize => "search.global_row",
             Self::SpotlightBuild => "spotlight.build",
@@ -127,6 +133,7 @@ pub enum Counter {
     EditorScrollDistancePx,
     SidebarTreeRowsMaterialized,
     SidebarFlatRowsMaterialized,
+    RightPaneRowsMaterialized,
     GlobalSearchRowsMaterialized,
     SpotlightRowsMaterialized,
     GlobalSearchScrollDistancePx,
@@ -134,7 +141,7 @@ pub enum Counter {
 }
 
 impl Counter {
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 32] = [
         Self::WorkspaceFrames,
         Self::EditorSurfaceFrames,
         Self::EditorRowsMaterialized,
@@ -162,6 +169,7 @@ impl Counter {
         Self::EditorScrollDistancePx,
         Self::SidebarTreeRowsMaterialized,
         Self::SidebarFlatRowsMaterialized,
+        Self::RightPaneRowsMaterialized,
         Self::GlobalSearchRowsMaterialized,
         Self::SpotlightRowsMaterialized,
         Self::GlobalSearchScrollDistancePx,
@@ -410,9 +418,10 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
         "  workload: current_source_bytes={source_bytes} current_projection_blocks={projection_blocks} editor_scroll_px={scroll_distance_px}"
     );
     eprintln!(
-        "  sidebar/search: tree_rows={} flat_rows={} global_rows={} spotlight_rows={} global_scroll_px={} spotlight_scroll_px={}",
+        "  sidebar/search/pane: tree_rows={} flat_rows={} pane_rows={} global_rows={} spotlight_rows={} global_scroll_px={} spotlight_scroll_px={}",
         value(Counter::SidebarTreeRowsMaterialized),
         value(Counter::SidebarFlatRowsMaterialized),
+        value(Counter::RightPaneRowsMaterialized),
         value(Counter::GlobalSearchRowsMaterialized),
         value(Counter::SpotlightRowsMaterialized),
         value(Counter::GlobalSearchScrollDistancePx),
@@ -447,7 +456,7 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
         );
         printed += 1;
         // Keep enough stage rows to make sidebar/search diagnostics visible even while editor
-        // scopes dominate the same interval. Twenty-two stages exist in total, so sixteen still
+        // scopes dominate the same interval. Twenty-four stages exist in total, so sixteen still
         // keeps the report compact while avoiding the old top-8 blind spot.
         if printed >= 16 {
             break;

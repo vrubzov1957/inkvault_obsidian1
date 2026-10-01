@@ -46,6 +46,10 @@ pub enum ThemeColorRole {
     MinimapCodeBlockBackground,
     SearchMatchBackground,
     MarkdownHighlightBackground,
+    /// The band under the line Read Aloud is speaking right now. Deliberately its own role: the
+    /// band has to read as a faint *lift* on the row, which is the opposite of the search-match
+    /// yellow (a dark yellow in the classic dark palette) that it used to borrow.
+    ReadAloudLineBackground,
     Border,
     ScrollbarThumb,
     Text,
@@ -126,6 +130,7 @@ impl ThemeColors {
             ThemeColorRole::MinimapCodeBlockBackground => self.minimap_code_block_background,
             ThemeColorRole::SearchMatchBackground => self.search_match_background,
             ThemeColorRole::MarkdownHighlightBackground => self.markdown_highlight_background,
+            ThemeColorRole::ReadAloudLineBackground => self.read_aloud_line_background,
             ThemeColorRole::Border => self.border,
             ThemeColorRole::ScrollbarThumb => self.scrollbar_thumb,
             ThemeColorRole::Text => self.text,
@@ -361,6 +366,7 @@ mod tests {
             ThemeColorRole::MinimapCodeBlockBackground,
             ThemeColorRole::SearchMatchBackground,
             ThemeColorRole::MarkdownHighlightBackground,
+            ThemeColorRole::ReadAloudLineBackground,
             ThemeColorRole::Border,
             ThemeColorRole::ScrollbarThumb,
             ThemeColorRole::Text,

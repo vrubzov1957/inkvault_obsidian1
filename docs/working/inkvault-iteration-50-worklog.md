@@ -1,5 +1,7 @@
 # Iteration 50 — working doc (field research + task map + execution log)
 
+**Date:** 2026-09-30  
+
 Written **before** any edit, so the work survives context loss. Read §0 first, then the item you are
 resuming in §2, then §4 for what is already done.
 
@@ -428,5 +430,3 @@ equivalent, so the reorder is reachable without it. Resuming it means:
 2. **Three guards scan a fixed line window after `fn render_context_menu`** (`gq -A35` / `-A70` /
    `-A80`). Inserting code above the lines they assert on fails them without any behaviour changing.
    The fix belongs in the code that moved, not in the guards.
-
-

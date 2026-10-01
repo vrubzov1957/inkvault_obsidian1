@@ -5120,3 +5120,189 @@ approximate. This section is append-only; nothing above it changes.
   assertions on the exact JSON shape, because the shape is what cargo-packager turns into
   `CFBundleDocumentTypes` — verified by running the packager and reading the emitted `Info.plist`,
   not by reading its documentation.
+
+## 35.32. Iteration 52 spoken-line band, in-chunk position clock and right pane amendment
+
+ADR-0045 closes four field reports. Two are defects in the Iteration 51 "line being spoken" heuristic
+and the TTS pause/resume path, one is a wording correction, and one is a new resizable column. This
+section is append-only; nothing above it changes.
+
+- **A highlight is a byte range over the row's text; a wrapped row is a shaped fact. Anything that
+  must cover exactly one visual row has to be painted, not highlighted.** A `VisualBlock` is one
+  source line and the row is rendered with `whitespace_normal()`, so GPUI wraps it into as many visual
+  rows as the text needs and replays a highlight on every one of them. The wrap points exist only
+  after shaping, so the "line being spoken" band is a quad computed from
+  `position_for_index` + `line_height()`, inserted as a child **before** the text child — `Div::paint`
+  iterates children in insertion order, so that is what puts it behind the glyphs.
+- **A position is a point; a range invites the wrong widening back.** `read_aloud_offset:
+  Option<SourceOffset>` replaces the source-line range deliberately. The source→visible mapping stays
+  where it already was, in `prepare`, and the deleted `source_line_range_at` was the widening itself.
+- **A band the reader must barely see cannot be built by lowering the alpha of a dark token.**
+  `search_match_background` is a dark yellow; at any alpha over the editor background it darkens the
+  row. The band is a *lift*, so it is a role of its own, light in both palettes, with its own JSON
+  override key.
+- **A position inside a unit of work is state with three operations, not a timestamp.** Elapsed inside
+  the spoken chunk is `frozen + running`, frozen on pause, re-anchored on resume, and dropped at every
+  boundary. Freezing happens **before** the worker is signalled, so the estimate and the media session
+  stop advancing at the same instant the audio does. A boundary does not have to remember to clear the
+  clock: the next `Started` installs a new one.
+- **A no-op is not a boundary.** `seek_read_aloud_to` returns early when the target is already the
+  current chunk, and the clock reset sits after that early return. A "seek" that moves nothing must
+  not lose the position.
+- **A quantised publish is what keeps a change-gated subscription cheap.** The OS media session is
+  told whole seconds of elapsed, because the publish is gated on a change and a sub-second value would
+  rebuild the framework dictionary every pump for a number the system renders as a scrollbar.
+- **Do not "fix" a deferred event by ignoring it.** The worker commits to the next chunk as soon as a
+  chunk's player exits and cannot un-commit, so a deferred `Finished` that the UI dropped on resume
+  would leave the audio on chunk *n + 1* while the UI highlighted chunk *n*. The replay is the
+  synchronisation; the defect was the previous chunk's *position* being carried across the boundary,
+  and that is what was fixed.
+- **A checkmark row names the state, in both halves.** "Lock" next to a tick is the same contradiction
+  as "Unlock" next to a tick; changing one of the pair makes the pair read as "the checked one is the
+  action".
+- **A pane is chrome and its contents are modes.** The right pane owns its width, toggle, drag band,
+  header, switcher and persistence; a mode contributes a `RightPaneContent` and a render arm. That is
+  the whole cost of a future AI-chat or plugin surface, and it is why the pane is not an outline
+  widget with a border.
+- **A drag that has no absolute reference is a delta.** `MouseMoveEvent` carries no window size, so a
+  right-docked pane cannot derive its width from the pointer the way the left sidebar does; the width
+  captured at `begin` plus the pointer delta is the only correct form, and the clamp lives in one pure
+  function that matches `normalize()`.
+- **The settings are the single source of truth when nothing else previews them.** The left sidebar
+  needs a runtime mirror because the settings window renders a preview of it; the right pane has no
+  such consumer and no place in the vault's presentation settings, so a mirror would only be a second
+  copy to disagree with.
+- **A navigation surface must not re-scan the document per frame.** The outline is a revision-cached
+  pure line scan, its rows are virtualized and spliced by heading offset, and it gets its own
+  `ScrollbarKind` so the thumb is real. Setext underlines are deliberately not recognised: an
+  underline is ambiguous with a thematic break, and a wrong guess puts a navigation target where the
+  document has no heading.
+
+## 35.33. Iteration 52 correction — the spoken band over the chunk, a drained player and the pane toggle
+
+ADR-0046 corrects three decisions ADR-0045 had made deliberately. The build proved each one wrong, so
+each is replaced by a different rule rather than repaired as a bug. This section is append-only;
+nothing above it changes.
+
+- **A band drawn *behind* the text is drawn behind everything the text paints, not behind its
+  background.** `TextLayout::paint` calls `paint_background(…)` before `paint(…)` for each row, so the
+  opaque `search_match_background` of the spoken chunk is painted *inside* the text element and covers
+  any sibling placed before it. A band that must be visible over a highlight has to be a sibling added
+  **after** the text child, and it therefore composites over the glyphs of that row. There is no
+  ordering that is both behind the text element and above the highlight the text element paints; the
+  faint glyph tint is the price of visibility.
+- **A full-width row layout has no idea how wide its text is.** The row is rendered `w_full()`, so
+  `bounds().size.width` is the column. The width of the row's *text* is a shaped fact: a `VisualBlock`
+  is one source line, so the row boundaries inside it exist only in the shaped line's wrap boundaries,
+  and `LineLayout::x_for_index` resolves each boundary byte to a glyph x (the line width at the end).
+  Anything that must span the text — a band, a caret rule, an underline — reads that, not `bounds()`.
+- **An alpha is only meaningful against the surface it composites over.** Moving the band over the
+  chunk turned its backdrop from the editor background into an opaque dark yellow, so the same literal
+  that was correct behind the text was nearly invisible over it. When a layer's compositing order
+  changes, its alpha is part of the change, not a detail to leave alone.
+- **`SIGSTOP` stops a process, not an audio device.** The samples a player has already queued keep
+  draining while it is stopped, and once the queue is empty the player reaches the end of its input and
+  exits **successfully** — the same status a genuinely finished unit of work produces. Any "the child
+  exited cleanly, so the work is done" rule is therefore wrong for a pausable player, and a bounded
+  deadline cannot rescue it: the deadline's floor is minutes, and the drain takes about a second.
+- **Compare against the measured length, and never second-guess an unmeasured one.** The application
+  already knew the chunk's audio duration; what it lacked was how long the chunk had been *audible*.
+  With that clock, "exited cleanly well short of its own length" is decidable, and the honest repair is
+  to repeat the same unit of work — no completion event, so nothing downstream can advance. A provider
+  that reports no duration keeps the old behaviour: an unknown length is not evidence of truncation.
+- **A repeat is not a boundary.** Replaying the same chunk must not publish a completion, or the
+  consumer advances on the very event the replay exists to suppress; the replayed `Started` re-anchors
+  the in-chunk clock, so the reset rule from `35.32` needs no extra case.
+- **The control that changes what a strip means belongs at its edge.** The editor-fullscreen control
+  hides the chrome, so it is the rightmost control; a pane toggle that appears and disappears as the
+  pane opens and closes must not be the thing that shifts it.
+- **An apostrophe inside a single-quoted shell guard body closes the string, comments included.** The
+  error surfaces many lines later at an unrelated token, so every audit edit is followed by
+  `bash -n scripts/source-audit.sh`. `grep` on this host is BSD `grep`, whose BRE has no `\|`
+  alternation — `grep -n "a\|b"` matches the literal and silently returns nothing; use `grep -nE`.
+
+## 35.34. Iteration 53 — a pause takes the player away, the spoken projection, and the row band extent
+
+ADR-0047 replaces three rules from `35.32`/`35.33` and one from `35.31`, and it is the second time the
+same physical fact has forced a change. This section is append-only; nothing above it changes.
+
+- **A rule with a free parameter is a rule with a premise, and the premise can be wrong.** "A clean exit
+  that came in short of the measured length is a pause that drained the player" needed a duration and a
+  1.5 s tolerance. Both are guesses about a number the application does not own: the provider's nominal
+  length, and how much of it the device had actually played. The replacement — "a player we never took
+  away, that exited successfully, reached the end of its own input" — has no parameter and no premise,
+  which is why it cannot fire on a real completion. Prefer the rule that cannot be tuned wrongly.
+- **Stop the thing that makes the sound, not the process that feeds it.** `SIGSTOP` on a player freezes
+  its execution and leaves the device queue draining, so the audio outlives the pause and the app's
+  clock stops while the sound does not. Taking the player away is the only form of "pause" that is
+  actually silent, and it is also what removes the drained-exit ambiguity at its source instead of
+  interpreting it afterwards.
+- **An absolute coordinate divided by a row height is not a row index.** `TextLayout::position_for_index`
+  returns a point seeded from the layout's own origin, so `y / line_height` is a row index only for the
+  block at the top of the viewport. A row index inside one source line is the **count of that line's
+  wrap boundaries at or before the byte** — a property of the line, independent of where the line is
+  drawn.
+- **A fallback that paints a wrong answer is worse than no answer.** `row_text_extent` returning `None`
+  and the caller substituting `bounds().size.width` turned a wrong row index into a stripe across the
+  whole column. When a measurement cannot be made, the correct output is nothing. This is the same
+  discipline `35.32` used when it replaced a byte *range* with a byte *point*: make the wrong answer
+  unrepresentable rather than compensating for it at the call site.
+- **Whoever computes the text owns the projection back to the source.** The spoken text is not a slice
+  of the source — it drops the Markdown a synthesizer would read as symbols, collapses whitespace and
+  appends a terminal full stop — so any consumer that wants to map a position in it back to the
+  document needs the mapping the producer already had. Re-deriving it in the consumer is a second copy
+  of the stripping rules, and the copy that drifts is the one nobody looks at.
+- **A count and a position derived from the same quantity must be derived from one place.** The chunk
+  was sized in spoken characters and positioned in source bytes; the two disagreed by exactly the
+  stripped markup, which is what made the estimate run ahead of the voice. The repair is not to make
+  two heuristics agree but to have one number.
+- **A separator is spoken.** Whitespace between units is what a synthesizer pauses on, so it occupies a
+  place in the spoken text and therefore a place in the projection. A map that skips separators is one
+  entry short per unit boundary, and every later position drifts by the number of units in the chunk.
+- **A character that is not in the source still needs a position.** The terminal full stop the planner
+  appends is synthesised from nothing; anchoring it to the end of the last character actually spoken
+  keeps an estimate that lands on it on the same row as the word before it, rather than on whatever
+  follows the unit.
+- **A mutation probe mutates the working tree, and a killed probe does not restore it.** The harness
+  restores in a `finally`, which a signal does not run. After any interrupted probe, read `git diff`
+  before believing a failure — the failure may be the harness's own leftover.
+
+## 35.35. Iteration 53 (second pass) — a resume plays the paused position, and the band covers the row the character is painted on
+
+ADR-0048 replaces the trade-off `35.34` accepted and the extent shape it introduced. This section is
+append-only; nothing above it changes.
+
+- **"The platform cannot do it" is a statement about the platform, not about the problem.** `afplay` has
+  no seek — that was checked against `/usr/bin/afplay -h`, not remembered — so a resume cannot *ask the
+  player* to start at a position. It can still hand the player a shorter file, and the host owns the file.
+  The cost the previous iteration recorded as unavoidable was a cost of the interface it had chosen to
+  solve the problem through, not a cost of the problem.
+- **A cost accepted in writing is still a cost, and the reader pays it.** The previous record stated "the
+  position inside the chunk is still not recoverable after a pause" as a consequence and shipped it. A
+  consequence written down honestly is not thereby acceptable; it is a debt with a name, and it should be
+  paid before the next feature rather than carried.
+- **A measured position must accumulate.** A player started at an offset has *already* covered that
+  offset. Measuring only the time since it started silently rewinds by everything the earlier pauses
+  covered, so the error grows with use — the worst shape a bug can have. Where a quantity is relative to
+  a start that is itself a position, the start is part of the quantity.
+- **The party that knows the fact is the party that publishes it.** Only the worker knows whether the
+  player got the whole chunk or a trimmed one, so the start event carries the position instead of the UI
+  assuming zero. An assumption at the consumer is a second, weaker copy of a fact the producer has.
+- **A degraded answer must degrade honestly.** When the artifact cannot be cut exactly, the event reports
+  the position the audio *really* starts at (zero), not the position that was intended. A clock seeded
+  with an intention is a highlight that lies about a sound.
+- **The row's x is the layout's left edge, and its top is the row the character is painted on.** gpui
+  resets the glyph origin to `origin.x` at every wrap boundary, so every row begins there; and it paints
+  the glyph sitting *on* a boundary at the start of the row below, while `position_for_index` resolves
+  that byte to the row above. A band whose top and width come from two different answers to "which row is
+  this byte on" is a band drawn from two different rows.
+- **One rule, one place, when two call sites must agree.** The caret and the band both need the *painted*
+  row for a byte. Extracting that as `wrapped_row_index` is not indirection for its own sake: it is the
+  only way the two can be guaranteed to agree, and it makes the rule — "a boundary byte opens the row
+  below it" — nameable, testable and pinnable.
+- **A container is identified by its bytes, not by the extension someone wrote.** The extension is a
+  label the host sets; a payload whose label disagrees with its header would be cut with the wrong
+  container's arithmetic and produce audio that is silently not the position the highlight claims.
+- **In an 80-bit extended float, the exponent bias is 16383 and the mantissa carries an explicit integer
+  bit.** A field layout is not a guess either: `COMM`'s fields were read off a real render, and the
+  decoder was checked against one — `say` writes 22050 Hz as `400dac44000000000000`.
