@@ -4,7 +4,11 @@ use crate::theme::{ThemeColorRole, ThemeColorToken};
 // render time; first-party UI code keeps stable token names instead of carrying raw RGB literals.
 pub const BG_ROOT: ThemeColorToken = ThemeColorToken(ThemeColorRole::Background);
 pub const BG_SIDEBAR: ThemeColorToken = ThemeColorToken(ThemeColorRole::SidebarBackground);
-pub const BG_RAIL: ThemeColorToken = ThemeColorToken(ThemeColorRole::RailBackground);
+// There is deliberately no `BG_RAIL` here. The mode rail was a vertical column with a ground of its
+// own, and it is now a strip inside the bottom bar; giving it its own token was what let the strip
+// paint a second colour over the bar's. `ThemeColorRole::RailBackground` still exists and still
+// resolves (to the sidebar colour, see `theme::ThemeColors::color`), so a theme that names it is not
+// broken — the shell simply has no surface left that reads it.
 pub const BG_TAB: ThemeColorToken = ThemeColorToken(ThemeColorRole::SurfaceBackground);
 pub const BG_TAB_BAR: ThemeColorToken = ThemeColorToken(ThemeColorRole::TabBarBackground);
 pub const BG_TAB_ACTIVE: ThemeColorToken = ThemeColorToken(ThemeColorRole::TabActiveBackground);

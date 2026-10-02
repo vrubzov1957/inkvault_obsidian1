@@ -20,7 +20,14 @@ pub const CLOSE: &str = "icons/x.svg";
 pub const ARROW_LEFT: &str = "icons/arrow-left.svg";
 pub const ARROW_RIGHT: &str = "icons/arrow-right.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
-pub const COLLAPSE: &str = "icons/collapse.svg";
+/// Expand every folder in the tree: two chevrons pointing away from each other.
+///
+/// A pair, not one chevron. One chevron is the shape a tree row uses to expand *itself*, and this
+/// control acts on the whole tree; two facing outward read as "out, everywhere" and two facing
+/// inward as "in, everywhere", which is the distinction the button's own state has to carry.
+pub const EXPAND_ALL: &str = "icons/expand-all.svg";
+/// Collapse every folder in the tree: the same pair turned to face each other.
+pub const COLLAPSE_ALL: &str = "icons/collapse-all.svg";
 pub const SETTINGS: &str = "icons/settings.svg";
 pub const GIT_BRANCH: &str = "icons/git-branch.svg";
 pub const FILES_FLAT: &str = "icons/files-flat.svg";
@@ -90,7 +97,8 @@ pub const ALL: &[&str] = &[
     ARROW_LEFT,
     ARROW_RIGHT,
     ARROW_UP,
-    COLLAPSE,
+    EXPAND_ALL,
+    COLLAPSE_ALL,
     SETTINGS,
     GIT_BRANCH,
     FILES_FLAT,

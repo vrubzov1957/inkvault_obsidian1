@@ -1,6 +1,6 @@
+use crate::spellcheck::SpellcheckScan;
 use std::{
     fs,
-    ops::Range,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -110,6 +110,30 @@ function suggestionsForWord(checker, word) {
     return out;
 }
 
+// The corrections for the words this pass flagged, computed here rather than on demand later.
+//
+// The expensive part of asking AppKit for a correction is this process, not the lookup: the guess
+// table is an in-memory dictionary. So a pass that already paid for the launch can answer "how many
+// corrections does this word have" for every word it found, and the caller then knows the size of a
+// correction list before it builds the menu that shows it -- which is what stops that menu from
+// growing a row and taking it away again a moment later.
+//
+// Deduplicated by word, so a typo repeated twenty times costs one lookup. Bounded, so a document
+// that is nothing but misspellings cannot turn one pass into an unbounded amount of dictionary work.
+function documentSuggestions(checker, text, ranges) {
+    const out = [];
+    const seen = [];
+    for (const pair of ranges) {
+        if (out.length >= 96) break;
+        const word = text.slice(pair[0], pair[0] + pair[1]);
+        if (!word || word.length === 0) continue;
+        if (seen.indexOf(word) >= 0) continue;
+        seen.push(word);
+        out.push([word, suggestionsForWord(checker, word)]);
+    }
+    return out;
+}
+
 // JXA bridges a missing `NSDictionary` entry as an ObjC `nil` placeholder that is truthy in
 // JavaScript (`typeof value === 'function'`, `String(value) === '[id nil]'`). A plain truthiness
 // test on `objectForKey` therefore cannot tell "the host set this variable" from "the key is
@@ -169,14 +193,16 @@ function run() {
         }
     }
 
-    return JSON.stringify({ ranges: out, preferred: preferred, available: available, used: used });
+    return JSON.stringify({ ranges: out, preferred: preferred, available: available, used: used,
+        suggestions: documentSuggestions(checker, text, out) });
 }
 "#;
 
-/// Ask AppKit's `NSSpellChecker` for all misspelled ranges. AppKit reports `NSRange` locations in
-/// UTF-16 units; conversion to InkVault source offsets happens in the background spellcheck worker.
-/// The Objective-C bridge is hosted by macOS' JXA process so the Rust workspace can keep its
-/// `unsafe_code = "forbid"` invariant and avoid adding a native FFI dependency for one platform hook.
+/// Ask AppKit's `NSSpellChecker` for all misspelled ranges and the corrections for their words.
+/// AppKit reports `NSRange` locations in UTF-16 units; conversion to InkVault source offsets happens
+/// in the background spellcheck worker. The Objective-C bridge is hosted by macOS' JXA process so the
+/// Rust workspace can keep its `unsafe_code = "forbid"` invariant and avoid adding a native FFI
+/// dependency for one platform hook.
 pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
     if word.trim().is_empty() {
         return Ok(Vec::new());
@@ -228,9 +254,9 @@ fn reply_keys(value: &serde_json::Value) -> String {
     )
 }
 
-pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> {
+pub fn spellcheck_scan(text: &str) -> Result<SpellcheckScan, String> {
     if text.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SpellcheckScan::default());
     }
     let request_id = SPELLCHECK_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
@@ -298,7 +324,7 @@ pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> 
                 reply_keys(&encoded)
             )
         })?;
-    Ok(ranges
+    let ranges = ranges
         .iter()
         .filter_map(|value| {
             let pair = value.as_array()?;
@@ -306,7 +332,37 @@ pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> 
             let length = usize::try_from(pair.get(1)?.as_u64()?).ok()?;
             (length > 0).then_some(location..location.saturating_add(length))
         })
-        .collect())
+        .collect::<Vec<_>>();
+    // A missing `suggestions` key is not an error: an older bridge, or a document whose flagged
+    // words had no corrections at all, both answer with ranges and no corrections. The menu treats a
+    // word it has never heard of as "no corrections yet", so degrading to an empty list here is
+    // safe — it costs one extra lookup later, not a wrong answer.
+    let suggestions = encoded
+        .get("suggestions")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    let pair = entry.as_array()?;
+                    let word = pair.first()?.as_str()?.to_owned();
+                    let guesses = pair
+                        .get(1)?
+                        .as_array()?
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .take(10)
+                        .collect::<Vec<_>>();
+                    Some((word, guesses))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(SpellcheckScan {
+        ranges,
+        suggestions,
+    })
 }
 
 #[cfg(test)]
@@ -322,9 +378,10 @@ mod tests {
     #[test]
     fn system_spellcheck_answers_a_whole_document_request_with_ranges() {
         let source = "This is a smaple sentnce with a typo.";
-        let ranges = spellcheck_utf16_ranges(source)
+        let scan = spellcheck_scan(source)
             .expect("a whole-document request must be answered with misspelling ranges");
-        let words = ranges
+        let words = scan
+            .ranges
             .iter()
             .map(|range| &source[range.start..range.end])
             .collect::<Vec<_>>();
@@ -335,6 +392,21 @@ mod tests {
         assert!(
             words.contains(&"sentnce"),
             "expected the second misspelling in {words:?}"
+        );
+        // The same pass has to answer for the words it flagged, or the editor's context menu has no
+        // way to size itself before it opens.
+        let corrected = scan
+            .suggestions
+            .iter()
+            .map(|(word, _)| word.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            corrected.contains(&"smaple"),
+            "expected a correction entry for the first misspelling in {corrected:?}"
+        );
+        assert!(
+            corrected.contains(&"sentnce"),
+            "expected a correction entry for the second misspelling in {corrected:?}"
         );
     }
 

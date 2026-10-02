@@ -5562,3 +5562,242 @@ header. Nothing above this section changes.
   put`; `…shaded by a character rule` → `…the regex syntax is shaded and an escape protects what
   follows`; `…keyed off focus, not off the blink` → `…always in the layout and only its colour
   changes`; `…for five seconds` → `…cross-fade on the strip for three seconds`).
+
+## 35.41. Iteration 55 — a mode rail that is a strip, a bar that belongs to the window, and a spelling block that is sized before it is drawn
+
+Append-only amendment recording [ADR-0054](../adr/0054-iteration-55-horizontal-mode-rail-full-width-bar-and-a-warm-spelling-cache.md).
+It replaces two rules from ADR-0012; the quotations are in that record's `Supersedes:` header. Nothing
+above this section changes.
+
+- **A mode rail cannot live inside the surface it switches.** The rail was the sidebar's first column,
+  so hiding the sidebar hid the modes; it is now a strip inside the bottom bar, which is a sibling of
+  the body row and therefore on screen in every state but editor focus mode. The rail keeps its identity,
+  its persisted order and its drag-reorder gesture — only its axis changes. A reorder insertion point is
+  a **left** edge in a row, not a top border: the vertical rail's top border would draw a line across the
+  bar, and the section rule is emitted only when something follows it.
+- **A strip that spans the window forces every surface it spans to stop at its top edge.** The status bar
+  was the editor column's last child, which is why it ended at the sidebar's right edge; as a root sibling
+  the sidebar and the right pane are its earlier siblings and it is the window's full width. The tab strip
+  moved into the editor column for the same reason in reverse: as a root child it needed a
+  sidebar-coloured spacer to stand in for the panel's width, and that spacer *is* the band of nothing the
+  report describes. Both fixes are one edit: lift the strip into the column, the sidebar's top edge meets
+  the top command bar, and the spacer has nothing left to stand in for.
+- **A preference about a readout must not gate a surface.** `show_status_bar` now gates the readouts child
+  alone, and `render_status` never returns early. The rail is the only way to reach the flat-files and
+  git-changes panels — the command palette has no entries for them — so a setting whose own description
+  names the readouts ("save/indexing state and document statistics") would otherwise take two surfaces off
+  the screen. Editor focus mode is the one thing that hides the bar, and it hides the sidebar and the tab
+  strip with it.
+- **Anything that reserved room for the old bar asks the bar for its inset.** `status_bar_inset` answers
+  "is the bar on screen" from `editor_focus_mode_active()`, not from `show_status_bar`, because the bar's
+  presence and the readouts' presence stopped being the same question. The bar is 28 px, the rail's
+  controls are 22 px with 14 px glyphs, and the active treatment is still `ACCENT` versus `ICON_MUTED` —
+  the active state was always carried by the colour, so shrinking it loses nothing.
+- **A search control opens the surface that searches everything.** The rail's search entry opens the
+  command palette (`on_quick_open(&QuickOpen, …)`), because the palette is the one field that searches
+  commands, file names and note content at once. The sidebar panel keeps its own entry points (its field
+  and `cmd-shift-f` / `SearchAll`), so nothing became unreachable.
+- **The vault selector is top-left chrome and it outlives the panel.** It took the width the folder button
+  and the drag area shared, and the sidebar toggle stays its right neighbour. The folder button is gone;
+  the sidebar footer is deleted and its settings gear moved into the panel's action toolbar. The
+  traffic-light pad stays an explicit child rather than left padding, because padding is not a hitbox and
+  a drag region overlapping a button swallows the button's clicks.
+- **A glyph that changes with the wall clock only moves when the window redraws.** The palette's busy
+  glyph is driven by the frame pump, whose gate now covers `SearchMode::Spotlight`; the palette used to be
+  excluded on the grounds that it had no spinner to turn, which is exactly what made a slow query look like
+  a hang. The field reserves room for the glyph only while it is on screen and the glyph is emitted after
+  the query text so it paints above it.
+- **A badge is a count, not an ordinal, unless the number is an ordinal.** `match_index`/`match_count` are
+  per-file occurrence numbers, so `3 / 22` never meant "file 3 of 22" — but that is what it reads as, and
+  only `crates/search-index` says otherwise. The badge is `match_count` alone (pluralised at one), which is
+  also the number that does not change between two rows of the same file.
+- **A floor on a query belongs to the surface the floor was asked for.** The palette does not ask the
+  indexed content search for a query shorter than `SEARCH_MIN_INDEXED_QUERY_CHARS` (3): one and two
+  characters match nearly every note, so the worker spends its whole budget building a result set nobody
+  can read. The floor sits inside the palette's arm of `maybe_dispatch_search`, after the current-file
+  scope and the empty query have both returned, and it clears `spotlight_content` rather than leaving stale
+  rows as answers to a query that is no longer typed. **The sidebar's search panel is deliberately not
+  floored with it** — that surface is built around short queries and its correction strip offers "did you
+  mean" and a keyboard-layout remap for exactly them. The palette's file-name rows are not floored either:
+  they are ranked in process from an in-memory path index, which is not the cost the floor exists to avoid.
+- **A candidate found by its name is as much a match as one found by its body.** A palette row's file name
+  is marked with the same range finder as a content snippet (`snippet_highlights` against `SEARCH_MATCH_BG`),
+  and its terms come from `spotlight_navigation_layout` when the keyboard-layout remap fired — the rows were
+  found by the remapped query, so marking the typed text would mark nothing on them.
+- **The set of words a spelling menu can be opened on is exactly the set the last pass flagged, so the pass
+  should answer for all of them.** `spell_suggestion_request_at` refuses any offset outside a
+  `spellcheck_ranges` entry. Asking a platform for a correction costs a process launch and the lookup itself
+  is a dictionary hit, so a pass that has already paid for the launch answers for every word it flagged at
+  essentially no extra cost: the corrections ride in with the ranges (`SpellcheckScan { ranges, suggestions }`).
+  The menu reads that cache and never queues a request of its own, so `spelling_block_height` is either
+  exactly the rows it will keep or zero — the height no longer changes after the menu opens.
+- **The cache is keyed by the word lowercased, and an empty list is an answer rather than a miss.** A
+  document that spells one typo `Smaple` in one place and `smaple` in another has one entry. The rebase an
+  edit performs moves the ranges and cannot change what a word spells, so it never invalidates an entry;
+  `clear_spellcheck_pass` drops the ranges and the cache together. The map is replaced wholesale by each
+  applied pass and each backend answers for a bounded number of words (96), so it needs no eviction policy
+  of its own. A word the pass could not answer for draws no block rather than a row that vanishes.
+- **A correction list never contains the word it corrects and stops at its cap.** `dedupe_suggestions`
+  drops blanks, the word itself (case-insensitively) and duplicates, and stops at `MAX_SUGGESTIONS` (10) —
+  a backend can offer the input back, and a menu row that reproduces the typo is a row that does nothing.
+  The normalisation is platform-neutral in `spellcheck.rs`; both backends feed it, so macOS and Windows
+  cannot diverge on what a correction list is.
+- **The `Alt+Enter` popup is an explicit request and still asks the worker directly.** Only the right-click
+  menu stopped asking, so the worker answer has exactly one destination and the routing function that chose
+  between two is gone (`apply_context_menu_spelling_result` deleted).
+- **A guard whose name states a rule that has changed is renamed, not kept.** Iteration 55 renamed the
+  sidebar-shell guard to "…the panel and the bottom bar owns the mode rail", the folder-button guard to
+  "…the top-left chrome is the vault selector and the folder button is gone", and the status-bar guard to
+  "…the status-bar setting gates the readouts and never the mode rail"; the Iteration 30/31 rail guards were
+  repointed at `render_activity_rail`.
+
+## 35.42. Iteration 55 (corrections) — the rail shares the bar's ground and is bounded, indexing reports itself, the sidebar grows a name filter, and a find outline is drawn in the layout that holds it
+
+Append-only amendment recording [ADR-0055](../adr/0055-iteration-55-corrections-the-rail-shares-the-bars-ground-and-the-sidebar-grows-a-name-filter.md).
+It retires the "only its axis changes" half of ADR-0054 §1, the `BG_RAIL` clause of ADR-0054's rail
+validation bullet, and the "`range` is rebased on its line" bullet of ADR-0053 §2; the quotations are in
+that record's `Supersedes:` header. Nothing above this section changes.
+
+- **A surface that is a child of a painting surface paints no ground of its own.** The vertical rail had to
+  paint behind itself, so it carried `BG_RAIL`; as a strip inside the bottom bar it is a child of a surface
+  that already paints, and a second ground on the child is what made the icons read as a darker band under a
+  lighter bar. `BG_RAIL` is gone from `shell.rs` and the bar's single ground is `BG_TAB`. A theme role is
+  **not** a shell token: `ThemeColorRole::RailBackground` is kept (it still resolves, to the sidebar colour)
+  so a theme that names it is not broken, and the shell simply has no surface left that reads it.
+- **A readout is not an event log.** The status strip says what is true right now; "the index finished" is
+  true for a moment and then is simply the state of the world. `IndexFinished` calls `show_notice` (the
+  channel with a TTL that floats over the content) instead of parking a changing number in the strip, and
+  the strip is `.justify_end()` so the space to the right of the mode icons stays empty.
+- **A strip of chrome that can grow without bound will break, so it is bounded by a display rule and one
+  arrow.** `split_activity_rail_plugins` truncates plugin entries to `MAX_ACTIVITY_RAIL_PLUGIN_MODES` (16 —
+  the maximum the user allows to be installed) and splits at `ACTIVITY_RAIL_INLINE_PLUGIN_MODES` (8); the
+  surplus lives behind one overflow arrow, and a rail with no overflow renders no arrow.
+- **A popup's contents are derived, never stored.** Only the open bit is state; the overflow popup recomputes
+  its entries every render from the same split the rail uses, so an entry can be inline or in the popup and
+  never both, and uninstalling a plugin simply drops it from whichever list it was in. Storing the list would
+  create a second copy of a derived fact, and the copy that goes stale is the one that is not on screen.
+- **A control that opens something shows the direction it will open.** The overflow arrow points up while it
+  will open a popup above the bar and down once that popup is open, and takes the accent colour while open.
+  It is not a `rail_button`: that helper builds *modes* with persisted positions, and this is chrome with no
+  position that must never be a reorder drop target.
+- **A name filter is not a search.** The sidebar's filter narrows the names already on screen and does nothing
+  else — it never reaches `maybe_dispatch_search`, never touches the index, and never changes which files
+  exist. A query matching no name shows an empty list, which is the honest answer to "show me the names
+  containing this".
+- **A filter must see inside collapsed folders, and it must keep a match's ancestors.** A filter that honoured
+  the collapsed state would hide a match inside a collapsed folder — the exact case a filter exists to rescue.
+  The projection is taken with **every** folder open, then a single reverse pre-order pass keeps a row when
+  its own name matches or when something below it survived; read backwards, "something below me survived" is
+  exactly "the deepest survivor is deeper than I am". A folder kept only by its own name shows no children
+  (`expanded` false), because nothing below it matched.
+- **A filter is applied on top of a cache, never folded into the cache key.** The tree projection cache exists
+  to avoid rebuilding an expensive ordering; keying it on the query too would throw the cached tree away on
+  the first keystroke, which is the cost the cache exists to avoid.
+- **A button that toggles between two states draws the direction it will take.** The sidebar's
+  expand/collapse-all control reads the tree's real state (`any_expanded`) and paints `COLLAPSE_ALL` (chevrons
+  facing each other) or `EXPAND_ALL` (chevrons pointing away). Two new SVGs are registered in `assets.rs` and
+  declared in `icons.rs`; the old single `collapse.svg` and the `COLLAPSE` constant are deleted, because a
+  glyph that means "collapse" in one state and "expand" in the other lies in one of them.
+- **A field belongs at the top of the list it filters.** The vault switcher's name-search field is now the
+  popup's first child (the menu header), ahead of the rule and the management rows, instead of its last. Its
+  body moved verbatim into `render_vault_switcher_search_field`, so its caret, selection, placeholder and
+  `ElementInputHandler` wiring are unchanged.
+- **Claiming the keyboard means clearing the other claimants.** Four surfaces now want the platform input
+  session (vault switcher, sidebar search, find bar, sidebar name filter) and exactly one may hold it.
+  `focus_sidebar_filter` clears the other three focus bits, and every other surface that takes focus clears
+  `sidebar_filter.focused` in return; `editor_accepts_platform_input` and the `*_targets_editor` gates exclude
+  the filter so a keystroke typed into it can never reach the editor. The filter is a real
+  `ElementInputHandler`, so hotkeys, copy/cut/paste, select-all, double-click word selection and IME behave as
+  in every other field; its clear control's slot and its painting share one condition (see below).
+- **The filter row is the tab bar's height, and its clear control rides inside the field.** The row that
+  meets the tab strip is `SIDEBAR_FILTER_HEIGHT = TABBAR_HEIGHT`, not a height of its own, because a shorter
+  row leaves a seam where the sidebar's top edge steps in under the strip. The row draws **no rule** of its
+  own — a divider under it separates the field from the list it filters rather than from the chrome above it
+  — and the field pads on the **left only**, because its right edge belongs to the clear control. The control
+  is painted absolutely inside the field and **last** (after the input handler, so it is what the pointer
+  meets), it is claimed by the same `!query.is_empty()` condition that reserves its slot, and it is **not**
+  `.invisible()`: an unpainted control that still claims layout space is the defect this replaces.
+- **A dialog is bounded by the window it floats in, and a modal need not grey the content it asks about.**
+  The plugin chooser's bound is `max_h(relative(1.0))` — the overlay's own box, which its `p(px(12.0))` turns
+  into "the window less one margin" — not a fraction of the window, which clipped the last command card. The
+  overlay paints **no fill**: a scrim over the editor hides the note the dialog asks about, and the choice it
+  offers is about that note. The dialog reads as a window from its own border and shadow, and the overlay
+  still `.occlude()`s the pointer. Because the fill was the only thing the occlusion skip produced for this
+  dialog, the skip was split: the workspace is built behind the chooser (the full-pane transform preview
+  keeps its skip), `editor_accepts_platform_input` gains `&& self.plugin_command_picker.is_none()`, and
+  `on_key_down` stops every key at the dialog except Escape, which it handles above the stop.
+- **A found hit is centred, and the viewport moves only when the hit is off screen.** The editor's ordinary
+  scroll puts a line against the top edge, the wrong place for a result the eye is landing on. A find hit is
+  queued as `EditorScrollRequest { source_line, centred: true }` — the same animation path every editor
+  scroll takes — and lands centred by scrolling to the top and then pulling up by **half the measured
+  viewport** (`scroll_by(px(-half_viewport))`, which the list clamps at the document start). The viewport is
+  **not** moved when `editor_source_line_is_on_screen` already shows the block; the centred request has its
+  own field (`pending_centred_scroll_source_line`) so the two kinds of scroll never share a slot.
+- **The match counter is an attachment to the bar, not a row of it, and it reads as a sentence.** As a row it
+  read as a third field and made the bar tall enough to cover a line of the note it reported on; it is now a
+  sibling of the bar in a positioned wrapper (`find-in-file-block`, `items_end`), hung off the bar's
+  bottom-right corner, so the bar shrinks by the row it vacated. The block is its own surface (`BG_TAB`,
+  `rounded_md`) and only as wide as the wider of its two readings, sized by an invisible copy of both so a
+  message replacing the count does not resize it. `find_count_label` reads `1 of 72 matches` (and
+  `No matches` at a fainter alpha), never the slash form.
+- **When a bounded dialog must fit its content, compact the fixed chrome and make the content
+  non-shrinkable.** A bound that is the window can only stop the dialog from *growing*; something inside
+  still has to fit, and with the default `flex_shrink: 1` the thing that gave way was a command card — the
+  second card of a two-command plugin came out 50.5 px against the first card's 68.5 px, which reads as
+  "the bottom item is clipped" but is the card *shrinking*. The card is `flex_none()` (its height **is** its
+  content), the scroll viewport is the only child allowed to shrink, and the fixed chrome is one step
+  tighter (`p_4` + `gap_3` + the card's `py_2`) so the content fits the cap instead of the cap trimming the
+  content. Never let a content row be the child that gives way.
+- **A find outline is drawn in the layout that holds the range, and the range is in that layout's own byte
+  space.** A row whose Markdown marker hangs is shaped as **two** layouts — the marker and the text after it
+  — so there is no such thing as "the row's byte space" for a caller to guess at, and the outline that was
+  built only on the unsplit path left every list item and every indented row with no highlight at all. One
+  builder, `find_match_outline_overlay(layout, visible_offset, ranges, active)`, is called for the prefix
+  layout at offset 0 and for the body layout at the prefix byte, from the *same* row-relative range set;
+  each call clamps a range to its own span and rebases it, so a range is drawn by the half of the row that
+  holds it and a range wholly in the other half contributes nothing. `range_row_rects` therefore takes a
+  range already in the layout's byte space and has **no** `text` parameter — the rebase on a passed-in
+  string could only ever be the identity, because a row's visible text never contains a line ending (assert
+  it: `a_rows_visible_text_never_contains_a_line_ending` covers the editing, Reading and plain
+  projections), and it was wrong by construction on a two-layout row.
+- **A layout is read at paint time, when it is shaped — never while the row is being built.** `TextLayout`
+  creates its shaped inner in `prepaint`, one phase after `render`, and `TextLayout::len` unwraps that inner,
+  so a length read while the row was being built panicked on the very first editor block and took the window
+  with it (the panic unwinds back through GPUI's recursive prepaint stack, which is why the crash report reads
+  as a stack overflow). A builder may ask only the questions that do not need the layout — "is there anything
+  to draw at all" — and must leave the span, the clamp and the row rectangles inside the paint closure. That
+  is where `range_row_rects` already read the layout on the unsplit path, which is exactly why no unit test
+  could see the regression: it needs a real window, a real `prepaint`, and a block.
+- **A run that collapses a source range can only answer for the whole of it.** A collapsed run draws one
+  visible token for a whole source range — the `• ` a list marker becomes, the `IMAGE · x` an embed becomes,
+  the ` ` a soft line break becomes — so there is no per-byte rendering to map a partial match onto. A match
+  that covers the token *is* the token and answers with the label; a match that only touches it has no
+  visible counterpart and answers nothing. Answering the label for a touch is what outlined a Markdown
+  marker the writer never matched — the `*` or `#` at the start of a line lighting up while the text beside
+  it stayed plain.
+- **A line is not a row, so a scroll that centres a hit centres the row the hit is on.** Pulling up by half
+  the viewport after scrolling the line to the top places the line's **first** row in the middle; a
+  soft-wrapped line is several rows, so a hit on the third of them landed low on the screen. The request
+  carries the hit's **byte** (`pending_centred_scroll_offset`, not the line) as well as the line the tween
+  interpolates, and the pull-up is shortened by the row's offset inside its block. That offset is the
+  difference of two measurements from **one captured snapshot** — the row's y from `spoken_row_extent` (the
+  helper the Read Aloud band already uses to name a row) and the block's top from the hit-testing geometry
+  the editor keeps — which makes it **scroll-invariant**: the row and its block move together, so the
+  correction cannot grow with the scroll it causes. Everything unmeasurable answers zero, i.e. the plain
+  half-viewport rule, which is what the tween's travelling frames get. The byte resolves to its block
+  through the projection, never through `EditorAdapter::source`, which materialises the whole rope and would
+  run once per tween frame.
+- **A guard whose name states a rule that has changed is renamed, not kept.** The Iteration 30 rail guard was
+  repointed from `plugin_rail_commands` to `inline_plugins` (the same "a rule with nothing after it separates
+  nothing" rule, against the variable the split now produces), and twelve new Iteration 55 guards were added.
+  The first five: the bar carries no index readout and its readouts are right-aligned; the plugin modes are
+  capped and the surplus lives behind one arrow; the expand/collapse control shows the direction it will
+  take; the vault switcher name filter is the menu header, not its footer; the sidebar name filter is a real
+  field over the names on screen. The second five (the second review round): the sidebar filter row is the
+  tab bar's height and its clear control rides inside the field; the plugin command chooser is bounded by the
+  window and paints no scrim; the chooser is a dialog over a live workspace and owns the keyboard while it is
+  open; a find hit is centred and only scrolls when it is off screen; the find counter is a narrow
+  right-aligned block hung off the bar and reads as a sentence. The third pair (the third review round): a
+  command card is never the child that gives way; a find outline is drawn in the layout that holds the range.
+  The Iteration 54 wrapped-outline guard was repointed at the same time — it no longer asserts a rebase,
+  because there is no line start to rebase on.

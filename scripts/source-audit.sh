@@ -404,7 +404,7 @@ check "tree sort mode persists in session" grep_q 'tree_sort: TreeSortMode' crat
 check "tree default sort keeps folders first with deterministic lowercase name order" bash -c 'gq -q "default_with_folders_first" crates/app/src/ui/file_tree.rs && gq -q "to_lowercase" crates/app/src/ui/file_tree.rs && gq -q "a.name.cmp" crates/app/src/ui/file_tree.rs'
 check "tree sort control cycles real sort state" grep_q 'this\.vault\.tree_sort = this\.vault\.tree_sort\.next\(\)' crates/app/src/ui/window.rs
 check "collapse-tree control clears expanded paths" grep_q 'this\.vault\.expanded\.clear\(\)' crates/app/src/ui/window.rs
-check "sidebar renderer owns activity rail and tree as one shell" bash -c 'gq -q "fn render_sidebar" crates/app/src/ui/window.rs && gq -A190 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "RAIL_WIDTH" && gq -A190 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "render_tree(cx)" && gq -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs'
+check "sidebar renderer owns the panel and the bottom bar owns the mode rail" bash -c 'gq -q "fn render_sidebar" crates/app/src/ui/window.rs && gq -A190 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "render_tree(cx)" && ! gq -A190 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "render_activity_rail" && gq -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs'
 check "tree context exposes move trash and reveal" bash -c 'gq -q "context-move" crates/app/src/ui/window.rs && gq -q "context-trash" crates/app/src/ui/window.rs && gq -q "context-reveal" crates/app/src/ui/window.rs'
 check "dirty affected notes flush before file operations" grep_q 'Saving affected notes before file operation' crates/app/src/ui/window.rs
 check "move uses identity-preserving known-operation reconcile" bash -c 'gq -q "move_to(&root, &from" crates/app/src/ui/window.rs && test "$(grep -c "full_reconcile_after_rename" crates/app/src/ui/window.rs)" -ge 3'
@@ -433,7 +433,28 @@ check "vault switching waits for durable saves" bash -c 'gq -q "struct PendingVa
 check "vault switching replaces current workspace root rather than opening a second vault window" grep_q 'window\.replace_root\(app, move \|window, cx\|' crates/app/src/ui/window.rs
 check "vault switching rechecks durable state after target preparation" bash -c 'gq -q "let can_replace" crates/app/src/ui/window.rs && gq -q "New edits arrived while opening the next vault" crates/app/src/ui/window.rs'
 check "folder rail button restores file-tree mode" bash -c 'gq -A55 "fn rail_open_vault_button" crates/app/src/ui/window.rs | grep -q "show_file_tree"'
-check "folder top button restores file-tree mode" bash -c 'gq -A20 "fn top_open_vault_button" crates/app/src/ui/window.rs | grep -q "show_file_tree"'
+check "the top-left chrome is the vault selector and the folder button is gone" bash -c 'gq -q "fn top_vault_selector" crates/app/src/ui/window.rs && ! gq -q "top_open_vault_button" crates/app/src/ui/window.rs && ! gq -q "top-open-vault\"" crates/app/src/ui/window.rs && gq -A30 "fn top_vault_selector" crates/app/src/ui/window.rs | grep -q "vault-switcher-trigger" && gq -A30 "fn top_vault_selector" crates/app/src/ui/window.rs | grep -q "toggle_vault_switcher" && python3 - <<"PY55A"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+topbar = body("render_topbar")
+# The selector takes the whole strip left of the sidebar toggle, which is what the folder button and
+# the drag area used to share. A selector that stopped at a fixed width would clip the vault name in
+# exactly the state where it is the only way to change vaults.
+selector = topbar.index("self.top_vault_selector(cx)")
+toggle = topbar.index("self.top_toggle_sidebar_button(cx)")
+assert selector < toggle, "the selector is the left neighbour of the toggle"
+assert topbar.index("WindowControlArea::Drag") < selector, "the traffic-light pad is not a hitbox for the selector"
+PY55A'
 check "sidebar hidden state is enforced before rail/tree rendering" bash -c 'gq -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs && gq -q "when_some(sidebar" crates/app/src/ui/window.rs'
 check "sidebar visibility is vault-owned with an app fallback" bash -c 'gq -q "pub sidebar_visible: bool" crates/core/src/session.rs && gq -q "pub sidebar_visible: bool" crates/core/src/vault/metadata.rs && gq -q "presentation.sidebar_visible = self.app.sidebar_visible" crates/app/src/ui/window.rs && ! gq -q "normal_sidebar_visible" crates/app/src/ui/window.rs'
 check "sidebar resize handle uses horizontal resize cursor" bash -c 'gq -q "sidebar-resize-handle" crates/app/src/ui/window.rs && gq -q "CursorStyle::ResizeLeftRight" crates/app/src/ui/window.rs'
@@ -443,7 +464,32 @@ check "settings overlay occludes workspace hit testing" bash -c 'gq -A90 "fn ren
 check "settings interface page mutates real sidebar/status settings" bash -c 'gq -q "settings-sidebar-visible" crates/app/src/ui/window.rs && gq -q "settings-status-visible" crates/app/src/ui/window.rs'
 check "settings editor page mutates persisted font size" bash -c 'gq -q "settings-font-smaller" crates/app/src/ui/window.rs && gq -q "settings-font-larger" crates/app/src/ui/window.rs && gq -q "editor_font_size" crates/app/src/ui/window.rs'
 check "settings files page mutates real tree sort" grep_q 'settings-tree-sort' crates/app/src/ui/window.rs
-check "status-bar setting affects actual status bar" grep_q 'if !self\.app\.settings\.show_status_bar' crates/app/src/ui/window.rs
+check "the status-bar setting gates the readouts and never the mode rail" bash -c 'python3 - <<"PY55B"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+status = body("render_status")
+# The bar is the only home the mode rail has, and the rail is the only way to reach the flat-files
+# and git-changes panels, so a preference about readouts may not take it off the screen. The setting
+# is read once, into a local, and the gate is on the readouts child alone.
+assert "let readouts = self.app.settings.show_status_bar;" in status, status
+rail = status.index("let rail = self.render_activity_rail(cx);")
+gate = status.index(".when(readouts, |bar| {")
+assert rail < gate, "the rail is built outside the setting gate"
+assert "show_status_bar" not in status[gate:], "nothing inside the gate reads the setting again"
+# And the bar is not conditional at all: a renderer that returned an empty div when the setting was
+# off is exactly the shape that made the rail unreachable.
+assert "return div();" not in status, "the bar is never skipped"
+PY55B'
 check "context menu explicitly occludes underlying hitboxes" bash -c 'gq -A35 "fn render_context_menu" crates/app/src/ui/window.rs | grep -q "occlude()"'
 check "context menu has visible hover and active states" bash -c 'gq -A25 "let item_base" crates/app/src/ui/window.rs | grep -q "hover" && gq -A25 "let item_base" crates/app/src/ui/window.rs | grep -q "active"'
 check "quick-open overlay also occludes underlying hitboxes" bash -c 'gq -B5 -A12 "\.occlude()" crates/app/src/ui/window.rs | grep -q "MODAL_WIDTH"'
@@ -891,7 +937,7 @@ check "editor and transform preview overdraw are bounded like viewport prefetch"
 check "32ms session capture does not request a second repaint for every crossed line" bash -c 'gq -A55 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "visual_state_changed" && ! gq -A55 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "return session_changed"'
 check "editor list does not deep-clone VisualBlock for every materialized row" bash -c '! gq -Fq "map_for_list.blocks[index].clone()" crates/app/src/ui/window.rs && gq -q "block_index: usize" crates/app/src/ui/window.rs && gq -q "fn block(&self) -> &VisualBlock" crates/app/src/ui/window.rs'
 check "code-copy payload allocation is deferred until click" bash -c 'gq -q "fn code_block_copy_range" crates/app/src/ui/window.rs && ! gq -q "fn code_block_copy_text" crates/app/src/ui/window.rs && gq -A70 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "on_click" && gq -A70 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "to_owned()"'
-check "plugin modals skip the fully occluded workspace and transform stores pre-split cached lines" bash -c 'gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window.rs && gq -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window.rs && gq -q "let plugin_command_picker_open = self.plugin_command_picker.is_some()" crates/app/src/ui/window.rs && gq -A12 "let transform_preview_open" crates/app/src/ui/window.rs | grep -q "transform_preview_open || plugin_command_picker_open"'
+check "the full-pane plugin preview skips the fully occluded workspace and transform stores pre-split cached lines" bash -c 'gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window.rs && gq -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window.rs && gq -A2 "let transform_preview_open" crates/app/src/ui/window.rs | grep -q "let shell = if transform_preview_open {" && ! gq -q "plugin_command_picker_open" crates/app/src/ui/window.rs'
 check "minimap has foreground wheel ownership and platform input is scoped to editor text surface" bash -c 'gq -q "editor-minimap-interaction" crates/app/src/ui/window.rs && gq -A30 "editor-minimap-interaction" crates/app/src/ui/window.rs | grep -q "stop_propagation" && gq -q "editor-scroll-surface" crates/app/src/ui/window.rs && gq -A75 "if editor_accepts_platform_input" crates/app/src/ui/window.rs | grep -q "window.handle_input"'
 check "minimap code gray differs from editor background and paints fenced surfaces" bash -c 'gq -q "background: bgra(BG_EDITOR)" crates/app/src/ui/minimap.rs && gq -q "code_background: bgra(MINIMAP_CODE_BG)" crates/app/src/ui/minimap.rs && gq -q "code_surface_is_visually_distinct_from_minimap_background" crates/app/src/ui/minimap.rs && gq -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
 check "Editor focus control is visible beside reading mode in the top command bar and has command/menu fallbacks" bash -c 'gq -A120 "fn render_topbar" crates/app/src/ui/window.rs | grep -q "render_reading_mode_control" && gq -A120 "fn render_topbar" crates/app/src/ui/window.rs | grep -q "render_editor_focus_control" && gq -q "ToggleEditorFocus" crates/app/src/commands.rs && gq -q "cmd-shift-enter.*ToggleEditorFocus" crates/app/src/keymap.rs && gq -q "Focus Editor.*ToggleEditorFocus" crates/app/src/platform/app_menu.rs && gq -q "editor.toggle_focus" crates/app/src/spotlight/commands.rs'
@@ -1280,7 +1326,27 @@ check "Iteration 30 Read Aloud restart keeps private audible state and empty-pla
 check "Iteration 30 Read Aloud keeps bounded concurrent synthesis and a following prefetch path" bash -c 'gq -q "MAX_SYNTHESIS_IN_FLIGHT: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "fn prefetch_read_aloud_following" crates/app/src/ui/window.rs && gq -q "prefetch_read_aloud_following(self.read_aloud.generation)" crates/app/src/ui/window.rs'
 check "Iteration 30 speech projection reuses Reading semantics and strips TTS formatting noise" bash -c 'gq -q "build_reading_display_map" crates/core/src/speech.rs && gq -q "list_content_start" crates/core/src/speech.rs && gq -q "normalized.ch = '''.'''" crates/core/src/speech.rs && gq -q "list_items_keep_structural_pauses_while_sharing_provider_chunks" crates/core/src/speech.rs'
 check "Iteration 30 activity rail persists separate system and Community Plugin orders" bash -c 'gq -q "pub activity_rail_system_order" crates/core/src/session.rs && gq -q "pub activity_rail_plugin_order" crates/core/src/session.rs && gq -q "enum ActivityRailSection" crates/app/src/ui/window.rs && gq -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window.rs && gq -q "reordered_activity_rail_preference" crates/app/src/ui/window.rs'
-check "Iteration 30 Community Plugin rail remains below a visible section separator" bash -c 'gq -A45 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "BORDER.with_alpha(0.35)" && gq -A55 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "rail_plugin_button"'
+check "Iteration 30 Community Plugin rail remains after a visible section separator" bash -c 'gq -q "const RAIL_SECTION_DIVIDER_ALPHA: f32 = 0.35;" crates/app/src/ui/window.rs && gq -A45 "fn render_activity_rail" crates/app/src/ui/window.rs | grep -q "BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA)" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window.rs | grep -q "rail_plugin_button" && python3 - <<"PY55C"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+rail = body("render_activity_rail")
+# The rail reads left to right, so the section rule is a one-pixel *vertical* element between the
+# system modes and the plugin commands, and the plugins come after it.
+divider = rail.index("RAIL_SECTION_DIVIDER_WIDTH")
+assert divider < rail.index("rail_plugin_button"), "the plugin entries follow the rule"
+assert ".h(px(RAIL_SECTION_DIVIDER_HEIGHT))" in rail, "the rule is a vertical element, not a spacer"
+assert "if !inline_plugins.is_empty()" in rail, "a rule with nothing after it separates nothing"
+PY55C'
 check "Iteration 30 report is bundled" test -f docs/iteration_reports/inkvault-iteration-30-report.md
 
 # Iteration 31: medium TTS batches, adaptive diagnostics/recording, plugin visuals, workflow repair
@@ -1299,7 +1365,7 @@ PY2'
 check "Iteration 31 background TTS recording remains a separate file-backed provider render lane" bash -c 'gq -q "pub struct ReadAloudRecorder" crates/app/src/plugins/read_aloud.rs && gq -q "inkvault-tts-recording" crates/app/src/plugins/read_aloud.rs && gq -q "pub struct RecordingAssembler" crates/app/src/plugins/tts_host.rs && gq -q "temp_path: Option<PathBuf>" crates/app/src/plugins/tts_host.rs && gq -q "finish_to_downloads" crates/app/src/plugins/tts_host.rs && gq -q "BACKGROUND RECORD" crates/app/src/ui/window.rs && gq -q "read-aloud-launch-render" crates/app/src/ui/window.rs'
 check "Iteration 31 plugin manifests carry bounded SVG visual metadata and dist packages copy it" bash -c 'gq -q "pub icon: Option<String>" crates/app/src/plugins/manifest.rs && gq -q "pub color: Option<String>" crates/app/src/plugins/manifest.rs && gq -q "fn validate_icon_file" crates/app/src/plugins/store.rs && gq -q "plugin-icons/" crates/app/src/assets.rs crates/app/src/ui/icons.rs && gq -q "cp .*icon.svg.*dist/icon.svg" plugins/markdown-cleanup/Justfile && gq -q "cp .*icon.svg.*dist/icon.svg" plugins/read-aloud/Justfile && test -f plugins/markdown-cleanup/icon.svg && test -f plugins/read-aloud/icon.svg'
 check "Iteration 31 TTS transport assets remain bundled and health indicators stay intact" bash -c 'for f in tts-play tts-pause tts-retry tts-stop tts-previous tts-next tts-previous-paragraph tts-next-paragraph tts-follow tts-record; do test -f "crates/app/assets/icons/$f.svg" || exit 1; done && gq -q "for offset in 0..3" crates/app/src/ui/window.rs'
-check "Iteration 31 Activity Rail still separates persisted System and Community ordering" bash -c 'gq -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window.rs && gq -A45 "fn render_sidebar" crates/app/src/ui/window.rs | grep -q "BORDER.with_alpha(0.35)" && gq -q "activity_rail_system_order" crates/core/src/session.rs && gq -q "activity_rail_plugin_order" crates/core/src/session.rs'
+check "Iteration 31 Activity Rail still separates persisted System and Community ordering" bash -c 'gq -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window.rs && gq -A45 "fn render_activity_rail" crates/app/src/ui/window.rs | grep -q "ordered_activity_rail_system_keys" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window.rs | grep -q "ordered_activity_rail_plugin_commands" && gq -q "activity_rail_system_order" crates/core/src/session.rs && gq -q "activity_rail_plugin_order" crates/core/src/session.rs'
 check "Iteration 31 macOS release environment is job-scoped and normal CI has no push trigger" bash -c 'gq -A8 "^jobs:" .github/workflows/release-macos.yml | grep -q "environment: release" && ! gq -q "^environment:" .github/workflows/release-macos.yml && gq -q "workflow_dispatch:" .github/workflows/release-macos.yml && gq -q "pull_request:" .github/workflows/ci.yml && gq -q "workflow_dispatch:" .github/workflows/ci.yml && ! gq -q "^[[:space:]]*push:" .github/workflows/ci.yml'
 check "Iteration 31 correction restores conservative row prepaint and keeps frame-local editor bookkeeping compact" bash -c 'python3 - <<"PY2"
 from pathlib import Path
@@ -1895,7 +1961,7 @@ assert (quote + backslash * 2 + quote) in body, "a real hard break is rewritten 
 assert "dropped.binary_search" in source, "the dropped-line set is searched, not scanned per line"
 PY48D'
 check "Iteration 48 markdown cleanup rules carry regression tests" bash -c 'gq -Fq "fn trailing_whitespace_goes_but_an_explicit_hard_break_survives(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn runs_of_blank_lines_collapse_to_one(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_line_holding_only_a_marker_is_dropped_unless_it_owns_nested_content(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn list_marker_padding_is_tightened_to_one_space(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn tightening_marker_padding_never_reparents_a_neighbouring_line(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_document_ends_with_exactly_one_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn stripping_indentation_never_flattens_a_nested_list(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_setext_heading_underline_is_not_an_empty_list_item(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn the_links_appendix_owns_the_trailing_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn an_already_clean_document_is_left_byte_identical(" crates/markdown-cleanup/src/lib.rs'
-check "Iteration 48 the plugin command chooser names its target and is height bounded" bash -c 'gq -Fq "target_file_name: Option<String>," crates/app/src/ui/window.rs && gq -q "fn active_document_file_name" crates/app/src/ui/window.rs && gq -Fq "target_file_name: self.active_document_file_name()," crates/app/src/ui/window.rs && gq -Fq ".max_h(relative(0.85))" crates/app/src/ui/window.rs && gq -Fq ".max_h(rems(400.0 / 16.0))" crates/app/src/ui/window.rs && ! gq -q "when(command_count > 4" crates/app/src/ui/window.rs'
+check "Iteration 48 the plugin command chooser names its target and is height bounded" bash -c 'gq -Fq "target_file_name: Option<String>," crates/app/src/ui/window.rs && gq -q "fn active_document_file_name" crates/app/src/ui/window.rs && gq -Fq "target_file_name: self.active_document_file_name()," crates/app/src/ui/window.rs && gq -Fq ".max_h(relative(1.0))" crates/app/src/ui/window.rs && gq -Fq ".max_h(rems(400.0 / 16.0))" crates/app/src/ui/window.rs && ! gq -q "when(command_count > 4" crates/app/src/ui/window.rs'
 check "Iteration 48 plugin readme documents the rule set it applies" bash -c 'gq -q "MD009" plugins/markdown-cleanup/README.md && gq -q "MD012" plugins/markdown-cleanup/README.md && gq -q "MD030" plugins/markdown-cleanup/README.md && gq -q "MD047" plugins/markdown-cleanup/README.md && gq -q "MD064" plugins/markdown-cleanup/README.md'
 check "Iteration 48 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0041-iteration-48-find-replace-virtualized-search-and-markdown-rule-set.md && gq -q "ADR-0041" docs/adr/README.md && gq -q "35.28. Iteration 48" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-48-report.md'
 
@@ -1942,7 +2008,7 @@ assert ".overflow_y_scroll()" in body, "a bound is only useful if the viewport s
 PY49C'
 check "Iteration 49 the separator command is bound and inserts a lone rule" bash -c 'gq -q "InsertSeparator," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"cmd-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "fn on_insert_separator" crates/app/src/ui/window.rs && gq -q "fn apply_markdown_separator" crates/app/src/ui/window.rs && gq -q "on_action(cx.listener(Self::on_insert_separator))" crates/app/src/ui/window.rs && gq -q "MenuItem::action(\"Insert Separator\", InsertSeparator)" crates/app/src/platform/app_menu.rs && gq -q "pub fn insert_markdown_separator" crates/core/src/document/editor_adapter.rs && gq -q "fn is_thematic_break_line" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_lands_between_blank_lines_on_a_content_line(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_adds_no_blank_line_when_the_neighbourhood_already_has_one(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_is_inert_on_a_line_that_already_holds_a_break(" crates/core/src/document/editor_adapter.rs'
 check "Iteration 49 links are underlined and web destinations open in the system browser" bash -c 'gq -q "pub fn external_link_at" crates/core/src/links.rs && gq -q "fn is_external_target" crates/core/src/links.rs && gq -q "TextStyleId::Link" crates/app/src/ui/editor_block.rs && gq -q "wavy: false" crates/app/src/ui/editor_block.rs && gq -q "enum LinkDestination" crates/app/src/ui/window.rs && gq -q "LinkDestination::External" crates/app/src/ui/window.rs && gq -q "cx.open_url(&url)" crates/app/src/ui/window.rs && ! gq -q "open_internal_link_at" crates/app/src/ui/window.rs && gq -Fq "fn external_link_at_is_the_complement_of_the_vault_link_lookup(" crates/core/tests/link_resolution.rs && gq -Fq "fn external_link_at_refuses_schemes_that_are_not_web_destinations(" crates/core/tests/link_resolution.rs'
-check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window.rs && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window.rs && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window.rs && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window.rs && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window.rs && gq -Fq "format!(\"{} Loading\", loading_spinner_glyph())" crates/app/src/ui/window.rs && gq -A4 "if self.search.mode == SearchMode::Global && self.search.search_in_flight {" crates/app/src/ui/window.rs | grep -q "changed = true;"'
+check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window.rs && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window.rs && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window.rs && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window.rs && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window.rs && gq -Fq "format!(\"{} Loading\", loading_spinner_glyph())" crates/app/src/ui/window.rs && gq -A4 "if self.search.search_in_flight" crates/app/src/ui/window.rs | grep -q "changed = true;"'
 check "Iteration 49 a search row keeps its match on screen and its hover card carries the note" bash -c 'gq -q "fn excerpt_around_ranges_to_width" crates/app/src/ui/window.rs && gq -q "fn match_centred_char_window" crates/app/src/ui/window.rs && gq -q "pub fn search_preview_excerpt" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_CHARS: usize = 200;" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_LINES: usize = 5;" crates/app/src/ui/search_panel.rs && gq -q "fn begin_search_result_tooltip" crates/app/src/ui/window.rs && gq -q "fn attach_file_tooltip_preview" crates/app/src/ui/window.rs && gq -q "file_tooltip_pending_preview" crates/app/src/ui/window.rs && gq -q "const TOOLTIP_PREVIEW_LINE_CHARS: usize" crates/app/src/ui/window.rs && gq -q "fn search_result_tooltip_key" crates/app/src/ui/window.rs && gq -Fq "fn match_centred_window_never_clips_the_front_of_a_long_match(" crates/app/src/ui/window.rs && gq -Fq "fn preview_caps_context_by_characters_as_well_as_lines(" crates/app/src/ui/search_panel.rs && gq -Fq "fn preview_centres_on_the_hint_and_reports_the_match_inside_it(" crates/app/src/ui/search_panel.rs'
 check "Iteration 49 both search fields use a UTF-16 selection model with word and line clicks" bash -c 'gq -q "pub query_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub replace_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection_text" crates/app/src/models/find_state.rs && gq -q "pub fn set_focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn select_all_focused" crates/app/src/models/find_state.rs && gq -q "fn search_input_word_utf16" crates/app/src/ui/window.rs && gq -q "fn word_range_utf16" crates/app/src/ui/window.rs && gq -Fq "fn select_all_copies_and_replaces_the_whole_field(" crates/app/src/models/find_state.rs && gq -Fq "fn the_two_fields_keep_independent_selections(" crates/app/src/models/find_state.rs && gq -Fq "fn word_range_utf16_counts_astral_characters_as_surrogate_pairs(" crates/app/src/ui/window.rs && python3 - <<"PY49D"
 from pathlib import Path
@@ -1987,7 +2053,7 @@ def body(name):
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
 prepare = body("prepare_editor_surface")
-assert prepare.count("request_animated_editor_scroll") >= 2, "both pending-scroll kinds must animate"
+assert prepare.count("request_animated_editor_scroll") >= 3, "every pending-scroll kind must animate"
 assert "start_pending_editor_scroll_tween" not in prepare, "a tween must not be started inside a render"
 assert "start_pending_editor_scroll_tween(cx)" in body("tick"), "the frame pump is what starts the queued tween"
 PY49F'
@@ -2150,15 +2216,27 @@ def body(name):
     return chunk[: chunk.rindex("}") + 1]
 arm = source[source.index("ContextMenuTarget::Editor => {"):]
 arm = arm[:arm.index("ContextMenuTarget::Document => {")]
-assert "context-spelling" in arm, "the suggestion block belongs to the editor arm"
-assert arm.index("context-spelling") < arm.index("context-cut"), (
+assert "CONTEXT_MENU_SPELLING_ROW_IDS" in arm, "the suggestion block belongs to the editor arm"
+assert arm.index("CONTEXT_MENU_SPELLING_ROW_IDS") < arm.index("context-cut"), (
     "corrections sit above Cut/Copy/Paste, which is the whole point of the feature"
 )
 assert arm.index("context-cut") < arm.index("context-copy"), "the existing rows keep their order"
-assert "Checking spelling" in arm, "an in-flight request shows a placeholder instead of blocking"
+# No placeholder row. The corrections are resolved before the menu is built, so the block is either
+# exactly the rows it will keep or nothing at all; a row that is painted and then taken away is the
+# jump the report describes. The cache lookup is the only source, and the block is guarded on the
+# list being non-empty rather than on an Option being present.
+assert "Checking spelling" not in arm, "the menu never waits for an answer"
+assert "spelling.suggestions.is_empty()" in arm, "an empty answer draws no block"
 # Right-click must not move the caret, so the offset comes from the painted rows and is carried on
-# the menu rather than read back from the selection.
-assert "editor_offset_for_pointer" in body("request_context_menu_spelling") or "SourceOffset" in body("request_context_menu_spelling")
+# the menu rather than read back from the selection. `request_context_menu_spelling` only *has* the
+# parameter, so asserting on its body would be satisfied by the signature alone -- the call site is
+# the thing that says where the offset came from.
+assert (
+    "if let Some(offset) =\n"
+    "                            editor_offset_for_pointer(&rows.borrow(), &map, event.position)\n"
+    "                        {\n"
+    "                            workspace.request_context_menu_spelling(offset, cx);"
+) in source, "the offset comes from the painted rows, not from the caret"
 assert "cursor_offset" not in body("request_context_menu_spelling"), "the caret is not consulted"
 # One answer, one surface: opening either spelling surface retires the other.
 assert "spell_suggestion_pending = None" in body("request_context_menu_spelling")
@@ -2807,8 +2885,19 @@ assert topbar.index("self.render_right_pane_control(cx)") < focus
 shell = window[window.index("let sidebar ="):window.index("let quick_open =")]
 assert "right_pane = (!editor_focus_active && self.right_pane_visible())" in shell, shell
 assert "self.render_right_pane(cx)" in shell
-layout = window[window.index("when_some(status, |column, status| column.child(status))"):]
-assert layout.index("when_some(right_pane, |body, pane| body.child(pane))") < 2000
+# The bar is a sibling of the body row at the root, so both side surfaces stop above it and it spans
+# the window. It used to be the editor column last child, which is why it stopped at the sidebar.
+# The slice is the tail of `render` alone: `render` is the last method in the impl, so it runs from
+# the root expression to the impl closing brace. Slicing to the next top-level `fn` would reach the
+# free functions and the test module, which is 2 500 lines of surface for a four-line rule.
+tail = window[window.index("let quick_open ="):]
+assembly = tail[: tail.index("\nfn ")]
+assembly = assembly[: assembly.rindex("\n    }") + len("\n    }")]
+assert "when_some(sidebar, |body, sidebar| body.child(sidebar))" in assembly, assembly
+assert "when_some(right_pane, |body, pane| body.child(pane))" in assembly, assembly
+assert assembly.index("when_some(right_pane, |body, pane| body.child(pane))") < assembly.index(
+    "when_some(status, |root, status| root.child(status))"
+)
 
 # The resize drag is delta-based off the width captured at begin, because the pane is docked right
 # and `MouseMoveEvent` carries no window size.
@@ -2926,9 +3015,9 @@ assert "FIND_BAR_COLUMNS[2]" in render, "the action column is read back from the
 assert "FIND_BAR_OPTIONS_WIDTH * zoom" in render, "the option column is one fixed width on both rows"
 assert "FIND_BAR_ALL_WIDTH * zoom" in render, "All spans the query row last two columns"
 assert "FIND_BAR_WIDEN_STRIP_WIDTH * zoom" in render, "the width strip is a narrow gutter, not a button"
-assert ".id(\"find-count\")" in render and ".justify_end()" not in render, "the strip reads from the left, like the row above it"
-assert "FIND_STRIP_COUNTER_ALPHA" in render and "FIND_STRIP_EVENT_ALPHA" in render, "the strip is a pale readout, not a control"
-assert "event_fade" in render, "the strip cross-fades between the counter and the message"
+assert ".id(\"find-count\")" in render and ".id(\"find-in-file-block\")" in render, "the counter is its own block beside the bar, not a row in it"
+assert "FIND_COUNT_ALPHA" in render and "FIND_EVENT_ALPHA" in render, "the counter is a pale readout, not a control"
+assert "event_fade" in render, "the counter cross-fades between the count and the message"
 # The gutter chain, not a bare `justify_center()`: the option toggles and the text actions are centred
 # too, so a bare token here would be satisfied by any of them and the gutter could go back to the top.
 assert ".flex_col()\n            .items_center()\n            .justify_center()" in render, "the width chevron is centred in the block, not pinned to its top"
@@ -2960,7 +3049,7 @@ assert ".size(px(control_size * zoom))" in render
 # The option column has to be one width on both rows even though the rows carry different toggles.
 assert "w(px(FIND_BAR_OPTIONS_WIDTH * zoom))" in render
 PY54M'
-check "Iteration 54 a wrapped match is one outline per visual row" bash -c 'gq -Fq "fn match_row_segments(" crates/app/src/ui/window.rs && gq -Fq "fn line_start_for_offset(text: &str, offset: usize) -> usize" crates/app/src/ui/window.rs && gq -Fq "fn a_match_is_split_into_one_segment_per_visual_row()" crates/app/src/ui/window.rs && gq -Fq "fn a_line_start_is_the_byte_after_the_last_newline_before_the_offset()" crates/app/src/ui/window.rs && python3 - <<"PY54J"
+check "Iteration 54 a wrapped match is one outline per visual row" bash -c 'gq -Fq "fn match_row_segments(" crates/app/src/ui/window.rs && gq -Fq "fn a_match_is_split_into_one_segment_per_visual_row()" crates/app/src/ui/window.rs && gq -Fq "fn a_rows_visible_text_never_contains_a_line_ending()" crates/app/src/ui/window.rs && python3 - <<"PY54J"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
@@ -2976,11 +3065,13 @@ assert "wrapped_row_index" in segments, "the row split follows the paint boundar
 rects = body("range_row_rects")
 assert "match_row_segments" in rects, "the rects are resolved from the one row split"
 assert "wrap_boundaries()" in rects, "the rows come from the shaped layout, which is the only place they exist"
-# The wrap boundaries are offsets into ONE source line, so the document range has to be rebased on
-# the start of that line. Without this every match on a line but the block first was measured against
-# the wrong bytes.
-assert "line_start_for_offset" in rects, "the range is rebased on the line the layout handed back"
-assert "let local = range.start.saturating_sub(line_start)..range.end.saturating_sub(line_start);" in rects
+# The range is in the layout OWN byte space, and there is no line start to rebase on: a row is one
+# source line, and a row visible text never contains a line ending. The rebase that used to be here
+# implied a row spanning several source lines and read its line start out of a string the caller
+# passed -- which is the wrong answer on a row shaped as two layouts, the marker and the text after
+# it. Rebasing is the overlay job now, from the layout own offset.
+assert "line_start_for_offset" not in rects, "the range is already in the layout byte space"
+assert "match_row_segments(&boundaries, line.len, range.clone())" in rects, "the range is handed over unchanged"
 assert "caret_position_for_index" in rects, "the row top is the row own y, not the block top plus a count"
 # Every wrapped row is painted from the layout left edge, so the rect x is `bounds.left()` and the
 # width is the difference of the two glyph x values. Using the absolute x put a continuation row
@@ -3152,6 +3243,720 @@ check "Iteration 54 architecture decision handbook amendment and report are bund
 check "Iteration 54 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0051-iteration-54-correction-the-tab-lock-row-names-the-state-in-both-halves.md && gq -q "ADR-0051" docs/adr/README.md && gq -q "35.38. Iteration 54 correction" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -Fq "if locked { \"Locked\" } else { \"Unlocked\" }" crates/app/src/ui/window.rs && test -f docs/iteration_reports/inkvault-iteration-54-report.md'
 check "Iteration 54 second pass decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0052-iteration-54-second-pass-the-find-bar-is-a-grid-and-a-match-is-an-outline.md && tree_grep_q -u "Supersedes: three rules from" docs/adr/0052-iteration-54-second-pass-the-find-bar-is-a-grid-and-a-match-is-an-outline.md && gq -q "ADR-0052" docs/adr/README.md && gq -q "35.39. Iteration 54 (second pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-54-report.md && test -f docs/working/inkvault-iteration-54-worklog.md'
 check "Iteration 54 third pass decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0053-iteration-54-third-pass-the-strip-reads-from-the-left-and-a-match-outline-covers-every-row.md && tree_grep_q -u "Supersedes: five rules from" docs/adr/0053-iteration-54-third-pass-the-strip-reads-from-the-left-and-a-match-outline-covers-every-row.md && gq -q "ADR-0053" docs/adr/README.md && gq -q "35.40. Iteration 54 (third pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-54-report.md && test -f docs/working/inkvault-iteration-54-worklog.md'
+
+# Iteration 55: the mode rail becomes a horizontal strip inside a full-width bottom bar, the vault
+# selector moves to the top-left chrome, the tab strip belongs to the editor column, and the palette
+# answers a short query and a file-name match differently. These are source-level structural guards;
+# the Cargo tests named in each guard remain authoritative.
+check "Iteration 55 the mode rail is a horizontal strip inside the full-width bottom bar" bash -c 'gq -q "const STATUS_BAR_HEIGHT: f32 = 28.0;" crates/app/src/ui/window.rs && gq -q "const RAIL_BUTTON_SIZE: f32 = 22.0;" crates/app/src/ui/window.rs && gq -q "const RAIL_ICON_SIZE: f32 = 14.0;" crates/app/src/ui/window.rs && ! gq -q "RAIL_WIDTH" crates/app/src/ui/window.rs && python3 - <<"PY55D"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+rail = body("render_activity_rail")
+# A row of controls on one line. The vertical rail was a column, and a leftover `flex_col` here would
+# stack the modes instead of ordering them left to right.
+assert ".flex_col()" not in rail, rail
+assert ".flex()" in rail and ".items_center()" in rail, "one line of controls, centred on the bar"
+# The rail paints no ground of its own. As a column it owned one -- the sidebar colour, through a
+# rail-background token -- and the bar around it is the surface colour, so the bottom edge of the
+# window read as two surfaces with a black rectangle under the icons. The bar owns the ground now and
+# the strip is a transparent child of it. Asserting the absence of the token from the rail is the
+# point: absence from the whole file would also be satisfied by a rail that repainted the colour of
+# the bar itself.
+assert "bg(BG_RAIL)" not in rail, "the rail is transparent; the bar owns the ground"
+assert "bg(BG_TAB)" not in rail, "and it does not repaint the ground of the bar itself"
+assert ".bg(" not in rail.replace("bg(BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA))", ""), (
+    "the section rule is the only thing in the rail that paints"
+)
+# One builder carries the geometry for every entry, so the rail cannot drift entry by entry.
+button = body("rail_button")
+assert "rems(RAIL_BUTTON_SIZE / 16.0)" in button
+assert ".flex_none()" in button, "a size that is a design decision is not a shrink candidate"
+assert "if active { ACCENT } else { ICON_MUTED }" in button, "the active treatment is unchanged"
+assert "border_l_1()" in button, "a horizontal rail inserts to the left"
+assert "border_t_1()" not in button, "a top border would draw a line across the bar"
+PY55D'
+check "Iteration 55 the bottom bar is a sibling of the body row and the rail leads it" bash -c 'python3 - <<"PY55E"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+status = body("render_status")
+assert status.index("let rail = self.render_activity_rail(cx);") < status.index("let readouts =")
+assert ".child(rail)" in status
+# The bar is where the ground lives now, which is what makes the transparency of the rail legible:
+# one strip, one colour, across the whole width of the window.
+assert ".bg(BG_TAB)" in status, "the bar owns the ground the rail used to paint"
+# The root: the body row holds the sidebar, the editor column and the right pane, and the bar is a
+# later child of the root, so it spans the window and the side surfaces stop at its top edge. It used
+# to be the editor column last child, which is why it stopped where the sidebar did.
+# The slice is the tail of `render` alone: `render` is the last method in the impl, so it runs from
+# the root expression to the impl closing brace. Slicing to the next top-level `fn` instead would
+# reach the free functions and the test module, and `bg(BG_SIDEBAR)` is a legitimate string there.
+tail = source[source.index("let quick_open ="):]
+assembly = tail[: tail.index("\nfn ")]
+assembly = assembly[: assembly.rindex("\n    }") + len("\n    }")]
+bar = "when_some(status, |root, status| root.child(status))"
+assert bar in assembly
+assert assembly.index("when_some(sidebar, |body, sidebar| body.child(sidebar))") < assembly.index(bar)
+assert assembly.index("when_some(right_pane, |body, pane| body.child(pane))") < assembly.index(bar)
+assert "when_some(tabbar, |column, tabbar| column.child(tabbar))" in assembly, "the tab strip belongs to the editor column"
+assert "bg(BG_SIDEBAR)" not in assembly, "the tab strip no longer stands in for the sidebar width"
+PY55E'
+check "Iteration 55 the search rail entry opens the command palette" bash -c 'python3 - <<"PY55F"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+keymap = Path("crates/app/src/keymap.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+search = body("rail_search_button")
+assert "on_quick_open(&QuickOpen" in search, "the palette is what a search entry point means"
+assert "activate_global_search" not in search, "the sidebar panel is not what this button opens"
+# The panel keeps its own entry points, so the button moving did not make it unreachable.
+assert "fn activate_global_search" in source
+# With the paren. `fn on_search_all` alone is also satisfied by `fn on_search_all_modes`, which is a
+# different command bound to a different key, and the probe found exactly that: the mutation renamed
+# this handler and the assertion was still happy.
+assert "fn on_search_all(" in source
+assert "KeyBinding::new(\"cmd-shift-f\", SearchAll, None)" in keymap
+PY55F'
+check "Iteration 55 the command palette shows a busy glyph while a query is outstanding" bash -c 'python3 - <<"PY55G"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+spotlight = body("render_spotlight")
+# Comments are stripped and the body is flattened before matching, because the assertions below pin
+# whole constructs and the file explains each of them in a comment sitting inside the construct.
+def flat_code(text):
+    lines = [line for line in text.splitlines() if not line.strip().startswith("//")]
+    return " ".join(" ".join(lines).split())
+busy = flat_code(spotlight)
+# Two uses of the flag, and both are asserted as constructs rather than counted. A bare count is
+# satisfied by any two mentions, and this file mentions the flag in a comment and in the tick pump --
+# which is how the probe walked a mutation through the old `count(...) >= 2`.
+assert (
+    ".when(self.search.search_in_flight, |input| { input.pr(rems(20.0 / 16.0)) })" in busy
+), "the field reserves room for the glyph only while it is there"
+# The glyph is a child of the field and is emitted after the query text, so it paints above it.
+assert (
+    ".when(self.search.search_in_flight, |input| { input.child( div() .absolute() "
+    ".right(rems(6.0 / 16.0))" in busy
+), "the glyph is emitted by the field, conditionally, on top of the query text"
+assert ".child(loading_spinner_glyph())" in busy
+# The glyph is a function of the wall clock, so the frame pump has to turn it -- and it has to turn
+# for the palette too, which is exactly the exclusion that made a slow query look like a hang. The
+# whole gate is asserted, not the `changed = true;` that a dozen other blocks in `tick` also carry:
+# the rule is *which* surfaces the pump covers.
+tick = body("tick")
+pump = (
+    "if self.search.search_in_flight\n"
+    "            && matches!(self.search.mode, SearchMode::Global | SearchMode::Spotlight)\n"
+    "        {\n"
+    "            changed = true;\n"
+    "        }"
+)
+assert pump in tick, "the pump turns the glyph for both surfaces that show it"
+PY55G'
+check "Iteration 55 the palette does not ask the indexed search below three characters" bash -c 'gq -q "const SEARCH_MIN_INDEXED_QUERY_CHARS: usize = 3;" crates/app/src/ui/window.rs && python3 - <<"PY55H"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+dispatch = body("maybe_dispatch_search")
+# The floor is inside the palette arm, after the current-file scope and the empty query have both
+# returned, so neither of those is gated by it -- the current-file scan is local and already instant.
+spotlight = dispatch.index("SearchMode::Spotlight => {")
+arm = dispatch[spotlight:dispatch.index("SearchMode::None => return false,")]
+floor = "if self.search.query.trim().chars().count() < SEARCH_MIN_INDEXED_QUERY_CHARS {"
+assert floor in arm, "the floor is the palette rule"
+# The rule the message names is that the rows a *longer* query left behind are dropped. The arm has
+# three earlier `spotlight_content.clear()` calls, so asserting the token against the whole arm
+# would be satisfied by the current-file branch alone -- the drop has to be inside the floor.
+assert "self.search.spotlight_content.clear();" in arm[arm.index(floor):], (
+    "rows a longer query left behind are dropped"
+)
+global_arm = dispatch[dispatch.index("SearchMode::Global =>"):spotlight]
+assert "SEARCH_MIN_INDEXED_QUERY_CHARS" not in global_arm, "the sidebar panel keeps its own contract"
+# And the surface says which of the two reasons it is empty for, because a one-character query was
+# never sent rather than still being answered. The *definition* is pinned rather than the name: a
+# mutation that renames the binding leaves every use site spelling `indexed_query_ready`, so an
+# assertion on the name alone survives it -- which is what the probe did.
+render = body("render_spotlight")
+assert (
+    "let indexed_query_ready = query.trim().chars().count() >= SEARCH_MIN_INDEXED_QUERY_CHARS;"
+    in render
+), "the readiness test of the palette, at its own threshold"
+# Both empty states name the reason they are empty for, so a mutation that drops one of the two
+# hints is caught by the count rather than by a token that the other one still carries.
+assert render.count("let hint = if indexed_query_ready {") == 2, (
+    "both empty states name the reason they are empty for"
+)
+assert "Type at least three characters to search this scope" in render
+assert "Type at least three characters to search note content" in render
+PY55H'
+check "Iteration 55 the palette badge counts the matches a file has, not an ordinal" bash -c 'python3 - <<"PY55I"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+row = body("render_spotlight_content_row")
+# Comments are stripped first: this file explains the old `3 / 22` badge in a comment right beside the
+# new one, and an assertion that could be satisfied by prose is not an assertion about the code.
+code = "\n".join(line for line in row.splitlines() if not line.strip().startswith("//"))
+# `match_index` and `match_count` are per-file occurrence numbers, so `3 / 22` never meant `file 3 of
+# 22` -- but that is what it reads as, and only the search index says otherwise. The count alone is
+# also the number that does not change between two rows of the same file.
+assert "match_index" not in code, "the ordinal is gone"
+assert "match_count" in code
+assert "if total == 1 { \"match\" } else { \"matches\" }" in row, "one match is not one matches"
+PY55I'
+check "Iteration 55 a palette row marks the part of a file name that matched" bash -c 'gq -q "fn spotlight_title_text" crates/app/src/ui/window.rs && gq -q "fn spotlight_highlight_terms" crates/app/src/ui/window.rs && python3 - <<"PY55J"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+title = body("spotlight_title_text")
+assert "snippet_highlights(title, terms)" in title, "one range finder for a name and for a snippet"
+assert "background_color: Some(Hsla::from(SEARCH_MATCH_BG))" in title
+assert "StyledText::new(title.to_owned()).with_highlights(highlights)" in title
+# The terms come from the effective query: the keyboard-layout remap replaces what was typed and the
+# rows were found by the remapped query, so marking the typed text would mark nothing on them.
+terms = body("spotlight_highlight_terms")
+assert "navigation_layout.unwrap_or(query)" in terms
+assert "spotlight_title_text(&title, highlight_terms)" in body("render_spotlight_row")
+render = body("render_spotlight")
+assert "spotlight_highlight_terms(&query, self.search.spotlight_navigation_layout.as_deref())" in render
+PY55J'
+check "Iteration 55 the spelling block is resolved before the menu is sized" bash -c 'gq -Fq "spellcheck_suggestions: HashMap<String, Arc<[String]>>," crates/app/src/ui/window.rs && python3 - <<"PY55K"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+# The pass answers for the words it flagged, and the menu only ever asks about those, so the lookup is
+# a hit and the block is exact on the first paint.
+assert "self.spellcheck_suggestions = result" in body("apply_spellcheck_result"), "the pass fills the cache"
+request = body("request_context_menu_spelling")
+assert ".spellcheck_suggestions" in request, "the menu reads the cache"
+assert "suggestion_requests" not in request, "the menu never queues a request"
+assert "unwrap_or_default()" in request, "a word the pass could not answer for draws nothing"
+# The ranges and the cache are one answer from one pass and are dropped together.
+clear = body("clear_spellcheck_pass")
+assert "self.spellcheck_ranges = Arc::from([]);" in clear
+assert "self.spellcheck_suggestions.clear();" in clear
+# The geometry is the answer rather than a guess at it: the pending allowance is gone.
+height = body("spelling_block_height")
+assert "39.0" not in height, "the pending allowance is gone"
+assert "rows as f32 * 30.0 + 9.0" in height
+# A rebase moves the ranges and cannot invalidate a cache keyed by the word.
+assert "spellcheck_suggestions" not in body("rebase_spellcheck_cache_after_edit")
+PY55K'
+check "Iteration 55 the bottom bar carries no index readout and its readouts are right-aligned" bash -c 'python3 - <<"PY55L"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+status = body("render_status")
+# The readouts are right-aligned as one group, so the space to the right of the mode icons stays
+# empty. `justify_between` pinned a message to the left edge of the strip -- the first place the eye
+# lands after the rail -- and that is the defect this asserts against, not merely the absence of a
+# style.
+assert ".justify_end()" in status, "the readouts sit together at the right"
+assert ".justify_between()" not in status, "nothing is pinned against the rail"
+# No indexing readout in the bar at all. The tokens are the ones the removed `let index = ...` block
+# used, and the `indexing` one is the flag itself: mentioning it here is the readout coming back.
+assert "self.search.indexing" not in status, "indexing is not a permanent readout"
+assert "Indexing " not in status
+assert ".child(index)" not in status
+# The event reports itself once, through the notice channel, instead of parking a permanent message
+# on the message line of the bar -- which is a readout, not an event log.
+events = body("apply_event")
+assert "format!(\"Indexed {indexed}/{total} notes\")" in events
+assert "self.show_notice(if failed == 0 {" in events, "the completion is an event, not a readout"
+assert "self.app.status_message = Some(if failed == 0 {" not in events
+PY55L'
+check "Iteration 55 the plugin modes are capped and the surplus lives behind one arrow" bash -c 'gq -q "const MAX_ACTIVITY_RAIL_PLUGIN_MODES: usize = 16;" crates/app/src/ui/window.rs && gq -q "const ACTIVITY_RAIL_INLINE_PLUGIN_MODES: usize = 8;" crates/app/src/ui/window.rs && python3 - <<"PY55M"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+split = body("split_activity_rail_plugins")
+assert "commands.truncate(MAX_ACTIVITY_RAIL_PLUGIN_MODES);" in split, "the hard cap is applied first"
+assert "if commands.len() <= ACTIVITY_RAIL_INLINE_PLUGIN_MODES {" in split, (
+    "the whole set stays inline while it fits"
+)
+assert "commands.split_off(ACTIVITY_RAIL_INLINE_PLUGIN_MODES)" in split, (
+    "past the display bound the surplus moves out, in the order the user set"
+)
+rail = body("render_activity_rail")
+assert "split_activity_rail_plugins(plugin_rail_commands)" in rail
+assert "if !overflow_plugins.is_empty()" in rail, "an arrow over an empty popup is a dead control"
+assert "self.rail_plugin_overflow_button(cx)" in rail
+# The popup shows exactly the entries the rail left out, from the same split, so an entry can be in
+# the rail or in the popup and never in both and never in neither.
+popup = body("render_activity_rail_plugin_overflow")
+assert "split_activity_rail_plugins(self.ordered_activity_rail_plugin_commands())" in popup
+assert "overflow.chunks(ACTIVITY_RAIL_OVERFLOW_COLUMNS)" in popup
+assert "self.rail_plugin_button(" in popup, "the popup entries are the entries of the rail"
+assert ".bottom(rems(STATUS_BAR_HEIGHT / 16.0))" in popup, "it hangs off the bar it belongs to"
+assert "activity-rail-plugin-overflow-backdrop" in popup, "one pointer sequence dismisses it"
+# Only the open bit is state: the contents are derived on every render, so the popup cannot show a
+# list the rail has already moved past.
+assert "activity_rail_plugin_overflow_open: bool," in source
+assert "activity_rail_plugin_overflow: Vec<" not in source, "the popup is derived, not stored"
+# Escape closes the topmost surface first, and any plugin entry closes the popup it was launched from.
+keydown = body("on_key_down")
+assert keydown.index("if self.activity_rail_plugin_overflow_open {") < keydown.index(
+    "if self.vault_switcher_open {"
+)
+assert "this.activity_rail_plugin_overflow_open = false;" in body("rail_plugin_button")
+PY55M'
+check "Iteration 55 the sidebar expand/collapse control shows the direction it will take" bash -c 'test -f crates/app/assets/icons/expand-all.svg && test -f crates/app/assets/icons/collapse-all.svg && python3 - <<"PY55N"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+icons = Path("crates/app/src/ui/icons.rs").read_text(encoding="utf-8")
+assets = Path("crates/app/src/assets.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+button = body("collapse_tree_button")
+# Outward while there is nothing open to close, inward while there is. The tooltip has always said
+# which of the two the click does; the glyph says it too now, which is the part a user reads first.
+assert "if any_expanded {" in button
+assert "icons::COLLAPSE_ALL" in button and "icons::EXPAND_ALL" in button
+# With the comma, because `icons::COLLAPSE` is a prefix of `icons::COLLAPSE_ALL`: the token that has
+# to be gone is the fixed single glyph this control used to draw whatever the tree was doing.
+assert "icons::COLLAPSE," not in button, "the fixed glyph is the defect this asserts against"
+# A pair of chevrons, not the square-with-a-minus that was there: the two files must differ and each
+# must draw two paths, or the state is not legible from the glyph.
+outward = Path("crates/app/assets/icons/expand-all.svg").read_text(encoding="utf-8")
+inward = Path("crates/app/assets/icons/collapse-all.svg").read_text(encoding="utf-8")
+assert outward.count("<path") == 2 and inward.count("<path") == 2, "a pair, not one chevron"
+assert outward != inward, "the two states draw differently"
+# And the new assets resolve through the whitelist, which is the failure that ships a blank control
+# instead of an error: `Assets::load` returns `None` and the `Svg` element paints nothing.
+assert "icons/expand-all.svg" in assets and "icons/collapse-all.svg" in assets
+assert "EXPAND_ALL" in icons and "COLLAPSE_ALL" in icons
+PY55N'
+check "Iteration 55 the vault switcher name filter is the menu header, not its footer" bash -c 'python3 - <<"PY55O"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+switcher = body("render_vault_switcher")
+assert "self.render_vault_switcher_search_field(cx)" in switcher
+# The field is the first thing in the menu, above the list it filters: a filter under the thing it
+# filters is read only after the list has been scanned and rejected.
+first = switcher.index("self.render_vault_switcher_search_field(cx)")
+assert first < switcher.index("\"vault-switcher-scroll\"")
+assert first < switcher.index("\"vault-switcher-open-local\"")
+# One field, one definition. The popup must not carry a second copy of the geometry of the input,
+# which is what the move-it-back mutation in the probe would otherwise be able to reintroduce
+# unnoticed.
+assert "\"vault-switcher-search\"" not in switcher, "the field is built by its own method"
+field = body("render_vault_switcher_search_field")
+assert ".id(\"vault-switcher-search\")" in field
+assert ".mb_1()" in field, "the gap belongs below the header, not above it"
+assert ".mt_1()" not in field
+# Still a real text field, not a label: the platform input handler is installed on it.
+assert "ElementInputHandler::new(bounds, input_entity.clone())" in field
+PY55O'
+check "Iteration 55 the sidebar name filter is a real field over the names on screen" bash -c 'python3 - <<"PY55P"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+tree = Path("crates/app/src/ui/file_tree.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+sidebar = body("render_sidebar")
+assert "self.render_sidebar_filter(cx)" in sidebar
+assert "SidebarPanelMode::Tree | SidebarPanelMode::FlatFiles" in sidebar, (
+    "the two file views, and no other sidebar surface"
+)
+field = body("render_sidebar_filter")
+assert ".id(\"sidebar-filter-input\")" in field
+assert "ElementInputHandler::new(element_bounds, entity.clone())" in field, (
+    "a platform input, not a label with a caret"
+)
+assert "begin_sidebar_filter_pointer(event, window, cx)" in field
+assert ".id(\"sidebar-filter-clear\")" in field and "clear_sidebar_filter(cx)" in field
+assert "icons::CLOSE" in field, "a cross on the right is what resets it"
+# The input semantics every other field in the shell has: word selection, drag selection, caret
+# motion to a character and to an edge, the clipboard, select-all, and a key handler that defers
+# printable text to the platform instead of consuming it.
+for method in (
+    "fn focus_sidebar_filter",
+    "fn begin_sidebar_filter_pointer",
+    "fn sidebar_filter_word_utf16",
+    "fn update_sidebar_filter_drag",
+    "fn end_sidebar_filter_drag",
+    "fn move_sidebar_filter_caret",
+    "fn move_sidebar_filter_caret_to_edge",
+    "fn replace_sidebar_filter_text",
+    "fn delete_sidebar_filter_text",
+    "fn handle_sidebar_filter_key",
+    "fn copy_sidebar_filter_selection",
+    "fn cut_sidebar_filter_selection",
+    "fn paste_sidebar_filter_clipboard",
+    "fn select_all_sidebar_filter",
+):
+    assert method in source, method
+assert "word_range_utf16(&self.sidebar_filter.query, caret_utf16)" in source, (
+    "the same segmenter every other field uses"
+)
+# Claiming the keyboard means clearing the others. That -- not the dispatch order -- is what keeps a
+# paste from landing in a second field.
+claim = body("focus_sidebar_filter")
+assert "self.sidebar_filter.focused = true;" in claim
+assert "self.search.input_focused = false;" in claim
+assert "self.find.input_focused = false;" in claim
+assert "self.close_vault_switcher(cx);" in claim
+# ...and every other text surface clears this one when it takes the keyboard.
+assert "self.sidebar_filter.focused = false;" in body("begin_search_input_pointer")
+assert "self.sidebar_filter.focused = false;" in body("open_find_in_file")
+assert "self.sidebar_filter.focused = false;" in body("open_find_replace")
+assert "self.sidebar_filter.focused = false;" in body("focus_find_field")
+assert "this.sidebar_filter.focused = false;" in body("render_vault_switcher_search_field")
+# The editor stops claiming platform input while the filter has it, and the note gives it back on a
+# click without discarding the query -- the filter is a view of the tree, not a mode.
+assert "&& !self.sidebar_filter.focused" in body("editor_accepts_platform_input")
+assert "this.sidebar_filter.focused = false;" in source
+# Every dispatch point knows about the field: keys, clipboard, select-all, caret and drag. The count
+# is a floor rather than an equality so a new call site cannot silently skip the list.
+assert "self.sidebar_filter_accepts_platform_input()" in body("on_key_down")
+assert "self.sidebar_filter_accepts_platform_input()" in body("character_index_for_point")
+assert source.count("self.sidebar_filter_accepts_platform_input()") >= 15, source.count(
+    "self.sidebar_filter_accepts_platform_input()"
+)
+# The filter narrows what the two views project. It is not a search: the tree keeps the ancestors of
+# a match so the match still has a path back to the root, the flat list drops the rows that do not
+# match, and nothing here reaches the index or the disk.
+tree_view = body("render_tree")
+assert "matching_rows_with_manual_order(" in tree_view
+assert "let filter = self.sidebar_filter_folded();" in tree_view
+flat_view = body("render_flat_files")
+assert "node.name.to_lowercase().contains(&filter)" in flat_view
+assert "fn matching_rows_with_manual_order" in tree
+assert "append_children(&children_by_parent, None, 0, &all_open, &mut projected);" in tree, (
+    "the filter sees inside collapsed folders"
+)
+assert "sidebar_filter" not in body("maybe_dispatch_search"), (
+    "a name filter never becomes a search request"
+)
+PY55P'
+check "Iteration 55 the sidebar name filter row is the tab bar's height and its clear control rides inside the field" bash -c 'gq -q "const SIDEBAR_FILTER_HEIGHT: f32 = TABBAR_HEIGHT;" crates/app/src/ui/window.rs && gq -q "const SIDEBAR_FILTER_INPUT_HEIGHT: f32 = 26.0;" crates/app/src/ui/window.rs && gq -q "const SIDEBAR_FILTER_CLEAR_RESERVE: f32 =" crates/app/src/ui/window.rs && python3 - <<"PY55Q"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+field = body("render_sidebar_filter")
+assert ".h(rems(SIDEBAR_FILTER_HEIGHT / 16.0))" in field, "the row takes the filter height constant"
+# The row is the tab bar height and draws no rule of its own. The tab strip and this filter are the
+# two rows that meet above the sidebar, and a filter row a few pixels shorter leaves a seam where the
+# sidebar top edge steps in under the strip; a rule under the row separated the field from the list
+# it filters rather than from the chrome above it.
+row = field[field.index(".id(\"sidebar-filter\")"):field.index(".id(\"sidebar-filter-input\")")]
+assert ".border_b_1()" not in row, "the filter row draws no rule of its own"
+assert ".border_color(BORDER)" not in row, "and carries no colour for one"
+# The field pads on the left only: its right edge belongs to the clear control, so the field reaches
+# the panel edge instead of stopping short for a control that is not there yet.
+fstart = field.index(".id(\"sidebar-filter-input\")")
+fend = field.index(".id(\"sidebar-filter-text\")")
+assert ".pl_2()" in field[fstart:fend], "the field keeps only its left padding"
+assert ".px_2()" not in field[fstart:fend], "its right edge belongs to the clear control"
+# The control is painted inside the field and after the input handler, so it is what the pointer
+# meets; and it is claimed by the same condition that reserves its slot, so an empty field keeps the
+# whole width while the reserved slot is never left behind on its own.
+input_at = field.index("ElementInputHandler::new(element_bounds, entity.clone())")
+clear_at = field.index(".id(\"sidebar-filter-clear\")")
+assert input_at < clear_at, "the control is painted after the input handler"
+assert ".absolute()" in field[clear_at:clear_at + 260], "painted inside the field, not laid out beside it"
+assert ".when(!query.is_empty(), |field| {" in field, "the slot and the control share one condition"
+assert ".invisible()" not in field, "an unpainted control still claims layout space"
+assert "SIDEBAR_FILTER_CLEAR_RESERVE / 16.0" in field, "the text run gives up the control width"
+PY55Q'
+check "Iteration 55 the plugin command chooser is bounded by the window and paints no scrim over the editor" bash -c 'python3 - <<"PY55R"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+picker = body("render_plugin_command_picker")
+# The dialog height bound is the overlay own box, and the overlay padding is what makes that "the
+# window less one margin". A fraction of the window (0.85) came out a few pixels shorter than the
+# dialog own header plus two command cards, and the last card was clipped.
+assert ".max_h(relative(1.0))" in picker, "the dialog may use the whole overlay, less its padding"
+assert "relative(0.85)" not in picker, "a fixed fraction of the window is the defect this asserts against"
+assert ".p(px(12.0))" in picker, "the margin lives on the overlay, which is the box the bound resolves against"
+assert ".mx(px(28.0))" not in picker and ".my(px(24.0))" not in picker, "the dialog carries no margin of its own"
+# No fill behind the dialog. A scrim that greys the whole editor hides the note the dialog is asking
+# about, and the choice it offers is a choice about that note. The overlay still blocks the pointer,
+# which is the part of a modal the user acts on.
+assert "rgba(0x00000088)" not in picker, "no scrim is painted over the workspace"
+assert ".occlude()" in picker, "the overlay still blocks the pointer"
+PY55R'
+check "Iteration 55 the chooser is a dialog over a live workspace and owns the keyboard while it is open" bash -c 'gq -q "let shell = if transform_preview_open {" crates/app/src/ui/window.rs && ! gq -q "plugin_command_picker_open" crates/app/src/ui/window.rs && gq -q "&& self.plugin_command_picker.is_none()" crates/app/src/ui/window.rs && python3 - <<"PY55S"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+keys = body("on_key_down")
+escape_at = keys.index("self.plugin_command_picker.take().is_some()")
+swallow_at = keys.index("if self.plugin_command_picker.is_some() {")
+assert escape_at < swallow_at, "Escape is handled before the dialog swallows the rest"
+assert "cx.stop_propagation();" in keys[swallow_at:swallow_at + 700], "and every other key stops at the dialog"
+# The editor is built behind the dialog, so it has to stop claiming platform input: the mouse is
+# blocked by the overlay, and this is the keyboard half of the same rule.
+assert "&& self.plugin_command_picker.is_none()" in body("editor_accepts_platform_input"), "the editor yields the keyboard to the dialog"
+PY55S'
+check "Iteration 55 a find hit is centred on its own row and only scrolls when it is off screen" bash -c 'gq -q "pub pending_centred_scroll_offset: Option<usize>," crates/app/src/models/editor_view_state.rs && gq -q "struct EditorScrollRequest" crates/app/src/ui/window.rs && gq -q "fn editor_source_line_is_on_screen" crates/app/src/ui/window.rs && gq -q "fn request_animated_editor_scroll_centred" crates/app/src/ui/window.rs && gq -q "fn scroll_editor_to_source_line_centred" crates/app/src/ui/window.rs && gq -q "fn centre_editor_list_on_top" crates/app/src/ui/window.rs && gq -q "fn centred_scroll_row_offset" crates/app/src/ui/window.rs && gq -q "fn editor_row_offset_in_block" crates/app/src/ui/window.rs && gq -q "fn editor_block_for_offset" crates/app/src/ui/window.rs && python3 - <<"PY55T"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+scroll = body("scroll_to_active_find_match")
+on_screen_at = scroll.index("if self.editor_source_line_is_on_screen(line) {")
+pending_at = scroll.index("pending_centred_scroll_offset = Some(offset)")
+assert on_screen_at < pending_at, "a hit the viewport can already show is not scrolled to"
+assert "pending_scroll_source_line" not in scroll, "the centred field is what carries a find hit"
+assert "self.editor.pending_scroll_line = None;" in scroll, "the block-index scroll is cleared so a frame carries one"
+hit = body("editor_source_line_is_on_screen")
+assert "bounds_for_item(item_ix)" in hit and "viewport_bounds()" in hit, "a hit test against the viewport on screen now"
+centred = body("scroll_editor_to_source_line_centred")
+assert "self.scroll_editor_to_source_line(source_line, cx);" in centred
+assert "self.centre_editor_list_on_top(row_offset);" in centred
+assert "self.sync_editor_top_anchor();" in centred
+nudge = body("centre_editor_list_on_top")
+assert "viewport_bounds().size.height" in nudge, "half the viewport, measured, not an estimate of rows"
+assert "let pull_up = half_viewport - f32::from(row_offset);" in nudge, "short by the row offset inside the block"
+assert "scroll_by(px(-pull_up))" in nudge, "which the list clamps at the start of the note"
+# A line is not a row. The hit travels as a byte so the row it is on can be measured, and the pull-up
+# is shortened by that row offset; a hit on the third row of a wrapped line used to land low on the
+# screen because only the line first row was ever placed in the middle.
+assert "let row_offset = self.centred_scroll_row_offset(source_line, centre_offset);" in centred
+row = body("centred_scroll_row_offset")
+assert "map.block_index_for_source_line(source_line) != Some(block_index)" in row, "only the frame that has arrived centres the hit row"
+assert "self.editor_row_offset_in_block(block_index, offset)" in row
+measure = body("editor_row_offset_in_block")
+assert "spoken_row_extent" in measure, "the row is the same row the Read Aloud band names"
+assert "row_top - block_top" in measure, "both ends from one captured snapshot, so the difference is scroll-invariant"
+assert "self.editor_list.item_count() != map.blocks.len()" in measure, "captured rows are read only while the list and the projection agree"
+resolve = body("editor_block_for_offset")
+assert "source()" not in resolve, "the byte is resolved through the projection, not by materialising the rope"
+assert "position(|block| offset <= block.source.end.0)" in resolve, "a byte on a line ending belongs to the block it ends"
+prepare = body("prepare_editor_surface")
+assert "self.editor.pending_centred_scroll_offset.take()" in prepare
+assert "self.request_animated_editor_scroll_centred(source_line, Some(offset));" in prepare, "the centred kind animates too"
+assert "self.editor_block_for_offset(offset)" in prepare, "and it resolves the byte the same way on the frame that does not tween"
+tween = body("start_pending_editor_scroll_tween")
+assert "if request.centred {" in tween and "request.centre_offset," in tween
+request = body("request_editor_scroll_tween")
+assert "centre_offset," in request, "the byte and the line are one request, not two fields that can disagree"
+PY55T'
+check "Iteration 55 the find counter is a narrow right-aligned block hung off the bar and reads as a sentence" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window.rs && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window.rs && gq -q "let count_label = find_count_label(self.find.active_index, total);" crates/app/src/ui/window.rs && python3 - <<"PY55U"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+label = source[source.index("fn find_count_label("):]
+label = label[: label.index("\n}")]
+assert "No matches" in label, "nothing found is a statement, not a zeroed fraction"
+assert "of {total}" in label, "the reading is a sentence"
+assert "/" not in label, "and never the slash form"
+render = source[source.index("fn render_find_in_file("):]
+render = render[: render.index("\n    fn ", 1)]
+# The counter is a sibling of the bar rather than a row inside it: the bar is exactly as tall as the
+# rows a writer types into, and the block hangs off its bottom-right corner.
+assert ".id(\"find-in-file-block\")" in render, "the bar and its counter share one positioned wrapper"
+assert ".items_end()" in render, "which right-aligns the counter under the bar"
+assert "child(counter)" in render, "the counter is the wrapper second child"
+assert "rows = rows.child(strip);" not in render, "the counter is not a row of the bar any more"
+bar_children = render[render.index("bar = bar.child("):]
+bar_children = bar_children[: bar_children.index(";")]
+assert "width_strip" in bar_children and "rows" in bar_children
+assert "counter" not in bar_children, "the bar carries the gutter and the rows, not the counter"
+# The block is as wide as its own reading, not the bar, and it is its own surface.
+counter_block = render[render.index(".id(\"find-count\")"):render.index("let mut rows = div()")]
+assert ".w_full()" not in counter_block, "a block the width of the bar is the strip this replaced"
+assert ".bg(BG_TAB)" in counter_block and ".rounded_md()" in counter_block, "it is its own surface"
+assert ".invisible()" in counter_block, "an invisible copy of both readings is what sizes it"
+assert ".flex_col()" in counter_block, "so it does not resize when a message replaces the count"
+PY55U'
+check "Iteration 55 a command card is never the child that gives way" bash -c 'python3 - <<"PY55V"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+picker = body("render_plugin_command_picker")
+# A command card height IS its content. With the default flex_shrink of 1 the second card of a
+# two-command plugin came out 50.5 px against the first card 68.5 px: the card was not clipped by the
+# dialog overflow_hidden, it had shrunk. The only child allowed to give way is the scroll viewport,
+# and only when the window genuinely cannot hold the content.
+card = picker[picker.index(".id(element_id)"):]
+card = card[: card.index(".child(")]
+assert ".flex_none()" in card, "a command card never shrinks below its own content"
+assert ".py_2()" in card, "and its vertical padding is the compact step that fits two of them"
+viewport = picker[picker.index(".id(\"plugin-command-picker-scroll\")"):picker.index(".id(element_id)")]
+assert ".flex_initial()" in viewport, "the viewport shrinks, so the cards do not have to"
+assert ".min_h(rems(0.0 / 16.0))" in viewport, "and it is allowed to shrink below its content"
+assert ".overflow_y_scroll()" in viewport, "a list that does not fit scrolls as a whole"
+# The dialog own chrome is compacted for the same reason, and the cap is the overlay own box rather
+# than a fraction of the window.
+assert ".p_4()" in picker and ".gap_3()" in picker, "the fixed chrome is one step tighter than p_5 and gap_4"
+assert ".max_h(relative(1.0))" in picker, "the cap is the overlay own box"
+PY55V'
+check "Iteration 55 a find outline is drawn in the layout that holds the range" bash -c 'gq -Fq "fn find_match_outline_overlay(" crates/app/src/ui/window.rs && gq -Fq "fn a_collapsed_run_answers_with_its_label_only_when_the_match_covers_it()" crates/app/src/ui/editor_block.rs && python3 - <<"PY55W"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+overlay = body("find_match_outline_overlay")
+assert "visible_offset: usize" in overlay, "the layout own byte space is the parameter that makes the mapping correct"
+assert "range.start.max(span.start)" in overlay and "range.end.min(span.end)" in overlay, "a range is clamped to the layout, never trusted"
+assert "layout.range_row_rects(range.clone())" in overlay, "and handed to the row split in that space"
+# ... and read at *paint* time, because that is the first moment it is shaped. `TextLayout::len`
+# unwraps the shaped inner; a layout is shaped in prepaint, which runs after render built the row,
+# so reading the length while the row was built panicked on every hanging-prefix row.
+assert "if ranges.is_empty() {" in overlay, "nothing to draw is the only decision that does not need the layout"
+assert overlay.index("move |_, _, window, _| {") < overlay.index("layout.len()"), "the layout is read when it is shaped, not while the row is built"
+render = body("render_editor_block")
+# Both halves of a hanging-prefix row are outlined from the same range set. The overlay used to be
+# built only on the unsplit path, so every list item and every indented row lost its highlight.
+assert "find_match_outline_overlay(prefix_layout.clone(), 0, find_ranges, active_find)" in render
+assert "find_match_outline_overlay(layout.clone(), prefix_byte, find_ranges, active_find)" in render
+assert "let find_ranges = prepared.find_match_ranges.as_slice();" in render, "one range set, both halves"
+assert "find_match_outline_overlay(" in render[render.index("let match_outlines = "):], "the unsplit row is outlined by the same builder"
+# A collapsed run answers with its label only when the match covers the whole source token.
+block = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
+mapper = block[block.index("let visible_ranges = |ranges"):]
+mapper = mapper[: mapper.index("};")]
+assert "match_start == source_range.start.0 && match_end == source_range.end.0" in mapper, "a partial touch of a collapsed token answers nothing"
+PY55W'
+check "Iteration 55 decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0054-iteration-55-horizontal-mode-rail-full-width-bar-and-a-warm-spelling-cache.md && tree_grep_q -u "Supersedes: " docs/adr/0054-iteration-55-horizontal-mode-rail-full-width-bar-and-a-warm-spelling-cache.md && gq -q "ADR-0054" docs/adr/README.md && gq -q "35.41. Iteration 55" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-55-report.md && test -f docs/working/inkvault-iteration-55-worklog.md'
+check "Iteration 55 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0055-iteration-55-corrections-the-rail-shares-the-bars-ground-and-the-sidebar-grows-a-name-filter.md && tree_grep_q -u "Supersedes: " docs/adr/0055-iteration-55-corrections-the-rail-shares-the-bars-ground-and-the-sidebar-grows-a-name-filter.md && gq -q "ADR-0055" docs/adr/README.md && gq -q "35.42. Iteration 55" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-55-report.md'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

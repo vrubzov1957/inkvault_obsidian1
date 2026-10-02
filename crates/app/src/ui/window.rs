@@ -56,8 +56,9 @@ use crate::{
         },
         editor_block,
         file_tree::{
-            VisibleTreeRow, flat_files_with_manual_order, move_manual_path_before,
-            ordered_flat_file_paths, ordered_paths, visible_rows_with_manual_order,
+            VisibleTreeRow, flat_files_with_manual_order, matching_rows_with_manual_order,
+            move_manual_path_before, ordered_flat_file_paths, ordered_paths,
+            visible_rows_with_manual_order,
         },
         icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
@@ -67,21 +68,21 @@ use crate::{
             single_line_snippet, snippet_highlights,
         },
         shell::{
-            ACCENT, ACTIVE_SEARCH_MATCH_BG, BG_CODE, BG_EDITOR, BG_HOVER, BG_RAIL, BG_ROOT,
-            BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER,
-            CODE, EDITOR_SELECTION_BG, ERROR, ICON, ICON_MUTED, LINK, READ_ALOUD_LINE_BG,
+            ACCENT, ACTIVE_SEARCH_MATCH_BG, BG_CODE, BG_EDITOR, BG_HOVER, BG_ROOT, BG_SELECTED,
+            BG_SIDEBAR, BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER, CODE,
+            EDITOR_SELECTION_BG, ERROR, ICON, ICON_MUTED, LINK, READ_ALOUD_LINE_BG,
             SCROLLBAR_THUMB, SEARCH_MATCH_BG, SEARCH_MATCH_OUTLINE, SUCCESS, TEXT, TEXT_CHROME,
             TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
-        sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
+        sidebar::{SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
         tab_bar::tab_label,
     },
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    AnyWindowHandle, App, AppContext, BorderStyle, Bounds, ClipboardItem, Context, Corners,
-    CursorStyle, DefiniteLength, Edges, ElementInputHandler, Entity, EntityInputHandler,
+    AnyElement, AnyWindowHandle, App, AppContext, BorderStyle, Bounds, ClipboardItem, Context,
+    Corners, CursorStyle, DefiniteLength, Edges, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
     ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Render, Rgba, ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement,
@@ -175,6 +176,30 @@ const SCROLLBAR_MIN_THUMB: f32 = 28.0;
 const SIDEBAR_RESIZE_GRAB_WIDTH: f32 = 11.0;
 const SIDEBAR_RESIZE_GRAB_OUTSIDE: f32 = 4.0;
 const SIDEBAR_RESIZE_GRAB_GROUP: &str = "sidebar-resize-grab";
+
+/// The sidebar name filter's row height, field height and glyph size.
+///
+/// The triple is fixed here because the field is measured twice over — once by the row that paints
+/// the text, once by the point-to-offset arithmetic that walks the same string at the same size —
+/// and two literals that drift apart put the caret in the wrong gap. `SIDEBAR_FILTER_TEXT_SIZE`
+/// belongs to both of them.
+///
+/// The row is the tab bar's height and not a height of its own. The tab strip and this filter are
+/// the two rows that meet above the sidebar, and a filter row even a few pixels shorter leaves a
+/// seam: the sidebar's top edge steps in under the tab strip instead of continuing it.
+const SIDEBAR_FILTER_HEIGHT: f32 = TABBAR_HEIGHT;
+const SIDEBAR_FILTER_INPUT_HEIGHT: f32 = 26.0;
+const SIDEBAR_FILTER_TEXT_SIZE: f32 = 11.0;
+/// The clear control's box, and the room the field keeps for it.
+///
+/// The control is painted *inside* the field rather than laid out beside it, so the field can span
+/// the panel: a field that stops short of the edge to leave room for a control that is not there
+/// yet reads as a right margin nothing earned. The text run gives up `SIDEBAR_FILTER_CLEAR_RESERVE`
+/// at its own right edge, so the control never sits on a glyph of the query it clears.
+const SIDEBAR_FILTER_CLEAR_SIZE: f32 = 18.0;
+const SIDEBAR_FILTER_CLEAR_INSET: f32 = 2.0;
+const SIDEBAR_FILTER_CLEAR_RESERVE: f32 =
+    SIDEBAR_FILTER_CLEAR_SIZE + 2.0 * SIDEBAR_FILTER_CLEAR_INSET;
 const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
 const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
 /// Vertical padding the inline title reserves under its single text line. Kept as a constant so the
@@ -194,6 +219,96 @@ const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
 const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
 const NORMAL_TOPBAR_HEIGHT: f32 = 48.0;
 const TABBAR_HEIGHT: f32 = 36.0;
+
+/// Height of the full-width bottom bar that carries the mode rail and the file readouts.
+///
+/// The bar is a sibling of the body row rather than the editor column's last child, so it spans the
+/// window and the sidebar and the right pane stop above it. It has to be tall enough for a
+/// [`RAIL_BUTTON_SIZE`] control with a hair of breathing room, which is what sets 28.
+const STATUS_BAR_HEIGHT: f32 = 28.0;
+
+/// The mode rail is horizontal, inside the bottom bar: one row of controls reading left to right.
+///
+/// The buttons are deliberately smaller than the 32 px the vertical rail used. A chrome strip that
+/// also carries text has no room for the old square, and the active state is carried by the colour
+/// rather than by the size, so nothing is lost by shrinking it.
+const RAIL_BUTTON_SIZE: f32 = 22.0;
+const RAIL_ICON_SIZE: f32 = 14.0;
+const RAIL_ITEM_GAP: f32 = 2.0;
+const RAIL_HORIZONTAL_PADDING: f32 = 6.0;
+
+/// The rule between the system modes and the plugin commands.
+///
+/// A real element rather than a wider gap: the two sections are different kinds of thing (a surface
+/// the app owns against a command a plugin contributes), and a gap alone reads as spacing inside one
+/// run of icons.
+const RAIL_SECTION_DIVIDER_WIDTH: f32 = 1.0;
+const RAIL_SECTION_DIVIDER_HEIGHT: f32 = 14.0;
+const RAIL_SECTION_DIVIDER_ALPHA: f32 = 0.35;
+
+/// How many plugin-contributed mode entries the rail will carry, and how many of them sit inline.
+///
+/// The rail is one row with a bounded width, so an unbounded plugin set is a row that grows past the
+/// readouts and eventually past the window: the entries past the edge are not merely invisible, they
+/// are unreachable. Sixteen is the hard bound — a plugin set larger than that is truncated in the
+/// persisted order, and the truncation is what keeps the strip's geometry a function of the window
+/// rather than of the installed plugin count.
+///
+/// Eight is the inline bound, and it is a *display* rule rather than a second cap: past eight the
+/// row stops reading as a mode strip and starts reading as a toolbar, so the rest move behind one
+/// overflow control that opens them in a popup. The split is deliberate — the entries that stay
+/// inline are the first eight in the user's own persisted order, so what is one click away is
+/// decided by the user's arrangement and not by the plugin's install time.
+const MAX_ACTIVITY_RAIL_PLUGIN_MODES: usize = 16;
+const ACTIVITY_RAIL_INLINE_PLUGIN_MODES: usize = 8;
+
+/// How many overflow entries share a row in the rail's overflow popup.
+///
+/// Four is what keeps the popup narrow enough to read as a menu hanging off one icon rather than as
+/// a panel: at the rail's 22 px buttons a four-wide row is roughly a hundred pixels, which is the
+/// width the vault switcher already uses for the same kind of surface.
+const ACTIVITY_RAIL_OVERFLOW_COLUMNS: usize = 4;
+
+/// One plugin-contributed rail entry: `(persisted key, plugin id, command id)`.
+///
+/// The three travel together everywhere the rail is built — the ordering, the split, the inline
+/// buttons and the overflow popup all move the same triple — so the shape is named once instead of
+/// being respelled as a nested tuple at every signature that carries two of them.
+type ActivityRailPluginEntry = (String, String, String);
+
+/// Split the plugin mode entries into the ones the rail shows inline and the ones behind the
+/// overflow control.
+///
+/// Returns `(inline, overflow)`. `overflow` is empty when the whole set fits, which is what the rail
+/// reads to decide whether to emit the overflow control at all — an overflow arrow over an empty
+/// popup is a control that does nothing.
+#[must_use]
+fn split_activity_rail_plugins(
+    commands: Vec<ActivityRailPluginEntry>,
+) -> (Vec<ActivityRailPluginEntry>, Vec<ActivityRailPluginEntry>) {
+    let mut commands = commands;
+    commands.truncate(MAX_ACTIVITY_RAIL_PLUGIN_MODES);
+    if commands.len() <= ACTIVITY_RAIL_INLINE_PLUGIN_MODES {
+        return (commands, Vec::new());
+    }
+    let overflow = commands.split_off(ACTIVITY_RAIL_INLINE_PLUGIN_MODES);
+    (commands, overflow)
+}
+
+/// Width of the topbar's left chrome while the sidebar is collapsed.
+///
+/// Wider than the 144 it used to be: that strip now carries the vault selector across its full
+/// width, and a vault name clipped to a couple of characters would make the selector useless in
+/// exactly the state where it is the only way to change vaults.
+const TOP_CHROME_COLLAPSED_WIDTH: f32 = 200.0;
+
+/// The shortest query the indexed search is asked to answer.
+///
+/// One- and two-character queries match almost every document, so the full-text worker spends its
+/// budget building a result set the reader cannot use, and the palette looks stuck while it does.
+/// Three is the shortest length at which a term is meaningfully selective. The current-file
+/// highlight scope is deliberately exempt: it scans the open buffer, so it is already instant.
+const SEARCH_MIN_INDEXED_QUERY_CHARS: usize = 3;
 const GIT_HISTORY_POPUP_GAP: f32 = 4.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
 // Drag-selection edge autoscroll. The band is measured inward from the editor viewport edge: a
@@ -275,11 +390,6 @@ const FIND_BAR_EDGE_INSET: f32 = 12.0;
 /// to the top: a control whose hit target is the whole block reads as misaligned when its glyph sits
 /// at one end of it.
 const FIND_BAR_WIDEN_STRIP_WIDTH: f32 = 14.0;
-/// The row that carries the match counter and the find-local event messages.
-///
-/// Smaller than a control row on purpose: it is a readout, not a hit target, so it takes the text's
-/// own line box and no more. Every pixel it keeps is a pixel of note the bar covers.
-const FIND_BAR_STRIP_HEIGHT: f32 = 12.0;
 /// Size of a square control in the bar's trailing action cluster.
 ///
 /// Larger than an option toggle: the steppers and the close button are what the pointer travels to
@@ -354,14 +464,14 @@ const FIND_EVENT_TTL: Duration = Duration::from_secs(3);
 /// the eye with no transition is the thing that reads as a glitch.
 const FIND_EVENT_FADE: Duration = Duration::from_millis(160);
 
-/// The strip's text alphas.
+/// The counter block's text alphas.
 ///
-/// All three are deliberately paler than the bar's controls. The strip is a readout, not a hit
+/// All three are deliberately paler than the bar's controls. The block is a readout, not a hit
 /// target, and at full strength `3/20` competed with the query it was reporting on. `EMPTY` is the
-/// faintest because `0/0` is the one reading that says nothing happened.
-const FIND_STRIP_COUNTER_ALPHA: f32 = 0.65;
-const FIND_STRIP_EMPTY_ALPHA: f32 = 0.35;
-const FIND_STRIP_EVENT_ALPHA: f32 = 0.85;
+/// faintest because "no matches" is the one reading that says nothing happened.
+const FIND_COUNT_ALPHA: f32 = 0.65;
+const FIND_COUNT_EMPTY_ALPHA: f32 = 0.35;
+const FIND_EVENT_ALPHA: f32 = 0.85;
 
 /// The characters a regex reads as syntax rather than as text to search for.
 ///
@@ -463,6 +573,38 @@ fn loading_spinner_glyph() -> &'static str {
 /// the two disagree about would leave a card stranded on screen.
 fn search_result_tooltip_key(index: usize) -> String {
     format!("search-result-{index}")
+}
+
+/// A palette row's title with the query's own terms picked out.
+///
+/// The same helper the content snippet uses, so a name match and a body match are marked the same
+/// way. A candidate found by its file name is exactly as much a match as one found by its body, and
+/// before this it was the only row kind in the palette with no mark at all.
+fn spotlight_title_text(title: &str, terms: &[String]) -> StyledText {
+    let highlights = snippet_highlights(title, terms)
+        .into_iter()
+        .map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(Hsla::from(TEXT)),
+                    background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    StyledText::new(title.to_owned()).with_highlights(highlights)
+}
+
+/// The terms a palette row should be highlighted against.
+///
+/// The keyboard-layout remap replaces what was typed with what the layout meant, and the rows come
+/// from the remapped query — so the terms have to come from it too. Highlighting the typed text
+/// would mark nothing on exactly the rows that were found by the remap.
+#[must_use]
+fn spotlight_highlight_terms(query: &str, navigation_layout: Option<&str>) -> Vec<String> {
+    inkvault_search_index::query::terms(navigation_layout.unwrap_or(query))
 }
 
 fn activity_rail_plugin_key(plugin_id: &str, command_id: &str) -> String {
@@ -1744,9 +1886,12 @@ struct ContextMenuState {
 #[derive(Clone, Debug)]
 struct ContextMenuSpelling {
     request: SpellSuggestionRequest,
-    /// `None` while the worker is still thinking. `Some(empty)` means the answer arrived and had
-    /// nothing to offer, which is different from "still checking" and has to render differently.
-    suggestions: Option<Arc<[String]>>,
+    /// The corrections known for the word before the menu was built.
+    ///
+    /// An empty list means "none", and the menu then draws no block at all. It is deliberately not an
+    /// `Option`: the menu is never allowed to be in a state where it does not know, because a row it
+    /// cannot size is a row it may not draw.
+    suggestions: Arc<[String]>,
 }
 
 /// How many corrections the editor's right-click menu offers above Cut/Copy/Paste.
@@ -4303,6 +4448,37 @@ struct ActivityRailDragState {
     dragging: bool,
 }
 
+/// The sidebar's name filter: the query, its selection, and whether the field owns the keyboard.
+///
+/// One struct rather than five more fields on the window. The facts are only ever meaningful
+/// together — a selection is meaningless without the query it indexes into — and keeping them
+/// together is what lets `Default` mean "empty filter, no focus", which is the state the window
+/// starts in and the state `Cmd+A`/paste/copy all have to agree about.
+///
+/// Offsets are UTF-16, like every other text field in the shell, because that is the unit the
+/// platform input handler speaks; `utf8_offset_for_utf16_in_str` is the one conversion into byte
+/// offsets and it is applied at the same boundary every time.
+#[derive(Clone, Debug)]
+struct SidebarFilterState {
+    query: String,
+    focused: bool,
+    selection_utf16: Range<usize>,
+    selection_reversed: bool,
+    marked_range_utf16: Option<Range<usize>>,
+}
+
+impl Default for SidebarFilterState {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            focused: false,
+            selection_utf16: 0..0,
+            selection_reversed: false,
+            marked_range_utf16: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum FileOperationKind {
     Rename {
@@ -4378,24 +4554,6 @@ struct EditorShapedLineLayout {
 /// paint asks this rather than re-deriving it.
 fn wrapped_row_index(boundaries: impl Iterator<Item = usize>, byte: usize) -> usize {
     boundaries.filter(|&boundary| boundary <= byte).count()
-}
-
-/// The byte offset at which the source line containing `offset` begins.
-///
-/// The layout's glyph indices — and therefore the wrap boundaries derived from them — are relative
-/// to a **single source line**, because `TextSystem::shape_text` splits on `\n` and shapes each line
-/// from its own text. Anything comparing a document range against a boundary has to rebase it on the
-/// line start first.
-///
-/// The offset is clamped into `text` and then walked back to a `char` boundary. The walk is
-/// defensive rather than expected — offsets here come from the regex engine, which only ever reports
-/// `char` boundaries — but this runs inside a paint closure, where a panic is a dead window.
-fn line_start_for_offset(text: &str, offset: usize) -> usize {
-    let mut end = offset.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].rfind('\n').map_or(0, |index| index + 1)
 }
 
 /// Split a byte range into one `(row, start, end)` triple per **visual row** it spans.
@@ -4590,30 +4748,29 @@ impl EditorTextLayout {
     /// soft-wrapped match means one rectangle per row, resolved from the shaped layout because the
     /// wrap points exist nowhere else.
     ///
-    /// Three coordinate facts this has to get right, each of which was a wrong rectangle on its own:
+    /// **`range` is in this layout's own byte space**, which is the one thing a caller has to get
+    /// right. The layout's glyph indices -- and therefore the wrap boundaries derived from them --
+    /// are relative to a single source line, because `TextSystem::shape_text` splits on `\n` and
+    /// shapes each line from its own text; and a row whose Markdown marker hangs is shaped as *two*
+    /// layouts, the marker and the text after it. So "the row's byte space" is not always "the row's
+    /// visible text", and a caller that rebases by guessing has no way to tell the two apart. The
+    /// offset is therefore the caller's job, and it is done once, in
+    /// [`find_match_outline_overlay`], from the layout's own `visible_offset`.
     ///
-    /// * **`range` is an offset into `text`, and the wrap boundaries are offsets into one line.**
-    ///   `line_layout_for_index` hands back a single source line whose glyph indices start at zero,
-    ///   so the range has to be rebased on that line's start before it can be compared with a
-    ///   boundary. Without that, a match on any line but the first was compared against the wrong
-    ///   bytes.
+    /// Two coordinate facts this has to get right, each of which was a wrong rectangle on its own:
+    ///
     /// * **Every row starts at the layout's left edge.** `WrappedLine::paint` resets the glyph origin
     ///   to `origin.x` at each boundary, so a continuation row is *not* painted at the unwrapped x of
     ///   its first byte. The width is the difference of the two glyph x values and the x is
     ///   `bounds.left()`; using the absolute x put a continuation row's outline out past the empty
     ///   space at the wrap point, over text that is not there. This is the same reason
     ///   [`Self::spoken_row_extent`] returns a width rather than a right edge.
-    /// * **The top is the row's own y, not the block's plus a row count.** A block is several source
-    ///   lines and any of them may wrap, so `bounds.top() + line_height * row` is the row's top only
-    ///   for the block's *first* line. `caret_position_for_index` answers the real position, and it
-    ///   resolves a byte sitting exactly on a wrap boundary to the row below -- which is the row that
-    ///   boundary opens.
-    ///
-    /// A match that spans a `\n` is outlined on its first line only, because the layout hands out one
-    /// line at a time. No pattern the bar can build produces one -- `.` stops at a line ending and
-    /// the query field is a single line, so a query cannot contain a newline -- so this is a limit
-    /// rather than a defect.
-    fn range_row_rects(&self, range: Range<usize>, text: &str) -> Vec<Bounds<Pixels>> {
+    /// * **The top is the row's own y, not the block's plus a row count.** A block may be several
+    ///   rows tall and any of them may wrap, so `bounds.top() + line_height * row` is the row's top
+    ///   only for the block's *first* line. `caret_position_for_index` answers the real position, and
+    ///   it resolves a byte sitting exactly on a wrap boundary to the row below -- which is the row
+    ///   that boundary opens.
+    fn range_row_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
         let len = self.len();
         let bounds = self.bounds();
         let line_height = self.line_height();
@@ -4638,9 +4795,6 @@ impl EditorTextLayout {
             return Vec::new();
         };
         let line = &wrapped.unwrapped_layout;
-        // Rebase the range on the line the layout just handed back.
-        let line_start = line_start_for_offset(text, range.start);
-        let local = range.start.saturating_sub(line_start)..range.end.saturating_sub(line_start);
         // Only boundaries that resolve to a byte index count as rows. `spoken_row_extent` skips the
         // unresolvable ones too, so the two agree on where the rows are.
         let boundaries = wrapped
@@ -4653,13 +4807,13 @@ impl EditorTextLayout {
                     .map(|glyph| glyph.index)
             })
             .collect::<Vec<_>>();
-        match_row_segments(&boundaries, line.len, local)
+        match_row_segments(&boundaries, line.len, range.clone())
             .into_iter()
             .map(|(row, start, end)| {
                 let x0 = line.x_for_index(start);
                 let x1 = line.x_for_index(end);
                 let top = self
-                    .caret_position_for_index(line_start + start)
+                    .caret_position_for_index(start)
                     .map_or(bounds.top() + line_height * row as f32, |position| {
                         position.y
                     });
@@ -5362,6 +5516,26 @@ struct PendingReadAloudDocumentChange {
     resume_after_keep: bool,
 }
 
+/// A queued editor scroll: which source line to bring into view, and where in the viewport it
+/// belongs.
+///
+/// The two travel together because they are one decision. A bare `Option<usize>` with a flag beside
+/// it could be left half-updated by a caller that only meant to change one of them, and the next
+/// frame would then centre a Reading-mode switch or top-align a find hit.
+#[derive(Clone, Copy, Debug)]
+struct EditorScrollRequest {
+    source_line: usize,
+    /// Land the line in the middle of the viewport instead of against its top edge. A find hit reads
+    /// better with the note above and below it; a mode switch or a link jump is an arrival, and the
+    /// top edge is the honest answer there.
+    centred: bool,
+    /// The source byte whose **visual row** has to end up centred, for a centred request that is a
+    /// find hit. A line is not a row: a soft-wrapped line is several rows, and centring the line's
+    /// first row is the wrong answer for a hit on the third. `None` -- every non-find centred
+    /// request -- means "the line's first row", which is what the line alone can say.
+    centre_offset: Option<usize>,
+}
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -5380,6 +5554,21 @@ pub struct WorkspaceWindow {
     spellcheck_document: Option<DocumentId>,
     spellcheck_revision: Option<Revision>,
     spellcheck_ranges: Arc<[Range<SourceOffset>]>,
+    /// The corrections for the words the last completed spell-check pass flagged, keyed by the word
+    /// lowercased.
+    ///
+    /// The pass that produced `spellcheck_ranges` also asked the platform for the corrections of
+    /// every word it flagged, and [`Self::spell_suggestion_request_at`] refuses any offset that is
+    /// not inside a range from that same pass — so this map is warm for exactly the set of words the
+    /// editor's right-click menu is allowed to ask about. The menu therefore knows how tall it has to
+    /// be before it is built, instead of opening a row and taking it away again.
+    ///
+    /// Keyed by the word and not by an offset on purpose: an edit elsewhere in the document rebases
+    /// the ranges ([`Self::rebase_spellcheck_cache_after_edit`]) but cannot change what a word
+    /// spells, so a rebase never invalidates an entry. The map is replaced wholesale by each applied
+    /// pass and the backend answers for a bounded number of words, so it needs no eviction policy of
+    /// its own.
+    spellcheck_suggestions: HashMap<String, Arc<[String]>>,
     spellcheck_last_error: Option<String>,
     spell_suggestion_pending: Option<PendingSpellSuggestion>,
     spell_suggestion_menu: Option<SpellSuggestionMenu>,
@@ -5517,6 +5706,15 @@ pub struct WorkspaceWindow {
     /// of Spotlight/global search can be visible, so they intentionally share this input surface.
     search_input_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     search_mouse_selection_anchor_utf16: Option<usize>,
+    /// The sidebar's name filter. See [`SidebarFilterState`].
+    sidebar_filter: SidebarFilterState,
+    /// Where the filter's text was painted, for point-to-offset mapping.
+    ///
+    /// A `RefCell` for the same reason the search field's is one: the bounds are only known inside
+    /// the paint callback, and the value has to be readable from the next pointer event.
+    sidebar_filter_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// The UTF-16 offset the filter's drag-selection is anchored at, while the button is held.
+    sidebar_filter_mouse_selection_anchor_utf16: Option<usize>,
     /// Hit-test geometry for the find bar's two one-line fields, indexed by `find_field_slot`.
     ///
     /// Both fields are painted in the same frame, so one shared cell would only ever describe the
@@ -5563,6 +5761,13 @@ pub struct WorkspaceWindow {
     vault_switcher_input_marked_range_utf16: Option<Range<usize>>,
     vault_switcher_input_focused: bool,
     vault_switcher_input_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// True while the rail's plugin-overflow popup is open.
+    ///
+    /// Only the open bit is state: the popup's *contents* are derived on every render from the same
+    /// persisted plugin order and the same split the rail itself uses, so the two can never disagree
+    /// about which entries are behind the arrow. Storing the list as well would give the app two
+    /// copies of one fact, and the copy that went stale would be the popup.
+    activity_rail_plugin_overflow_open: bool,
     settings_open: bool,
     settings_section: SettingsSection,
     font_picker: Option<FontSettingTarget>,
@@ -5601,12 +5806,13 @@ pub struct WorkspaceWindow {
     /// the viewport by hand, so a tween can neither outlive the request that started it nor fight a
     /// drag. See `animate_editor_scroll_to_source_line`.
     editor_scroll_tween_generation: u64,
-    /// A source line the next `tick` should animate to.
+    /// A source line the next `tick` should animate to, and whether it belongs in the middle of the
+    /// viewport.
     ///
     /// The request is queued rather than started where it is made because the jump is decided during
     /// the editor's render (that is where a pending scroll is turned into a line), and a render
     /// phase must not start a task that will immediately invalidate the view it is building.
-    editor_scroll_tween_request: Option<usize>,
+    editor_scroll_tween_request: Option<EditorScrollRequest>,
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
     pending_file_operation: Option<PendingFileOperation>,
     pending_vault_switch: Option<PendingVaultSwitch>,
@@ -5792,6 +5998,7 @@ impl WorkspaceWindow {
             spellcheck_document: None,
             spellcheck_revision: None,
             spellcheck_ranges: Arc::from([]),
+            spellcheck_suggestions: HashMap::new(),
             spellcheck_last_error: None,
             spell_suggestion_pending: None,
             spell_suggestion_menu: None,
@@ -5886,6 +6093,9 @@ impl WorkspaceWindow {
             ime_marked_range: None,
             search_input_bounds: Rc::new(RefCell::new(None)),
             search_mouse_selection_anchor_utf16: None,
+            sidebar_filter: SidebarFilterState::default(),
+            sidebar_filter_bounds: Rc::new(RefCell::new(None)),
+            sidebar_filter_mouse_selection_anchor_utf16: None,
             find_input_bounds: Rc::new(RefCell::new([None, None])),
             find_mouse_selection_anchor: None,
             git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
@@ -5913,6 +6123,7 @@ impl WorkspaceWindow {
             vault_switcher_input_marked_range_utf16: None,
             vault_switcher_input_focused: false,
             vault_switcher_input_bounds: Rc::new(RefCell::new(None)),
+            activity_rail_plugin_overflow_open: false,
             settings_open: false,
             settings_section,
             font_picker: None,
@@ -6023,12 +6234,15 @@ impl WorkspaceWindow {
         // building. One pump of latency (at most `EVENT_PUMP`) is invisible, and the viewport has
         // deliberately not moved in the meantime.
         changed |= self.start_pending_editor_scroll_tween(cx);
-        // The sidebar search spinner is a time-derived glyph, so it only turns when the window
-        // redraws. The pump already wakes at `EVENT_PUMP` whether or not anything happened, so
-        // reporting a change here is all the frame demand it needs -- and it stops the moment the
-        // worker answers, because that is what clears the flag. Gated on the panel being on screen:
-        // a Spotlight query runs with no spinner to turn, and must not drive redraws for one.
-        if self.search.mode == SearchMode::Global && self.search.search_in_flight {
+        // A search spinner is a time-derived glyph, so it only turns when the window redraws. The
+        // pump already wakes at `EVENT_PUMP` whether or not anything happened, so reporting a change
+        // here is all the frame demand it needs -- and it stops the moment the worker answers,
+        // because that is what clears the flag. Both surfaces that show the glyph are covered: the
+        // sidebar panel and the command palette. The palette used to be excluded on the grounds that
+        // it had no spinner to turn, which is exactly what made a slow query look like a hang.
+        if self.search.search_in_flight
+            && matches!(self.search.mode, SearchMode::Global | SearchMode::Spotlight)
+        {
             changed = true;
         }
         while let Ok(event) = self.events_rx.try_recv() {
@@ -8408,7 +8622,13 @@ impl WorkspaceWindow {
                 failed,
             } => {
                 self.search.indexing = None;
-                self.app.status_message = Some(if failed == 0 {
+                // A notice, not the bar's message line. The line is a *readout*: it says what is
+                // true right now, and "the index finished" is true for a moment and then is simply
+                // the state of the world. Parking it there made the bottom-left of the rail carry a
+                // permanent `indexed 259/259`, which is the one place the eye lands after the mode
+                // icons. The notice channel already has a TTL and already sits over the content
+                // rather than beside the rail, which is what an event wants.
+                self.show_notice(if failed == 0 {
                     format!("Indexed {indexed}/{total} notes")
                 } else {
                     format!("Indexed {indexed}/{total} notes · {failed} unreadable")
@@ -8727,7 +8947,7 @@ impl WorkspaceWindow {
             self.spellcheck_document = None;
             self.spellcheck_revision = None;
             self.spellcheck_requested = None;
-            self.spellcheck_ranges = Arc::from([]);
+            self.clear_spellcheck_pass();
         }
         if active {
             self.editor.pending_scroll_source_line = top_source_line;
@@ -10037,6 +10257,14 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        if self.plugin_command_picker.is_some() {
+            // The chooser is a dialog over the workspace, not a surface that replaces it, so the
+            // editor is built behind it and would otherwise see every key the dialog does not want.
+            // Escape is handled above; everything else stops here, the way the rename prompt and the
+            // spelling menu already take the keyboard for as long as they are open.
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape" && self.pending_transform_preview.is_some() {
             self.cancel_transform_preview(cx);
             cx.stop_propagation();
@@ -10056,6 +10284,13 @@ impl WorkspaceWindow {
                 cx.notify();
                 return;
             }
+            // The rail's overflow popup is drawn over the vault switcher, so escape closes it first:
+            // the topmost surface is the one the key belongs to.
+            if self.activity_rail_plugin_overflow_open {
+                self.activity_rail_plugin_overflow_open = false;
+                cx.notify();
+                return;
+            }
             if self.vault_switcher_open {
                 self.vault_switcher_open = false;
                 self.vault_switcher_input_focused = false;
@@ -10070,6 +10305,16 @@ impl WorkspaceWindow {
         }
         if self.vault_switcher_accepts_platform_input() {
             if self.handle_vault_switcher_key(event) {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        if self.sidebar_filter_accepts_platform_input() {
+            // `false` is the key handler saying "this key is platform input" -- printable text and
+            // IME reach the field through `EntityInputHandler` instead, exactly like the other
+            // fields. The `return` is what keeps the editor from also seeing the keystroke.
+            if self.handle_sidebar_filter_key(event) {
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -10309,10 +10554,16 @@ impl WorkspaceWindow {
             && !self.editor_is_read_only()
             && self.rename_edit.is_none()
             && self.pending_transform_preview.is_none()
+            // The chooser is a dialog over the editor rather than a surface that replaces it, so the
+            // workspace stays built behind it — which means the editor's input handler is installed
+            // and would otherwise take the keys meant for the dialog. The mouse is already blocked
+            // by the overlay; this is the keyboard half of the same rule.
+            && self.plugin_command_picker.is_none()
             && !self.settings_open
             && !self.vault_switcher_open
             && self.font_picker.is_none()
             && !(self.find.open && self.find.input_focused)
+            && !self.sidebar_filter.focused
             && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
     }
@@ -11791,6 +12042,7 @@ impl WorkspaceWindow {
         // The two text surfaces are mutually exclusive: whichever one the user reaches for takes
         // the keyboard, so a paste cannot land in a field that is no longer the visible target.
         self.find.input_focused = false;
+        self.sidebar_filter.focused = false;
         let caret = self.search_input_utf16_for_point(event.position, window);
         // Only a plain press starts a drag selection; the word and select-all gestures are complete
         // on mouse-down, exactly like the find bar and the rename field.
@@ -11856,6 +12108,418 @@ impl WorkspaceWindow {
 
     fn end_search_input_drag(&mut self) {
         self.search_mouse_selection_anchor_utf16 = None;
+    }
+
+    // ---- The sidebar name filter -------------------------------------------------------------
+    //
+    // A real text field, not a label with a caret: it has a selection, a caret, word selection,
+    // clipboard support and IME, and it shares every one of those with the sidebar search and the
+    // find bar instead of growing a second notion of any of them. What it does *not* share is a
+    // search. It filters the names already on screen and never reaches the index, the disk or a
+    // file's contents.
+
+    /// The filter's query in the one form both views compare against: trimmed and folded.
+    ///
+    /// Folding once, here, is what keeps the tree and the flat list from disagreeing about whether
+    /// `Target.md` matches `target`: two call sites each doing their own `to_lowercase` is two
+    /// chances for the two views to answer differently.
+    #[must_use]
+    fn sidebar_filter_folded(&self) -> String {
+        self.sidebar_filter.query.trim().to_lowercase()
+    }
+
+    fn sidebar_filter_accepts_platform_input(&self) -> bool {
+        self.sidebar_filter.focused
+    }
+
+    fn normalized_sidebar_filter_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        let total = self.sidebar_filter.query.encode_utf16().count();
+        if range.start > total || range.end > total {
+            return None;
+        }
+        Some(range.start.min(range.end)..range.start.max(range.end))
+    }
+
+    fn sidebar_filter_caret_utf16(&self) -> usize {
+        let range = self
+            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.sidebar_filter.query.encode_utf16().count();
+                end..end
+            });
+        if self.sidebar_filter.selection_reversed {
+            range.start
+        } else {
+            range.end
+        }
+    }
+
+    fn set_sidebar_filter_selection(&mut self, anchor: usize, caret: usize) {
+        let total = self.sidebar_filter.query.encode_utf16().count();
+        let anchor = anchor.min(total);
+        let caret = caret.min(total);
+        self.sidebar_filter.selection_utf16 = anchor.min(caret)..anchor.max(caret);
+        self.sidebar_filter.selection_reversed = caret < anchor;
+        self.sidebar_filter.marked_range_utf16 = None;
+    }
+
+    fn sidebar_filter_utf16_for_point(&self, point: Point<Pixels>, window: &mut Window) -> usize {
+        let Some(bounds) = self.sidebar_filter_bounds.borrow().as_ref().cloned() else {
+            return self.sidebar_filter_caret_utf16();
+        };
+        let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
+        let ui_font = font(self.app.settings.ui_font_family.clone());
+        let font_id = window.text_system().resolve_font(&ui_font);
+        let font_size = ui_text_px(&self.app.settings, SIDEBAR_FILTER_TEXT_SIZE);
+        let mut width = 0.0_f32;
+        let mut utf16 = 0usize;
+        for ch in self.sidebar_filter.query.chars() {
+            let advance = window
+                .text_system()
+                .advance(font_id, font_size, ch)
+                .map(|advance| f32::from(advance.width))
+                .unwrap_or(f32::from(font_size) * 0.5);
+            if x < width + advance * 0.5 {
+                return utf16;
+            }
+            width += advance;
+            utf16 = utf16.saturating_add(ch.len_utf16());
+        }
+        utf16
+    }
+
+    /// Give the filter the keyboard and take it away from every other text surface.
+    ///
+    /// Every text surface in the shell claims the keyboard by clearing the others'. A field that
+    /// only raised its own flag would leave a paste to land in whichever surface the dispatcher
+    /// happened to check first — which is exactly the leak that a second input introduces, and the
+    /// reason the dispatch order is never the thing that keeps the inputs apart.
+    fn focus_sidebar_filter(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_filter.focused = true;
+        self.search.input_focused = false;
+        self.find.input_focused = false;
+        self.close_vault_switcher(cx);
+    }
+
+    fn begin_sidebar_filter_pointer(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_sidebar_filter(cx);
+        let caret = self.sidebar_filter_utf16_for_point(event.position, window);
+        // Only a plain press starts a drag selection; the word and select-all gestures are complete
+        // on mouse-down, exactly like the sidebar search and the rename field.
+        self.sidebar_filter_mouse_selection_anchor_utf16 = None;
+        if event.click_count >= 3 {
+            // A one-line field has no line to select, so the third click means "all of it".
+            let end = self.sidebar_filter.query.encode_utf16().count();
+            self.set_sidebar_filter_selection(0, end);
+        } else if event.click_count == 2 {
+            let word = self.sidebar_filter_word_utf16(caret);
+            self.set_sidebar_filter_selection(word.start, word.end);
+        } else {
+            let anchor = if event.modifiers.shift {
+                let range = self
+                    .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
+                    .unwrap_or(caret..caret);
+                if self.sidebar_filter.selection_reversed {
+                    range.end
+                } else {
+                    range.start
+                }
+            } else {
+                caret
+            };
+            self.set_sidebar_filter_selection(anchor, caret);
+            self.sidebar_filter_mouse_selection_anchor_utf16 = Some(anchor);
+        }
+        self.reset_caret_blink();
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// The UTF-16 range of the word under `caret_utf16` in the sidebar filter.
+    ///
+    /// `word_range_utf16` despite the name in its doc: the same segmenter the find bar, the rename
+    /// field and the sidebar search already use, so a double click selects the same span in every
+    /// field in the shell.
+    fn sidebar_filter_word_utf16(&self, caret_utf16: usize) -> Range<usize> {
+        word_range_utf16(&self.sidebar_filter.query, caret_utf16)
+    }
+
+    /// Extend the filter selection while the left button is held.
+    fn update_sidebar_filter_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left)
+            || !self.sidebar_filter_accepts_platform_input()
+        {
+            return;
+        }
+        let Some(anchor) = self.sidebar_filter_mouse_selection_anchor_utf16 else {
+            return;
+        };
+        let caret = self.sidebar_filter_utf16_for_point(event.position, window);
+        if caret != self.sidebar_filter_caret_utf16() {
+            self.set_sidebar_filter_selection(anchor, caret);
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    fn end_sidebar_filter_drag(&mut self) {
+        self.sidebar_filter_mouse_selection_anchor_utf16 = None;
+    }
+
+    fn sidebar_filter_adjacent_caret_utf16(&self, caret: usize, forward: bool) -> usize {
+        let total = self.sidebar_filter.query.encode_utf16().count();
+        let caret = caret.min(total);
+        let byte = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, caret, false);
+        if forward {
+            self.sidebar_filter.query[byte..]
+                .chars()
+                .next()
+                .map(|ch| caret.saturating_add(ch.len_utf16()).min(total))
+                .unwrap_or(total)
+        } else {
+            self.sidebar_filter.query[..byte]
+                .chars()
+                .next_back()
+                .map(|ch| caret.saturating_sub(ch.len_utf16()))
+                .unwrap_or(0)
+        }
+    }
+
+    fn move_sidebar_filter_caret(&mut self, forward: bool, extend: bool) {
+        let range = self
+            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.sidebar_filter.query.encode_utf16().count();
+                end..end
+            });
+        let caret = if self.sidebar_filter.selection_reversed {
+            range.start
+        } else {
+            range.end
+        };
+        if !extend && !range.is_empty() {
+            let collapsed = if forward { range.end } else { range.start };
+            self.set_sidebar_filter_selection(collapsed, collapsed);
+            return;
+        }
+        let anchor = if self.sidebar_filter.selection_reversed {
+            range.end
+        } else {
+            range.start
+        };
+        let next = self.sidebar_filter_adjacent_caret_utf16(caret, forward);
+        self.set_sidebar_filter_selection(if extend { anchor } else { next }, next);
+    }
+
+    fn move_sidebar_filter_caret_to_edge(&mut self, end: bool, extend: bool) {
+        let range = self
+            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
+            .unwrap_or(0..0);
+        let anchor = if self.sidebar_filter.selection_reversed {
+            range.end
+        } else {
+            range.start
+        };
+        let caret = if end {
+            self.sidebar_filter.query.encode_utf16().count()
+        } else {
+            0
+        };
+        self.set_sidebar_filter_selection(if extend { anchor } else { caret }, caret);
+    }
+
+    fn replace_sidebar_filter_text(
+        &mut self,
+        requested: Option<Range<usize>>,
+        new_text: &str,
+        marked_selection: Option<Range<usize>>,
+    ) -> bool {
+        let mut replacement = self
+            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.sidebar_filter.query.encode_utf16().count();
+                end..end
+            });
+        if let Some(marked) = self.sidebar_filter.marked_range_utf16.clone() {
+            if let Some(normalized) = self.normalized_sidebar_filter_utf16_range(&marked) {
+                replacement = normalized;
+            }
+        } else if replacement.is_empty()
+            && let Some(requested) = requested
+            && let Some(normalized) = self.normalized_sidebar_filter_utf16_range(&requested)
+        {
+            replacement = normalized;
+        }
+        let start =
+            utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, replacement.start, false);
+        let end = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, replacement.end, true);
+        // The value is one line and it is compared against one line of text, so a pasted newline
+        // becomes a space rather than truncating the filter at the first line break.
+        let text = new_text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        self.sidebar_filter.query.replace_range(start..end, &text);
+        let inserted = text.encode_utf16().count();
+        let inserted_range = replacement.start..replacement.start.saturating_add(inserted);
+        if let Some(relative) = marked_selection {
+            self.sidebar_filter.marked_range_utf16 = Some(inserted_range.clone());
+            let anchor = inserted_range
+                .start
+                .saturating_add(relative.start.min(inserted));
+            let caret = inserted_range
+                .start
+                .saturating_add(relative.end.min(inserted));
+            self.sidebar_filter.selection_utf16 = anchor.min(caret)..anchor.max(caret);
+            self.sidebar_filter.selection_reversed = caret < anchor;
+        } else {
+            self.sidebar_filter.marked_range_utf16 = None;
+            let caret = inserted_range.end;
+            self.sidebar_filter.selection_utf16 = caret..caret;
+            self.sidebar_filter.selection_reversed = false;
+        }
+        self.reset_caret_blink();
+        true
+    }
+
+    fn delete_sidebar_filter_text(&mut self, backward: bool) -> bool {
+        let range = self
+            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
+            .unwrap_or_else(|| {
+                let end = self.sidebar_filter.query.encode_utf16().count();
+                end..end
+            });
+        let delete = if !range.is_empty() {
+            range
+        } else {
+            let caret = self.sidebar_filter_caret_utf16();
+            let adjacent = self.sidebar_filter_adjacent_caret_utf16(caret, !backward);
+            if adjacent == caret {
+                return false;
+            }
+            adjacent.min(caret)..adjacent.max(caret)
+        };
+        self.replace_sidebar_filter_text(Some(delete), "", None)
+    }
+
+    /// The cross on the right of the field: empty the filter, keep the keyboard.
+    fn clear_sidebar_filter(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_filter.query.is_empty() {
+            return;
+        }
+        self.sidebar_filter.query.clear();
+        self.sidebar_filter.selection_utf16 = 0..0;
+        self.sidebar_filter.selection_reversed = false;
+        self.sidebar_filter.marked_range_utf16 = None;
+        self.reset_caret_blink();
+        cx.notify();
+    }
+
+    fn handle_sidebar_filter_key(&mut self, event: &KeyDownEvent) -> bool {
+        match event.keystroke.key.as_str() {
+            // Escape hands the keyboard back to the list without discarding the query. The filter is
+            // a *view* of the tree, and the one key a user reaches for to stop typing must not also
+            // undo what they typed; the cross on the field is what clears it.
+            "escape" => {
+                self.sidebar_filter.focused = false;
+                true
+            }
+            "backspace" => {
+                self.delete_sidebar_filter_text(true);
+                true
+            }
+            "delete" => {
+                self.delete_sidebar_filter_text(false);
+                true
+            }
+            "left" => {
+                self.move_sidebar_filter_caret(false, event.keystroke.modifiers.shift);
+                true
+            }
+            "right" => {
+                self.move_sidebar_filter_caret(true, event.keystroke.modifiers.shift);
+                true
+            }
+            "home" => {
+                self.move_sidebar_filter_caret_to_edge(false, event.keystroke.modifiers.shift);
+                true
+            }
+            "end" => {
+                self.move_sidebar_filter_caret_to_edge(true, event.keystroke.modifiers.shift);
+                true
+            }
+            "a" | "c" | "v" | "x"
+                if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+                    && !event.keystroke.modifiers.alt =>
+            {
+                // Let the platform's own actions reach the filter-aware clipboard handlers.
+                false
+            }
+            _ if !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt =>
+            {
+                // Printable text and IME are platform input, exactly like the other fields.
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn sidebar_filter_selected_text(&self) -> Option<String> {
+        let range =
+            self.normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)?;
+        if range.is_empty() {
+            return None;
+        }
+        let start = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.start, false);
+        let end = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.end, true);
+        self.sidebar_filter.query.get(start..end).map(str::to_owned)
+    }
+
+    fn copy_sidebar_filter_selection(&self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.sidebar_filter_selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn cut_sidebar_filter_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.sidebar_filter_selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.replace_sidebar_filter_text(
+            Some(self.sidebar_filter.selection_utf16.clone()),
+            "",
+            None,
+        )
+    }
+
+    fn paste_sidebar_filter_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return false;
+        };
+        if text.is_empty() {
+            return false;
+        }
+        self.replace_sidebar_filter_text(None, &text, None)
+    }
+
+    fn select_all_sidebar_filter(&mut self) -> bool {
+        let end = self.sidebar_filter.query.encode_utf16().count();
+        self.sidebar_filter.selection_utf16 = 0..end;
+        self.sidebar_filter.selection_reversed = false;
+        self.sidebar_filter.marked_range_utf16 = None;
+        true
     }
 
     fn search_input_adjacent_caret_utf16(&self, caret: usize, forward: bool) -> usize {
@@ -12826,6 +13490,27 @@ impl WorkspaceWindow {
                     }
                     return false;
                 }
+                // The palette is not asked to run the indexed content search for a query shorter
+                // than [`SEARCH_MIN_INDEXED_QUERY_CHARS`].
+                //
+                // One and two characters match nearly every note, so the worker spends its whole
+                // budget building a result set nobody can read and the surface looks hung while it
+                // does. The floor is deliberately *here* rather than in the field: the palette's
+                // current-file scope never reaches this line — it scans the open buffer and is
+                // already instant — so it stays ungated, and the rows a longer query left behind are
+                // dropped rather than left on screen as answers to a query that is no longer typed.
+                //
+                // The sidebar's own search panel is not floored with it. That surface is built
+                // around short queries (its correction strip offers "did you mean" and a keyboard
+                // layout remap for exactly them), and the request that produced this rule was about
+                // the palette.
+                if self.search.query.trim().chars().count() < SEARCH_MIN_INDEXED_QUERY_CHARS {
+                    if !self.search.spotlight_content.is_empty() {
+                        self.search.spotlight_content.clear();
+                        return true;
+                    }
+                    return false;
+                }
                 let scope = self
                     .search
                     .spotlight_scope
@@ -13125,6 +13810,16 @@ impl WorkspaceWindow {
         true
     }
 
+    /// Forget the last spell-check pass: its misspelled ranges and the corrections it warmed.
+    ///
+    /// The two are one answer from one pass, so they are dropped together. A correction list whose
+    /// ranges are gone describes words the right-click menu can no longer be opened on, and leaving
+    /// it behind would keep the editor's memory tied to a document it no longer shows.
+    fn clear_spellcheck_pass(&mut self) {
+        self.spellcheck_ranges = Arc::from([]);
+        self.spellcheck_suggestions.clear();
+    }
+
     fn maybe_dispatch_spellcheck(&mut self) -> bool {
         if !self.app.settings.spellcheck
             || self.app.settings.reading_mode
@@ -13133,7 +13828,7 @@ impl WorkspaceWindow {
             let changed = self.spellcheck_document.take().is_some()
                 || self.spellcheck_revision.take().is_some()
                 || !self.spellcheck_ranges.is_empty();
-            self.spellcheck_ranges = Arc::from([]);
+            self.clear_spellcheck_pass();
             self.spellcheck_requested = None;
             return changed;
         }
@@ -13141,7 +13836,7 @@ impl WorkspaceWindow {
             let changed = self.spellcheck_document.take().is_some()
                 || self.spellcheck_revision.take().is_some()
                 || !self.spellcheck_ranges.is_empty();
-            self.spellcheck_ranges = Arc::from([]);
+            self.clear_spellcheck_pass();
             self.spellcheck_requested = None;
             return changed;
         };
@@ -13155,7 +13850,7 @@ impl WorkspaceWindow {
             let changed = self.spellcheck_document.take().is_some()
                 || self.spellcheck_revision.take().is_some()
                 || !self.spellcheck_ranges.is_empty();
-            self.spellcheck_ranges = Arc::from([]);
+            self.clear_spellcheck_pass();
             self.spellcheck_requested = None;
             return changed;
         }
@@ -13204,7 +13899,7 @@ impl WorkspaceWindow {
             }
             self.spellcheck_document = Some(result.document_id);
             self.spellcheck_revision = Some(result.revision);
-            self.spellcheck_ranges = Arc::from([]);
+            self.clear_spellcheck_pass();
             return true;
         }
         if self.app.diagnostics {
@@ -13220,6 +13915,13 @@ impl WorkspaceWindow {
         self.spellcheck_document = Some(result.document_id);
         self.spellcheck_revision = Some(result.revision);
         self.spellcheck_ranges = result.ranges;
+        // The corrections ride in with the ranges, so every word the right-click menu is allowed to
+        // ask about is answered before that menu is opened rather than while it is on screen.
+        self.spellcheck_suggestions = result
+            .suggestions
+            .iter()
+            .map(|(word, suggestions)| (word.clone(), suggestions.clone()))
+            .collect();
         true
     }
 
@@ -13315,48 +14017,48 @@ impl WorkspaceWindow {
         true
     }
 
-    /// Ask for corrections for the misspelled word under the pointer and attach them to the open
-    /// editor context menu.
+    /// Attach the corrections for the misspelled word under the pointer to the open editor context
+    /// menu, out of the cache the last spell-check pass warmed.
     ///
     /// Right-clicking must not move the caret, so the caller resolves the offset from the painted
-    /// rows and hands it here; the caret is never consulted. A failure to queue the request is
-    /// silent on purpose — the menu is already open and still useful, and a notice would land on
-    /// top of the very menu the user is reading.
+    /// rows and hands it here; the caret is never consulted.
+    ///
+    /// The menu's height has to be final before it is painted, because a block that appears and is
+    /// then taken away is exactly the jump this menu used to make. The pass that flagged the word
+    /// also asked the platform for that word's corrections, and this function only ever answers about
+    /// a word that pass flagged ([`Self::spell_suggestion_request_at`] refuses any other offset), so
+    /// the lookup is a hit and the geometry is exact on the first paint. A word the pass could not
+    /// answer for — the backend's own per-pass cap, or a backend that does not compute corrections in
+    /// its document pass — contributes no block rather than a row that will vanish.
     fn request_context_menu_spelling(&mut self, offset: SourceOffset, cx: &mut Context<Self>) {
         let Some(request) = self.spell_suggestion_request_at(offset.0) else {
             return;
         };
-        if self
-            .spellcheck_worker
-            .suggestion_requests
-            .try_send(request.clone())
-            .is_err()
-        {
-            return;
-        }
-        // A pending `Alt+Enter` popup and this menu are two answers to the same question, and only
-        // one of them can own the next result. The newer surface wins so the answer cannot be
-        // painted into a popup the user has already left.
+        let suggestions = self
+            .spellcheck_suggestions
+            .get(&request.word.to_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        // A pending `Alt+Enter` popup and this menu are two answers to the same question. Opening the
+        // menu retires the popup so an answer cannot be painted into a surface the user has left.
         self.spell_suggestion_pending = None;
         self.spell_suggestion_menu = None;
         if let Some(menu) = self.context_menu.as_mut() {
             menu.spelling = Some(ContextMenuSpelling {
                 request,
-                suggestions: None,
+                suggestions,
             });
         }
         cx.notify();
     }
 
-    /// Route one worker answer to whichever spelling surface asked for it.
+    /// Route one worker answer to the surface that asked for it.
     ///
-    /// Only one surface can be waiting at a time: opening either one clears the other, so the
-    /// pending popup and the context menu can never both be mid-request.
+    /// Only the caret-anchored `Alt+Enter` popup asks the worker any more. The right-click menu
+    /// answers out of the cache the spell-check pass warmed, so it never has a request outstanding
+    /// and there is nothing to route an answer to but the popup.
     fn apply_spell_suggestion_result(&mut self, result: SpellSuggestionResult) -> bool {
-        if self.spell_suggestion_pending.is_some() {
-            return self.apply_spell_popup_result(result);
-        }
-        self.apply_context_menu_spelling_result(result)
+        self.apply_spell_popup_result(result)
     }
 
     /// Deliver a suggestion answer to the caret-anchored `Alt+Enter` popup.
@@ -13405,63 +14107,6 @@ impl WorkspaceWindow {
             anchor: pending.anchor,
         });
         self.app.status_message = None;
-        true
-    }
-
-    /// Deliver a suggestion answer to the open editor context menu.
-    ///
-    /// The guards mirror the popup's, because the menu's remembered range is exactly as
-    /// revision-bound as the popup's caret: the answer has to be about the request the menu made,
-    /// the document still has to be the active one at that revision, and the source under the
-    /// remembered range still has to spell the word that was asked about. A stale answer is
-    /// dropped rather than painted over text that has since moved.
-    fn apply_context_menu_spelling_result(&mut self, result: SpellSuggestionResult) -> bool {
-        let Some(request) = self
-            .context_menu
-            .as_ref()
-            .and_then(|menu| menu.spelling.as_ref())
-            .map(|spelling| spelling.request.clone())
-        else {
-            return false;
-        };
-        if result.document_id != request.document_id
-            || result.revision != request.revision
-            || result.range != request.range
-            || result.word != request.word
-        {
-            return false;
-        }
-        let current_matches =
-            self.vault
-                .documents
-                .get(&result.document_id)
-                .is_some_and(|document| {
-                    document.editor.revision() == result.revision
-                        && document
-                            .editor
-                            .source()
-                            .get(result.range.start.0..result.range.end.0)
-                            .is_some_and(|value| value == result.word)
-                });
-        if self.vault.active_document != Some(result.document_id) || !current_matches {
-            return false;
-        }
-        let failed = result.error.is_some();
-        let Some(spelling) = self
-            .context_menu
-            .as_mut()
-            .and_then(|menu| menu.spelling.as_mut())
-        else {
-            return false;
-        };
-        // Recording an empty answer is what retires the "Checking spelling…" row: an error and a
-        // genuine "no corrections" both mean the menu has nothing more to show, but both are
-        // different from "still waiting", and only the answer can say which.
-        spelling.suggestions = Some(if failed {
-            Arc::from(Vec::<String>::new())
-        } else {
-            result.suggestions
-        });
         true
     }
 
@@ -13600,6 +14245,7 @@ impl WorkspaceWindow {
         self.find.input_focused = true;
         self.find.field = FindField::Query;
         self.search.input_focused = false;
+        self.sidebar_filter.focused = false;
         self.context_menu = None;
         self.reset_caret_blink();
         cx.notify();
@@ -13612,6 +14258,7 @@ impl WorkspaceWindow {
         self.find.input_focused = true;
         self.find.field = FindField::Replace;
         self.search.input_focused = false;
+        self.sidebar_filter.focused = false;
         self.context_menu = None;
         self.reset_caret_blink();
         cx.notify();
@@ -14238,6 +14885,15 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Bring the active match into view, and leave the viewport alone when it is already there.
+    ///
+    /// A stepper moves to the *next* hit, which is usually a line or two below the one being read.
+    /// Re-centring the canvas under every one of those turns reading a run of hits into watching the
+    /// page slide, so a hit the viewport can already show in full is not worth a scroll and does not
+    /// get one.
+    ///
+    /// A hit that does need a scroll is centred rather than pinned to the top edge: a match placed at
+    /// the top has nothing above it, which is half of the context a writer checking a phrase wants.
     fn scroll_to_active_find_match(&mut self) {
         let Some(range) = self.find.ranges.get(self.find.active_index) else {
             return;
@@ -14254,8 +14910,36 @@ impl WorkspaceWindow {
             .bytes()
             .filter(|byte| *byte == b'\n')
             .count();
-        self.editor.pending_scroll_source_line = Some(line);
+        if self.editor_source_line_is_on_screen(line) {
+            return;
+        }
+        // The hit travels as a byte rather than as the line it starts on: the row it has to be
+        // centred on is a row of the shaped line, and the line alone cannot name it.
+        self.editor.pending_centred_scroll_offset = Some(offset);
         self.editor.pending_scroll_line = None;
+    }
+
+    /// Whether the block holding `source_line` is inside the editor viewport, whole.
+    ///
+    /// The list only knows the bounds of rows it has measured, and an unmeasured row is by definition
+    /// not one of the rows on screen, so a missing bound answers "no" and is treated as such.
+    ///
+    /// This is the one question measured row geometry is the right authority for: a hit test against
+    /// the viewport that is on screen right now, which is allowed to differ from frame to frame.
+    /// Deriving the *scrollbar* from measured rows is the mistake that was already fixed; this reads
+    /// the same numbers to answer the opposite kind of question.
+    fn editor_source_line_is_on_screen(&self, source_line: usize) -> bool {
+        let Some(map) = self.editor.current_projection() else {
+            return false;
+        };
+        let Some(item_ix) = map.block_index_for_source_line(source_line) else {
+            return false;
+        };
+        let Some(bounds) = self.editor_list.bounds_for_item(item_ix) else {
+            return false;
+        };
+        let viewport = self.editor_list.viewport_bounds();
+        bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom()
     }
 
     /// Activate the link under `offset`, returning whether there was a link there at all.
@@ -14406,6 +15090,7 @@ impl WorkspaceWindow {
             && !self.vault_switcher_accepts_platform_input()
             && self.rename_edit.is_none()
             && !(self.find.open && self.find.input_focused)
+            && !self.sidebar_filter.focused
             && !self.search_captures_keyboard()
     }
 
@@ -14806,6 +15491,153 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Scroll so the hit lands in the middle of the viewport rather than at its top edge.
+    ///
+    /// The middle is reached by scrolling the line to the top edge and then pulling the viewport up
+    /// by half its own height, rather than by aiming at a line half a screen earlier. The difference
+    /// shows at the start of a document: `ListState::scroll_by` clamps the scroll offset at zero, so
+    /// a hit on the first screen settles as far up as the note allows and stays on screen. Aiming at
+    /// a line that does not exist above it would have needed an estimate of how many rows fit, and a
+    /// bad estimate puts the match off screen altogether -- which is the one outcome a find hit may
+    /// not have.
+    ///
+    /// "Half its own height" is the answer for a line that is one row. A soft-wrapped line is several
+    /// rows inside one block, so pulling up by half the viewport centres the line's *first* row and
+    /// leaves a hit on the third row low on the screen. `centre_offset` names the byte that has to be
+    /// centred; the row it sits on is measured, and the pull-up is short by that row's offset inside
+    /// the block. When the row cannot be measured -- the block has not been laid out yet, or the byte
+    /// is not on `source_line` -- the offset is zero and this is the plain half-viewport rule, which
+    /// is what the tween's early frames get and what every non-find caller gets always.
+    fn scroll_editor_to_source_line_centred(
+        &mut self,
+        source_line: usize,
+        centre_offset: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_editor_to_source_line(source_line, cx);
+        let row_offset = self.centred_scroll_row_offset(source_line, centre_offset);
+        self.centre_editor_list_on_top(row_offset);
+        self.sync_editor_top_anchor();
+        cx.notify();
+    }
+
+    /// How much the centred pull-up has to be shortened so the hit's own **row** lands in the middle.
+    ///
+    /// Zero for every frame the tween is still travelling -- `source_line` is not the hit's line yet,
+    /// so the hit's row is not the row that frame is placing -- and zero whenever the geometry is not
+    /// measurable. That makes the tween's early frames the plain half-viewport rule and its last
+    /// frames the row-accurate one, without either state needing to be recorded.
+    fn centred_scroll_row_offset(
+        &self,
+        source_line: usize,
+        centre_offset: Option<usize>,
+    ) -> Pixels {
+        let Some(offset) = centre_offset else {
+            return px(0.0);
+        };
+        let Some((block_index, _)) = self.editor_block_for_offset(offset) else {
+            return px(0.0);
+        };
+        let Some(map) = self.editor.current_projection() else {
+            return px(0.0);
+        };
+        if map.block_index_for_source_line(source_line) != Some(block_index) {
+            return px(0.0);
+        }
+        self.editor_row_offset_in_block(block_index, offset)
+            .unwrap_or(px(0.0))
+    }
+
+    /// Pull the viewport up by half its own height, so the row at its top edge lands in the middle.
+    ///
+    /// `row_offset` is how far the row being centred sits below the top of its block. Subtracting it
+    /// is what centres a *row* instead of a block: the block's top is what the list can address, and
+    /// for a wrapped line the row the hit is on is somewhere inside it.
+    ///
+    /// `scroll_by` clamps the offset at the document start, which is what keeps a hit near the top of
+    /// a note on screen instead of scrolling to a line that does not exist above it.
+    fn centre_editor_list_on_top(&self, row_offset: Pixels) {
+        let half_viewport = f32::from(self.editor_list.viewport_bounds().size.height) / 2.0;
+        let pull_up = half_viewport - f32::from(row_offset);
+        if pull_up > 0.0 {
+            self.editor_list.scroll_by(px(-pull_up));
+        }
+    }
+
+    /// How far the visual row holding `offset` sits below the top of the block it is in, in pixels.
+    ///
+    /// This is the same question the Read Aloud band answers with
+    /// [`EditorTextLayout::spoken_row_extent`], and it is answered the same way -- by counting the
+    /// shaped line's wrap boundaries rather than by dividing a y coordinate. The row is read from the
+    /// geometry the editor captured for hit-testing, which is the only place a *laid out* row exists
+    /// outside a paint closure.
+    ///
+    /// Both ends of the difference come from the same captured snapshot, which is what makes it
+    /// scroll-invariant: the row and its block move together, so their difference is the row's offset
+    /// inside the block no matter where the viewport is. That matters because this runs on every
+    /// frame of the tween, and a correction that grew with the scroll it caused would walk the
+    /// viewport down the note.
+    ///
+    /// Answers `None` -- i.e. "no correction" -- for anything it cannot measure: no projection, no
+    /// block, a byte with no visible counterpart, a row that is not a rich layout, or a block whose
+    /// rows have not been captured yet.
+    fn editor_row_offset_in_block(&self, block_index: usize, offset: usize) -> Option<Pixels> {
+        let map = self.editor.current_projection()?;
+        // The captured rows belong to the list, and the list belongs to the projection only while
+        // the two are the same length. That is the test the scrollbar already uses to decide whether
+        // measured rows may be read at all, and it is the one that matters here: a document or
+        // revision change in flight would otherwise hand back another note's row geometry. The
+        // *scroll* position needs no test, because the row and its block move together and their
+        // difference is what is read.
+        if self.editor_list.item_count() != map.blocks.len() {
+            return None;
+        }
+        let block = map.blocks.get(block_index)?;
+        let local_byte = editor_block::source_to_visible_byte(block, SourceOffset(offset))?;
+        let rows = self.editor_pointer_rows.borrow();
+        let block_top = rows
+            .iter()
+            .filter(|row| row.block_index == block_index)
+            .map(|row| row.bounds.top())
+            .min()?;
+        let row = rows.iter().find(|row| row.block_index == block_index)?;
+        // A hanging-prefix row shapes its marker and its body as two layouts and hands back the body
+        // one, so the row-relative byte has to come back out of the body's own byte space.
+        let layout_byte = local_byte.saturating_sub(row.visible_offset);
+        let (row_top, _width) = row.layout.as_ref()?.spoken_row_extent(layout_byte)?;
+        Some((row_top - block_top).max(px(0.0)))
+    }
+
+    /// The block that presents the source byte `offset`, and the source line the list addresses it
+    /// by.
+    ///
+    /// The byte is resolved through the projection rather than through the document source, because
+    /// the source is a rope that `EditorAdapter::source` materialises in full -- and this runs once
+    /// per frame of a scroll tween, which is not a place to copy a note.
+    fn editor_block_for_offset(&self, offset: usize) -> Option<(usize, usize)> {
+        let map = self.editor.current_projection()?;
+        if map.blocks.is_empty() {
+            return None;
+        }
+        // A block's source range is `line.start..line.end` and therefore excludes the line ending, so
+        // a byte sitting exactly on one belongs to the block *before* it -- which is why this asks
+        // `<=` and why the fallback is the last block: a byte past the end of the note is the end of
+        // the note.
+        let block_index = map
+            .blocks
+            .iter()
+            .position(|block| offset <= block.source.end.0)
+            .unwrap_or(map.blocks.len() - 1);
+        Some((block_index, map.blocks[block_index].line_index))
+    }
+
+    /// Re-read the viewport's top row after a scroll moved it behind the anchor's back.
+    fn sync_editor_top_anchor(&mut self) {
+        let top = self.editor_list.logical_scroll_top();
+        self.editor.top_visible_line = top.item_ix;
+        self.editor.scrolled_from_top = top.item_ix > 0 || f32::from(top.offset_in_item) > 0.5;
+    }
+
     /// Drop any in-flight editor scroll animation.
     ///
     /// A tween is a suggestion about where the viewport should be; the moment the user moves it
@@ -14826,18 +15658,41 @@ impl WorkspaceWindow {
     /// Storing the request also cancels whatever was already running, so the new tween starts from
     /// wherever the previous one had reached instead of from its original start line.
     fn request_animated_editor_scroll(&mut self, target_source_line: usize) {
+        self.request_editor_scroll_tween(target_source_line, false, None);
+    }
+
+    /// Queue an animated move that lands `target_source_line` in the middle of the viewport, with
+    /// the visual row holding `centre_offset` on the middle line rather than the line's first row.
+    fn request_animated_editor_scroll_centred(
+        &mut self,
+        target_source_line: usize,
+        centre_offset: Option<usize>,
+    ) {
+        self.request_editor_scroll_tween(target_source_line, true, centre_offset);
+    }
+
+    fn request_editor_scroll_tween(
+        &mut self,
+        target_source_line: usize,
+        centred: bool,
+        centre_offset: Option<usize>,
+    ) {
         if self.editor_list.item_count() == 0 {
             return;
         }
         self.cancel_editor_scroll_tween();
-        self.editor_scroll_tween_request = Some(target_source_line);
+        self.editor_scroll_tween_request = Some(EditorScrollRequest {
+            source_line: target_source_line,
+            centred,
+            centre_offset,
+        });
     }
 
     /// Start the tween queued by [`Self::request_animated_editor_scroll`], if there is one.
     ///
     /// Returns whether a tween was started, so the caller can report a change and get a repaint.
     fn start_pending_editor_scroll_tween(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(target_source_line) = self.editor_scroll_tween_request.take() else {
+        let Some(request) = self.editor_scroll_tween_request.take() else {
             return false;
         };
         let Some(document_id) = self.vault.active_document else {
@@ -14858,11 +15713,19 @@ impl WorkspaceWindow {
                     }
                     let line = editor_scroll_tween_line(
                         start_source_line,
-                        target_source_line,
+                        request.source_line,
                         step,
                         frames,
                     );
-                    workspace.scroll_editor_to_source_line(line, cx);
+                    if request.centred {
+                        workspace.scroll_editor_to_source_line_centred(
+                            line,
+                            request.centre_offset,
+                            cx,
+                        );
+                    } else {
+                        workspace.scroll_editor_to_source_line(line, cx);
+                    }
                 });
             }
         })
@@ -17150,6 +18013,9 @@ impl WorkspaceWindow {
     fn toggle_vault_switcher(&mut self, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.settings_open = false;
+        // Same corner, same dismissal contract: opening the vault switcher takes the rail's
+        // overflow popup down rather than leaving two backdrops stacked.
+        self.activity_rail_plugin_overflow_open = false;
         self.vault_switcher_open = !self.vault_switcher_open;
         self.vault_switcher_input_focused = self.vault_switcher_open;
         self.vault_switcher_input_marked_range_utf16 = None;
@@ -17340,8 +18206,7 @@ impl WorkspaceWindow {
 
         let (left, top) = match tooltip.placement {
             FileTooltipPlacement::Sidebar => {
-                let sidebar_right =
-                    (RAIL_WIDTH + self.app.settings.sidebar_width) * self.app.settings.ui_zoom;
+                let sidebar_right = self.app.settings.sidebar_width * self.app.settings.ui_zoom;
                 if sidebar_right + gap + tooltip_width <= viewport_width - gap {
                     (sidebar_right + gap, clamp_y(anchor_y - gap))
                 } else if anchor_y + row_clearance + estimated_height <= viewport_height - gap {
@@ -17520,7 +18385,8 @@ impl WorkspaceWindow {
         }
         let x = f32::from(event.position.x);
         let logical_x = x / self.app.settings.ui_zoom.max(UI_ZOOM_MIN);
-        let width = (logical_x - RAIL_WIDTH).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        // The sidebar starts at the window's left edge now that the rail is not its first column.
+        let width = logical_x.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
         if (self.app.settings.sidebar_width - width).abs() >= 0.5 {
             self.app.settings.sidebar_width = width;
             cx.notify();
@@ -18135,6 +19001,7 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.mode = SearchMode::Spotlight;
         self.search.input_focused = true;
+        self.sidebar_filter.focused = false;
         self.search.query.clear();
         self.search.reset_input_caret_to_end();
         self.search.clear_input_history();
@@ -18164,6 +19031,7 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.mode = SearchMode::Global;
         self.search.input_focused = true;
+        self.sidebar_filter.focused = false;
         self.search.reset_input_caret_to_end();
         self.search.clear_input_history();
         self.search_mouse_selection_anchor_utf16 = None;
@@ -18300,6 +19168,7 @@ impl WorkspaceWindow {
     fn formatting_targets_editor(&self) -> bool {
         self.rename_edit.is_none()
             && !self.settings_open
+            && !self.sidebar_filter.focused
             && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
             && !self.editor_is_read_only()
@@ -18692,6 +19561,8 @@ impl WorkspaceWindow {
             self.copy_rename_selection(cx)
         } else if self.vault_switcher_accepts_platform_input() {
             self.copy_vault_switcher_selection(cx)
+        } else if self.sidebar_filter_accepts_platform_input() {
+            self.copy_sidebar_filter_selection(cx)
         } else if self.search_accepts_platform_input() {
             self.copy_search_input_selection(cx)
         } else if self.find_accepts_platform_input() {
@@ -18708,6 +19579,8 @@ impl WorkspaceWindow {
             self.cut_rename_selection(cx)
         } else if self.vault_switcher_accepts_platform_input() {
             self.cut_vault_switcher_selection(cx)
+        } else if self.sidebar_filter_accepts_platform_input() {
+            self.cut_sidebar_filter_selection(cx)
         } else if self.search_accepts_platform_input() {
             self.cut_search_input_selection(cx)
         } else if self.find_accepts_platform_input() {
@@ -18724,6 +19597,8 @@ impl WorkspaceWindow {
             self.paste_rename_clipboard(cx)
         } else if self.vault_switcher_accepts_platform_input() {
             self.paste_vault_switcher_clipboard(cx)
+        } else if self.sidebar_filter_accepts_platform_input() {
+            self.paste_sidebar_filter_clipboard(cx)
         } else if self.search_accepts_platform_input() {
             self.paste_search_input_clipboard(cx)
         } else if self.find_accepts_platform_input() {
@@ -18743,6 +19618,8 @@ impl WorkspaceWindow {
             self.paste_rename_clipboard(cx)
         } else if self.vault_switcher_accepts_platform_input() {
             self.paste_vault_switcher_clipboard(cx)
+        } else if self.sidebar_filter_accepts_platform_input() {
+            self.paste_sidebar_filter_clipboard(cx)
         } else if self.search_accepts_platform_input() {
             self.paste_search_input_clipboard(cx)
         } else if self.find_accepts_platform_input() {
@@ -18759,6 +19636,8 @@ impl WorkspaceWindow {
             self.select_all_rename()
         } else if self.vault_switcher_accepts_platform_input() {
             self.select_all_vault_switcher()
+        } else if self.sidebar_filter_accepts_platform_input() {
+            self.select_all_sidebar_filter()
         } else if self.search_accepts_platform_input() {
             self.select_all_search_input()
         } else if self.find_accepts_platform_input() {
@@ -19997,6 +20876,20 @@ impl WorkspaceWindow {
         let sort_mode = self.vault.tree_sort;
         let expanded_epoch = self.tree_expanded_epoch;
         let manual_epoch = self.tree_manual_epoch;
+        // The filter is applied *on top of* the projection rather than folded into the cache key.
+        // The cache exists to avoid rebuilding the tree the user is looking at, and a filtered
+        // projection is by definition a transient view of it: keying the cache on the query would
+        // throw the cached tree away on the first keystroke and rebuild it on the way back.
+        let filter = self.sidebar_filter_folded();
+        let filtered: Option<Arc<[VisibleTreeRow]>> = (!filter.is_empty()).then(|| {
+            Arc::from(matching_rows_with_manual_order(
+                &self.vault.tree,
+                &self.vault.expanded,
+                sort_mode,
+                &self.vault_metadata.manual_tree_order,
+                &filter,
+            ))
+        });
         let cache_matches = self.tree_projection_cache.as_ref().is_some_and(|cache| {
             tree_projection_cache_matches(
                 cache,
@@ -20006,7 +20899,7 @@ impl WorkspaceWindow {
                 manual_epoch,
             )
         });
-        if !cache_matches {
+        if filtered.is_none() && !cache_matches {
             let rows: Arc<[VisibleTreeRow]> = visible_rows_with_manual_order(
                 &self.vault.tree,
                 &self.vault.expanded,
@@ -20024,10 +20917,12 @@ impl WorkspaceWindow {
                 rows,
             });
         }
-        let rows = self
-            .tree_projection_cache
-            .as_ref()
-            .map(|cache| cache.rows.clone())
+        let rows = filtered
+            .or_else(|| {
+                self.tree_projection_cache
+                    .as_ref()
+                    .map(|cache| cache.rows.clone())
+            })
             .unwrap_or_else(|| Arc::from([]));
         if self.tree_list.item_count() != rows.len() {
             self.sync_tree_list_rows(&rows);
@@ -20528,11 +21423,18 @@ impl WorkspaceWindow {
 
     fn render_flat_files(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let _telemetry = render_telemetry::scope(Stage::SidebarFlatBuild);
+        // The flat view's filter is the same rule the tree uses, minus the hierarchy: a row is on
+        // screen when its own name contains the query. The list has no children to keep, so there
+        // is nothing to walk and no ancestors to preserve.
+        let filter = self.sidebar_filter_folded();
         let rows: Arc<[VaultNode]> = flat_files_with_manual_order(
             &self.vault.tree,
             self.vault.flat_file_sort,
             &self.vault_metadata.manual_flat_file_order,
         )
+        .into_iter()
+        .filter(|node| filter.is_empty() || node.name.to_lowercase().contains(&filter))
+        .collect::<Vec<_>>()
         .into();
         self.sync_flat_list_rows(&rows);
         self.restore_pending_flat_scroll(&rows);
@@ -21207,7 +22109,7 @@ impl WorkspaceWindow {
         ordered_visible_activity_rail_keys(visible, &self.app.settings.activity_rail_system_order)
     }
 
-    fn ordered_activity_rail_plugin_commands(&self) -> Vec<(String, String, String)> {
+    fn ordered_activity_rail_plugin_commands(&self) -> Vec<ActivityRailPluginEntry> {
         let visible = self
             .plugin_catalog
             .rail_commands()
@@ -21323,42 +22225,159 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let system_rail_keys = self.ordered_activity_rail_system_keys();
-        let plugin_rail_commands = self.ordered_activity_rail_plugin_commands();
-        let mut rail = div()
-            .w(rems(RAIL_WIDTH / 16.0))
-            .h_full()
+    /// The sidebar: the panel only.
+    ///
+    /// The mode rail used to be the left column of this widget, which made every mode unreachable
+    /// while the sidebar was hidden and gave the sidebar a top edge that did not meet the top command
+    /// bar. The rail now lives in the bottom bar (`render_activity_rail`), so this is purely the
+    /// panel — its file surface, its callout, its action toolbar — plus the resize band on its right
+    /// edge.
+    /// The sidebar's always-visible name filter.
+    ///
+    /// Fixed at the top of the panel and present in both file views. It is chrome for the list
+    /// rather than the list's first row: a filter that scrolled away with the rows it filters would
+    /// be a filter the user has to scroll back up to find, and it is rendered from one place so the
+    /// tree and the flat list cannot drift into having two different filters.
+    ///
+    /// It narrows the names already on screen. It is not a search — nothing here asks the index, the
+    /// disk or a file's contents anything — and the query it carries is the same one both views
+    /// fold and compare against their own rows.
+    fn render_sidebar_filter(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let query = self.sidebar_filter.query.clone();
+        let caret_utf16 = self.sidebar_filter_caret_utf16();
+        let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
+        let before = query[..caret_byte].to_owned();
+        let after = if query.is_empty() {
+            "Filter by name…".to_owned()
+        } else {
+            query[caret_byte..].to_owned()
+        };
+        let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
+        let caret = if self.sidebar_filter.focused && self.caret_visible {
+            "▏"
+        } else {
+            ""
+        };
+        let bounds = self.sidebar_filter_bounds.clone();
+        let entity = cx.entity();
+        let focus = self.focus_handle.clone();
+        div()
+            .id("sidebar-filter")
+            .h(rems(SIDEBAR_FILTER_HEIGHT / 16.0))
             .flex_none()
-            .border_r_1()
-            .border_color(BORDER)
-            .bg(BG_RAIL)
+            // No rule under the row. The field draws its own border, and a second line spanning the
+            // panel under it separates the field from the list it filters rather than from the chrome
+            // above it -- which is the seam the divider was drawing.
+            .px_2()
             .flex()
-            .flex_col()
             .items_center()
-            .pt_2()
-            .gap_2();
-        for key in system_rail_keys {
-            rail = match key.as_str() {
-                "files-tree" => rail.child(self.rail_open_vault_button(cx)),
-                "files-flat" => rail.child(self.rail_flat_files_button(cx)),
-                "search" => rail.child(self.rail_search_button(cx)),
-                "read-aloud" => rail.child(self.rail_read_aloud_button(cx)),
-                "git-changes" => rail.child(self.rail_git_changes_button(cx)),
-                _ => rail,
-            };
-        }
-        rail = rail.child(
-            div()
-                .w(rems(22.0 / 16.0))
-                .h(px(1.0))
-                .flex_none()
-                .bg(BORDER.with_alpha(0.35)),
-        );
-        for (_, plugin_id, command_id) in plugin_rail_commands {
-            rail = rail.child(self.rail_plugin_button(plugin_id, command_id, cx));
-        }
+            .child(
+                div()
+                    .id("sidebar-filter-input")
+                    .relative()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .h(rems(SIDEBAR_FILTER_INPUT_HEIGHT / 16.0))
+                    // Left padding only: the right edge belongs to the clear control, which is
+                    // painted inside the field, so the field itself reaches the panel's edge.
+                    .pl_2()
+                    .rounded_sm()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .cursor(CursorStyle::IBeam)
+                    .text_size(ui_text_px(&self.app.settings, SIDEBAR_FILTER_TEXT_SIZE))
+                    .text_color(input_color)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.begin_sidebar_filter_pointer(event, window, cx);
+                        }),
+                    )
+                    // The run of text is its own box so it can end where the control begins.
+                    // `overflow_hidden` on the field alone clips at the field's border, which is
+                    // *under* the control: the glyphs would show through it.
+                    .child(
+                        div()
+                            .id("sidebar-filter-text")
+                            .flex_1()
+                            .min_w(rems(0.0 / 16.0))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(before)
+                            .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+                            .child(after),
+                    )
+                    // The control's slot, claimed only while there is something to clear. Reserved
+                    // rather than overlapped: a control painted over the text it clears hides the
+                    // last characters of the very query the user is reading. Claiming it with the
+                    // first character is what lets the empty field use the whole width, and the
+                    // text run is one character long at that moment, so nothing visible reflows.
+                    .when(!query.is_empty(), |field| {
+                        field.child(
+                            div()
+                                .flex_none()
+                                .w(rems(SIDEBAR_FILTER_CLEAR_RESERVE / 16.0)),
+                        )
+                    })
+                    .child(
+                        canvas(
+                            move |element_bounds, _, _| {
+                                *bounds.borrow_mut() = Some(element_bounds);
+                            },
+                            move |element_bounds, _, window, app| {
+                                window.handle_input(
+                                    &focus,
+                                    ElementInputHandler::new(element_bounds, entity.clone()),
+                                    app,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .top(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(0.0)),
+                    )
+                    // Painted last, so it is the control the pointer meets first, and only once the
+                    // field has something to clear.
+                    .when(!query.is_empty(), |field| {
+                        field.child(
+                            div()
+                                .id("sidebar-filter-clear")
+                                .absolute()
+                                .top(px(0.0))
+                                .bottom(px(0.0))
+                                .right(rems(SIDEBAR_FILTER_CLEAR_INSET / 16.0))
+                                .w(rems(SIDEBAR_FILTER_CLEAR_SIZE / 16.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_HOVER))
+                                .tooltip(|_, app| {
+                                    app.new(|_| ControlTooltip {
+                                        text: SharedString::from("Clear the name filter"),
+                                    })
+                                    .into()
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.clear_sidebar_filter(cx)),
+                                )
+                                .child(icons::icon(icons::CLOSE, 12.0, ICON_MUTED)),
+                        )
+                    }),
+            )
+    }
 
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let content = if !self.app.sidebar_visible {
             div().w(rems(0.0 / 16.0)).h_full()
         } else {
@@ -21371,14 +22390,9 @@ impl WorkspaceWindow {
             } else if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
                 self.render_git_changes_sidebar(cx)
             } else {
-                let vault_name = self
-                    .vault
-                    .root
-                    .native
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("Vault")
-                    .to_owned();
+                // The panel's action strip. The settings gear sits here rather than in a footer of
+                // its own: the footer existed to hold the vault selector, and the selector has moved
+                // to the top command bar, which would have left a 36 px row holding one icon.
                 let toolbar = div()
                     .h(rems(SIDEBAR_TOOLBAR_HEIGHT / 16.0))
                     .flex_none()
@@ -21405,55 +22419,8 @@ impl WorkspaceWindow {
                             .when(
                                 self.sidebar_panel_mode == SidebarPanelMode::Tree,
                                 |toolbar| toolbar.child(self.collapse_tree_button(cx)),
-                            ),
-                    );
-                let footer = div()
-                    .h(rems(36.0 / 16.0))
-                    .flex_none()
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_size(ui_text_px(&self.app.settings, 11.5))
-                    .text_color(TEXT_MUTED)
-                    .child(
-                        div()
-                            .id("vault-switcher-trigger")
-                            .min_w(rems(0.0 / 16.0))
-                            .flex_1()
-                            .h(rems(28.0 / 16.0))
-                            .px_2()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_vault_switcher(cx)))
-                            .child(
-                                div()
-                                    .min_w(rems(0.0 / 16.0))
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(vault_name),
                             )
-                            .child(icons::icon(icons::TRIANGLE_RIGHT, 11.0, ICON_MUTED)),
-                    )
-                    .child(
-                        div()
-                            .id("vault-settings-trigger")
-                            .size(rems(28.0 / 16.0))
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(BG_HOVER))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                            )
-                            .child(icons::icon(icons::SETTINGS, 16.0, ICON_MUTED)),
+                            .child(self.sidebar_settings_button(cx)),
                     );
                 let git_callout = self.render_git_sidebar_callout(cx);
                 let file_surface = match self.sidebar_panel_mode {
@@ -21461,15 +22428,23 @@ impl WorkspaceWindow {
                     SidebarPanelMode::FlatFiles => self.render_flat_files(cx).into_any_element(),
                     SidebarPanelMode::GitChanges => div().into_any_element(),
                 };
+                // The filter belongs to the two file views only. The other sidebar surfaces are a
+                // search, a settings pane and a commit list; none of them is a list of names, so a
+                // name filter over them would be a control that silently does nothing.
+                let filter = matches!(
+                    self.sidebar_panel_mode,
+                    SidebarPanelMode::Tree | SidebarPanelMode::FlatFiles
+                )
+                .then(|| self.render_sidebar_filter(cx));
                 div()
                     .size_full()
                     .bg(BG_SIDEBAR)
                     .flex()
                     .flex_col()
+                    .when_some(filter, |sidebar, filter| sidebar.child(filter))
                     .child(file_surface)
                     .when_some(git_callout, |sidebar, callout| sidebar.child(callout))
                     .child(toolbar)
-                    .child(footer)
             };
 
             div()
@@ -21566,7 +22541,7 @@ impl WorkspaceWindow {
                         ),
                 )
         };
-        div().h_full().flex().child(rail).child(content)
+        div().h_full().flex().child(content)
     }
 
     /// The right pane: header, mode body, mode switcher, and the resize band on its left edge.
@@ -22019,6 +22994,13 @@ impl WorkspaceWindow {
             .child(icons::icon(icons::SORT, 16.0, ICON_MUTED))
     }
 
+    /// The sidebar's expand/collapse-all control.
+    ///
+    /// The glyph is a function of the tree's state, not a fixed picture of "collapse": the button
+    /// does whichever of the two things is currently possible, and the tooltip has always said so.
+    /// A single fixed glyph left the tooltip as the only place the direction was written down, which
+    /// is the one place a user has to go looking for it. Outward chevrons mean "there are collapsed
+    /// folders, push them all open"; inward chevrons mean "there are open folders, pull them shut".
     fn collapse_tree_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let any_expanded = self.vault.tree.nodes.iter().any(|node| {
             matches!(&node.kind, VaultNodeKind::Folder)
@@ -22065,50 +23047,60 @@ impl WorkspaceWindow {
                 this.mark_session_dirty();
                 cx.notify();
             }))
-            .child(icons::icon(icons::COLLAPSE, 16.0, ICON_MUTED))
+            .child(icons::icon(
+                if any_expanded {
+                    icons::COLLAPSE_ALL
+                } else {
+                    icons::EXPAND_ALL
+                },
+                16.0,
+                ICON_MUTED,
+            ))
     }
 
+    /// The settings entry point that used to live in the sidebar footer.
+    ///
+    /// Same id as the footer's gear had, so the existing guard and the existing key path keep
+    /// meaning the same thing; only the row it sits on changed.
+    fn sidebar_settings_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id("vault-settings-trigger")
+            .size(rems(26.0 / 16.0))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(|_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from("Settings"),
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)))
+            .child(icons::icon(icons::SETTINGS, 16.0, ICON_MUTED))
+    }
+
+    /// The search mode's rail entry.
+    ///
+    /// It opens the command palette (`cmd-p`), not the sidebar's search panel. The palette is the one
+    /// surface that searches commands, file names and note content from a single field, so it is what
+    /// a search button should mean; the panel keeps its own entry points (its field and the
+    /// search-all action) and stays reachable, it simply is not what this button does any more.
     fn rail_search_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let item = ActivityRailItem {
             section: ActivityRailSection::System,
             key: "search".into(),
         };
-        let insertion_line = self.activity_rail_insertion_line_for(&item);
-        let down_item = item.clone();
-        let up_item = item;
-        div()
-            .id("rail-search")
-            .size(rems(32.0 / 16.0))
-            .rounded_md()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(ui_text_px(&self.app.settings, 15.0))
-            .text_color(TEXT_MUTED)
-            .cursor_pointer()
-            .hover(move |style| {
-                let style = style.bg(BG_HOVER).text_color(TEXT);
-                if insertion_line {
-                    style.border_t_1().border_color(TEXT)
-                } else {
-                    style
-                }
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.begin_activity_rail_drag(down_item.clone(), event.position);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    if this.finish_activity_rail_gesture(&up_item, cx) {
-                        this.activate_global_search(window, cx);
-                    }
-                }),
-            )
-            .child(icons::icon(icons::SEARCH, 17.0, ICON_MUTED))
+        self.rail_button(
+            "rail-search",
+            false,
+            item,
+            cx,
+            |color| icons::icon(icons::SEARCH, RAIL_ICON_SIZE, color),
+            |this, window, cx| this.on_quick_open(&QuickOpen, window, cx),
+        )
     }
 
     fn rail_read_aloud_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -22116,54 +23108,15 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "read-aloud".into(),
         };
-        let insertion_line = self.activity_rail_insertion_line_for(&item);
-        let down_item = item.clone();
-        let up_item = item;
-        div()
-            .id("rail-read-aloud")
-            .size(rems(32.0 / 16.0))
-            .rounded_md()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(ui_text_px(&self.app.settings, 15.0))
-            .text_color(if self.read_aloud_panel_open {
-                ACCENT
-            } else {
-                TEXT_MUTED
-            })
-            .cursor_pointer()
-            .hover(move |style| {
-                let style = style.bg(BG_HOVER).text_color(TEXT);
-                if insertion_line {
-                    style.border_t_1().border_color(TEXT)
-                } else {
-                    style
-                }
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.begin_activity_rail_drag(down_item.clone(), event.position);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if this.finish_activity_rail_gesture(&up_item, cx) {
-                        this.toggle_read_aloud_panel(cx);
-                    }
-                }),
-            )
-            .child(icons::icon(
-                icons::TTS_SPEAKER,
-                17.0,
-                if self.read_aloud_panel_open {
-                    ACCENT
-                } else {
-                    ICON_MUTED
-                },
-            ))
+        let active = self.read_aloud_panel_open;
+        self.rail_button(
+            "rail-read-aloud",
+            active,
+            item,
+            cx,
+            |color| icons::icon(icons::TTS_SPEAKER, RAIL_ICON_SIZE, color),
+            |this, _, cx| this.toggle_read_aloud_panel(cx),
+        )
     }
 
     fn render_read_aloud_sidebar(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -22517,64 +23470,25 @@ impl WorkspaceWindow {
             )
     }
 
+    /// The file-tree mode's rail entry.
+    ///
+    /// The active state is the panel mode alone, which is what the glyph was already keyed on: the
+    /// search panel and the Read Aloud panel both take the sidebar over without changing which file
+    /// view is selected, so the tree stays lit while they are up.
     fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let item = ActivityRailItem {
             section: ActivityRailSection::System,
             key: "files-tree".into(),
         };
-        let insertion_line = self.activity_rail_insertion_line_for(&item);
-        let down_item = item.clone();
-        let up_item = item;
-        div()
-            .id("rail-files-tree")
-            .size(rems(32.0 / 16.0))
-            .rounded_md()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(ui_text_px(&self.app.settings, 15.0))
-            .text_color(
-                if self.sidebar_panel_mode == SidebarPanelMode::Tree
-                    && self.search.mode != SearchMode::Global
-                    && !self.read_aloud_panel_open
-                {
-                    ACCENT
-                } else {
-                    TEXT_MUTED
-                },
-            )
-            .cursor_pointer()
-            .hover(move |style| {
-                let style = style.bg(BG_HOVER).text_color(TEXT);
-                if insertion_line {
-                    style.border_t_1().border_color(TEXT)
-                } else {
-                    style
-                }
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.begin_activity_rail_drag(down_item.clone(), event.position);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if this.finish_activity_rail_gesture(&up_item, cx) {
-                        this.show_file_tree(cx);
-                    }
-                }),
-            )
-            .child(icons::icon(
-                icons::FOLDER,
-                17.0,
-                if self.sidebar_panel_mode == SidebarPanelMode::Tree {
-                    ACCENT
-                } else {
-                    ICON_MUTED
-                },
-            ))
+        let active = self.sidebar_panel_mode == SidebarPanelMode::Tree;
+        self.rail_button(
+            "rail-files-tree",
+            active,
+            item,
+            cx,
+            |color| icons::icon(icons::FOLDER, RAIL_ICON_SIZE, color),
+            |this, _, cx| this.show_file_tree(cx),
+        )
     }
 
     fn rail_flat_files_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -22582,53 +23496,15 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "files-flat".into(),
         };
-        let insertion_line = self.activity_rail_insertion_line_for(&item);
-        let down_item = item.clone();
-        let up_item = item;
-        div()
-            .id("rail-files-flat")
-            .size(rems(32.0 / 16.0))
-            .rounded_md()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(if self.sidebar_panel_mode == SidebarPanelMode::FlatFiles {
-                ACCENT
-            } else {
-                TEXT_MUTED
-            })
-            .cursor_pointer()
-            .hover(move |style| {
-                let style = style.bg(BG_HOVER).text_color(TEXT);
-                if insertion_line {
-                    style.border_t_1().border_color(TEXT)
-                } else {
-                    style
-                }
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.begin_activity_rail_drag(down_item.clone(), event.position);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if this.finish_activity_rail_gesture(&up_item, cx) {
-                        this.show_flat_files(cx);
-                    }
-                }),
-            )
-            .child(icons::icon(
-                icons::FILES_FLAT,
-                17.0,
-                if self.sidebar_panel_mode == SidebarPanelMode::FlatFiles {
-                    ACCENT
-                } else {
-                    ICON_MUTED
-                },
-            ))
+        let active = self.sidebar_panel_mode == SidebarPanelMode::FlatFiles;
+        self.rail_button(
+            "rail-files-flat",
+            active,
+            item,
+            cx,
+            |color| icons::icon(icons::FILES_FLAT, RAIL_ICON_SIZE, color),
+            |this, _, cx| this.show_flat_files(cx),
+        )
     }
 
     fn rail_git_changes_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -22636,55 +23512,23 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "git-changes".into(),
         };
-        let insertion_line = self.activity_rail_insertion_line_for(&item);
-        let down_item = item.clone();
-        let up_item = item;
-        div()
-            .id("rail-git-changes")
-            .size(rems(32.0 / 16.0))
-            .rounded_md()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
-                ACCENT
-            } else {
-                TEXT_MUTED
-            })
-            .cursor_pointer()
-            .hover(move |style| {
-                let style = style.bg(BG_HOVER).text_color(TEXT);
-                if insertion_line {
-                    style.border_t_1().border_color(TEXT)
-                } else {
-                    style
-                }
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.begin_activity_rail_drag(down_item.clone(), event.position);
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if this.finish_activity_rail_gesture(&up_item, cx) {
-                        this.show_git_changes(cx);
-                    }
-                }),
-            )
-            .child(icons::icon(
-                icons::GIT_BRANCH,
-                17.0,
-                if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
-                    ACCENT
-                } else {
-                    ICON_MUTED
-                },
-            ))
+        let active = self.sidebar_panel_mode == SidebarPanelMode::GitChanges;
+        self.rail_button(
+            "rail-git-changes",
+            active,
+            item,
+            cx,
+            |color| icons::icon(icons::GIT_BRANCH, RAIL_ICON_SIZE, color),
+            |this, _, cx| this.show_git_changes(cx),
+        )
     }
 
+    /// A plugin command's rail entry.
+    ///
+    /// A plugin that ships an icon keeps it, and keeps its manifest colour: the button is never
+    /// "active" in the sense a system mode is (it launches a command rather than selecting a panel),
+    /// so there is no state for the accent to describe. The glyph closure ignores the colour it is
+    /// handed for exactly that reason.
     fn rail_plugin_button(
         &self,
         plugin_id: String,
@@ -22696,9 +23540,6 @@ impl WorkspaceWindow {
             section: ActivityRailSection::Community,
             key: activity_rail_plugin_key(&plugin_id, &command_id),
         };
-        let insertion_line = self.activity_rail_insertion_line_for(&item);
-        let down_item = item.clone();
-        let up_item = item;
         let run_plugin_id = plugin_id.clone();
         let run_command_id = command_id.clone();
         let plugin = self
@@ -22708,48 +23549,153 @@ impl WorkspaceWindow {
             .find(|plugin| plugin.manifest.id == plugin_id);
         let visual_color =
             plugin_manifest_color(plugin.and_then(|plugin| plugin.manifest.color.as_deref()));
-        let visual_icon = if plugin.is_some_and(|plugin| plugin.manifest.icon.is_some()) {
-            icons::plugin_icon(&plugin_id, 17.0, visual_color)
-        } else {
-            icons::icon(icons::PLAY, 17.0, visual_color)
-        };
+        let has_icon = plugin.is_some_and(|plugin| plugin.manifest.icon.is_some());
+        self.rail_button(
+            element_id,
+            false,
+            item,
+            cx,
+            move |_| {
+                if has_icon {
+                    icons::plugin_icon(&plugin_id, RAIL_ICON_SIZE, visual_color)
+                } else {
+                    icons::icon(icons::PLAY, RAIL_ICON_SIZE, visual_color)
+                }
+            },
+            move |this, _, cx| {
+                // Any plugin mode entry closes the overflow, including the inline ones — where the
+                // popup is already shut and this writes a `false` over a `false`. One assignment
+                // instead of two call sites, and the popup can never outlive the click that used it.
+                this.activity_rail_plugin_overflow_open = false;
+                this.open_plugin_command_picker_or_run(
+                    run_plugin_id.clone(),
+                    run_command_id.clone(),
+                    cx,
+                );
+            },
+        )
+    }
+
+    /// The rail's overflow control: the arrow that opens the popup holding the plugin modes that
+    /// did not fit inline.
+    ///
+    /// Deliberately not a [`Self::rail_button`]. Every entry that helper builds is a *mode* with a
+    /// persisted position in the rail's order, and this control is chrome: it has no position, it is
+    /// never "active" in the sense a mode is, and it must never become a drop target for a reorder
+    /// drag. The arrow points the way the popup opens and flips once it is open, which is the one
+    /// piece of state it does have.
+    fn rail_plugin_overflow_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let open = self.activity_rail_plugin_overflow_open;
         div()
-            .id(element_id)
-            .size(rems(32.0 / 16.0))
-            .rounded_md()
+            .id("rail-plugin-overflow")
+            .size(rems(RAIL_BUTTON_SIZE / 16.0))
+            .flex_none()
+            .rounded_sm()
             .flex()
             .items_center()
             .justify_center()
-            .text_size(ui_text_px(&self.app.settings, 15.0))
-            .text_color(TEXT_MUTED)
             .cursor_pointer()
-            .hover(move |style| {
-                let style = style.bg(BG_HOVER).text_color(TEXT);
-                if insertion_line {
-                    style.border_t_1().border_color(TEXT)
-                } else {
-                    style
-                }
+            .when(open, |button| button.bg(BG_SELECTED))
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(|_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from("More plugin modes"),
+                })
+                .into()
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.begin_activity_rail_drag(down_item.clone(), event.position);
-                }),
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.activity_rail_plugin_overflow_open = !this.activity_rail_plugin_overflow_open;
+                // The two left-anchored popups never stack: the vault switcher is a taller menu
+                // over the same corner, and two backdrops in the same frame would leave the first
+                // one eating the click that was meant for the second.
+                if this.activity_rail_plugin_overflow_open {
+                    this.close_vault_switcher(cx);
+                }
+                cx.notify();
+            }))
+            .child(icons::icon(
+                if open {
+                    icons::CHEVRON_DOWN
+                } else {
+                    icons::CHEVRON_UP
+                },
+                RAIL_ICON_SIZE,
+                if open { ACCENT } else { ICON_MUTED },
+            ))
+    }
+
+    /// The popup behind the rail's overflow arrow.
+    ///
+    /// It shows exactly the entries the rail left out, in the same persisted order, computed by the
+    /// same split — so an entry can be in the rail or in the popup and never in both, and
+    /// uninstalling a plugin simply makes its entry stop being listed. Like the vault switcher it
+    /// dismisses through an explicit full-window backdrop rather than `on_mouse_down_out`, because
+    /// with GPUI's split mouse-down/click phases the same pointer sequence would otherwise reach the
+    /// arrow underneath and reopen the popup it just closed.
+    fn render_activity_rail_plugin_overflow(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        if !self.activity_rail_plugin_overflow_open {
+            return div().id("activity-rail-plugin-overflow-empty");
+        }
+        let (_, overflow) =
+            split_activity_rail_plugins(self.ordered_activity_rail_plugin_commands());
+        if overflow.is_empty() {
+            // Reachable without a bug: the arrow is rendered from the same split, so this only
+            // happens in the frame after the last overflow plugin was uninstalled.
+            return div().id("activity-rail-plugin-overflow-empty");
+        }
+        let mut grid = div().flex().flex_col().gap_1();
+        for row in overflow.chunks(ACTIVITY_RAIL_OVERFLOW_COLUMNS) {
+            let mut strip = div().flex().items_center().gap_1();
+            for (_, plugin_id, command_id) in row {
+                strip =
+                    strip.child(self.rail_plugin_button(plugin_id.clone(), command_id.clone(), cx));
+            }
+            grid = grid.child(strip);
+        }
+        div()
+            .id("activity-rail-plugin-overflow-layer")
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .child(
+                div()
+                    .id("activity-rail-plugin-overflow-backdrop")
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.activity_rail_plugin_overflow_open = false;
+                            cx.notify();
+                        }),
+                    ),
             )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    if this.finish_activity_rail_gesture(&up_item, cx) {
-                        this.open_plugin_command_picker_or_run(
-                            run_plugin_id.clone(),
-                            run_command_id.clone(),
-                            cx,
-                        );
-                    }
-                }),
+            .child(
+                div()
+                    .id("activity-rail-plugin-overflow")
+                    .absolute()
+                    .left(rems(RAIL_HORIZONTAL_PADDING / 16.0))
+                    // Flush with the top edge of the bar it hangs off, so the popup reads as growing
+                    // out of the arrow rather than floating in the middle of the editor.
+                    .bottom(rems(STATUS_BAR_HEIGHT / 16.0))
+                    .p_1()
+                    .rounded_lg()
+                    .bg(BG_TAB)
+                    .occlude()
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .child(grid),
             )
-            .child(visual_icon)
     }
 
     fn new_note_button(
@@ -22812,20 +23758,48 @@ impl WorkspaceWindow {
             .child(icons::icon(icons::FOLDER_PLUS, 16.0, ICON_MUTED))
     }
 
-    fn top_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// The vault selector, at the left end of the top command bar.
+    ///
+    /// It moved here from the sidebar footer. The footer's version was unreachable with the sidebar
+    /// hidden, which is exactly the state in which the panel cannot offer it — and the selector is
+    /// the only way to change vaults, so it has to outlive the panel. It takes the whole strip to the
+    /// left of the sidebar toggle, which is what the folder button and the drag area used to share.
+    ///
+    /// The id is the footer trigger's id, unchanged: the popup's own wiring, its tests and the audit
+    /// guard all name this control, and nothing about the control's meaning changed with its row.
+    fn top_vault_selector(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
-            .id("top-open-vault")
-            .size(rems(26.0 / 16.0))
+            .id("vault-switcher-trigger")
+            .min_w(rems(0.0 / 16.0))
+            .flex_1()
+            .h(rems(28.0 / 16.0))
+            .px_2()
             .rounded_sm()
             .flex()
             .items_center()
-            .justify_center()
-            .text_size(ui_text_px(&self.app.settings, 14.0))
+            .gap_2()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(ui_text_px(&self.app.settings, 11.5))
             .text_color(TEXT_MUTED)
             .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
-            .on_click(cx.listener(|this, _, _, cx| this.show_file_tree(cx)))
-            .child(icons::icon(icons::FOLDER, 17.0, ICON_MUTED))
+            .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+            .tooltip(|_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from("Switch vault"),
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_vault_switcher(cx)))
+            .child(
+                div()
+                    .min_w(rems(0.0 / 16.0))
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(self.vault_display_name()),
+            )
+            .child(icons::icon(icons::TRIANGLE_RIGHT, 11.0, ICON_MUTED))
     }
 
     fn top_toggle_sidebar_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -23632,10 +24606,18 @@ impl WorkspaceWindow {
     fn render_topbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let editor_focus_active = self.editor_focus_mode_active();
         let left_width = if self.app.sidebar_visible {
-            RAIL_WIDTH + self.app.settings.sidebar_width
+            self.app.settings.sidebar_width
         } else {
-            144.0
+            TOP_CHROME_COLLAPSED_WIDTH
         };
+        // The vault selector owns the left chrome, and the sidebar toggle stays its right neighbour.
+        // The folder button that used to sit here is gone: it duplicated the rail's file-tree mode,
+        // and the selector is the control that has no other home now that the sidebar footer is gone.
+        //
+        // The traffic-light pad is an explicit child rather than left padding, so it stays a native
+        // drag region. Padding is not a hitbox, and with the selector filling the rest of the strip
+        // this is the only part of the left chrome that should be draggable at all — a drag region
+        // overlapping a button swallows the button's clicks.
         let left_chrome = (!editor_focus_active).then(|| {
             div()
                 .w(rems(left_width / 16.0))
@@ -23644,18 +24626,18 @@ impl WorkspaceWindow {
                 .border_r_1()
                 .border_color(BORDER)
                 .bg(BG_TAB)
-                .pl(rems(76.0 / 16.0))
                 .pr_2()
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(self.top_open_vault_button(cx))
                 .child(
                     div()
-                        .flex_1()
+                        .w(rems(76.0 / 16.0))
                         .h_full()
+                        .flex_none()
                         .window_control_area(WindowControlArea::Drag),
                 )
+                .child(self.top_vault_selector(cx))
                 .child(self.top_toggle_sidebar_button(cx))
         });
 
@@ -23711,12 +24693,13 @@ impl WorkspaceWindow {
             .child(controls)
     }
 
+    /// The tab strip, which belongs to the editor column.
+    ///
+    /// It used to span the window with a sidebar-coloured spacer standing in for the panel's width.
+    /// That spacer was the band of nothing between the top command bar and the tree: the sidebar had
+    /// to start below the strip because the strip was drawn over it. The strip is a child of the
+    /// editor column now, so there is no spacer and the sidebar's top edge meets the topbar.
     fn render_tabbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let left_width = if self.app.sidebar_visible {
-            RAIL_WIDTH + self.app.settings.sidebar_width
-        } else {
-            0.0
-        };
         let mut tabs = div()
             .h_full()
             .flex_1()
@@ -23903,17 +24886,6 @@ impl WorkspaceWindow {
             .border_b_1()
             .border_color(BORDER)
             .flex()
-            .when(left_width > 0.0, |bar| {
-                bar.child(
-                    div()
-                        .w(rems(left_width / 16.0))
-                        .h_full()
-                        .flex_none()
-                        .bg(BG_SIDEBAR)
-                        .border_r_1()
-                        .border_color(BORDER),
-                )
-            })
             .child(tabs)
     }
 
@@ -24791,7 +25763,40 @@ impl WorkspaceWindow {
         // travelled. The exception is a list that was just rebuilt for a different document or
         // revision: there is no "from" position that belongs to this note, and tweening out of the
         // previous note's line would read as a scroll of the wrong document.
-        if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
+        //
+        // The centred kind is a find hit, which is a place to read rather than a place to arrive at:
+        // it lands in the middle of the viewport, and `scroll_to_active_find_match` has already
+        // dropped the request entirely when the hit was on screen.
+        if let Some(offset) = self.editor.pending_centred_scroll_offset.take() {
+            let item_count = self.editor_list.item_count();
+            // The byte is resolved to its block through the projection, not through the document
+            // source: the source is a rope that materialises in full, and a frame that has to lay the
+            // editor out is not a frame to copy a note in.
+            let target = self.editor_block_for_offset(offset);
+            let source_line = target.map_or(0, |(_, line)| line);
+            if item_count == 0 {
+                self.editor.top_visible_line = 0;
+                self.editor.scrolled_from_top = false;
+            } else if list_was_current {
+                self.request_animated_editor_scroll_centred(source_line, Some(offset));
+            } else {
+                let item_ix = target
+                    .map(|(block_index, _)| block_index)
+                    .unwrap_or(0)
+                    .min(item_count - 1);
+                self.editor_list.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.0),
+                });
+                // The list is not current, so this frame *is* the arrival and no tween follows to
+                // refine it. The row is measured here for the same reason the tween measures it on
+                // its last frame; an unmeasured block answers zero, which is the plain half-viewport
+                // rule this has always been.
+                let row_offset = self.centred_scroll_row_offset(source_line, Some(offset));
+                self.centre_editor_list_on_top(row_offset);
+                self.sync_editor_top_anchor();
+            }
+        } else if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
             let item_count = self.editor_list.item_count();
             if item_count == 0 {
                 self.editor.top_visible_line = 0;
@@ -24891,6 +25896,12 @@ impl WorkspaceWindow {
                         this.find.input_focused = false;
                         changed = true;
                     }
+                    // Reaching for the note is how the sidebar filter gives the keyboard back. Its
+                    // query stays: it is still the filter the panel is showing.
+                    if this.sidebar_filter.focused {
+                        this.sidebar_filter.focused = false;
+                        changed = true;
+                    }
                     if changed {
                         this.reset_caret_blink();
                         window.focus(&this.focus_handle);
@@ -24930,6 +25941,7 @@ impl WorkspaceWindow {
             self.find.replace_visible = true;
         }
         self.search.input_focused = false;
+        self.sidebar_filter.focused = false;
         window.focus(&self.focus_handle);
         self.reset_caret_blink();
         cx.notify();
@@ -25186,6 +26198,11 @@ impl WorkspaceWindow {
     /// widths and one equal gap between neighbours, and the field is the only flexible child.
     /// `find_bar_columns_leave_a_usable_field_width_on_both_rows` is the test that keeps the template
     /// honest.
+    ///
+    /// The bar carries no readout row of its own. The match counter and the find-local messages hang
+    /// off the bar's bottom-right corner as their own block, so the bar is exactly as tall as the
+    /// rows a writer types into and the note underneath it is narrower by a strip. See the `counter`
+    /// binding below for why the block is the width of the longer of its two readings.
     fn render_find_in_file(
         &mut self,
         right: f32,
@@ -25195,14 +26212,17 @@ impl WorkspaceWindow {
         let total = self.find.ranges.len();
         let replace_visible = self.find.replace_visible;
         let full_width = matches!(self.find.width, FindBarWidth::Full);
-        // The counter names a match only when there is one. With none it reads `0/0` and goes
-        // fainter still: a bar that keeps showing `0/0` at the same weight as `3/20` makes "no
-        // matches" and "the third of twenty" read as the same kind of statement.
-        let count_label = if total == 0 {
-            "0/0".to_owned()
-        } else {
-            format!("{}/{}", self.find.active_index.min(total - 1) + 1, total)
-        };
+        // The counter reads as a sentence -- "3 of 20 matches" -- rather than as `3/20`.
+        //
+        // The slash form reads as a fraction or as an ordinal in a list, and neither is what the
+        // number is: it is the position of one hit inside the set the query found. The word "of" and
+        // the noun make that unambiguous without a legend, and they cost a block that is attached to
+        // the bar rather than a row inside it, where the width was the whole bar's.
+        //
+        // With no matches it says so and goes fainter still: a block that kept showing `0/0` at the
+        // same weight as `3/20` made "no matches" and "the third of twenty" read as the same kind of
+        // statement.
+        let count_label = find_count_label(self.find.active_index, total);
 
         let query_field = self.render_find_field(FindField::Query, "Find", cx);
         let replace_field =
@@ -25466,67 +26486,94 @@ impl WorkspaceWindow {
                 )
         });
 
-        // The strip is the bar's own line for the two things that are *about this search*: the
-        // counter, and a transient message -- a regex that does not compile, or a stepper that ran
-        // into the end of the match set. Both belong here rather than in the window-wide notice,
-        // which drops a toast over the note being searched. The message borrows the line for its
-        // lifetime and then the counter comes back on its own.
+        // The counter block is where the two things that are *about this search* live: the counter,
+        // and a transient message -- a regex that does not compile, or a stepper that ran into the
+        // end of the match set. Both belong here rather than in the window-wide notice, which drops
+        // a toast over the note being searched.
         //
-        // It is a strip across the whole bar rather than a cell in the query row because in the row
-        // it had to be narrow enough not to shove the steppers -- which is what made a long message
-        // widen the bar -- and because it is a readout, so it takes the text's own line box.
-        // The strip carries two things on one line, and it *cross-fades* between them rather than
-        // swapping: the counter, and a transient message -- a regex that does not compile, a stepper
-        // that ran into the end of the match set, or the size of a replacement. Both belong here
-        // rather than in the window-wide notice, which drops a toast over the note being searched.
+        // It hangs off the bar rather than sitting in a row of it because a row inside the bar is
+        // part of the block the writer types into, and a readout is not a control: as a row it read
+        // as a third field, and it made the bar tall enough to cover a line of the note it was
+        // reporting on. As an attachment it is the width of its own text and costs the bar nothing.
         //
+        // It carries two things on one line, and it *cross-fades* between them rather than swapping.
         // Both layers are painted, with alphas that sum to one, because a readout that changes
-        // between two frames reads as a glitch. The message borrows the line for its lifetime and
+        // between two frames reads as a glitch. The message borrows the block for its lifetime and
         // then the counter fades back on its own, with no dismissal step.
         let fade = self.find.event_fade.clamp(0.0, 1.0);
         let count_color = Hsla::from(TEXT_MUTED.with_alpha(
             (if total == 0 {
-                FIND_STRIP_EMPTY_ALPHA
+                FIND_COUNT_EMPTY_ALPHA
             } else {
-                FIND_STRIP_COUNTER_ALPHA
+                FIND_COUNT_ALPHA
             }) * (1.0 - fade),
         ));
         let (event_label, event_color) = match self.find.event.as_ref() {
             Some(event) => (
                 event.message.clone(),
                 Hsla::from(if event.is_error {
-                    ERROR.with_alpha(FIND_STRIP_EVENT_ALPHA * fade)
+                    ERROR.with_alpha(FIND_EVENT_ALPHA * fade)
                 } else {
-                    TEXT_MUTED.with_alpha(FIND_STRIP_EVENT_ALPHA * fade)
+                    TEXT_MUTED.with_alpha(FIND_EVENT_ALPHA * fade)
                 }),
             ),
             None => (String::new(), Hsla::from(TEXT_MUTED.with_alpha(0.0))),
         };
-        // One layer, positioned from the left edge and centred on the strip's line box. The strip is
-        // a readout under a row that starts at the left, so a right-aligned reading looked detached
-        // from the thing it reports on.
-        let strip_layer = |label: String, color: Hsla| {
+        // One layer, positioned from the block's left edge and centred on its line box, with the
+        // block's own horizontal padding so a layer and the invisible sizer under it agree about
+        // where the text starts.
+        let count_layer = |label: String, color: Hsla| {
             div()
                 .absolute()
                 .top(px(0.0))
                 .bottom(px(0.0))
                 .left(px(0.0))
+                .px_2()
                 .flex()
                 .items_center()
                 .text_color(color)
                 .child(label)
         };
-        let strip = div()
+        // The counter is the bar's attachment rather than its last row.
+        //
+        // As a strip across the bottom of the bar it read as part of the field block and sat under
+        // the controls, so the one reading that is about the *search* was the furthest thing from
+        // it. Hung off the bar's bottom-right corner it is still attached to the bar and still says
+        // the same thing, while the rows above it keep their full height.
+        //
+        // Its width is the wider of the two readings, so the block does not resize the moment a
+        // message replaces the counter. The two cross-fading layers are painted over an invisible
+        // copy of both, and that copy is what gives the block its size.
+        let counter = div()
             .id("find-count")
             .relative()
-            .w_full()
-            .h(px(FIND_BAR_STRIP_HEIGHT * zoom))
-            .overflow_hidden()
-            .whitespace_nowrap()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .occlude()
             .text_size(ui_text_px(&self.app.settings, 9.0))
-            .child(strip_layer(count_label, count_color))
-            .when(self.find.event.is_some(), |strip| {
-                strip.child(strip_layer(event_label, event_color))
+            .child(
+                // The sizer: both readings, the second with no height, so the block comes out as
+                // wide as the longer of them and exactly one line tall. It paints nothing.
+                div()
+                    .invisible()
+                    .flex()
+                    .flex_col()
+                    .px_2()
+                    .pt(px(1.0))
+                    .pb(px(1.0))
+                    .child(count_label.clone())
+                    .child(
+                        div()
+                            .h(px(0.0))
+                            .overflow_hidden()
+                            .child(event_label.clone()),
+                    ),
+            )
+            .child(count_layer(count_label, count_color))
+            .when(self.find.event.is_some(), |counter| {
+                counter.child(count_layer(event_label, event_color))
             });
 
         let mut rows = div()
@@ -25539,14 +26586,12 @@ impl WorkspaceWindow {
         if let Some(replace_row) = replace_row {
             rows = rows.child(replace_row);
         }
-        rows = rows.child(strip);
 
         // The width strip is a sibling of the rows, not a child of the first one, so its hit target
         // is the whole block's height while it costs the rows only a narrow gutter.
         let mut bar = div()
             .id("find-in-file")
-            .absolute()
-            .top(px(10.0 * zoom))
+            .w_full()
             .p(gap)
             .rounded_md()
             .bg(BG_TAB)
@@ -25557,16 +26602,32 @@ impl WorkspaceWindow {
             .gap(gap)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation());
-        bar = if full_width {
-            // Spanning both edges is what "the full width of the editor" means here; the minimum
-            // stops a narrow editor from squeezing the bar below its own controls.
-            bar.left(px(FIND_BAR_EDGE_INSET * zoom))
-                .right(px(right))
-                .min_w(px(FIND_BAR_MIN_WIDTH * zoom))
+        if full_width {
+            // The minimum stops a narrow editor from squeezing the bar below its own controls.
+            bar = bar.min_w(px(FIND_BAR_MIN_WIDTH * zoom));
+        }
+        bar = bar.child(width_strip).child(rows);
+
+        // The bar and its counter travel together, and the counter hangs off the bar's bottom-right
+        // corner -- so the wrapper, not the bar, is what is pinned to the editor's edges. The column
+        // ends its children, which right-aligns the counter under the bar's right edge while the bar
+        // itself still spans the wrapper.
+        let mut block = div()
+            .id("find-in-file-block")
+            .absolute()
+            .top(px(10.0 * zoom))
+            .flex()
+            .flex_col()
+            .items_end()
+            .child(bar)
+            .child(counter);
+        block = if full_width {
+            // Spanning both edges is what "the full width of the editor" means here.
+            block.left(px(FIND_BAR_EDGE_INSET * zoom)).right(px(right))
         } else {
-            bar.right(px(right)).w(px(FIND_BAR_STANDARD_WIDTH * zoom))
+            block.right(px(right)).w(px(FIND_BAR_STANDARD_WIDTH * zoom))
         };
-        bar.child(width_strip).child(rows)
+        block
     }
 
     fn render_conflict_banner(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -26462,24 +27523,46 @@ impl WorkspaceWindow {
             )
     }
 
-    fn render_status(&mut self) -> gpui::Div {
-        if !self.app.settings.show_status_bar {
-            return div();
+    /// The bottom inset a floating surface needs so it clears the bottom bar.
+    ///
+    /// One definition rather than the same arithmetic written at each call site: the bar's height is a
+    /// constant the bar owns, and a surface that guessed at it would silently overlap the bar the day
+    /// the bar grew. The question this answers is "is there a bar at the bottom of the window right
+    /// now", which is the same condition [`Self::render_status`] is called under — and it is
+    /// deliberately not `show_status_bar`, because that setting does not decide whether the bar
+    /// exists.
+    fn status_bar_inset(&self, gap: f32) -> f32 {
+        if self.editor_focus_mode_active() {
+            gap
+        } else {
+            STATUS_BAR_HEIGHT + gap
         }
+    }
+
+    /// The bottom bar: the mode rail on the left, the file readouts on the right, one full-width
+    /// strip.
+    ///
+    /// The rail used to be a vertical column inside the sidebar, which meant the mode you wanted was
+    /// unreachable whenever the sidebar was hidden. It lives here now, so it is always on screen, and
+    /// the bar is a sibling of the body row rather than the editor column's last child, so it is
+    /// always the full width of the window.
+    ///
+    /// The bar is therefore not optional chrome, and `show_status_bar` gates the **readouts** only.
+    /// That setting's own description names them ("save/indexing state and document statistics"), and
+    /// the rail cannot be gated with them: it is the only way to reach the flat-files and
+    /// git-changes panels, so a preference about readouts would take two surfaces off the screen
+    /// entirely. The one thing that does hide the bar is editor focus mode, which hides the sidebar
+    /// and the tab strip with it.
+    fn render_status(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let rail = self.render_activity_rail(cx);
+        let readouts = self.app.settings.show_status_bar;
         let save = self
             .vault
             .active_document
             .and_then(|id| self.vault.documents.get(&id))
             .map_or("Ready", |doc| save_label(&doc.disk.save_state));
-        let index = self
-            .search
-            .indexing
-            .map(|(done, total)| {
-                format!("Indexing {done}/{total} — search results may be incomplete")
-            })
-            .unwrap_or_default();
-        let (document_stats, selection_stats) = if let Some(document_id) =
-            self.vault.active_document
+        let (document_stats, selection_stats) = if readouts
+            && let Some(document_id) = self.vault.active_document
             && let Some(document) = self.vault.documents.get(&document_id)
         {
             let revision = document.editor.revision();
@@ -26497,41 +27580,174 @@ impl WorkspaceWindow {
             (String::new(), None)
         };
         div()
-            .h(rems(24.0 / 16.0))
+            .h(rems(STATUS_BAR_HEIGHT / 16.0))
             .w_full()
             .flex_none()
             .bg(BG_TAB)
             .border_t_1()
             .border_color(BORDER)
-            .px_3()
             .flex()
             .items_center()
-            .justify_between()
-            .text_size(ui_text_px(&self.app.settings, 10.5))
-            .text_color(TEXT_MUTED)
-            .child(
-                self.app
-                    .status_message
-                    .clone()
-                    .unwrap_or_else(|| save.to_owned()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(index)
-                    .child(document_stats)
-                    .when_some(selection_stats, |stats, selection| stats.child(selection)),
-            )
+            .child(rail)
+            // The readouts keep their own strip so the rail's padding cannot shift them, and the
+            // strip is right-aligned as a group so the space to the right of the mode icons stays
+            // empty. It used to be `justify_between` with a live indexing readout pinned to its left
+            // edge, which put a changing number in the first place the eye lands after the icons;
+            // indexing now reports itself once through the notice channel, and this strip carries
+            // only what is true while you are looking at it.
+            .when(readouts, |bar| {
+                bar.child(
+                    div()
+                        .flex_1()
+                        .min_w(rems(0.0 / 16.0))
+                        .h_full()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_4()
+                        .text_size(ui_text_px(&self.app.settings, 10.5))
+                        .text_color(TEXT_MUTED)
+                        .child(
+                            self.app
+                                .status_message
+                                .clone()
+                                .unwrap_or_else(|| save.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_4()
+                                .child(document_stats)
+                                .when_some(selection_stats, |stats, selection| {
+                                    stats.child(selection)
+                                }),
+                        ),
+                )
+            })
     }
 
+    /// The horizontal mode rail that sits at the left end of the bottom bar.
+    ///
+    /// The system modes always come first and in their persisted order; the plugin commands follow
+    /// behind a one-pixel rule. The rule is only emitted when there is something on the far side of
+    /// it — a divider with nothing after it is a line the eye reads as a separator from nothing.
+    ///
+    /// The rail paints **no** background of its own. As a vertical column it owned a ground — the
+    /// sidebar's colour, through a rail-background token — and in the bar that same ground is a
+    /// black rectangle under the icons inside a grey bar: the strip reads as two surfaces and the
+    /// window's bottom edge is no longer one colour. The bar owns the ground and the rail is a
+    /// transparent child of it; the mode strip is delimited by the rule before the plugin section
+    /// and by the icons' own spacing, not by a change of colour.
+    fn render_activity_rail(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let system_rail_keys = self.ordered_activity_rail_system_keys();
+        let plugin_rail_commands = self.ordered_activity_rail_plugin_commands();
+        let mut rail = div()
+            .flex_none()
+            .h_full()
+            .pl(rems(RAIL_HORIZONTAL_PADDING / 16.0))
+            .pr(rems(RAIL_HORIZONTAL_PADDING / 16.0))
+            .flex()
+            .items_center()
+            .gap(rems(RAIL_ITEM_GAP / 16.0));
+        for key in system_rail_keys {
+            rail = match key.as_str() {
+                "files-tree" => rail.child(self.rail_open_vault_button(cx)),
+                "files-flat" => rail.child(self.rail_flat_files_button(cx)),
+                "search" => rail.child(self.rail_search_button(cx)),
+                "read-aloud" => rail.child(self.rail_read_aloud_button(cx)),
+                "git-changes" => rail.child(self.rail_git_changes_button(cx)),
+                _ => rail,
+            };
+        }
+        let (inline_plugins, overflow_plugins) = split_activity_rail_plugins(plugin_rail_commands);
+        if !inline_plugins.is_empty() {
+            rail = rail.child(
+                div()
+                    .w(px(RAIL_SECTION_DIVIDER_WIDTH))
+                    .h(px(RAIL_SECTION_DIVIDER_HEIGHT))
+                    .flex_none()
+                    .mx_1()
+                    .bg(BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA)),
+            );
+            for (_, plugin_id, command_id) in inline_plugins {
+                rail = rail.child(self.rail_plugin_button(plugin_id, command_id, cx));
+            }
+            if !overflow_plugins.is_empty() {
+                rail = rail.child(self.rail_plugin_overflow_button(cx));
+            }
+        }
+        rail
+    }
+
+    /// One control in the horizontal mode rail.
+    ///
+    /// The entries differ only in their glyph, their active state and what a click runs, so the drag
+    /// plumbing lives here once instead of six times. `glyph` receives the colour the button resolved
+    /// for its state, which is what lets a plugin's own icon keep its manifest colour while a system
+    /// mode follows the accent. `activate` runs only for an ordinary click: a drag that reorders the
+    /// rail consumes the gesture and must not also launch the action it was dragged from.
+    fn rail_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        active: bool,
+        item: ActivityRailItem,
+        cx: &mut Context<Self>,
+        glyph: impl FnOnce(Hsla) -> gpui::Svg,
+        activate: impl Fn(&mut Self, &mut gpui::Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let insertion_line = self.activity_rail_insertion_line_for(&item);
+        let down_item = item.clone();
+        let up_item = item;
+        div()
+            .id(id)
+            .size(rems(RAIL_BUTTON_SIZE / 16.0))
+            .flex_none()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |style| {
+                let style = style.bg(BG_HOVER).text_color(TEXT);
+                if insertion_line {
+                    // The rail reads left to right, so the insertion point is a *left* edge. The
+                    // vertical rail's top border would draw a line across the bar instead.
+                    style.border_l_1().border_color(TEXT)
+                } else {
+                    style
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                    this.begin_activity_rail_drag(down_item.clone(), event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if this.finish_activity_rail_gesture(&up_item, cx) {
+                        activate(this, window, cx);
+                    }
+                }),
+            )
+            .child(glyph(Hsla::from(if active { ACCENT } else { ICON_MUTED })))
+    }
+
+    /// A palette row whose title is a file name, a folder name or a command title.
+    ///
+    /// `highlight_terms` is the effective query's terms. A command title has no match to mark (the
+    /// command was ranked by keyword, not by substring), so the same helper simply finds nothing and
+    /// the title renders plain — one code path, no special case at the call sites.
     fn render_spotlight_row(
         &self,
         index: usize,
         title: String,
         detail: String,
         trailing: String,
+        highlight_terms: &[String],
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let _row_scope = render_telemetry::scope(Stage::SpotlightRowMaterialize);
@@ -26567,7 +27783,7 @@ impl WorkspaceWindow {
                             .whitespace_nowrap()
                             .text_size(ui_text_px(&self.app.settings, 12.5))
                             .text_color(TEXT)
-                            .child(title),
+                            .child(spotlight_title_text(&title, highlight_terms)),
                     )
                     .when(!detail.is_empty(), |column| {
                         column.child(
@@ -26619,11 +27835,15 @@ impl WorkspaceWindow {
             })
             .collect::<Vec<_>>();
         let snippet = StyledText::new(snippet_text).with_highlights(highlights);
-        let occurrence_badge = match (hit.match_index, hit.match_count) {
-            (Some(current), Some(total)) => Some(format!("{current} / {total}")),
-            (None, Some(total)) => Some(total.to_string()),
-            _ => None,
-        };
+        // The count of matches this file has, not the ordinal of this match inside it.
+        //
+        // `match_index`/`match_count` are per-file occurrence numbers, so `"3 / 22"` never meant
+        // "file 3 of 22" — but that is what it reads as, and only `search-index/src/lib.rs` says
+        // otherwise. The count alone is also the number that does not change between two rows of the
+        // same file, which is what makes the badge legible while scrolling a file's matches.
+        let occurrence_badge = hit
+            .match_count
+            .map(|total| format!("{total} {}", if total == 1 { "match" } else { "matches" }));
         let mut row = div()
             .id(("spotlight-content-row", index))
             .min_h(rems(50.0 / 16.0))
@@ -26706,6 +27926,12 @@ impl WorkspaceWindow {
 
         let scope = self.search.spotlight_scope.clone();
         let query = self.search.query.clone();
+        let highlight_terms =
+            spotlight_highlight_terms(&query, self.search.spotlight_navigation_layout.as_deref());
+        // The indexed search is only asked to answer from [`SEARCH_MIN_INDEXED_QUERY_CHARS`] on, so
+        // the CONTENT section has to say which of the two reasons it is empty for. "Streaming in"
+        // would be a lie for a one-character query that was deliberately never sent.
+        let indexed_query_ready = query.trim().chars().count() >= SEARCH_MIN_INDEXED_QUERY_CHARS;
         let commands = self.search.spotlight_commands.clone();
         let paths = self.search.spotlight_paths.clone();
         let content = self.search.spotlight_content.clone();
@@ -26772,13 +27998,18 @@ impl WorkspaceWindow {
                     flat_index += 1;
                 }
                 if content.is_empty() && !query.trim().is_empty() {
+                    let hint = if indexed_query_ready {
+                        "Searching indexed content…"
+                    } else {
+                        "Type at least three characters to search this scope"
+                    };
                     results = results.child(
                         div()
                             .px_3()
                             .py_4()
                             .text_size(ui_text_px(&self.app.settings, 11.0))
                             .text_color(TEXT_MUTED)
-                            .child("Searching indexed content…"),
+                            .child(hint),
                     );
                 }
             }
@@ -26792,6 +28023,7 @@ impl WorkspaceWindow {
                         command.spec.title.into(),
                         "Tab or Enter: highlight matches without navigation".into(),
                         command.spec.shortcut.into(),
+                        &highlight_terms,
                         cx,
                     ));
                     flat_index += 1;
@@ -26806,6 +28038,7 @@ impl WorkspaceWindow {
                         item.file_name.clone(),
                         self.display_path_item_detail(item),
                         "Tab: search in file".into(),
+                        &highlight_terms,
                         cx,
                     ));
                     flat_index += 1;
@@ -26820,6 +28053,7 @@ impl WorkspaceWindow {
                         recent.clone(),
                         "Repeat indexed search".into(),
                         String::new(),
+                        &highlight_terms,
                         cx,
                     ));
                     flat_index += 1;
@@ -26850,6 +28084,7 @@ impl WorkspaceWindow {
                         command.spec.title.into(),
                         command.spec.keywords.into(),
                         trailing,
+                        &highlight_terms,
                         cx,
                     ));
                     flat_index += 1;
@@ -26868,6 +28103,7 @@ impl WorkspaceWindow {
                         item.file_name.clone(),
                         self.display_path_item_detail(item),
                         scope_hint.into(),
+                        &highlight_terms,
                         cx,
                     ));
                     flat_index += 1;
@@ -26875,13 +28111,18 @@ impl WorkspaceWindow {
             }
             results = results.child(self.render_spotlight_section_header("CONTENT".into()));
             if content.is_empty() {
+                let hint = if indexed_query_ready {
+                    "Indexed content results stream in after the fast matches"
+                } else {
+                    "Type at least three characters to search note content"
+                };
                 results = results.child(
                     div()
                         .px_3()
                         .py_3()
                         .text_size(ui_text_px(&self.app.settings, 10.5))
                         .text_color(TEXT_MUTED)
-                        .child("Indexed content results stream in after the fast matches"),
+                        .child(hint),
                 );
             } else {
                 for hit in content.iter().take(12) {
@@ -26981,11 +28222,7 @@ impl WorkspaceWindow {
             .top(rems(0.0 / 16.0))
             .left(rems(0.0 / 16.0))
             .right(rems(0.0 / 16.0))
-            .bottom(rems(if self.app.settings.show_status_bar {
-                24.0 / 16.0
-            } else {
-                0.0
-            }))
+            .bottom(rems(self.status_bar_inset(0.0) / 16.0))
             .flex()
             .flex_col()
             .justify_start()
@@ -27042,6 +28279,13 @@ impl WorkspaceWindow {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .cursor(CursorStyle::IBeam)
+                                    // Room for the busy glyph is reserved only while it is on screen,
+                                    // so a long query is clipped a few pixels earlier rather than the
+                                    // field being permanently narrowed for a glyph that is usually
+                                    // absent.
+                                    .when(self.search.search_in_flight, |input| {
+                                        input.pr(rems(20.0 / 16.0))
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -27088,7 +28332,27 @@ impl WorkspaceWindow {
                                         .right(rems(0.0 / 16.0))
                                         .bottom(rems(0.0 / 16.0))
                                         .left(rems(0.0 / 16.0)),
-                                    ),
+                                    )
+                                    .when(self.search.search_in_flight, |input| {
+                                        // The palette keeps its navigation-first rows on screen while
+                                        // the content query runs, so without this the surface looks
+                                        // identical whether the worker is thinking or the query simply
+                                        // matched nothing. Emitted after the query text so the glyph
+                                        // paints above it.
+                                        input.child(
+                                            div()
+                                                .absolute()
+                                                .right(rems(6.0 / 16.0))
+                                                .top(rems(0.0 / 16.0))
+                                                .bottom(rems(0.0 / 16.0))
+                                                .w(rems(14.0 / 16.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(ICON_MUTED)
+                                                .child(loading_spinner_glyph()),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -27135,6 +28399,90 @@ impl WorkspaceWindow {
                             .child("↑↓ select   Enter open   Tab narrow")
                             .child("Esc back / close"),
                     ),
+            )
+    }
+
+    /// The vault switcher's name filter, rendered as the popup's header row.
+    ///
+    /// One method for one control. The field is a full text input — caret, selection, clipboard,
+    /// IME — and the popup around it is a list; keeping them in one function made the field look
+    /// like the popup's last row, which is exactly what it had become. It belongs at the top
+    /// because it filters the list immediately below it: a filter under the thing it filters is
+    /// read only after the list has already been scanned and rejected.
+    fn render_vault_switcher_search_field(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let query = self.vault_switcher_query.clone();
+        let caret_utf16 = self.vault_switcher_caret_utf16();
+        let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
+        let before = query[..caret_byte].to_owned();
+        let after = if query.is_empty() {
+            "Search vaults…".to_owned()
+        } else {
+            query[caret_byte..].to_owned()
+        };
+        let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
+        let caret = if self.vault_switcher_input_focused && self.caret_visible {
+            "▏"
+        } else {
+            ""
+        };
+        let input_bounds = self.vault_switcher_input_bounds.clone();
+        let input_entity = cx.entity();
+        let input_focus = self.focus_handle.clone();
+        div()
+            .id("vault-switcher-search")
+            .relative()
+            .h(rems(29.0 / 16.0))
+            // Margin below rather than above: the row is now the menu's header, so the gap it needs
+            // is the one separating it from the list it filters.
+            .mb_1()
+            .px_2()
+            .rounded_sm()
+            .bg(BG_SIDEBAR)
+            .border_1()
+            .border_color(BORDER)
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor(CursorStyle::IBeam)
+            .text_size(ui_text_px(&self.app.settings, 10.75))
+            .text_color(input_color)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.vault_switcher_input_focused = true;
+                    this.sidebar_filter.focused = false;
+                    let end = this.vault_switcher_query.encode_utf16().count();
+                    this.set_vault_switcher_selection(end, end);
+                    this.reset_caret_blink();
+                    window.focus(&this.focus_handle);
+                    cx.notify();
+                }),
+            )
+            .child(before)
+            .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+            .child(after)
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        *input_bounds.borrow_mut() = Some(bounds);
+                    },
+                    move |bounds, _, window, app| {
+                        window.handle_input(
+                            &input_focus,
+                            ElementInputHandler::new(bounds, input_entity.clone()),
+                            app,
+                        );
+                    },
+                )
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .left(px(0.0)),
             )
     }
 
@@ -27233,34 +28581,15 @@ impl WorkspaceWindow {
             );
         }
 
-        let query = self.vault_switcher_query.clone();
-        let caret_utf16 = self.vault_switcher_caret_utf16();
-        let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
-        let before = query[..caret_byte].to_owned();
-        let after = if query.is_empty() {
-            "Search vaults…".to_owned()
-        } else {
-            query[caret_byte..].to_owned()
-        };
-        let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret = if self.vault_switcher_input_focused && self.caret_visible {
-            "▏"
-        } else {
-            ""
-        };
-        let input_bounds = self.vault_switcher_input_bounds.clone();
-        let input_entity = cx.entity();
-        let input_focus = self.focus_handle.clone();
-
         let popup = div()
             .id("vault-switcher")
             .absolute()
-            .left(rems((RAIL_WIDTH + 6.0) / 16.0))
-            .bottom(rems(if self.app.settings.show_status_bar {
-                46.0 / 16.0
-            } else {
-                22.0 / 16.0
-            }))
+            // Anchored under the top command bar, at the same left edge as the selector that opens
+            // it. It used to hang off the bottom of the window because the trigger lived in the
+            // sidebar footer; a popup that opens a screen away from its trigger reads as unrelated
+            // to it.
+            .left(rems(6.0 / 16.0))
+            .top(rems((NORMAL_TOPBAR_HEIGHT + 4.0) / 16.0))
             .w(rems(width / 16.0))
             .max_h(rems(360.0 / 16.0))
             .p_1()
@@ -27270,6 +28599,7 @@ impl WorkspaceWindow {
             .border_1()
             .border_color(BORDER)
             .shadow_lg()
+            .child(self.render_vault_switcher_search_field(cx))
             .child(
                 div()
                     .id("vault-switcher-scroll")
@@ -27313,58 +28643,6 @@ impl WorkspaceWindow {
                         cx.listener(|this, _, window, cx| this.open_vault_manager(window, cx)),
                     )
                     .child("Управление Хранилищем"),
-            )
-            .child(
-                div()
-                    .id("vault-switcher-search")
-                    .relative()
-                    .h(rems(29.0 / 16.0))
-                    .mt_1()
-                    .px_2()
-                    .rounded_sm()
-                    .bg(BG_SIDEBAR)
-                    .border_1()
-                    .border_color(BORDER)
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .cursor(CursorStyle::IBeam)
-                    .text_size(ui_text_px(&self.app.settings, 10.75))
-                    .text_color(input_color)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.vault_switcher_input_focused = true;
-                            let end = this.vault_switcher_query.encode_utf16().count();
-                            this.set_vault_switcher_selection(end, end);
-                            this.reset_caret_blink();
-                            window.focus(&this.focus_handle);
-                            cx.notify();
-                        }),
-                    )
-                    .child(before)
-                    .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
-                    .child(after)
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                *input_bounds.borrow_mut() = Some(bounds);
-                            },
-                            move |bounds, _, window, app| {
-                                window.handle_input(
-                                    &input_focus,
-                                    ElementInputHandler::new(bounds, input_entity.clone()),
-                                    app,
-                                );
-                            },
-                        )
-                        .absolute()
-                        .top(px(0.0))
-                        .right(px(0.0))
-                        .bottom(px(0.0))
-                        .left(px(0.0)),
-                    ),
             );
 
         // Own dismissal with an explicit backdrop rather than `on_mouse_down_out`. With GPUI's
@@ -28175,7 +29453,7 @@ impl WorkspaceWindow {
                                 cx.listener(|this, _, _, cx| {
                                     this.app.settings.spellcheck = !this.app.settings.spellcheck;
                                     if !this.app.settings.spellcheck {
-                                        this.spellcheck_ranges = Arc::from([]);
+                                        this.clear_spellcheck_pass();
                                         this.spellcheck_document = None;
                                         this.spellcheck_revision = None;
                                         this.spellcheck_requested = None;
@@ -28457,7 +29735,7 @@ impl WorkspaceWindow {
             // The list is a scroll viewport with a bound of its own rather than one that only appears
             // above some command count: the reported defect was the second card of a *two*-command
             // plugin running past the dialog, and a count threshold cannot see that. A bound here,
-            // plus the card's own bound below, is what keeps every command reachable on a short
+            // plus each card's `flex_none` below, is what keeps every command reachable on a short
             // window -- a fixed height alone would still overflow when the window is smaller than it.
             //
             // `flex_initial` (grow 0, shrink 1, basis auto) plus `min_h(0)` is what makes the bound
@@ -28465,7 +29743,9 @@ impl WorkspaceWindow {
             // the viewport was pushed out of the card and the card's `overflow_hidden` clipped the
             // last command instead of the viewport scrolling -- the reported "bottom item is cut
             // off". Shrinking is allowed, growing is not, so a two-command dialog still hugs its
-            // content on a tall window.
+            // content on a tall window. The cards themselves are `flex_none`, so this viewport is the
+            // only child that can give way: a command card is never compressed, and a list that does
+            // not fit scrolls as a whole rather than losing the height of its last row.
             .flex_initial()
             .min_h(rems(0.0 / 16.0))
             .max_h(rems(400.0 / 16.0))
@@ -28481,8 +29761,18 @@ impl WorkspaceWindow {
                 div()
                     .id(element_id)
                     .w_full()
+                    // `flex_none` is the rule, not a nudge: a command card's height *is* its
+                    // content, so no cap anywhere above it may take a slice off it. With the default
+                    // `flex_shrink: 1` the second card of a two-command plugin was compressed to
+                    // 50.5 px against the first card's 68.5 px, which is the "bottom item is cut off"
+                    // the user reported twice -- the card was not clipped by the dialog's
+                    // `overflow_hidden`, it had *shrunk*. The only child allowed to give way is the
+                    // scroll viewport, and only when the window genuinely cannot hold the content.
+                    .flex_none()
                     .px_3()
-                    .py_3()
+                    // Two cards have to fit inside the dialog's cap along with the header and the
+                    // description; `py_2` is the step that buys the second card its whole height back.
+                    .py_2()
                     .rounded_lg()
                     .border_1()
                     .border_color(BORDER)
@@ -28518,8 +29808,16 @@ impl WorkspaceWindow {
             .right(rems(0.0 / 16.0))
             .bottom(rems(0.0 / 16.0))
             .left(rems(0.0 / 16.0))
-            .bg(gpui::rgba(0x00000088))
+            // No fill behind the dialog. A scrim that greys the whole editor hides the note the
+            // dialog is asking about, and the choice it offers is a choice about that note. The
+            // dialog reads as a window over the editor from its own border and shadow. The overlay
+            // still blocks the pointer, which is the part of a modal the user acts on.
             .occlude()
+            // The dialog's margin lives on the overlay rather than on the dialog as `mx`/`my`,
+            // because the percentage `max_h` below resolves against *this* box. Padding here is what
+            // makes that bound "the window less this margin" instead of a fraction of the window
+            // that leaves a slice of it unused.
+            .p(px(12.0))
             .flex()
             .justify_center()
             .items_center()
@@ -28527,11 +29825,12 @@ impl WorkspaceWindow {
                 div()
                     .w_full()
                     .max_w(rems(560.0 / 16.0))
-                    // Relative to the window, so the dialog shrinks with it instead of pushing its own
-                    // footer off the bottom edge.
-                    .max_h(relative(0.85))
-                    .mx(px(28.0))
-                    .my(px(24.0))
+                    // The whole overlay, i.e. the window less one margin. A fixed fraction of the
+                    // window was the defect: at 0.85 the dialog came out a few pixels shorter than
+                    // its own header plus two command cards, and the last card was clipped. This
+                    // bound is as tall as the content whenever the window can hold it, and the
+                    // viewport below scrolls when it cannot.
+                    .max_h(relative(1.0))
                     .rounded_xl()
                     .overflow_hidden()
                     .bg(BG_ROOT)
@@ -28539,10 +29838,19 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .shadow_lg()
                     .occlude()
-                    .p_5()
+                    // The dialog's own chrome is one step tighter than it was, because the cap above
+                    // is the window and the window is what it is. Measured on the reported window
+                    // (602 x 309 logical, the dialog capped at 280.5 px): at `p_5`/`gap_4`/`py_3` the
+                    // header, the description and the two cards needed 258 px inside a 240.5 px
+                    // content box, so the list gave way by 17.5 px and the second card came out at
+                    // 50.5 px instead of 68.5 px. `p_4` + `gap_3` + a card's `py_2` reclaim 32 px,
+                    // which puts the content at 234 px -- inside the 248.5 px box the tighter padding
+                    // leaves, with 14.5 px of headroom. Compacting the fixed chrome is what makes the
+                    // content fit the cap instead of the cap trimming the content.
+                    .p_4()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
                     .child(
                         div()
                             .w_full()
@@ -29214,40 +30522,26 @@ impl WorkspaceWindow {
                 // A misspelled word under the pointer puts its corrections at the very top: fixing
                 // the word is why the menu was opened, and burying it under Cut/Copy/Paste would
                 // make the shortest path the longest one.
-                if let Some(spelling) = menu.spelling.as_ref() {
-                    match spelling.suggestions.as_ref() {
-                        Some(suggestions) if !suggestions.is_empty() => {
-                            for (slot, suggestion) in CONTEXT_MENU_SPELLING_ROW_IDS
-                                .into_iter()
-                                .zip(suggestions.iter())
-                            {
-                                let replacement = suggestion.clone();
-                                panel = panel.child(
-                                    item_base(slot).child(replacement.clone()).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.apply_context_menu_spelling(&replacement, cx);
-                                            cx.notify();
-                                        }),
-                                    ),
-                                );
-                            }
-                            panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
-                        }
-                        // The answer arrived and offered nothing. The menu keeps working as a
-                        // plain Cut/Copy/Paste menu rather than growing a row that says so.
-                        Some(_) => {}
-                        // Never block the menu on the worker: the row is replaced in place when
-                        // the answer lands, because the menu reads its state on every paint.
-                        None => {
-                            panel = panel
-                                .child(
-                                    item_base("context-spelling-pending")
-                                        .text_color(TEXT_MUTED)
-                                        .child("Checking spelling…"),
-                                )
-                                .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
-                        }
+                //
+                // The list is already resolved when the menu opens, so the block is either exactly
+                // the rows below or nothing at all — there is no state in which the menu has to
+                // paint a row and then take it away.
+                if let Some(spelling) = menu.spelling.as_ref()
+                    && !spelling.suggestions.is_empty()
+                {
+                    for (slot, suggestion) in CONTEXT_MENU_SPELLING_ROW_IDS
+                        .into_iter()
+                        .zip(spelling.suggestions.iter())
+                    {
+                        let replacement = suggestion.clone();
+                        panel = panel.child(item_base(slot).child(replacement.clone()).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.apply_context_menu_spelling(&replacement, cx);
+                                cx.notify();
+                            }),
+                        ));
                     }
+                    panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 }
                 panel = panel
                     .child(item_base("context-cut").child("Cut").on_click(cx.listener(
@@ -29965,11 +31259,7 @@ impl WorkspaceWindow {
         div()
             .absolute()
             .right(rems(18.0 / 16.0))
-            .bottom(rems(if self.app.settings.show_status_bar {
-                42.0 / 16.0
-            } else {
-                18.0 / 16.0
-            }))
+            .bottom(rems(self.status_bar_inset(18.0) / 16.0))
             .max_w(rems(420.0 / 16.0))
             .px_3()
             .py_2()
@@ -30031,6 +31321,14 @@ impl EntityInputHandler for WorkspaceWindow {
             let end = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.end, true);
             return self.vault_switcher_query.get(start..end).map(str::to_owned);
         }
+        if self.sidebar_filter_accepts_platform_input() {
+            let range = self.normalized_sidebar_filter_utf16_range(&range_utf16)?;
+            adjusted_range.replace(range.clone());
+            let start =
+                utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.start, false);
+            let end = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.end, true);
+            return self.sidebar_filter.query.get(start..end).map(str::to_owned);
+        }
         if self.search_accepts_platform_input() {
             let range = self.normalized_search_input_utf16_range(&range_utf16)?;
             adjusted_range.replace(range.clone());
@@ -30073,6 +31371,14 @@ impl EntityInputHandler for WorkspaceWindow {
             return Some(UTF16Selection {
                 range,
                 reversed: self.vault_switcher_input_selection_reversed,
+            });
+        }
+        if self.sidebar_filter_accepts_platform_input() {
+            let range =
+                self.normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)?;
+            return Some(UTF16Selection {
+                range,
+                reversed: self.sidebar_filter.selection_reversed,
             });
         }
         if self.search_accepts_platform_input() {
@@ -30130,6 +31436,13 @@ impl EntityInputHandler for WorkspaceWindow {
                 .as_ref()
                 .and_then(|range| self.normalized_vault_switcher_utf16_range(range));
         }
+        if self.sidebar_filter_accepts_platform_input() {
+            return self
+                .sidebar_filter
+                .marked_range_utf16
+                .as_ref()
+                .and_then(|range| self.normalized_sidebar_filter_utf16_range(range));
+        }
         if self.search_accepts_platform_input() {
             return self
                 .search
@@ -30157,6 +31470,11 @@ impl EntityInputHandler for WorkspaceWindow {
             cx.notify();
             return;
         }
+        if self.sidebar_filter_accepts_platform_input() {
+            self.sidebar_filter.marked_range_utf16 = None;
+            cx.notify();
+            return;
+        }
         if self.search_accepts_platform_input() {
             self.search.input_marked_range_utf16 = None;
             cx.notify();
@@ -30180,6 +31498,12 @@ impl EntityInputHandler for WorkspaceWindow {
     ) {
         if self.vault_switcher_accepts_platform_input() {
             if self.replace_vault_switcher_text(range_utf16, new_text, None) {
+                cx.notify();
+            }
+            return;
+        }
+        if self.sidebar_filter_accepts_platform_input() {
+            if self.replace_sidebar_filter_text(range_utf16, new_text, None) {
                 cx.notify();
             }
             return;
@@ -30252,6 +31576,16 @@ impl EntityInputHandler for WorkspaceWindow {
                 Some(end..end)
             });
             if self.replace_vault_switcher_text(range_utf16, new_text, marked_selection) {
+                cx.notify();
+            }
+            return;
+        }
+        if self.sidebar_filter_accepts_platform_input() {
+            let marked_selection = new_selected_range_utf16.or_else(|| {
+                let end = new_text.encode_utf16().count();
+                Some(end..end)
+            });
+            if self.replace_sidebar_filter_text(range_utf16, new_text, marked_selection) {
                 cx.notify();
             }
             return;
@@ -30354,6 +31688,31 @@ impl EntityInputHandler for WorkspaceWindow {
                 size(px(1.0), element_bounds.size.height),
             ));
         }
+        if self.sidebar_filter_accepts_platform_input() {
+            // Same arithmetic as the field's own point-to-offset mapping, at the same size: the IME
+            // candidate window and the caret must agree about where the composition is.
+            let range = self.normalized_sidebar_filter_utf16_range(&range_utf16)?;
+            let byte = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.start, false);
+            let prefix = &self.sidebar_filter.query[..byte];
+            let ui_font = font(self.app.settings.ui_font_family.clone());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            let font_size = ui_text_px(&self.app.settings, SIDEBAR_FILTER_TEXT_SIZE);
+            let prefix_width = prefix.chars().fold(0.0_f32, |width, ch| {
+                width
+                    + window
+                        .text_system()
+                        .advance(font_id, font_size, ch)
+                        .map(|advance| f32::from(advance.width))
+                        .unwrap_or(f32::from(font_size) * 0.5)
+            });
+            return Some(Bounds::new(
+                Point::new(
+                    px(f32::from(element_bounds.origin.x) + prefix_width),
+                    element_bounds.origin.y,
+                ),
+                size(px(1.0), element_bounds.size.height),
+            ));
+        }
         if self.search_accepts_platform_input() {
             let range = self.normalized_search_input_utf16_range(&range_utf16)?;
             let byte = utf8_offset_for_utf16_in_str(&self.search.query, range.start, false);
@@ -30428,6 +31787,9 @@ impl EntityInputHandler for WorkspaceWindow {
         }
         if self.search_accepts_platform_input() {
             return Some(self.search_input_utf16_for_point(point, window));
+        }
+        if self.sidebar_filter_accepts_platform_input() {
+            return Some(self.sidebar_filter_utf16_for_point(point, window));
         }
         let document_id = self.vault.active_document?;
         let layout = self
@@ -31614,12 +32976,16 @@ impl Render for WorkspaceWindow {
         window.set_rem_size(px(BASE_REM_SIZE * self.app.settings.ui_zoom));
         window.set_window_title("InkVault");
 
-        // Full-pane plugin surfaces occlude the workspace. Do not rebuild the hidden editor/tree
-        // underneath them: preview scrolling and mode selection should stay independent from the
-        // editor's shaping/layout cost.
+        // A full-pane plugin surface occludes the workspace. Do not rebuild the hidden editor/tree
+        // underneath it: preview scrolling and mode selection stay independent from the editor's
+        // shaping/layout cost.
+        //
+        // Only the full-pane surface qualifies. The command chooser is a dialog over the editor, not
+        // over the window: the note it asks about is still the thing being read, so the workspace
+        // stays built behind it. Folding the chooser into this skip is what left a two-card dialog
+        // standing on a grey rectangle where the editor should have been.
         let transform_preview_open = self.pending_transform_preview.is_some();
-        let plugin_command_picker_open = self.plugin_command_picker.is_some();
-        let shell = if transform_preview_open || plugin_command_picker_open {
+        let shell = if transform_preview_open {
             None
         } else {
             let editor_focus_active = self.editor_focus_mode_active();
@@ -31635,7 +33001,7 @@ impl Render for WorkspaceWindow {
             // focus exits.
             let right_pane = (!editor_focus_active && self.right_pane_visible())
                 .then(|| self.render_right_pane(cx));
-            let status = (!editor_focus_active).then(|| self.render_status());
+            let status = (!editor_focus_active).then(|| self.render_status(cx));
             let quick_open = self.render_spotlight(window, cx);
             let notice = self.render_notice();
             let read_aloud_launch_panel = self.render_read_aloud_launch_panel(window, cx);
@@ -31643,6 +33009,7 @@ impl Render for WorkspaceWindow {
             let read_aloud_document_change_prompt =
                 self.render_read_aloud_document_change_prompt(cx);
             let vault_switcher = self.render_vault_switcher(cx);
+            let activity_rail_plugin_overflow = self.render_activity_rail_plugin_overflow(cx);
             let file_tooltip_overlay = self.render_file_tooltip_overlay(window);
             let context_menu = self.render_context_menu(window, cx);
             let git_history_popup = self.render_git_history_popup(cx);
@@ -31657,7 +33024,10 @@ impl Render for WorkspaceWindow {
                     .flex()
                     .flex_col()
                     .child(topbar)
-                    .when_some(tabbar, |root, tabbar| root.child(tabbar))
+                    // The body row is everything between the top command bar and the bottom bar. The
+                    // sidebar and the right pane are its own children, which is what puts them *above*
+                    // the bottom bar: the bar is a sibling of this row, not the editor column's last
+                    // child, so it spans the window and the two side surfaces stop at its top edge.
                     .child(
                         div()
                             .flex_1()
@@ -31672,8 +33042,13 @@ impl Render for WorkspaceWindow {
                                     .h_full()
                                     .flex()
                                     .flex_col()
+                                    // The tab strip belongs to the editor column, not to the window.
+                                    // Spanning the window would push the sidebar's top edge down to the
+                                    // strip's bottom, leaving a band of nothing between the top command
+                                    // bar and the tree.
+                                    .when_some(tabbar, |column, tabbar| column.child(tabbar))
                                     // Give the editor an explicit flex remainder instead of a
-                                    // 100%-height sibling next to the status bar. This makes the
+                                    // 100%-height sibling next to the tab strip. This makes the
                                     // ListState viewport stop above the status bar, so bottom-line
                                     // caret reveal geometry cannot be hidden underneath it.
                                     .child(
@@ -31683,17 +33058,18 @@ impl Render for WorkspaceWindow {
                                             .min_w(rems(0.0 / 16.0))
                                             .w_full()
                                             .child(editor),
-                                    )
-                                    .when_some(status, |column, status| column.child(status)),
+                                    ),
                             )
                             .when_some(right_pane, |body, pane| body.child(pane)),
                     )
+                    .when_some(status, |root, status| root.child(status))
                     .child(quick_open)
                     .child(notice)
                     .child(read_aloud_launch_panel)
                     .child(tts_consent_overlay)
                     .child(read_aloud_document_change_prompt)
                     .child(vault_switcher)
+                    .child(activity_rail_plugin_overflow)
                     .child(git_history_popup)
                     .child(file_tooltip_overlay)
                     .child(context_menu)
@@ -31731,6 +33107,7 @@ impl Render for WorkspaceWindow {
                 this.update_tree_drag(event, cx);
                 this.update_activity_rail_drag(event, cx);
                 this.update_search_input_drag(event, window, cx);
+                this.update_sidebar_filter_drag(event, window, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -31745,6 +33122,7 @@ impl Render for WorkspaceWindow {
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
                     this.end_search_input_drag();
+                    this.end_sidebar_filter_drag();
                     // Safety net: a drag-selection released anywhere in the window must not leave an
                     // autoscroll task scrolling in the background.
                     this.stop_editor_drag_autoscroll();
@@ -31760,6 +33138,7 @@ impl Render for WorkspaceWindow {
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
                     this.end_search_input_drag();
+                    this.end_sidebar_filter_drag();
                     this.stop_editor_drag_autoscroll();
                 }),
             )
@@ -31908,6 +33287,25 @@ fn find_field_text_run(text: &str, shade_pattern_syntax: bool) -> StyledText {
 /// A single replacement drops the match count -- there is only one, and the sentence is shorter
 /// without it. A batch keeps it, because "40 characters became 24" is not by itself an answer to
 /// "how many places did you change".
+/// The find bar's counter reading: which hit is active, out of how many.
+///
+/// A sentence rather than `3/20`. The slash form reads as a fraction, or as an ordinal in a list, and
+/// neither is what the number is -- it is the position of one hit inside the set the query found.
+/// The words "of" and the noun say that without a legend.
+///
+/// `active_index` is clamped rather than trusted: it can outlive a match set that just shrank, and a
+/// reading that named a hit the set does not have would be worse than a stale one.
+fn find_count_label(active_index: usize, total: usize) -> String {
+    if total == 0 {
+        return "No matches".to_owned();
+    }
+    format!(
+        "{} of {total} {}",
+        active_index.min(total - 1) + 1,
+        if total == 1 { "match" } else { "matches" }
+    )
+}
+
 fn replacement_summary(source: &str, edits: &[SourceTextEdit]) -> String {
     let removed: usize = edits
         .iter()
@@ -32753,6 +34151,18 @@ fn render_editor_block(
                 layout: layout.clone(),
                 visible_offset: prefix_byte,
             });
+            // Both halves of the row are outlined from the *same* range set. The ranges are
+            // row-relative and each overlay clamps to its own half, so the split never has to be
+            // applied to them -- it only has to be named. That is the difference between a marker
+            // row whose match is drawn over the body it is actually in and one whose match is drawn
+            // over the marker, or, as it was, not drawn at all: the overlay used to be built only on
+            // the unsplit path, so every list item and every indented row lost its highlight.
+            let find_ranges = prepared.find_match_ranges.as_slice();
+            let active_find = prepared.active_find_match.as_ref();
+            let prefix_outlines =
+                find_match_outline_overlay(prefix_layout.clone(), 0, find_ranges, active_find);
+            let body_outlines =
+                find_match_outline_overlay(layout.clone(), prefix_byte, find_ranges, active_find);
             let mut row = div()
                 .relative()
                 .w_full()
@@ -32777,6 +34187,12 @@ fn render_editor_block(
                         .whitespace_normal()
                         .child(body_text),
                 );
+            if let Some(outlines) = prefix_outlines {
+                row = row.child(outlines);
+            }
+            if let Some(outlines) = body_outlines {
+                row = row.child(outlines);
+            }
             if let Some(caret_byte) = caret_byte {
                 let (caret_layout, caret_index) = if caret_byte < prefix_byte {
                     (prefix_layout, caret_byte)
@@ -32883,51 +34299,14 @@ fn render_editor_block(
                 // own background and the only filled match is the one the steppers are on. The
                 // outline cannot be an entry in `prepared.highlights`: `HighlightStyle` has no border
                 // field, so it has to be a quad painted over the text -- and a quad needs a
-                // rectangle, which for a soft-wrapped match is one rectangle per visual row.
-                let match_outlines = (!prepared.find_match_ranges.is_empty()).then(|| {
-                    let outline_layout = EditorTextLayout::Rich(layout.clone());
-                    let ranges = prepared.find_match_ranges.clone();
-                    let active = prepared.active_find_match.clone();
-                    // The layout's wrap boundaries are offsets into one *source line*, so resolving a
-                    // match to rectangles needs the text the layout was shaped from: it is what says
-                    // where that line starts. Cloned once here rather than asked of the layout per
-                    // match, which would rebuild the whole block's text on every rectangle.
-                    let outline_text = prepared.text.clone();
-                    canvas(
-                        |_, _, _| (),
-                        move |_, _, window, _| {
-                            for range in &ranges {
-                                let color = if Some(range) == active.as_ref() {
-                                    Hsla::from(ACTIVE_SEARCH_MATCH_BG)
-                                } else {
-                                    Hsla::from(SEARCH_MATCH_OUTLINE)
-                                };
-                                for rect in outline_layout
-                                    .range_row_rects(range.clone(), outline_text.as_ref())
-                                {
-                                    // Dilated by the stroke width so the stroke lands *outside* the
-                                    // matched glyphs: gpui paints a border inside the quad's bounds,
-                                    // and the bounds here are the text's own extent, so an undilated
-                                    // quad would shave a pixel off the first and last character of
-                                    // every match.
-                                    window.paint_quad(
-                                        outline(
-                                            rect.dilate(px(FIND_MATCH_OUTLINE_WIDTH)),
-                                            color,
-                                            BorderStyle::default(),
-                                        )
-                                        .corner_radii(Corners::all(px(FIND_MATCH_CORNER_RADIUS)))
-                                        .border_widths(Edges::all(px(FIND_MATCH_OUTLINE_WIDTH))),
-                                    );
-                                }
-                            }
-                        },
-                    )
-                    .absolute()
-                    .top(rems(0.0 / 16.0))
-                    .left(rems(0.0 / 16.0))
-                    .size_full()
-                });
+                // rectangle, which for a soft-wrapped match is one rectangle per visual row. The
+                // row's whole visible text is one layout on this path, so it starts at byte zero.
+                let match_outlines = find_match_outline_overlay(
+                    EditorTextLayout::Rich(layout.clone()),
+                    0,
+                    &prepared.find_match_ranges,
+                    prepared.active_find_match.as_ref(),
+                );
                 text_layout = Some(PendingEditorBlockLayout {
                     layout: EditorTextLayout::Rich(layout),
                     visible_offset: 0,
@@ -33144,21 +34523,21 @@ fn editor_pointer_row_for_point(
 
 /// The extra height the editor context menu needs for its spelling block.
 ///
-/// A still-pending request shows one placeholder row, a resolved one shows up to
-/// `CONTEXT_MENU_SPELLING_ROWS` rows, and a resolved-but-empty one shows nothing at all — so the
-/// estimate has to be computed from what is actually there rather than from a fixed allowance.
+/// The block shows up to `CONTEXT_MENU_SPELLING_ROWS` corrections and nothing at all when there are
+/// none — and both numbers are known before the menu is painted, because the list was resolved when
+/// it opened. There is therefore no placeholder case to reserve room for, and the estimate is the
+/// height rather than a guess at it.
+///
 /// A free function rather than an inline `match` so the menu's geometry stays one screenful.
 fn spelling_block_height(menu: &ContextMenuState) -> f32 {
     let Some(spelling) = menu.spelling.as_ref() else {
         return 0.0;
     };
-    match spelling.suggestions.as_ref() {
-        Some(suggestions) if !suggestions.is_empty() => {
-            suggestions.len().min(CONTEXT_MENU_SPELLING_ROWS) as f32 * 30.0 + 9.0
-        }
-        Some(_) => 0.0,
-        None => 39.0,
+    let rows = spelling.suggestions.len().min(CONTEXT_MENU_SPELLING_ROWS);
+    if rows == 0 {
+        return 0.0;
     }
+    rows as f32 * 30.0 + 9.0
 }
 
 /// The source offset under `point`, resolved from the rows painted during prepaint.
@@ -33249,6 +34628,88 @@ fn source_offset_for_pointer(
         .saturating_add(local)
         .min(block.visible_text().len());
     visible_byte_to_source(block, visible)
+}
+
+/// The outline quads for the find matches that fall inside one shaped layout.
+///
+/// The find bar's matches are *outlined* rather than filled, so the matched text keeps its own
+/// background and the only filled match is the one the steppers are on. `HighlightStyle` has no
+/// border field, so the outline has to be a quad painted over the text -- and a quad needs a
+/// rectangle, which for a soft-wrapped match is one rectangle per visual row.
+///
+/// `visible_offset` is the row-relative byte at which `layout` begins, and it is the whole point of
+/// this function. A row whose Markdown marker hangs is shaped as **two** layouts -- the marker and
+/// the text after it -- and a range is only drawable in the layout whose byte space contains it.
+/// Rebasing here, once, is what keeps the callers from each having to remember: the caller that
+/// rebases against the wrong text draws the box over the marker instead of over the match, and the
+/// caller that never built an overlay at all is the one whose list items show no highlight whatever.
+///
+/// Ranges are clamped to the layout rather than trusted. A match that straddles the marker/body
+/// boundary contributes its part to each half, and a match wholly in the other half contributes
+/// nothing -- so a range can never name bytes this layout does not hold.
+///
+/// Answers `None` when nothing falls inside, so the caller can skip the child entirely instead of
+/// adding an element that paints nothing.
+fn find_match_outline_overlay(
+    layout: EditorTextLayout,
+    visible_offset: usize,
+    ranges: &[Range<usize>],
+    active: Option<&Range<usize>>,
+) -> Option<AnyElement> {
+    // "Is there anything to draw at all" is the one decision that does not need the layout, and it
+    // is taken here because it is the only one that *can* be: `TextLayout::len` unwraps the
+    // *shaped* inner, and a row's layout is shaped in `prepaint`, which runs after `render` has
+    // already built the row. Reading the length while the row was being built panicked on every
+    // row whose Markdown prefix hangs -- and, because the outline is built for both halves of such
+    // a row, it took the whole window with it. The span and the clamp are resolved in the paint
+    // closure instead, where the layout is shaped; that is also where `range_row_rects` reads it.
+    if ranges.is_empty() {
+        return None;
+    }
+    let ranges = ranges.to_vec();
+    let active = active.cloned();
+    Some(
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let span = visible_offset..visible_offset.saturating_add(layout.len());
+                let rebased = |range: &Range<usize>| {
+                    let start = range.start.max(span.start);
+                    let end = range.end.min(span.end);
+                    (start < end).then(|| start - span.start..end - span.start)
+                };
+                let local = ranges.iter().filter_map(rebased).collect::<Vec<_>>();
+                let active = active.as_ref().and_then(rebased);
+                for range in &local {
+                    let color = if Some(range) == active.as_ref() {
+                        Hsla::from(ACTIVE_SEARCH_MATCH_BG)
+                    } else {
+                        Hsla::from(SEARCH_MATCH_OUTLINE)
+                    };
+                    for rect in layout.range_row_rects(range.clone()) {
+                        // Dilated by the stroke width so the stroke lands *outside* the matched
+                        // glyphs: gpui paints a border inside the quad's bounds, and the bounds here
+                        // are the text's own extent, so an undilated quad would shave a pixel off the
+                        // first and last character of every match.
+                        window.paint_quad(
+                            outline(
+                                rect.dilate(px(FIND_MATCH_OUTLINE_WIDTH)),
+                                color,
+                                BorderStyle::default(),
+                            )
+                            .corner_radii(Corners::all(px(FIND_MATCH_CORNER_RADIUS)))
+                            .border_widths(Edges::all(px(FIND_MATCH_OUTLINE_WIDTH))),
+                        );
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top(rems(0.0 / 16.0))
+        .left(rems(0.0 / 16.0))
+        .size_full()
+        .into_any_element(),
+    )
 }
 
 fn clip_highlights(
@@ -34184,6 +35645,21 @@ fn is_markdown_path(path: &inkvault_core::VaultRelativePath) -> bool {
 mod tests {
     use super::*;
 
+    /// The find counter reads as a sentence, and it never names a hit the match set does not have.
+    #[test]
+    fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index() {
+        assert_eq!(find_count_label(0, 72), "1 of 72 matches");
+        assert_eq!(find_count_label(71, 72), "72 of 72 matches");
+        // One hit is still "1 of 1 match": the noun follows the total, not the position.
+        assert_eq!(find_count_label(0, 1), "1 of 1 match");
+        // Nothing found is a statement, not a zeroed fraction.
+        assert_eq!(find_count_label(0, 0), "No matches");
+        // An index left over from a larger match set clamps instead of naming a hit that is gone.
+        assert_eq!(find_count_label(9, 3), "3 of 3 matches");
+        // And the slash form is the defect this asserts against.
+        assert!(!find_count_label(3, 20).contains('/'));
+    }
+
     /// The find bar's two rows walk one column template, so the field -- the only flexible column --
     /// resolves to the same width on both and `replace ↓` sits under `↓`.
     ///
@@ -34333,24 +35809,40 @@ mod tests {
         assert_eq!(&text[find_regex_shaded_ranges(text)[0].clone()], "[");
     }
 
-    /// The layout's wrap boundaries are offsets into **one source line**, so a document range has to
-    /// be rebased on the line's start before it can be compared with one. Getting this wrong is what
-    /// put a match outline on the wrong text for every line but the block's first.
+    /// A row's visible text never contains a line ending, which is what lets `range_row_rects` treat
+    /// its range as already being in the layout's byte space.
+    ///
+    /// This is the premise the find outline rests on, and it is asserted rather than assumed because
+    /// the shape of the code used to assume the opposite: a rebase on "the line the layout handed
+    /// back" implies a row whose visible text spans several source lines, and there is none. Editing
+    /// mode projects one block per source line and `SourceLine::raw` excludes the terminator; Reading
+    /// mode joins a soft-broken paragraph with a `" "` *replacement*, not with the newline it stands
+    /// for. A projection that ever changed that would have to reintroduce a rebase, and this is the
+    /// test that would fail first.
     #[test]
-    fn a_line_start_is_the_byte_after_the_last_newline_before_the_offset() {
-        let text = "alpha\nbeta\ngamma";
-        assert_eq!(line_start_for_offset(text, 0), 0);
-        assert_eq!(line_start_for_offset(text, 4), 0);
-        // The newline itself still belongs to the line it ends.
-        assert_eq!(line_start_for_offset(text, 5), 0);
-        assert_eq!(line_start_for_offset(text, 6), 6);
-        assert_eq!(line_start_for_offset(text, 10), 6);
-        assert_eq!(line_start_for_offset(text, 11), 11);
-        // Past the end clamps rather than panicking, and a multi-byte character cannot split.
-        assert_eq!(line_start_for_offset(text, 999), 11);
-        let cyrillic = "хранилище\n[a]";
-        assert_eq!(line_start_for_offset(cyrillic, 19), 19);
-        assert_eq!(line_start_for_offset(cyrillic, 100), 19);
+    fn a_rows_visible_text_never_contains_a_line_ending() {
+        let source = "# Heading\n\n- item one\n  continued on an indented row\n\n```rust\nfn main() {}\n```\n\nparagraph with a soft\nbreak inside it\n";
+        let maps = [
+            inkvault_core::display_map::build_display_map(source, Revision(1), 0),
+            inkvault_core::display_map::build_reading_display_map(source, Revision(1)),
+            inkvault_core::display_map::build_plain_display_map(source, Revision(1)),
+        ];
+        for map in &maps {
+            for block in &map.blocks {
+                let visible = block.visible_text();
+                assert!(
+                    !visible.contains('\n') && !visible.contains('\r'),
+                    "a row's visible text must be one line, got {visible:?}"
+                );
+            }
+        }
+        // A revealed heading marker is a text run too, and it is the case that puts `#` at byte
+        // zero -- the marker the outline must not land on.
+        let revealed = inkvault_core::display_map::build_display_map(source, Revision(1), 0);
+        assert!(
+            revealed.blocks[0].visible_text().starts_with('#'),
+            "the caret's own line reveals its marker"
+        );
     }
 
     /// The strip reports a replacement in characters, on both sides of the edit, and only a batch

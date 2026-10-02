@@ -1,6 +1,6 @@
+use crate::spellcheck::SpellcheckScan;
 use std::{
     fs,
-    ops::Range,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -195,6 +195,33 @@ namespace InkVaultSpellcheck {
             return ranges;
         }
 
+        static List<string> SuggestionsForWord(ISpellCheckerFactory factory, Dictionary<string, ISpellChecker> checkers, List<string> preferred, List<string> supported, string word) {
+            var suggestions = new List<string>();
+            if (String.IsNullOrWhiteSpace(word)) return suggestions;
+            bool cyrillic = ScriptOf(word[0]) == 2;
+            List<string> languages = LanguagesForScript(cyrillic, preferred, supported);
+            foreach (string language in languages) {
+                ISpellChecker checker = CheckerFor(factory, language, checkers);
+                if (checker == null) continue;
+                IEnumString values = null;
+                try {
+                    int hr = checker.Suggest(word, out values);
+                    if (hr != 0 || values == null) continue;
+                    while (suggestions.Count < 10) {
+                        string value;
+                        hr = values.Next(1, out value, IntPtr.Zero);
+                        if (hr != 0 || String.IsNullOrWhiteSpace(value)) break;
+                        if (!suggestions.Exists(delegate(string item) { return String.Equals(item, value, StringComparison.Ordinal); }))
+                            suggestions.Add(value);
+                    }
+                } finally {
+                    if (values != null) Marshal.FinalReleaseComObject(values);
+                }
+                if (suggestions.Count >= 10) break;
+            }
+            return suggestions;
+        }
+
         public static string SuggestWord(string word) {
             if (String.IsNullOrWhiteSpace(word)) return String.Empty;
             Type factoryType = Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC"), true);
@@ -204,29 +231,7 @@ namespace InkVaultSpellcheck {
             try {
                 List<string> preferred = UserPreferredLanguages();
                 List<string> supported = SupportedLanguages(factory);
-                bool cyrillic = ScriptOf(word[0]) == 2;
-                List<string> languages = LanguagesForScript(cyrillic, preferred, supported);
-                var suggestions = new List<string>();
-                foreach (string language in languages) {
-                    ISpellChecker checker = CheckerFor(factory, language, checkers);
-                    if (checker == null) continue;
-                    IEnumString values = null;
-                    try {
-                        int hr = checker.Suggest(word, out values);
-                        if (hr != 0 || values == null) continue;
-                        while (suggestions.Count < 10) {
-                            string value;
-                            hr = values.Next(1, out value, IntPtr.Zero);
-                            if (hr != 0 || String.IsNullOrWhiteSpace(value)) break;
-                            if (!suggestions.Exists(delegate(string item) { return String.Equals(item, value, StringComparison.Ordinal); }))
-                                suggestions.Add(value);
-                        }
-                    } finally {
-                        if (values != null) Marshal.FinalReleaseComObject(values);
-                    }
-                    if (suggestions.Count >= 10) break;
-                }
-                return String.Join("\n", suggestions.ToArray());
+                return String.Join("\n", SuggestionsForWord(factory, checkers, preferred, supported, word).ToArray());
             } finally {
                 foreach (ISpellChecker checker in checkers.Values) Marshal.FinalReleaseComObject(checker);
                 if (rawFactory != null) Marshal.FinalReleaseComObject(rawFactory);
@@ -270,6 +275,27 @@ namespace InkVaultSpellcheck {
                 lines.Add("#supported=" + String.Join(";", supported.ToArray()));
                 lines.Add("#used=" + String.Join(";", used.ToArray()));
                 lines.AddRange(ranges);
+                // The corrections for the words just flagged, answered here rather than on demand
+                // later. Asking for a correction costs a process launch, not a lookup, so a pass that
+                // already has the checker open answers for every word it found -- which is what lets
+                // the editor's right-click menu know how tall to be before it opens. Deduplicated by
+                // word and bounded, so a document that is nothing but misspellings cannot turn one
+                // pass into an unbounded amount of dictionary work.
+                lines.Add("#suggestions");
+                var seen = new List<string>();
+                foreach (string range in ranges) {
+                    if (seen.Count >= 96) break;
+                    string[] parts = range.Split(':');
+                    int start, length;
+                    if (parts.Length != 2 ||
+                        !Int32.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out start) ||
+                        !Int32.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out length)) continue;
+                    if (length <= 0 || start < 0 || start + length > text.Length) continue;
+                    string word = text.Substring(start, length);
+                    if (word.Length == 0 || seen.Contains(word)) continue;
+                    seen.Add(word);
+                    lines.Add(word + "\t" + String.Join("\t", SuggestionsForWord(factory, checkers, preferred, supported, word).ToArray()));
+                }
                 return String.Join("\n", lines.ToArray());
             } finally {
                 foreach (ISpellChecker checker in checkers.Values) Marshal.FinalReleaseComObject(checker);
@@ -286,9 +312,9 @@ if ($env:INKVAULT_SPELLCHECK_WORD) {
 }
 "##;
 
-/// Ask Windows' system Spell Checking API for misspelled UTF-16 ranges. The API is available from
-/// Windows 8 onward and returns StartIndex/Length in UTF-16 code units, matching the conversion
-/// performed by InkVault's platform-neutral spellcheck worker.
+/// Ask Windows' system Spell Checking API for the corrections of one word. The API is available from
+/// Windows 8 onward; the bridge hosts the COM surface in PowerShell so the Rust workspace stays free
+/// of unsafe FFI.
 pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
     if word.trim().is_empty() {
         return Ok(Vec::new());
@@ -327,9 +353,15 @@ pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> {
+/// Ask Windows' system Spell Checking API for one whole-document pass: the misspelled ranges and the
+/// corrections for the distinct words behind them.
+///
+/// The corrections arrive as an optional trailing section, so an older bridge — or a malformed line
+/// inside it — costs the editor's context menu its size hint for a word rather than failing the pass
+/// and losing every misspelling underline with it.
+pub fn spellcheck_scan(text: &str) -> Result<SpellcheckScan, String> {
     if text.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SpellcheckScan::default());
     }
     let request_id = SPELLCHECK_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
@@ -362,6 +394,8 @@ pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> 
     let stdout = String::from_utf8(output.stdout)
         .map_err(|error| format!("Windows spell checker returned non-UTF-8 output: {error}"))?;
     let mut ranges = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut in_suggestions = false;
     for line in stdout
         .lines()
         .map(str::trim)
@@ -379,6 +413,21 @@ pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> 
             tracing::debug!(target: "inkvault::spellcheck", languages = %value, "Windows spell-check languages used");
             continue;
         }
+        if line == "#suggestions" {
+            in_suggestions = true;
+            continue;
+        }
+        if in_suggestions {
+            // `word<TAB>guess<TAB>guess`. A line that does not even carry a word is dropped: the
+            // ranges are what the editor's underlines need, and one unreadable correction must not
+            // take the whole pass down with it.
+            let mut fields = line.split('\t');
+            let Some(word) = fields.next().filter(|word| !word.is_empty()) else {
+                continue;
+            };
+            suggestions.push((word.to_owned(), fields.map(str::to_owned).collect()));
+            continue;
+        }
         let (start, length) = line
             .split_once(':')
             .ok_or_else(|| format!("invalid Windows spell-check range: {line}"))?;
@@ -390,5 +439,8 @@ pub fn spellcheck_utf16_ranges(text: &str) -> Result<Vec<Range<usize>>, String> 
             .map_err(|error| format!("invalid Windows spell-check length: {error}"))?;
         ranges.push(start..start.saturating_add(length));
     }
-    Ok(ranges)
+    Ok(SpellcheckScan {
+        ranges,
+        suggestions,
+    })
 }

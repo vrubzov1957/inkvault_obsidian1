@@ -51,6 +51,19 @@ pub struct EditorViewState {
     /// Physical source-line anchor used when switching between editing and Reading mode, where
     /// several source lines can collapse into one visual paragraph block.
     pub pending_scroll_source_line: Option<usize>,
+    /// Source byte that belongs in the *middle* of the viewport rather than against its top
+    /// edge, and only when it is off screen at all.
+    ///
+    /// A find hit is a place to read, so the reader needs the note above and below it; a Reading
+    /// mode switch or a link jump is a place to arrive at, and the top edge is the honest answer
+    /// there. It is a field of its own rather than a flag on `pending_scroll_source_line` so that no
+    /// other caller can inherit "centred" by setting the shared one, and so that a frame can never
+    /// carry two scrolls.
+    ///
+    /// It is a **byte**, not a line, because a line is not a row: a soft-wrapped line is several
+    /// visual rows and the hit is on exactly one of them, so only the byte says which row the
+    /// viewport has to end up centred on. The line the block is looked up by is derived from it.
+    pub pending_centred_scroll_offset: Option<usize>,
     /// Source-line caret reveal deferred until the post-edit DisplayMap/ListState is rebuilt.
     /// Enter can create a new tail row that the pre-edit virtual list does not know yet.
     pub pending_caret_reveal_source_line: Option<usize>,

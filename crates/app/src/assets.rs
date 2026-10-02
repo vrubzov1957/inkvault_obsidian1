@@ -118,6 +118,8 @@ impl AssetSource for Assets {
             "icons/arrow-right.svg" => Some(include_bytes!("../assets/icons/arrow-right.svg")),
             "icons/arrow-up.svg" => Some(include_bytes!("../assets/icons/arrow-up.svg")),
             "icons/collapse.svg" => Some(include_bytes!("../assets/icons/collapse.svg")),
+            "icons/expand-all.svg" => Some(include_bytes!("../assets/icons/expand-all.svg")),
+            "icons/collapse-all.svg" => Some(include_bytes!("../assets/icons/collapse-all.svg")),
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
             "icons/git-history.svg" => Some(include_bytes!("../assets/icons/git-history.svg")),
             "icons/git-branch.svg" => Some(include_bytes!("../assets/icons/git-branch.svg")),

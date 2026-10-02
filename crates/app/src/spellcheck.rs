@@ -13,11 +13,36 @@ pub struct SpellcheckRequest {
     pub source: Arc<str>,
 }
 
+/// One whole-document spell-check pass, as a platform backend answers it.
+///
+/// The corrections ride along with the ranges on purpose. Asking a platform for a correction costs a
+/// process launch and the lookup itself is a dictionary hit, so a pass that has already paid for the
+/// launch can answer "how many corrections does this word have" for every word it flagged at
+/// essentially no extra cost. That is what lets the editor's right-click menu know its own height
+/// before it is built, instead of opening a placeholder row and removing it again a moment later.
+///
+/// The shape is platform-neutral but the unit is not: both backends report ranges in UTF-16 code
+/// units, and the worker is the single place that converts them to source offsets.
+#[derive(Debug, Default)]
+pub struct SpellcheckScan {
+    /// Misspelled ranges, in UTF-16 code units.
+    pub ranges: Vec<Range<usize>>,
+    /// Distinct flagged words with their corrections. An empty list for a word is an answer, not a
+    /// miss: it means the word has no corrections, which is what keeps the menu from asking twice.
+    pub suggestions: Vec<(String, Vec<String>)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SpellcheckResult {
     pub document_id: DocumentId,
     pub revision: Revision,
     pub ranges: Arc<[Range<SourceOffset>]>,
+    /// The corrections for the words behind `ranges`, keyed by the word lowercased.
+    ///
+    /// This is the cache the editor's right-click menu reads *before* it decides how tall to be. A
+    /// word with an empty list is present rather than absent, because "no corrections" and "never
+    /// asked" have to stay distinguishable: only the first one may size the menu.
+    pub suggestions: Arc<[(String, Arc<[String]>)]>,
     pub error: Option<String>,
 }
 
@@ -79,22 +104,28 @@ fn worker_loop(rx: Receiver<SpellcheckRequest>, tx: Sender<SpellcheckResult>) {
             request = newer;
         }
         let outcome = platform_spellcheck(&request.source);
-        let (ranges, error) = match outcome {
-            Ok(utf16_ranges) => (
-                utf16_ranges
+        let (ranges, suggestions, error) = match outcome {
+            Ok(scan) => (
+                scan.ranges
                     .into_iter()
                     .take(MAX_MISSPELLINGS)
                     .filter_map(|range| utf16_range_to_source(&request.source, range))
                     .collect::<Vec<_>>()
                     .into(),
+                normalize_suggestions(scan.suggestions).into(),
                 None,
             ),
-            Err(error) => (Arc::<[Range<SourceOffset>]>::from([]), Some(error)),
+            Err(error) => (
+                Arc::<[Range<SourceOffset>]>::from([]),
+                Arc::<[(String, Arc<[String]>)]>::from([]),
+                Some(error),
+            ),
         };
         let _ = tx.send_blocking(SpellcheckResult {
             document_id: request.document_id,
             revision: request.revision,
             ranges,
+            suggestions,
             error,
         });
     }
@@ -108,23 +139,7 @@ fn suggestion_worker_loop(rx: Receiver<SpellSuggestionRequest>, tx: Sender<Spell
             request = newer;
         }
         let (suggestions, error) = match platform_spell_suggestions(&request.word) {
-            Ok(values) => {
-                let mut unique = Vec::<String>::new();
-                for value in values {
-                    let value = value.trim().to_owned();
-                    if value.is_empty()
-                        || value == request.word
-                        || unique.iter().any(|existing| existing == &value)
-                    {
-                        continue;
-                    }
-                    unique.push(value);
-                    if unique.len() >= MAX_SUGGESTIONS {
-                        break;
-                    }
-                }
-                (unique.into(), None)
-            }
+            Ok(values) => (dedupe_suggestions(&request.word, values), None),
             Err(error) => (Arc::<[String]>::from([]), Some(error)),
         };
         let _ = tx.send_blocking(SpellSuggestionResult {
@@ -136,6 +151,43 @@ fn suggestion_worker_loop(rx: Receiver<SpellSuggestionRequest>, tx: Sender<Spell
             error,
         });
     }
+}
+
+/// The corrections worth offering for `word`, from whatever list the platform handed back.
+///
+/// Shared by the on-demand request and the whole-document pass, so a word's list cannot depend on
+/// which of the two produced it: blank entries are dropped, the word is never offered as its own
+/// correction, duplicates collapse, and the list stops at [`MAX_SUGGESTIONS`].
+fn dedupe_suggestions(word: &str, values: Vec<String>) -> Arc<[String]> {
+    let mut unique = Vec::<String>::new();
+    for value in values {
+        let value = value.trim().to_owned();
+        if value.is_empty() || value == word || unique.iter().any(|existing| existing == &value) {
+            continue;
+        }
+        unique.push(value);
+        if unique.len() >= MAX_SUGGESTIONS {
+            break;
+        }
+    }
+    unique.into()
+}
+
+/// Fold a backend's per-word corrections into the entries the editor's menu cache holds.
+///
+/// Keyed by the word lowercased: the cache answers "does this word have corrections", and a document
+/// that spells one typo `Smaple` in one place and `smaple` in another has one answer rather than two.
+/// The first occurrence wins, so the entries keep the document's own order.
+fn normalize_suggestions(entries: Vec<(String, Vec<String>)>) -> Vec<(String, Arc<[String]>)> {
+    let mut out = Vec::<(String, Arc<[String]>)>::with_capacity(entries.len());
+    for (word, values) in entries {
+        let key = word.to_lowercase();
+        if key.is_empty() || out.iter().any(|(existing, _)| existing == &key) {
+            continue;
+        }
+        out.push((key, dedupe_suggestions(&word, values)));
+    }
+    out
 }
 
 #[cfg(target_os = "macos")]
@@ -154,17 +206,17 @@ fn platform_spell_suggestions(_word: &str) -> Result<Vec<String>, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_spellcheck(source: &str) -> Result<Vec<Range<usize>>, String> {
-    crate::platform::macos::spellcheck_utf16_ranges(source)
+fn platform_spellcheck(source: &str) -> Result<SpellcheckScan, String> {
+    crate::platform::macos::spellcheck_scan(source)
 }
 
 #[cfg(target_os = "windows")]
-fn platform_spellcheck(source: &str) -> Result<Vec<Range<usize>>, String> {
-    crate::platform::windows::spellcheck_utf16_ranges(source)
+fn platform_spellcheck(source: &str) -> Result<SpellcheckScan, String> {
+    crate::platform::windows::spellcheck_scan(source)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn platform_spellcheck(_source: &str) -> Result<Vec<Range<usize>>, String> {
+fn platform_spellcheck(_source: &str) -> Result<SpellcheckScan, String> {
     Err("system spell checking is available on macOS and Windows".into())
 }
 
@@ -210,5 +262,45 @@ mod tests {
     #[test]
     fn split_surrogate_offsets_are_rejected() {
         assert_eq!(utf16_offset_to_byte("😀", 1), None);
+    }
+
+    #[test]
+    fn a_correction_list_never_contains_the_word_or_a_blank() {
+        let values = vec![
+            " sample ".to_owned(),
+            "smaple".to_owned(),
+            String::new(),
+            "sample".to_owned(),
+            "sample".to_owned(),
+            "  ".to_owned(),
+        ];
+        let cleaned = dedupe_suggestions("smaple", values);
+        assert_eq!(&*cleaned, ["sample".to_owned()]);
+    }
+
+    #[test]
+    fn a_correction_list_stops_at_the_suggestion_cap() {
+        let values = (0..MAX_SUGGESTIONS * 2)
+            .map(|index| format!("guess-{index}"))
+            .collect::<Vec<_>>();
+        let capped = dedupe_suggestions("typo", values);
+        assert_eq!(capped.len(), MAX_SUGGESTIONS);
+    }
+
+    #[test]
+    fn the_menu_cache_keys_a_word_by_its_spelling_not_its_case() {
+        let entries = vec![
+            ("Smaple".to_owned(), vec!["sample".to_owned()]),
+            ("smaple".to_owned(), vec!["sampled".to_owned()]),
+            ("sentnce".to_owned(), Vec::new()),
+        ];
+        let normalized = normalize_suggestions(entries);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].0, "smaple");
+        assert_eq!(&*normalized[0].1, ["sample".to_owned()]);
+        // A word with no corrections is an entry, not an omission: the menu has to be able to tell
+        // "there is nothing to offer" from "nobody has asked yet".
+        assert_eq!(normalized[1].0, "sentnce");
+        assert!(normalized[1].1.is_empty());
     }
 }

@@ -44,6 +44,70 @@ pub fn visible_rows_with_manual_order(
     rows
 }
 
+/// Project the tree through a name filter.
+///
+/// A row survives when its own name contains `query` or when a row below it does. Keeping the
+/// ancestors of a match is what leaves the match a path back to the root, so the indentation still
+/// means what it means everywhere else and the reader can see *where* the file is, not just that it
+/// exists.
+///
+/// The projection is taken with every folder open. A filter that could not see inside a collapsed
+/// folder would answer "no matches" for a file the user knows is in the vault, which is the one
+/// answer a filter must never give; the expansion state belongs to the unfiltered tree.
+///
+/// This is a filter over the names already on screen, not a search: nothing here reads the index,
+/// the file contents or the disk, and an empty `query` is the ordinary projection.
+#[must_use]
+pub fn matching_rows_with_manual_order(
+    tree: &VaultTreeSnapshot,
+    expanded: &HashSet<String>,
+    sort_mode: TreeSortMode,
+    manual_order: &[VaultRelativePath],
+    query: &str,
+) -> Vec<VisibleTreeRow> {
+    let folded = query.trim().to_lowercase();
+    if folded.is_empty() {
+        return visible_rows_with_manual_order(tree, expanded, sort_mode, manual_order);
+    }
+    let children_by_parent = sorted_children(tree, sort_mode, manual_order);
+    let all_open = tree
+        .nodes
+        .iter()
+        .filter(|node| matches!(&node.kind, VaultNodeKind::Folder))
+        .map(|node| node.relative_path.0.to_string())
+        .collect::<HashSet<_>>();
+    let mut projected = Vec::new();
+    append_children(&children_by_parent, None, 0, &all_open, &mut projected);
+
+    // One reverse pass. `append_children` is a pre-order walk, so a row's descendants are the
+    // contiguous run of deeper rows immediately after it -- which makes "something below me
+    // survived" exactly "the row that survived most recently is deeper than I am". No prefix
+    // matching and no per-row subtree scan, so a query that matches everything stays linear.
+    let mut kept: Vec<VisibleTreeRow> = Vec::new();
+    let mut deepest_kept: Option<usize> = None;
+    for row in projected.iter().rev() {
+        let name_matches = row.node.name.to_lowercase().contains(&folded);
+        if name_matches || deepest_kept.is_some_and(|depth| depth > row.depth) {
+            deepest_kept = Some(row.depth);
+            kept.push(row.clone());
+        }
+    }
+    kept.reverse();
+
+    // A surviving folder's disclosure state has to answer "is there anything of mine left", not
+    // "was I open when this projection was taken" -- the projection opens everything, so leaving
+    // the flag alone would draw every kept folder as expanded even when its matches were its own
+    // name and nothing below it.
+    for index in 0..kept.len() {
+        if matches!(&kept[index].node.kind, VaultNodeKind::Folder) {
+            let depth = kept[index].depth;
+            let has_kept_child = kept.get(index + 1).is_some_and(|next| next.depth > depth);
+            kept[index].expanded = has_kept_child;
+        }
+    }
+    kept
+}
+
 /// Stable full-tree order used to seed Manual mode before the first drag. Unlike `visible_rows`,
 /// this includes descendants of collapsed folders so later expansion does not reshuffle items.
 #[must_use]
@@ -460,6 +524,119 @@ mod tests {
         assert_eq!(
             ordered_flat_file_paths(&tree, TreeSortMode::Manual, &manual),
             manual.to_vec()
+        );
+    }
+
+    #[test]
+    fn name_filter_finds_a_match_inside_collapsed_folders_and_keeps_its_ancestors() {
+        let mut folder = node(10, "folder", true, None);
+        folder.relative_path = VaultRelativePath("folder".into());
+        let mut inner = node(12, "inner", true, None);
+        inner.parent = Some(FileId(10));
+        inner.relative_path = VaultRelativePath("folder/inner".into());
+        let mut target = node(13, "Target.md", false, None);
+        target.parent = Some(FileId(12));
+        target.relative_path = VaultRelativePath("folder/inner/Target.md".into());
+        let mut other = node(14, "other.md", false, None);
+        other.parent = Some(FileId(12));
+        other.relative_path = VaultRelativePath("folder/inner/other.md".into());
+
+        let tree = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from([folder, inner, target, other]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        };
+        // Nothing is expanded: the filter has to reach a match the tree is not currently showing.
+        let rows = matching_rows_with_manual_order(
+            &tree,
+            &HashSet::new(),
+            TreeSortMode::NameAscending,
+            &[],
+            "target",
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.node.relative_path.0.as_str(), row.depth, row.expanded))
+                .collect::<Vec<_>>(),
+            vec![
+                ("folder", 0, true),
+                ("folder/inner", 1, true),
+                ("folder/inner/Target.md", 2, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_kept_only_by_its_own_name_shows_no_children() {
+        let mut folder = node(10, "notes", true, None);
+        folder.relative_path = VaultRelativePath("notes".into());
+        let mut child = node(11, "unrelated.md", false, None);
+        child.parent = Some(FileId(10));
+        child.relative_path = VaultRelativePath("notes/unrelated.md".into());
+
+        let tree = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from([folder, child]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        };
+        let rows = matching_rows_with_manual_order(
+            &tree,
+            &HashSet::new(),
+            TreeSortMode::NameAscending,
+            &[],
+            "notes",
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.node.name.as_str(), row.expanded))
+                .collect::<Vec<_>>(),
+            vec![("notes", false)]
+        );
+    }
+
+    #[test]
+    fn an_empty_filter_is_the_ordinary_projection() {
+        let mut folder = node(10, "folder", true, None);
+        folder.relative_path = VaultRelativePath("folder".into());
+        let mut child = node(11, "note.md", false, None);
+        child.parent = Some(FileId(10));
+        child.relative_path = VaultRelativePath("folder/note.md".into());
+
+        let tree = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from([folder, child]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        };
+        let plain = visible_rows_with_manual_order(
+            &tree,
+            &HashSet::new(),
+            TreeSortMode::NameAscending,
+            &[],
+        );
+        let filtered = matching_rows_with_manual_order(
+            &tree,
+            &HashSet::new(),
+            TreeSortMode::NameAscending,
+            &[],
+            "   ",
+        );
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|row| row.node.relative_path.0.clone())
+                .collect::<Vec<_>>(),
+            plain
+                .iter()
+                .map(|row| row.node.relative_path.0.clone())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            filtered.len(),
+            1,
+            "a collapsed child stays hidden when there is nothing to filter by"
         );
     }
 

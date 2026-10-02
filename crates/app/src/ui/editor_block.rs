@@ -287,13 +287,21 @@ pub fn prepare_with_document_language(
                             && source_range.end.0.saturating_sub(source_range.start.0)
                                 == value.len()
                         {
-                            Some(
+                            return Some(
                                 match_start - source_range.start.0
                                     ..match_end - source_range.start.0,
-                            )
-                        } else {
-                            Some(0..value.len())
+                            );
                         }
+                        // A collapsed run draws *one* visible token for a whole source range -- the
+                        // `• ` a list marker becomes, the `IMAGE · x` an embed becomes, the ` ` a
+                        // soft line break becomes -- so there is no per-byte rendering of it to map
+                        // a partial match onto. A match that covers the whole token *is* that token;
+                        // a match that only touches it has no visible counterpart and must answer
+                        // nothing. Answering the whole token for a touch is what outlined a Markdown
+                        // marker the writer never matched -- the `*` or `#` at the start of a line
+                        // lighting up while the text beside it stayed plain.
+                        (match_start == source_range.start.0 && match_end == source_range.end.0)
+                            .then_some(0..value.len())
                     })
                     .collect()
             })
@@ -955,6 +963,77 @@ mod tests {
         assert!(prepared.highlights.iter().any(|(range, style)| {
             range == &(6..11) && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
         }));
+    }
+
+    /// A collapsed run answers with its label only when the match covers the whole source token.
+    ///
+    /// A collapsed run draws *one* visible token for a whole source range -- the `• ` a list marker
+    /// becomes, the `IMAGE · x` an embed becomes, the ` ` a soft line break becomes -- so there is no
+    /// per-byte rendering of it to map a partial match onto. Answering the label for a match that
+    /// merely *touches* the token is what outlined a Markdown marker the writer never matched: the
+    /// `*` or `#` at the start of a line lighting up while the text beside it stayed plain.
+    #[test]
+    fn a_collapsed_run_answers_with_its_label_only_when_the_match_covers_it() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(8),
+            line_index: 0,
+            raw_reveal: false,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: Some(SourceOffset(2)),
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![
+                VisualRun::Replacement {
+                    source: SourceOffset(0)..SourceOffset(2),
+                    label: "• ".to_owned(),
+                },
+                VisualRun::Text {
+                    source: SourceOffset(2)..SourceOffset(8),
+                    text: "vaults".to_owned(),
+                    style: TextStyleId::Body,
+                },
+            ],
+        };
+        let with_matches = |matches: Vec<Range<SourceOffset>>| {
+            prepare(
+                &block,
+                &BlockDecorations {
+                    selection: None,
+                    caret: None,
+                    caret_visible: false,
+                    search_matches: Arc::from([]),
+                    active_search_match: None,
+                    find_matches: Arc::from(matches),
+                    misspellings: Arc::from([]),
+                    read_aloud_offset: None,
+                },
+            )
+        };
+        // The row's visible text is the label plus the text, so a match inside the text is mapped
+        // into the same space the renderer draws from -- and the label is four bytes, not two: the
+        // bullet is U+2022.
+        let inside = with_matches(vec![SourceOffset(2)..SourceOffset(7)]);
+        assert_eq!(inside.text, "• vaults");
+        assert_eq!(inside.find_match_ranges, vec![4..9]);
+        // Touching the marker contributes nothing.
+        assert!(
+            with_matches(vec![SourceOffset(0)..SourceOffset(1)])
+                .find_match_ranges
+                .is_empty()
+        );
+        assert!(
+            with_matches(vec![SourceOffset(1)..SourceOffset(2)])
+                .find_match_ranges
+                .is_empty()
+        );
+        // Covering the marker is the label, which is the one honest rectangle for it.
+        assert_eq!(
+            with_matches(vec![SourceOffset(0)..SourceOffset(2)]).find_match_ranges,
+            vec![0..4]
+        );
     }
 
     #[test]
