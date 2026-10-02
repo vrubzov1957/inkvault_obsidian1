@@ -144,6 +144,17 @@ impl AssetSource for Assets {
             "icons/tts-follow.svg" => Some(include_bytes!("../assets/icons/tts-follow.svg")),
             "icons/tts-record.svg" => Some(include_bytes!("../assets/icons/tts-record.svg")),
             "icons/focus-expand.svg" => Some(include_bytes!("../assets/icons/focus-expand.svg")),
+            "icons/find-widen.svg" => Some(include_bytes!("../assets/icons/find-widen.svg")),
+            "icons/find-narrow.svg" => Some(include_bytes!("../assets/icons/find-narrow.svg")),
+            "icons/find-replace-toggle.svg" => {
+                Some(include_bytes!("../assets/icons/find-replace-toggle.svg"))
+            }
+            "icons/find-replace-up.svg" => {
+                Some(include_bytes!("../assets/icons/find-replace-up.svg"))
+            }
+            "icons/find-replace-down.svg" => {
+                Some(include_bytes!("../assets/icons/find-replace-down.svg"))
+            }
             "icons/InkVault.png" => Some(include_bytes!("../assets/icons/InkVault.png")),
             "themes/inkvault-classic.json" => {
                 Some(include_bytes!("../assets/themes/inkvault-classic.json"))

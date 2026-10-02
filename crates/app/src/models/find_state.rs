@@ -1,5 +1,20 @@
 use inkvault_core::{DocumentId, Revision, SourceOffset};
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc, time::Instant};
+
+/// A transient message the find bar shows on its own event line.
+///
+/// The bar has a place for this: the strip under its rows. A regex that does not compile, or a
+/// stepper that ran into the end of the match set, is *about this search* — putting it in the
+/// window-wide notice dropped a toast over the note being searched and covered the text the match
+/// was in. The message borrows the counter's line for its lifetime and then the counter comes back
+/// on its own, so nothing has to be dismissed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindEvent {
+    pub message: String,
+    /// An error reads in the error colour; a notice about an edge reads as chrome.
+    pub is_error: bool,
+    pub expires_at: Instant,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FindOptions {
@@ -67,6 +82,48 @@ pub fn previous_char_boundary(text: &str, offset: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// How wide the find bar lays itself out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FindBarWidth {
+    /// A fixed, content-independent width. The bar must not resize itself as matches come and go:
+    /// its controls are hit targets, and a bar that widens when the query stops matching moves the
+    /// button the pointer is heading for.
+    #[default]
+    Standard,
+    /// The bar spans the editor between the left inset and the right inset the editor already
+    /// reserves, so a long query and a long replacement are readable at once. Bounded below by
+    /// `FIND_BAR_MIN_WIDTH` so a narrow window cannot collapse it onto its own controls.
+    Full,
+}
+
+impl FindBarWidth {
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Standard => Self::Full,
+            Self::Full => Self::Standard,
+        }
+    }
+}
+
+/// Which match the next find result should make active, expressed as a *source offset* rather than
+/// as an index.
+///
+/// A replacement rewrites the document, so the match set that arrives afterwards is a different
+/// list: the replaced match may be gone and every later match has moved by the length difference.
+/// An index chosen before the edit would name a different match after it. An offset survives the
+/// edit for the cases that matter -- text before the replaced match is untouched -- so the intent is
+/// recorded as an offset and resolved once the new set exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindRevealAnchor {
+    /// The first match at or after the offset. What `replace ↓` asks for, anchored on the caret the
+    /// insertion left behind.
+    FirstAtOrAfter(SourceOffset),
+    /// The last match strictly before the offset. What `replace ↑` asks for, because the caret sits
+    /// *after* the text that was just written and would otherwise resolve to the following match.
+    LastBefore(SourceOffset),
+}
+
 #[derive(Clone, Debug)]
 pub struct FindState {
     pub open: bool,
@@ -100,14 +157,52 @@ pub struct FindState {
     pub query_anchor: usize,
     /// Fixed end of the `replace_query` selection.
     pub replace_anchor: usize,
-    /// Set when the *query* changed, so the next result must move the viewport to a match.
+    /// Set when the *query* (or an option) changed, so the next result must re-anchor the active
+    /// match on the caret.
     ///
-    /// A find result is also re-applied when the *document* changes under an open bar. That
-    /// re-application must refresh the match set without scrolling: a writer typing in the note
-    /// while the bar is open was being yanked to the active hit on every keystroke. Navigation is
-    /// therefore requested explicitly by the paths that mean it -- a query edit, an option change
-    /// and a replacement -- and consumed once by `apply_find_result`.
-    pub navigate_on_result: bool,
+    /// Anchoring and revealing are separate questions and are asked separately, because a query edit
+    /// answers *yes* to the first and *no* to the second. A result is also re-applied when the
+    /// *document* changes under an open bar; that re-application refreshes the match set without
+    /// re-anchoring and without scrolling, or a writer typing in the note while the bar is open was
+    /// being yanked to the active hit on every keystroke.
+    ///
+    /// Anchoring without scrolling is what makes the bar non-intrusive: the matches light up as the
+    /// query is typed, and the viewport moves only when a navigation control asks it to. A bar that
+    /// scrolled on every keystroke moved the note out from under the caret that was editing it.
+    pub anchor_on_result: bool,
+    /// Set when the user asked to *see* a match -- the `Find` button, the up/down steppers, a
+    /// replacement. Consumed once by `apply_find_result`, which scrolls to the active match.
+    ///
+    /// Independent of [`Self::anchor_on_result`] because both can be pending for the same result:
+    /// typing a query and pressing `Find` before the worker answers must anchor *and* reveal.
+    pub reveal_on_result: bool,
+    /// How wide the bar is laid out.
+    pub width: FindBarWidth,
+    /// The last regex syntax error reported to the user, so an invalid pattern is announced once
+    /// rather than on every keystroke that keeps it invalid.
+    pub reported_error: Option<String>,
+    /// Whether the active match has been shown since the query last changed.
+    ///
+    /// A query edit picks an active match but does not move the viewport, so the counter can name a
+    /// match the writer has not seen. The first stepper press reveals *that* match rather than
+    /// stepping past it, which keeps the counter and the stepper telling the same story.
+    pub revealed: bool,
+    /// Where the next result should put the active match, when the request was made before the
+    /// result existed. Consumed once, by `apply_find_result`.
+    pub pending_reveal: Option<FindRevealAnchor>,
+    /// The message the bar's event strip is currently showing instead of the counter.
+    ///
+    /// Cleared by the frame pump once it expires; see [`FindEvent`].
+    pub event: Option<FindEvent>,
+    /// How far the strip has cross-faded from the counter to [`Self::event`].
+    ///
+    /// `0.0` is the counter alone and `1.0` the message alone; the two are painted as stacked layers
+    /// with alphas that sum to one. Driven by the frame pump rather than derived in the render, so
+    /// the fade is a function of elapsed time and not of how often the view happens to repaint.
+    ///
+    /// The event is kept until this has reached `0.0`, so an expiring message fades out instead of
+    /// being cut.
+    pub event_fade: f32,
 }
 
 impl Default for FindState {
@@ -133,7 +228,14 @@ impl Default for FindState {
             replace_caret: 0,
             query_anchor: 0,
             replace_anchor: 0,
-            navigate_on_result: false,
+            anchor_on_result: false,
+            reveal_on_result: false,
+            width: FindBarWidth::default(),
+            reported_error: None,
+            revealed: false,
+            pending_reveal: None,
+            event: None,
+            event_fade: 0.0,
         }
     }
 }
@@ -495,10 +597,24 @@ mod tests {
     }
 
     #[test]
-    fn navigation_is_requested_explicitly_and_not_by_a_document_revision() {
+    fn anchoring_and_revealing_are_asked_for_separately() {
         let mut state = FindState::default();
-        assert!(!state.navigate_on_result);
-        state.navigate_on_result = true;
-        assert!(state.navigate_on_result);
+        assert!(!state.anchor_on_result);
+        assert!(!state.reveal_on_result);
+        // A query edit anchors without revealing: the matches light up, the viewport stays put.
+        state.anchor_on_result = true;
+        assert!(state.anchor_on_result);
+        assert!(!state.reveal_on_result);
+        // A navigation control reveals; the two flags are independent, so both can be pending.
+        state.reveal_on_result = true;
+        assert!(state.anchor_on_result);
+        assert!(state.reveal_on_result);
+    }
+
+    #[test]
+    fn the_bar_starts_at_its_standard_width_and_toggles_between_two() {
+        assert_eq!(FindState::default().width, FindBarWidth::Standard);
+        assert_eq!(FindBarWidth::Standard.toggled(), FindBarWidth::Full);
+        assert_eq!(FindBarWidth::Full.toggled(), FindBarWidth::Standard);
     }
 }

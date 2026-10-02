@@ -5,7 +5,7 @@ use crate::{
     app_events::AppEvent,
     bootstrap::{self, WorkspaceInit},
     commands::*,
-    find_in_file::{FindRequest, FindResult, FindWorker},
+    find_in_file::{FindRequest, FindResult, FindWorker, replacement_edits},
     font_catalog::{FontCatalogWorker, with_recommended_fonts},
     git::{GitRepoState, GitRequest, GitResult, GitWorker},
     inline_image::{
@@ -14,10 +14,11 @@ use crate::{
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
-        ActiveGitFileStatus, AppModel, EditorViewState, FindField, FindOptions, FindState,
-        GitUiState, HistoricalPreview, PendingGitCommit, PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR,
-        SearchMode, SearchResultRow, SearchResultRowKind, SearchState, TabId, VaultModel,
-        WorkspaceBlockTarget, spotlight_results_surface_height,
+        ActiveGitFileStatus, AppModel, EditorViewState, FindBarWidth, FindField, FindOptions,
+        FindRevealAnchor, FindState, GitUiState, HistoricalPreview, PendingGitCommit,
+        PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode, SearchResultRow,
+        SearchResultRowKind, SearchState, TabId, VaultModel, WorkspaceBlockTarget,
+        spotlight_results_surface_height,
     },
     platform::paths::{
         move_prompt_options, plugin_prompt_options, theme_prompt_options, vault_prompt_options,
@@ -66,10 +67,11 @@ use crate::{
             single_line_snippet, snippet_highlights,
         },
         shell::{
-            ACCENT, BG_CODE, BG_EDITOR, BG_HOVER, BG_RAIL, BG_ROOT, BG_SELECTED, BG_SIDEBAR,
-            BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER, CODE, EDITOR_SELECTION_BG,
-            ERROR, ICON, ICON_MUTED, LINK, READ_ALOUD_LINE_BG, SCROLLBAR_THUMB, SEARCH_MATCH_BG,
-            SUCCESS, TEXT, TEXT_CHROME, TEXT_MUTED, UI_FONT_FAMILY, WARNING,
+            ACCENT, ACTIVE_SEARCH_MATCH_BG, BG_CODE, BG_EDITOR, BG_HOVER, BG_RAIL, BG_ROOT,
+            BG_SELECTED, BG_SIDEBAR, BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER,
+            CODE, EDITOR_SELECTION_BG, ERROR, ICON, ICON_MUTED, LINK, READ_ALOUD_LINE_BG,
+            SCROLLBAR_THUMB, SEARCH_MATCH_BG, SEARCH_MATCH_OUTLINE, SUCCESS, TEXT, TEXT_CHROME,
+            TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
         sidebar::{RAIL_WIDTH, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
@@ -78,13 +80,14 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, DefiniteLength,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
-    HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent,
-    ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign, TextLayout,
-    TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill, font,
-    img, list, prelude::*, px, relative, rems, size,
+    AnyWindowHandle, App, AppContext, BorderStyle, Bounds, ClipboardItem, Context, Corners,
+    CursorStyle, DefiniteLength, Edges, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
+    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, Rgba, ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement,
+    StyledText, TextAlign, TextLayout, TextRun, Timer, UTF16Selection, WeakEntity, Window,
+    WindowControlArea, canvas, div, fill, font, img, list, outline, prelude::*, px, relative, rems,
+    size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -249,6 +252,149 @@ const EDITOR_FONT_SIZE_MAX: f32 = 28.0;
 /// Base point size of the find bar's one-line fields. Shared by the renderer and the pointer hit
 /// test so a click resolves to the glyph the user actually sees.
 const FIND_FIELD_FONT_BASE: f32 = 11.5;
+
+/// The find bar's width when it is not spanning the editor.
+///
+/// Fixed rather than content-sized on purpose. The bar is a set of hit targets; a bar that widened
+/// when the query stopped matching would move the button the pointer was travelling towards. It is
+/// also what lets the query row and the replace row share one column template, so `replace ↓` can
+/// sit under `↓`.
+const FIND_BAR_STANDARD_WIDTH: f32 = 560.0;
+/// The narrowest the bar may become. In full width it spans the editor, and on a narrow window the
+/// span would otherwise shrink below the width of its own controls; the bar stops here and overflows
+/// the editor instead, which is the honest failure -- a control that is off-screen is still
+/// reachable by keyboard, a control squeezed to zero is not.
+const FIND_BAR_MIN_WIDTH: f32 = 430.0;
+/// How far the full-width bar is inset from the editor's left edge.
+const FIND_BAR_EDGE_INSET: f32 = 12.0;
+/// The narrow vertical strip on the bar's left edge that switches its width.
+///
+/// Full height and narrow: the hit target is the whole block, but the affordance is a gutter, so the
+/// strip takes as little of the row as a 12 px chevron needs. A square button here competed with the
+/// mode toggles for the same edge of the bar. The chevron is centred in the strip rather than pinned
+/// to the top: a control whose hit target is the whole block reads as misaligned when its glyph sits
+/// at one end of it.
+const FIND_BAR_WIDEN_STRIP_WIDTH: f32 = 14.0;
+/// The row that carries the match counter and the find-local event messages.
+///
+/// Smaller than a control row on purpose: it is a readout, not a hit target, so it takes the text's
+/// own line box and no more. Every pixel it keeps is a pixel of note the bar covers.
+const FIND_BAR_STRIP_HEIGHT: f32 = 12.0;
+/// Size of a square control in the bar's trailing action cluster.
+///
+/// Larger than an option toggle: the steppers and the close button are what the pointer travels to
+/// while searching, and the mode toggles are set once and then left alone.
+const FIND_BAR_CONTROL_SIZE: f32 = 28.0;
+/// Size of an option toggle (`Aa` / `W` / `.*`).
+const FIND_BAR_OPTION_SIZE: f32 = 20.0;
+/// The width of the option column.
+///
+/// Fixed rather than content-sized, because the two rows do not carry the same buttons: with the
+/// replace row open, row 1 holds `Aa` and `.*` while row 2 holds `W`. A content-sized column would
+/// make the replace field start a few pixels left of the query field, and `replace ↓` would no
+/// longer sit under `↓`.
+const FIND_BAR_OPTIONS_WIDTH: f32 = FIND_BAR_OPTION_SIZE * 3.0 + FIND_BAR_OPTION_GAP * 2.0;
+/// The bar's gap, used both between and inside its rows.
+const FIND_BAR_GAP: f32 = 4.0;
+/// The tighter gap *inside* the option group, so `Aa W .*` reads as one cluster sitting left of the
+/// field rather than as three unrelated controls.
+const FIND_BAR_OPTION_GAP: f32 = 2.0;
+/// The width shared by the two text actions (`Find`, `Replace`).
+///
+/// One width for both is what lets the steppers after them occupy the same columns on both rows;
+/// two content-sized buttons would put `Replace ↓` a few pixels off `↓`.
+const FIND_BAR_ACTION_WIDTH: f32 = 56.0;
+/// Which entry of [`FIND_BAR_COLUMNS`] is the flexible text field.
+const FIND_BAR_FIELD_COLUMN: usize = 1;
+/// The find bar's column template, shared by the query row and the replace row.
+///
+/// The two rows have one child per *column*, one equal gap between neighbours, and exactly one
+/// flexible child (the field), so the field resolves to the same width on both -- which is what puts
+/// `replace ↓` directly under `↓` and makes the two fields identical. The entry at
+/// [`FIND_BAR_FIELD_COLUMN`] is `0.0` because it takes the remaining width; every other entry is a
+/// fixed logical-pixel width.
+///
+/// The rows differ in *how* they spend the trailing columns, and that is deliberate: the query row
+/// has five controls after `Find` (two steppers, the replace-mode toggle, the close button and the
+/// field's own action) while the replace row has two steppers and `All`. `All` therefore spans the
+/// last two columns -- see [`FIND_BAR_ALL_WIDTH`] -- which is both what the report asked for
+/// (`All` sits under the mode toggle and the close button) and what keeps the two field widths equal
+/// without depending on the value of [`FIND_BAR_GAP`].
+const FIND_BAR_COLUMNS: [f32; 7] = [
+    FIND_BAR_OPTIONS_WIDTH, // `Aa W .*`        | `W`
+    0.0,                    // query field      | replace field
+    FIND_BAR_ACTION_WIDTH,  // `Find`           | `Replace`
+    FIND_BAR_CONTROL_SIZE,  // `↓`              | `replace ↓`
+    FIND_BAR_CONTROL_SIZE,  // `↑`              | `replace ↑`
+    FIND_BAR_CONTROL_SIZE,  // replace-mode `⇄` | first half of `All`
+    FIND_BAR_CONTROL_SIZE,  // `×`              | second half of `All`
+];
+
+/// The width of `All`, which spans the query row's last two columns including the gap between them.
+///
+/// Deriving it from the template rather than writing `2 * control + gap` keeps the alignment true if
+/// either constant moves: the replace row loses one child *and* one gap relative to the query row, so
+/// its trailing run has to be one gap wider for the fields to match.
+const FIND_BAR_ALL_WIDTH: f32 = FIND_BAR_COLUMNS[5] + FIND_BAR_GAP + FIND_BAR_COLUMNS[6];
+
+/// The template's one flexible column has to be the field's.
+///
+/// The render gives the field `flex_1` and every other child `flex_none`, so a non-zero width here
+/// would turn the field into a fixed column and push the trailing controls out of the bar -- silently,
+/// because nothing else reads this entry. Checked at compile time so the two cannot drift.
+const _: () = assert!(FIND_BAR_COLUMNS[FIND_BAR_FIELD_COLUMN] == 0.0);
+
+/// How long a find-local event message replaces the counter before the counter comes back.
+const FIND_EVENT_TTL: Duration = Duration::from_secs(3);
+
+/// How long the cross-fade between the counter and an event message takes.
+///
+/// The two texts are stacked and their alphas sum to one, so the line never blinks: at a hard swap
+/// the strip goes from one message to another between two frames, and a readout that changes under
+/// the eye with no transition is the thing that reads as a glitch.
+const FIND_EVENT_FADE: Duration = Duration::from_millis(160);
+
+/// The strip's text alphas.
+///
+/// All three are deliberately paler than the bar's controls. The strip is a readout, not a hit
+/// target, and at full strength `3/20` competed with the query it was reporting on. `EMPTY` is the
+/// faintest because `0/0` is the one reading that says nothing happened.
+const FIND_STRIP_COUNTER_ALPHA: f32 = 0.65;
+const FIND_STRIP_EMPTY_ALPHA: f32 = 0.35;
+const FIND_STRIP_EVENT_ALPHA: f32 = 0.85;
+
+/// The characters a regex reads as syntax rather than as text to search for.
+///
+/// The query field draws them a shade lighter than the rest of the query, so a pattern reads as a
+/// pattern. `\` is not in the list because it is handled first and by itself: see
+/// [`find_regex_shaded_ranges`].
+const FIND_REGEX_METACHARACTERS: &[char] = &[
+    '^', '$', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|',
+];
+
+/// Shown when a stepper runs into the end of the match set.
+///
+/// It names no other control: the steppers are the only controls that step, so there is nothing to
+/// point the writer at. A message that offered "press Find to wrap" would be describing a control
+/// that no longer wraps.
+const FIND_END_OF_MATCHES_NOTICE: &str = "No more matches below";
+const FIND_START_OF_MATCHES_NOTICE: &str = "No more matches above";
+/// The same edge, appended to a replacement that did happen. Lower case, because it is the second
+/// half of a sentence rather than a sentence of its own.
+const FIND_NO_MORE_BELOW: &str = "no more matches below";
+const FIND_NO_MORE_ABOVE: &str = "no more matches above";
+
+/// The stroke around a find-bar match in the editor.
+///
+/// 1 px, not 2: the outline sits *on* the text, so every pixel of stroke is a pixel of glyph it
+/// covers. Sublime's find highlight is a hairline box for the same reason.
+const FIND_MATCH_OUTLINE_WIDTH: f32 = 1.0;
+/// The corner radius of a match outline.
+///
+/// Barely rounded on purpose. The outline tracks a run of glyphs, so a large radius would cut the
+/// corners off the first and last character; this is enough to stop the box reading as a table cell
+/// without clipping anything.
+const FIND_MATCH_CORNER_RADIUS: f32 = 1.5;
 
 /// Characters of a tooltip preview that are assumed to fit on one wrapped line.
 ///
@@ -4234,6 +4380,71 @@ fn wrapped_row_index(boundaries: impl Iterator<Item = usize>, byte: usize) -> us
     boundaries.filter(|&boundary| boundary <= byte).count()
 }
 
+/// The byte offset at which the source line containing `offset` begins.
+///
+/// The layout's glyph indices — and therefore the wrap boundaries derived from them — are relative
+/// to a **single source line**, because `TextSystem::shape_text` splits on `\n` and shapes each line
+/// from its own text. Anything comparing a document range against a boundary has to rebase it on the
+/// line start first.
+///
+/// The offset is clamped into `text` and then walked back to a `char` boundary. The walk is
+/// defensive rather than expected — offsets here come from the regex engine, which only ever reports
+/// `char` boundaries — but this runs inside a paint closure, where a panic is a dead window.
+fn line_start_for_offset(text: &str, offset: usize) -> usize {
+    let mut end = offset.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].rfind('\n').map_or(0, |index| index + 1)
+}
+
+/// Split a byte range into one `(row, start, end)` triple per **visual row** it spans.
+///
+/// A match that soft-wraps is not one rectangle. The row it starts on ends at the wrap point and the
+/// row below starts again at the layout's left edge, so a single box drawn from the range's first and
+/// last x would cover the empty space to the right of both rows -- the outline would be a box around
+/// nothing.
+///
+/// The rows are found by counting wrap boundaries, which is the only place they exist, and with the
+/// same "a boundary byte opens the row *below*" convention [`wrapped_row_index`] documents. That is
+/// why the last row comes from `end - 1` and not from `end`: a range that stops exactly on a
+/// boundary ends on the row *above* it, and asking about `end` would open a row the range never
+/// reaches.
+///
+/// `boundaries` must be ascending and every entry must be a valid byte index into the line. `len` is
+/// the line's length in bytes.
+fn match_row_segments(
+    boundaries: &[usize],
+    len: usize,
+    range: Range<usize>,
+) -> Vec<(usize, usize, usize)> {
+    let start = range.start.min(len);
+    let end = range.end.min(len);
+    if start >= end {
+        return Vec::new();
+    }
+    let first_row = wrapped_row_index(boundaries.iter().copied(), start);
+    let last_row = wrapped_row_index(boundaries.iter().copied(), end - 1);
+    let mut segments = Vec::with_capacity(last_row + 1 - first_row);
+    for row in first_row..=last_row {
+        let row_start = if row == 0 {
+            0
+        } else {
+            // `get`, not `[row - 1]`: the count above is of boundaries *at or before* a byte, and a
+            // duplicate boundary would make the count outrun the index. An unresolvable row start
+            // degrades to the line start rather than panicking inside a paint.
+            boundaries.get(row - 1).copied().unwrap_or(0)
+        };
+        let row_end = boundaries.get(row).copied().unwrap_or(len);
+        let segment_start = start.max(row_start);
+        let segment_end = end.min(row_end);
+        if segment_start < segment_end {
+            segments.push((row, segment_start, segment_end));
+        }
+    }
+    segments
+}
+
 #[derive(Clone)]
 enum EditorTextLayout {
     Rich(TextLayout),
@@ -4370,6 +4581,94 @@ impl EditorTextLayout {
         let width = (line.x_for_index(end_byte) - line.x_for_index(start_byte)).max(px(0.0));
         let top = self.caret_position_for_index(index)?.y;
         Some((top, width))
+    }
+
+    /// The rectangles a byte range covers, one per visual row it spans, in window coordinates.
+    ///
+    /// This is what the find bar's match outline is drawn from. `HighlightStyle` has no border, so an
+    /// outline has to be a quad painted over the text, and a quad needs a rectangle -- which for a
+    /// soft-wrapped match means one rectangle per row, resolved from the shaped layout because the
+    /// wrap points exist nowhere else.
+    ///
+    /// Three coordinate facts this has to get right, each of which was a wrong rectangle on its own:
+    ///
+    /// * **`range` is an offset into `text`, and the wrap boundaries are offsets into one line.**
+    ///   `line_layout_for_index` hands back a single source line whose glyph indices start at zero,
+    ///   so the range has to be rebased on that line's start before it can be compared with a
+    ///   boundary. Without that, a match on any line but the first was compared against the wrong
+    ///   bytes.
+    /// * **Every row starts at the layout's left edge.** `WrappedLine::paint` resets the glyph origin
+    ///   to `origin.x` at each boundary, so a continuation row is *not* painted at the unwrapped x of
+    ///   its first byte. The width is the difference of the two glyph x values and the x is
+    ///   `bounds.left()`; using the absolute x put a continuation row's outline out past the empty
+    ///   space at the wrap point, over text that is not there. This is the same reason
+    ///   [`Self::spoken_row_extent`] returns a width rather than a right edge.
+    /// * **The top is the row's own y, not the block's plus a row count.** A block is several source
+    ///   lines and any of them may wrap, so `bounds.top() + line_height * row` is the row's top only
+    ///   for the block's *first* line. `caret_position_for_index` answers the real position, and it
+    ///   resolves a byte sitting exactly on a wrap boundary to the row below -- which is the row that
+    ///   boundary opens.
+    ///
+    /// A match that spans a `\n` is outlined on its first line only, because the layout hands out one
+    /// line at a time. No pattern the bar can build produces one -- `.` stops at a line ending and
+    /// the query field is a single line, so a query cannot contain a newline -- so this is a limit
+    /// rather than a defect.
+    fn range_row_rects(&self, range: Range<usize>, text: &str) -> Vec<Bounds<Pixels>> {
+        let len = self.len();
+        let bounds = self.bounds();
+        let line_height = self.line_height();
+        let wrapped = match self {
+            Self::Rich(layout) => layout.line_layout_for_index(range.start.min(len)),
+            Self::Shaped(shaped) => {
+                // A shaped line is one visual row by construction, so the range is one rectangle.
+                let start = range.start.min(len);
+                let end = range.end.min(len);
+                if start >= end {
+                    return Vec::new();
+                }
+                let x0 = bounds.left() + shaped.line.x_for_index(start);
+                let x1 = bounds.left() + shaped.line.x_for_index(end);
+                return vec![Bounds::new(
+                    Point::new(x0, bounds.top()),
+                    size((x1 - x0).max(px(0.0)), line_height),
+                )];
+            }
+        };
+        let Some(wrapped) = wrapped else {
+            return Vec::new();
+        };
+        let line = &wrapped.unwrapped_layout;
+        // Rebase the range on the line the layout just handed back.
+        let line_start = line_start_for_offset(text, range.start);
+        let local = range.start.saturating_sub(line_start)..range.end.saturating_sub(line_start);
+        // Only boundaries that resolve to a byte index count as rows. `spoken_row_extent` skips the
+        // unresolvable ones too, so the two agree on where the rows are.
+        let boundaries = wrapped
+            .wrap_boundaries()
+            .iter()
+            .filter_map(|boundary| {
+                line.runs
+                    .get(boundary.run_ix)
+                    .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+                    .map(|glyph| glyph.index)
+            })
+            .collect::<Vec<_>>();
+        match_row_segments(&boundaries, line.len, local)
+            .into_iter()
+            .map(|(row, start, end)| {
+                let x0 = line.x_for_index(start);
+                let x1 = line.x_for_index(end);
+                let top = self
+                    .caret_position_for_index(line_start + start)
+                    .map_or(bounds.top() + line_height * row as f32, |position| {
+                        position.y
+                    });
+                Bounds::new(
+                    Point::new(bounds.left(), top),
+                    size((x1 - x0).max(px(0.0)), line_height),
+                )
+            })
+            .collect()
     }
 
     fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
@@ -5959,6 +6258,31 @@ impl WorkspaceWindow {
             self.app.notice = None;
             changed = true;
         }
+        // The bar's event line cross-fades rather than swapping. Both directions are driven from
+        // here and not from the render, so the fade is a function of elapsed time: a render-driven
+        // one would run at whatever rate the view happened to repaint at, which is exactly when the
+        // strip is *not* moving.
+        let event_live = self
+            .find
+            .event
+            .as_ref()
+            .is_some_and(|event| event.expires_at > Instant::now());
+        let fade_target = if event_live { 1.0 } else { 0.0 };
+        if (self.find.event_fade - fade_target).abs() > f32::EPSILON {
+            let step = (EVENT_PUMP.as_secs_f32() / FIND_EVENT_FADE.as_secs_f32()).clamp(0.05, 1.0);
+            self.find.event_fade = if fade_target > self.find.event_fade {
+                (self.find.event_fade + step).min(fade_target)
+            } else {
+                (self.find.event_fade - step).max(fade_target)
+            };
+            changed = true;
+        }
+        // The message outlives its own expiry by one fade, so the strip fades back to the counter
+        // instead of cutting to it.
+        if self.find.event.is_some() && !event_live && self.find.event_fade <= 0.0 {
+            self.find.event = None;
+            changed = true;
+        }
         changed
     }
 
@@ -5971,6 +6295,22 @@ impl WorkspaceWindow {
         self.app.notice = Some(crate::models::app_model::TransientNotice {
             message: message.into(),
             expires_at: Instant::now() + Duration::from_millis(2200),
+        });
+    }
+
+    /// Put a message on the find bar's own event line for [`FIND_EVENT_TTL`].
+    ///
+    /// Find-local messages deliberately do not go through [`Self::show_notice`]: that one is
+    /// window-wide and pops a toast over the note, which for a search message covers the text the
+    /// match is in. The bar has a line for exactly this, and it reverts to the counter on its own.
+    fn show_find_event(&mut self, message: impl Into<String>, is_error: bool) {
+        // `event_fade` is deliberately left alone. A second message arriving while the line is
+        // already showing one replaces the text in place; resetting the fade would flash the counter
+        // back between the two messages, which is the flicker the cross-fade exists to remove.
+        self.find.event = Some(crate::models::FindEvent {
+            message: message.into(),
+            is_error,
+            expires_at: Instant::now() + FIND_EVENT_TTL,
         });
     }
 
@@ -13299,13 +13639,17 @@ impl WorkspaceWindow {
 
     /// A query edit invalidates the match set. A replacement edit does not: the replacement text
     /// never takes part in matching, so retyping it must not restart the search.
+    ///
+    /// The edit *anchors* the active match on the caret and does **not** reveal it. Anchoring is
+    /// what makes the counter and the highlight name the match the writer is standing next to;
+    /// revealing is a separate, explicit act, so typing a query never moves the note out from under
+    /// the caret that is editing it.
     fn find_query_mutated(&mut self) {
         self.find.active_index = 0;
         self.find.last_request = None;
         self.find.error = None;
-        // A query edit is a navigation request: the first match at or after the caret is what the
-        // writer is asking for. A *document* revision re-dispatch is not, and must not scroll.
-        self.find.navigate_on_result = true;
+        self.find.anchor_on_result = true;
+        self.find.revealed = false;
     }
 
     fn handle_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -13324,8 +13668,7 @@ impl WorkspaceWindow {
                 if self.find.field == FindField::Replace && self.find.replace_visible {
                     self.replace_active_find_match(cx);
                 } else {
-                    self.navigate_find_match(!modifiers.shift);
-                    cx.notify();
+                    self.navigate_find_match(!modifiers.shift, cx);
                 }
                 return;
             }
@@ -13368,89 +13711,215 @@ impl WorkspaceWindow {
 
     /// Replace the active match with the replacement text, as one undoable step.
     ///
-    /// The replacement is inserted literally, never as a regex expansion: `$1` in the replacement
-    /// field is text a writer typed, not a capture reference, and this bar has no capture UI to
-    /// explain the difference. The caret lands after the insertion, so the re-dispatched match set
-    /// selects the first match at or after it -- which is exactly "replace and find next".
+    /// The template is expanded per match in regex mode -- `$1`, `${name}`, `$$` -- and inserted
+    /// literally otherwise.
+    ///
+    /// It deliberately neither re-anchors nor reveals. The writer is looking at the match they are
+    /// replacing; scrolling to it would be moving the note under the text they just changed, and
+    /// re-anchoring would make the *next* match active, so a second press would replace a match they
+    /// never saw. Stepping is the arrow controls' job. What the strip reports instead is the one
+    /// thing the writer cannot see for themselves: the matched text is gone, so "5 characters became
+    /// 3" is the only remaining evidence of what was there.
     fn replace_active_find_match(&mut self, cx: &mut Context<Self>) {
         let Some(range) = self.find.ranges.get(self.find.active_index).cloned() else {
-            self.show_notice("Nothing to replace");
+            self.show_find_event("Nothing to replace", false);
             cx.notify();
             return;
         };
-        let replacement = self.find.replace_query.clone();
-        self.apply_find_replacement(&[SourceTextEdit { range, replacement }], cx);
+        self.find.pending_reveal = None;
+        self.find.anchor_on_result = false;
+        self.find.reveal_on_result = false;
+        if let Some(summary) = self.apply_find_replacement(&[range], cx) {
+            self.show_find_event(summary, false);
+            cx.notify();
+        }
+    }
+
+    /// Replace the active match and step to the neighbouring one.
+    ///
+    /// The stepper does not wrap, so at either edge the replacement still happens and the bar says
+    /// the stepper cannot go further instead of jumping to the other end of the note. That is why
+    /// the edge case clears both result intents: re-anchoring on the caret the insertion left behind
+    /// would resolve to "no match at or after" and fall back to the first match, which is the wrap
+    /// this path exists to avoid.
+    fn replace_active_find_match_and_navigate(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(range) = self.find.ranges.get(self.find.active_index).cloned() else {
+            self.show_find_event("Nothing to replace", false);
+            cx.notify();
+            return;
+        };
+        let len = self.find.ranges.len();
+        let at_edge = if forward {
+            self.find.active_index + 1 >= len
+        } else {
+            self.find.active_index == 0
+        };
+        self.find.pending_reveal = None;
+        self.find.anchor_on_result = false;
+        self.find.reveal_on_result = false;
+        if at_edge {
+            if let Some(summary) = self.apply_find_replacement(&[range], cx) {
+                self.show_find_event(
+                    format!(
+                        "{summary} · {}",
+                        if forward {
+                            FIND_NO_MORE_BELOW
+                        } else {
+                            FIND_NO_MORE_ABOVE
+                        }
+                    ),
+                    false,
+                );
+                cx.notify();
+            }
+            return;
+        }
+        // The anchor is an offset, not an index: the edit moved every later match, so an index
+        // chosen before it would name a different match afterwards.
+        self.find.pending_reveal = Some(if forward {
+            self.caret_offset_after_edit()
+                .map(FindRevealAnchor::FirstAtOrAfter)
+                .unwrap_or(FindRevealAnchor::FirstAtOrAfter(range.end))
+        } else {
+            FindRevealAnchor::LastBefore(range.start)
+        });
+        self.find.reveal_on_result = true;
+        if let Some(summary) = self.apply_find_replacement(&[range], cx) {
+            self.show_find_event(summary, false);
+            cx.notify();
+        }
+    }
+
+    /// The active document's caret offset, for anchoring a reveal on the text an edit just wrote.
+    fn caret_offset_after_edit(&self) -> Option<SourceOffset> {
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
+        Some(document.editor.cursor_offset())
     }
 
     /// Replace every match in the current match set, as one undoable step.
     fn replace_all_find_matches(&mut self, cx: &mut Context<Self>) {
-        let replacement = self.find.replace_query.clone();
-        let edits = self
-            .find
-            .ranges
-            .iter()
-            .cloned()
-            .map(|range| SourceTextEdit {
-                range,
-                replacement: replacement.clone(),
-            })
-            .collect::<Vec<_>>();
-        if edits.is_empty() {
-            self.show_notice("Nothing to replace");
+        let ranges = self.find.ranges.iter().cloned().collect::<Vec<_>>();
+        if ranges.is_empty() {
+            self.show_find_event("Nothing to replace", false);
             cx.notify();
             return;
         }
-        self.apply_find_replacement(&edits, cx);
+        // Every match is replaced at once, so there is no "next" to reveal; leaving the intents
+        // clear lets the re-dispatched result refresh the counter in place.
+        self.find.pending_reveal = None;
+        self.find.anchor_on_result = false;
+        self.find.reveal_on_result = false;
+        if let Some(summary) = self.apply_find_replacement(&ranges, cx) {
+            self.show_find_event(summary, false);
+            cx.notify();
+        }
     }
 
-    /// Apply a find/replace batch as one transaction on the active document.
+    /// The edits that applying the replacement template to `ranges` would produce.
     ///
-    /// The match set is validated against the live revision first. `find.ranges` are byte offsets
-    /// into one revision of one document, so applying them to a different revision -- or a
-    /// different document -- would edit text the ranges no longer describe. One transaction rather
-    /// than one edit per match means a single Undo restores every replacement.
-    fn apply_find_replacement(&mut self, edits: &[SourceTextEdit], cx: &mut Context<Self>) {
-        let Some(document_id) = self.vault.active_document else {
-            return;
+    /// The template is read together with the *result* query and options -- the ones the ranges were
+    /// computed from -- so a `$1` names the capture that produced the highlighted text rather than a
+    /// capture of whatever the query has since been edited into.
+    fn find_replacement_edits(
+        &self,
+        ranges: &[Range<SourceOffset>],
+    ) -> Result<Vec<SourceTextEdit>, String> {
+        let Some(document_id) = self.find.document else {
+            return Err("no find target".to_owned());
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
-            return;
+            return Err("find target document is no longer loaded".to_owned());
         };
-        let revision = document.editor.revision();
+        let source = document.editor.source();
+        replacement_edits(
+            &source,
+            &self.find.result_query,
+            self.find.result_options,
+            &self.find.replace_query,
+            ranges,
+        )
+    }
+
+    /// Apply the replacement template to `ranges` as one transaction on the active document,
+    /// returning the strip's summary of what was written, or `None` if nothing was.
+    ///
+    /// The match set is validated against the live revision first. `find.ranges` are byte offsets
+    /// into one revision of one document, so applying them to a different revision -- or a different
+    /// document -- would edit text the ranges no longer describe. One transaction rather than one
+    /// edit per match means a single Undo restores every replacement.
+    ///
+    /// The reveal intent is *not* set here: "replace", "replace and find next" and "replace and find
+    /// previous" want three different things, and a shared default would silently give two of them
+    /// the third's behaviour. Nor is the summary shown here: the three callers word it differently
+    /// -- two of them append which edge the stepper ran into -- so this returns it instead.
+    ///
+    /// Every message this raises is find-local and goes on the bar's own strip, never to the
+    /// window-wide notice: a toast over the note being searched is the wrong surface for a statement
+    /// about the search, and a failed replacement is a statement about the search.
+    fn apply_find_replacement(
+        &mut self,
+        ranges: &[Range<SourceOffset>],
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let document_id = self.vault.active_document?;
+        let revision = self
+            .vault
+            .documents
+            .get(&document_id)
+            .map(|document| document.editor.revision())?;
         if self.find.document != Some(document_id) || self.find.revision != Some(revision) {
-            self.show_notice("Find results are stale; nothing replaced");
+            self.show_find_event("Find results are stale; nothing replaced", true);
             cx.notify();
-            return;
+            return None;
         }
+        let edits = match self.find_replacement_edits(ranges) {
+            Ok(edits) => edits,
+            Err(error) => {
+                self.show_find_event(format!("Replace failed: {error}"), true);
+                cx.notify();
+                return None;
+            }
+        };
+        // The summary is built from the *pre-edit* source: the matched text is what the writer is
+        // about to lose, and it cannot be read back afterwards.
+        let summary = self
+            .find
+            .document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+            .map(|document| replacement_summary(&document.editor.source(), &edits));
         let applied = self.vault.documents.get_mut(&document_id).map(|document| {
             let result = document
                 .editor
-                .apply_batch_as_transaction(revision, edits)
+                .apply_batch_as_transaction(revision, &edits)
                 .map_err(|error| error.to_string());
             if matches!(result, Ok(Some(_))) {
                 document.mark_edited();
             }
             result
         });
-        let count = edits.len();
         match applied {
             Some(Ok(Some(outcome))) => {
                 self.platform_edit_applied(document_id, &outcome, cx);
-                // "Replace and find next": the caret now sits after the insertion, and the
-                // re-dispatched match set has to re-anchor on it and reveal it. That is a
-                // navigation request even though the query did not change.
-                self.find.navigate_on_result = true;
-                self.show_notice(if count == 1 {
-                    "Replaced 1 match · one Undo step".to_owned()
-                } else {
-                    format!("Replaced {count} matches · one Undo step")
-                });
+                cx.notify();
+                summary
             }
-            Some(Ok(None)) => self.show_notice("Nothing to replace"),
-            Some(Err(error)) => self.show_notice(format!("Replace failed: {error}")),
-            None => self.show_notice("Find target document is no longer loaded"),
+            Some(Ok(None)) => {
+                self.show_find_event("Nothing to replace", false);
+                cx.notify();
+                None
+            }
+            Some(Err(error)) => {
+                self.show_find_event(format!("Replace failed: {error}"), true);
+                cx.notify();
+                None
+            }
+            None => {
+                self.show_find_event("Find target document is no longer loaded", true);
+                cx.notify();
+                None
+            }
         }
-        cx.notify();
     }
 
     /// Whether a keystroke or a paste in this bar belongs to the find fields rather than the note.
@@ -13549,7 +14018,10 @@ impl WorkspaceWindow {
         self.find.active_index = 0;
         self.find.last_request = None;
         self.find.error = None;
-        self.find.navigate_on_result = true;
+        // An option change rebuilds the match set the same way a query edit does, so it anchors the
+        // active match and leaves the viewport alone for the same reason.
+        self.find.anchor_on_result = true;
+        self.find.revealed = false;
         cx.notify();
     }
 
@@ -13611,28 +14083,69 @@ impl WorkspaceWindow {
         self.find.result_options = result.options;
         self.find.error = result.error;
         self.find.ranges = result.ranges;
-        // Consume the navigation request once. A result that arrives because the *document* changed
-        // under an open bar refreshes the match set in place: it must not re-anchor the active
-        // index on the caret and it must not scroll, or typing in the note while the bar is open
-        // yanks the viewport to the active hit on every keystroke.
-        let navigate = std::mem::take(&mut self.find.navigate_on_result);
+        // An invalid pattern is announced once per distinct message, never on every keystroke that
+        // keeps it invalid. The bar itself must not grow to hold the error -- a long parser message
+        // was widening the whole surface -- so the message goes to a transient notice and the regex
+        // toggle carries the state.
+        let error_changed = self.find.error != self.find.reported_error;
+        let reported_error = self.find.error.clone();
+        self.find.reported_error = reported_error.clone();
+        if error_changed && let Some(error) = reported_error {
+            self.show_find_event(format!("Regex: {}", single_line_snippet(&error)), true);
+        }
+        // Both intents are consumed exactly once. A result that arrived because the *document*
+        // changed under an open bar carries neither, so it refreshes the match set in place: it must
+        // not re-anchor the active index and it must not scroll, or typing in the note while the bar
+        // is open yanks the viewport to the active hit on every keystroke.
+        let anchor = std::mem::take(&mut self.find.anchor_on_result);
+        let reveal = std::mem::take(&mut self.find.reveal_on_result);
+        let pending = self.find.pending_reveal.take();
         if self.find.ranges.is_empty() {
             self.find.active_index = 0;
+            self.find.revealed = false;
             return true;
         }
-        if navigate {
+        if let Some(pending) = pending {
+            self.find.active_index = self.resolve_find_reveal_anchor(pending);
+        } else if anchor {
             self.find.active_index = self
                 .find
                 .ranges
                 .iter()
                 .position(|range| range.start.0 >= cursor)
                 .unwrap_or(0);
+        }
+        // The old index may point past a match set that just shrank; clamp instead of trusting.
+        self.find.active_index = self.find.active_index.min(self.find.ranges.len() - 1);
+        if reveal {
+            self.find.revealed = true;
             self.scroll_to_active_find_match();
-        } else {
-            // The old index may point past a match set that just shrank; clamp instead of trusting.
-            self.find.active_index = self.find.active_index.min(self.find.ranges.len() - 1);
         }
         true
+    }
+
+    /// Resolve a [`FindRevealAnchor`] against the match set that just arrived.
+    ///
+    /// Neither arm wraps. An anchor is only ever produced by a stepper, and a stepper that wrapped
+    /// would hide the end of the document; the wrapping control (`Find`) sets the index directly and
+    /// never needs one. The fallbacks therefore stay at the edge the stepper ran into rather than
+    /// jumping to the other end of the note.
+    fn resolve_find_reveal_anchor(&self, anchor: FindRevealAnchor) -> usize {
+        let last = self.find.ranges.len().saturating_sub(1);
+        match anchor {
+            FindRevealAnchor::FirstAtOrAfter(offset) => self
+                .find
+                .ranges
+                .iter()
+                .position(|range| range.start.0 >= offset.0)
+                .unwrap_or(last),
+            FindRevealAnchor::LastBefore(offset) => self
+                .find
+                .ranges
+                .iter()
+                .rposition(|range| range.start.0 < offset.0)
+                .unwrap_or(0),
+        }
     }
 
     fn clear_find_results(&mut self) -> bool {
@@ -13645,22 +14158,84 @@ impl WorkspaceWindow {
         self.find.result_query.clear();
         self.find.ranges = Arc::from([]);
         self.find.active_index = 0;
+        self.find.revealed = false;
+        self.find.pending_reveal = None;
         changed
     }
 
-    fn navigate_find_match(&mut self, forward: bool) {
-        if self.find.ranges.is_empty() {
+    /// Step the active match one position and show it.
+    ///
+    /// The stepper **does not wrap**. A stepper that wrapped would replace the match the writer is
+    /// looking at with one from the other end of the note and give no sign that the search had gone
+    /// round; the writer would read it as the search having failed. So it stops at the edge and says
+    /// so, naming the control that *does* wrap.
+    ///
+    /// The first press after a query edit shows the match the counter already names rather than
+    /// stepping past it: a query edit picks an active match without moving the viewport, so the
+    /// counter can name a match the writer has never seen, and a stepper that skipped it would make
+    /// the counter and the stepper disagree.
+    fn navigate_find_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let len = self.find.ranges.len();
+        if len == 0 {
             return;
         }
-        let len = self.find.ranges.len();
+        // Every path that changes which match is active has to repaint: the active-match highlight
+        // and the counter both read `active_index`, and the scroll is only *requested* here (the
+        // render pass consumes it).
+        cx.notify();
+        if !self.find.revealed {
+            self.find.revealed = true;
+            self.scroll_to_active_find_match();
+            return;
+        }
+        let at_edge = if forward {
+            self.find.active_index + 1 >= len
+        } else {
+            self.find.active_index == 0
+        };
+        if at_edge {
+            self.show_find_event(
+                if forward {
+                    FIND_END_OF_MATCHES_NOTICE
+                } else {
+                    FIND_START_OF_MATCHES_NOTICE
+                },
+                false,
+            );
+            return;
+        }
         self.find.active_index = if forward {
-            (self.find.active_index + 1) % len
-        } else if self.find.active_index == 0 {
-            len - 1
+            self.find.active_index + 1
         } else {
             self.find.active_index - 1
         };
+        self.find.revealed = true;
         self.scroll_to_active_find_match();
+    }
+
+    /// The `Find` control: show the match the counter already names.
+    ///
+    /// It does not step and it does not wrap, and it never touches `active_index`. Stepping is the
+    /// arrow controls' job, and a text button that also moved the selection would make "show me the
+    /// match you are naming" and "go to the next match" the same gesture.
+    ///
+    /// The one case that *reads* as stepping is the one the writer creates themselves: a query edit
+    /// re-anchors the active match on the document caret, so the counter names a different match the
+    /// moment the old one stops matching, and pressing `Find` lands on that next one. The advance is
+    /// the re-anchor's, not this control's — which is why nothing here has to detect a stale match.
+    fn reveal_find_match(&mut self, cx: &mut Context<Self>) {
+        if self.find.ranges.is_empty() {
+            return;
+        }
+        self.find.revealed = true;
+        self.scroll_to_active_find_match();
+        cx.notify();
+    }
+
+    /// Toggle the bar between its standard width and the full width of the editor.
+    fn toggle_find_bar_width(&mut self, cx: &mut Context<Self>) {
+        self.find.width = self.find.width.toggled();
+        cx.notify();
     }
 
     fn scroll_to_active_find_match(&mut self) {
@@ -24467,6 +25042,11 @@ impl WorkspaceWindow {
     /// caret bar when nothing is selected, then the text after. The placeholder sits after the
     /// caret so an empty field still shows where typing lands. A transparent canvas inset to the
     /// text box records the field's geometry for the pointer hit test.
+    ///
+    /// Each segment is a `StyledText` rather than a plain string so a regex delimiter can be drawn a
+    /// shade lighter than the rest of the query. It has to be *one* shaped run per segment: the
+    /// layout is what preserves the spaces inside a query, and splitting a segment into one element
+    /// per character would let the spaces collapse at the seams.
     fn render_find_field(
         &self,
         field: FindField,
@@ -24492,6 +25072,9 @@ impl WorkspaceWindow {
         let selected = text[selection.start..selection.end].to_owned();
         let tail = text[selection.end..].to_owned();
         let empty = text.is_empty();
+        // Only the query field holds a pattern, and only in regex mode: with regex off a `[` is a
+        // literal `[`, and shading it would claim a meaning it does not have.
+        let shade = field == FindField::Query && self.find.options.regex;
         let id = match field {
             FindField::Query => "find-in-file-input",
             FindField::Replace => "find-in-file-replace-input",
@@ -24502,7 +25085,12 @@ impl WorkspaceWindow {
             .id(id)
             .relative()
             .h(px(30.0 * zoom))
-            .w(px(188.0 * zoom))
+            // `flex_1`, not `w_full`: a percentage width would make the field's base size the whole
+            // row and the flex algorithm would then shrink the square controls alongside it, so the
+            // steppers would come out a few pixels narrow and `replace ↓` would drift off `↓`.
+            // With a zero basis the field is exactly what the fixed columns leave over.
+            .flex_1()
+            .min_w(rems(0.0 / 16.0))
             .px_2()
             .rounded_sm()
             .bg(BG_ROOT)
@@ -24526,23 +25114,29 @@ impl WorkspaceWindow {
                     this.update_find_field_drag(field, event, window, cx);
                 }),
             )
-            .child(div().flex_none().child(head))
+            .child(div().flex_none().child(find_field_text_run(&head, shade)))
+            // The caret's slot is *always* here, and only its colour changes.
+            //
+            // Rendering it conditionally on the blink moved everything after it by a pixel twice a
+            // second. Keying it off `focused` instead fixed the blink but not the focus change: the
+            // slot appeared the moment the field took the keyboard, so the placeholder -- which sits
+            // after the caret -- still stepped sideways when the writer clicked into the field. A
+            // caret whose *presence* is conditional is a caret that moves the text, whatever the
+            // condition is; the only condition that cannot is one on the paint.
+            .child(
+                div()
+                    .flex_none()
+                    .w(rems(1.0 / 16.0))
+                    .h(px(16.0 * zoom))
+                    .when(show_caret && selection.is_empty(), |caret| caret.bg(TEXT)),
+            )
             .when(!selected.is_empty(), |row| {
                 row.child(
                     div()
                         .flex_none()
                         .rounded_sm()
                         .bg(EDITOR_SELECTION_BG)
-                        .child(selected),
-                )
-            })
-            .when(show_caret && selection.is_empty(), |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .w(rems(1.0 / 16.0))
-                        .h(px(16.0 * zoom))
-                        .bg(TEXT),
+                        .child(find_field_text_run(&selected, shade)),
                 )
             })
             .child(
@@ -24551,7 +25145,10 @@ impl WorkspaceWindow {
                     .min_w(rems(0.0 / 16.0))
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(if empty { placeholder.to_owned() } else { tail }),
+                    .child(find_field_text_run(
+                        if empty { placeholder } else { &tail },
+                        shade && !empty,
+                    )),
             )
             .child(
                 canvas(
@@ -24568,18 +25165,40 @@ impl WorkspaceWindow {
             )
     }
 
+    /// The in-note find bar.
+    ///
+    /// A narrow, full-height width strip on the left, then a column of rows. The rows share one
+    /// column template, so a control in the replace row sits directly under the query-row control it
+    /// belongs to:
+    ///
+    /// ```text
+    /// query    [Aa .*] [query field] [Find] [↓] [↑] [⇄] [×]
+    /// replace  [  W ] [replace fld] [Repl] [r↓] [r↑] [  All  ]
+    /// ```
+    ///
+    /// With the replace row closed the mode toggles are one row of three (`Aa W .*`) and there is no
+    /// second row; with it open, `W` moves down under `Aa`, where its "and only whole words" meaning
+    /// reads as a refinement of the case toggle rather than as a third sibling. `All` spans the last
+    /// two columns, so it sits under the replace-mode toggle and the close button.
+    ///
+    /// The columns are fixed widths rather than a grid, because this gpui version has no grid
+    /// builder: the two rows walk the same [`FIND_BAR_COLUMNS`] template, carry the same sum of fixed
+    /// widths and one equal gap between neighbours, and the field is the only flexible child.
+    /// `find_bar_columns_leave_a_usable_field_width_on_both_rows` is the test that keeps the template
+    /// honest.
     fn render_find_in_file(
         &mut self,
         right: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let zoom = self.app.settings.ui_zoom;
-        let query = self.find.query.clone();
         let total = self.find.ranges.len();
         let replace_visible = self.find.replace_visible;
-        let count_label = if let Some(error) = self.find.error.as_ref() {
-            format!("Regex: {}", single_line_snippet(error))
-        } else if query.is_empty() || total == 0 {
+        let full_width = matches!(self.find.width, FindBarWidth::Full);
+        // The counter names a match only when there is one. With none it reads `0/0` and goes
+        // fainter still: a bar that keeps showing `0/0` at the same weight as `3/20` makes "no
+        // matches" and "the third of twenty" read as the same kind of statement.
+        let count_label = if total == 0 {
             "0/0".to_owned()
         } else {
             format!("{}/{}", self.find.active_index.min(total - 1) + 1, total)
@@ -24589,199 +25208,365 @@ impl WorkspaceWindow {
         let replace_field =
             replace_visible.then(|| self.render_find_field(FindField::Replace, "Replace with", cx));
 
+        let gap = px(FIND_BAR_GAP * zoom);
+        // The columns are read back from the template so the render and the invariant test cannot
+        // disagree about a width.
+        let action_width = FIND_BAR_COLUMNS[2];
+        let control_size = FIND_BAR_CONTROL_SIZE;
+        let option_size = FIND_BAR_OPTION_SIZE;
+
         let case_active = self.find.options.case_sensitive;
         let word_active = self.find.options.whole_word;
         let regex_active = self.find.options.regex;
-        let option_button = |id: &'static str, label: &'static str, active: bool| {
+        // A pattern that does not compile is a state of the *regex toggle*, not a message the bar has
+        // to find room for. A parser error is a sentence, and a sentence laid into a one-line bar
+        // widened the whole surface and pushed the controls the pointer was aiming at. The toggle
+        // carries the state and the sentence goes to the bar's own event strip, under the rows.
+        let regex_error = regex_active && self.find.error.is_some();
+        let option_button = |id: &'static str, label: &'static str, color: Hsla| {
             div()
                 .id(id)
-                .size(px(28.0 * zoom))
+                .flex_none()
+                .size(px(option_size * zoom))
                 .rounded_sm()
-                .bg(if active { BG_SELECTED } else { BG_TAB })
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER))
-                .text_size(ui_text_px(&self.app.settings, 10.0))
-                .text_color(if active { LINK } else { TEXT_MUTED })
+                .text_size(ui_text_px(&self.app.settings, 9.5))
+                .text_color(color)
                 .child(label)
         };
+        let square_control = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .size(px(control_size * zoom))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+        };
+        // One fixed-width column, so the two rows' fields start at the same x whatever buttons each
+        // row shows.
+        let option_column = |buttons: Vec<gpui::Stateful<gpui::Div>>| {
+            let mut column = div()
+                .flex()
+                .items_center()
+                .flex_none()
+                .w(px(FIND_BAR_OPTIONS_WIDTH * zoom))
+                .gap(px(FIND_BAR_OPTION_GAP * zoom));
+            for button in buttons {
+                column = column.child(button);
+            }
+            column
+        };
+
+        let case_button = option_button(
+            "find-case",
+            "Aa",
+            if case_active {
+                Hsla::from(LINK)
+            } else {
+                Hsla::from(TEXT_MUTED)
+            },
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            let mut options = this.find.options;
+            options.case_sensitive = !options.case_sensitive;
+            this.set_find_options(options, cx);
+        }));
+        let word_button = option_button(
+            "find-word",
+            "W",
+            if word_active {
+                Hsla::from(LINK)
+            } else {
+                Hsla::from(TEXT_MUTED)
+            },
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            let mut options = this.find.options;
+            options.whole_word = !options.whole_word;
+            this.set_find_options(options, cx);
+        }));
+        let regex_button = option_button(
+            "find-regex",
+            ".*",
+            if regex_error {
+                Hsla::from(ERROR)
+            } else if regex_active {
+                Hsla::from(LINK)
+            } else {
+                Hsla::from(TEXT_MUTED)
+            },
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            let mut options = this.find.options;
+            options.regex = !options.regex;
+            this.set_find_options(options, cx);
+        }));
+
+        // With the replace row open the option column splits: row 1 keeps the two toggles that say
+        // *what* matches, and whole-word moves down to sit under case. The two branches are
+        // exclusive, so each button is built once and moved into exactly one row.
+        let (query_options, replace_options) = if replace_visible {
+            (vec![case_button, regex_button], vec![word_button])
+        } else {
+            (vec![case_button, word_button, regex_button], Vec::new())
+        };
+
+        // The gutter stretches to the block's height (it is a flex child of a row, so the cross axis
+        // is the whole bar) and the chevron is centred in it. Pinning the chevron to the top instead
+        // left the control reading as misaligned against the rows it sits beside.
+        //
+        // The icon is a single chevron, pointing the way the *edge* will move: left to widen, right
+        // to narrow. A pair of chevrons reads as "expand both ways" and says nothing about which
+        // state the bar is in.
+        let width_strip = div()
+            .id("find-width-toggle")
+            .flex_none()
+            .w(px(FIND_BAR_WIDEN_STRIP_WIDTH * zoom))
+            .rounded_sm()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_find_bar_width(cx)))
+            .child(icons::icon(
+                if full_width {
+                    icons::FIND_NARROW
+                } else {
+                    icons::FIND_WIDEN
+                },
+                12.0,
+                if full_width { LINK } else { ICON_MUTED },
+            ));
 
         let query_row = div()
             .flex()
             .items_center()
-            .gap_1()
+            .flex_none()
+            .gap(gap)
+            .child(option_column(query_options))
             .child(query_field)
             .child(
-                option_button("find-case", "Aa", case_active).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let mut options = this.find.options;
-                        options.case_sensitive = !options.case_sensitive;
-                        this.set_find_options(options, cx);
-                    },
-                )),
-            )
-            .child(
-                option_button("find-word", "W", word_active).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let mut options = this.find.options;
-                        options.whole_word = !options.whole_word;
-                        this.set_find_options(options, cx);
-                    },
-                )),
-            )
-            .child(
-                option_button("find-regex", ".*", regex_active).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        let mut options = this.find.options;
-                        options.regex = !options.regex;
-                        this.set_find_options(options, cx);
-                    },
-                )),
-            )
-            .child(
                 div()
-                    .min_w(px(46.0 * zoom))
-                    .px_1()
-                    .text_size(ui_text_px(&self.app.settings, 9.5))
-                    .text_color(if self.find.error.is_some() {
-                        ACCENT
-                    } else {
-                        TEXT_MUTED
-                    })
-                    .child(count_label),
-            )
-            .child(
-                div()
-                    .id("find-previous")
-                    .size(px(28.0 * zoom))
+                    .id("find-button")
+                    .flex_none()
+                    .w(px(action_width * zoom))
+                    .h(px(control_size * zoom))
                     .rounded_sm()
+                    .bg(BG_ROOT)
+                    .border_1()
+                    .border_color(BORDER)
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .hover(|style| style.bg(BG_HOVER))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.navigate_find_match(false);
-                        cx.notify();
-                    }))
-                    .child(icons::icon(icons::CHEVRON_UP, 14.0, ICON_MUTED)),
+                    .text_size(ui_text_px(&self.app.settings, 11.0))
+                    .text_color(TEXT_CHROME)
+                    .on_click(cx.listener(|this, _, _, cx| this.reveal_find_match(cx)))
+                    .child("Find"),
             )
             .child(
-                div()
-                    .id("find-next")
-                    .size(px(28.0 * zoom))
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.navigate_find_match(true);
-                        cx.notify();
-                    }))
-                    .child(icons::icon(icons::CHEVRON_DOWN, 14.0, ICON_MUTED)),
+                square_control("find-next")
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate_find_match(true, cx)))
+                    .child(icons::icon(icons::CHEVRON_DOWN, 15.0, ICON_MUTED)),
             )
             .child(
-                div()
-                    .id("find-toggle-replace")
-                    .size(px(28.0 * zoom))
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER))
+                square_control("find-previous")
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate_find_match(false, cx)))
+                    .child(icons::icon(icons::CHEVRON_UP, 15.0, ICON_MUTED)),
+            )
+            .child(
+                square_control("find-toggle-replace")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_find_replace_row(cx)))
                     .child(icons::icon(
-                        if replace_visible {
-                            icons::CHEVRON_UP
-                        } else {
-                            icons::CHEVRON_DOWN
-                        },
-                        14.0,
+                        icons::FIND_REPLACE_TOGGLE,
+                        15.0,
                         if replace_visible { LINK } else { ICON_MUTED },
                     )),
             )
             .child(
-                div()
-                    .id("find-close")
-                    .size(px(28.0 * zoom))
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER))
+                square_control("find-close")
                     .on_click(cx.listener(|this, _, _, cx| this.close_find_in_file(cx)))
-                    .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED)),
+                    .child(icons::icon(icons::CLOSE, 14.0, ICON_MUTED)),
             );
 
+        // The replace row walks the same columns, so `Replace ↓` lands under `↓`. `All` takes the
+        // last two columns at once -- the replace-mode toggle and the close button -- which is both
+        // where the report put it and what makes the two rows' trailing runs the same width: the
+        // replace row has one child *and* one gap fewer than the query row, so its last child has to
+        // be one gap wider for the two fields to stay identical.
         let replace_row = replace_field.map(|field| {
             div()
                 .flex()
                 .items_center()
-                .gap_1()
+                .flex_none()
+                .gap(gap)
+                .child(option_column(replace_options))
                 .child(field)
                 .child(
                     div()
                         .id("find-replace-one")
-                        .h(px(28.0 * zoom))
-                        .px_2()
+                        .flex_none()
+                        .w(px(action_width * zoom))
+                        .h(px(control_size * zoom))
                         .rounded_sm()
-                        .bg(BG_TAB)
+                        .bg(BG_ROOT)
+                        .border_1()
+                        .border_color(BORDER)
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
                         .hover(|style| style.bg(BG_HOVER))
-                        .text_size(ui_text_px(&self.app.settings, 10.5))
-                        .text_color(TEXT_MUTED)
+                        .text_size(ui_text_px(&self.app.settings, 11.0))
+                        .text_color(TEXT_CHROME)
                         .on_click(cx.listener(|this, _, _, cx| this.replace_active_find_match(cx)))
                         .child("Replace"),
                 )
                 .child(
+                    square_control("find-replace-next")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.replace_active_find_match_and_navigate(true, cx);
+                        }))
+                        .child(icons::icon(icons::FIND_REPLACE_DOWN, 15.0, ICON_MUTED)),
+                )
+                .child(
+                    square_control("find-replace-previous")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.replace_active_find_match_and_navigate(false, cx);
+                        }))
+                        .child(icons::icon(icons::FIND_REPLACE_UP, 15.0, ICON_MUTED)),
+                )
+                .child(
                     div()
                         .id("find-replace-all")
-                        .h(px(28.0 * zoom))
-                        .px_2()
+                        .flex_none()
+                        .w(px(FIND_BAR_ALL_WIDTH * zoom))
+                        .h(px(control_size * zoom))
                         .rounded_sm()
-                        .bg(BG_TAB)
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
                         .hover(|style| style.bg(BG_HOVER))
-                        .text_size(ui_text_px(&self.app.settings, 10.5))
+                        .text_size(ui_text_px(&self.app.settings, 10.0))
                         .text_color(TEXT_MUTED)
                         .on_click(cx.listener(|this, _, _, cx| this.replace_all_find_matches(cx)))
                         .child("All"),
                 )
         });
 
+        // The strip is the bar's own line for the two things that are *about this search*: the
+        // counter, and a transient message -- a regex that does not compile, or a stepper that ran
+        // into the end of the match set. Both belong here rather than in the window-wide notice,
+        // which drops a toast over the note being searched. The message borrows the line for its
+        // lifetime and then the counter comes back on its own.
+        //
+        // It is a strip across the whole bar rather than a cell in the query row because in the row
+        // it had to be narrow enough not to shove the steppers -- which is what made a long message
+        // widen the bar -- and because it is a readout, so it takes the text's own line box.
+        // The strip carries two things on one line, and it *cross-fades* between them rather than
+        // swapping: the counter, and a transient message -- a regex that does not compile, a stepper
+        // that ran into the end of the match set, or the size of a replacement. Both belong here
+        // rather than in the window-wide notice, which drops a toast over the note being searched.
+        //
+        // Both layers are painted, with alphas that sum to one, because a readout that changes
+        // between two frames reads as a glitch. The message borrows the line for its lifetime and
+        // then the counter fades back on its own, with no dismissal step.
+        let fade = self.find.event_fade.clamp(0.0, 1.0);
+        let count_color = Hsla::from(TEXT_MUTED.with_alpha(
+            (if total == 0 {
+                FIND_STRIP_EMPTY_ALPHA
+            } else {
+                FIND_STRIP_COUNTER_ALPHA
+            }) * (1.0 - fade),
+        ));
+        let (event_label, event_color) = match self.find.event.as_ref() {
+            Some(event) => (
+                event.message.clone(),
+                Hsla::from(if event.is_error {
+                    ERROR.with_alpha(FIND_STRIP_EVENT_ALPHA * fade)
+                } else {
+                    TEXT_MUTED.with_alpha(FIND_STRIP_EVENT_ALPHA * fade)
+                }),
+            ),
+            None => (String::new(), Hsla::from(TEXT_MUTED.with_alpha(0.0))),
+        };
+        // One layer, positioned from the left edge and centred on the strip's line box. The strip is
+        // a readout under a row that starts at the left, so a right-aligned reading looked detached
+        // from the thing it reports on.
+        let strip_layer = |label: String, color: Hsla| {
+            div()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(px(0.0))
+                .flex()
+                .items_center()
+                .text_color(color)
+                .child(label)
+        };
+        let strip = div()
+            .id("find-count")
+            .relative()
+            .w_full()
+            .h(px(FIND_BAR_STRIP_HEIGHT * zoom))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(ui_text_px(&self.app.settings, 9.0))
+            .child(strip_layer(count_label, count_color))
+            .when(self.find.event.is_some(), |strip| {
+                strip.child(strip_layer(event_label, event_color))
+            });
+
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(rems(0.0 / 16.0))
+            .gap(gap)
+            .child(query_row);
+        if let Some(replace_row) = replace_row {
+            rows = rows.child(replace_row);
+        }
+        rows = rows.child(strip);
+
+        // The width strip is a sibling of the rows, not a child of the first one, so its hit target
+        // is the whole block's height while it costs the rows only a narrow gutter.
         let mut bar = div()
             .id("find-in-file")
             .absolute()
             .top(px(10.0 * zoom))
-            .right(px(right))
-            .p_1()
+            .p(gap)
             .rounded_md()
             .bg(BG_TAB)
             .border_1()
             .border_color(BORDER)
             .shadow_lg()
             .flex()
-            .flex_col()
-            .gap_1()
+            .gap(gap)
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
-            .child(query_row);
-        if let Some(replace_row) = replace_row {
-            bar = bar.child(replace_row);
-        }
-        bar
+            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation());
+        bar = if full_width {
+            // Spanning both edges is what "the full width of the editor" means here; the minimum
+            // stops a narrow editor from squeezing the bar below its own controls.
+            bar.left(px(FIND_BAR_EDGE_INSET * zoom))
+                .right(px(right))
+                .min_w(px(FIND_BAR_MIN_WIDTH * zoom))
+        } else {
+            bar.right(px(right)).w(px(FIND_BAR_STANDARD_WIDTH * zoom))
+        };
+        bar.child(width_strip).child(rows)
     }
 
     fn render_conflict_banner(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -28608,7 +29393,7 @@ impl WorkspaceWindow {
                             // The row carries a checkmark, so the label names the *state* the tab is
                             // in rather than the action a click would take. "Unlock"/"Lock" read as
                             // commands next to a tick that already says which one is true.
-                            if locked { "Locked" } else { "Lock" },
+                            if locked { "Locked" } else { "Unlocked" },
                             locked,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -29685,19 +30470,26 @@ fn editor_block_has_dynamic_decorations(
     caret: Option<SourceOffset>,
     selection: Option<&Range<SourceOffset>>,
     search_matches: &[Range<SourceOffset>],
+    find_matches: &[Range<SourceOffset>],
     misspellings: &[Range<SourceOffset>],
     read_aloud_offset: Option<SourceOffset>,
 ) -> bool {
     let block_start = block.source.start.0;
     let block_end = block.source.end.0;
+    let overlaps = |ranges: &[Range<SourceOffset>]| {
+        ranges
+            .iter()
+            .any(|range| range.start.0 < block_end && range.end.0 > block_start)
+    };
     caret.is_some_and(|caret| caret.0 >= block_start && caret.0 <= block_end)
         || selection.is_some_and(|range| range.start.0 < block_end && range.end.0 > block_start)
-        || search_matches
-            .iter()
-            .any(|range| range.start.0 < block_end && range.end.0 > block_start)
-        || misspellings
-            .iter()
-            .any(|range| range.start.0 < block_end && range.end.0 > block_start)
+        || overlaps(search_matches)
+        // The find bar's matches are outlined rather than highlighted, so they do not appear in
+        // `prepared.highlights` at all -- which is exactly why they have to be asked about
+        // separately. Without this the block would take the cached static path and every match
+        // outline on it would vanish.
+        || overlaps(find_matches)
+        || overlaps(misspellings)
         // The spoken-row band is painted from the shaped layout, so the row that carries it must
         // stay on the rich path where a `TextLayout` exists.
         || read_aloud_offset.is_some_and(|offset| offset.0 >= block_start && offset.0 <= block_end)
@@ -30121,14 +30913,38 @@ impl Render for EditorSurface {
         let block_count = map.blocks.len();
         let caret_visible =
             workspace.caret_visible && caret.is_some() && workspace.rename_edit.is_none();
-        let mut search_matches = if workspace.find.open
+        // Whether the painted match set *is* the find bar's set. The match highlight and the
+        // active-match highlight both read from this one answer, so they cannot disagree about which
+        // surface owns the ranges.
+        let find_ranges_live = workspace.find.open
             && workspace.find.document == Some(document_id)
             && workspace.find.revision == Some(revision)
             && workspace.find.result_query == workspace.find.query
-            && workspace.find.result_options == workspace.find.options
-        {
+            && workspace.find.result_options == workspace.find.options;
+        // The find bar's own set, drawn as an outline with a transparent background. Kept apart from
+        // `search_matches` below because the two are drawn differently: the find bar's matches are
+        // outlined so the note stays readable under a dense result set, while the sidebar search
+        // highlight and the Read Aloud chunk are filled backgrounds. They were one set until the find
+        // bar grew an outline -- and one set is what would have taken the Read Aloud chunk's fill away
+        // the moment the find bar was open, since the chunk is appended to the set being highlighted.
+        let find_matches = if find_ranges_live {
             workspace.find.ranges.clone()
-        } else if (workspace.search.mode == SearchMode::Global
+        } else {
+            Arc::from([])
+        };
+        // The one match the counter names. Only the find bar has a *current* match: the sidebar
+        // search highlight is a set with no position, so taking an index from it would mark a match
+        // the counter never named.
+        let active_search_match = if find_ranges_live {
+            workspace
+                .find
+                .ranges
+                .get(workspace.find.active_index)
+                .cloned()
+        } else {
+            None
+        };
+        let mut search_matches = if (workspace.search.mode == SearchMode::Global
             || (workspace.search.mode == SearchMode::Spotlight
                 && workspace
                     .search
@@ -30262,6 +31078,7 @@ impl Render for EditorSurface {
                 caret,
                 selection.as_ref(),
                 search_matches.as_ref(),
+                find_matches.as_ref(),
                 misspellings.as_ref(),
                 read_aloud_offset,
             );
@@ -30272,6 +31089,8 @@ impl Render for EditorSurface {
                     caret,
                     caret_visible,
                     search_matches: search_matches.clone(),
+                    find_matches: find_matches.clone(),
+                    active_search_match: active_search_match.clone(),
                     misspellings: misspellings.clone(),
                     read_aloud_offset,
                 };
@@ -31010,6 +31829,117 @@ fn compact_single_line_preview(value: &str, max_chars: usize) -> String {
         .collect::<String>();
     preview.push('…');
     preview
+}
+
+/// The byte ranges of `text` that a regex reads as syntax rather than as text to search for.
+///
+/// Offsets come from `char_indices`, so each range is on a `char` boundary and a multi-byte
+/// character cannot be split by a highlight.
+///
+/// The scan is still a character rule and not a parse — it never has to decide whether a `(` has a
+/// matching `)` — but it does look one character ahead for a backslash, because that is the one
+/// piece of regex syntax that can be recognised without understanding the pattern around it:
+///
+/// * a `\` is syntax, and the character it protects is **not** — `\.` searches for a full stop, so
+///   the `.` has to read as text while the `\` reads as the escape it is;
+/// * a `\` at the very end of the field escapes nothing yet. It is still drawn as syntax, which is
+///   the honest answer while the writer is mid-escape: the next character they type will be the one
+///   it applies to.
+///
+/// Everything else is a straight membership test against [`FIND_REGEX_METACHARACTERS`]. Group
+/// matching, class ranges and quantifier bodies are deliberately *not* attempted: a half-finished
+/// group would make a real parser disagree with itself between two keystrokes, and the shading would
+/// flicker on and off for reasons the writer cannot see.
+#[must_use]
+fn find_regex_shaded_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut characters = text.char_indices().peekable();
+    while let Some((index, ch)) = characters.next() {
+        if ch == '\\' {
+            ranges.push(index..index + ch.len_utf8());
+            // The escaped character keeps the body colour. Consuming it here is also what stops a
+            // `\\` from shading the `\` that follows it as if it were a fresh escape.
+            characters.next();
+            continue;
+        }
+        if FIND_REGEX_METACHARACTERS.contains(&ch) {
+            ranges.push(index..index + ch.len_utf8());
+        }
+    }
+    ranges
+}
+
+/// One segment of a find field, with the pattern's syntax drawn a shade lighter than the rest.
+///
+/// The ranges come from [`find_regex_shaded_ranges`], which is a character rule with one character
+/// of lookahead for a backslash — not a parse of the pattern. See that function for why the escape
+/// is the one thing worth recognising and group matching is not.
+///
+/// Returns one shaped run, not one element per character: the text layout is what preserves the
+/// spaces inside a query, and splitting the segment at every shaded character would put a layout
+/// seam next to each one.
+fn find_field_text_run(text: &str, shade_pattern_syntax: bool) -> StyledText {
+    let highlights = if shade_pattern_syntax {
+        find_regex_shaded_ranges(text)
+            .into_iter()
+            .map(|range| {
+                (
+                    range,
+                    HighlightStyle {
+                        color: Some(Hsla::from(TEXT_MUTED)),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    StyledText::new(text.to_owned()).with_highlights(highlights)
+}
+
+/// How a replacement is reported on the bar's strip.
+///
+/// In *characters*, not matches, and both sides of the edit: the matched text is gone by the time
+/// the message is read, so its length is the only evidence left of what was there, and "3 matches"
+/// says nothing about whether the edit was a typo fix or a deletion. `removed` is measured on the
+/// pre-edit source, which is why the caller builds this before applying the transaction.
+///
+/// A single replacement drops the match count -- there is only one, and the sentence is shorter
+/// without it. A batch keeps it, because "40 characters became 24" is not by itself an answer to
+/// "how many places did you change".
+fn replacement_summary(source: &str, edits: &[SourceTextEdit]) -> String {
+    let removed: usize = edits
+        .iter()
+        .map(|edit| {
+            source
+                .get(edit.range.start.0..edit.range.end.0)
+                .map_or(0, |matched| matched.chars().count())
+        })
+        .sum();
+    let inserted: usize = edits
+        .iter()
+        .map(|edit| edit.replacement.chars().count())
+        .sum();
+    let summary = format!(
+        "Replaced {} with {}",
+        character_count(removed),
+        character_count(inserted)
+    );
+    if edits.len() == 1 {
+        summary
+    } else {
+        format!("{summary} · {} matches", edits.len())
+    }
+}
+
+/// `1 character` / `3 characters` -- a count a person would read out loud.
+fn character_count(count: usize) -> String {
+    if count == 1 {
+        "1 character".to_owned()
+    } else {
+        format!("{count} characters")
+    }
 }
 
 fn inline_title_styled_text(value: String, selection: Option<Range<usize>>) -> StyledText {
@@ -31949,6 +32879,55 @@ fn render_editor_block(
                     .left(rems(0.0 / 16.0))
                     .size_full()
                 });
+                // Every find-bar match is *outlined* rather than filled, so the matched text keeps its
+                // own background and the only filled match is the one the steppers are on. The
+                // outline cannot be an entry in `prepared.highlights`: `HighlightStyle` has no border
+                // field, so it has to be a quad painted over the text -- and a quad needs a
+                // rectangle, which for a soft-wrapped match is one rectangle per visual row.
+                let match_outlines = (!prepared.find_match_ranges.is_empty()).then(|| {
+                    let outline_layout = EditorTextLayout::Rich(layout.clone());
+                    let ranges = prepared.find_match_ranges.clone();
+                    let active = prepared.active_find_match.clone();
+                    // The layout's wrap boundaries are offsets into one *source line*, so resolving a
+                    // match to rectangles needs the text the layout was shaped from: it is what says
+                    // where that line starts. Cloned once here rather than asked of the layout per
+                    // match, which would rebuild the whole block's text on every rectangle.
+                    let outline_text = prepared.text.clone();
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            for range in &ranges {
+                                let color = if Some(range) == active.as_ref() {
+                                    Hsla::from(ACTIVE_SEARCH_MATCH_BG)
+                                } else {
+                                    Hsla::from(SEARCH_MATCH_OUTLINE)
+                                };
+                                for rect in outline_layout
+                                    .range_row_rects(range.clone(), outline_text.as_ref())
+                                {
+                                    // Dilated by the stroke width so the stroke lands *outside* the
+                                    // matched glyphs: gpui paints a border inside the quad's bounds,
+                                    // and the bounds here are the text's own extent, so an undilated
+                                    // quad would shave a pixel off the first and last character of
+                                    // every match.
+                                    window.paint_quad(
+                                        outline(
+                                            rect.dilate(px(FIND_MATCH_OUTLINE_WIDTH)),
+                                            color,
+                                            BorderStyle::default(),
+                                        )
+                                        .corner_radii(Corners::all(px(FIND_MATCH_CORNER_RADIUS)))
+                                        .border_widths(Edges::all(px(FIND_MATCH_OUTLINE_WIDTH))),
+                                    );
+                                }
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0))
+                    .size_full()
+                });
                 text_layout = Some(PendingEditorBlockLayout {
                     layout: EditorTextLayout::Rich(layout),
                     visible_offset: 0,
@@ -31962,6 +32941,11 @@ fn render_editor_block(
                 // tint it leaves on the glyphs of that one row.
                 if let Some(band) = band {
                     row = row.child(band);
+                }
+                // The outline goes last: it is a stroke *over* the glyphs, so anything painted after
+                // it would cut the box apart.
+                if let Some(outlines) = match_outlines {
+                    row = row.child(outlines);
                 }
             }
             if let Some(caret_byte) = caret_byte
@@ -33199,6 +34183,230 @@ fn is_markdown_path(path: &inkvault_core::VaultRelativePath) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The find bar's two rows walk one column template, so the field -- the only flexible column --
+    /// resolves to the same width on both and `replace ↓` sits under `↓`.
+    ///
+    /// "One template" is not enough on its own, and that is what this test is for. The rows do *not*
+    /// have the same number of children: the query row ends with two steppers, the replace-mode
+    /// toggle and the close button, while the replace row ends with two steppers and `All`, which
+    /// spans the query row's last two columns. So the template only lines the rows up if the replace
+    /// row's shorter trailing run is made up for -- one child *and* one gap fewer, hence `All` being
+    /// one gap wider than the two columns it covers. The test resolves each row's field width from
+    /// its own child list, which is the only way to catch a change that keeps the template valid and
+    /// still drifts a column.
+    #[test]
+    fn find_bar_columns_leave_a_usable_field_width_on_both_rows() {
+        assert_eq!(
+            FIND_BAR_COLUMNS[FIND_BAR_FIELD_COLUMN], 0.0,
+            "the field is the one flexible column"
+        );
+        // The bar is `padding | width strip | gap | rows | padding`, so what the two rows divide
+        // between them is the bar's width less both paddings, the strip, and the bar's own gap.
+        let rows_width = FIND_BAR_STANDARD_WIDTH
+            - 2.0 * FIND_BAR_GAP
+            - FIND_BAR_WIDEN_STRIP_WIDTH
+            - FIND_BAR_GAP;
+        // The fixed columns each row carries, in render order. One term per *child*, so the number of
+        // gaps follows from the child count; `All` is one child that happens to span two columns and
+        // therefore carries the gap between them inside itself.
+        let query_fixed: f32 = FIND_BAR_COLUMNS[0]
+            + FIND_BAR_COLUMNS[2]
+            + FIND_BAR_COLUMNS[3]
+            + FIND_BAR_COLUMNS[4]
+            + FIND_BAR_COLUMNS[5]
+            + FIND_BAR_COLUMNS[6];
+        let replace_fixed: f32 = FIND_BAR_COLUMNS[0]
+            + FIND_BAR_COLUMNS[2]
+            + FIND_BAR_COLUMNS[3]
+            + FIND_BAR_COLUMNS[4]
+            + FIND_BAR_ALL_WIDTH;
+        let query_field = rows_width - 6.0 * FIND_BAR_GAP - query_fixed;
+        let replace_field = rows_width - 5.0 * FIND_BAR_GAP - replace_fixed;
+        assert_eq!(
+            query_field, replace_field,
+            "the two rows must resolve their field to the same width, or `replace ↓` drifts off `↓`"
+        );
+        assert!(
+            query_field >= 160.0,
+            "the standard width leaves the field only {query_field}px"
+        );
+        // The trailing square controls are one size on both rows; a change to any one of them would
+        // shift a column on one row only.
+        for index in [3, 4, 5, 6] {
+            assert_eq!(
+                FIND_BAR_COLUMNS[index], FIND_BAR_CONTROL_SIZE,
+                "column {index} must stay a square control"
+            );
+        }
+        assert_eq!(FIND_BAR_COLUMNS[2], FIND_BAR_ACTION_WIDTH);
+        assert_eq!(FIND_BAR_COLUMNS[0], FIND_BAR_OPTIONS_WIDTH);
+        // A `const` block, not a bare `assert!`: both operands are constants, so clippy is right that
+        // this is a compile-time claim about the two widths rather than a runtime check.
+        const {
+            assert!(
+                FIND_BAR_MIN_WIDTH < FIND_BAR_STANDARD_WIDTH,
+                "the standard width must satisfy the full width's floor"
+            );
+        }
+    }
+
+    /// A match that soft-wraps is one outline per visual row, and the row split follows the same
+    /// "a boundary byte opens the row below" rule the paint does.
+    ///
+    /// The case that matters is the range *ending* on a boundary: it must not open the row below,
+    /// because the last byte it covers is on the row above. Asking about `end` instead of `end - 1`
+    /// produces an extra, empty segment -- an outline drawn around nothing.
+    #[test]
+    fn a_match_is_split_into_one_segment_per_visual_row() {
+        // Two wrap boundaries: the line is three rows, `0..10`, `10..20`, `20..30`.
+        let boundaries = [10, 20];
+        assert_eq!(match_row_segments(&boundaries, 30, 2..5), vec![(0, 2, 5)]);
+        // Entirely inside one row.
+        assert_eq!(
+            match_row_segments(&boundaries, 30, 12..18),
+            vec![(1, 12, 18)]
+        );
+        // Across a boundary: two segments, each clipped to its own row.
+        assert_eq!(
+            match_row_segments(&boundaries, 30, 8..13),
+            vec![(0, 8, 10), (1, 10, 13)]
+        );
+        // Ending exactly on a boundary stays on the row above.
+        assert_eq!(match_row_segments(&boundaries, 30, 8..10), vec![(0, 8, 10)]);
+        // Starting exactly on a boundary opens the row below.
+        assert_eq!(
+            match_row_segments(&boundaries, 30, 10..13),
+            vec![(1, 10, 13)]
+        );
+        // Across both boundaries: three segments.
+        assert_eq!(
+            match_row_segments(&boundaries, 30, 5..25),
+            vec![(0, 5, 10), (1, 10, 20), (2, 20, 25)]
+        );
+        // The line's end clamps, and an empty or inverted range produces nothing rather than a
+        // zero-width outline.
+        assert_eq!(
+            match_row_segments(&boundaries, 30, 25..99),
+            vec![(2, 25, 30)]
+        );
+        assert!(match_row_segments(&boundaries, 30, 4..4).is_empty());
+        assert!(match_row_segments(&boundaries, 30, 9..9).is_empty());
+        // No boundaries at all: the whole line is one row.
+        assert_eq!(match_row_segments(&[], 30, 3..7), vec![(0, 3, 7)]);
+    }
+
+    /// The pattern's syntax is shaded one character at a time, and an escape protects what follows.
+    #[test]
+    fn find_regex_shaded_ranges_cover_the_metacharacters_and_honour_an_escape() {
+        assert!(find_regex_shaded_ranges("vault").is_empty());
+        assert_eq!(find_regex_shaded_ranges("(a)"), vec![0..1, 2..3]);
+        // `[0-9]{2}` is `[` at 0, `]` at 4, `{` at 5, `}` at 7 -- the digits and the dash between
+        // them are not syntax.
+        assert_eq!(
+            find_regex_shaded_ranges("[0-9]{2}"),
+            vec![0..1, 4..5, 5..6, 7..8]
+        );
+        // Every anchor and quantifier is syntax too, not just the brackets.
+        assert_eq!(
+            find_regex_shaded_ranges("^a.*b$"),
+            vec![0..1, 2..3, 3..4, 5..6]
+        );
+        assert_eq!(find_regex_shaded_ranges("a|b?+"), vec![1..2, 3..4, 4..5]);
+        // A backslash is syntax and the character it protects is not: `\.` searches for a full stop,
+        // so the `.` has to read as text while the `\` reads as the escape it is.
+        assert_eq!(
+            find_regex_shaded_ranges(r"a\.b"),
+            vec![1..2],
+            "the escape is shaded and the full stop it protects is not"
+        );
+        assert_eq!(find_regex_shaded_ranges(r"\\."), vec![0..1, 2..3]);
+        // A trailing backslash escapes nothing yet and is still drawn as syntax: the next character
+        // the writer types is the one it will apply to.
+        assert_eq!(find_regex_shaded_ranges(r"a\"), vec![1..2]);
+        // Multi-byte characters must not shift the offsets off a `char` boundary.
+        let text = "хранилище[a]";
+        for range in find_regex_shaded_ranges(text) {
+            assert!(text.is_char_boundary(range.start));
+            assert!(text.is_char_boundary(range.end));
+        }
+        assert_eq!(&text[find_regex_shaded_ranges(text)[0].clone()], "[");
+    }
+
+    /// The layout's wrap boundaries are offsets into **one source line**, so a document range has to
+    /// be rebased on the line's start before it can be compared with one. Getting this wrong is what
+    /// put a match outline on the wrong text for every line but the block's first.
+    #[test]
+    fn a_line_start_is_the_byte_after_the_last_newline_before_the_offset() {
+        let text = "alpha\nbeta\ngamma";
+        assert_eq!(line_start_for_offset(text, 0), 0);
+        assert_eq!(line_start_for_offset(text, 4), 0);
+        // The newline itself still belongs to the line it ends.
+        assert_eq!(line_start_for_offset(text, 5), 0);
+        assert_eq!(line_start_for_offset(text, 6), 6);
+        assert_eq!(line_start_for_offset(text, 10), 6);
+        assert_eq!(line_start_for_offset(text, 11), 11);
+        // Past the end clamps rather than panicking, and a multi-byte character cannot split.
+        assert_eq!(line_start_for_offset(text, 999), 11);
+        let cyrillic = "хранилище\n[a]";
+        assert_eq!(line_start_for_offset(cyrillic, 19), 19);
+        assert_eq!(line_start_for_offset(cyrillic, 100), 19);
+    }
+
+    /// The strip reports a replacement in characters, on both sides of the edit, and only a batch
+    /// carries a match count.
+    #[test]
+    fn a_replacement_is_summarised_in_characters() {
+        let source = "name: Ada";
+        let longer = vec![SourceTextEdit {
+            range: SourceOffset(6)..SourceOffset(9),
+            replacement: "Grace Hopper".to_owned(),
+        }];
+        assert_eq!(
+            replacement_summary(source, &longer),
+            "Replaced 3 characters with 12 characters"
+        );
+        let shorter = vec![SourceTextEdit {
+            range: SourceOffset(6)..SourceOffset(9),
+            replacement: "Bo".to_owned(),
+        }];
+        assert_eq!(
+            replacement_summary(source, &shorter),
+            "Replaced 3 characters with 2 characters"
+        );
+        let one = vec![SourceTextEdit {
+            range: SourceOffset(6)..SourceOffset(7),
+            replacement: "E".to_owned(),
+        }];
+        assert_eq!(
+            replacement_summary(source, &one),
+            "Replaced 1 character with 1 character",
+            "a count of one is a word, not a digit"
+        );
+        let batch = vec![
+            SourceTextEdit {
+                range: SourceOffset(0)..SourceOffset(1),
+                replacement: "N".to_owned(),
+            },
+            SourceTextEdit {
+                range: SourceOffset(6)..SourceOffset(7),
+                replacement: "E".to_owned(),
+            },
+        ];
+        assert_eq!(
+            replacement_summary(source, &batch),
+            "Replaced 2 characters with 2 characters · 2 matches"
+        );
+        // A range the source does not cover contributes nothing rather than panicking.
+        let out_of_range = vec![SourceTextEdit {
+            range: SourceOffset(90)..SourceOffset(99),
+            replacement: String::new(),
+        }];
+        assert_eq!(
+            replacement_summary(source, &out_of_range),
+            "Replaced 0 characters with 0 characters"
+        );
+    }
 
     fn rename_edit(value: &str, cursor: usize) -> RenameEdit {
         RenameEdit {

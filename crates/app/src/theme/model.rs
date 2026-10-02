@@ -139,6 +139,22 @@ pub struct ThemeColors {
     pub editor_code_block_background: Rgba,
     pub minimap_code_block_background: Rgba,
     pub search_match_background: Rgba,
+    /// The background of the *one* search match the find bar is currently on, as opposed to the
+    /// background every match gets.
+    ///
+    /// Deliberately its own role rather than a brighter use of [`Self::search_match_background`].
+    /// The two say different things: the plain colour says "this text matches", the active one says
+    /// "and this is the one you are on". Sharing one colour left the counter naming a match the eye
+    /// could not pick out of its neighbours, which is exactly the ambiguity the find bar's steppers
+    /// were reshaped to remove.
+    pub active_search_match_background: Rgba,
+    /// The stroke around every find-bar match. A light grey in both palettes.
+    ///
+    /// The match set has no background of its own -- the outline *is* the highlight -- so this is a
+    /// foreground-weight colour rather than a surface one: it has to stay legible as a 1 px line over
+    /// the editor background, on top of whatever syntax colour the matched text happens to have. The
+    /// alpha keeps a dense set of matches from turning into a grid.
+    pub search_match_outline: Rgba,
     pub markdown_highlight_background: Rgba,
     /// Band over the Read Aloud "line being spoken". A light yellow in both palettes.
     ///
@@ -191,6 +207,8 @@ impl ThemeColors {
             editor_code_block_background: rgba(0x282c34ff),
             minimap_code_block_background: rgba(0x343a44ff),
             search_match_background: rgba(0x6f5d24ff),
+            active_search_match_background: rgba(0xc9a12bff),
+            search_match_outline: rgba(0xc3ccd8a6),
             markdown_highlight_background: rgba(0x5f5224cc),
             read_aloud_line_background: rgba(0xffe9a33c),
             border: rgba(0x35393fff),
@@ -236,6 +254,8 @@ impl ThemeColors {
             editor_code_block_background: rgba(0xf1f3f5ff),
             minimap_code_block_background: rgba(0xdde3eaff),
             search_match_background: rgba(0xf2d96b99),
+            active_search_match_background: rgba(0xf5b942e6),
+            search_match_outline: rgba(0x6b7684b3),
             markdown_highlight_background: rgba(0xffe98acc),
             read_aloud_line_background: rgba(0xf2c94c4d),
             border: rgba(0xd0d5ddff),

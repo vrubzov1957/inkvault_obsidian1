@@ -47,6 +47,21 @@ pub const CHECK: &str = "icons/check.svg";
 /// the file it shows, so the glyph has to be visible without hovering or opening a menu.
 pub const LOCK: &str = "icons/lock.svg";
 
+// The find bar's own glyphs. A chevron is the wrong shape for the replace-mode toggle -- a bare
+// downward chevron reads as "expand this row", which is what it does, but it is also the shape the
+// match steppers use, and the two controls do unrelated things. These four are the bar's controls
+// only, so none of them can be confused with a navigation arrow elsewhere in the shell.
+/// Widen the bar to the editor's width: a shaft with the head on the left, the edge it grows to.
+pub const FIND_WIDEN: &str = "icons/find-widen.svg";
+/// Return the bar to its standard width: the same shaft with the head on the right.
+pub const FIND_NARROW: &str = "icons/find-narrow.svg";
+/// Toggle the replace row: two opposed arrows, the shape every editor uses for "replace".
+pub const FIND_REPLACE_TOGGLE: &str = "icons/find-replace-toggle.svg";
+/// Replace the active match and step to the previous one: an up arrow carrying a text mark.
+pub const FIND_REPLACE_UP: &str = "icons/find-replace-up.svg";
+/// Replace the active match and step to the next one.
+pub const FIND_REPLACE_DOWN: &str = "icons/find-replace-down.svg";
+
 /// Every bundled icon path, listed through the constants above so this array cannot drift from
 /// them. `assets::Assets` is a whitelist: a path that is missing there resolves to `None` and the
 /// `Svg` element paints nothing, which shows up in the UI as an empty control rather than as an
@@ -99,6 +114,11 @@ pub const ALL: &[&str] = &[
     MORE,
     CHECK,
     LOCK,
+    FIND_WIDEN,
+    FIND_NARROW,
+    FIND_REPLACE_TOGGLE,
+    FIND_REPLACE_UP,
+    FIND_REPLACE_DOWN,
 ];
 
 #[must_use]

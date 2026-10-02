@@ -5340,3 +5340,225 @@ artifacts the cut accepts.
   configured provider actually returns (MPEG-2 Layer III, 24 kHz, 97 frames): the offset lands past the
   ID3v2 tag at a frame boundary, and `/usr/bin/afinfo` reads the result back as a well-formed `MPG3`
   stream whose packet count is exactly the original minus the frames dropped.
+
+## 35.37. Iteration 54 — a query edit highlights without moving the viewport, the steppers stop at the ends, the bar has two widths, and a regex replacement expands its captures
+
+Amends `35.26` (Iteration 49's find-bar viewport ownership) by ADR-0050. The document-change half of
+that rule stands: a result that arrives because the document changed under an open bar still refreshes
+the match set in place and never moves the viewport. What changes is the query half.
+
+- **Highlighting is automatic; moving the reader is not.** Iteration 49 split the viewport's owners
+  into "the query asked for it" and "the document changed under it", and gave the query path the right
+  to scroll. The report that produced this amendment is the same complaint that produced Iteration 49 —
+  typing yanks the viewport — one field over: the writer types in the *query* field to see what
+  matches, and the note jumps out from under the caret editing it. A surface may recompute and repaint
+  as often as its inputs change; only an explicit request may move the viewport. The two questions that
+  `navigate_on_result` answered together — *re-anchor the active index on the caret* and *move the
+  viewport* — are now two flags, `anchor_on_result` and `reveal_on_result`, because both can be pending
+  for the same result.
+- **An unnamed control must not wrap.** `↓` at the last match jumped to the top of the note, which is
+  indistinguishable from a failed search: the reader gets no sign the search went round. The steppers
+  now stop at either end and raise a transient notice naming the control that does wrap. The `Find`
+  button — the forward step with the edge behaviour reversed — is that control, and it is the only one
+  that wraps, because a control the reader pressed *by name* can be expected to keep going. The rule is
+  about the label, not the direction.
+- **A reveal target after an edit is an offset, not an index.** A replacement rewrites the document, so
+  the match set that arrives afterwards is a different list: the replaced match may be gone and every
+  later match has moved by the length difference. An index chosen before the edit names a different
+  match after it; an offset survives the edit for the cases that matter, because text before the
+  replaced match is untouched. `FindRevealAnchor::FirstAtOrAfter` / `LastBefore` carry the offset, and
+  `apply_find_result` resolves it to an index because that is where the new set exists.
+- **A surface whose shape is fixed may not grow to hold an error.** The regex parser message was
+  formatted into the counter's cell of an absolutely-positioned, content-sized bar, so a sentence —
+  and the parser quotes the offending pattern, so it is sometimes a long one — widened the whole
+  surface and moved the controls the pointer was travelling towards. The message is gone from the bar;
+  the regex toggle carries the state instead, red when the pattern does not compile and blue when it
+  does, and the message goes to the transient notice, deduped so it fires once per distinct message
+  rather than on every keystroke that keeps the pattern invalid.
+- **One builder turns a query into a regex.** The literal escape vs. the raw pattern, and the
+  case-insensitivity, live in `build_find_regex`, and both the matcher and the replacer call it. A
+  second builder is how a matcher and a replacer come to disagree about whether `(` opens a group.
+- **A replacement expands its captures only when the match is re-taken identically.** With the regex
+  toggle present and highlighted the writer has been told the query is a pattern, so `$1` in the
+  replacement is a capture reference by every convention the toggle implies; the bar was the only
+  surface in the app that disagreed with its own switch. `expand_replacement` re-takes the match at
+  `range.start` and expands with the `regex` crate's own grammar (`$1`, `${name}`, `$0`, `$$`) **only
+  when the re-taken match spans exactly `range`** — a range from a filtered (whole-word) set or from a
+  superseded revision falls back to the literal template, which is the safe direction. Literal mode
+  never expands, because `$1` is then two characters with no group to name. A writer who wants a
+  literal `$1` in regex mode writes `$$1`.
+- **Two widths, chosen by an explicit control, and a fixed standard width.** The bar is a set of hit
+  targets: a bar that widened when the query stopped matching would move the button the pointer was
+  heading for, so the standard width is fixed rather than content-sized — which is also what lets the
+  two rows share one column template. `Full` spans the editor between its left inset and the
+  minimap-aware right inset and is bounded below by a minimum width, so a narrow editor lets the bar
+  overflow its right inset rather than squeezing its own controls to nothing: an overflowing control is
+  still reachable, a zero-width one is not.
+- **One column template for both rows.** The requested alignment (`replace ↓` exactly under `↓`) is a
+  shared `FIND_BAR_COLUMNS` constant, not two inline builder chains, because this gpui version has no
+  grid builder and a template that is data can be asserted by a test. The counter moved out of the
+  query row into its own full-width strip, which is what let the columns be fixed at all — and anything
+  that measured the counter's old position has to be re-read against the strip.
+- **The active match is its own colour role.** The plain match colour says "this text matches"; the
+  active one says "and this is the one you are on". Borrowing the plain colour for both left the `X/Y`
+  counter naming a match the eye could not find — and with the automatic scroll removed, the counter and
+  the highlight are now the *only* cues for which match is current. The active background is painted
+  after the match background and before the selection, so the writer's own selection still outranks
+  every search decoration; it is populated only when the painted ranges are the *find bar's* set,
+  because the sidebar search highlight is a set with no position and taking an index from it would mark
+  a match the counter never named.
+- **Regex delimiters are shaded by a character rule, not by parsing.** The query field draws
+  `( ) [ ] { }` a shade lighter, and only while the regex toggle is on: with regex off a `[` is a
+  literal `[`, and shading it would claim a meaning it does not have. The ranges come from a character
+  scan, not a parse — the field shows the writer their own text while they are still typing it, and a
+  half-finished group would make a real parser disagree with itself between two keystrokes. Each field
+  segment is one `StyledText` with per-range highlights rather than one element per character, because
+  the text layout is what preserves the spaces inside a query and a layout seam next to every shaded
+  character would let them collapse.
+
+## 35.38. Iteration 54 correction — the tab-lock row names the state in both halves
+
+Amends `35.32` (ADR-0045 §3) by ADR-0051. Only the illustrative line is replaced; the rule the same
+section states in prose stands and is what this correction implements.
+
+- **A record's prose is normative and its sample is illustrative.** `35.32` states the rule — "Both halves
+  change, not just the one the report named — `"Lock"` next to a tick is the same contradiction as
+  `"Unlock"` next to a tick" — and then shows a line of code that changes one half. The application was
+  written from the sample, so since iteration 52 it has labelled the unlocked state with the command word
+  its own record rejected. When a record disagrees with itself, the sentence that states the rule is the
+  rule; a sample is an example of it, and an example that contradicts the rule is a typo in the example.
+- **A guard that fails on the clean tree is a defect, never a pass.** The iteration-54 gate came back
+  `FAIL=1` on a guard whose two assertions could not both hold — one required the literal `else { "Lock" }`
+  to be present and the next required `"Lock"` to be absent. A guard is not merely "unproven" when it
+  cannot pass on the tree it pins: it is **broken**, exactly as the mutation harness reports `BROKEN`
+  separately from `VACUOUS`. A broken guard reads as a green light that is not there, and it hides the
+  regression it was written to catch.
+- **A checkmark row names the state in both halves.** The pair is `"Locked"` / `"Unlocked"`, which is the
+  ADR-0043 rule `35.32` cites: when the row itself renders the truth, the label describes the truth. One
+  half a state name and one half a command reads as "the checked one is the action".
+
+## 35.39. Iteration 54 (second pass) — the find bar is a grid, a match is an outline, and a windowless app reopens
+
+- **A shared column template lines up two rows only if their trailing runs are reconciled explicitly.**
+  The find bar's query row ends with five children (`Find`, `↓`, `↑`, `⇄`, `×`) and its replace row with
+  four (`Replace`, `r↓`, `r↑`, `All`). `FIND_BAR_COLUMNS` is seven columns; `All` is one child that spans
+  the last two and is therefore one gap *wider* than the columns it covers, which is exactly the
+  difference between the two rows' child and gap counts. One child per template entry, plus one equal
+  gap, lines the rows up only when the rows have the same number of children — which they do not, so the
+  arithmetic is what lines them up, not the template. The template's flexible column is the field, pinned
+  at compile time by `const _: () = assert!(FIND_BAR_COLUMNS[FIND_BAR_FIELD_COLUMN] == 0.0);`.
+- **A control whose size is a design decision may not be a flex shrink candidate.** gpui's `flex_shrink`
+  defaults to `1.0`, so one `w_full()` in a row makes the row overflow by construction and the shrink is
+  distributed across the flexible child *and* every fixed one. The find bar's fields are `flex_1`
+  (`flex-basis: 0`, so the field is exactly what is left over) and every other child is `flex_none`.
+- **A control's hit target and its affordance are separate decisions.** The width control is a 14 px
+  full-height gutter — the hit target is the whole block — holding a 12 px chevron inset 4 px from the
+  top. A square button there competed with the mode toggles for the same corner of the bar.
+- **Pointer traffic decides relative control sizes.** The steppers and the close button are 28 px because
+  the pointer travels to them while searching; the mode toggles are 20 px because they are set once. The
+  option column is one fixed width on both rows even though the rows carry different toggles, so `W` sits
+  under `Aa` and the replace field starts at the same x as the query field.
+- **A blink may change a colour and nothing else.** An element whose presence is periodic may not be an
+  element the layout positions. The find field's caret slot is keyed off `focused`, not off the blink
+  phase; keying it off the blink moved the placeholder by the caret's width twice a second.
+- **A message belongs to the surface whose state it describes.** The find bar has its own event strip —
+  `FindEvent { message, is_error, expires_at }` on `FindState`, raised by `show_find_event`, expired by
+  the frame `tick()`. While an event is live the strip shows it; when it expires the match counter comes
+  back with no dismissal step. The regex error, both "no more matches" notices, both "replaced · no more
+  matches" notices and "nothing to replace" all live there. A toast over the note being searched is the
+  wrong surface for a statement about the search.
+- **A decoration that is not a highlight is not a `HighlightStyle`.** `HighlightStyle` has no border
+  field, so a match *outline* has to be a `PaintQuad` from a `canvas` sibling placed after the text
+  child. The outlined set is its own decoration field (`BlockDecorations::find_matches`), separate from
+  the filled `search_matches`, because the Read Aloud chunk is appended to `search_matches` for the
+  duration of playback and would have lost its fill whenever the find bar was open. It is also part of
+  `editor_block_has_dynamic_decorations`, without which a match-only row takes the cached static path and
+  every outline on it vanishes.
+- **A range that spans visual rows is one rectangle per row.** `match_row_segments(boundaries, len,
+  range)` is a pure function over the wrap boundaries so it is testable without a shaped layout, and it
+  follows the same "a boundary byte opens the row below" rule the paint does. The closing row comes from
+  `end - 1` and not from `end`: a range that stops exactly on a wrap boundary ends on the row above it,
+  and asking about `end` opens a row the range never reaches. Each row's x is the layout's left edge plus
+  the offset within the row, never the absolute x of the range's first byte.
+- **A stroke on text is drawn outside it.** gpui paints a border *inside* the quad's bounds and the
+  bounds here are the text's own extent, so the outline is dilated by its own width — otherwise every
+  match loses a pixel off its first and last glyph. The stroke is 1 px with a 1.5 px corner radius, and
+  only the current match is filled (`ACTIVE_SEARCH_MATCH_BG`); the set itself has no background.
+- **One function answers "what does the app show when it has no window".** `open_main_window_with` is
+  called by both the cold start's no-paths branch and `reopen_main_window`, so a reopened vault gets the
+  same instance lock, scan and session as a freshly launched one — and in particular re-acquires the
+  `VaultInstanceLock` that closing the window dropped. A reopen that reimplemented window creation would
+  be a second place for the lock to be set up differently.
+- **`App::on_reopen` is the platform's "no windows" signal, and it is inert on Linux and Windows in gpui
+  0.2.2.** Both backends store the callback and never invoke it. Registering the handler is the complete
+  fix available at this layer; a platform-complete fix needs a gpui change. A handler that recreates a
+  window must still check `cx.windows().is_empty()` itself, because the promise belongs to the backend.
+
+## 35.40. Iteration 54 (third pass) — a rectangle over wrapped text, a caret that is always there, and a strip that is a readout
+
+Append-only amendment recording [ADR-0053](../adr/0053-iteration-54-third-pass-the-strip-reads-from-the-left-and-a-match-outline-covers-every-row.md).
+It replaces five rules from ADR-0050 and ADR-0052; the quotations are in that record's `Supersedes:`
+header. Nothing above this section changes.
+
+- **A caret whose *presence* is conditional is a caret that moves the text, whatever the condition
+  is.** ADR-0052 §5 keyed the caret slot off `focused` instead of off the blink and removed the
+  twice-a-second twitch; it left the once-per-click one, because the slot still appeared the moment
+  the field took the keyboard and the placeholder sits after it in the same flex row. The slot is now
+  a child of the field in every state and only its colour is conditional. An offset that never changes
+  is not a movement.
+- **A rectangle over wrapped text is (left edge, the row's own y, the glyph difference, the line
+  height).** Any of the four taken from somewhere else is a rectangle in the wrong place. The x is
+  `bounds.left()` — every wrapped row is painted from `origin.x`, so the offset within the row is the
+  row's *width* and never its x. This is the same shape `spoken_row_extent` returns for the Read Aloud
+  band, and for the same reason. ADR-0052 §7 stated the rule as "the layout's left edge plus the offset
+  within the row", which the implementation resolved into the unwrapped glyph x of the row's first
+  byte — the absolute x it was explicitly warning against.
+- **The layout's wrap boundaries are offsets into one source line, so a document range has to be
+  rebased on its line start before it can be compared with one.** `TextSystem::shape_text` splits on
+  `\n` and shapes each line from its own text, so `glyph.index` is line-relative while a match range is
+  block-relative. `line_start_for_offset` is the one place that answers where a line starts; it clamps
+  and walks back to a `char` boundary, because it runs inside a paint closure where a panic is a dead
+  window.
+- **The row's top is the row's own y, not the block's plus a row count.** `bounds.top() +
+  line_height * row` is the row's top only for the block's *first* source line: a block is several
+  lines and any of them may wrap. `caret_position_for_index` answers the real position and already
+  resolves a byte on a wrap boundary to the row below — the convention this file uses everywhere.
+- **An option is turned on because it changes an answer the writer can see.** `build_find_regex` sets
+  `multi_line(true)`, because the crate's default anchors `^` and `$` to the ends of the *haystack* and
+  a `^word` typed after a newline matched nothing at all. `dot_matches_new_line` stays off — `.` not
+  matching a line ending is what makes `.*` a line pattern rather than the whole note — and `crlf`
+  stays off because the document source is normalised to `\n` on load, so it would be a flag that
+  changes nothing.
+- **A readout is not a control.** The find bar's strip is left-aligned (the row above starts at the
+  left), pale (`FIND_STRIP_COUNTER_ALPHA` 0.65, `FIND_STRIP_EMPTY_ALPHA` 0.35, `FIND_STRIP_EVENT_ALPHA`
+  0.85), and cross-faded: the counter and the message are two stacked layers whose alphas sum to one.
+  `FIND_EVENT_TTL` is 3 s and the fade is 160 ms, and the message outlives its expiry by one fade so
+  the strip fades back instead of cutting. **The fade is driven from `tick`, not from the render** — a
+  render-driven fade animates at whatever rate the view happens to repaint at, which is exactly when
+  the strip is not moving.
+- **`Find` shows, `Replace` replaces, the arrows move.** `Find` reveals the match the counter names and
+  never touches `active_index`; it does not step and does not wrap. The advance a writer sees after
+  editing a query is the *re-anchor* the new result performs, so the requested behaviour falls out of
+  a control that does strictly less. `Replace` replaces in place with no re-anchor and no reveal — and
+  because the replaced match leaves the next match set, the untouched index lands on the *next* match
+  by arithmetic rather than by a decision.
+- **A replacement reports itself in characters, measured before the edit.** `apply_find_replacement`
+  returns `replacement_summary(source, edits)` — `Replaced 5 characters with 3` — because the matched
+  text is gone by the time the message is read and its length is the only evidence left. Every message
+  in that path, including the failures, is find-local and goes on the strip; `show_notice` is no longer
+  reachable from any find-bar path.
+- **Shade what can be recognised locally.** The pattern's syntax is `^ $ . * + ? ( ) [ ] { } |`, and an
+  escape takes the shading onto itself instead of onto the character it protects. This is still not a
+  parse — a half-finished group would make a real parser disagree with itself between two keystrokes —
+  but an escape always consumes exactly the next character, which is why it is the one piece of syntax
+  that can be recognised without understanding the pattern around it. Group matching, class ranges and
+  quantifier bodies stay out of scope.
+- **A control's glyph is centred in its hit target, and it points at the change, not at the control.**
+  The width gutter stretches to the block's height and its chevron is centred; a single left chevron
+  widens and a single right chevron narrows. A pair of outward/inward chevrons describes a gesture and
+  says nothing about the state the bar is in.
+- **A guard whose name states a rule that has changed is renamed, not kept.** Four Iteration 54 guards
+  were renamed with this pass (`…only the Find control wraps` → `…Find only re-finds, and Replace stays
+  put`; `…shaded by a character rule` → `…the regex syntax is shaded and an escape protects what
+  follows`; `…keyed off focus, not off the blink` → `…always in the layout and only its colour
+  changes`; `…for five seconds` → `…cross-fade on the strip for three seconds`).

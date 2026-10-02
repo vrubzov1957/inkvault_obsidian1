@@ -1,7 +1,8 @@
 use crate::ui::{
     shell::{
-        BG_CODE, EDITOR_SELECTION_BG, EDITOR_TEXT, ERROR, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS,
-        MARKDOWN_HEADING, MARKDOWN_HIGHLIGHT_BG, MARKDOWN_LINK, MARKDOWN_STRONG, SEARCH_MATCH_BG,
+        ACTIVE_SEARCH_MATCH_BG, BG_CODE, EDITOR_SELECTION_BG, EDITOR_TEXT, ERROR,
+        MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS, MARKDOWN_HEADING, MARKDOWN_HIGHLIGHT_BG,
+        MARKDOWN_LINK, MARKDOWN_STRONG, SEARCH_MATCH_BG,
     },
     syntax,
 };
@@ -18,6 +19,24 @@ pub struct BlockDecorations {
     pub caret: Option<SourceOffset>,
     pub caret_visible: bool,
     pub search_matches: Arc<[Range<SourceOffset>]>,
+    /// The find bar's own match set, drawn as an outline rather than a fill.
+    ///
+    /// Deliberately not folded into [`Self::search_matches`], even though both are "ranges that
+    /// matched a query". They are drawn differently and belong to different surfaces: this one is the
+    /// in-note find bar, whose matches are outlined with a transparent background so the text stays
+    /// readable and only the current match is filled; `search_matches` is the sidebar/global search
+    /// highlight and the Read Aloud spoken chunk, which are filled backgrounds. One field with a flag
+    /// would have made the Read Aloud chunk lose its fill the moment the find bar was open, because
+    /// the chunk's ranges are appended to `search_matches` for the duration of playback.
+    pub find_matches: Arc<[Range<SourceOffset>]>,
+    /// The one match the find bar is currently on, when it is one of `search_matches`.
+    ///
+    /// A separate field rather than a flag on `search_matches` because the two are drawn
+    /// differently and only one of them is a set: every match gets the match background, and this
+    /// one additionally gets the active background. It is also the only reason the counter and the
+    /// highlight can be checked against each other -- `X/Y` names a match, and this is where that
+    /// match is.
+    pub active_search_match: Option<Range<SourceOffset>>,
     pub misspellings: Arc<[Range<SourceOffset>]>,
     /// The source offset Read Aloud most likely is speaking right now, derived from the elapsed
     /// fraction of the current chunk's audio. It is a hint, not an authority: the whole spoken chunk
@@ -56,6 +75,21 @@ pub struct PreparedBlock {
     /// in this row. The renderer resolves it to a wrapped-row rectangle; `prepare` is where the
     /// source→visible mapping lives, so it is the only place that can produce this index correctly.
     pub read_aloud_byte: Option<usize>,
+    /// The find bar's matches as **visible byte ranges** of [`Self::text`], for the renderer's
+    /// outline overlay.
+    ///
+    /// Not a `HighlightStyle`, because the outline is not a highlight: `HighlightStyle` has no
+    /// border, so an outline has to be painted as a quad on top of the text. The ranges are already
+    /// mapped through this row's runs here, which is the only place that mapping exists -- the
+    /// renderer would otherwise have to redo it, and a second implementation of a source→visible map
+    /// is a second place for it to be wrong.
+    pub find_match_ranges: Vec<Range<usize>>,
+    /// The one of [`Self::find_match_ranges`] the find bar is on, when this row holds it.
+    ///
+    /// The outline is the same geometry for every match; only the stroke colour differs, and the
+    /// active match's stroke is the active-match colour so the current match is identifiable even
+    /// where its yellow fill is washed out by a light theme or by syntax colour underneath.
+    pub active_find_match: Option<Range<usize>>,
 }
 
 #[must_use]
@@ -156,6 +190,8 @@ pub fn prepare_with_document_language(
     let mut highlights = Vec::new();
     let mut caret_byte = None;
     let mut read_aloud_byte = None;
+    let mut find_match_ranges: Vec<Range<usize>> = Vec::new();
+    let mut active_find_match: Option<Range<usize>> = None;
     let mut markdown_highlight_active = false;
     for run in &block.runs {
         if matches!(run, VisualRun::HiddenHighlight { .. }) {
@@ -235,25 +271,67 @@ pub fn prepare_with_document_language(
                 },
             );
         }
-        let visible_search_matches = source_range.as_ref().map_or_else(Vec::new, |source_range| {
-            decorations
-                .search_matches
-                .iter()
-                .filter_map(|search| {
-                    let match_start = search.start.0.max(source_range.start.0);
-                    let match_end = search.end.0.min(source_range.end.0);
-                    if match_start >= match_end {
-                        return None;
-                    }
-                    if !replacement
-                        && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
-                    {
-                        Some(match_start - source_range.start.0..match_end - source_range.start.0)
-                    } else {
-                        Some(0..value.len())
-                    }
-                })
-                .collect::<Vec<_>>()
+        // One source→visible mapper for every range set. A source→visible map written twice is a
+        // source→visible map that disagrees with itself the first time a run is a replacement.
+        let visible_ranges = |ranges: &[Range<SourceOffset>]| -> Vec<Range<usize>> {
+            source_range.as_ref().map_or_else(Vec::new, |source_range| {
+                ranges
+                    .iter()
+                    .filter_map(|range| {
+                        let match_start = range.start.0.max(source_range.start.0);
+                        let match_end = range.end.0.min(source_range.end.0);
+                        if match_start >= match_end {
+                            return None;
+                        }
+                        if !replacement
+                            && source_range.end.0.saturating_sub(source_range.start.0)
+                                == value.len()
+                        {
+                            Some(
+                                match_start - source_range.start.0
+                                    ..match_end - source_range.start.0,
+                            )
+                        } else {
+                            Some(0..value.len())
+                        }
+                    })
+                    .collect()
+            })
+        };
+        let visible_search_matches = visible_ranges(&decorations.search_matches);
+        // The find bar's set, mapped the same way. The renderer turns these into outline quads rather
+        // than `HighlightStyle`s, so they are collected across the whole row instead of being handed
+        // to `push_composed_highlights` -- and shifted by the run's own offset, because
+        // `visible_ranges` answers in run-relative bytes and a quad needs row-relative ones.
+        find_match_ranges.extend(
+            visible_ranges(&decorations.find_matches)
+                .into_iter()
+                .map(|range| start + range.start..start + range.end),
+        );
+        if active_find_match.is_none() {
+            active_find_match = decorations
+                .active_search_match
+                .as_slice()
+                .first()
+                .and_then(|range| visible_ranges(std::slice::from_ref(range)).first().cloned())
+                .map(|range| start + range.start..start + range.end);
+        }
+        // The active match is narrowed to this block exactly as the match set is, so the two cannot
+        // disagree about which bytes the block holds.
+        let visible_active_match = source_range.as_ref().and_then(|source_range| {
+            let active = decorations.active_search_match.as_ref()?;
+            let match_start = active.start.0.max(source_range.start.0);
+            let match_end = active.end.0.min(source_range.end.0);
+            if match_start >= match_end {
+                return None;
+            }
+            if !replacement
+                && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
+            {
+                Some(match_start - source_range.start.0..match_end - source_range.start.0)
+            } else {
+                Some(0..value.len())
+            }
         });
         let visible_misspellings = if replacement
             || style == TextStyleId::Code
@@ -292,6 +370,7 @@ pub fn prepare_with_document_language(
             HighlightOverlays {
                 syntax_spans: &syntax_spans,
                 search_matches: &visible_search_matches,
+                active_match: visible_active_match.as_ref(),
                 misspellings: &visible_misspellings,
                 selection: visible_selection.as_ref(),
             },
@@ -343,6 +422,8 @@ pub fn prepare_with_document_language(
         primary_style,
         image: standalone_image,
         read_aloud_byte,
+        find_match_ranges,
+        active_find_match,
     }
 }
 
@@ -489,10 +570,12 @@ fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> Highlig
 }
 
 /// Overlay inputs composed on top of one base text style. Grouped so the composition helper takes
-/// one overlay value instead of four parallel slice arguments that callers could transpose.
+/// one overlay value instead of five parallel slice arguments that callers could transpose.
 struct HighlightOverlays<'a> {
     syntax_spans: &'a [syntax::SyntaxHighlight],
     search_matches: &'a [Range<usize>],
+    /// The one match the find bar is on, if this block holds it.
+    active_match: Option<&'a Range<usize>>,
     misspellings: &'a [Range<usize>],
     selection: Option<&'a Range<usize>>,
 }
@@ -507,13 +590,16 @@ fn push_composed_highlights(
     let HighlightOverlays {
         syntax_spans,
         search_matches,
+        active_match,
         misspellings,
         selection,
     } = overlays;
     let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
+    let active_boundary_count = if active_match.is_some() { 2 } else { 0 };
     let mut boundaries = Vec::with_capacity(
         2 + syntax_spans.len() * 2
             + search_matches.len() * 2
+            + active_boundary_count
             + misspellings.len() * 2
             + selection_boundary_count,
     );
@@ -526,6 +612,10 @@ fn push_composed_highlights(
     for search in search_matches {
         boundaries.push(search.start.min(len));
         boundaries.push(search.end.min(len));
+    }
+    if let Some(active_match) = active_match {
+        boundaries.push(active_match.start.min(len));
+        boundaries.push(active_match.end.min(len));
     }
     for misspelling in misspellings {
         boundaries.push(misspelling.start.min(len));
@@ -556,6 +646,11 @@ fn push_composed_highlights(
             .any(|search| search.start <= start && end <= search.end)
         {
             highlight.background_color = Some(Hsla::from(SEARCH_MATCH_BG));
+        }
+        // After the match background and before the selection, so the active match reads as "this
+        // match, specifically" without overruling the writer's own selection.
+        if active_match.is_some_and(|active| active.start <= start && end <= active.end) {
+            highlight.background_color = Some(Hsla::from(ACTIVE_SEARCH_MATCH_BG));
         }
         if misspellings
             .iter()
@@ -713,6 +808,8 @@ mod tests {
             caret: Some(SourceOffset(4)),
             caret_visible: true,
             search_matches: Arc::from([]),
+            active_search_match: None,
+            find_matches: Arc::from([]),
             misspellings: Arc::from([]),
             read_aloud_offset: None,
         };
@@ -806,6 +903,8 @@ mod tests {
                 caret: None,
                 caret_visible: false,
                 search_matches: Arc::from([]),
+                active_search_match: None,
+                find_matches: Arc::from([]),
                 misspellings: Arc::from([]),
                 read_aloud_offset: None,
             },
@@ -844,6 +943,8 @@ mod tests {
                 caret: None,
                 caret_visible: false,
                 search_matches: Arc::from([SourceOffset(0)..SourceOffset(5)]),
+                active_search_match: None,
+                find_matches: Arc::from([]),
                 misspellings: Arc::from([]),
                 read_aloud_offset: None,
             },
@@ -882,6 +983,8 @@ mod tests {
                 caret: None,
                 caret_visible: false,
                 search_matches: Arc::from([]),
+                active_search_match: None,
+                find_matches: Arc::from([]),
                 misspellings: Arc::from([SourceOffset(6)..SourceOffset(11)]),
                 read_aloud_offset: None,
             },
@@ -891,6 +994,82 @@ mod tests {
                 && style.underline.is_some_and(|underline| underline.wavy)
                 && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
         }));
+    }
+
+    /// The three match/selection backgrounds are layered, not alternatives: every match gets the
+    /// match colour, the one the find bar is on gets the active colour instead, and the writer's own
+    /// selection still outranks both.
+    #[test]
+    fn the_active_match_outranks_the_match_colour_and_the_selection_outranks_that() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(17),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(17),
+                text: "hello world hello".into(),
+                style: TextStyleId::Body,
+            }],
+        };
+        let background_of = |highlights: &[(Range<usize>, HighlightStyle)], span: Range<usize>| {
+            highlights
+                .iter()
+                .find(|(range, _)| range == &span)
+                .and_then(|(_, style)| style.background_color)
+        };
+        let prepared = prepare(
+            &block,
+            &BlockDecorations {
+                selection: None,
+                caret: None,
+                caret_visible: false,
+                search_matches: Arc::from([
+                    SourceOffset(0)..SourceOffset(5),
+                    SourceOffset(12)..SourceOffset(17),
+                ]),
+                active_search_match: Some(SourceOffset(0)..SourceOffset(5)),
+                find_matches: Arc::from([]),
+                misspellings: Arc::from([]),
+                read_aloud_offset: None,
+            },
+        );
+        assert_eq!(
+            background_of(&prepared.highlights, 0..5),
+            Some(Hsla::from(ACTIVE_SEARCH_MATCH_BG)),
+            "the match the bar is on must be the active one"
+        );
+        assert_eq!(
+            background_of(&prepared.highlights, 12..17),
+            Some(Hsla::from(SEARCH_MATCH_BG)),
+            "the other matches keep the plain match colour"
+        );
+
+        // A selection over the active match still wins: the writer's own selection is not a search
+        // decoration and must not be repainted by one.
+        let prepared = prepare(
+            &block,
+            &BlockDecorations {
+                selection: Some(SourceOffset(12)..SourceOffset(17)),
+                caret: None,
+                caret_visible: false,
+                search_matches: Arc::from([SourceOffset(12)..SourceOffset(17)]),
+                active_search_match: Some(SourceOffset(12)..SourceOffset(17)),
+                find_matches: Arc::from([]),
+                misspellings: Arc::from([]),
+                read_aloud_offset: None,
+            },
+        );
+        assert_eq!(
+            background_of(&prepared.highlights, 12..17),
+            Some(Hsla::from(EDITOR_SELECTION_BG))
+        );
     }
 
     #[test]

@@ -267,7 +267,7 @@ check "Git rename preflight checks file history" grep_q 'GitRequest::HasHistory'
 check "Git rename is serialized through git mv" grep_q 'move_command.args\(\["mv", "--"\]\)' crates/app/src/git/command.rs
 check "Git history enables rename and copy detection" bash -c 'grep -q '"'"'"--find-renames"'"'"' crates/app/src/git/command.rs && grep -q '"'"'"--find-copies"'"'"' crates/app/src/git/command.rs'
 check "search FTS schema carries relative path" grep_q 'file_name, title, rel_path, body' crates/search-index/src/schema.rs
-check "search final-token body prefix is host generated and literal-safe" bash -c 'gq -q "literal_fts_query_with_options" crates/search-index/src/query.rs && gq -q "let prefix = format!" crates/search-index/src/query.rs && gq -q "branch in `body`" crates/search-index/src/query.rs'
+check "search final-token body prefix is host generated and literal-safe" bash -c 'gq -q "literal_fts_query_with_options" crates/search-index/src/query.rs && gq -q "let prefix = format!" crates/search-index/src/query.rs && gq -q "branch in \`body\`" crates/search-index/src/query.rs'
 check "query intelligence stays inside search-index" test -f crates/search-index/src/query_intelligence.rs
 check "query correction uses FTS vocabulary instead of a second tokenizer" grep_q "fts5vocab\(main, 'notes_fts', 'col'\)" crates/search-index/src/vocab.rs
 check "theme constants do not call non-const gpui::rgba" not_grep '^pub const .*gpui::rgba\(' crates/app/src/ui/shell.rs
@@ -1904,16 +1904,31 @@ check "Iteration 48 architecture decision handbook amendment and report are bund
 # handle, editor-only zoom, animated editor scrolling, the new-note caret, the post-commit list
 # crash, and search-field selection. These are source-level structural guards; the Cargo tests
 # named in each guard remain authoritative.
-check "Iteration 49 the find bar only moves the viewport when the query asks for it" bash -c 'gq -q "pub navigate_on_result: bool" crates/app/src/models/find_state.rs && gq -q "navigate_on_result: false," crates/app/src/models/find_state.rs && gq -Fq "let navigate = std::mem::take(&mut self.find.navigate_on_result);" crates/app/src/ui/window.rs && python3 - <<"PY49A"
+# Rewritten in Iteration 54 by ADR-0050: the single flag this guard pinned was split in two. The
+# Iteration 49 half is kept -- a result that arrives because the *document* changed moves nothing --
+# and the amended half is added: a *query* edit anchors the active match without revealing it.
+check "Iteration 54 a query edit anchors without revealing and only an explicit request scrolls" bash -c 'gq -q "pub anchor_on_result: bool" crates/app/src/models/find_state.rs && gq -q "pub reveal_on_result: bool" crates/app/src/models/find_state.rs && gq -q "anchor_on_result: false," crates/app/src/models/find_state.rs && gq -q "reveal_on_result: false," crates/app/src/models/find_state.rs && ! gq -q "navigate_on_result" crates/app/src/models/find_state.rs && ! gq -q "navigate_on_result" crates/app/src/ui/window.rs && python3 - <<"PY54A"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
-start = source.index("let navigate = std::mem::take(&mut self.find.navigate_on_result);")
-body = source[start:start + 900]
-assert "if navigate {" in body, "the scroll must be gated on an explicit request"
-assert "self.scroll_to_active_find_match();" in body, "the gated branch is what scrolls"
-tail = body.split("} else {", 1)[1]
-assert "scroll_to" not in tail, "a result that arrived because the document changed must not move the viewport"
-PY49A'
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+apply = body("apply_find_result")
+assert "let anchor = std::mem::take(&mut self.find.anchor_on_result);" in apply, apply
+assert "let reveal = std::mem::take(&mut self.find.reveal_on_result);" in apply, apply
+assert apply.count("self.scroll_to_active_find_match();") == 1, "exactly one scroll site"
+reveal_at = apply.index("if reveal {")
+scroll_at = apply.index("self.scroll_to_active_find_match();")
+assert reveal_at < scroll_at, "only the reveal branch scrolls"
+assert "scroll_to" not in apply[:reveal_at], "anchoring must not move the viewport"
+anchor_at = apply.index("} else if anchor {")
+assert "scroll_to" not in apply[anchor_at:reveal_at], "a query edit anchors without revealing"
+mutated = body("find_query_mutated")
+assert "self.find.anchor_on_result = true;" in mutated, mutated
+assert "self.find.reveal_on_result" not in mutated, "typing a query must not request a reveal"
+PY54A'
 check "Iteration 49 the cleanup preview pairs each change on one aligned row" bash -c 'gq -q "pub struct TransformPreviewRow" crates/app/src/plugins/transform.rs && gq -q "pub before: Option<TransformPreviewLine>," crates/app/src/plugins/transform.rs && gq -q "pub after: Option<TransformPreviewLine>," crates/app/src/plugins/transform.rs && gq -q "pub rows: Arc<\[TransformPreviewRow\]>" crates/app/src/plugins/transform.rs && gq -q "fn align_preview_rows" crates/app/src/plugins/transform.rs && gq -q "const PREVIEW_ALIGNMENT_CELL_LIMIT: usize = 250_000;" crates/app/src/plugins/transform.rs && ! gq -q "before_lines.get(index)" crates/app/src/ui/window.rs && ! gq -q "after_lines.get(index)" crates/app/src/ui/window.rs && gq -Fq "fn preview_diff_gives_a_deleted_line_its_own_row_instead_of_shifting_the_columns(" crates/app/src/plugins/transform.rs && gq -Fq "fn preview_diff_gives_an_inserted_block_rows_without_a_before_half(" crates/app/src/plugins/transform.rs && gq -Fq "fn preview_diff_alignment_is_bounded_on_a_document_wide_hunk(" crates/app/src/plugins/transform.rs'
 check "Iteration 49 the plugin command chooser keeps its last card fully visible" bash -c 'python3 - <<"PY49C"
 from pathlib import Path
@@ -1934,8 +1949,9 @@ from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
     start = source.index("fn " + name + "(")
-    rest = source[start + 1:]
-    return source[start:start + 1 + rest.index("\n    fn ")]
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
 sidebar = body("begin_search_input_pointer")
 assert "event.click_count >= 3" in sidebar, "the third click selects the whole query"
 assert "event.click_count == 2" in sidebar, "the second click selects the word under the pointer"
@@ -1951,8 +1967,9 @@ source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 assert "set_ui_zoom" not in source, "the application-zoom fallback must be gone, not merely unused"
 def body(name):
     start = source.index("fn " + name + "(")
-    rest = source[start + 1:]
-    return source[start:start + 1 + rest.index("\n    fn ")]
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
 for name in ("on_zoom_in", "on_zoom_out", "on_zoom_reset"):
     handler = body(name)
     assert "zoom_shortcut_targets_editor()" in handler, name + " must consult the target"
@@ -1966,8 +1983,9 @@ from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
     start = source.index("fn " + name + "(")
-    rest = source[start + 1:]
-    return source[start:start + 1 + rest.index("\n    fn ")]
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
 prepare = body("prepare_editor_surface")
 assert prepare.count("request_animated_editor_scroll") >= 2, "both pending-scroll kinds must animate"
 assert "start_pending_editor_scroll_tween" not in prepare, "a tween must not be started inside a render"
@@ -1979,8 +1997,9 @@ from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
     start = source.index("fn " + name + "(")
-    rest = source[start + 1:]
-    return source[start:start + 1 + rest.index("\n    fn ")]
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
 assert "rows.get(index)" in body("render_git_changes_sidebar"), "the change list must degrade on a stale index"
 assert "entries.get(index).cloned()" in body("render_git_history_popup"), "the history list must degrade too"
 PY49G'
@@ -1989,8 +2008,9 @@ from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
     start = source.index("fn " + name + "(")
-    rest = source[start + 1:]
-    return source[start:start + 1 + rest.index("\n    fn ")]
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
 select_all = body("on_select_all")
 editor_at = select_all.index("select_all_editor()")
 assert select_all.index("select_all_search_input()") < editor_at, "a focused sidebar search field takes Cmd+A before the editor"
@@ -2716,8 +2736,9 @@ call = s[s.rindex("checked_row(", 0, start) : s.index(")", start)]
 # The row carries a comment quoting the labels it replaced, and a comment is not the code. Assert on
 # the code only, or the guard would fail on its own explanation.
 code = "\n".join(line for line in call.splitlines() if not line.strip().startswith("//"))
-assert "if locked { \"Locked\" } else { \"Lock\" }" in code, code
-# The quoted literals, not the substring: "Lock" contains "Unlock", and "Locked" contains "Lock".
+assert "if locked { \"Locked\" } else { \"Unlocked\" }" in code, code
+# The quoted literals, not the substring: "Locked" contains "Lock" and "Unlocked" contains "lock", so
+# a bare-substring test would be confused by the state names themselves.
 assert "\"Unlock\"" not in code, "the action label must be gone"
 assert "\"Lock\"" not in code, "the action label must be gone"
 PY52C'
@@ -2817,6 +2838,320 @@ check "Iteration 51 architecture decision handbook amendment and report are bund
 check "Iteration 52 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0045-iteration-52-spoken-line-band-in-chunk-clock-and-right-pane.md && gq -q "ADR-0045" docs/adr/README.md && gq -q "35.32. Iteration 52" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-52-report.md'
 check "Iteration 52 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0046-iteration-52-corrections-spoken-band-over-the-chunk-and-drained-player.md && gq -q "ADR-0046" docs/adr/README.md && gq -q "35.33. Iteration 52 correction" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && tree_grep_q -u "Post-test corrections" docs/iteration_reports/inkvault-iteration-52-report.md'
 check "Iteration 53 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0047-iteration-53-pause-takes-the-player-spoken-projection-and-row-band-extent.md && gq -q "ADR-0047" docs/adr/README.md && gq -q "35.34. Iteration 53" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/adr/0048-iteration-53-corrections-resume-at-position-and-the-row-the-band-covers.md && gq -q "ADR-0048" docs/adr/README.md && gq -q "35.35. Iteration 53 (second pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/adr/0049-iteration-53-third-pass-an-mpeg-audio-stream-is-cut-at-a-frame-boundary.md && gq -q "ADR-0049" docs/adr/README.md && gq -q "35.36. Iteration 53 (third pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-53-report.md'
+
+# Iteration 54: a query edit highlights without moving the viewport, the steppers clamp with the
+# `Find` control as the only wrapper, the bar has two widths off one column template, a regex
+# replacement expands its captures, and the regex toggle carries the syntax-error state. These are
+# source-level structural guards; the Cargo tests named in each guard remain authoritative.
+check "Iteration 54 a regex error is a state of the toggle, never text in the bar" bash -c 'gq -Fq "pub reported_error: Option<String>," crates/app/src/models/find_state.rs && python3 - <<"PY54B"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+render = body("render_find_in_file")
+assert "Regex:" not in render, "a parser message must never be laid into the bar"
+assert "regex_error" in render, "the toggle carries the error state"
+assert "Hsla::from(ERROR)" in render, "an uncompilable pattern turns the regex toggle red"
+apply = body("apply_find_result")
+assert "format!(\"Regex: {}\"" in apply, "the message goes to the transient notice"
+assert "self.find.reported_error" in apply, "and fires once per distinct message"
+PY54B'
+check "Iteration 54 a regex replacement expands its captures and literal mode does not" bash -c 'gq -Fq "pub fn build_find_regex(query: &str, options: FindOptions) -> Result<Regex, String>" crates/app/src/find_in_file.rs && gq -Fq "pub fn expand_replacement(" crates/app/src/find_in_file.rs && gq -Fq "pub fn replacement_edits(" crates/app/src/find_in_file.rs && gq -Fq "fn regex_replacement_substitutes_capture_groups()" crates/app/src/find_in_file.rs && gq -Fq "fn regex_replacement_handles_nested_and_named_groups()" crates/app/src/find_in_file.rs && gq -Fq "fn literal_replacement_keeps_the_dollar_signs_the_writer_typed()" crates/app/src/find_in_file.rs && gq -Fq "fn a_range_the_regex_does_not_reproduce_falls_back_to_the_literal_template()" crates/app/src/find_in_file.rs && gq -Fq "fn whole_word_filtering_does_not_shift_the_expansion()" crates/app/src/find_in_file.rs && python3 - <<"PY54C"
+from pathlib import Path
+source = Path("crates/app/src/find_in_file.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    ends = [source.find(sep, start + 1) for sep in ("\nfn ", "\npub fn ", "\n#[cfg(test)]")]
+    return source[start:min(end for end in ends if end != -1)]
+expand = body("expand_replacement")
+assert "captures_at(source, range.start.0)" in expand, "the match is re-taken at the range start"
+assert "captures.expand(template, &mut expanded)" in expand, "the template is expanded by the regex crate"
+assert "found.start() != range.start.0" in expand and "found.end() != range.end.0" in expand, "expansion is gated on the re-taken match spanning exactly the range"
+assert expand.count("return template.to_owned();") >= 3, "every refusal falls back to the literal template"
+matcher = body("find_matches")
+assert "build_find_regex(query, options)" in matcher, "the matcher and the replacer share one builder"
+edits = body("replacement_edits")
+assert "if !options.regex {" in edits, "literal mode must never touch the template"
+PY54C'
+check "Iteration 54 the steppers clamp, Find only re-finds, and Replace stays put" bash -c 'gq -Fq "const FIND_END_OF_MATCHES_NOTICE" crates/app/src/ui/window.rs && gq -Fq "const FIND_START_OF_MATCHES_NOTICE" crates/app/src/ui/window.rs && gq -Fq "const FIND_NO_MORE_BELOW" crates/app/src/ui/window.rs && gq -Fq "const FIND_NO_MORE_ABOVE" crates/app/src/ui/window.rs && python3 - <<"PY54D"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+step = body("navigate_find_match")
+# An edge is information about this search, so it is raised on the bar own strip and not as an
+# error: the second argument is `false`.
+assert "self.show_find_event(" in step, "the stepper must say it stopped"
+assert "FIND_END_OF_MATCHES_NOTICE" in step and "FIND_START_OF_MATCHES_NOTICE" in step
+assert "false," in step, "running out of matches is not an error"
+assert "% len" not in step, "an unnamed stepper must never wrap"
+reveal = body("reveal_find_match")
+# Find shows the match the counter names. It must not touch the index at all: the advance a writer
+# sees after editing the query is the *re-anchor* the new result performs, not this control moving.
+assert "active_index" not in reveal, "Find shows the current match; it never changes it"
+assert "% len" not in reveal, "and it never wraps"
+assert "show_find_event(" not in reveal, "Find never stops at an edge"
+assert "show_notice(" not in reveal
+replace_step = body("replace_active_find_match_and_navigate")
+assert "self.show_find_event(" in replace_step, "replace-and-step says it stopped too"
+assert "FIND_NO_MORE_BELOW" in replace_step and "FIND_NO_MORE_ABOVE" in replace_step
+assert "false," in replace_step, "and it is not an error either"
+assert "% len" not in replace_step, "replace-and-step must never wrap"
+replace_one = body("replace_active_find_match")
+# Replace neither scrolls nor advances: the writer is looking at the match they are replacing, and
+# the arrows are the only controls that step.
+assert "anchor_on_result = false" in replace_one, "Replace leaves the viewport alone"
+assert "reveal_on_result = false" in replace_one, "and does not scroll to what it just replaced"
+assert "show_find_event(summary" in replace_one, "Replace reports the edit on the strip"
+anchor = body("resolve_find_reveal_anchor")
+assert "% len" not in anchor, "resolving an offset must not wrap either"
+assert "unwrap_or(last)" in anchor and "unwrap_or(0)" in anchor, "each arm stays at the edge it ran into"
+PY54D'
+check "Iteration 54 the bar has two widths and one column template for both rows" bash -c 'gq -Fq "const FIND_BAR_STANDARD_WIDTH: f32 = 560.0;" crates/app/src/ui/window.rs && gq -Fq "const FIND_BAR_MIN_WIDTH: f32 = 430.0;" crates/app/src/ui/window.rs && gq -Fq "const FIND_BAR_COLUMNS: [f32; 7] = [" crates/app/src/ui/window.rs && gq -Fq "const FIND_BAR_FIELD_COLUMN: usize = 1;" crates/app/src/ui/window.rs && gq -Fq "const FIND_BAR_ALL_WIDTH: f32 = FIND_BAR_COLUMNS[5] + FIND_BAR_GAP + FIND_BAR_COLUMNS[6];" crates/app/src/ui/window.rs && gq -Fq "pub enum FindBarWidth" crates/app/src/models/find_state.rs && gq -Fq "pub width: FindBarWidth," crates/app/src/models/find_state.rs && gq -Fq "fn find_bar_columns_leave_a_usable_field_width_on_both_rows()" crates/app/src/ui/window.rs && python3 - <<"PY54F"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+render = body("render_find_in_file")
+assert "FIND_BAR_COLUMNS[2]" in render, "the action column is read back from the template"
+assert "FIND_BAR_OPTIONS_WIDTH * zoom" in render, "the option column is one fixed width on both rows"
+assert "FIND_BAR_ALL_WIDTH * zoom" in render, "All spans the query row last two columns"
+assert "FIND_BAR_WIDEN_STRIP_WIDTH * zoom" in render, "the width strip is a narrow gutter, not a button"
+assert ".id(\"find-count\")" in render and ".justify_end()" not in render, "the strip reads from the left, like the row above it"
+assert "FIND_STRIP_COUNTER_ALPHA" in render and "FIND_STRIP_EVENT_ALPHA" in render, "the strip is a pale readout, not a control"
+assert "event_fade" in render, "the strip cross-fades between the counter and the message"
+# The gutter chain, not a bare `justify_center()`: the option toggles and the text actions are centred
+# too, so a bare token here would be satisfied by any of them and the gutter could go back to the top.
+assert ".flex_col()\n            .items_center()\n            .justify_center()" in render, "the width chevron is centred in the block, not pinned to its top"
+assert "find-width-toggle" in render, "a control chooses the width"
+assert ".min_w(px(FIND_BAR_MIN_WIDTH * zoom))" in render, "full width is bounded below"
+assert ".w(px(FIND_BAR_STANDARD_WIDTH * zoom))" in render, "the standard width is fixed, not content-sized"
+# Both rows must resolve the field the same way: a percentage width would make the field the row and
+# the fixed columns would then shrink alongside it, drifting `replace down` off `down`.
+assert ".flex_1()\n            .min_w(rems(0.0 / 16.0))\n            .px_2()" in body("render_find_field"), "the field takes the leftover width, not 100 percent"
+assert render.count(".flex_none()") >= 9, "the fixed columns must not shrink"
+toggle = body("toggle_find_bar_width")
+assert "self.find.width.toggled()" in toggle
+PY54F'
+check "Iteration 54 the mode toggles are smaller than the action controls" bash -c 'gq -Fq "const FIND_BAR_OPTION_SIZE: f32 = 20.0;" crates/app/src/ui/window.rs && gq -Fq "const FIND_BAR_CONTROL_SIZE: f32 = 28.0;" crates/app/src/ui/window.rs && python3 - <<"PY54M"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+render = body("render_find_in_file")
+# The steppers and the close button are what the pointer travels to while searching; the mode
+# toggles are set once. The two sizes are separate constants so the split survives a restyle.
+assert "let option_size = FIND_BAR_OPTION_SIZE;" in render
+assert "let control_size = FIND_BAR_CONTROL_SIZE;" in render
+assert ".size(px(option_size * zoom))" in render
+assert ".size(px(control_size * zoom))" in render
+# The option column has to be one width on both rows even though the rows carry different toggles.
+assert "w(px(FIND_BAR_OPTIONS_WIDTH * zoom))" in render
+PY54M'
+check "Iteration 54 a wrapped match is one outline per visual row" bash -c 'gq -Fq "fn match_row_segments(" crates/app/src/ui/window.rs && gq -Fq "fn line_start_for_offset(text: &str, offset: usize) -> usize" crates/app/src/ui/window.rs && gq -Fq "fn a_match_is_split_into_one_segment_per_visual_row()" crates/app/src/ui/window.rs && gq -Fq "fn a_line_start_is_the_byte_after_the_last_newline_before_the_offset()" crates/app/src/ui/window.rs && python3 - <<"PY54J"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+segments = body("match_row_segments")
+# The last byte of the range, not its end, decides the closing row: a range that stops exactly on a
+# wrap boundary must not open the row below it.
+assert "end - 1" in segments, "the closing row comes from the range last byte"
+assert "wrapped_row_index" in segments, "the row split follows the paint boundary convention"
+rects = body("range_row_rects")
+assert "match_row_segments" in rects, "the rects are resolved from the one row split"
+assert "wrap_boundaries()" in rects, "the rows come from the shaped layout, which is the only place they exist"
+# The wrap boundaries are offsets into ONE source line, so the document range has to be rebased on
+# the start of that line. Without this every match on a line but the block first was measured against
+# the wrong bytes.
+assert "line_start_for_offset" in rects, "the range is rebased on the line the layout handed back"
+assert "let local = range.start.saturating_sub(line_start)..range.end.saturating_sub(line_start);" in rects
+assert "caret_position_for_index" in rects, "the row top is the row own y, not the block top plus a count"
+# Every wrapped row is painted from the layout left edge, so the rect x is `bounds.left()` and the
+# width is the difference of the two glyph x values. Using the absolute x put a continuation row
+# outline out past the empty space at the wrap point -- over text that is not there.
+assert "Point::new(bounds.left(), top)" in rects, "each row starts at the layout left edge"
+assert "bounds.left() + x0" not in rects, "the unwrapped x of the row first byte is not the row x"
+assert "size((x1 - x0)" in rects, "the width is the two glyph x values difference"
+PY54J'
+check "Iteration 54 the find bar own events cross-fade on the strip for three seconds" bash -c 'gq -Fq "pub struct FindEvent {" crates/app/src/models/find_state.rs && gq -Fq "pub event: Option<FindEvent>," crates/app/src/models/find_state.rs && gq -Fq "pub event_fade: f32," crates/app/src/models/find_state.rs && gq -Fq "FindBarWidth, FindEvent, FindField, FindOptions, FindRevealAnchor, FindState" crates/app/src/models/mod.rs && gq -Fq "const FIND_EVENT_TTL: Duration = Duration::from_secs(3);" crates/app/src/ui/window.rs && gq -Fq "const FIND_EVENT_FADE: Duration = Duration::from_millis(160);" crates/app/src/ui/window.rs && gq -Fq "fn show_find_event(&mut self, message: impl Into<String>, is_error: bool)" crates/app/src/ui/window.rs && gq -Fq "let (event_label, event_color) = match self.find.event.as_ref() {" crates/app/src/ui/window.rs && python3 - <<"PY54K"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+# A regex error and a stepper that hit an edge are both *about this search*, so they belong on the
+# bar own line rather than in the window-wide notice that drops a toast over the note.
+for name in ("apply_find_result", "navigate_find_match", "replace_active_find_match_and_navigate", "replace_all_find_matches"):
+    assert "show_find_event(" in body(name), name + " must report on the find bar own strip"
+assert "show_notice(" not in body("apply_find_result"), "a regex error is no longer a window-wide toast"
+# A replacement reports itself in characters and does not go to the window notice either: the
+# matched text is gone by the time the message is read, so its length is the only evidence left.
+assert "replacement_summary(" in body("apply_find_replacement"), "a replacement is summarised in characters"
+assert "show_notice(" not in body("apply_find_replacement"), "a failed replacement is a find-local message"
+# The message borrows the line for its lifetime and then the counter comes back on its own: the
+# expiry lives in the same frame tick that already drives the caret blink, so there is no dismissal
+# step and no timer of its own. It is a *cross-fade*, so the message outlives its expiry by one fade
+# and is only dropped once the strip has faded back to the counter.
+tick = body("tick")
+assert "self.find.event = None;" in tick, "an expired find event clears itself"
+assert "expires_at > Instant::now()" in tick, "the fade target is time-based, not a dismissal step"
+assert "let fade_target = if event_live { 1.0 } else { 0.0 };" in tick, "the strip fades toward the live/dead target"
+assert "self.find.event_fade" in tick, "the strip cross-fades under the frame tick"
+assert "EVENT_PUMP.as_secs_f32() / FIND_EVENT_FADE.as_secs_f32()" in tick, "the fade step is the frame pump over the fade duration"
+assert "!event_live && self.find.event_fade <= 0.0" in tick, "the message is dropped only once the strip has faded back"
+assert "self.next_caret_toggle = Instant::now() + CARET_BLINK;" in tick, "the event shares the frame tick"
+# The message replaces the counter in place, so a second message must not reset the fade and flash
+# the counter back between the two.
+assert "self.find.event_fade =" not in body("show_find_event"), "a second message does not reset the cross-fade"
+PY54K'
+check "Iteration 54 the caret slot is always in the layout and only its colour changes" bash -c 'python3 - <<"PY54L"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = source.index("fn render_find_field(")
+seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+ends = [source.find(sep, start + 1) for sep in seps]
+field = source[start:min(end for end in ends if end != -1)]
+# The slot is *unconditional*. Rendering it per blink moved the text after it twice a second, and
+# keying it off `focused` still moved it once -- on the click that focuses the field, which is the
+# moment the writer is looking at the placeholder. A caret whose presence is conditional is a caret
+# that moves the text, whatever the condition is; the only condition that cannot is one on the paint.
+assert ".when(focused, |row| {" not in field, "the slot must not appear and disappear with focus"
+assert ".when(show_caret && selection.is_empty(), |caret| caret.bg(TEXT))" in field, "only the colour blinks"
+assert "w(rems(1.0 / 16.0))" in field, "the slot has a fixed width in every state"
+assert field.index("w(rems(1.0 / 16.0))") < field.index("if empty { placeholder } else { &tail }"), "the slot precedes the placeholder"
+PY54L'
+check "Iteration 54 the find bar has its own outlined match colour role" bash -c 'gq -Fq "SearchMatchOutline," crates/app/src/theme/mod.rs && gq -Fq "pub search_match_outline: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const SEARCH_MATCH_OUTLINE" crates/app/src/ui/shell.rs && gq -Fq "pub find_matches: Arc<[Range<SourceOffset>]>," crates/app/src/ui/editor_block.rs && gq -Fq "pub find_match_ranges: Vec<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "pub active_find_match: Option<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "const FIND_MATCH_OUTLINE_WIDTH: f32 = 1.0;" crates/app/src/ui/window.rs && gq -Fq "const FIND_MATCH_CORNER_RADIUS: f32 = 1.5;" crates/app/src/ui/window.rs && python3 - <<"PY54G"
+from pathlib import Path
+block = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+# The find bar set is outlined and the other two sets are filled, so they must not be one field: the
+# Read Aloud chunk is appended to `search_matches` for the duration of playback, and sharing the
+# field would have taken its fill away whenever the find bar was open.
+assert "find_matches: find_matches.clone()," in window, "the find bar set reaches the decorations"
+assert "search_matches: search_matches.clone()," in window
+assert "find_matches.as_ref()," in window, "a match-only row must still be prepared dynamically"
+assert "find_match_ranges.extend(" in block, "the outlined ranges are collected across the row runs"
+# An outline is a quad, not a highlight: `HighlightStyle` has no border field.
+assert "outline(" in window and "BorderStyle::default()" in window
+assert ".border_widths(Edges::all(px(FIND_MATCH_OUTLINE_WIDTH)))" in window
+# Outer stroke: gpui paints a border inside the quad, so an undilated quad shaves the glyphs.
+assert "rect.dilate(px(FIND_MATCH_OUTLINE_WIDTH))" in window
+PY54G'
+check "Iteration 54 a windowless app reopens its main window" bash -c 'gq -Fq "application.on_reopen(bootstrap::reopen_main_window);" crates/app/src/main.rs && gq -Fq "pub fn reopen_main_window(cx: &mut App) {" crates/app/src/bootstrap.rs && gq -Fq "fn open_main_window_with(" crates/app/src/bootstrap.rs && gq -Fq "static DIAGNOSTICS_ENABLED: OnceLock<bool> = OnceLock::new();" crates/app/src/bootstrap.rs && python3 - <<"PY54N"
+from pathlib import Path
+source = Path("crates/app/src/bootstrap.rs").read_text(encoding="utf-8")
+start = source.index("pub fn reopen_main_window(")
+reopen = source[start:start + source[start:].index("\n}")]
+# The platform promises "no windows", but opening a second copy of the main window is the one
+# failure this handler can cause, and the promise is the backend own.
+assert "if !cx.windows().is_empty() {" in reopen, "a reopen must not duplicate an open window"
+assert "return;" in reopen
+# The reopened window goes through the same path a cold start uses, so it re-acquires the vault
+# instance lock the closed window dropped rather than inventing a second way to open a vault.
+assert "open_main_window_with(load_settings(), diagnostics_enabled(), false, cx)" in reopen
+launch = source[source.index("pub fn launch("):]
+assert "open_main_window_with(" in launch, "the cold start shares the reopen path"
+assert "let _ = DIAGNOSTICS_ENABLED.set(options.diagnostics);" in launch
+PY54N'
+check "Iteration 54 the active find match has its own colour role under the selection" bash -c 'gq -Fq "ActiveSearchMatchBackground," crates/app/src/theme/mod.rs && gq -Fq "pub active_search_match_background: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const ACTIVE_SEARCH_MATCH_BG" crates/app/src/ui/shell.rs && gq -Fq "pub active_search_match: Option<Range<SourceOffset>>," crates/app/src/ui/editor_block.rs && gq -Fq "active_match: visible_active_match.as_ref()," crates/app/src/ui/editor_block.rs && python3 - <<"PY54E"
+from pathlib import Path
+source = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    ends = [source.find(sep, start + 1) for sep in ("\nfn ", "\npub fn ", "\n#[cfg(test)]")]
+    return source[start:min(end for end in ends if end != -1)]
+composed = body("push_composed_highlights")
+assert composed.index("SEARCH_MATCH_BG") < composed.index("ACTIVE_SEARCH_MATCH_BG"), "the active match outranks the plain match colour"
+assert composed.index("ACTIVE_SEARCH_MATCH_BG") < composed.index("EDITOR_SELECTION_BG"), "the selection still outranks the active match"
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+assert "let active_search_match = if find_ranges_live {" in window, "only the find bar owns a current match"
+PY54E'
+check "Iteration 54 the five new find-bar icons are declared and registered" bash -c 'gq -Fq "pub const FIND_WIDEN: &str = \"icons/find-widen.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_NARROW: &str = \"icons/find-narrow.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_TOGGLE: &str = \"icons/find-replace-toggle.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_UP: &str = \"icons/find-replace-up.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_DOWN: &str = \"icons/find-replace-down.svg\";" crates/app/src/ui/icons.rs && gq -Fq "icons/find-widen.svg" crates/app/src/assets.rs && gq -Fq "icons/find-narrow.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-toggle.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-up.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-down.svg" crates/app/src/assets.rs && for icon in find-widen find-narrow find-replace-toggle find-replace-up find-replace-down; do test -f "crates/app/assets/icons/$icon.svg" || exit 1; done'
+check "Iteration 54 the width chevron points the way the edge will move" bash -c 'python3 - <<"PY54P"
+from pathlib import Path
+widen = Path("crates/app/assets/icons/find-widen.svg").read_text(encoding="utf-8")
+narrow = Path("crates/app/assets/icons/find-narrow.svg").read_text(encoding="utf-8")
+# One chevron each, not a pair. A pair of outward/inward chevrons reads as "expand both ways" and
+# says nothing about which state the bar is in; a single one points at the change.
+assert widen.count("<path") == 1, "the widen icon is a single chevron"
+assert narrow.count("<path") == 1, "the narrow icon is a single chevron"
+# Left widens, right narrows: the icon points the way the edge will move, not at the control.
+assert "m15 18-6-6 6-6" in widen, "widen points left"
+assert "m9 18 6-6-6-6" in narrow, "narrow points right"
+assert "stroke-width=\"2\"" in widen and "stroke-width=\"2\"" in narrow, "the house stroke weight"
+PY54P'
+check "Iteration 54 the regex syntax is shaded and an escape protects what follows" bash -c 'gq -Fq "const FIND_REGEX_METACHARACTERS: &[char]" crates/app/src/ui/window.rs && gq -Fq "fn find_regex_shaded_ranges(text: &str) -> Vec<Range<usize>>" crates/app/src/ui/window.rs && gq -Fq "fn find_field_text_run(text: &str, shade_pattern_syntax: bool) -> StyledText" crates/app/src/ui/window.rs && gq -Fq "fn find_regex_shaded_ranges_cover_the_metacharacters_and_honour_an_escape()" crates/app/src/ui/window.rs && python3 - <<"PY54H"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+shaded = body("find_regex_shaded_ranges")
+assert "char_indices()" in shaded, "the scan must be over characters, not bytes"
+assert "ch.len_utf8()" in shaded, "a multi-byte character must not be split"
+# The set is the whole pattern syntax, not just the brackets: `^.[]()` all read as syntax.
+# `chr(39)` and not an apostrophe: a literal one anywhere in the body closes the `bash -c` string.
+quote = chr(39)
+metacharacters = source[source.index("const FIND_REGEX_METACHARACTERS"):]
+metacharacters = metacharacters[:metacharacters.index("];")]
+for character in ("^", "$", ".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|"):
+    assert quote + character + quote in metacharacters, character + " is part of the pattern syntax"
+# An escape is the one piece of regex syntax that can be recognised without parsing the pattern:
+# it always consumes exactly the next character. Group matching would need a parser, and a
+# half-finished group would make the shading flicker between two keystrokes.
+# The needle is built from code points: a literal quote here would close the shell quoting of this
+# guard and turn the rest of the body into shell words.
+backslash = "if ch == " + chr(39) + chr(92) + chr(92) + chr(39)
+assert backslash in shaded, "a backslash is syntax"
+assert "characters.next();" in shaded, "and it consumes the character it protects"
+run = body("find_field_text_run")
+assert "with_highlights(highlights)" in run, "one shaped run, not one element per character"
+assert "shade_pattern_syntax" in run, "shading is opt-in"
+field = body("render_find_field")
+assert "self.find.options.regex" in field, "the syntax is shaded only while regex is on"
+PY54H'
+check "Iteration 54 the pattern anchors to the start and end of every line" bash -c 'gq -Fq "fn regex_anchors_match_the_start_and_end_of_every_line()" crates/app/src/find_in_file.rs && gq -Fq "fn a_dot_does_not_match_the_line_ending()" crates/app/src/find_in_file.rs && python3 - <<"PY54O"
+from pathlib import Path
+source = Path("crates/app/src/find_in_file.rs").read_text(encoding="utf-8")
+start = source.index("pub fn build_find_regex(")
+seps = ("\nfn ", "\npub fn ", "\n#[cfg(test)]")
+ends = [source.find(sep, start + 1) for sep in seps]
+builder = source[start:min(end for end in ends if end != -1)]
+# Without `multi_line` the crate anchors `^` and `$` to the ends of the *haystack*, so `^word` typed
+# after a newline matched nothing at all and the regex toggle looked broken rather than strict.
+assert ".multi_line(true)" in builder, "^ and $ are line anchors"
+# `.` still stops at a line ending, so `.*` is a line pattern rather than the whole note. Turning
+# this on would make the query match text the writer cannot see on one screen.
+assert "dot_matches_new_line" not in builder, "a dot must not swallow the line ending"
+# The document source is normalised to `\n` on load, so there is no `\r` for CRLF mode to disagree
+# about; enabling it would be a flag that changes nothing.
+assert "crlf" not in builder, "no CRLF mode: the source has no carriage returns"
+assert "case_insensitive(!options.case_sensitive)" in builder, "the case toggle still owns its flag"
+PY54O'
+check "Iteration 54 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0050-iteration-54-find-bar-navigation-width-and-regex-replacement.md && gq -q "ADR-0050" docs/adr/README.md && gq -q "35.37. Iteration 54" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-54-report.md'
+check "Iteration 54 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0051-iteration-54-correction-the-tab-lock-row-names-the-state-in-both-halves.md && gq -q "ADR-0051" docs/adr/README.md && gq -q "35.38. Iteration 54 correction" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -Fq "if locked { \"Locked\" } else { \"Unlocked\" }" crates/app/src/ui/window.rs && test -f docs/iteration_reports/inkvault-iteration-54-report.md'
+check "Iteration 54 second pass decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0052-iteration-54-second-pass-the-find-bar-is-a-grid-and-a-match-is-an-outline.md && tree_grep_q -u "Supersedes: three rules from" docs/adr/0052-iteration-54-second-pass-the-find-bar-is-a-grid-and-a-match-is-an-outline.md && gq -q "ADR-0052" docs/adr/README.md && gq -q "35.39. Iteration 54 (second pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-54-report.md && test -f docs/working/inkvault-iteration-54-worklog.md'
+check "Iteration 54 third pass decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0053-iteration-54-third-pass-the-strip-reads-from-the-left-and-a-match-outline-covers-every-row.md && tree_grep_q -u "Supersedes: five rules from" docs/adr/0053-iteration-54-third-pass-the-strip-reads-from-the-left-and-a-match-outline-covers-every-row.md && gq -q "ADR-0053" docs/adr/README.md && gq -q "35.40. Iteration 54 (third pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-54-report.md && test -f docs/working/inkvault-iteration-54-worklog.md'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

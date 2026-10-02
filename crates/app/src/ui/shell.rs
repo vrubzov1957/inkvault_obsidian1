@@ -18,6 +18,15 @@ pub const BG_CODE: ThemeColorToken = ThemeColorToken(ThemeColorRole::CodeBlockBa
 pub const MINIMAP_CODE_BG: ThemeColorToken =
     ThemeColorToken(ThemeColorRole::MinimapCodeBlockBackground);
 pub const SEARCH_MATCH_BG: ThemeColorToken = ThemeColorToken(ThemeColorRole::SearchMatchBackground);
+/// The one match the find bar is on. Distinct from [`SEARCH_MATCH_BG`] so "matches" and "the match
+/// you are on" do not read as the same statement.
+pub const ACTIVE_SEARCH_MATCH_BG: ThemeColorToken =
+    ThemeColorToken(ThemeColorRole::ActiveSearchMatchBackground);
+/// The stroke around every find-bar match. The match *set* is an outline with no fill of its own, so
+/// this is what makes a match visible; only the active one is additionally filled with
+/// [`ACTIVE_SEARCH_MATCH_BG`].
+pub const SEARCH_MATCH_OUTLINE: ThemeColorToken =
+    ThemeColorToken(ThemeColorRole::SearchMatchOutline);
 pub const MARKDOWN_HIGHLIGHT_BG: ThemeColorToken =
     ThemeColorToken(ThemeColorRole::MarkdownHighlightBackground);
 pub const READ_ALOUD_LINE_BG: ThemeColorToken =

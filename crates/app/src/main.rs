@@ -55,6 +55,12 @@ fn main() {
             urls,
         ));
     });
+    // Closing the last window leaves the process alive on macOS -- correctly, that is what the Dock
+    // icon means -- so the app needs a way back. Without a reopen handler the Dock click was
+    // swallowed and the window could not be brought back at all. Registered here rather than inside
+    // `launch` because it has to outlive the window it may have to recreate; on Linux and Windows
+    // GPUI stores the callback but never invokes it, so this is inert there.
+    application.on_reopen(bootstrap::reopen_main_window);
     application.run(move |cx: &mut App| {
         assets::register_bundled_fonts(cx);
         keymap::bind(cx);

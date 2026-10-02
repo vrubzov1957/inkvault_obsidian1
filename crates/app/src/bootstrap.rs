@@ -39,6 +39,17 @@ fn warm_tree_cache() -> &'static Mutex<WarmTreeCache> {
     WARM_TREE_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+/// Whether this process was started with `--diagnostics`.
+///
+/// Process-level rather than captured by the reopen closure. The closure is registered once, before
+/// any window exists, but the window it recreates is created later and has to give the same answer
+/// the first window did. [`launch`] is the only writer.
+static DIAGNOSTICS_ENABLED: OnceLock<bool> = OnceLock::new();
+
+fn diagnostics_enabled() -> bool {
+    DIAGNOSTICS_ENABLED.get().copied().unwrap_or(false)
+}
+
 /// Keep a bounded process-local tree snapshot so switching back to a vault can paint immediately.
 /// The reopened workspace always schedules a background full reconcile before trusting the cache
 /// for ongoing filesystem observation; this is latency hiding, never durable filesystem truth.
@@ -145,6 +156,7 @@ pub struct WorkspaceInit {
 pub fn launch(cx: &mut App, options: LaunchOptions) {
     let settings = load_settings();
     theme::initialize(cx, &settings);
+    let _ = DIAGNOSTICS_ENABLED.set(options.diagnostics);
 
     if !options.paths.is_empty() {
         if options.paths.iter().all(|path| path.is_file()) {
@@ -176,17 +188,55 @@ pub fn launch(cx: &mut App, options: LaunchOptions) {
         return;
     }
 
-    if let Some(path) = settings.last_vault.clone() {
-        prepare_and_open(
-            path,
-            settings,
-            options.diagnostics,
-            options.clear_derived_cache,
-            cx,
-        );
-    } else {
-        open_landing(settings, options.diagnostics, cx);
+    open_main_window_with(
+        settings,
+        options.diagnostics,
+        options.clear_derived_cache,
+        cx,
+    );
+}
+
+/// The app's main window: the last vault if there is one, the landing window otherwise.
+///
+/// The single answer to "what does InkVault show when it has no window", shared by the cold start and
+/// the reopen path so the two cannot drift. `clear_cache` is the cold start's
+/// `--clear-derived-cache`; a reopen has no command line, so it always passes `false`.
+fn open_main_window_with(
+    settings: AppSettings,
+    diagnostics: bool,
+    clear_cache: bool,
+    cx: &mut App,
+) {
+    match settings.last_vault.clone() {
+        Some(path) => prepare_and_open(path, settings, diagnostics, clear_cache, cx),
+        None => open_landing(settings, diagnostics, cx),
     }
+}
+
+/// Reopen the main window after the platform reports the app was activated with no windows open.
+///
+/// macOS is the platform that actually calls this. Closing the last window leaves the process in the
+/// Dock, and a Dock click sends `applicationShouldHandleReopen:hasVisibleWindows:` with
+/// `hasVisibleWindows = false`; GPUI forwards only that case, so this handler is never asked to run
+/// while a window exists. Without a registered handler the click was swallowed and the app looked
+/// hung -- the window could not be brought back at all. GPUI's Linux and Windows backends store the
+/// callback without ever invoking it, so there this is dead code rather than a bug: the platform
+/// never asks.
+///
+/// The window is created through the same path a cold start uses, which is the point -- a reopened
+/// vault gets the same instance lock, scan and session as a freshly launched one. That matters most
+/// for the lock: closing the window drops the `WorkspaceWindow` and with it the `VaultInstanceLock`,
+/// so what this re-acquires is genuinely free rather than a lock this process already holds.
+pub fn reopen_main_window(cx: &mut App) {
+    // The platform promises "no windows", but that is the platform's promise rather than ours, and a
+    // second copy of the main window is the one failure this handler can cause. Ruling it out here is
+    // cheaper than trusting a backend that never calls this at all.
+    if !cx.windows().is_empty() {
+        return;
+    }
+    // Settings are re-read rather than reused: the process may have sat windowless while the last
+    // vault changed on disk, and `last_vault` is exactly what decides which window comes back.
+    open_main_window_with(load_settings(), diagnostics_enabled(), false, cx);
 }
 
 pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {

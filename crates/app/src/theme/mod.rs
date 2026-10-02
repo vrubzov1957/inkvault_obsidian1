@@ -45,6 +45,17 @@ pub enum ThemeColorRole {
     CodeBlockBackground,
     MinimapCodeBlockBackground,
     SearchMatchBackground,
+    /// The match the find bar is currently on, as opposed to every match. A separate role because
+    /// the two colours answer two questions: "does this match?" and "which one am I on?".
+    ActiveSearchMatchBackground,
+    /// The stroke around every find-bar match.
+    ///
+    /// The match *set* is drawn as an outline rather than a fill, so this is the only thing that
+    /// makes a match visible at all: with a transparent background there is no second colour to fall
+    /// back on, and a role that resolved to the editor background would silently hide every match.
+    /// The active match's stroke is [`Self::ActiveSearchMatchBackground`] instead -- the outline is
+    /// geometry, and only the colour says which one the steppers are on.
+    SearchMatchOutline,
     MarkdownHighlightBackground,
     /// The band under the line Read Aloud is speaking right now. Deliberately its own role: the
     /// band has to read as a faint *lift* on the row, which is the opposite of the search-match
@@ -129,6 +140,8 @@ impl ThemeColors {
             ThemeColorRole::CodeBlockBackground => self.editor_code_block_background,
             ThemeColorRole::MinimapCodeBlockBackground => self.minimap_code_block_background,
             ThemeColorRole::SearchMatchBackground => self.search_match_background,
+            ThemeColorRole::ActiveSearchMatchBackground => self.active_search_match_background,
+            ThemeColorRole::SearchMatchOutline => self.search_match_outline,
             ThemeColorRole::MarkdownHighlightBackground => self.markdown_highlight_background,
             ThemeColorRole::ReadAloudLineBackground => self.read_aloud_line_background,
             ThemeColorRole::Border => self.border,
@@ -365,6 +378,8 @@ mod tests {
             ThemeColorRole::CodeBlockBackground,
             ThemeColorRole::MinimapCodeBlockBackground,
             ThemeColorRole::SearchMatchBackground,
+            ThemeColorRole::ActiveSearchMatchBackground,
+            ThemeColorRole::SearchMatchOutline,
             ThemeColorRole::MarkdownHighlightBackground,
             ThemeColorRole::ReadAloudLineBackground,
             ThemeColorRole::Border,
