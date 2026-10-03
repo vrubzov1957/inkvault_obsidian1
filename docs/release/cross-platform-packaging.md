@@ -19,8 +19,9 @@ just verify-macos  # re-verify what is already in dist/
 # Linux host: portable .tar.gz
 just package-linux
 
-# Windows host (Git Bash / just): portable .zip
+# Windows host (Git Bash / just): program folder + portable .zip
 just package-windows
+just verify-windows  # re-verify what is already in dist/windows-<arch>/
 ```
 
 ## macOS packaging
@@ -100,6 +101,124 @@ Signing is opt-in and driven entirely by the environment:
 Ad-hoc signing is not a substitute for notarization: Gatekeeper still refuses the first
 launch, and the generated `INSTALL.txt` documents the one-time "Open" step for the recipient.
 
+## Windows packaging
+
+`just package-windows` runs `scripts/package_windows.sh`, which builds the release executable, verifies
+it is a Windows PE image for the architecture it is about to be named after, and stages the
+deliverables in one platform folder inside `dist/`:
+
+```
+dist/windows-<arch>/
+  InkVault/                            the ready-to-run program folder
+    InkVault.exe
+    README.md
+    THIRD_PARTY_NOTICES.html           (when `just licenses` has been run)
+    INSTALL.txt
+    install-associations.ps1
+  InkVault-windows-<arch>.zip          the same folder, zipped
+  InkVault-windows-<arch>.zip.sha256
+  INSTALL.txt
+```
+
+The folder and the archive are one payload: `scripts/package_portable.py` stages the program once and
+writes the archive from that tree, so the two cannot drift. `--no-folder` delivers only the archive;
+`--verify-only` re-checks the SHA-256 sidecars and the folder without rebuilding anything.
+
+`InkVault.exe` is the binary under its product name. The build emits no asset folders, because the
+fonts, themes and SVG icons are `include_bytes!`-ed into the executable and loaded through GPUI's
+asset source — a portable InkVault is a single file. Everything it *writes* (settings, session state,
+the rolling log and each vault's search index) goes to the per-user application data directory via the
+`directories` crate, never next to the executable, so the folder can be moved or deleted without
+touching a vault.
+
+Three things are Windows-specific and none of them exists on the macOS path:
+
+- **The icon and the version block.** `crates/app/build.rs` compiles a `VERSIONINFO` resource and the
+  application icon into the executable with `rc.exe`, and does nothing at all when the target is not
+  Windows — the `.app` bundle keeps taking its icon from `packager.json`. The `.ico` is generated from
+  the same 1024px PNG the macOS icon derives from, by
+  `cargo run -p inkvault-app --example generate_windows_icon`, and is committed because every build
+  needs it.
+- **No console window.** A release build carries
+  `#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]`, so
+  Explorer does not open a terminal next to the editor. Debug builds keep the console, because
+  `just debug-dev`, `--diagnostics` and the render telemetry are read from a terminal; a release build's
+  error output goes to `inkvault.log` in the local application data directory instead.
+- **The architecture comes from the executable.** `scripts/windows_artifacts.py arch` reads the PE
+  machine field rather than trusting `uname -m` (MSYS reports the emulation environment) or
+  `%PROCESSOR_ARCHITECTURE` (a stale shell can still hold it), so `dist/windows-x86_64/` can never
+  hold an arm64 binary. The same script refuses an MZ-less or implausibly small executable before
+  anything is written.
+
+Nothing is signed, because Windows has no equivalent of Gatekeeper for an unsigned portable
+executable: SmartScreen may report the download as unrecognised, and `INSTALL.txt` documents the
+one-time "More info → Run anyway". There is no installer — a portable folder needs no administrator
+rights and no registry changes.
+
+### Shader compilation and the Windows SDK
+
+GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK while building for Windows, and
+its own build script only looks in `$GPUI_FXC_PATH`, on `PATH`, and at one hard-coded SDK version. A
+normal developer shell has no SDK `bin` directory on `PATH`, so the build fails from inside a
+dependency with `Failed to find fxc.exe`, which says nothing about the cause.
+
+`scripts/windows_fxc.sh` does the search properly — `$GPUI_FXC_PATH`, then `PATH`, then every
+installed SDK newest-first, in the architecture directory matching the toolchain that is going to
+compile (an x64 `fxc.exe` emits shader code an arm64 GPUI cannot use, because GPUI passes no `/Vn`
+target). `just dev`, `just debug-dev`, `just perf-dev`, `just build-release` and
+`scripts/package_windows.sh` all resolve it through that script; the packaging script additionally
+fails with a message naming the Windows SDK when nothing is found. The script prints nothing off
+Windows, so every caller stays correct on macOS and Linux without a branch.
+
+### Which shell runs the build
+
+The shell a recipe runs in is not the toolchain it drives, and the packaging pipeline therefore asks
+the toolchain rather than the operating system:
+
+| shell | `uname -s` | how it builds |
+|---|---|---|
+| Git Bash / MSYS2 on Windows | `MINGW64_NT-…` | the Windows `cargo` on `PATH` |
+| WSL on Windows | `Linux` | the Windows rustup shims, started through interop |
+| macOS / Linux | `Darwin` / `Linux` | its own `cargo` — the Windows paths are never touched |
+
+`scripts/cargo_toolchain.sh` prints the `cargo` (or `rustc`) to use: plain `cargo` when there is one,
+otherwise the Windows `~/.cargo/bin/*.exe` found through `cmd.exe` interop. `scripts/package_windows.sh`
+additionally refuses to continue when `rustc -vV` reports a non-Windows host triple, because a Linux
+toolchain cannot produce `inkvault.exe` at all, and converts `CARGO_TARGET_DIR` into a Windows path
+because `cargo.exe` would read `/mnt/d/…` as `\mnt\d\…` on the current drive.
+
+So `just package-windows` and `bash scripts/package_windows.sh` both work from a WSL shell that has
+never seen a Rust toolchain of its own. (`just` itself still has to run: if the WSL copy is a Node
+build too old for its dependencies, call `scripts/package_windows.sh` directly — it is the whole
+implementation.)
+
+### Windows window chrome
+
+The shipped `.exe` has no native title bar, and that is gpui's doing rather than ours: it creates
+Windows windows with `WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX` and never sets
+`WS_CAPTION` (`gpui/src/platform/windows/window.rs`), so Windows has nothing to draw. The
+`TitlebarOptions::appears_transparent` flag only switches `WM_NCCALCSIZE` handling, and switching it
+off would not conjure a caption — it would only disable gpui's own hit-test handling, which is what
+makes the window draggable at all.
+
+So the app draws its own, in `crates/app/src/ui/window.rs`:
+
+- `windows_caption_cluster` builds an empty drag strip followed by minimize, maximize/restore and
+  close. Each button is tagged with a gpui `WindowControlArea`, which gpui turns into
+  `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` from `WM_NCHITTEST`; Windows then performs the action, which
+  is where snap layouts, the maximize/restore toggle and the standard button behaviour come from.
+  App-side click handlers would reimplement all of that and would still miss the parts only the
+  window manager knows.
+- `floating_windows_caption` pins the same cluster to the top-right corner of the landing, vault
+  manager and settings windows, which have no topbar of their own. Their roots are `relative`, so
+  the cluster floats above the content instead of displacing it.
+- The maximize glyph follows `Window::is_maximized()`, read per frame: gpui 0.2.2 has no window-state
+  callback on Windows, but maximizing resizes the client area, and that resize repaints us.
+
+macOS is untouched by all of it. Its traffic lights are drawn by the system inside the 76px pad at
+the left of the topbar, `windows_caption_cluster` resolves to `None` there, and every layout keeps the
+shape it had before.
+
 ## Hand-off
 
 `dist/` is what gets sent, as-is:
@@ -107,6 +226,7 @@ launch, and the generated `INSTALL.txt` documents the one-time "Open" step for t
 - `InkVault.app` — the bundle the disk image and the archive are built from, runnable on its own
 - `InkVault-<version>-macos-<arch>.dmg` and `.dmg.sha256`
 - `InkVault-macos-<arch>.zip` and `.zip.sha256`
+- `windows-<arch>/` — the Windows program folder, its `.zip`, its `.sha256` and `INSTALL.txt`
 - `THIRD_PARTY_NOTICES.html`, when `just licenses` has been run
 - `INSTALL.txt` — install steps, the Gatekeeper step for a non-notarized build, and the
   checksum commands
@@ -120,7 +240,7 @@ leaves the artifacts untouched.
 
 - **Pull-request CI** — policy, locked workspace tests/clippy/release builds on macOS, Windows and Linux, plus standalone plugin SDK/sample WASIp2 checks.
 - **Manual audit and benchmarks** — policy checks and bounded benchmark fixtures.
-- **Manual cross-platform packages** — native-runner portable packages on Linux, Windows and macOS; the macOS job runs `scripts/package_macos.sh`, so it also ad-hoc signs and verifies the `.app` and `.dmg` and uploads the contents of `dist/`. Architecture follows the selected GitHub runner.
+- **Manual cross-platform packages** — native-runner portable packages on Linux, Windows and macOS; the macOS job runs `scripts/package_macos.sh`, so it also ad-hoc signs and verifies the `.app` and `.dmg` and uploads the contents of `dist/`, and the Windows job runs `scripts/package_windows.sh`, which verifies the PE image before staging the folder and the archive. Architecture follows the selected GitHub runner.
 - **Release macOS** — Developer ID signing and notarization through the same script with `INKVAULT_REQUIRE_NOTARIZATION=1`, still invoked manually.
 
 Packaging, audit and release workflows remain manual-only. Normal `.github/workflows/ci.yml` runs on pull requests; release/package workflows have no push, tag or schedule trigger.
@@ -131,8 +251,8 @@ The manual package workflow emits stable latest-release names so the installer c
 
 - `InkVault-linux-x86_64.tar.gz`
 - `InkVault-linux-arm64.tar.gz`
-- `InkVault-windows-x86_64.zip`
-- `InkVault-windows-arm64.zip`
+- `InkVault-windows-x86_64.zip` (from `dist/windows-x86_64/`)
+- `InkVault-windows-arm64.zip` (from `dist/windows-arm64/`)
 - `InkVault-macos-x86_64.zip`
 - `InkVault-macos-arm64.zip`
 - `InkVault-<version>-macos-<arch>.dmg`, the disk image in `dist/`, written by `hdiutil` from the
@@ -177,6 +297,6 @@ Where the association is declared:
 |---|---|---|
 | macOS | `fileAssociations` in `packager.json`, emitted by cargo-packager as `CFBundleDocumentTypes` | `extensions: ["md","markdown"]`, `name: "Markdown Document"`, `role: "editor"` |
 | Linux | `inkvault.desktop` + `install-associations.sh` inside the portable archive | `MimeType=text/markdown;text/x-markdown;`, then `xdg-mime default inkvault.desktop` |
-| Windows | `install-associations.ps1` inside the portable archive | `HKCU\Software\Classes\.md` → `InkVault.md` → `shell\open\command` |
+| Windows | `install-associations.ps1` inside the portable archive | `HKCU\Software\Classes\.md` → `InkVault.md` → `shell\open\command`, with the executable's own icon as the association icon |
 
 The macOS payload was verified by running the packager against a scratch configuration and reading the emitted `Info.plist`, which contained `CFBundleTypeExtensions = [md, markdown]` and `CFBundleTypeRole = Editor`. The Linux and Windows payloads were verified by building both archives and inspecting their contents. Actually installing an association on a target host and observing the file manager deliver a file to a running instance is still **not** verified here — this environment cannot run the GUI — and remains the target-host smoke test this section has always asked for.

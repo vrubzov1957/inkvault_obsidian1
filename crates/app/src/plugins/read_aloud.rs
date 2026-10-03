@@ -1600,6 +1600,8 @@ fn spawn_system_speech(request: &SpeakRequest) -> Result<Child, String> {
             "Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak($env:INKVAULT_SPEECH_TEXT)",
         ]);
         c.env("INKVAULT_SPEECH_TEXT", &request.text);
+        // The synthesizer runs for the whole utterance; hidden, or the user reads it in a terminal.
+        crate::platform::hide_console_window(&mut c);
         c
     } else {
         let mut c = Command::new("spd-say");
@@ -2425,6 +2427,12 @@ mod tests {
     }
 
     /// A four-second cuttable artifact, as the host's own PCM→WAV path builds one.
+    ///
+    /// Gated with the test that uses it: `a_resume_hands_the_player_a_file_trimmed_to_the_paused_position`
+    /// spawns a real platform player, so it runs on macOS only. Left ungated the helper is dead code
+    /// everywhere else, which `just clippy` (which denies warnings) turns into a Windows and Linux
+    /// build failure.
+    #[cfg(target_os = "macos")]
     fn four_second_wav() -> tts_host::PreparedAudio {
         tts_host::prepare_audio(TtsSynthesisOutput {
             format: TtsAudioFormat::PcmS16Le,

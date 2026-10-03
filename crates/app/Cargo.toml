@@ -63,5 +63,13 @@ objc2 = { version = "=0.6.4", default-features = false, features = ["std"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSDictionary", "NSValue"] }
 block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 
+# Windows executable resources (icon + VERSIONINFO) are compiled by `build.rs`, which no-ops on
+# every other target. The crate compiles everywhere, so the dependency is deliberately not gated on
+# `cfg(target_os = "windows")`: gating a build-dependency would leave `build.rs` referring to a
+# crate that is absent on macOS and Linux. `3.0.11` is the version gpui already resolves, so this
+# adds no second copy of anything to the lock.
+[build-dependencies]
+embed-resource = "=3.0.11"
+
 [lints]
 workspace = true

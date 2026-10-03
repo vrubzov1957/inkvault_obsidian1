@@ -182,10 +182,14 @@ fn platform_html() -> Option<String> {
         "[System.Windows.Forms.Clipboard]::GetText(",
         "[System.Windows.Forms.TextDataFormat]::Html)"
     );
-    Command::new("powershell.exe")
+    let mut command = Command::new("powershell.exe");
+    command
         .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // This runs on the foreground paste path: without the flag every paste flashes a terminal.
+    crate::platform::hide_console_window(&mut command);
+    command
         .output()
         .ok()
         .filter(|output| output.status.success())

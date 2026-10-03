@@ -49,17 +49,23 @@ printf 'InkVault registered as the Markdown handler (desktop entry: %s)\\n' "$ap
 """
 
 WINDOWS_INSTALL_SCRIPT = """# Register InkVault as the Markdown handler for the current user. Run once from the extracted
-# directory. Idempotent: every key is created with -Force.
+# directory. Idempotent: every key is created with -Force, so re-running only rewrites the same keys.
+#
+# Everything is written under HKCU: no administrator rights are needed and nothing outside this
+# user's own registry hive is touched. To undo it, delete HKCU:\\Software\\Classes\\InkVault.md and
+# the .md key's default value.
 $ErrorActionPreference = 'Stop'
-$exe = Join-Path $PSScriptRoot 'inkvault.exe'
+$exe = Join-Path $PSScriptRoot 'InkVault.exe'
 if (-not (Test-Path -LiteralPath $exe)) {
-    throw 'inkvault.exe was not found next to this script'
+    throw 'InkVault.exe was not found next to this script'
 }
 $progId = 'InkVault.md'
 New-Item -Path "HKCU:\\Software\\Classes\\.md" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\\Software\\Classes\\.md" -Name '(Default)' -Value $progId
-New-Item -Path "HKCU:\\Software\\Classes\\$progId\\shell\\open\\command" -Force | Out-Null
+New-Item -Path "HKCU:\\Software\\Classes\\$progId" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\\Software\\Classes\\$progId" -Name '(Default)' -Value 'Markdown Document'
+Set-ItemProperty -Path "HKCU:\\Software\\Classes\\$progId" -Name 'Icon' -Value "$exe,0"
+New-Item -Path "HKCU:\\Software\\Classes\\$progId\\shell\\open\\command" -Force | Out-Null
 Set-ItemProperty -Path "HKCU:\\Software\\Classes\\$progId\\shell\\open\\command" -Name '(Default)' -Value ('"' + $exe + '" "%1"')
 Write-Host "InkVault registered as the .md handler"
 """
@@ -135,6 +141,15 @@ def main() -> None:
     parser.add_argument("--app", type=Path)
     parser.add_argument("--arch", default=host_platform.machine())
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist")
+    parser.add_argument(
+        "--folder",
+        action="store_true",
+        help=(
+            "also write the staged program directory next to the archive, as "
+            "<out-dir>/InkVault/. This is the unpacked deliverable the archive contains, kept "
+            "next to it so a folder can be handed over without unpacking anything."
+        ),
+    )
     args = parser.parse_args()
 
     arch = normalize_arch(args.arch)
@@ -143,6 +158,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="inkvault-portable-") as temp:
+        folder = None
         stage_root = Path(temp) / "InkVault"
         stage_root.mkdir()
         copy_optional_docs(stage_root)
@@ -157,7 +173,10 @@ def main() -> None:
         else:
             if not args.binary or not args.binary.is_file():
                 raise SystemExit("--binary must point to the built InkVault executable")
-            executable_name = "inkvault.exe" if args.platform == "windows" else "inkvault"
+            # `InkVault.exe` rather than the raw binary name, so the file a user sees in Explorer and
+            # in the task manager reads like the product. Everything else is unaffected by the name:
+            # the app never resolves its own path.
+            executable_name = "InkVault.exe" if args.platform == "windows" else "inkvault"
             target = stage_root / executable_name
             shutil.copy2(args.binary, target)
             if args.platform != "windows":
@@ -172,8 +191,28 @@ def main() -> None:
                 with tarfile.open(output, "w:gz", format=tarfile.PAX_FORMAT) as archive:
                     archive.add(stage_root, arcname="InkVault", recursive=True)
 
+        # macOS is excluded deliberately: its deliverable is the application bundle itself, which
+        # cargo-packager already writes next to the archive, so there is no separate folder to emit.
+        if args.folder and args.platform != "macos":
+            # Copied from the staged tree rather than moved, and before the temporary directory is
+            # removed: the bytes inside the .zip and the bytes in the folder are the same files, not
+            # two builds, and neither can be a leftover from an earlier run.
+            folder = out_dir / stage_root.name
+            if folder.exists():
+                try:
+                    shutil.rmtree(folder)
+                except OSError as error:
+                    raise SystemExit(
+                        f"could not replace {folder}: {error}\n"
+                        "On Windows a running program keeps its own folder locked. Close InkVault "
+                        "if it is running from there, then run the packaging step again."
+                    ) from error
+            shutil.copytree(stage_root, folder)
+
     sidecar = write_checksum(output)
     print(f"Portable package: {output}")
+    if folder is not None:
+        print(f"Program folder:   {folder}")
     print(f"Version: {version}")
     print(f"Checksum: {sidecar}")
 

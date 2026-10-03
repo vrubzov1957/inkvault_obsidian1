@@ -11,20 +11,35 @@ bootstrap:
     cargo install --locked cargo-about --version 0.9.2
     cargo install --locked cargo-packager --version 0.11.8
 
+# GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK while building for Windows,
+# and only looks for it in `$GPUI_FXC_PATH`, on `PATH` and at one hard-coded SDK version.
+# scripts/windows_fxc.sh finds the installed one; it prints nothing off Windows, so these recipes stay
+# correct on macOS and Linux without a branch.
+#
+# scripts/cargo_toolchain.sh answers the same question about cargo itself: on a WSL shell, which has
+# no Rust of its own, it points at the Windows rustup shims that interop can run.
 dev *args:
-    cargo run -p inkvault-app --locked -- {{args}}
+    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
+    export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
+    $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --locked -- {{args}}
 
 # Target-only render profiling path. Telemetry is dormant in normal `just dev` and becomes active
 # only when INKVAULT_RENDER_TELEMETRY is truthy. The reporter prints one aggregate to stderr every
 # 3-5 seconds (4 seconds by default), including process CPU/RSS, render-stage timings, cache misses,
 # materialized rows and InkVault-owned paint submissions.
 debug-dev *args:
-    INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" cargo run -p inkvault-app --locked -- --diagnostics {{args}}
+    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
+    export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
+    INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" \
+    $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --locked -- --diagnostics {{args}}
 
 # Release-shaped diagnostics for meaningful CPU/FPS comparisons with packaged editors.
 # `debug-dev` keeps debug assertions while using modest workspace/dependency optimization.
 perf-dev *args:
-    INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" cargo run -p inkvault-app --profile profiling --locked -- --diagnostics {{args}}
+    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
+    export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
+    INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" \
+    $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --profile profiling --locked -- --diagnostics {{args}}
 
 fmt:
     cargo fmt --all
@@ -61,7 +76,9 @@ check:
     just deny
 
 build-release:
-    cargo build --workspace --release --locked
+    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
+    export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
+    $(bash ./scripts/cargo_toolchain.sh) build --workspace --release --locked
 
 # Remove the build artifacts of this workspace's own crates while keeping the dependency artifacts
 # (gpui, wasmtime, objc2, tree-sitter, …). Rebuilding the dependencies costs far more than rebuilding
@@ -138,10 +155,22 @@ package-linux:
     cargo build -p inkvault-app --release --locked
     bash ./scripts/run-python.sh ./scripts/package_portable.py --platform linux --binary target/release/inkvault
 
-package-windows:
-    cargo build -p inkvault-app --release --locked
-    test -f target/release/inkvault.exe || { echo "package-windows requires a Windows host/target producing inkvault.exe" >&2; exit 1; }
-    bash ./scripts/run-python.sh ./scripts/package_portable.py --platform windows --binary target/release/inkvault.exe
+# Build the Windows portable package. Everything lands in one platform folder inside dist/:
+#
+#   dist/windows-<arch>/InkVault/                    the ready-to-run program folder
+#   dist/windows-<arch>/InkVault-windows-<arch>.zip  the same folder, zipped
+#   dist/windows-<arch>/InkVault-windows-<arch>.zip.sha256
+#   dist/windows-<arch>/INSTALL.txt
+#
+# The executable is verified as a Windows PE image for the architecture the folder is named after
+# before anything is written, and the archive is checked against the folder it was built from, so the
+# two deliverables cannot drift. Pass `--no-folder` to deliver only the .zip.
+package-windows *args:
+    bash ./scripts/package_windows.sh {{args}}
+
+# Verify the artifacts already present in dist/windows-<arch>/; nothing is rebuilt.
+verify-windows *args:
+    bash ./scripts/package_windows.sh --verify-only {{args}}
 
 package-current:
     case "$(uname -s)" in Darwin) just package-macos ;; Linux) just package-linux ;; MINGW*|MSYS*|CYGWIN*) just package-windows ;; *) echo "Unsupported host: $(uname -s)" >&2; exit 1 ;; esac

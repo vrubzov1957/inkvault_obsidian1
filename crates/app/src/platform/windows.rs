@@ -7,6 +7,26 @@ use std::{
 
 static SPELLCHECK_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The PowerShell bridge for both spell-check entry points, with the console window suppressed.
+///
+/// A document pass runs on every keystroke, and each run starts this process; without
+/// `CREATE_NO_WINDOW` a GUI application starting a console program flashes a terminal window for as
+/// long as the child lives, which is what made the editor blink on every keypress on Windows. The
+/// flag lives here rather than at each call site because the two call sites are the only places that
+/// start this bridge, and both are on paths a user can trigger accidentally.
+fn spellcheck_command() -> Command {
+    let mut command = Command::new("powershell.exe");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Sta",
+        "-Command",
+        SPELLCHECK_SCRIPT,
+    ]);
+    crate::platform::hide_console_window(&mut command);
+    command
+}
+
 // Windows' Spell Checking API is an IUnknown COM surface rather than Automation/IDispatch. Keep
 // the Rust workspace free of unsafe FFI by hosting the small COM adapter in the system PowerShell
 // process. The C# declarations mirror spellcheck.h; the worker remains off the GPUI thread.
@@ -319,14 +339,7 @@ pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
     if word.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Sta",
-            "-Command",
-            SPELLCHECK_SCRIPT,
-        ])
+    let output = spellcheck_command()
         .env("INKVAULT_SPELLCHECK_WORD", word)
         .output()
         .map_err(|error| format!("could not launch Windows spell checker suggestions: {error}"))?;
@@ -370,14 +383,7 @@ pub fn spellcheck_scan(text: &str) -> Result<SpellcheckScan, String> {
     ));
     fs::write(&path, text)
         .map_err(|error| format!("could not prepare Windows spell-check input: {error}"))?;
-    let output = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Sta",
-            "-Command",
-            SPELLCHECK_SCRIPT,
-        ])
+    let output = spellcheck_command()
         .env("INKVAULT_SPELLCHECK_PATH", &path)
         .output();
     let _ = fs::remove_file(&path);

@@ -1091,9 +1091,11 @@ mod tests {
             prepared.session.entries[0].original_path.as_deref(),
             Some(canonical_original.as_path())
         );
+        // Joined, not formatted: a cache path is built by joining onto a prefix, so it carries the
+        // platform separator, and an expectation spelled with "/" would only match on macOS and Linux.
         assert_eq!(
-            prepared.session.entries[0].cache_relative_path.0.as_str(),
-            format!("research/{before_name}")
+            prepared.session.entries[0].cache_relative_path.0,
+            camino::Utf8PathBuf::from("research").join(&before_name)
         );
     }
 

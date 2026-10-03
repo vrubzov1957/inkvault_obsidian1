@@ -20,6 +20,9 @@ fn git_command(root: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C");
+    // Git is a console program, and a console program started by this GUI process flashes a terminal
+    // window on Windows. One place covers every Git call in the app.
+    crate::platform::hide_console_window(&mut command);
     command
 }
 

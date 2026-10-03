@@ -1,3 +1,14 @@
+// A release build on Windows is a GUI program: without this the linker produces a console-subsystem
+// executable and Explorer opens a black terminal window next to the editor for as long as it runs.
+// Debug builds keep the console, because `just debug-dev`, the render telemetry and `--diagnostics`
+// are read from a terminal. The trade is that a *release* build started from Explorer keeps no
+// stderr; everything still reaches the rolling `inkvault.log` under the app's local data directory,
+// which `diagnostics::init` writes unconditionally.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod app_events;
 mod assets;
 mod bootstrap;

@@ -568,7 +568,8 @@ fn execute_http(
     let max_time = plan.timeout_ms.div_ceil(1000).max(1).to_string();
     let connect_time = plan.timeout_ms.min(5_000).div_ceil(1000).max(1).to_string();
     let max_size = plan.max_response_bytes.to_string();
-    let mut child = Command::new("curl")
+    let mut child = Command::new("curl");
+    child
         .args([
             "--silent",
             "--show-error",
@@ -596,7 +597,11 @@ fn execute_http(
         .arg(&url)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A TTS render can run for minutes; on Windows an unhidden curl is a terminal window that stays
+    // up for exactly that long.
+    crate::platform::hide_console_window(&mut child);
+    let mut child = child
         .spawn()
         .map_err(|error| TtsHostError::Network(format!("could not start curl: {error}")))?;
     let Some(mut stdin) = child.stdin.take() else {
@@ -1048,6 +1053,8 @@ fn windows_credential_command(
         "-Command",
         powershell_secret_script(action),
     ]);
+    // A credential prompt is not something the user asked to see a terminal for.
+    crate::platform::hide_console_window(&mut command);
     command.env("INKVAULT_CRED_RESOURCE", CREDENTIAL_SERVICE);
     command.env("INKVAULT_CRED_ACCOUNT", format!("{plugin_id}:{slot}"));
     if let Some(secret) = secret {
@@ -1251,18 +1258,13 @@ fn windows_playback_control_path(child: &Child) -> PathBuf {
     std::env::temp_dir().join(format!("inkvault-tts-playback-{}.ctl", child.id()))
 }
 
-#[cfg(target_os = "windows")]
-pub fn pause_prepared_audio(child: &Child) -> Result<(), TtsHostError> {
-    fs::write(windows_playback_control_path(child), b"pause")
-        .map_err(|error| TtsHostError::Playback(format!("could not pause audio: {error}")))
-}
-
-#[cfg(target_os = "windows")]
-pub fn resume_prepared_audio(child: &Child) -> Result<(), TtsHostError> {
-    fs::write(windows_playback_control_path(child), b"play")
-        .map_err(|error| TtsHostError::Playback(format!("could not resume audio: {error}")))
-}
-
+/// Delete the control file the Windows player polls, if it left one behind.
+///
+/// There is deliberately no pause/resume counterpart. Pausing a chunk is not a signal to the player
+/// on any platform -- `read_aloud::pause_worker` kills the player and remembers how far into the
+/// chunk it had got, because a frozen process is not a frozen audio device (see the comment on that
+/// function). The control file exists only so the PowerShell `MediaPlayer` loop can be stopped
+/// without leaving the file behind, so this is the whole Windows-specific surface.
 #[cfg(target_os = "windows")]
 pub fn cleanup_prepared_audio_control(child: &Child) {
     let _ = fs::remove_file(windows_playback_control_path(child));
@@ -2143,12 +2145,17 @@ try {
   $p.Close();
   Remove-Item -LiteralPath $ctl -Force -ErrorAction SilentlyContinue;
 }"#;
-        return Command::new("powershell.exe")
+        let mut command = Command::new("powershell.exe");
+        command
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("INKVAULT_AUDIO_PATH", path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        // This player runs for the length of a spoken chunk; without the flag the user watches a
+        // terminal window appear and sit there for the whole paragraph.
+        crate::platform::hide_console_window(&mut command);
+        return command
             .spawn()
             .map_err(|error| TtsHostError::Playback(error.to_string()));
     }

@@ -4,6 +4,8 @@
 !/fixtures/benchmark-vault/.gitkeep
 .DS_Store
 *.log
+__pycache__/
+*.pyc
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm

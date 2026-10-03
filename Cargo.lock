@@ -3194,6 +3194,7 @@ dependencies = [
  "async-channel 2.5.0",
  "block2",
  "directories",
+ "embed-resource",
  "gpui",
  "image",
  "inkvault-core",

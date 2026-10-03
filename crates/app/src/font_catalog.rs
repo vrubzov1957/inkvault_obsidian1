@@ -93,8 +93,12 @@ fn discover_installed_fonts(seed: Vec<String>) -> Result<Vec<String>, String> {
     #[cfg(target_os = "windows")]
     {
         let script = r#"Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts' | Get-Member -MemberType NoteProperty | Select-Object -ExpandProperty Name"#;
-        let output = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        let mut command = Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        // Enumeration runs in a background thread at startup; without the flag a terminal window
+        // flashes on the user's desktop every time the font picker is opened.
+        crate::platform::hide_console_window(&mut command);
+        let output = command
             .output()
             .map_err(|error| format!("Could not enumerate installed fonts: {error}"))?;
         if !output.status.success() {

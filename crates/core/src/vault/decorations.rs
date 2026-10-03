@@ -172,14 +172,7 @@ fn rewritten_relative_path(
     from: &VaultRelativePath,
     to: &VaultRelativePath,
 ) -> Option<VaultRelativePath> {
-    if current == from {
-        return Some(to.clone());
-    }
-    let suffix = current.0.strip_prefix(&from.0).ok()?;
-    if suffix.as_str().is_empty() {
-        return Some(to.clone());
-    }
-    Some(VaultRelativePath(to.0.join(suffix)))
+    current.replacing_prefix(from, to)
 }
 
 #[cfg(test)]
@@ -190,12 +183,24 @@ mod tests {
         VaultRelativePath(value.into())
     }
 
+    /// A relative path built the way the production code builds one: by joining onto a prefix, so the
+    /// separator is the platform's. Writing these as `"folder/note.md"` instead compares a
+    /// backslash-keyed map against a slash-keyed lookup, which fails on Windows for a reason that has
+    /// nothing to do with the label being asserted here.
+    fn joined(prefix: &str, rest: &str) -> VaultRelativePath {
+        VaultRelativePath(camino::Utf8PathBuf::from(prefix).join(rest))
+    }
+
     #[test]
     fn tree_labels_set_clear_and_follow_folder_renames() {
         let mut decorations = VaultDecorations::default();
         assert!(decorations.set_tree_label(&path("folder"), Some(TreeLabelColor::Purple)));
-        assert!(decorations.set_tree_label(&path("folder/note.md"), Some(TreeLabelColor::Green)));
-        assert!(!decorations.set_tree_label(&path("folder/note.md"), Some(TreeLabelColor::Green)));
+        assert!(
+            decorations.set_tree_label(&joined("folder", "note.md"), Some(TreeLabelColor::Green))
+        );
+        assert!(
+            !decorations.set_tree_label(&joined("folder", "note.md"), Some(TreeLabelColor::Green))
+        );
 
         assert!(decorations.rewrite_path_prefix(&path("folder"), &path("renamed")));
         assert_eq!(
@@ -203,10 +208,10 @@ mod tests {
             Some(TreeLabelColor::Purple)
         );
         assert_eq!(
-            decorations.tree_label(&path("renamed/note.md")),
+            decorations.tree_label(&joined("renamed", "note.md")),
             Some(TreeLabelColor::Green)
         );
-        assert_eq!(decorations.tree_label(&path("folder/note.md")), None);
+        assert_eq!(decorations.tree_label(&joined("folder", "note.md")), None);
         assert!(decorations.set_tree_label(&path("renamed"), None));
     }
 

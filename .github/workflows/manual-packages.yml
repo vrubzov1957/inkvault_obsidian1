@@ -7,22 +7,15 @@ permissions:
   contents: read
 
 jobs:
-  portable:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux
-            binary: target/release/inkvault
-          - os: windows-2025
-            platform: windows
-            binary: target/release/inkvault.exe
-    runs-on: ${{ matrix.os }}
+  # The Linux portable archive has no staging step beyond the binary and the archive itself, so it
+  # stays a two-command job. Windows has its own job below because its pipeline also verifies the PE
+  # image and stages a program folder next to the archive.
+  linux:
+    name: Linux portable package
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Linux native dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -42,12 +35,41 @@ jobs:
         run: cargo build -p inkvault-app --release --locked
       - name: Create portable archive
         shell: bash
-        run: python3 scripts/package_portable.py --platform "${{ matrix.platform }}" --binary "${{ matrix.binary }}"
+        run: python3 scripts/package_portable.py --platform linux --binary target/release/inkvault
       - uses: actions/upload-artifact@v7.0.1
         with:
-          name: InkVault-${{ matrix.platform }}-portable
+          name: InkVault-linux-portable
           path: |
             dist/InkVault-*
+
+  windows:
+    name: Windows portable package
+    # Native runner: the Windows build needs the MSVC toolchain, and `rc.exe` from the Windows SDK is
+    # what embeds the icon and the version block (crates/app/build.rs).
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install Rust 1.98.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+      - name: Validate locked dependency graph
+        shell: bash
+        run: cargo metadata --format-version 1 --locked > /dev/null
+      # Builds the release executable, verifies it as a Windows PE image and stages
+      # dist/windows-<arch>/{InkVault/, *.zip, *.sha256, INSTALL.txt}. --verify-only then re-checks the
+      # checksums and the archive against the folder without rebuilding.
+      - name: Build, verify and stage the program folder and archive
+        shell: bash
+        run: |
+          bash ./scripts/package_windows.sh
+          bash ./scripts/package_windows.sh --verify-only
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: InkVault-windows-packages
+          path: |
+            dist/windows-*/
 
   macos:
     runs-on: macos-26

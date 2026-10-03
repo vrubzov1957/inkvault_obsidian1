@@ -4,8 +4,8 @@ use crate::{
     ui::{LandingWindow, SettingsWindow, WorkspaceWindow},
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Pixels, PlatformDisplay, Point, Size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, point, px, size,
 };
 use inkvault_core::{
     VaultRelativePath, VaultRoot,
@@ -30,6 +30,36 @@ use std::{
 };
 
 const WARM_TREE_CACHE_LIMIT: usize = 4;
+
+/// Opening sizes for the windows the app creates.
+///
+/// Deliberately compact. A first window that fills most of the screen reads as a maximized window the
+/// user then has to un-maximize, and the height matters most: at 860 px the status bar and the mode
+/// rail sit at the very bottom edge of a 1080p screen, and on a 768-tall laptop there is nothing left
+/// to see of the window's own chrome. `fit_to_display` still clamps these on any display smaller than
+/// they are, and a remembered size from a previous session wins over them -- resize the window once and
+/// that is what it opens at from then on.
+const WORKSPACE_WINDOW_WIDTH: f32 = 1180.0;
+const WORKSPACE_WINDOW_HEIGHT: f32 = 700.0;
+const AUXILIARY_WINDOW_WIDTH: f32 = 1040.0;
+const AUXILIARY_WINDOW_HEIGHT: f32 = 640.0;
+const SETTINGS_WINDOW_WIDTH: f32 = 980.0;
+const SETTINGS_WINDOW_HEIGHT: f32 = 620.0;
+
+/// The largest fraction of the display a window may take, per direction.
+///
+/// This exists because of what GPUI can answer. On Windows its `Display::bounds()` is the full monitor
+/// rectangle (`rcMonitor`), not the work area Windows reserves for the taskbar, so clamping a window
+/// to "the display" still leaves the bottom edge -- with the status bar, the mode rail and the resize
+/// handle on it -- underneath the taskbar on every normal desktop. Asking Windows for `rcWork` needs
+/// FFI, and this workspace pins unsafe code to two macOS modules, so the taskbar's room is reserved
+/// by budget instead.
+///
+/// A 1280x720 screen with a 48 px taskbar therefore gets at most 1126x562, which sits inside the
+/// 1280x672 that is really usable. On a large display the same rule leaves a window that is still
+/// comfortably big but no longer takes two thirds of the desk.
+const MAX_WINDOW_WIDTH_FRACTION: f32 = 0.88;
+const MAX_WINDOW_HEIGHT_FRACTION: f32 = 0.78;
 
 type WarmTreeCache = VecDeque<(PathBuf, inkvault_core::vault::VaultTreeSnapshot)>;
 
@@ -76,20 +106,102 @@ pub struct LaunchOptions {
     pub clear_derived_cache: bool,
 }
 
-fn window_options(
-    bounds: Bounds<gpui::Pixels>,
-    min_size: gpui::Size<gpui::Pixels>,
-) -> WindowOptions {
-    window_options_with_state(WindowBounds::Windowed(bounds), min_size)
+/// The display a window should be fitted to: the one its bounds reach into, else the primary.
+///
+/// The remembered geometry is the reason this is not simply `primary_display()`: a window last used
+/// on a second monitor must come back on the monitor it is actually on, and a monitor that has been
+/// unplugged in the meantime must not be trusted either.
+fn display_for_window(cx: &App, origin: Point<Pixels>) -> Option<std::rc::Rc<dyn PlatformDisplay>> {
+    let probe = Bounds::new(origin, size(px(1.0), px(1.0)));
+    cx.displays()
+        .into_iter()
+        .find(|display| display.bounds().intersects(&probe))
+        .or_else(|| cx.primary_display())
+}
+
+/// Keep a window inside the display it opens on.
+///
+/// Two cases produce a window with unreachable edges without this. The default sizes are
+/// hard-coded (1380x860 for the workspace), which outgrows a 1366x768 laptop or a 1280x800 netbook;
+/// centered, the window hangs off every side. And the *remembered* geometry is only as large as the
+/// screen it was last used on -- move the same profile from a desktop to a laptop and the window
+/// reappears larger than the display. In both cases the parts that hang off the edge are the ones a
+/// user needs: the resize handle, the tab strip's close buttons, the sidebar divider.
+///
+/// The size is clamped to the display and then the origin is clamped so the clamped window is fully
+/// visible. Returns the bounds unchanged when there is no display to measure against, which is the
+/// only case where the platform has not reported geometry yet.
+fn fit_to_display(bounds: Bounds<Pixels>, cx: &App) -> Bounds<Pixels> {
+    let Some(display) = display_for_window(cx, bounds.origin) else {
+        return bounds;
+    };
+    let available = display.bounds();
+    let available_width = f32::from(available.size.width);
+    let available_height = f32::from(available.size.height);
+    if available_width <= 0.0 || available_height <= 0.0 {
+        return bounds;
+    }
+
+    // The size budget is the fraction above; the origin is then clamped into the *whole* display, so a
+    // window restored at an odd position still ends up somewhere it can be reached and dragged.
+    // Pixels are signed -- a monitor left of the primary has a negative origin -- so the clamp is on
+    // absolute coordinates rather than on a width offset from zero.
+    let max_width = available_width * MAX_WINDOW_WIDTH_FRACTION;
+    let max_height = available_height * MAX_WINDOW_HEIGHT_FRACTION;
+    let width = f32::from(bounds.size.width).clamp(0.0, max_width);
+    let height = f32::from(bounds.size.height).clamp(0.0, max_height);
+    let left = f32::from(available.origin.x);
+    let top = f32::from(available.origin.y);
+    let x = f32::from(bounds.origin.x).clamp(left, left + available_width - width);
+    let y = f32::from(bounds.origin.y).clamp(top, top + available_height - height);
+    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+}
+
+/// The same clamp for a minimum size, which matters independently: a minimum larger than the screen
+/// would leave the window unshrinkable -- the user could not get back the size they just lost.
+fn fit_min_size_to_display(min_size: Size<Pixels>, cx: &App) -> Size<Pixels> {
+    let Some(display) = cx.primary_display() else {
+        return min_size;
+    };
+    let available = display.bounds().size;
+    // The same budget as the opening size: a minimum taller than the room available would leave a
+    // window the user can never shrink back down to.
+    let max_width = f32::from(available.width) * MAX_WINDOW_WIDTH_FRACTION;
+    let max_height = f32::from(available.height) * MAX_WINDOW_HEIGHT_FRACTION;
+    size(
+        min_size.width.min(px(max_width)),
+        min_size.height.min(px(max_height)),
+    )
+}
+
+fn window_options(bounds: Bounds<Pixels>, min_size: Size<Pixels>, cx: &App) -> WindowOptions {
+    window_options_with_state(WindowBounds::Windowed(bounds), min_size, cx)
 }
 
 fn window_options_with_state(
     window_bounds: WindowBounds,
-    min_size: gpui::Size<gpui::Pixels>,
+    min_size: Size<Pixels>,
+    cx: &App,
 ) -> WindowOptions {
+    let window_min_size = fit_min_size_to_display(min_size, cx);
+    let window_bounds = match window_bounds {
+        // Fullscreen is the display, by definition, so it takes the whole rectangle the display
+        // reports -- both origin and size, because a remembered origin belongs to whatever screen the
+        // window was last on and would otherwise open fullscreen on the wrong one.
+        WindowBounds::Fullscreen(bounds) => WindowBounds::Fullscreen(
+            display_for_window(cx, bounds.origin)
+                .map(|display| display.bounds())
+                .unwrap_or(bounds),
+        ),
+        // Clamped. A maximized window is left alone on purpose: the window manager has already sized
+        // it to the work area, which is exactly the display minus the taskbar, and clamping it here
+        // would turn "maximized" into "large" -- a window that is neither and looks like a mistake.
+        WindowBounds::Windowed(bounds) => WindowBounds::Windowed(fit_to_display(bounds, cx)),
+        other => other,
+    };
     WindowOptions {
         window_bounds: Some(window_bounds),
-        window_min_size: Some(min_size),
+        window_min_size: Some(window_min_size),
         titlebar: Some(TitlebarOptions {
             title: Some("InkVault".into()),
             appears_transparent: true,
@@ -101,8 +213,9 @@ fn window_options_with_state(
 }
 
 fn main_window_options(
-    fallback_bounds: Bounds<gpui::Pixels>,
-    min_size: gpui::Size<gpui::Pixels>,
+    fallback_bounds: Bounds<Pixels>,
+    min_size: Size<Pixels>,
+    cx: &App,
 ) -> WindowOptions {
     let restored = load_main_window_state().map(|state| {
         let bounds = Bounds::new(
@@ -118,6 +231,7 @@ fn main_window_options(
     window_options_with_state(
         restored.unwrap_or(WindowBounds::Windowed(fallback_bounds)),
         min_size,
+        cx,
     )
 }
 
@@ -240,9 +354,13 @@ pub fn reopen_main_window(cx: &mut App) {
 }
 
 pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(px(AUXILIARY_WINDOW_WIDTH), px(AUXILIARY_WINDOW_HEIGHT)),
+        cx,
+    );
     let _ = cx.open_window(
-        main_window_options(bounds, size(px(900.0), px(580.0))),
+        main_window_options(bounds, size(px(900.0), px(580.0)), cx),
         move |window, cx| {
             window.on_window_should_close(cx, |window, _cx| {
                 persist_main_window_state(window);
@@ -259,9 +377,13 @@ pub fn open_vault_manager(
     target_workspace: AnyWindowHandle,
     cx: &mut App,
 ) {
-    let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(px(AUXILIARY_WINDOW_WIDTH), px(AUXILIARY_WINDOW_HEIGHT)),
+        cx,
+    );
     let _ = cx.open_window(
-        window_options(bounds, size(px(900.0), px(580.0))),
+        window_options(bounds, size(px(900.0), px(580.0)), cx),
         move |window, cx| {
             cx.new(|_| {
                 LandingWindow::for_vault_manager(settings, diagnostics, target_workspace, window)
@@ -277,8 +399,12 @@ pub fn open_settings_window(
     target_workspace: AnyWindowHandle,
     cx: &mut App,
 ) {
-    let bounds = Bounds::centered(None, size(px(1040.0), px(700.0)), cx);
-    let mut options = window_options(bounds, size(px(820.0), px(560.0)));
+    let bounds = Bounds::centered(
+        None,
+        size(px(SETTINGS_WINDOW_WIDTH), px(SETTINGS_WINDOW_HEIGHT)),
+        cx,
+    );
+    let mut options = window_options(bounds, size(px(820.0), px(560.0)), cx);
     if let Some(titlebar) = options.titlebar.as_mut() {
         titlebar.title = Some("InkVault Settings".into());
     }
@@ -511,11 +637,19 @@ fn open_workspace(
     resolve_workspace_presentation(&mut init, &mut settings);
     theme::commit_selection(cx, settings.theme.clone());
 
-    let bounds = Bounds::centered(None, size(px(1380.0), px(860.0)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(px(WORKSPACE_WINDOW_WIDTH), px(WORKSPACE_WINDOW_HEIGHT)),
+        cx,
+    );
     let window_options = if owns_main_window_state {
-        main_window_options(bounds, size(px(900.0), px(620.0)))
+        main_window_options(bounds, size(px(900.0), px(620.0)), cx)
     } else {
-        window_options_with_state(WindowBounds::Windowed(bounds), size(px(900.0), px(620.0)))
+        window_options_with_state(
+            WindowBounds::Windowed(bounds),
+            size(px(900.0), px(620.0)),
+            cx,
+        )
     };
     let _ = cx.open_window(window_options, move |window, cx| {
         if owns_main_window_state {
@@ -566,11 +700,19 @@ fn open_landing_with_error_role(
     owns_main_window_state: bool,
     cx: &mut App,
 ) {
-    let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
+    let bounds = Bounds::centered(
+        None,
+        size(px(AUXILIARY_WINDOW_WIDTH), px(AUXILIARY_WINDOW_HEIGHT)),
+        cx,
+    );
     let window_options = if owns_main_window_state {
-        main_window_options(bounds, size(px(900.0), px(580.0)))
+        main_window_options(bounds, size(px(900.0), px(580.0)), cx)
     } else {
-        window_options_with_state(WindowBounds::Windowed(bounds), size(px(900.0), px(580.0)))
+        window_options_with_state(
+            WindowBounds::Windowed(bounds),
+            size(px(900.0), px(580.0)),
+            cx,
+        )
     };
     let _ = cx.open_window(window_options, move |window, cx| {
         if owns_main_window_state {

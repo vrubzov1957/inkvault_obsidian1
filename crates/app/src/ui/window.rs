@@ -218,6 +218,132 @@ const EDITOR_TOOLBAR_HORIZONTAL_PADDING: f32 = 12.0;
 const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
 const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
 const NORMAL_TOPBAR_HEIGHT: f32 = 48.0;
+/// Width of one Windows caption button.
+///
+/// Windows draws caption buttons 46px wide at 100% scaling. Borrowing the width is what makes the
+/// cluster read as a title bar rather than three more toolbar icons, and it is the space the editor
+/// controls have to stay clear of. The height is the topbar's own: a 46x48 button is close enough to
+/// native to feel right without shortening the chrome.
+#[cfg(target_os = "windows")]
+const WINDOWS_CAPTION_BUTTON_WIDTH: f32 = 46.0;
+/// Height given to the caption where a window has no topbar of its own to hang it from.
+///
+/// The landing and settings windows float theirs in the top-right corner instead. 48 matches the
+/// workspace topbar they are siblings of, so the cluster is the same size everywhere it appears.
+#[cfg(target_os = "windows")]
+const WINDOWS_FLOATING_CAPTION_HEIGHT: f32 = 48.0;
+
+/// The caption cluster for `window`: an empty drag strip, then minimize, maximize/restore, close.
+///
+/// gpui creates Windows windows without `WS_CAPTION` (`platform/windows/window.rs`), so Windows
+/// never draws a title bar and there is nothing to fall back on -- every window in the app owns its
+/// own caption. Tagging the buttons as [`WindowControlArea`]s is what makes them real rather than a
+/// hand-rolled imitation: gpui answers `WM_NCHITTEST` with `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`
+/// and Windows performs the action itself, which is where the snap layouts, the maximize/restore
+/// toggle and the standard button behaviour come from. App-side click handlers would have to
+/// reimplement all of that and would still miss the parts only the window manager knows.
+///
+/// macOS draws the traffic lights inside the reserved left pad, so this resolves to nothing there
+/// and the layouts keep exactly the shape they have always had.
+fn windows_caption_cluster(window: &Window) -> Option<gpui::Div> {
+    #[cfg(target_os = "windows")]
+    {
+        // Read per frame rather than cached: gpui 0.2.2 has no window-state callback on Windows, but
+        // maximizing resizes the client area, and that resize repaints us -- so the glyph is correct
+        // on the very frame the window changes state.
+        let maximize_icon = if window.is_maximized() {
+            icons::WINDOW_RESTORE
+        } else {
+            icons::WINDOW_MAXIMIZE
+        };
+        let cluster = div()
+            .h_full()
+            .flex_none()
+            .flex()
+            // The topbar behind the cluster is `TabBarBackground` while the editor controls sit on
+            // `SurfaceBackground`; without this the buttons sit on a slightly different rectangle.
+            .bg(BG_TAB)
+            .child(caption_button(
+                "caption-minimize",
+                icons::WINDOW_MINIMIZE,
+                WindowControlArea::Min,
+                false,
+            ))
+            .child(caption_button(
+                "caption-maximize",
+                maximize_icon,
+                WindowControlArea::Max,
+                false,
+            ))
+            .child(caption_button(
+                "caption-close",
+                icons::CLOSE,
+                WindowControlArea::Close,
+                true,
+            ));
+        Some(cluster)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// One caption button.
+///
+/// No click handler, by design: the control area is the handler. `danger` only tints the hover
+/// fill, for the red close button Windows users reach for.
+#[cfg(target_os = "windows")]
+fn caption_button(
+    id: &'static str,
+    icon_path: &'static str,
+    area: WindowControlArea,
+    danger: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(rems(WINDOWS_CAPTION_BUTTON_WIDTH / 16.0))
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .window_control_area(area)
+        .child(icons::icon(icon_path, 11.0, TEXT_CHROME))
+        .hover(move |style| {
+            if danger {
+                style.bg(ERROR.with_alpha(0.85))
+            } else {
+                style.bg(BG_HOVER)
+            }
+        })
+}
+
+/// The caption for a window with no topbar of its own, pinned to its top-right corner.
+///
+/// The root of both the landing and the settings window is `relative`, which is what lets the
+/// cluster float above their content instead of displacing it.
+#[cfg(target_os = "windows")]
+fn floating_windows_caption(window: &Window) -> Option<gpui::Div> {
+    windows_caption_cluster(window).map(|cluster| {
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .h(rems(WINDOWS_FLOATING_CAPTION_HEIGHT / 16.0))
+            .flex_none()
+            .child(cluster)
+    })
+}
+
+/// macOS counterpart of [`floating_windows_caption`]: nothing, because the traffic lights are already
+/// in the left pad of these windows.
+#[cfg(not(target_os = "windows"))]
+fn floating_windows_caption(window: &Window) -> Option<gpui::Div> {
+    let _ = window;
+    None
+}
 const TABBAR_HEIGHT: f32 = 36.0;
 
 /// Height of the full-width bottom bar that carries the mode rail and the file readouts.
@@ -1807,6 +1933,9 @@ impl Render for LandingWindow {
                     }),
             )
             .child(vault_context_menu)
+            .when_some(floating_windows_caption(window), |root, caption| {
+                root.child(caption)
+            })
     }
 }
 
@@ -4365,6 +4494,9 @@ impl Render for SettingsWindow {
                     ),
             )
             .child(font_picker)
+            .when_some(floating_windows_caption(window), |root, caption| {
+                root.child(caption)
+            })
     }
 }
 
@@ -24603,7 +24735,7 @@ impl WorkspaceWindow {
         trail
     }
 
-    fn render_topbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_topbar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let editor_focus_active = self.editor_focus_mode_active();
         let left_width = if self.app.sidebar_visible {
             self.app.settings.sidebar_width
@@ -24619,7 +24751,7 @@ impl WorkspaceWindow {
         // this is the only part of the left chrome that should be draggable at all — a drag region
         // overlapping a button swallows the button's clicks.
         let left_chrome = (!editor_focus_active).then(|| {
-            div()
+            let mut chrome = div()
                 .w(rems(left_width / 16.0))
                 .h_full()
                 .flex_none()
@@ -24629,14 +24761,26 @@ impl WorkspaceWindow {
                 .pr_2()
                 .flex()
                 .items_center()
-                .gap_1()
-                .child(
+                .gap_1();
+            // The pad exists for the system's own traffic lights, which is a macOS fact: gpui asks
+            // for a transparent title bar and the lights are drawn over the app's own pixels. Windows
+            // draws no title bar at all, so the pad there would be 76px of nothing in front of the
+            // vault selector, and the bar's own padding is the inset Windows expects.
+            #[cfg(not(target_os = "windows"))]
+            {
+                chrome = chrome.child(
                     div()
                         .w(rems(76.0 / 16.0))
                         .h_full()
                         .flex_none()
                         .window_control_area(WindowControlArea::Drag),
-                )
+                );
+            }
+            #[cfg(target_os = "windows")]
+            {
+                chrome = chrome.pl_2();
+            }
+            chrome
                 .child(self.top_vault_selector(cx))
                 .child(self.top_toggle_sidebar_button(cx))
         });
@@ -24651,7 +24795,12 @@ impl WorkspaceWindow {
             .px_3()
             .gap_1();
         if editor_focus_active {
-            controls = controls.pl(rems(76.0 / 16.0));
+            // Room for the traffic lights, which the left chrome normally holds open. Windows has no
+            // lights and `controls` already carries its own padding, so it needs nothing here.
+            #[cfg(not(target_os = "windows"))]
+            {
+                controls = controls.pl(rems(76.0 / 16.0));
+            }
         }
         controls = controls
             .child(self.history_button(
@@ -24680,6 +24829,11 @@ impl WorkspaceWindow {
             .child(self.render_right_pane_control(cx))
             .child(self.render_editor_focus_control(cx));
 
+        // The caption is a topbar child rather than more of `controls` so that it is painted last:
+        // gpui resolves overlapping window-control hitboxes in paint order, and a drag region
+        // underneath a caption button would swallow the button's clicks.
+        let caption = windows_caption_cluster(window);
+
         div()
             .h(rems(NORMAL_TOPBAR_HEIGHT / 16.0))
             .w_full()
@@ -24691,6 +24845,7 @@ impl WorkspaceWindow {
             .items_center()
             .when_some(left_chrome, |topbar, chrome| topbar.child(chrome))
             .child(controls)
+            .when_some(caption, |topbar, cluster| topbar.child(cluster))
     }
 
     /// The tab strip, which belongs to the editor column.
@@ -25863,6 +26018,9 @@ impl WorkspaceWindow {
                 .flex()
                 .items_center()
                 .justify_center()
+                // The workspace's focus handle, on the surface that is actually typed into. See the
+                // workspace root for why it cannot stay on a full-window element.
+                .track_focus(&self.focus_handle)
                 .text_size(ui_text_px(&self.app.settings, 14.0))
                 .text_color(TEXT_MUTED)
                 .child("Open a Markdown note from the file tree or press Cmd/Ctrl+P");
@@ -25924,7 +26082,10 @@ impl WorkspaceWindow {
             .h_full()
             .min_w(rems(0.0 / 16.0))
             .flex()
-            .flex_col();
+            .flex_col()
+            // The workspace's focus handle, on the surface that is actually typed into. See the
+            // workspace root for why it cannot stay on a full-window element.
+            .track_focus(&self.focus_handle);
         if conflict {
             root = root.child(self.render_conflict_banner(cx));
         }
@@ -32989,7 +33150,7 @@ impl Render for WorkspaceWindow {
             None
         } else {
             let editor_focus_active = self.editor_focus_mode_active();
-            let topbar = self.render_topbar(cx);
+            let topbar = self.render_topbar(window, cx);
             let tabbar = (!editor_focus_active && self.app.settings.show_tabs)
                 .then(|| self.render_tabbar(cx));
             let sidebar =
@@ -33090,7 +33251,13 @@ impl Render for WorkspaceWindow {
             .font_family(ui_font_family)
             .text_size(px(ui_font_size))
             .text_color(TEXT)
-            .track_focus(&self.focus_handle)
+            // The focus handle lives on the editor, not here: a focusable element spanning the whole
+            // window claims every mouse-down in it, and gpui answers a claimed mouse-down with
+            // `prevent_default()`. On Windows that flag is exactly what tells gpui "the app handled
+            // this non-client press", so a full-window focus handle silently disables the system
+            // title bar: the caption buttons stop acting and the window cannot be dragged at all
+            // (gpui cannot move a window from the app side -- `start_window_move` is a no-op outside
+            // X11). Click-to-type still works, because the editor is where the handle now is.
             .key_context("Workspace")
             .when(
                 self.sidebar_resize_owns_cursor() || self.right_pane_resize_owns_cursor(),

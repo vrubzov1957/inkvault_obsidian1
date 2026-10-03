@@ -795,14 +795,9 @@ fn touch_frecency(entries: &mut Vec<FrecencyEntry>, key: &str, now_ms: i64) -> b
 }
 
 fn rewrite_path(path: &mut VaultRelativePath, from: &VaultRelativePath, to: &VaultRelativePath) {
-    let Ok(suffix) = path.0.strip_prefix(&from.0) else {
-        return;
-    };
-    path.0 = if suffix.as_str().is_empty() {
-        to.0.clone()
-    } else {
-        to.0.join(suffix)
-    };
+    if let Some(rewritten) = path.replacing_prefix(from, to) {
+        path.0 = rewritten.0;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1444,7 +1439,13 @@ mod tests {
         let mut session = VaultSession::default();
         session.touch_spotlight_file(&path("docs/a.md"), 1);
         session.rewrite_path_prefix(&path("docs"), &path("archive"));
-        assert_eq!(session.spotlight_files[0].key, "archive/a.md");
+        // The frecency key is a path string, so it carries the platform separator; the expectation is
+        // built the same way the rewrite builds it, which keeps the assertion about the rename rather
+        // than about a separator that differs on Windows.
+        assert_eq!(
+            session.spotlight_files[0].key,
+            path("archive").0.join("a.md").to_string()
+        );
     }
 
     #[test]

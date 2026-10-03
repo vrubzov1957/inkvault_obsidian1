@@ -108,6 +108,15 @@ impl AssetSource for Assets {
             "icons/check.svg" => Some(include_bytes!("../assets/icons/check.svg")),
             "icons/lock.svg" => Some(include_bytes!("../assets/icons/lock.svg")),
             "icons/x.svg" => Some(include_bytes!("../assets/icons/x.svg")),
+            "icons/window-minimize.svg" => {
+                Some(include_bytes!("../assets/icons/window-minimize.svg"))
+            }
+            "icons/window-maximize.svg" => {
+                Some(include_bytes!("../assets/icons/window-maximize.svg"))
+            }
+            "icons/window-restore.svg" => {
+                Some(include_bytes!("../assets/icons/window-restore.svg"))
+            }
             "icons/plus.svg" => Some(include_bytes!("../assets/icons/plus.svg")),
             "icons/book-open.svg" => Some(include_bytes!("../assets/icons/book-open.svg")),
             "icons/tts-speaker.svg" => Some(include_bytes!("../assets/icons/tts-speaker.svg")),

@@ -17,6 +17,19 @@ pub const PANEL_RIGHT: &str = "icons/panel-right.svg";
 /// The right pane's outline mode: one full-width row over indented children.
 pub const OUTLINE: &str = "icons/outline.svg";
 pub const CLOSE: &str = "icons/x.svg";
+/// The Windows caption glyphs.
+///
+/// gpui opens Windows windows without `WS_CAPTION`, so there is no system title bar and the app has
+/// to draw minimize/maximize/restore itself (see `render_windows_caption`). macOS draws the traffic
+/// lights inside the reserved left pad instead and never reads these, hence the cfg: unused
+/// constants are compile warnings, and this crate builds with `-D warnings`.
+#[cfg(target_os = "windows")]
+pub const WINDOW_MINIMIZE: &str = "icons/window-minimize.svg";
+#[cfg(target_os = "windows")]
+pub const WINDOW_MAXIMIZE: &str = "icons/window-maximize.svg";
+/// Shown in place of [`WINDOW_MAXIMIZE`] while the window is maximized.
+#[cfg(target_os = "windows")]
+pub const WINDOW_RESTORE: &str = "icons/window-restore.svg";
 pub const ARROW_LEFT: &str = "icons/arrow-left.svg";
 pub const ARROW_RIGHT: &str = "icons/arrow-right.svg";
 pub const ARROW_UP: &str = "icons/arrow-up.svg";
@@ -127,6 +140,12 @@ pub const ALL: &[&str] = &[
     FIND_REPLACE_TOGGLE,
     FIND_REPLACE_UP,
     FIND_REPLACE_DOWN,
+    #[cfg(target_os = "windows")]
+    WINDOW_MINIMIZE,
+    #[cfg(target_os = "windows")]
+    WINDOW_MAXIMIZE,
+    #[cfg(target_os = "windows")]
+    WINDOW_RESTORE,
 ];
 
 #[must_use]

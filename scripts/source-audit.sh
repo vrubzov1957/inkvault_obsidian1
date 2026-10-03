@@ -81,6 +81,14 @@ grep_q() {
 export GIT_OPTIONAL_LOCKS=0
 export GIT_TERMINAL_PROMPT=0
 
+# Every guard in this script asserts on the *text* of a source file, and those sources are UTF-8 (em
+# dashes, typographic quotes, Cyrillic). Python opens a file with the locale's preferred encoding
+# when no encoding is given, so on a Windows host -- where that is the active ANSI code page, cp1251
+# on a Russian-locale machine -- `Path.read_text()` raises UnicodeDecodeError and the guard fails for
+# a reason that has nothing to do with what it checks. UTF-8 mode makes the default encoding UTF-8
+# process-wide, which is what every one of these guards already assumes, and it is a no-op on macOS.
+export PYTHONUTF8=1
+
 # Surface a lock that is already there instead of letting a later staging/commit
 # fail with a confusing message. Removal is opt-in, because deleting a lock while a
 # real Git process holds it can corrupt the index.
@@ -950,7 +958,7 @@ check "Iteration 18 report is bundled" test -f docs/iteration_reports/inkvault-i
 # lightweight fenced syntax families, and externalized Finder-style vault labels.
 check "Iteration 19 focus accessor is consumed without dead-code warning" bash -c 'gq -A6 "fn editor_focus_mode_active" crates/app/src/ui/window.rs | grep -q "is_active(WorkspaceBlockTarget::Editor)"'
 check "Iteration 19 minimap raster test has an explicit pixel array type" bash -c 'gq -q "let pixel = |x: usize, y: usize| -> \[u8; 4\]" crates/app/src/minimap/rasterizer.rs'
-check "focus shell keeps the top command bar while hiding tabs sidebar and hidden minimap work" bash -c 'gq -q "let topbar = self.render_topbar(cx)" crates/app/src/ui/window.rs && gq -q "!editor_focus_active && self.app.settings.show_tabs" crates/app/src/ui/window.rs && gq -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs && gq -A18 "fn minimap_should_reserve" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active" && gq -A18 "fn maybe_dispatch_minimap" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active"'
+check "focus shell keeps the top command bar while hiding tabs sidebar and hidden minimap work" bash -c 'gq -q "let topbar = self.render_topbar(window, cx)" crates/app/src/ui/window.rs && gq -q "!editor_focus_active && self.app.settings.show_tabs" crates/app/src/ui/window.rs && gq -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs && gq -A18 "fn minimap_should_reserve" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active" && gq -A18 "fn maybe_dispatch_minimap" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active"'
 check "scroll-to-top action lives in the top command bar instead of a floating overlay" bash -c 'gq -q "fn render_scroll_to_top_control" crates/app/src/ui/window.rs && gq -q "controls.child(self.render_scroll_to_top_control(cx))" crates/app/src/ui/window.rs && ! gq -q "editor-scroll-to-top-floating" crates/app/src/ui/window.rs'
 check "editor scrollbar position and drag use whole-document source authority" bash -c 'gq -q "fn scrollbar_progress_from_units" crates/app/src/ui/window.rs && gq -q "block_index_for_source_line" crates/app/src/ui/window.rs && gq -q "document_scrollbar_progress_uses_stable_whole_document_units" crates/app/src/ui/window.rs && ! gq -q "\.scroll_px_offset_for_scrollbar()" crates/app/src/ui/window.rs && ! gq -q "\.max_offset_for_scrollbar()" crates/app/src/ui/window.rs'
 check "reading mode applies CommonMark soft and hard line-break semantics" bash -c 'gq -q "build_reading_display_map" crates/core/src/display_map/builder.rs && gq -q "reading_hard_break_marker" crates/core/src/display_map/builder.rs && gq -q "reading_mode_collapses_commonmark_soft_line_breaks_to_spaces" crates/core/tests/display_map_golden.rs && gq -q "reading_mode_preserves_commonmark_hard_line_breaks_without_markers" crates/core/tests/display_map_golden.rs'
@@ -1654,7 +1662,12 @@ check "Iteration 41 file metadata hover uses bounded custom placement and final 
 # explicit document-edit continuity keep Read Aloud ordered without changing its provider ABI.
 check "Iteration 44 Read Aloud serializes local OpenAI admission without changing cache identity" bash -c 'gq -q "pub enum TtsRequestMode" crates/core/src/session.rs && gq -q "fn request_concurrency_limit" crates/app/src/plugins/read_aloud.rs && gq -q "loopback-openai" crates/app/src/plugins/read_aloud.rs && gq -q "auto_serializes_local_openai_but_keeps_remote_lookahead_parallel" crates/app/src/plugins/read_aloud.rs && gq -A28 "fn same_render_request" crates/app/src/plugins/read_aloud.rs | grep -q "left.style != right.style" && ! gq -A28 "fn same_render_request" crates/app/src/plugins/read_aloud.rs | grep -q "request_mode"'
 check "Iteration 46 local HTTP keeps a bounded budget under the host policy ceiling" bash -c 'gq -q "LOCAL_TTS_TIMEOUT_MS: u32 = 180_000" plugins/read-aloud/src/lib.rs && gq -q "MAX_TTS_HTTP_TIMEOUT_MS: u32 = 30 \* 60 \* 1_000" crates/plugin-runtime/src/lib.rs && gq -q "MAX_TTS_WEBSOCKET_TIMEOUT_MS: u32 = 180_000" crates/plugin-runtime/src/lib.rs && gq -q "MAX_WEBSOCKET_TIMEOUT_MS: u32 = 180_000" sdk/rust/inkvault-plugin-sdk/src/tts.rs && gq -q "http_allows_legacy_gpu_timeout_without_expanding_websocket_ceiling" sdk/rust/inkvault-plugin-sdk/src/tts.rs'
-check "Iteration 44 pause cannot advance a completed chunk until explicit resume" bash -c 'gq -q "deferred_finished: Option<SpeakEvent>" crates/app/src/plugins/read_aloud.rs && gq -A18 "fn poll_playback" crates/app/src/plugins/read_aloud.rs | grep -q "state.paused" && gq -A12 "fn launch_synthesis" crates/app/src/plugins/read_aloud.rs | grep -q "state.paused" && gq -q "paused_worker_does_not_admit_another_synthesis" crates/app/src/plugins/read_aloud.rs && gq -q "finished_race_during_pause_does_not_advance_until_resume" crates/app/src/plugins/read_aloud.rs && gq -q "pause_prepared_audio" crates/app/src/plugins/tts_host.rs && gq -q "resume_prepared_audio" crates/app/src/plugins/tts_host.rs'
+# Restated by Iterations 45 and 53 (ADR-0048): pausing takes the player away and remembers the chunk
+# together with the position the audio had reached, so `resume_request` became `paused_chunk`. The two
+# `tts_host` assertions this guard used to make named the control-file pause helpers, which nothing
+# called once the pause became a kill on every platform -- the Windows half of that is now only the
+# control-file cleanup, which is what the iteration-45 guard below pins.
+check "Iteration 44 pause cannot advance a completed chunk until explicit resume" bash -c 'gq -q "deferred_finished: Option<SpeakEvent>" crates/app/src/plugins/read_aloud.rs && gq -A18 "fn poll_playback" crates/app/src/plugins/read_aloud.rs | grep -q "state.paused" && gq -A12 "fn launch_synthesis" crates/app/src/plugins/read_aloud.rs | grep -q "state.paused" && gq -q "paused_worker_does_not_admit_another_synthesis" crates/app/src/plugins/read_aloud.rs && gq -q "finished_race_during_pause_does_not_advance_until_resume" crates/app/src/plugins/read_aloud.rs && gq -q "state.paused_chunk = Some(PausedChunk" crates/app/src/plugins/read_aloud.rs && gq -q "cleanup_prepared_audio_control" crates/app/src/plugins/tts_host.rs && ! gq -q "pause_prepared_audio" crates/app/src/plugins/tts_host.rs'
 check "Iteration 44 edited spoken documents require an explicit continuity choice" bash -c 'gq -q "PendingReadAloudDocumentChange" crates/app/src/ui/window.rs && gq -q "render_read_aloud_document_change_prompt" crates/app/src/ui/window.rs && gq -q "Update & Continue" crates/app/src/ui/window.rs && gq -q "Keep Old Text" crates/app/src/ui/window.rs && gq -q "refresh_read_aloud_after_document_change" crates/app/src/ui/window.rs && gq -q "keep_read_aloud_plan_after_document_change" crates/app/src/ui/window.rs'
 check "Iteration 44 docs describe the local Vox handoff and preserve the TTS ABI" bash -c 'gq -q "Быстрый нативный Markdown" README.md && gq -q "Request Mode" plugins/read-aloud/README.md && cmp wit/tts-provider.wit sdk/wit/tts-provider.wit && cmp wit/tts-provider.wit plugins/read-aloud/wit/tts-provider.wit && test -f docs/adr/0035-iteration-44-provider-aware-read-aloud-and-edit-continuity.md && gq -q "ADR-0035" docs/adr/README.md && gq -q "35.23. Iteration 44" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-44-report.md'
 
@@ -3957,6 +3970,139 @@ assert "match_start == source_range.start.0 && match_end == source_range.end.0" 
 PY55W'
 check "Iteration 55 decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0054-iteration-55-horizontal-mode-rail-full-width-bar-and-a-warm-spelling-cache.md && tree_grep_q -u "Supersedes: " docs/adr/0054-iteration-55-horizontal-mode-rail-full-width-bar-and-a-warm-spelling-cache.md && gq -q "ADR-0054" docs/adr/README.md && gq -q "35.41. Iteration 55" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-55-report.md && test -f docs/working/inkvault-iteration-55-worklog.md'
 check "Iteration 55 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0055-iteration-55-corrections-the-rail-shares-the-bars-ground-and-the-sidebar-grows-a-name-filter.md && tree_grep_q -u "Supersedes: " docs/adr/0055-iteration-55-corrections-the-rail-shares-the-bars-ground-and-the-sidebar-grows-a-name-filter.md && gq -q "ADR-0055" docs/adr/README.md && gq -q "35.42. Iteration 55" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-55-report.md'
+
+# --- Windows packaging -------------------------------------------------------
+#
+# The macOS bundle is the reference artifact and is known to work, so these guards exist to keep the
+# Windows pipeline from ever reaching across into it. Each one is a structural property, not a
+# reminder: a build script that ran on macOS, a bundle icon list that gained a Windows entry, or a
+# Windows recipe that bypassed the shared portable packager would all fail here rather than at review.
+check "Windows executable resources are compiled for the Windows target only" bash -c '
+  test -f crates/app/build.rs &&
+  grep -q "CARGO_CFG_TARGET_OS" crates/app/build.rs &&
+  grep -B4 -A2 "CARGO_CFG_TARGET_OS" crates/app/build.rs | grep -q "return;" &&
+  ! grep -q "target_os = \"macos\"" crates/app/build.rs &&
+  grep -q "VERSIONINFO" crates/app/build.rs
+'
+check "the macOS bundle keeps its own icon source" bash -c '
+  grep -q "InkVault.icns" packager.json &&
+  ! grep -q "InkVault.ico" packager.json
+'
+check "a release build on Windows carries no console window" bash -c '
+  grep -q "windows_subsystem = \"windows\"" crates/app/src/main.rs &&
+  grep -B3 "windows_subsystem" crates/app/src/main.rs | grep -q "target_os = \"windows\"" &&
+  grep -B3 "windows_subsystem" crates/app/src/main.rs | grep -q "not(debug_assertions)"
+'
+check "Windows packaging stages a program folder beside the archive" bash -c '
+  test -f scripts/package_windows.sh && test -f scripts/windows_artifacts.py &&
+  grep -q "windows-\$arch" scripts/package_windows.sh &&
+  grep -q "package_portable.py" scripts/package_windows.sh &&
+  grep -A6 "package_portable.py" scripts/package_windows.sh | grep -q -- "--folder" &&
+  grep -q "windows_artifacts.py" scripts/package_windows.sh
+'
+# The shell a recipe runs in is not the toolchain it drives: a WSL shell answers `uname -s` = Linux
+# and has no Rust of its own, while the Windows rustup shims next to it build this project perfectly
+# well. Both lookups therefore have to go through the shared helpers rather than through `uname` or a
+# bare `cargo`, or the Windows build only works from Git Bash.
+check "Windows builds resolve the toolchain and the shader compiler through shared helpers" bash -c '
+  test -f scripts/cargo_toolchain.sh &&
+  grep -q "cargo_toolchain.sh" scripts/package_windows.sh &&
+  grep -q "cargo_toolchain.sh" justfile &&
+  grep -q "rustc -vV" scripts/package_windows.sh &&
+  ! grep -q "^host_os=" scripts/package_windows.sh &&
+  grep -q "/mnt/c/Program Files (x86)/Windows Kits/10/bin" scripts/windows_fxc.sh &&
+  grep -q "cygdrive" scripts/windows_fxc.sh &&
+  grep -q "to_native_path" scripts/package_windows.sh
+'
+check "the Windows recipe and its verifier are wired into the justfile" bash -c '
+  grep -A6 "^package-windows" justfile | grep -q "package_windows.sh" &&
+  grep -A6 "^verify-windows" justfile | grep -q -- "--verify-only"
+'
+# gpui never sets WS_CAPTION on Windows, so there is no system title bar to fall back on and the app
+# has to draw one. These guards pin the whole arrangement: the glyphs and their asset arms, the three
+# control areas gpui maps to HTMINBUTTON/HTMAXBUTTON/HTCLOSE, the drag strip, every window that hangs
+# the cluster, and the macOS side keeping the traffic lights it already had.
+check "Windows windows draw their own caption because gpui never sets WS_CAPTION" bash -c '
+  for glyph in window-minimize window-maximize window-restore; do
+    test -s "crates/app/assets/icons/$glyph.svg" &&
+    grep -q "icons/$glyph.svg" crates/app/src/assets.rs &&
+    grep -q "icons/$glyph.svg" crates/app/src/ui/icons.rs || exit 1;
+  done &&
+  grep -q "fn windows_caption_cluster" crates/app/src/ui/window.rs &&
+  grep -q "fn caption_button" crates/app/src/ui/window.rs &&
+  grep -q "fn floating_windows_caption" crates/app/src/ui/window.rs &&
+  grep -q "WindowControlArea::Min" crates/app/src/ui/window.rs &&
+  grep -q "WindowControlArea::Max" crates/app/src/ui/window.rs &&
+  grep -q "WindowControlArea::Close" crates/app/src/ui/window.rs &&
+  grep -q "window.is_maximized()" crates/app/src/ui/window.rs &&
+  test "$(grep -c "floating_windows_caption(window)" crates/app/src/ui/window.rs)" -ge 2 &&
+  test "$(grep -c "windows_caption_cluster(window)" crates/app/src/ui/window.rs)" -ge 1 &&
+  grep -q "traffic_light_position" crates/app/src/bootstrap.rs &&
+  grep -q "appears_transparent: true" crates/app/src/bootstrap.rs
+'
+# A focusable element spanning the whole window answers every mouse-down inside it, and gpui treats
+# an answered mouse-down as "the app handled this non-client press" -- which silently turns off the
+# system caption on Windows: the buttons stop acting and the window cannot be dragged, because gpui
+# cannot move a window from the app side. These guards keep the workspace focus handle off the root
+# and on the editor, and keep the macOS traffic-light pad off Windows.
+check "the workspace focus handle stays off the full-window root so Windows can drag" bash -c '
+  test "$(grep -c "track_focus(&self.focus_handle)" crates/app/src/ui/window.rs)" -ge 2 &&
+  ! grep -A12 "size_full()" crates/app/src/ui/window.rs | grep -q "track_focus(&self.focus_handle)" &&
+  grep -q "fn render_editor" crates/app/src/ui/window.rs
+'
+check "the macOS traffic-light pad is not reserved on Windows" bash -c '
+  grep -q "cfg(not(target_os = \"windows\"))" crates/app/src/ui/window.rs &&
+  grep -q "traffic-light pad" crates/app/src/ui/window.rs
+'
+check "Iteration 56 report is bundled" bash -c '
+  test -f docs/iteration_reports/inkvault-iteration-56-report.md &&
+  grep -q "PASS=778 FAIL=0" docs/iteration_reports/inkvault-iteration-56-report.md &&
+  grep -q "WS_CAPTION" docs/iteration_reports/inkvault-iteration-56-report.md &&
+  grep -q "start_window_move" docs/iteration_reports/inkvault-iteration-56-report.md
+'
+check "the .md association script targets the shipped executable name" bash -c '
+  grep -q "InkVault.exe" scripts/package_portable.py &&
+  ! grep -q "inkvault.exe" scripts/package_portable.py &&
+  grep -q "install-associations.ps1" scripts/package_windows.sh
+'
+check "the Windows artifact helper reads the architecture from the PE header" bash -c '
+  grep -q "PE_MACHINES" scripts/windows_artifacts.py &&
+  grep -q "MZ" scripts/windows_artifacts.py &&
+  grep -q "def command_arch" scripts/windows_artifacts.py &&
+  grep -q "def command_checksums" scripts/windows_artifacts.py
+'
+check "the Windows pipeline is documented in the release packaging guide" bash -c '
+  grep -q "## Windows packaging" docs/release/cross-platform-packaging.md &&
+  grep -q "dist/windows-<arch>" docs/release/cross-platform-packaging.md &&
+  grep -q "just verify-windows" docs/release/cross-platform-packaging.md
+'
+# A GUI-subsystem process that starts a console program gets a console window painted for the child'"'"'s
+# lifetime. Windows' spell checker runs one PowerShell bridge per document pass, and a document pass
+# runs per keystroke, so an unhidden helper is a terminal blinking on every keypress. The flag has to
+# be set where each console child is built, which is why this pins both the helper and its two hottest
+# users rather than one of them.
+check "console helpers start without a console window on Windows" bash -c '
+  grep -q "pub fn hide_console_window" crates/app/src/platform/mod.rs &&
+  grep -q "CREATE_NO_WINDOW" crates/app/src/platform/mod.rs &&
+  grep -q "fn hide_console_window" crates/app/src/platform/mod.rs &&
+  grep -q "hide_console_window" crates/app/src/platform/windows.rs &&
+  grep -q "hide_console_window" crates/app/src/git/command.rs &&
+  grep -q "hide_console_window" crates/app/src/rich_clipboard.rs &&
+  grep -q "hide_console_window" crates/app/src/font_catalog.rs &&
+  grep -q "hide_console_window" crates/app/src/plugins/tts_host.rs &&
+  grep -q "hide_console_window" crates/app/src/plugins/read_aloud.rs
+'
+# A hard-coded default size and a remembered geometry are both larger than a small laptop, and a window
+# that does not fit its display has its resize handle, tab close buttons and sidebar divider off the
+# screen. The clamp has to cover the restored geometry (a profile moved between monitors) and the
+# minimum size (otherwise the window cannot be shrunk back).
+check "every window is clamped to the display it opens on" bash -c '
+  grep -q "fn fit_to_display" crates/app/src/bootstrap.rs &&
+  grep -q "fn fit_min_size_to_display" crates/app/src/bootstrap.rs &&
+  grep -q "fn display_for_window" crates/app/src/bootstrap.rs &&
+  grep -q "WindowBounds::Windowed(fit_to_display" crates/app/src/bootstrap.rs &&
+  grep -q "window_min_size: Some(fit_min_size_to_display\|let window_min_size = fit_min_size_to_display" crates/app/src/bootstrap.rs
+'
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

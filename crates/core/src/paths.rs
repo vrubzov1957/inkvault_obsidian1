@@ -62,4 +62,27 @@ impl VaultRelativePath {
     pub fn parent(&self) -> Option<&Utf8Path> {
         self.0.parent()
     }
+
+    /// `self` with the `from` prefix replaced by `to`, or `None` when `self` is not under `from`.
+    ///
+    /// The separator that follows the prefix is dropped before the join. A remainder that still
+    /// starts with one is an *absolute* path as far as `Path::join` is concerned, and joining it
+    /// replaces the base instead of extending it: on Windows `archive`.join("/a.md") is `\a.md`,
+    /// so every descendant of a renamed folder would be rewritten to a path at the vault root
+    /// instead of under the new name -- a silently wrong session entry or tree label rather than a
+    /// visible failure.
+    #[must_use]
+    pub fn replacing_prefix(&self, from: &Self, to: &Self) -> Option<Self> {
+        if self == from {
+            return Some(to.clone());
+        }
+        let suffix = self.0.strip_prefix(&from.0).ok()?.as_str();
+        let suffix = suffix
+            .trim_start_matches(std::path::MAIN_SEPARATOR)
+            .trim_start_matches('/');
+        if suffix.is_empty() {
+            return Some(to.clone());
+        }
+        Some(VaultRelativePath(to.0.join(suffix)))
+    }
 }

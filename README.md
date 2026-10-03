@@ -91,12 +91,21 @@ scripts/                source audit, packaging и developer helpers
 
 ## 🚀 Быстрый старт
 
-### Требования
+### ### Требования
 
 - Rust toolchain из `rust-toolchain.toml` (**1.98.0**);
 - Cargo;
 - `just` — рекомендуемый task runner;
 - platform dependencies, необходимые GPUI и audio/player tooling на вашей ОС.
+
+На Windows дополнительно нужны **Visual Studio Build Tools** с workload «Desktop development with C++»
+и **Windows SDK**: GPUI 0.2.2 компилирует свои шейдеры через `fxc.exe` из SDK, а иконку и блок
+версии в `.exe` встраивает `rc.exe` из того же SDK. Оба находятся автоматически —
+`scripts/windows_fxc.sh`; при желании путь можно задать самому через `GPUI_FXC_PATH`.
+
+Сборка работает из Git Bash, MSYS2 и из WSL: в WSL оболочка сообщает `Linux` и своего Rust не имеет,
+поэтому тулчейн ищется через Windows-интероп (`scripts/cargo_toolchain.sh`), а пути к cargo
+приводятся к виндовым.
 
 Подготовить инструменты и зависимости:
 
@@ -144,7 +153,15 @@ just debug-dev            # render telemetry + debug assertions
 just perf-dev             # release-shaped profiling build
 just build-release        # release workspace build
 just package-current      # package под текущую поддерживаемую ОС
+just package-macos        # .app + .dmg + portable .zip в dist/ (macOS)
+just package-windows      # папка программы + .zip в dist/windows-<arch>/ (Windows)
+just verify-windows       # перепроверить уже собранные Windows-артефакты
 ```
+
+Windows-сборка портативная: `dist/windows-<arch>/InkVault/` — готовая к запуску папка
+(`InkVault.exe` со встроенной иконкой), рядом лежат `.zip` с тем же содержимым, `.sha256` и
+`INSTALL.txt`. Установщика нет: всё, что приложение пишет (настройки, сессия, логи, индекс поиска),
+лежит в per-user каталоге данных, а не рядом с `.exe`.
 
 Для очистки только собственных workspace artifacts с сохранением дорогого dependency graph:
 
