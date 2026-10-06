@@ -215,21 +215,36 @@ const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER: [&str; 5] = [
     "read-aloud",
 ];
 const EDITOR_TOOLBAR_HORIZONTAL_PADDING: f32 = 12.0;
-const EDITOR_TOOLBAR_CONTROL_SIZE: f32 = 28.0;
+/// The box one control in the top command bar occupies, and the glyph inside it.
+///
+/// The bar used to be 48 px tall and its controls were an assortment of 28x28 and 36x30 boxes with
+/// 15/16/16/17 px glyphs. Iteration 57 shortened the bar and unified the controls: one box size and one
+/// glyph size, so the history arrows, the page chevrons, Git, the ellipsis and the focus control read as
+/// one row rather than as five weights. The bar's own height and these boxes are the only two numbers a
+/// future height change has to touch.
+const TOPBAR_CONTROL_WIDTH: f32 = 32.0;
+const TOPBAR_CONTROL_HEIGHT: f32 = 28.0;
+const TOPBAR_ICON_SIZE: f32 = 15.0;
 const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
-const NORMAL_TOPBAR_HEIGHT: f32 = 48.0;
+/// The top command bar's height, and therefore the y a popup anchored under it starts at.
+///
+/// Shorter than it was (48): the bar carries the vault selector, the breadcrumb and the editor controls,
+/// and the 40 px row is enough for a 28 px control without the bar reading as the heaviest band in the
+/// window. The git-history popup and the document context menu both anchor off this value.
+const NORMAL_TOPBAR_HEIGHT: f32 = 40.0;
 /// Width of one Windows caption button.
 ///
 /// Windows draws caption buttons 46px wide at 100% scaling. Borrowing the width is what makes the
 /// cluster read as a title bar rather than three more toolbar icons, and it is the space the editor
-/// controls have to stay clear of. The height is the topbar's own: a 46x48 button is close enough to
-/// native to feel right without shortening the chrome.
+/// controls have to stay clear of. The height is the topbar's own (`h_full`), so the buttons follow the
+/// bar: 46x40 since iteration 57 shortened it.
 #[cfg(target_os = "windows")]
 const WINDOWS_CAPTION_BUTTON_WIDTH: f32 = 46.0;
 /// Height given to the caption where a window has no topbar of its own to hang it from.
 ///
-/// The landing and settings windows float theirs in the top-right corner instead. 48 matches the
-/// workspace topbar they are siblings of, so the cluster is the same size everywhere it appears.
+/// The landing and settings windows float theirs in the top-right corner instead. It is their own
+/// number rather than the workspace topbar's: those windows have no command bar, so there is nothing to
+/// match, and 48 is simply the height the cluster has always had there.
 #[cfg(target_os = "windows")]
 const WINDOWS_FLOATING_CAPTION_HEIGHT: f32 = 48.0;
 
@@ -421,6 +436,22 @@ fn split_activity_rail_plugins(
     (commands, overflow)
 }
 
+/// The vertical rule that separates one run of rail controls from the next.
+///
+/// Two callers, one shape: the rule the rail draws before its plugin modes, and the rule the bottom bar
+/// draws between the sidebar toggle and the rail itself. Both say the same thing ("the icons either side
+/// of this line are different kinds of control"), so a hand-written second copy would drift from the
+/// first the moment either is tuned.
+#[must_use]
+fn rail_section_divider() -> gpui::Div {
+    div()
+        .w(px(RAIL_SECTION_DIVIDER_WIDTH))
+        .h(px(RAIL_SECTION_DIVIDER_HEIGHT))
+        .flex_none()
+        .mx_1()
+        .bg(BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA))
+}
+
 /// Width of the topbar's left chrome while the sidebar is collapsed.
 ///
 /// Wider than the 144 it used to be: that strip now carries the vault selector across its full
@@ -482,6 +513,24 @@ const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
 /// looks for what moved.
 const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 9;
 const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);
+/// How much of the previous screen a page turn leaves behind, in **lines of body text**.
+///
+/// A page that moved by exactly one screenful would put the first block *after* the last visible one
+/// at the top, so the reader would lose the thread — the new screen would be all-new text with nothing
+/// tying it to the one before. Overlapping keeps the seam visible: the last lines of the previous
+/// screen are the first lines of the next one, which is what makes a page turn read as a continuation
+/// rather than as a fresh document.
+///
+/// A *count of lines*, not a count of blocks and not a fraction of the viewport. Blocks are the wrong
+/// unit — one is a heading, another is a paragraph wrapped into four lines — so an overlap counted in
+/// blocks is a different distance on every page, and the reader sees "one line kept" on one turn and
+/// "the line I was reading is gone" on the next. Lines are what the reader is counting. The count is
+/// converted to pixels through the same text metric the scrollbar thumb is sized from
+/// ([`Self::editor_page_row_height`]), so it tracks the editor font size and the UI zoom.
+const PAGE_SCROLL_OVERLAP_LINES: f32 = 2.0;
+/// How many page positions the history keeps. A reader walks forward and back over a handful of
+/// screens; the cap is only there so a long reading session cannot grow the vector without bound.
+const PAGE_SCROLL_HISTORY_LIMIT: usize = 64;
 const BASE_REM_SIZE: f32 = 16.0;
 const UI_ZOOM_STEP: f32 = 0.10;
 /// One press of `Cmd+=` / `Cmd+-` while the note text owns the keyboard.
@@ -647,25 +696,213 @@ fn find_field_slot(field: FindField) -> usize {
     }
 }
 
-/// The source line an editor scroll tween should be showing at `step` of `frames`.
+/// How far along its travel an editor scroll tween is at `step` of `frames`, in `0.0..=1.0`.
 ///
 /// The curve is a cubic ease-out, `1 - (1 - t)^3`: most of the distance is covered early and the
 /// last frames settle gently, which is what makes a jump read as travel instead of as a teleport.
 /// `scroll_editor_to_top` drives the same curve from the other end (its remaining distance decays
-/// as `(1 - t)^3` towards zero), and the minimap's click animation uses this function directly, so
-/// every animated scroll in the editor decelerates the same way.
+/// as `(1 - t)^3` towards zero), the minimap's click animation uses the line form below, and a page
+/// turn interpolates its own pixel span with it directly, so every animated scroll in the editor
+/// decelerates the same way.
+///
+/// It is a function of the step alone and saturates at both ends, which is what lets a page turn
+/// put the *same* number into its pixel span and into its line span: the two animations then agree
+/// frame for frame without either having to know about the other.
+#[must_use]
+fn editor_scroll_eased(step: u8, frames: u8) -> f32 {
+    let t = f32::from(step) / f32::from(frames.max(1));
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// The source line an editor scroll tween should be showing at `step` of `frames`.
 ///
 /// Both directions saturate rather than wrap, so a tween can never overshoot its target even if a
 /// step lands on a rounding boundary.
 #[must_use]
 fn editor_scroll_tween_line(start_line: usize, target_line: usize, step: u8, frames: u8) -> usize {
-    let t = f32::from(step) / f32::from(frames.max(1));
-    let eased = 1.0 - (1.0 - t).powi(3);
+    let eased = editor_scroll_eased(step, frames);
     if target_line >= start_line {
         start_line.saturating_add(((target_line - start_line) as f32 * eased).round() as usize)
     } else {
         start_line.saturating_sub(((start_line - target_line) as f32 * eased).round() as usize)
     }
+}
+
+/// The y a page turn puts at the top of the viewport: one viewport on, less the overlap.
+///
+/// A page step is a **distance on the screen**, so it is expressed as a y in the list's own
+/// coordinates — the coordinate the rows are painted in — and never as a number of items or source
+/// lines. Items and lines are both wrong units for it: a step of `n` items is a different number of
+/// pixels on every screen because a block is a heading one moment and a four-line paragraph the next,
+/// and the reader is watching pixels. `viewport_bottom - overlap_px` is one viewport minus the
+/// overlap, exactly, on every page.
+///
+/// `None` when the overlap leaves no step at all — a viewport shorter than the overlap would turn a
+/// page turn into a no-op that still recorded a history entry.
+#[must_use]
+fn editor_page_target_y(
+    viewport_bottom: f32,
+    viewport_height: f32,
+    overlap_px: f32,
+) -> Option<f32> {
+    (viewport_height - overlap_px > 1.0).then_some(viewport_bottom - overlap_px)
+}
+
+/// The list offset that puts `target_y` at the top of the viewport.
+///
+/// The only address the list accepts is `(item, pixels into that item)`, so the target has to be
+/// named as a painted block plus how far into that block it sits. That is exactly why the step is
+/// computed in pixels: `offset_in_item` is a pixel offset, so a target in the middle of a block is
+/// representable, and the overlap can be a real distance rather than a whole block. Landing on a
+/// block boundary instead is what makes the overlap come out as "two lines" on one turn and
+/// "nothing" on the next.
+///
+/// The rows are the item boxes the previous frame painted, top to bottom, with `bounds` in window
+/// coordinates: the list places the item at the scroll top with its top at
+/// `viewport_top - offset_in_item` and every following item directly below it.
+///
+/// **The arithmetic is done relative to the first painted row, which makes it a statement about the
+/// content rather than about the screen.** The distance between two rows' tops is a property of the
+/// document alone — the frame's own scroll position cancels out of it — so the answer does not
+/// depend on *where* the frame was captured, only on which blocks it painted. That matters because
+/// the frame is routinely older than the reader's position: the rows are captured during one render
+/// and read on a later turn, and an animated page turn scrolls the list to a new block every 14 ms
+/// while frames land every ~16.7 ms, so a turn can arrive with the list already a block further on
+/// than the frame describes. Measuring in window coordinates instead — comparing `target_y` against
+/// `bounds.top()` directly — silently charges the turn for that gap: the target works out as
+/// `content(frame) + step`, measured from wherever the frame was captured. One frame behind and the
+/// turn asks for the position the reader is already at, which is no move at all.
+///
+/// `current` is the position the list is at now, and it is what the page is measured *from*: the
+/// reader's content offset is read off the row for the block they are scrolled to, plus their pixel
+/// offset into it. `None` when that row was not painted — a frame from before the reader's position
+/// cannot say where they are, and guessing would name a place the frame never showed.
+#[must_use]
+fn editor_page_offset_for_y(
+    rows: &[EditorPointerRowLayout],
+    item_count: usize,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    target_y: f32,
+    current: ListOffset,
+) -> Option<ListOffset> {
+    if target_y < viewport_top - 0.5 || target_y > viewport_bottom + 0.5 {
+        return None;
+    }
+    let base = rows.iter().find(|row| row.block_index < item_count)?;
+    let base_top = f32::from(base.bounds.origin.y);
+    let rel = |row: &EditorPointerRowLayout| f32::from(row.bounds.origin.y) - base_top;
+
+    // Where the reader is, in the same content space. The row for the block the list is scrolled to
+    // is the one the frame can be asked about, because the list paints that block even when its top
+    // sits above the viewport and the content mask clips it.
+    let witness = rows
+        .iter()
+        .find(|row| row.block_index == current.item_ix && row.block_index < item_count)?;
+    let reader = rel(witness) + f32::from(current.offset_in_item);
+
+    // One page is the distance from the top of the reader's screen to `target_y`, so the step is
+    // taken from the reader and not from the frame.
+    let target = reader + (target_y - viewport_top);
+
+    let mut anchor: Option<&EditorPointerRowLayout> = None;
+    for row in rows {
+        if row.block_index >= item_count {
+            continue;
+        }
+        // The rows are painted in order, so the last one whose top is at or above the target is the
+        // one the target falls in. Keeping the *last* rather than the first is what makes the search
+        // correct for a target inside a block: a block contributes one row, and a later block starts
+        // below the target only if the target is in an earlier one.
+        //
+        // An anchor whose own height the target overshoots is still the right answer, not an error:
+        // the list turns `(item, offset)` into the linear scroll position `top_of(item) + offset`, so
+        // an offset past the end of a block simply names a point in a later one, at exactly the
+        // content distance asked for. That is what lets a turn land beyond the painted rows instead
+        // of being refused.
+        if rel(row) <= target {
+            anchor = Some(row);
+        }
+    }
+    let anchor = anchor?;
+    Some(ListOffset {
+        item_ix: anchor.block_index,
+        offset_in_item: px((target - rel(anchor)).max(0.0)),
+    })
+}
+
+/// The straight line a page turn travels, named as one scalar offset into one item.
+///
+/// The list reads a `ListOffset` as the linear position `top_of(item) + offset_in_item`, so an
+/// offset into a *single* item is a distance on the page — and that makes a page turn one number.
+/// The animation walks `from → to`, and every frame of it, the last one included, is a point on the
+/// same straight line. The alternative — interpolating the travel through the *source lines* between
+/// here and there — puts the intermediate frames on block boundaries and leaves the final frame to
+/// correct the difference between a block's start and the landing. The reader sees that correction
+/// as the page jumping a couple of lines *after* the animation has finished, which is worse than no
+/// animation at all: the arrival is the one frame that has to be right, and it arrives late.
+///
+/// `anchor` is always an item whose top is at or above the **whole** path, so the offset never goes
+/// negative. That is not decoration: the list paints its leading overdraw by walking *upward* from
+/// `offset_in_item`, so a negative offset would have it fill the screen from items the reader has
+/// already passed while the viewport claims to be somewhere else.
+#[derive(Clone, Copy, Debug)]
+struct EditorPagePath {
+    /// The item the whole path is expressed in. Its top is at or above both `from` and `to`.
+    anchor: usize,
+    /// The offset into `anchor` the turn starts at, in pixels.
+    from: f32,
+    /// The offset into `anchor` the turn arrives at, in pixels.
+    to: f32,
+}
+
+impl EditorPagePath {
+    /// The offset one frame of the turn lands on, `eased` being the curve's progress in `0.0..=1.0`.
+    #[must_use]
+    fn at(self, eased: f32) -> ListOffset {
+        ListOffset {
+            item_ix: self.anchor,
+            offset_in_item: px(self.from + (self.to - self.from) * eased),
+        }
+    }
+}
+
+/// The line a page down travels: from the reader to one page *below* them.
+///
+/// The anchor is the item the list is scrolled to — the top of the whole path — so the offset grows
+/// from the reader's own offset into that item by one page and never goes negative.
+#[must_use]
+fn editor_page_down_path(current: ListOffset, step: f32) -> EditorPagePath {
+    let from = f32::from(current.offset_in_item);
+    EditorPagePath {
+        anchor: current.item_ix,
+        from,
+        to: from + step,
+    }
+}
+
+/// The line a page up travels: from one page *above* the remembered destination down onto it.
+///
+/// The anchor is the destination's item, which is again the top of the whole path. The span is the
+/// same page step as the page down that left this position, so the two turns are inverses: the
+/// animation begins exactly where the reader is and ends exactly on the remembered position, with no
+/// frame at either end doing anything the other frames did not.
+#[must_use]
+fn editor_page_up_path(destination: ListOffset, step: f32) -> EditorPagePath {
+    let to = f32::from(destination.offset_in_item);
+    EditorPagePath {
+        anchor: destination.item_ix,
+        from: to + step,
+        to,
+    }
+}
+
+/// Whether two list offsets name the same position, to within the sub-pixel slack a layout round
+/// trip can introduce.
+#[must_use]
+fn editor_list_offsets_match(left: ListOffset, right: ListOffset) -> bool {
+    left.item_ix == right.item_ix
+        && (f32::from(left.offset_in_item) - f32::from(right.offset_in_item)).abs() < 0.5
 }
 
 /// How long one glyph of the shared `◐◓◑◒` busy indicator stays on screen.
@@ -5666,6 +5903,41 @@ struct EditorScrollRequest {
     /// first row is the wrong answer for a hit on the third. `None` -- every non-find centred
     /// request -- means "the line's first row", which is what the line alone can say.
     centre_offset: Option<usize>,
+    /// Land *exactly* here on the final frame, instead of on the line the interpolation ends at.
+    ///
+    /// A page turn is a distance on the screen, and a source line cannot express one: the same line
+    /// sits at a different pixel offset depending on how the blocks above it wrapped. The
+    /// interpolated frames are the travel — they read as motion, which is all they have to do — and
+    /// this is the arrival, which has to be exact or the reader's page positions drift apart.
+    landing: Option<ListOffset>,
+    /// The straight pixel line a page turn travels, when the turn has one to travel.
+    ///
+    /// With a path the *whole* animation runs in the path's own space, so the final frame is simply
+    /// the last point on the line the earlier frames were already on, and `landing` restates it
+    /// rather than correcting it. Without one — a turn with no measured frame behind it, which falls
+    /// back to the line metric — the frames are source lines and `landing` is the arrival the
+    /// interpolation cannot name, because a metric target is a block boundary with no pixel offset
+    /// to get wrong.
+    path: Option<EditorPagePath>,
+}
+
+/// Where a page turn is in its life.
+///
+/// The two live states are separate because they answer different questions. While the turn is
+/// *travelling* the list is between the position the page history recorded and the one it was asked
+/// for, so the history still owns the position and must not be read as "the reader moved". Once it has
+/// *landed* the list may have rewritten the request — a request past the end of a document is clamped
+/// to the last full screenful — so the history has to be corrected to the position that was actually
+/// laid out, which is only knowable on the following pump.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EditorPageTurn {
+    /// No page turn in flight.
+    #[default]
+    Idle,
+    /// The tween is running.
+    Travelling,
+    /// The tween has landed and the history has not been settled against the real position yet.
+    Landed,
 }
 
 pub struct WorkspaceWindow {
@@ -5817,6 +6089,31 @@ pub struct WorkspaceWindow {
     editor_list_revision: Option<Revision>,
     editor_list_reveal_line: usize,
     editor_list_reveal_spans: Vec<Range<SourceOffset>>,
+    /// The page positions a page turn has visited, oldest first. The last entry is where the reader
+    /// is; a page up pops it and a page down pushes the next one.
+    ///
+    /// A history rather than a formula. "One page up" cannot be derived from the screen the reader is
+    /// on: the target is above the viewport, and the list only paints the viewport plus
+    /// `EDITOR_LIST_OVERDRAW_PX` (96 px), so the geometry that would name it does not exist. Deriving
+    /// it from a metric instead is what made a page down followed by a page up land somewhere the
+    /// reader had never been: the two turns were computed from different measurements, so they could
+    /// not agree. A remembered position has nothing to disagree about. This is also how a paginated
+    /// reader behaves — "previous page" returns to the page you were on, not to an estimate of it.
+    editor_page_anchors: Vec<ListOffset>,
+    /// Where the page turn in flight is in its life, or [`EditorPageTurn::Idle`].
+    ///
+    /// While a turn is in flight the page history is being *settled*, not invalidated: the list may
+    /// rewrite a requested top (it clamps to the last full screenful near the end of a document), and
+    /// the history has to hold where the reader actually is rather than what was asked for.
+    editor_page_turn: EditorPageTurn,
+    /// The geometry the page history was built against: `(viewport width, viewport height, row
+    /// height)`.
+    ///
+    /// A page anchor is a pixel offset inside a block, so it only means anything while the blocks are
+    /// the ones that were measured. A re-wrap — a resize, a font-size or UI-zoom change, a reading-mode
+    /// switch — changes every pixel offset inside every block while leaving the logical top alone, and
+    /// the history would then return the reader to the right block at the wrong place in it.
+    editor_page_anchor_geometry: Option<(f32, f32, f32)>,
     vertical_caret_column: Option<usize>,
     vertical_caret_x: Option<f32>,
     /// Cancels the narrow far-offscreen Enter viewport animation when manual navigation takes
@@ -6214,6 +6511,9 @@ impl WorkspaceWindow {
             editor_list_revision: None,
             editor_list_reveal_line: 0,
             editor_list_reveal_spans: Vec::new(),
+            editor_page_anchors: Vec::new(),
+            editor_page_turn: EditorPageTurn::Idle,
+            editor_page_anchor_geometry: None,
             vertical_caret_column: None,
             vertical_caret_x: None,
             caret_reveal_generation: 0,
@@ -6366,6 +6666,10 @@ impl WorkspaceWindow {
         // building. One pump of latency (at most `EVENT_PUMP`) is invisible, and the viewport has
         // deliberately not moved in the meantime.
         changed |= self.start_pending_editor_scroll_tween(cx);
+        // A page turn's landing position is only known once the list has laid out at it: near the end
+        // of a document the list rewrites a request past the end to the last full screenful. Settling
+        // here is what keeps the remembered page positions equal to the ones the reader was shown.
+        changed |= self.settle_editor_page_history();
         // A search spinner is a time-derived glyph, so it only turns when the window redraws. The
         // pump already wakes at `EVENT_PUMP` whether or not anything happened, so reporting a change
         // here is all the frame demand it needs -- and it stops the moment the worker answers,
@@ -14195,6 +14499,13 @@ impl WorkspaceWindow {
 
     /// Deliver a suggestion answer to the caret-anchored `Alt+Enter` popup.
     fn apply_spell_popup_result(&mut self, result: SpellSuggestionResult) -> bool {
+        // A suggestion rewrites the misspelled word in the editor, so it is a mutation like any other
+        // and takes the same lock. Refusing *before* the pending request is taken leaves the popup
+        // intact, so the reader can still apply the fix once the lock is lifted.
+        if self.editor_is_read_only() {
+            self.show_read_only_edit_notice();
+            return false;
+        }
         let Some(pending) = self.spell_suggestion_pending.take() else {
             return false;
         };
@@ -14641,6 +14952,13 @@ impl WorkspaceWindow {
         ranges: &[Range<SourceOffset>],
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        // The one choke point for every replace in the find bar: Replace, Replace All and both
+        // per-hit buttons all come through here, so a single guard covers all four call sites.
+        if self.editor_is_read_only() {
+            self.show_read_only_edit_notice();
+            cx.notify();
+            return None;
+        }
         let document_id = self.vault.active_document?;
         let revision = self
             .vault
@@ -15292,6 +15610,29 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Turn the global read-only lock on or off.
+    ///
+    /// Deliberately the smallest possible toggle. Reading mode has to rebuild the projection and
+    /// re-anchor the scroll because it changes what is rendered; read-only mode changes nothing that is
+    /// drawn — the caret stays where it is, the selection stays, the formatting stays exactly as it was
+    /// — so the whole of it is the flag. Invalidating the projection here would be a presentation
+    /// change, and not changing the presentation is the one thing this mode promises.
+    ///
+    /// The lock is global rather than per-note, which is what makes it a *reading* lock: every note the
+    /// reader navigates to is locked too, so a locked vault cannot be edited by opening a different
+    /// file. It survives a restart because it is part of the persisted settings, and it is lifted from
+    /// the same document menu that raised it.
+    fn toggle_read_only_mode(&mut self, cx: &mut Context<Self>) {
+        self.app.settings.read_only_mode = !self.app.settings.read_only_mode;
+        self.persist_app_settings();
+        self.show_notice(if self.app.settings.read_only_mode {
+            "Read-only mode on. Editing is disabled in every note."
+        } else {
+            "Read-only mode off. Editing is enabled."
+        });
+        cx.notify();
+    }
+
     fn toggle_editor_width_mode(&mut self, cx: &mut Context<Self>) {
         let top_line = self.editor_list.logical_scroll_top().item_ix;
         self.app.settings.limit_editor_width = !self.app.settings.limit_editor_width;
@@ -15307,8 +15648,17 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Whether the editor refuses every change right now.
+    ///
+    /// Three locks, one predicate, on purpose: a git-history preview (the buffer on screen is not the
+    /// document), reading mode (the rendered projection has no caret to type into), and read-only mode
+    /// (the writer asked for the note to be locked). Every mutation site asks this question, so adding
+    /// a lock here adds it everywhere at once — which is why the two choke points that used to be
+    /// unguarded, the find bar's replace and the spell-suggestion popup, needed no new predicate.
     fn editor_is_read_only(&self) -> bool {
-        self.editor_is_historical_preview() || self.app.settings.reading_mode
+        self.editor_is_historical_preview()
+            || self.app.settings.reading_mode
+            || self.app.settings.read_only_mode
     }
 
     fn keystroke_attempts_edit(event: &KeyDownEvent) -> bool {
@@ -15325,11 +15675,20 @@ impl WorkspaceWindow {
                 .is_some_and(|text| !text.is_empty()))
     }
 
+    /// The alert shown when a change is refused because the editor is locked.
+    ///
+    /// It names the lock that is actually on rather than the first one that could be: the three are
+    /// lifted in different places — the preview by leaving it, reading mode and read-only mode from the
+    /// document menu — so a message that named the wrong one would send the reader looking in the wrong
+    /// place. Read-only mode is the case this exists for most often, because unlike the other two it
+    /// looks exactly like an ordinary editor.
     fn show_read_only_edit_notice(&mut self) {
         let message = if self.editor_is_historical_preview() {
             "Git history preview is read-only. Press Cancel before editing."
-        } else {
+        } else if self.app.settings.reading_mode {
             "Reading mode is read-only. Disable Reading mode before editing."
+        } else {
+            "Read-only mode is on. Editing is disabled; turn it off from the document menu."
         };
         self.show_notice(message);
     }
@@ -15494,13 +15853,18 @@ impl WorkspaceWindow {
         match self.app.settings.minimap_mode {
             MinimapMode::Off => false,
             MinimapMode::Always => self.vault.active_document.is_some(),
+            // Auto is the mode that yields. It shows the overview only while the editor has the width
+            // to spare, and the right pane is the other surface asking for that width — with it open
+            // the two strips would leave the text between them a gutter. The pane wins because it is
+            // the one the reader opened deliberately; `Always` is how a reader says they want the
+            // minimap regardless, and it is untouched by the pane.
             MinimapMode::Auto => {
-                self.editor
-                    .current_projection()
-                    .is_some_and(|map| map.source_line_count as u32 > MINIMAP_AUTO_LINE_THRESHOLD)
-                    || self.minimap_snapshot.as_ref().is_some_and(|snapshot| {
+                !self.right_pane_visible()
+                    && (self.editor.current_projection().is_some_and(|map| {
+                        map.source_line_count as u32 > MINIMAP_AUTO_LINE_THRESHOLD
+                    }) || self.minimap_snapshot.as_ref().is_some_and(|snapshot| {
                         snapshot.source_line_count > MINIMAP_AUTO_LINE_THRESHOLD
-                    })
+                    }))
             }
         }
     }
@@ -15620,6 +15984,29 @@ impl WorkspaceWindow {
         });
         self.editor.top_visible_line = item_ix;
         self.editor.scrolled_from_top = item_ix > 0;
+        cx.notify();
+    }
+
+    /// Put `offset` at the top of the viewport, exactly — block and pixel offset into that block.
+    ///
+    /// The list honours a requested `(item, pixels into item)` as written; what it may rewrite is a
+    /// request *past* the end, which it clamps to the last full screenful. That is why the page
+    /// history settles against `logical_scroll_top` after the turn instead of against what was asked
+    /// for.
+    fn scroll_editor_to_list_offset(&mut self, offset: ListOffset, cx: &mut Context<Self>) {
+        let item_count = self.editor_list.item_count();
+        if item_count == 0 {
+            return;
+        }
+        let clamped = ListOffset {
+            item_ix: offset.item_ix.min(item_count.saturating_sub(1)),
+            offset_in_item: offset.offset_in_item,
+        };
+        self.editor_list.scroll_to(clamped);
+        let top = self.editor_list.logical_scroll_top();
+        self.editor.top_visible_line = top.item_ix;
+        self.editor.scrolled_from_top =
+            top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
         cx.notify();
     }
 
@@ -15778,6 +16165,9 @@ impl WorkspaceWindow {
     fn cancel_editor_scroll_tween(&mut self) {
         self.editor_scroll_tween_request = None;
         self.editor_scroll_tween_generation = self.editor_scroll_tween_generation.wrapping_add(1);
+        // A cancelled page turn never lands, so it must stop owning the position: the history would
+        // otherwise keep claiming to describe where the reader is while the list is somewhere else.
+        self.editor_page_turn = EditorPageTurn::Idle;
     }
 
     /// Queue an animated move of the editor viewport to `target_source_line`.
@@ -15791,6 +16181,35 @@ impl WorkspaceWindow {
     /// wherever the previous one had reached instead of from its original start line.
     fn request_animated_editor_scroll(&mut self, target_source_line: usize) {
         self.request_editor_scroll_tween(target_source_line, false, None);
+    }
+
+    /// Queue an animated move that lands `target` at the top of the viewport, exactly.
+    ///
+    /// `path` is the straight pixel line the turn travels, when it has one to travel. With a path the
+    /// interpolation runs in the path's own space, so the arrival is simply the last point on the
+    /// line the earlier frames were already on; without one the frames are source lines and the last
+    /// frame has to be the landing itself, because the line the interpolation ends on is a block
+    /// start and not the offset the turn asked for. Either way the arrival is exact — it is what the
+    /// next turn measures from.
+    fn request_animated_editor_scroll_to_offset(
+        &mut self,
+        target: ListOffset,
+        path: Option<EditorPagePath>,
+    ) {
+        let Some(map) = self.editor.current_projection() else {
+            return;
+        };
+        let Some(line) = map
+            .source_line_range_for_block(target.item_ix)
+            .map(|range| range.start)
+        else {
+            return;
+        };
+        self.request_editor_scroll_tween(line, false, None);
+        if let Some(request) = self.editor_scroll_tween_request.as_mut() {
+            request.landing = Some(target);
+            request.path = path;
+        }
     }
 
     /// Queue an animated move that lands `target_source_line` in the middle of the viewport, with
@@ -15817,6 +16236,8 @@ impl WorkspaceWindow {
             source_line: target_source_line,
             centred,
             centre_offset,
+            landing: None,
+            path: None,
         });
     }
 
@@ -15841,6 +16262,41 @@ impl WorkspaceWindow {
                 Timer::after(EDITOR_SCROLL_TWEEN_FRAME).await;
                 let _ = this.update(cx, move |workspace, cx| {
                     if workspace.editor_scroll_tween_generation != generation {
+                        return;
+                    }
+                    // A page turn that has a measured path travels it directly: the frames are points
+                    // on one straight pixel line, so the last frame is not a correction of the
+                    // previous ones but simply the next point on the line. Interpolating through
+                    // source lines instead put every frame but the last on a block boundary, and the
+                    // final frame then had to make up the difference between that boundary and the
+                    // landing — which the reader sees as the page slipping a couple of lines once the
+                    // animation has already stopped.
+                    if let Some(path) = request.path {
+                        // The arrival is the requested offset itself rather than the curve's own end
+                        // point. The two are the same position by construction, and taking the
+                        // request makes that a fact of the code instead of a property of the
+                        // arithmetic — but it is the last point on the line the frames were on, so
+                        // nothing moves that the reader did not already see coming.
+                        let target = if step == frames {
+                            request.landing.unwrap_or_else(|| path.at(1.0))
+                        } else {
+                            path.at(editor_scroll_eased(step, frames))
+                        };
+                        let landed = step == frames && request.landing.is_some();
+                        workspace.scroll_editor_to_list_offset(target, cx);
+                        if landed {
+                            workspace.editor_page_turn = EditorPageTurn::Landed;
+                        }
+                        return;
+                    }
+                    // The arrival is the request, not the end of the interpolation: a page turn's
+                    // landing position is a pixel offset, and the line the tween happens to end on
+                    // would put the viewport wherever that line's block happens to start.
+                    if step == frames
+                        && let Some(landing) = request.landing
+                    {
+                        workspace.scroll_editor_to_list_offset(landing, cx);
+                        workspace.editor_page_turn = EditorPageTurn::Landed;
                         return;
                     }
                     let line = editor_scroll_tween_line(
@@ -15932,11 +16388,36 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    /// Move the editor by one viewport — the same distance a `PageUp`/`PageDown` press would cover.
+    /// Move the editor by one page — the step a reader expects from `PageUp`/`PageDown`.
     ///
-    /// Used by the minimap's track click while the minimap is drifting. It deliberately goes through
-    /// the same `scroll_by` + logical-top bookkeeping the accelerated minimap wheel uses, so the
-    /// scrollbar, the minimap marker and `EditorViewState` stay on one authority.
+    /// A page is a **distance on the screen**: one viewport, less [`PAGE_SCROLL_OVERLAP_LINES`] lines
+    /// of the previous screen. It is measured from the rows the previous frame painted and it lands in
+    /// the list's own pixel space (see [`Self::editor_page_target`]), so the overlap is the same
+    /// distance on every page and the reader keeps the last lines of what they just read in view.
+    ///
+    /// Three earlier versions of this are worth remembering, because each was wrong in a way that
+    /// looked right:
+    ///
+    /// * `scroll_by(viewport_height)` asked the list for a *pixel* scroll, which resolves through its
+    ///   measured-height summary. The virtual list measures the viewport plus `EDITOR_LIST_OVERDRAW_PX`
+    ///   and leaves every other item at zero height, so a seek past that region resolved against a
+    ///   summary that had stopped growing and landed a few lines down instead of a screenful.
+    /// * Measuring the page in source lines and landing on a block boundary made the overlap whatever
+    ///   was left over. The same "two lines" is two lines above a paragraph and two pixels above a
+    ///   heading, so one turn kept a line and the next swallowed the line being read.
+    /// * Counting the page in *items* — the blocks the frame painted — has the same defect one level
+    ///   down, because a page of `n` blocks is a different number of pixels on every screen.
+    ///
+    /// Reversibility is a separate problem and gets a separate answer: the page positions are
+    /// *remembered*, and a page up returns to the previous one instead of recomputing it. The target
+    /// of a page up is above the viewport, so the list has never painted it and no arithmetic over the
+    /// current frame can name it; a remembered position has nothing to disagree with. See
+    /// [`Self::editor_page_anchors`].
+    ///
+    /// Where the page *lands* belongs to [`Self::editor_page_target`], which also decides whether
+    /// there is a move at all; this only carries the decision out. Keeping the two apart is what lets
+    /// the pair's enabled state be the same question as the step, so a lit control always has
+    /// somewhere to go.
     fn page_editor_viewport(&mut self, direction: f32, cx: &mut Context<Self>) {
         if self.vault.active_document.is_none()
             || self.editor_is_historical_preview()
@@ -15944,21 +16425,409 @@ impl WorkspaceWindow {
         {
             return;
         }
-        let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
-        if viewport_height <= 0.5 {
+        let viewport = self.editor_list.viewport_bounds();
+        if f32::from(viewport.size.height) <= 0.5 {
             return;
         }
+        let Some(target) = self.editor_page_target(direction, viewport) else {
+            return;
+        };
+        // Built *before* the history is recorded, because a page up reads both the position it is
+        // returning to and the span of the turn that left it — and recording this turn is what pops
+        // that position off the stack.
+        let path = self.editor_page_path(direction, viewport);
+        self.record_editor_page_target(direction, target, viewport);
         self.disable_read_aloud_follow_for_manual_scroll();
-        self.cancel_editor_scroll_tween();
+        // Abort the two other scroll owners before taking over: a page step is a manual gesture, and
+        // a tween that kept pulling the list back would fight it. `request_editor_scroll_tween` bumps
+        // `editor_scroll_tween_generation` for the same reason, which stops an editor tween already
+        // running.
         self.minimap_scroll_generation = self.minimap_scroll_generation.wrapping_add(1).max(1);
         self.scroll_to_top_generation = self.scroll_to_top_generation.wrapping_add(1);
-        self.editor_list
-            .scroll_by(px(direction.signum() * viewport_height));
-        let top = self.editor_list.logical_scroll_top();
-        self.editor.top_visible_line = top.item_ix;
-        self.editor.scrolled_from_top =
-            top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
+        self.request_animated_editor_scroll_to_offset(target, path);
+        // Claimed *after* the request: asking for the tween cancels whatever was running, and a
+        // cancelled turn is not this turn.
+        self.editor_page_turn = EditorPageTurn::Travelling;
+        // `tick` normally drains the request, which is the right owner for a pending scroll raised
+        // during render. A button press is not render, and waiting for the next pump would make the
+        // first animated frame arrive a beat after the click. Starting it here is idempotent: the
+        // request is *taken*, so the following `tick` finds nothing left to start.
+        let _ = self.start_pending_editor_scroll_tween(cx);
         cx.notify();
+    }
+
+    /// The height of one line of body text, in pixels.
+    ///
+    /// Taken from the frame whenever there is one. In edit mode every textual source row is laid out
+    /// with body metrics, so a body block carries no vertical padding of its own and its item height
+    /// *is* one line of text; the most common painted item height is therefore the real line height,
+    /// and two of them is two lines the reader can actually count — which is what the overlap
+    /// promises.
+    ///
+    /// The constant metric ([`EDITOR_SCROLL_FALLBACK_ROW_HEIGHT`] scaled by the font size and the UI
+    /// zoom, floored at 18 px) is only the fallback for a frame that has not painted. It is an
+    /// *estimate*: it has to guess the relationship between the configured font size, the font scale
+    /// the rows are really laid out with and the UI zoom, and any disagreement between those three
+    /// shows up as an overlap that is visibly not two lines.
+    fn editor_page_row_height(&self) -> f32 {
+        self.editor_measured_row_height()
+            .unwrap_or_else(|| self.editor_page_metric_row_height())
+    }
+
+    /// The settings-derived estimate of one line's height, in pixels.
+    ///
+    /// An estimate, and only ever used as one: it has to guess the relationship between the configured
+    /// font size, the font scale the rows are really laid out with and the UI zoom, and any
+    /// disagreement between those three shows up as an overlap that is visibly not two lines. The
+    /// measured height is preferred for the overlap for exactly that reason.
+    ///
+    /// It is nonetheless the right row height for the page history's staleness key, because that
+    /// question is "did the layout change under the reader?" — and this is the only row height that is
+    /// a function of the settings alone. A height read from the frame changes with *which blocks happen
+    /// to be painted*, so a history keyed on it can decide it is stale while the reader sits perfectly
+    /// still, throw the remembered page positions away, and send the next page up to a block boundary
+    /// computed by the line metric instead of to the page the reader was on. That is a page turn that
+    /// moves by a different distance than the one before it, which is indistinguishable from drift.
+    fn editor_page_metric_row_height(&self) -> f32 {
+        let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
+        (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0)
+    }
+
+    /// The most common height among the item boxes the previous frame painted, in pixels.
+    ///
+    /// The mode rather than the mean: a document mixes 29 px body rows with 38/32/25 px headings and
+    /// code, and the mean of that mix is not a line height. Heights are bucketed to half a pixel so
+    /// sub-pixel differences between otherwise identical rows cannot split the vote.
+    fn editor_measured_row_height(&self) -> Option<f32> {
+        let rows = self.editor_pointer_rows.borrow();
+        let item_count = self.editor_list.item_count();
+        let mut buckets: HashMap<u32, usize> = HashMap::new();
+        for row in rows.iter() {
+            if row.block_index >= item_count {
+                continue;
+            }
+            let height = f32::from(row.bounds.size.height);
+            if !(4.0..=200.0).contains(&height) {
+                continue;
+            }
+            *buckets.entry((height * 2.0).round() as u32).or_default() += 1;
+        }
+        let (&bucket, &count) = buckets.iter().max_by_key(|(_, count)| **count)?;
+        (count > 0).then(|| bucket as f32 / 2.0)
+    }
+
+    /// How much of the previous screen a page turn keeps on screen, in pixels.
+    fn editor_page_overlap_px(&self) -> f32 {
+        PAGE_SCROLL_OVERLAP_LINES * self.editor_page_row_height()
+    }
+
+    /// One page, in pixels: the distance the viewport top travels on a page turn.
+    ///
+    /// The same subtraction [`editor_page_target_y`] makes, read back as a distance rather than as a
+    /// y. `None` when the overlap leaves no step — a viewport shorter than the overlap would turn a
+    /// page turn into a no-op.
+    fn editor_page_step_px(&self, viewport: Bounds<Pixels>) -> Option<f32> {
+        let step = f32::from(viewport.size.height) - self.editor_page_overlap_px();
+        (step > 1.0).then_some(step)
+    }
+
+    /// The straight pixel line this turn travels, or `None` when it has no measured travel to make.
+    ///
+    /// Both directions are one scalar offset into a single item, and the two cases differ only in
+    /// which item that is and which end of the span the reader is on:
+    ///
+    /// * **Down** travels from the reader to a position one step *below* them, so the anchor is the
+    ///   item the list is scrolled to — the top of the whole path — and the offset grows from the
+    ///   reader's own offset into it by one page.
+    /// * **Up** travels from the reader to the remembered position one step *above* them, so the
+    ///   anchor is that position's item — again the top of the whole path — and the offset shrinks
+    ///   from one page above it down to it.
+    ///
+    /// The span is the page step in both cases, which is what makes a page up the exact inverse of the
+    /// page down it undoes: the reader came here by travelling one page, so leaving by one page in the
+    /// other direction puts them back where they were, to the pixel. The history only survives while
+    /// the geometry is unchanged — see [`Self::editor_page_history_is_stale`] — so the step that was
+    /// travelled is the step computed here.
+    ///
+    /// `None` for a page up with nothing remembered to return to: there is no measured position and so
+    /// no measured travel, and the line metric's own interpolation is the honest fallback.
+    fn editor_page_path(&self, direction: f32, viewport: Bounds<Pixels>) -> Option<EditorPagePath> {
+        let step = self.editor_page_step_px(viewport)?;
+        if direction > 0.0 {
+            return Some(editor_page_down_path(
+                self.editor_list.logical_scroll_top(),
+                step,
+            ));
+        }
+        let destination = self.editor_page_remembered_target()?;
+        Some(editor_page_up_path(destination, step))
+    }
+
+    /// Whether `editor_pointer_rows` describes the screen the reader is looking at.
+    ///
+    /// The rows are captured during prepaint and read one render later, so the snapshot belongs to the
+    /// scroll position recorded with it; anything else is geometry of a screen the reader has already
+    /// left.
+    fn editor_pointer_rows_are_current(&self) -> bool {
+        self.editor_pointer_rows_offset
+            .borrow()
+            .is_some_and(|captured| {
+                editor_list_offsets_match(captured, self.editor_list.logical_scroll_top())
+            })
+    }
+
+    /// The position one page away in `direction` (`> 0` is down), or `None` when there is no move.
+    ///
+    /// Down is *measured*: a page is a content distance, so the target is one screen on from where the
+    /// reader is, named through the rows the last frame painted. Up is *remembered* (see
+    /// [`Self::editor_page_anchors`]). When there is no frame to measure through — nothing has painted
+    /// yet, or the frame is old enough that it no longer holds the block the reader is scrolled to —
+    /// either direction falls back to the line metric, so the pair stays live instead of flickering.
+    fn editor_page_target(&self, direction: f32, viewport: Bounds<Pixels>) -> Option<ListOffset> {
+        let item_count = self.editor_list.item_count();
+        if item_count == 0 {
+            return None;
+        }
+        if direction > 0.0 {
+            // The document end is the one place a page down has nothing to do: the list answers a
+            // request past it by clamping rather than by moving, so the control must go dim instead of
+            // pushing a page that goes nowhere.
+            if self
+                .editor_scrollbar_observed_units(item_count)
+                .is_some_and(|(_, _, at_bottom)| at_bottom)
+            {
+                return None;
+            }
+            // The painted frame is the authority for a page down, and it stays the authority even
+            // when it is older than the reader's position: the step is computed in the frame's own
+            // content space, so *where* the frame was captured cancels out of the answer and only
+            // *which blocks* it painted matters. Switching to the line metric for a turn — which
+            // lands on a block boundary and is sized from an assumed row — moves the viewport by a
+            // different amount than the turn before it, and that is what reads as the view drifting
+            // a little further every press.
+            if let Some(target) = self.editor_page_down_target(viewport) {
+                return Some(target);
+            }
+            return self.editor_page_metric_target(direction);
+        }
+        self.editor_page_remembered_target()
+            .or_else(|| self.editor_page_metric_target(direction))
+    }
+
+    /// The page down target: one screen on from the reader, as a content distance.
+    fn editor_page_down_target(&self, viewport: Bounds<Pixels>) -> Option<ListOffset> {
+        let item_count = self.editor_list.item_count();
+        if item_count == 0 {
+            return None;
+        }
+        let viewport_top = f32::from(viewport.origin.y);
+        let viewport_height = f32::from(viewport.size.height);
+        let viewport_bottom = viewport_top + viewport_height;
+        let target_y = editor_page_target_y(
+            viewport_bottom,
+            viewport_height,
+            self.editor_page_overlap_px(),
+        )?;
+        let rows = self.editor_pointer_rows.borrow();
+        let current = self.editor_list.logical_scroll_top();
+        let target = editor_page_offset_for_y(
+            &rows,
+            item_count,
+            viewport_top,
+            viewport_bottom,
+            target_y,
+            current,
+        )?;
+        // A target that names the position the reader is already at is not a move.
+        (!editor_list_offsets_match(target, current)).then_some(target)
+    }
+
+    /// A page step in the line metric, for when there is no measured frame to step from.
+    ///
+    /// An estimate, and honestly so: it lands on a block boundary rather than at a pixel offset, which
+    /// is the most the metric can say. It is never compounded — the reader's next page down is
+    /// measured from the frame that lands there.
+    fn editor_page_metric_target(&self, direction: f32) -> Option<ListOffset> {
+        let item_count = self.editor_list.item_count();
+        let map = self
+            .editor
+            .current_projection()
+            .filter(|map| map.blocks.len() == item_count)?;
+        let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
+        let (_, visible_units, _) = self.editor_scrollbar_units(viewport_height, item_count);
+        let lines = visible_units.round().max(1.0) as usize;
+        let last_line = map.source_line_count.saturating_sub(1);
+        let base = self.editor_page_base_line(map);
+        let line = if direction > 0.0 {
+            let line = base.saturating_add(lines);
+            // Near the end there is less than a page left and the metric cannot tell how much: refusing
+            // is the honest answer, and the measured frame takes over as soon as the list has painted.
+            if line >= last_line {
+                return None;
+            }
+            line
+        } else {
+            base.saturating_sub(lines)
+        };
+        let item_ix = map
+            .block_index_for_source_line(line)
+            .unwrap_or(0)
+            .min(item_count.saturating_sub(1));
+        let target = ListOffset {
+            item_ix,
+            offset_in_item: px(0.0),
+        };
+        (!editor_list_offsets_match(target, self.editor_list.logical_scroll_top()))
+            .then_some(target)
+    }
+
+    /// The source line the viewport top is on, for a step that has no measured frame to read.
+    ///
+    /// While a turn is in flight the history knows the exact block the reader is heading for, which is
+    /// better than `top_visible_line` — that one is refreshed *from* the frame, and the frame is
+    /// exactly what is missing.
+    fn editor_page_base_line(&self, map: &DisplayMap) -> usize {
+        let block = if self.editor_page_turn == EditorPageTurn::Idle {
+            self.editor.top_visible_line
+        } else {
+            self.editor_page_anchors
+                .last()
+                .map_or(self.editor.top_visible_line, |anchor| anchor.item_ix)
+        };
+        let block = block.min(map.blocks.len().saturating_sub(1));
+        map.source_line_range_for_block(block)
+            .map_or(0, |range| range.start)
+    }
+
+    /// Whether the last remembered page position is where the reader is.
+    ///
+    /// The comparison is a *position*, not a number: `logical_scroll_top` is what the list was last
+    /// asked for, and a request is not always what it got (the list clamps one past the end), so the
+    /// history settles against the observed top after every turn instead of trusting its own record.
+    fn editor_page_anchor_is_current(&self) -> bool {
+        self.editor_page_anchors.last().is_some_and(|anchor| {
+            editor_list_offsets_match(*anchor, self.editor_list.logical_scroll_top())
+        })
+    }
+
+    /// The remembered position one page up, if the history still describes where the reader is.
+    fn editor_page_remembered_target(&self) -> Option<ListOffset> {
+        // A turn in flight has not settled: the list is between the position the history records and
+        // the one it was asked for, so nothing but the page step has moved the reader and the history
+        // still owns the position. Once it is idle, the history has to prove it is still about this
+        // reading session by naming where the reader actually is.
+        if self.editor_page_turn == EditorPageTurn::Idle && !self.editor_page_anchor_is_current() {
+            // The reader got here by something other than a page turn — the wheel, a find hit, a
+            // caret reveal, a document switch — and the remembered positions belong to a reading
+            // session that ended. Returning to one would be a jump to nowhere.
+            return None;
+        }
+        self.editor_page_anchors
+            .len()
+            .checked_sub(2)
+            .and_then(|ix| self.editor_page_anchors.get(ix).copied())
+    }
+
+    /// Record where a page turn is taking the reader, so the way back is a position and not a guess.
+    fn record_editor_page_target(
+        &mut self,
+        direction: f32,
+        target: ListOffset,
+        viewport: Bounds<Pixels>,
+    ) {
+        let current = self.editor_list.logical_scroll_top();
+        let geometry = Some((
+            f32::from(viewport.size.width),
+            f32::from(viewport.size.height),
+            self.editor_page_metric_row_height(),
+        ));
+        if self.editor_page_history_is_stale(geometry) {
+            self.editor_page_anchors.clear();
+        }
+        self.editor_page_anchor_geometry = geometry;
+        if direction > 0.0 {
+            // A turn in flight owns the position: the list is between the position the history
+            // records and the one it was asked for, so the two disagreeing here means the animation
+            // is mid-frame, not that the reader went somewhere. Clearing on that would rebuild the
+            // history out of a mid-animation position the reader was never shown — and the page up
+            // that follows would return to it, which is a jump to nowhere.
+            if self.editor_page_turn == EditorPageTurn::Idle
+                && !self.editor_page_anchors.is_empty()
+                && !self.editor_page_anchor_is_current()
+            {
+                self.editor_page_anchors.clear();
+            }
+            if self.editor_page_anchors.is_empty() {
+                self.editor_page_anchors.push(current);
+            }
+            self.editor_page_anchors.push(target);
+            if self.editor_page_anchors.len() > PAGE_SCROLL_HISTORY_LIMIT {
+                self.editor_page_anchors.remove(0);
+            }
+        } else if self.editor_page_remembered_target().is_some() {
+            // Stepping back onto a remembered position: that position becomes the reader's, so the
+            // entry that described where they were is dropped. Dropping rather than keeping it is what
+            // makes a second page up step back again instead of walking forward into it.
+            self.editor_page_anchors.pop();
+        } else {
+            self.editor_page_anchors.clear();
+            self.editor_page_anchors.push(target);
+        }
+    }
+
+    /// Whether the page history was built against geometry that no longer exists.
+    fn editor_page_history_is_stale(&self, geometry: Option<(f32, f32, f32)>) -> bool {
+        let (Some((width, height, row)), Some((was_width, was_height, was_row))) =
+            (geometry, self.editor_page_anchor_geometry)
+        else {
+            return false;
+        };
+        (width - was_width).abs() > 0.5
+            || (height - was_height).abs() > 0.5
+            || (row - was_row).abs() > 0.5
+    }
+
+    /// Settle the page history once the turn in flight has landed.
+    ///
+    /// A `scroll_to` is a request: near the end of a document the list rewrites it to the last full
+    /// screenful, so the position a turn asked for is not the position it got. The history has to hold
+    /// what the reader is looking at, or the next page up returns to a place nobody was shown. The
+    /// correction runs on the pump *after* the landing frame, because that is the first moment the
+    /// list has laid out at the requested top and settled on a final value.
+    fn settle_editor_page_history(&mut self) -> bool {
+        if self.editor_page_turn != EditorPageTurn::Landed {
+            return false;
+        }
+        self.editor_page_turn = EditorPageTurn::Idle;
+        let current = self.editor_list.logical_scroll_top();
+        if let Some(last) = self.editor_page_anchors.last_mut() {
+            *last = current;
+        }
+        true
+    }
+
+    /// Which of the page controls can still move the viewport — the pair's enabled state.
+    ///
+    /// Asked of the step itself rather than re-derived from the scroll geometry: a control is lit
+    /// exactly when [`Self::editor_page_target`] names a position to move to. That is the whole point
+    /// of asking the same function — a lit control can never be the one that does nothing, and a
+    /// dimmed one is never a move that would have been dropped. Deriving the two separately is how the
+    /// pair could disagree with the step it triggered.
+    fn editor_page_controls_enabled(&self) -> (bool, bool) {
+        if self.vault.active_document.is_none()
+            || self.editor_is_historical_preview()
+            || self.editor_list.item_count() == 0
+        {
+            return (false, false);
+        }
+        let viewport = self.editor_list.viewport_bounds();
+        if f32::from(viewport.size.height) <= 0.5 {
+            return (false, false);
+        }
+        (
+            self.editor_page_target(-1.0, viewport).is_some(),
+            self.editor_page_target(1.0, viewport).is_some(),
+        )
     }
 
     fn minimap_pointer_ratio(&self, pointer_y: f32) -> Option<f32> {
@@ -18689,16 +19558,7 @@ impl WorkspaceWindow {
         // frame by frame during a wheel gesture — the "jumping/collapsing" marker the user
         // reported. So the position is reported unconditionally and only the end-of-document flag
         // stays gated.
-        let rows_are_current = self
-            .editor_pointer_rows_offset
-            .borrow()
-            .is_some_and(|captured| {
-                let current = self.editor_list.logical_scroll_top();
-                captured.item_ix == current.item_ix
-                    && (f32::from(captured.offset_in_item) - f32::from(current.offset_in_item))
-                        .abs()
-                        < 0.5
-            });
+        let rows_are_current = self.editor_pointer_rows_are_current();
         let rows = self.editor_pointer_rows.borrow();
         let mut seen = HashSet::new();
         let mut visible_units = 0.0_f32;
@@ -23033,7 +23893,13 @@ impl WorkspaceWindow {
     ///
     /// Always enabled: the pane hosts modes that may not need a note, so an empty pane with a
     /// reason is a better answer than a dead control.
-    fn render_right_pane_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// The right-pane toggle, at the right end of the bottom bar.
+    ///
+    /// It used to sit in the topbar next to the editor-fullscreen control. Iteration 57 moved it to the
+    /// bottom bar, to the right of the file readouts it shares a corner with, at the rail's own control
+    /// size, so the two ends of the bar read as one strip. It is lit with the accent while the pane is
+    /// showing, like every other control that describes a surface currently on screen.
+    fn status_right_pane_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let active = self.right_pane_visible();
         let tooltip = if active {
             "Hide right pane"
@@ -23041,9 +23907,8 @@ impl WorkspaceWindow {
             "Show right pane"
         };
         div()
-            .id("right-pane-control")
-            .w(rems(36.0 / 16.0))
-            .h(rems(30.0 / 16.0))
+            .id("status-toggle-right-pane")
+            .size(rems(RAIL_BUTTON_SIZE / 16.0))
             .flex_none()
             .rounded_sm()
             .flex()
@@ -23060,8 +23925,8 @@ impl WorkspaceWindow {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_right_pane(cx)))
             .child(icons::icon(
                 icons::PANEL_RIGHT,
-                16.0,
-                if active { ACCENT } else { TEXT_MUTED },
+                RAIL_ICON_SIZE,
+                if active { ACCENT } else { ICON_MUTED },
             ))
     }
 
@@ -23604,15 +24469,17 @@ impl WorkspaceWindow {
 
     /// The file-tree mode's rail entry.
     ///
-    /// The active state is the panel mode alone, which is what the glyph was already keyed on: the
-    /// search panel and the Read Aloud panel both take the sidebar over without changing which file
-    /// view is selected, so the tree stays lit while they are up.
+    /// The active state is the panel mode *and* the panel being on screen. The mode alone used to be
+    /// enough, but the sidebar can now be hidden while a mode stays selected (the toggle at the rail's
+    /// left end closes the panel without changing the mode), and an icon lit while its panel is off
+    /// screen claims a surface that is not there. Clicking the entry always reveals the panel, so the
+    /// mode is what the click sets and the visibility is what the accent reports.
     fn rail_open_vault_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let item = ActivityRailItem {
             section: ActivityRailSection::System,
             key: "files-tree".into(),
         };
-        let active = self.sidebar_panel_mode == SidebarPanelMode::Tree;
+        let active = self.app.sidebar_visible && self.sidebar_panel_mode == SidebarPanelMode::Tree;
         self.rail_button(
             "rail-files-tree",
             active,
@@ -23628,7 +24495,8 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "files-flat".into(),
         };
-        let active = self.sidebar_panel_mode == SidebarPanelMode::FlatFiles;
+        let active =
+            self.app.sidebar_visible && self.sidebar_panel_mode == SidebarPanelMode::FlatFiles;
         self.rail_button(
             "rail-files-flat",
             active,
@@ -23644,7 +24512,8 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "git-changes".into(),
         };
-        let active = self.sidebar_panel_mode == SidebarPanelMode::GitChanges;
+        let active =
+            self.app.sidebar_visible && self.sidebar_panel_mode == SidebarPanelMode::GitChanges;
         self.rail_button(
             "rail-git-changes",
             active,
@@ -23894,22 +24763,29 @@ impl WorkspaceWindow {
     ///
     /// It moved here from the sidebar footer. The footer's version was unreachable with the sidebar
     /// hidden, which is exactly the state in which the panel cannot offer it — and the selector is
-    /// the only way to change vaults, so it has to outlive the panel. It takes the whole strip to the
-    /// left of the sidebar toggle, which is what the folder button and the drag area used to share.
+    /// the only way to change vaults, so it has to outlive the panel.
+    ///
+    /// It is sized to the vault's own name (bounded by [`TOP_CHROME_COLLAPSED_WIDTH`]) rather than
+    /// stretched across a fixed strip, and the disclosure triangle it used to carry is gone: the
+    /// whole control opens the switcher, so an arrow at its right edge implied a second, narrower
+    /// target that does not exist.
     ///
     /// The id is the footer trigger's id, unchanged: the popup's own wiring, its tests and the audit
     /// guard all name this control, and nothing about the control's meaning changed with its row.
     fn top_vault_selector(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let git_available = matches!(self.git.repo_state, GitRepoState::Ready);
         div()
             .id("vault-switcher-trigger")
-            .min_w(rems(0.0 / 16.0))
-            .flex_1()
-            .h(rems(28.0 / 16.0))
+            .h(rems(TOPBAR_CONTROL_HEIGHT / 16.0))
             .px_2()
             .rounded_sm()
             .flex()
             .items_center()
             .gap_2()
+            // The ceiling is what keeps a very long vault name from pushing the breadcrumb and the
+            // control cluster off the bar. Within it the width follows the text, so a short name
+            // takes a short control.
+            .max_w(rems(TOP_CHROME_COLLAPSED_WIDTH / 16.0))
             .overflow_hidden()
             .whitespace_nowrap()
             .text_size(ui_text_px(&self.app.settings, 11.5))
@@ -23926,28 +24802,60 @@ impl WorkspaceWindow {
             .child(
                 div()
                     .min_w(rems(0.0 / 16.0))
-                    .flex_1()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(self.vault_display_name()),
             )
-            .child(icons::icon(icons::TRIANGLE_RIGHT, 11.0, ICON_MUTED))
+            // A faint marker that this vault is under Git. It is a label rather than a control: it
+            // takes no click, and it is absent entirely when the vault is not a repository, so the
+            // selector's width says nothing the vault itself does not.
+            .when(git_available, |selector| {
+                selector.child(
+                    div()
+                        .flex_none()
+                        .text_size(ui_text_px(&self.app.settings, 10.0))
+                        .text_color(TEXT_MUTED.with_alpha(0.62))
+                        .child("git available"),
+                )
+            })
     }
 
-    fn top_toggle_sidebar_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// The sidebar toggle, at the left end of the bottom bar.
+    ///
+    /// It used to sit in the topbar, to the right of the vault selector. Iteration 57 moved it here,
+    /// beside the mode rail it opens onto, and shrank its glyph to the rail's own size so the two read
+    /// as one strip. It is deliberately *not* a [`Self::rail_button`]: it is chrome, not a mode — it
+    /// has no persisted position, it must never become a reorder drop target, and it is lit whenever
+    /// the panel is up rather than when a particular mode is selected.
+    fn status_sidebar_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let active = self.app.sidebar_visible;
+        let tooltip = if active {
+            "Hide sidebar"
+        } else {
+            "Show sidebar"
+        };
         div()
-            .id("top-toggle-sidebar")
-            .size(rems(26.0 / 16.0))
+            .id("status-toggle-sidebar")
+            .size(rems(RAIL_BUTTON_SIZE / 16.0))
+            .flex_none()
             .rounded_sm()
             .flex()
             .items_center()
             .justify_center()
-            .text_size(ui_text_px(&self.app.settings, 14.0))
-            .text_color(TEXT_MUTED)
             .cursor_pointer()
-            .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tooltip),
+                })
+                .into()
+            })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-            .child(icons::icon(icons::PANEL_LEFT, 16.0, ICON_MUTED))
+            .child(icons::icon(
+                icons::PANEL_LEFT,
+                RAIL_ICON_SIZE,
+                if active { ACCENT } else { ICON_MUTED },
+            ))
     }
 
     fn render_search_correction_strip(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
@@ -24669,6 +25577,10 @@ impl WorkspaceWindow {
             .overflow_hidden()
             .flex()
             .items_center()
+            // The block is the bar's flexible child, so centring its own content is what puts the file
+            // name, path and modified time in the middle of the space left of the control cluster. The
+            // element stays `flex_1` (and so stays the drag region); only its content is centred.
+            .justify_center()
             .gap_1()
             .window_control_area(WindowControlArea::Drag)
             .text_size(ui_text_px(&self.app.settings, 11.5));
@@ -24732,31 +25644,36 @@ impl WorkspaceWindow {
                     .child(format!("({modified})")),
             );
         }
+        // The lock is the breadcrumb's trailing element, so the name and modified time it qualifies
+        // read to its left. It is the same glyph at the same size as the one on a locked tab, which is
+        // what makes "this note will not accept a change" recognisable without reading a word — and
+        // unlike a tab's, this one is on the row the reader is already looking at while they type.
+        if self.app.settings.read_only_mode {
+            trail = trail.child(
+                div()
+                    .flex_none()
+                    .ml_1()
+                    .flex()
+                    .items_center()
+                    .child(icons::icon(icons::LOCK, 12.0, ICON_MUTED)),
+            );
+        }
         trail
     }
 
     fn render_topbar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let editor_focus_active = self.editor_focus_mode_active();
-        let left_width = if self.app.sidebar_visible {
-            self.app.settings.sidebar_width
-        } else {
-            TOP_CHROME_COLLAPSED_WIDTH
-        };
-        // The vault selector owns the left chrome, and the sidebar toggle stays its right neighbour.
-        // The folder button that used to sit here is gone: it duplicated the rail's file-tree mode,
-        // and the selector is the control that has no other home now that the sidebar footer is gone.
-        //
-        // The traffic-light pad is an explicit child rather than left padding, so it stays a native
-        // drag region. Padding is not a hitbox, and with the selector filling the rest of the strip
-        // this is the only part of the left chrome that should be draggable at all — a drag region
-        // overlapping a button swallows the button's clicks.
+        // The left chrome is sized to the vault selector's own text now, not to the sidebar's width. It
+        // used to mirror the panel so the two edges lined up, which also meant a fixed-width strip with a
+        // right border — a separator that read as "the sidebar starts here" while the sidebar actually
+        // begins one row lower. Iteration 57 dropped both: the strip hugs the selector and carries no
+        // vertical rule. The traffic-light pad stays an explicit child rather than left padding, so it
+        // remains a native drag region; padding is not a hitbox, and a drag region overlapping a button
+        // swallows the button's clicks.
         let left_chrome = (!editor_focus_active).then(|| {
             let mut chrome = div()
-                .w(rems(left_width / 16.0))
                 .h_full()
                 .flex_none()
-                .border_r_1()
-                .border_color(BORDER)
                 .bg(BG_TAB)
                 .pr_2()
                 .flex()
@@ -24780,9 +25697,7 @@ impl WorkspaceWindow {
             {
                 chrome = chrome.pl_2();
             }
-            chrome
-                .child(self.top_vault_selector(cx))
-                .child(self.top_toggle_sidebar_button(cx))
+            chrome.child(self.top_vault_selector(cx))
         });
 
         let mut controls = div()
@@ -24803,6 +25718,17 @@ impl WorkspaceWindow {
             }
         }
         controls = controls
+            // The breadcrumb is the only flexible child, so it takes the space between the left chrome
+            // and the control cluster and centres its content in it. The block itself carries the file
+            // name, the shortened path and the modified time; a different arrangement only moves this
+            // one child, which is what keeps the placement cheap to change.
+            .child(self.render_document_breadcrumbs(cx))
+            // The page pair leads the cluster and the history stack closes it: the chevrons move the
+            // *document* (the coarse gesture a reader reaches for while reading), the arrows move the
+            // *flow* (the fine gesture for getting back to where you were). Putting the coarse pair
+            // first means it sits at a stable distance from the bar's centre no matter how many
+            // document controls come and go on the right.
+            .child(self.render_editor_page_controls(cx))
             .child(self.history_button(
                 "editor-back",
                 icons::ARROW_LEFT,
@@ -24817,16 +25743,10 @@ impl WorkspaceWindow {
                 false,
                 cx,
             ))
-            .child(self.render_document_breadcrumbs(cx))
-            .when(self.editor.scrolled_from_top, |controls| {
-                controls.child(self.render_scroll_to_top_control(cx))
-            })
             .child(self.render_git_navigation_controls(cx))
-            .child(self.render_reading_mode_control(cx))
             .child(self.render_document_more_control(cx))
-            // The pane toggle sits to the *left* of the editor-fullscreen control: fullscreen is the
-            // rightmost thing in the strip, so it stays put as the pane opens and closes.
-            .child(self.render_right_pane_control(cx))
+            // The editor-fullscreen control is the rightmost thing in the strip, so it stays put as
+            // other controls come and go.
             .child(self.render_editor_focus_control(cx));
 
         // The caption is a topbar child rather than more of `controls` so that it is painted last:
@@ -25048,8 +25968,8 @@ impl WorkspaceWindow {
         let enabled = self.vault.active_file().is_some();
         div()
             .id("document-more-control")
-            .w(rems(36.0 / 16.0))
-            .h(rems(30.0 / 16.0))
+            .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
+            .h(rems(TOPBAR_CONTROL_HEIGHT / 16.0))
             .flex_none()
             .rounded_sm()
             .flex()
@@ -25069,7 +25989,7 @@ impl WorkspaceWindow {
             })
             .child(icons::icon(
                 icons::MORE,
-                17.0,
+                TOPBAR_ICON_SIZE,
                 if enabled { TEXT_MUTED } else { ICON_MUTED },
             ))
     }
@@ -25095,7 +26015,8 @@ impl WorkspaceWindow {
         controls = controls.child(
             div()
                 .id("git-history-toggle")
-                .size(rems(EDITOR_TOOLBAR_CONTROL_SIZE / 16.0))
+                .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
+                .h(rems(TOPBAR_CONTROL_HEIGHT / 16.0))
                 .rounded_sm()
                 .when(history_active, |button| {
                     button.border_1().border_color(LINK.with_alpha(0.42))
@@ -25106,7 +26027,11 @@ impl WorkspaceWindow {
                 .items_center()
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_git_history(cx)))
-                .child(icons::icon(icons::GIT_BRANCH, 16.0, history_color)),
+                .child(icons::icon(
+                    icons::GIT_BRANCH,
+                    TOPBAR_ICON_SIZE,
+                    history_color,
+                )),
         );
 
         if preview {
@@ -25221,22 +26146,75 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_scroll_to_top_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    /// The editor's page navigation: one chevron up, one chevron down.
+    ///
+    /// A single floating "scroll to top" control was the only one of the two directions a reader needs,
+    /// and it only appeared once the document was already scrolled. These two are the same pair every
+    /// reader already knows from `PageUp`/`PageDown`: an ordinary click turns one page, animated through
+    /// the shared editor scroll tween (see [`Self::page_editor_viewport`]), and a click with `Shift` held
+    /// jumps to the very top or the very bottom of the file. The edge jump is what the old button did for
+    /// the top, so nothing that used it was taken away. The pair stays present for as long as a document
+    /// is open — a page-down control that only appears once you have already scrolled is the control you
+    /// needed a moment ago — and each half dims when its own move is no longer possible.
+    fn render_editor_page_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let (up_enabled, down_enabled) = self.editor_page_controls_enabled();
         div()
-            .id("editor-scroll-top")
-            .w(rems(36.0 / 16.0))
-            .h(rems(30.0 / 16.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.page_control("editor-page-up", true, up_enabled, cx))
+            .child(self.page_control("editor-page-down", false, down_enabled, cx))
+    }
+
+    /// One half of the page pair.
+    ///
+    /// `enabled` is the same "can this move still happen" test the step itself runs, so a dimmed
+    /// control is never a lie. A dimmed control keeps its box and its glyph — the pair must not
+    /// reflow when a page turn reaches the end of the document — and simply stops being a hit
+    /// target, which is how the history stack already behaves.
+    fn page_control(
+        &self,
+        id: &'static str,
+        up: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let icon = if up {
+            icons::ARROW_UP
+        } else {
+            icons::CHEVRON_DOWN
+        };
+        div()
+            .id(id)
+            .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
+            .h(rems(TOPBAR_CONTROL_HEIGHT / 16.0))
             .flex_none()
             .rounded_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(BG_HOVER))
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.scroll_editor_to_top(cx);
-            }))
-            .child(icons::icon(icons::ARROW_UP, 16.0, ICON))
+            .when(enabled, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if event.modifiers().shift {
+                            if up {
+                                this.scroll_editor_to_top(cx);
+                            } else {
+                                this.scroll_editor_to_bottom(cx);
+                            }
+                        } else {
+                            this.page_editor_viewport(if up { -1.0 } else { 1.0 }, cx);
+                        }
+                    }))
+            })
+            .child(icons::icon(
+                icon,
+                TOPBAR_ICON_SIZE,
+                if enabled { ICON } else { ICON_MUTED },
+            ))
     }
 
     fn render_editor_focus_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -25244,8 +26222,8 @@ impl WorkspaceWindow {
         let enabled = active || self.vault.active_file().is_some();
         div()
             .id("editor-focus-control")
-            .w(rems(36.0 / 16.0))
-            .h(rems(30.0 / 16.0))
+            .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
+            .h(rems(TOPBAR_CONTROL_HEIGHT / 16.0))
             .flex_none()
             .rounded_sm()
             .flex()
@@ -25259,28 +26237,7 @@ impl WorkspaceWindow {
             })
             .child(icons::icon(
                 icons::FOCUS_EXPAND,
-                16.0,
-                if active { ACCENT } else { TEXT_MUTED },
-            ))
-    }
-
-    fn render_reading_mode_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let active = self.app.settings.reading_mode;
-        div()
-            .w(rems(36.0 / 16.0))
-            .h(rems(30.0 / 16.0))
-            .flex_none()
-            .rounded_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(BG_HOVER))
-            .flex()
-            .items_center()
-            .justify_center()
-            .id("reading-mode-control")
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_reading_mode(cx)))
-            .child(icons::icon(
-                icons::BOOK_OPEN,
-                16.0,
+                TOPBAR_ICON_SIZE,
                 if active { ACCENT } else { TEXT_MUTED },
             ))
     }
@@ -25479,15 +26436,15 @@ impl WorkspaceWindow {
         };
         let read_only = self.editor_is_read_only();
         let editor_focus_active = self.editor_focus_mode_active();
-        // Git now lives in the right-side document control cluster. Anchor the popup from that
-        // same edge so opening/closing the sidebar cannot move history back over the legacy left
-        // toolbar area. The controls after Git are Reading (28), More (36) and Focus (28).
+        // Git sits in the right-hand document control cluster, and the popup hangs from the same edge so
+        // opening or closing the sidebar cannot move it back over the legacy left toolbar area. Iteration
+        // 57 left exactly two controls to Git's right — the document ellipsis and the focus control — so
+        // the offset is those two boxes, the gap between them and the bar's right padding.
         let git_popup_right = EDITOR_TOOLBAR_HORIZONTAL_PADDING
-            + EDITOR_TOOLBAR_CONTROL_SIZE
+            + TOPBAR_CONTROL_WIDTH
             + EDITOR_TOOLBAR_CONTROL_GAP
-            + 36.0
-            + EDITOR_TOOLBAR_CONTROL_GAP
-            + EDITOR_TOOLBAR_CONTROL_SIZE;
+            + TOPBAR_CONTROL_WIDTH
+            + EDITOR_TOOLBAR_CONTROL_GAP;
         let popup_top = NORMAL_TOPBAR_HEIGHT
             + if !editor_focus_active && self.app.settings.show_tabs {
                 TABBAR_HEIGHT
@@ -25646,12 +26603,13 @@ impl WorkspaceWindow {
         let color = if enabled { TEXT_CHROME } else { TEXT_MUTED };
         let mut button = div()
             .id(id)
-            .size(rems(EDITOR_TOOLBAR_CONTROL_SIZE / 16.0))
+            .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
+            .h(rems(TOPBAR_CONTROL_HEIGHT / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
             .justify_center()
-            .child(icons::icon(icon_path, 15.0, color));
+            .child(icons::icon(icon_path, TOPBAR_ICON_SIZE, color));
         if enabled {
             button = button
                 .cursor_pointer()
@@ -25844,6 +26802,37 @@ impl WorkspaceWindow {
         {
             self.schedule_session_write();
         }
+    }
+
+    /// Jump the editor to the very bottom of the document — the `Shift` half of the page-down control.
+    ///
+    /// A direct move rather than the animated tween [`Self::scroll_editor_to_top`] runs: "the bottom" is
+    /// a destination, not a direction, and a tween towards it would have to pick a frame count for a
+    /// document whose length is the one thing that varies. `scroll_to` past the last item is how the list
+    /// expresses the end — it lays out from the requested top, finds nothing below it and walks upward
+    /// until the viewport is full — so the request lands on the last screenful.
+    ///
+    /// `top_visible_line` is deliberately not written here. The list clamps the requested top during
+    /// layout, so the row the reader ends on is only known after that pass; the next live-view capture
+    /// (`update_live_view_state`) publishes the real top. Guessing here would put a wrong anchor in the
+    /// session for a frame.
+    fn scroll_editor_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let item_count = self.editor_list.item_count();
+        if item_count == 0 {
+            cx.notify();
+            return;
+        }
+        self.disable_read_aloud_follow_for_manual_scroll();
+        self.minimap_scroll_generation = self.minimap_scroll_generation.wrapping_add(1).max(1);
+        // Also aborts an in-flight `scroll_editor_to_top` tween, whose every frame re-checks this
+        // generation before moving the list.
+        self.scroll_to_top_generation = self.scroll_to_top_generation.wrapping_add(1);
+        self.editor_list.scroll_to(ListOffset {
+            item_ix: item_count,
+            offset_in_item: px(0.0),
+        });
+        self.editor.scrolled_from_top = true;
+        cx.notify();
     }
 
     fn prepare_editor_surface(&mut self, cx: &mut Context<Self>) {
@@ -27700,20 +28689,23 @@ impl WorkspaceWindow {
         }
     }
 
-    /// The bottom bar: the mode rail on the left, the file readouts on the right, one full-width
-    /// strip.
+    /// The bottom bar: the sidebar toggle and the mode rail on the left, the file readouts and the
+    /// right-pane toggle on the right, one full-width strip.
     ///
     /// The rail used to be a vertical column inside the sidebar, which meant the mode you wanted was
     /// unreachable whenever the sidebar was hidden. It lives here now, so it is always on screen, and
     /// the bar is a sibling of the body row rather than the editor column's last child, so it is
-    /// always the full width of the window.
+    /// always the full width of the window. Iteration 57 moved the two panel toggles to the two ends
+    /// of this bar as well: the sidebar toggle leads it (before the mode icons it opens onto) and the
+    /// right-pane toggle trails it (after the readouts).
     ///
     /// The bar is therefore not optional chrome, and `show_status_bar` gates the **readouts** only.
     /// That setting's own description names them ("save/indexing state and document statistics"), and
-    /// the rail cannot be gated with them: it is the only way to reach the flat-files and
-    /// git-changes panels, so a preference about readouts would take two surfaces off the screen
-    /// entirely. The one thing that does hide the bar is editor focus mode, which hides the sidebar
-    /// and the tab strip with it.
+    /// neither the rail nor the two toggles can be gated with them: the rail is the only way to reach
+    /// the flat-files and git-changes panels, and the toggles are the only way to reach the panels
+    /// themselves, so a preference about readouts would take surfaces off the screen entirely. The one
+    /// thing that does hide the bar is editor focus mode, which hides the sidebar and the tab strip
+    /// with it.
     fn render_status(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let rail = self.render_activity_rail(cx);
         let readouts = self.app.settings.show_status_bar;
@@ -27749,27 +28741,43 @@ impl WorkspaceWindow {
             .border_color(BORDER)
             .flex()
             .items_center()
+            // The sidebar toggle leads the bar, separated from the mode icons by the same rule the
+            // rail draws before its plugin modes: the toggle is chrome, the icons past the line are
+            // the modes it opens onto, and the line is what says the two runs are different kinds of
+            // control rather than merely spaced apart.
+            .child(
+                div()
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .pl(rems(RAIL_HORIZONTAL_PADDING / 16.0))
+                    .child(self.status_sidebar_toggle(cx))
+                    .child(rail_section_divider()),
+            )
             .child(rail)
             // The readouts keep their own strip so the rail's padding cannot shift them, and the
             // strip is right-aligned as a group so the space to the right of the mode icons stays
             // empty. It used to be `justify_between` with a live indexing readout pinned to its left
             // edge, which put a changing number in the first place the eye lands after the icons;
             // indexing now reports itself once through the notice channel, and this strip carries
-            // only what is true while you are looking at it.
-            .when(readouts, |bar| {
-                bar.child(
-                    div()
-                        .flex_1()
-                        .min_w(rems(0.0 / 16.0))
-                        .h_full()
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_4()
-                        .text_size(ui_text_px(&self.app.settings, 10.5))
-                        .text_color(TEXT_MUTED)
-                        .child(
+            // only what is true while you are looking at it. The strip itself is always present — it
+            // is the flexible child that pushes the pane toggle to the right — and only its contents
+            // answer to the setting.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .h_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_4()
+                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                    .text_color(TEXT_MUTED)
+                    .when(readouts, |bar| {
+                        bar.child(
                             self.app
                                 .status_message
                                 .clone()
@@ -27784,9 +28792,20 @@ impl WorkspaceWindow {
                                 .when_some(selection_stats, |stats, selection| {
                                     stats.child(selection)
                                 }),
-                        ),
-                )
-            })
+                        )
+                    }),
+            )
+            // The pane toggle closes the bar, outside the readout gate: it is chrome like the rail,
+            // and it is the only way to reach the right pane.
+            .child(
+                div()
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .pr(rems(RAIL_HORIZONTAL_PADDING / 16.0))
+                    .child(self.status_right_pane_toggle(cx)),
+            )
     }
 
     /// The horizontal mode rail that sits at the left end of the bottom bar.
@@ -27824,14 +28843,7 @@ impl WorkspaceWindow {
         }
         let (inline_plugins, overflow_plugins) = split_activity_rail_plugins(plugin_rail_commands);
         if !inline_plugins.is_empty() {
-            rail = rail.child(
-                div()
-                    .w(px(RAIL_SECTION_DIVIDER_WIDTH))
-                    .h(px(RAIL_SECTION_DIVIDER_HEIGHT))
-                    .flex_none()
-                    .mx_1()
-                    .bg(BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA)),
-            );
+            rail = rail.child(rail_section_divider());
             for (_, plugin_id, command_id) in inline_plugins {
                 rail = rail.child(self.rail_plugin_button(plugin_id, command_id, cx));
             }
@@ -30633,7 +31645,10 @@ impl WorkspaceWindow {
         let menu_width = 232.0 * zoom;
         let estimated_height = match &menu.target {
             ContextMenuTarget::Editor => (142.0 + spelling_block_height(&menu)) * zoom,
-            ContextMenuTarget::Document => 148.0 * zoom,
+            // Reading mode, Show source, Read-only, separator, Find, separator, Delete file: six 30px
+            // rows plus two 9px separators and the panel's 8px padding. The estimate only has to keep
+            // the menu inside the viewport, so it is the row count that matters, not the exact pixels.
+            ContextMenuTarget::Document => 178.0 * zoom,
             ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
             ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
             // Close / Close Others / Close to the Right, separator, Lock, separator, Move Left /
@@ -30753,6 +31768,7 @@ impl WorkspaceWindow {
             ContextMenuTarget::Document => {
                 let reading_checked = self.app.settings.reading_mode;
                 let source_checked = self.app.settings.show_markdown_source;
+                let read_only_checked = self.app.settings.read_only_mode;
                 panel = panel
                     .child(
                         checked_row("context-document-reading", "Reading mode", reading_checked)
@@ -30766,6 +31782,16 @@ impl WorkspaceWindow {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.toggle_show_markdown_source(cx);
+                            })),
+                    )
+                    // Read-only sits with the two presentation toggles because it is offered in the same
+                    // place and read the same way, not because it is one of them: it changes what the
+                    // editor will accept, and leaves what it draws alone.
+                    .child(
+                        checked_row("context-document-read-only", "Read-only", read_only_checked)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.toggle_read_only_mode(cx);
                             })),
                     )
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
@@ -35825,6 +36851,545 @@ mod tests {
         assert_eq!(find_count_label(9, 3), "3 of 3 matches");
         // And the slash form is the defect this asserts against.
         assert!(!find_count_label(3, 20).contains('/'));
+    }
+
+    /// A page turn is one viewport less the overlap, and the overlap is the same distance on every
+    /// page — which is what keeps the last lines of the previous screen in view.
+    #[test]
+    fn a_page_step_is_one_viewport_less_the_overlap() {
+        let viewport_height = 800.0;
+        let overlap = PAGE_SCROLL_OVERLAP_LINES * 29.0;
+        let viewport_bottom = 120.0 + viewport_height;
+        let target = editor_page_target_y(viewport_bottom, viewport_height, overlap).unwrap();
+        // Exactly `overlap` pixels of the previous screen stay on screen, whatever the viewport is.
+        assert!((viewport_bottom - target - overlap).abs() < 0.001);
+        // The step is a distance, so it is the same on every page: the arithmetic does not consult
+        // the content at all.
+        let step = viewport_height - overlap;
+        let mut previous = target;
+        for page in 1..6 {
+            let bottom = viewport_bottom + step * page as f32;
+            let target = editor_page_target_y(bottom, viewport_height, overlap).unwrap();
+            assert!((bottom - target - overlap).abs() < 0.001);
+            assert!((target - previous - step).abs() < 0.001);
+            previous = target;
+        }
+        // A viewport the overlap would swallow has no step at all, rather than a negative one.
+        assert_eq!(editor_page_target_y(100.0, 10.0, 29.0), None);
+        assert_eq!(editor_page_target_y(100.0, 29.0, 29.0), None);
+    }
+
+    /// A stand-in for the virtual list: fixed-height blocks, and the item boxes the list would paint
+    /// at a given scroll position.
+    ///
+    /// The geometry mirrors `List::prepaint_items`: the item at the scroll top is painted with its top
+    /// at `viewport_top - offset_in_item`, every following item sits immediately below it, and the
+    /// paint runs on until the viewport plus its overdraw is covered. A block's own vertical padding
+    /// is inside its item box, so the boxes here are the whole items.
+    struct PageSim {
+        heights: Vec<f32>,
+        viewport_top: f32,
+        viewport_height: f32,
+        overlap: f32,
+    }
+
+    impl PageSim {
+        fn top_of(&self, index: usize) -> f32 {
+            self.heights[..index.min(self.heights.len())].iter().sum()
+        }
+
+        /// The absolute content offset a `ListOffset` names — the only quantity that can be compared
+        /// across turns, because an item index alone says nothing about how far the viewport moved.
+        fn content(&self, offset: ListOffset) -> f32 {
+            self.top_of(offset.item_ix) + f32::from(offset.offset_in_item)
+        }
+
+        /// The inverse of [`Self::content`]: the `ListOffset` that puts content offset `content` at
+        /// the scroll top. Used to name a position the list has scrolled away from, which is what a
+        /// frame captured before the last scroll is.
+        fn offset_at(&self, content: f32) -> ListOffset {
+            let content = content.max(0.0);
+            let mut top = 0.0;
+            for (index, height) in self.heights.iter().enumerate() {
+                if top + height > content {
+                    return ListOffset {
+                        item_ix: index,
+                        offset_in_item: px(content - top),
+                    };
+                }
+                top += height;
+            }
+            ListOffset {
+                item_ix: self.heights.len().saturating_sub(1),
+                offset_in_item: px(0.0),
+            }
+        }
+
+        fn rows(&self, snapshot: ListOffset) -> Vec<EditorPointerRowLayout> {
+            let mut rows = Vec::new();
+            let mut y = self.viewport_top - f32::from(snapshot.offset_in_item);
+            let mut index = snapshot.item_ix;
+            let paint_until = self.viewport_top + self.viewport_height + EDITOR_LIST_OVERDRAW_PX;
+            while index < self.heights.len() && y < paint_until {
+                rows.push(pointer_row(row_bounds(y, self.heights[index]), index));
+                y += self.heights[index];
+                index += 1;
+            }
+            rows
+        }
+
+        /// One page down, through the real functions, with `snapshot` the frame they are given.
+        fn page_down(&self, current: ListOffset, snapshot: ListOffset) -> Option<ListOffset> {
+            let viewport_bottom = self.viewport_top + self.viewport_height;
+            let target_y =
+                editor_page_target_y(viewport_bottom, self.viewport_height, self.overlap)?;
+            editor_page_offset_for_y(
+                &self.rows(snapshot),
+                self.heights.len(),
+                self.viewport_top,
+                viewport_bottom,
+                target_y,
+                current,
+            )
+        }
+    }
+
+    fn page_sim() -> PageSim {
+        // Seven different block heights, so a page essentially never lands on a block boundary — the
+        // case where a boundary-snapping implementation would look correct.
+        PageSim {
+            heights: (0..400).map(|i| 18.0 + (i % 7) as f32 * 6.0).collect(),
+            viewport_top: 100.0,
+            viewport_height: 800.0,
+            overlap: 58.0,
+        }
+    }
+
+    /// How far behind the reader the frame a turn measures against can be, in pixels.
+    ///
+    /// The rows cover the viewport plus the list's overdraw, so a frame captured up to that far above
+    /// the reader still holds the row for the block they are scrolled to, and the turn still names the
+    /// right place. The two non-zero entries are the ones the app actually produces: an animated page
+    /// turn covers about 30 % of a page in its first frame (the ease-out curve spends most of the
+    /// distance early), and a frame a whole turn old is what a skipped render would leave behind.
+    fn page_frame_lags(sim: &PageSim) -> [f32; 3] {
+        let step = sim.viewport_height - sim.overlap;
+        [0.0, 0.3 * step, step]
+    }
+
+    /// Five page downs move the viewport by exactly five steps, and five page ups return to the
+    /// origin — however old the frame each turn was measured against.
+    ///
+    /// This is the assertion the reported drift fails, and it has to hold on two counts at once: each
+    /// turn moves the reader by the *same* distance, and the recorded chain is evenly spaced, so
+    /// walking the history back is the exact inverse of walking it forward.
+    ///
+    /// The whole walk is repeated once per frame lag because a frame older than the reader's position
+    /// is the normal case, not an edge case. A step that is only correct while the frame happens to be
+    /// current is a step that drifts in the app — which is exactly the report.
+    #[test]
+    fn five_pages_down_and_five_pages_back_return_to_the_origin() {
+        let sim = page_sim();
+        let step = sim.viewport_height - sim.overlap;
+        for missed in page_frame_lags(&sim) {
+            let origin = ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            };
+            let mut current = origin;
+            // The page history: one entry per position the reader has been shown, oldest first.
+            let mut history = vec![origin];
+            for turn in 1..=5 {
+                // The frame names where the content sat `missed` pixels above the reader.
+                let frame = sim.offset_at(sim.content(current) - missed);
+                let next = sim
+                    .page_down(current, frame)
+                    .unwrap_or_else(|| panic!("missed {missed} turn {turn} found no move"));
+                let moved = sim.content(next) - sim.content(current);
+                assert!(
+                    (moved - step).abs() < 0.001,
+                    "missed {missed} turn {turn} moved {moved}, expected {step}"
+                );
+                history.push(next);
+                current = next;
+            }
+            for pair in history.windows(2) {
+                let spacing = sim.content(pair[1]) - sim.content(pair[0]);
+                assert!(
+                    (spacing - step).abs() < 0.001,
+                    "missed {missed}: remembered positions {spacing} apart, expected {step}"
+                );
+            }
+            // Five page ups are five pops, and the last one is where the walk started.
+            while history.len() > 1 {
+                history.pop();
+            }
+            let landed = history[0];
+            assert_eq!(landed.item_ix, origin.item_ix, "missed {missed}");
+            assert!(
+                (sim.content(landed) - sim.content(origin)).abs() < 0.001,
+                "missed {missed}: five pages down and back did not return to the origin"
+            );
+        }
+    }
+
+    /// The overlap is a real distance on every page: the previous screen's bottom always ends up
+    /// exactly `overlap` pixels below the new screen's top, so the reader keeps the same two lines
+    /// every time instead of "one line, then none". Checked at every frame lag for the same reason as
+    /// the walk above — the overlap is a promise about the screen, not about the frame that measured
+    /// it.
+    #[test]
+    fn every_page_keeps_the_same_overlap() {
+        let sim = page_sim();
+        for missed in page_frame_lags(&sim) {
+            let mut current = ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            };
+            for turn in 1..=5 {
+                let frame = sim.offset_at(sim.content(current) - missed);
+                let next = sim
+                    .page_down(current, frame)
+                    .unwrap_or_else(|| panic!("missed {missed} turn {turn} found no move"));
+                let previous_bottom = sim.content(current) + sim.viewport_height;
+                let kept = previous_bottom - sim.content(next);
+                assert!(
+                    (kept - sim.overlap).abs() < 0.001,
+                    "missed {missed} turn {turn} kept {kept}, expected {}",
+                    sim.overlap
+                );
+                current = next;
+            }
+        }
+    }
+
+    /// A page step names the same content position however old the frame it was measured against.
+    ///
+    /// This is the contract the content-space arithmetic exists for, and it earns a test of its own
+    /// because it is the only thing standing between a page step and a compounding error. Comparing
+    /// the target y against the rows' window positions directly makes the anchor cancel out of the
+    /// arithmetic, leaving `content(frame) + step` — a page measured from wherever the frame was
+    /// captured rather than from where the reader is. A frame one animated frame behind then asks for
+    /// a position short of a page, and a frame a whole turn behind asks for the position the reader is
+    /// already at, which is no move at all; that turn falls through to the block-boundary line metric
+    /// instead, and the switch is what reads as the view drifting further with every press.
+    #[test]
+    fn a_page_step_is_the_same_distance_however_old_the_frame_is() {
+        let sim = page_sim();
+        let step = sim.viewport_height - sim.overlap;
+        let mut current = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+        for _ in 0..4 {
+            current = sim.page_down(current, current).expect("a page down");
+        }
+        let expected = sim.content(current) + step;
+        for missed in page_frame_lags(&sim) {
+            let frame = sim.offset_at(sim.content(current) - missed);
+            let target = sim
+                .page_down(current, frame)
+                .unwrap_or_else(|| panic!("a frame {missed} px behind found no move"));
+            assert!(
+                (sim.content(target) - expected).abs() < 0.001,
+                "a frame {missed} px behind named {}, expected {expected}",
+                sim.content(target)
+            );
+        }
+        // Once the frame is old enough that it no longer holds the row for the block the reader is
+        // scrolled to, there is nothing left to measure from. The turn is refused rather than
+        // answered from a frame that never showed the reader's position — a page short by an unknown
+        // amount is the drift this whole function exists to avoid.
+        let beyond = sim.offset_at(
+            sim.content(current) - (sim.viewport_height + EDITOR_LIST_OVERDRAW_PX + step),
+        );
+        assert!(
+            sim.page_down(current, beyond).is_none(),
+            "a frame that no longer covers the reader's block still named a target"
+        );
+    }
+
+    /// The page target is named as the painted block that *contains* the target y plus the pixel
+    /// offset into that block — the only address the list accepts, and the one that lets a page land
+    /// in the middle of a block instead of on a boundary.
+    #[test]
+    fn a_page_target_lands_inside_the_block_that_contains_it() {
+        let rows = [
+            pointer_row(row_bounds(0.0, 58.0), 0),
+            pointer_row(row_bounds(58.0, 29.0), 1),
+            pointer_row(row_bounds(87.0, 116.0), 2),
+        ];
+        let start = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+        // 187 is 100 px into the third block, which starts at 87. The offset is measured from the
+        // block's own top, not from the viewport's, because that is what `offset_in_item` means.
+        let target = editor_page_offset_for_y(&rows, 3, 0.0, 800.0, 187.0, start).unwrap();
+        assert_eq!(target.item_ix, 2);
+        assert!((f32::from(target.offset_in_item) - 100.0).abs() < 0.001);
+        // A target inside the first row belongs to the first row, at its own offset.
+        let target = editor_page_offset_for_y(&rows, 3, 0.0, 800.0, 10.0, start).unwrap();
+        assert_eq!(target.item_ix, 0);
+        assert!((f32::from(target.offset_in_item) - 10.0).abs() < 0.001);
+        // A target below the viewport means the frame is not the screen the reader is on, and the
+        // turn must be refused rather than guessed.
+        assert!(editor_page_offset_for_y(&rows, 3, 0.0, 800.0, 900.0, start).is_none());
+        assert!(editor_page_offset_for_y(&rows, 3, 0.0, 800.0, -4.0, start).is_none());
+        // A row naming a block the list no longer has is not an address; the last row that is still
+        // a real block wins, so a stale frame degrades to a shorter page rather than a panic.
+        let target = editor_page_offset_for_y(&rows, 2, 0.0, 800.0, 187.0, start).unwrap();
+        assert_eq!(target.item_ix, 1);
+        assert!((f32::from(target.offset_in_item) - 129.0).abs() < 0.001);
+        assert!(editor_page_offset_for_y(&[], 3, 0.0, 800.0, 187.0, start).is_none());
+        // With no row for the block the reader is scrolled to, the frame cannot say where they are —
+        // the page is measured *from* the reader, so there is nothing to measure from. Refusing is
+        // the honest answer; the alternative is naming a place the frame never showed.
+        let elsewhere = ListOffset {
+            item_ix: 9,
+            offset_in_item: px(0.0),
+        };
+        assert!(editor_page_offset_for_y(&rows, 3, 0.0, 800.0, 187.0, elsewhere).is_none());
+    }
+
+    /// Two offsets name the same position only within the sub-pixel slack a layout round trip can
+    /// introduce, and never across blocks.
+    #[test]
+    fn two_page_offsets_are_the_same_only_within_a_sub_pixel() {
+        let at = |item_ix, offset: f32| ListOffset {
+            item_ix,
+            offset_in_item: px(offset),
+        };
+        assert!(editor_list_offsets_match(at(3, 100.0), at(3, 100.4)));
+        assert!(!editor_list_offsets_match(at(3, 100.0), at(3, 100.5)));
+        // The same pixel offset in a different block is a different position.
+        assert!(!editor_list_offsets_match(at(3, 100.0), at(4, 100.0)));
+    }
+
+    /// The content positions one animated turn passes through, ending on the landing.
+    ///
+    /// Mirrors the tween's frame loop: every frame but the last is a point on the path, and the last
+    /// is the landing itself — which, for a turn that has a path, is the point the curve was already
+    /// heading for rather than a correction of it.
+    fn animated_page_turn(
+        sim: &PageSim,
+        path: EditorPagePath,
+        landing: ListOffset,
+        frames: u8,
+    ) -> Vec<f32> {
+        (1..=frames)
+            .map(|step| {
+                let offset = if step == frames {
+                    landing
+                } else {
+                    path.at(editor_scroll_eased(step, frames))
+                };
+                sim.content(offset)
+            })
+            .collect()
+    }
+
+    /// The distance each frame of a turn moved, the first measured from the reader's own position.
+    fn page_frame_steps(start: f32, positions: &[f32]) -> Vec<f32> {
+        let mut previous = start;
+        let mut steps = Vec::with_capacity(positions.len());
+        for &position in positions {
+            steps.push((position - previous).abs());
+            previous = position;
+        }
+        steps
+    }
+
+    /// Assert the three things a page turn has to be, from one place so both directions are held to
+    /// the same standard: it begins where the reader is, it ends exactly on the landing, and it
+    /// decelerates the whole way there.
+    ///
+    /// The deceleration is the assertion the report fails, and it is worth saying why it is the right
+    /// shape of assertion. A cubic ease-out is concave, so its frame-to-frame distances are
+    /// *non-increasing* — that is what "decelerates" means numerically, and it is the only property
+    /// that catches a turn whose last frame is a correction: a correction arrives after frames that
+    /// had slowed to nearly nothing, so the distances go down and then suddenly up again.
+    fn assert_page_turn_is_one_motion(
+        sim: &PageSim,
+        path: EditorPagePath,
+        landing: ListOffset,
+        start: ListOffset,
+        positions: &[f32],
+        direction: &str,
+    ) {
+        let start_content = sim.content(start);
+        let landing_content = sim.content(landing);
+        let last = positions.last().copied().unwrap_or(f32::NAN);
+        assert!(
+            (last - landing_content).abs() < 0.001,
+            "{direction}: the turn ended at {last}, the landing is {landing_content}"
+        );
+        // Frame zero is the reader's own position. A turn whose first frame is anywhere else jumps
+        // before it starts moving, which is the other half of the same defect.
+        let begins = sim.content(path.at(0.0));
+        assert!(
+            (begins - start_content).abs() < 0.001,
+            "{direction}: the turn began at {begins}, the reader is at {start_content}"
+        );
+        // No frame leaves the span between the reader and the landing, in either direction.
+        let span = landing_content - start_content;
+        let sign = span.signum();
+        for (index, &position) in positions.iter().enumerate() {
+            let travelled = (position - start_content) * sign;
+            assert!(
+                travelled >= -0.001 && travelled <= span.abs() + 0.001,
+                "{direction}: frame {} at {position} is outside the turn",
+                index + 1
+            );
+        }
+        let steps = page_frame_steps(start_content, positions);
+        for (index, pair) in steps.windows(2).enumerate() {
+            assert!(
+                pair[1] <= pair[0] + 0.001,
+                "{direction}: frame {} moved {} after {}, so the turn is not decelerating",
+                index + 2,
+                pair[1],
+                pair[0]
+            );
+        }
+    }
+
+    /// A page turn animates as one motion: it starts on the reader, ends on the landing, and slows
+    /// down into it — in both directions, at every frame lag.
+    ///
+    /// This is the test for "the animation runs and *then* it slips back a couple of lines". The old
+    /// mechanism interpolated the travel through source lines, which puts every frame but the last on
+    /// a block boundary, and then applied the real pixel landing: a jump of up to a whole block,
+    /// arriving after frames that had already slowed to under a pixel. The reader sees the page settle
+    /// and then move again, which is worse than no animation — the arrival is the one frame that has
+    /// to be right, and it arrives late.
+    ///
+    /// Both directions are checked because both were wrong for the same reason and are fixed by the
+    /// same thing: a turn's travel is a pixel span, and a source line cannot express one. A page up
+    /// has the extra problem that its destination is above the viewport, so no frame has painted it —
+    /// which is why its path is built from the remembered position rather than measured.
+    #[test]
+    fn a_page_turn_animates_as_one_decelerating_motion_in_both_directions() {
+        let sim = page_sim();
+        let step = sim.viewport_height - sim.overlap;
+        let frames = EDITOR_SCROLL_TWEEN_FRAMES;
+        for missed in page_frame_lags(&sim) {
+            let mut current = ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            };
+            // A few turns in, so the reader is deep enough that a block boundary is visibly not
+            // where they are.
+            for _ in 0..3 {
+                current = sim.page_down(current, current).expect("a page down");
+            }
+
+            // Down: the reader travels one page below themselves.
+            let frame = sim.offset_at(sim.content(current) - missed);
+            let landing = sim.page_down(current, frame).expect("a page down");
+            let path = editor_page_down_path(current, step);
+            let positions = animated_page_turn(&sim, path, landing, frames);
+            assert_page_turn_is_one_motion(&sim, path, landing, current, &positions, "down");
+
+            // Up: the reader travels back onto the position one page above them. Its path is built
+            // from the destination, so the animation can begin on the reader even though no frame
+            // holds the destination.
+            let above = sim.offset_at(sim.content(current) - step);
+            let path = editor_page_up_path(above, step);
+            let positions = animated_page_turn(&sim, path, above, frames);
+            assert_page_turn_is_one_motion(&sim, path, above, current, &positions, "up");
+        }
+    }
+
+    /// The mechanism this replaced, kept as a test that fails if the fix is undone.
+    ///
+    /// Interpolating the travel through source lines put every frame but the last on a block
+    /// boundary; the last frame then had to move from that boundary to the real landing. The
+    /// distances therefore decelerate to nearly nothing and then spike, which is exactly the "it
+    /// animates and then slips back" the report describes — and it is asserted *here* as well as
+    /// denied in the test above, so the two together pin the behaviour from both sides instead of one
+    /// of them quietly passing while the other is deleted.
+    #[test]
+    fn the_old_line_interpolation_slips_after_the_animation_ends() {
+        let sim = page_sim();
+        let frames = EDITOR_SCROLL_TWEEN_FRAMES;
+        let mut current = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+        for _ in 0..3 {
+            current = sim.page_down(current, current).expect("a page down");
+        }
+        let landing = sim.page_down(current, current).expect("a page down");
+        // Every interpolated frame scrolls a *block* to the top, so each one sits exactly
+        // `offset_in_item` above where the turn asked to go.
+        let positions: Vec<f32> = (1..=frames)
+            .map(|step| {
+                if step == frames {
+                    sim.content(landing)
+                } else {
+                    let eased = editor_scroll_eased(step, frames);
+                    let item = current.item_ix
+                        + ((landing.item_ix - current.item_ix) as f32 * eased).round() as usize;
+                    sim.top_of(item.min(sim.heights.len() - 1))
+                }
+            })
+            .collect();
+        let steps = page_frame_steps(sim.content(current), &positions);
+        let last = *steps.last().expect("frames");
+        let before = steps[steps.len() - 2];
+        assert!(
+            last > before + 1.0,
+            "the old mechanism was expected to slip on its last frame: it moved {last} after {before}"
+        );
+    }
+
+    /// A page down and the page up that undoes it are inverses, animation included.
+    ///
+    /// The landing-level walk is already covered above; this checks the *frames*. Each page up starts
+    /// its animation on the reader — one page below the position it is returning to — and ends on
+    /// that position exactly, so walking down and back up is a round trip that leaves nothing behind.
+    /// A span that disagreed with the turn that was actually travelled would show up here as a first
+    /// frame somewhere other than where the reader is, which is the small version of the same drift.
+    #[test]
+    fn a_page_up_animates_from_the_reader_onto_the_remembered_position() {
+        let sim = page_sim();
+        let step = sim.viewport_height - sim.overlap;
+        let frames = EDITOR_SCROLL_TWEEN_FRAMES;
+        let origin = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+        for missed in page_frame_lags(&sim) {
+            let mut history = vec![origin];
+            let mut current = origin;
+            for _ in 0..4 {
+                let frame = sim.offset_at(sim.content(current) - missed);
+                let target = sim.page_down(current, frame).expect("a page down");
+                history.push(target);
+                current = target;
+            }
+            // Walking back: each page up animates from where the reader is onto the position the
+            // history recorded, and that position becomes the reader's.
+            for index in (0..history.len() - 1).rev() {
+                let destination = history[index];
+                let path = editor_page_up_path(destination, step);
+                let positions = animated_page_turn(&sim, path, destination, frames);
+                assert_page_turn_is_one_motion(
+                    &sim,
+                    path,
+                    destination,
+                    current,
+                    &positions,
+                    "page up",
+                );
+                current = destination;
+            }
+            assert!(
+                (sim.content(current) - sim.content(origin)).abs() < 0.001,
+                "missed {missed}: four pages down and back did not return to the origin"
+            );
+        }
     }
 
     /// The find bar's two rows walk one column template, so the field -- the only flexible column --

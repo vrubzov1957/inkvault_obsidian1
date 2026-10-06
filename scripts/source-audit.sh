@@ -221,22 +221,48 @@ tree_not_grep_q() {
   ! search_q "$untracked" "$pattern" "$@"
 }
 
-# Context-preserving search of a single file, used by guards that pipe the result
-# into a second grep. The path is always the final argument, so any number of
-# leading flags is accepted (`-q`, `-A70`, or a pair such as `-B5 -A12`).
+# Context-preserving search of one or more files, used by guards that pipe the result into a second
+# grep. The shape is `gq [flags] <pattern> <path>...`: the pattern is the first argument that is not a
+# flag, and every argument after it is a path.
+#
+# Splitting at the pattern — instead of assuming the *last* argument is the only path — is what lets a
+# guard search two files at once. The single-path form this replaces handed the extra paths to `git
+# grep` *before* the `--`, so git read them as revisions and printed
+# `fatal: unable to resolve revision: <path>` for each of the 32 guards that search two files. Those
+# guards still passed through the plain-grep fallback, which is why the noise never showed up in the
+# pass/fail tally. For a one-path call this is byte-for-byte the same command as before.
 gq() {
   local rc=0
-  local path="${!#}"
   local args=("$@")
-  unset "args[$(( ${#args[@]} - 1 ))]"
+  local split=-1
+  local i
+  for (( i = 0; i < ${#args[@]}; i++ )); do
+    if [[ "${args[$i]}" != -* ]]; then
+      split=$i
+      break
+    fi
+  done
+  if (( split < 0 || split + 1 >= ${#args[@]} )); then
+    return 2
+  fi
+  local pattern="${args[$split]}"
+  local paths=("${args[@]:split+1}")
   if (( git_grep_ok )); then
-    git grep "${args[@]}" -- "$path"
+    if (( split > 0 )); then
+      git grep "${args[@]:0:split}" "$pattern" -- "${paths[@]}"
+    else
+      git grep "$pattern" -- "${paths[@]}"
+    fi
     rc=$?
     if (( rc <= 1 )); then
       return $rc
     fi
   fi
-  grep "${args[@]}" "$path"
+  if (( split > 0 )); then
+    grep "${args[@]:0:split}" "$pattern" "${paths[@]}"
+  else
+    grep "$pattern" "${paths[@]}"
+  fi
 }
 
 # The checks below run inside `bash -c`, which starts a fresh shell. Exported
@@ -406,7 +432,347 @@ check "session writes skip unchanged snapshots" grep_q 'self\.vault\.session != 
 check "session writes run off the foreground thread" grep_q 'session_write_thread = Some\(thread::spawn' crates/app/src/ui/window.rs
 check "clean shutdown performs final session flush" grep_q 'impl Drop for WorkspaceWindow' crates/app/src/ui/window.rs
 check "scroll restore uses exact GPUI ListOffset" grep_q 'scroll_to\(ListOffset' crates/app/src/ui/window.rs
-check "floating scroll-to-top control is conditional" bash -c 'gq -q "editor.scrolled_from_top" crates/app/src/ui/window.rs && gq -q "editor-scroll-top" crates/app/src/ui/window.rs'
+# Iteration 57: the single floating scroll-to-top control became a page-up/page-down pair. An ordinary
+# click turns one *animated* page (the PageUp/PageDown distance), Shift+click jumps to the very top or
+# bottom, and each half dims when its own move is no longer possible. The guard extracts every function
+# body involved -- the pair, the control, the step, the target, the overlap metric, the remembered page
+# history and the enabled test -- so it pins the wiring and the page measurement, not the presence of a
+# few names. A page is a *screen distance in pixels*, and it is measured as a content distance from the
+# reader: the step is taken from the block the reader is scrolled to, and the frame supplies only the
+# block tops. That is what makes a turn cover the same distance whether or not the frame is older than
+# the reader position -- and it routinely is, because the rows are captured during one render and read on
+# a later turn. It also refuses `scroll_by` in the step: that is the measured-height space, which cannot
+# express a page while the virtual list has only laid out the viewport plus its overdraw.
+check "the editor page controls turn one animated page and jump to the edge on shift" bash -c 'python3 - <<"PY57A"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = s.index("fn " + name + "(")
+    rest = s[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = s[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+def toplevel(name):
+    start = s.index("fn " + name + "(")
+    return s[start:s.index("\n}\n", start) + 3]
+pair = body("render_editor_page_controls")
+assert pair.count("self.page_control(") == 2, pair
+assert "let (up_enabled, down_enabled) = self.editor_page_controls_enabled();" in pair, pair
+assert "self.page_control(\"editor-page-up\", true, up_enabled, cx)" in pair, pair
+assert "self.page_control(\"editor-page-down\", false, down_enabled, cx)" in pair, pair
+control = body("page_control")
+assert "enabled: bool" in control, control
+assert ".when(enabled," in control, control
+assert "if enabled { ICON } else { ICON_MUTED }" in control, control
+assert "event.modifiers().shift" in control, control
+assert "this.scroll_editor_to_top(cx)" in control, control
+assert "this.scroll_editor_to_bottom(cx)" in control, control
+assert "this.page_editor_viewport(if up { -1.0 } else { 1.0 }, cx)" in control, control
+step = body("page_editor_viewport")
+assert "self.editor_page_target(direction, viewport)" in step, step
+assert "self.record_editor_page_target(direction, target, viewport)" in step, step
+assert "self.request_animated_editor_scroll_to_offset(target, path)" in step, step
+assert "self.start_pending_editor_scroll_tween(cx)" in step, step
+assert "self.editor_page_turn = EditorPageTurn::Travelling;" in step, step
+# The path is built *before* the history is recorded, and the order is load-bearing: a page up reads
+# both the position it is returning to and the span of the turn that left it, and recording this turn
+# is what pops that position off the stack. Reading it afterwards builds the return path out of the
+# wrong entry, which is a page up that starts somewhere other than where the reader is.
+assert "let path = self.editor_page_path(direction, viewport);" in step, step
+assert step.index("let path = self.editor_page_path(direction, viewport);") < step.index(
+    "self.record_editor_page_target(direction, target, viewport);"
+), step
+# A page step is a distance the reader can see, and the only place that distance exists is the row
+# geometry the frame painted. Asking the list to scroll *by* pixels asks a question whose answer
+# depends on which items happen to have been measured, which is the defect this replaces.
+assert "scroll_by" not in step, step
+# The overlap is a named count of *lines*, and the step is one viewport less it. Lines, not items and
+# not source lines: a block is a heading one moment and a four-line paragraph the next, so an overlap
+# counted in blocks is a different distance on every page.
+assert "const PAGE_SCROLL_OVERLAP_LINES: f32 = 2.0;" in s, "the page overlap is a named constant"
+overlap = body("editor_page_overlap_px")
+assert "PAGE_SCROLL_OVERLAP_LINES * self.editor_page_row_height()" in overlap, overlap
+row_height = body("editor_page_row_height")
+# The overlap is measured from the frame whenever there is one: in edit mode every textual row is laid
+# out with body metrics, so the most common painted item height *is* one line of text, and two of them is
+# two lines the reader can actually count. The constant metric is an estimate -- it has to guess the
+# relationship between the configured font size, the font scale the rows are laid out with and the UI
+# zoom -- and any disagreement between those three shows up as an overlap that is visibly not two lines.
+assert "self.editor_measured_row_height()" in row_height, row_height
+assert "self.editor_page_metric_row_height()" in row_height, row_height
+metric_row = body("editor_page_metric_row_height")
+assert "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom" in metric_row, metric_row
+assert ".max(18.0)" in metric_row, metric_row
+assert "editor_measured_row_height" not in metric_row, metric_row
+measured = body("editor_measured_row_height")
+# The mode, not the mean: a document mixes body rows with headings and code, and the mean of that mix is
+# not a line height. Bucketed to half a pixel so sub-pixel differences cannot split the vote.
+assert "row.bounds.size.height" in measured, measured
+assert "max_by_key" in measured, measured
+target_y = toplevel("editor_page_target_y")
+# One viewport less the overlap, and no step at all when the overlap would swallow the viewport.
+assert "viewport_height - overlap_px > 1.0" in target_y, target_y
+assert "viewport_bottom - overlap_px" in target_y, target_y
+target = body("editor_page_target")
+# Down is measured from the frame; up is remembered, and only falls back to the line metric when the
+# history no longer describes where the reader is.
+assert "self.editor_page_down_target(viewport)" in target, target
+assert "self.editor_page_metric_target(direction)" in target, target
+assert "self.editor_page_remembered_target()" in target, target
+# The document end is the one place a page down has nothing to do: the list answers a request past it
+# by clamping rather than by moving, so the control has to go dim instead of pushing a page that goes
+# nowhere.
+assert "editor_scrollbar_observed_units(item_count)" in target, target
+assert "|(_, _, at_bottom)| at_bottom" in target, target
+down = body("editor_page_down_target")
+assert "let target_y = editor_page_target_y(" in down, down
+assert "self.editor_page_overlap_px()," in down, down
+assert (
+    "        let target = editor_page_offset_for_y(\n"
+    "            &rows,\n"
+    "            item_count,\n"
+    "            viewport_top,\n"
+    "            viewport_bottom,\n"
+    "            target_y,\n"
+    "            current,\n"
+    "        )?;"
+) in down, down
+# The step is a *content* distance and it is measured from the reader, not from the frame. Every row top
+# is rebased on the first painted row, which cancels the frame own scroll position out of the answer, and
+# the reader position is then read off the row for the block the list is scrolled to. Comparing the
+# target y against the row tops in window coordinates instead -- `if top <= target_y` with `target_y`
+# used as given -- leaves `content(frame) + step`: a page measured from wherever the frame was captured.
+# A frame one animated frame behind then lands short, and a frame a whole turn behind names the position
+# the reader is already at, which is no move at all and sends the turn to the line metric instead.
+offset_for_y = toplevel("editor_page_offset_for_y")
+assert "target_y < viewport_top - 0.5 || target_y > viewport_bottom + 0.5" in offset_for_y, offset_for_y
+assert "let rel = |row: &EditorPointerRowLayout| f32::from(row.bounds.origin.y) - base_top;" in offset_for_y, offset_for_y
+assert "let reader = rel(witness) + f32::from(current.offset_in_item);" in offset_for_y, offset_for_y
+assert "let target = reader + (target_y - viewport_top);" in offset_for_y, offset_for_y
+assert "item_ix: anchor.block_index," in offset_for_y, offset_for_y
+assert "offset_in_item: px((target - rel(anchor)).max(0.0))" in offset_for_y, offset_for_y
+# The frame is asked about the block the list is scrolled to, and a frame that cannot answer is refused
+# rather than approximated: the page is measured *from* the reader, so without that row there is nothing
+# to measure from.
+assert "row.block_index == current.item_ix && row.block_index < item_count" in offset_for_y, offset_for_y
+# A page down never switches mechanism. Gating the measured path on the frame being current made a turn
+# that arrived with the list already a block further on -- which is what an animated turn produces, since
+# it scrolls every 14 ms while frames land every ~16.7 ms -- fall through to the block-boundary line
+# metric. Two consecutive turns then moved by different distances, which is the reported drift.
+assert "editor_page_pointer_rows_are_current" not in target, target
+assert "editor_pointer_rows_are_current" not in target, target
+# Reversibility is a *remembered position*, not a recomputed one: the page up target is above the
+# viewport, so the list has never painted it and no arithmetic over the current frame can name it.
+assert "editor_page_anchors: Vec<ListOffset>," in s, "the page history is a stack of positions"
+remembered = body("editor_page_remembered_target")
+assert "self.editor_page_anchor_is_current()" in remembered, remembered
+assert ".checked_sub(2)" in remembered, remembered
+record = body("record_editor_page_target")
+# The down branch records where the reader was -- once, and only when the stack was empty -- and then
+# where they are going. The *sequence* is the assertion, not the presence of a push: the else branch
+# pushes a target too, so a bare `push(target)` check is satisfied by it and would not notice the down
+# branch recording the position it is leaving, which is a page up that returns to nowhere.
+assert (
+    "                self.editor_page_anchors.push(current);\n"
+    "            }\n"
+    "            self.editor_page_anchors.push(target);"
+) in record, record
+assert "self.editor_page_anchors.pop();" in record, record
+assert "self.editor_page_history_is_stale(geometry)" in record, record
+# The staleness key is the *settings-derived* row height, never the measured one. A height read from
+# the frame changes with which blocks happen to be painted, so a history keyed on it can decide it is
+# stale while the reader sits perfectly still, throw the remembered page positions away, and send the
+# next page up to a block boundary computed by the line metric -- a turn that moves by a different
+# distance than the one before it, which is indistinguishable from drift.
+assert "self.editor_page_metric_row_height()," in record, record
+assert "self.editor_page_row_height()," not in record, record
+# A turn in flight owns the position: the list is between the position the history records and the one
+# it was asked for, so the two disagreeing mid-animation means the animation is mid-frame, not that the
+# reader went somewhere. Clearing on it would rebuild the history out of a position the reader was never
+# shown, and the page up that follows would return to it -- a jump to nowhere.
+assert (
+    "            if self.editor_page_turn == EditorPageTurn::Idle\n"
+    "                && !self.editor_page_anchors.is_empty()\n"
+    "                && !self.editor_page_anchor_is_current()"
+) in record, record
+# A scroll_to is a request: near the end of a document the list rewrites it to the last full
+# screenful, so the history settles against the position the list actually laid out at.
+settle = body("settle_editor_page_history")
+assert "EditorPageTurn::Landed" in settle, settle
+assert "*last = current;" in settle, settle
+assert "self.settle_editor_page_history()" in body("tick"), "the pump settles the page history"
+# The animation is the travel and the request is the arrival: the interpolated frames land on a line,
+# the last frame lands on the pixel offset the page turn asked for.
+tween = body("start_pending_editor_scroll_tween")
+assert "if step == frames" in tween, tween
+assert "&& let Some(landing) = request.landing" in tween, tween
+assert "workspace.scroll_editor_to_list_offset(landing, cx)" in tween, tween
+assert "workspace.editor_page_turn = EditorPageTurn::Landed;" in tween, tween
+# A turn that has a measured path travels it on *every* frame, and the path branch is taken before the
+# source-line one. Interpolating through source lines instead puts every frame but the last on a block
+# boundary and leaves the final frame to make up the difference between that boundary and the landing --
+# a jump of up to a whole block, arriving after frames that had already slowed to under a pixel, which
+# is the reported "it animates and then slips back a couple of lines".
+assert "if let Some(path) = request.path {" in tween, tween
+assert "path.at(editor_scroll_eased(step, frames))" in tween, tween
+assert "request.landing.unwrap_or_else(|| path.at(1.0))" in tween, tween
+assert tween.index("if let Some(path) = request.path {") < tween.index(
+    "let line = editor_scroll_tween_line("
+), tween
+request = body("request_animated_editor_scroll_to_offset")
+assert ".source_line_range_for_block(target.item_ix)" in request, request
+assert "request.landing = Some(target);" in request, request
+assert "request.path = path;" in request, request
+# Two offsets name the same position only within the sub-pixel slack a layout round trip can add.
+match = toplevel("editor_list_offsets_match")
+assert "left.item_ix == right.item_ix" in match, match
+assert "< 0.5" in match, match
+metric = body("editor_page_metric_target")
+assert "self.editor_scrollbar_units(viewport_height, item_count)" in metric, metric
+assert "self.editor_page_base_line(map)" in metric, metric
+enabled = body("editor_page_controls_enabled")
+# The pair state is the step own question, so a lit control always has a move.
+assert "self.editor_page_target(-1.0, viewport)" in enabled, enabled
+assert "self.editor_page_target(1.0, viewport)" in enabled, enabled
+bottom = body("scroll_editor_to_bottom")
+assert "self.editor_list.scroll_to(ListOffset" in bottom, bottom
+assert "item_ix: item_count," in bottom, bottom
+assert "self.disable_read_aloud_follow_for_manual_scroll()" in bottom, bottom
+PY57A'
+# Iteration 57, second pass: a page turn is one straight line in pixel space, not an interpolation
+# followed by a correction. The list reads `(item, offset)` as the linear position
+# `top_of(item) + offset`, so a scalar offset into a *single* item is a distance on the page -- and the
+# anchor is always an item whose top is at or above the whole path, so that offset never has to go
+# negative. It must not: the list paints its leading overdraw by walking *upward* from `offset_in_item`
+# and only ever *measures* the items it finds, so a negative offset would leave the screen above the
+# anchor unpainted while the viewport claimed to be there.
+check "a page turn animates along one straight pixel line" bash -c 'python3 - <<"PY57C"
+from pathlib import Path
+w = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name, s=w):
+    start = s.index("fn " + name + "(")
+    rest = s[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = s[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+def toplevel(name, s=w):
+    start = s.index("fn " + name + "(")
+    return s[start:s.index("\n}\n", start) + 3]
+assert "struct EditorPagePath {" in w, "the path is a named type"
+assert "    anchor: usize," in w, "the path is expressed in one item"
+assert "    from: f32," in w and "    to: f32," in w, "the path is one scalar span"
+path = w[w.index("impl EditorPagePath {"):]
+path = path[: path.index("\n}\n")]
+# A frame is a point on the line between the two ends and nothing else -- no rounding onto a block
+# boundary, and no second mechanism reserved for the arrival.
+assert "item_ix: self.anchor," in path, path
+assert "offset_in_item: px(self.from + (self.to - self.from) * eased)" in path, path
+assert "round()" not in path, path
+# One curve for every animated scroll: the pixel path and the source-line path put the same number in,
+# so the two animations agree frame for frame without either knowing about the other.
+eased = toplevel("editor_scroll_eased")
+assert "f32::from(step) / f32::from(frames.max(1))" in eased, eased
+assert "1.0 - (1.0 - t).powi(3)" in eased, eased
+line = toplevel("editor_scroll_tween_line")
+assert "let eased = editor_scroll_eased(step, frames);" in line, line
+assert "powi(3)" not in line, line
+# Down anchors on the reader own item -- the top of the path -- and grows the offset by one page.
+down = toplevel("editor_page_down_path")
+assert "anchor: current.item_ix," in down, down
+assert "let from = f32::from(current.offset_in_item);" in down, down
+assert "to: from + step," in down, down
+# Up anchors on the destination item, again the top of the path, and shrinks the offset down onto it.
+# The span is the same page step, which is what makes the two turns inverses: the animation begins
+# exactly where the reader is and ends exactly on the remembered position.
+up = toplevel("editor_page_up_path")
+assert "anchor: destination.item_ix," in up, up
+assert "let to = f32::from(destination.offset_in_item);" in up, up
+assert "from: to + step," in up, up
+# The step is the same subtraction the target y makes, read back as a distance rather than as a y.
+step_px = body("editor_page_step_px")
+assert "f32::from(viewport.size.height) - self.editor_page_overlap_px()" in step_px, step_px
+assert "step > 1.0" in step_px, step_px
+path_for = body("editor_page_path")
+assert "self.editor_page_step_px(viewport)?" in path_for, path_for
+assert "editor_page_down_path(" in path_for, path_for
+assert "self.editor_list.logical_scroll_top()," in path_for, path_for
+assert "editor_page_up_path(destination, step)" in path_for, path_for
+# A page up with nothing remembered has no measured travel to make, and the line metric is the honest
+# fallback rather than a path invented from nothing.
+assert "let destination = self.editor_page_remembered_target()?;" in path_for, path_for
+PY57C'
+# Iteration 57: a global read-only lock. It is the third thing that can refuse an editor change, beside
+# the git-history preview and reading mode, and it is deliberately the odd one out. Unlike reading mode it
+# changes nothing that is drawn -- the caret stays, the selection stays, the formatting stays -- so the
+# toggle must not rebuild the projection or re-anchor the scroll, and it is global rather than per-note so
+# navigating to another file does not lift it. The guard pins the predicate, the refusal message, the
+# toggle, both surfaces (the document menu row and the breadcrumb lock) and the two mutation choke points
+# that sat outside the lock entirely: the find bar replaces through one function for all four of its
+# buttons, and a spelling suggestion rewrites the misspelled word in the editor.
+check "the read-only lock refuses every editor change and shows the lock in the chrome" bash -c 'python3 - <<"PY57B"
+from pathlib import Path
+w = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+c = Path("crates/core/src/session.rs").read_text(encoding="utf-8")
+def body(name, s=w):
+    start = s.index("fn " + name + "(")
+    rest = s[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = s[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+# The lock is a persisted, workspace-wide permission, not a per-note flag.
+assert "pub read_only_mode: bool," in c, "the read-only lock is a persisted setting"
+assert "read_only_mode: false," in c, "the lock starts off"
+# One predicate, three locks: every mutation site asks this question, so a lock added here is added
+# everywhere at once. That is why the two choke points below needed no predicate of their own.
+ro = body("editor_is_read_only")
+assert "self.editor_is_historical_preview()" in ro, ro
+assert "self.app.settings.reading_mode" in ro, ro
+assert "self.app.settings.read_only_mode" in ro, ro
+notice = body("show_read_only_edit_notice")
+# The whole message, not a prefix of it: the invariant is that the refusal tells the reader *which* lock is
+# on and *where* to lift it, and an assertion on a leading fragment is satisfied by a truncated message that
+# has lost the second half.
+assert "Read-only mode is on. Editing is disabled; turn it off from the document menu." in notice, notice
+toggle = body("toggle_read_only_mode")
+assert "self.app.settings.read_only_mode = !self.app.settings.read_only_mode;" in toggle, toggle
+assert "self.persist_app_settings();" in toggle, toggle
+assert "self.show_notice(" in toggle, toggle
+# The one thing read-only mode promises is that nothing on screen changes, so its toggle must not do what
+# the presentation toggles do: rebuild the projection, drop the list document or re-anchor the scroll.
+assert "invalidate_projection" not in toggle, toggle
+assert "editor_list_document = None" not in toggle, toggle
+assert "pending_scroll" not in toggle, toggle
+# The document menu row, offered beside the two presentation toggles. The whole call is pinned, because the
+# invariant is that the row *reports* the lock: an assertion on `checked_row("context-document-read-only"`
+# alone is satisfied by a row whose checked state is hard-coded.
+assert "checked_row(\"context-document-read-only\", \"Read-only\", read_only_checked)" in w, "the document menu reports the lock"
+assert "this.toggle_read_only_mode(cx);" in w, "the menu row toggles the lock"
+# The breadcrumb carries the same glyph a locked tab does, so the signal needs no words. Pinned inside the
+# breadcrumb body rather than across the file: the toggle tests the same setting, so a file-wide check
+# would be satisfied by the toggle alone.
+trail = body("render_document_breadcrumbs")
+assert "self.app.settings.read_only_mode" in trail, trail
+assert "icons::icon(icons::LOCK, 12.0, ICON_MUTED)" in trail, trail
+# The two mutation choke points that were outside the lock.
+find_replace = body("apply_find_replacement")
+assert "self.editor_is_read_only()" in find_replace, find_replace
+assert "self.show_read_only_edit_notice();" in find_replace, find_replace
+spell = body("apply_spell_popup_result")
+assert "self.editor_is_read_only()" in spell, spell
+assert "self.show_read_only_edit_notice();" in spell, spell
+PY57B'
 check "scroll-to-top SVG is embedded" bash -c 'test -f crates/app/assets/icons/arrow-up.svg && gq -q "arrow-up.svg" crates/app/src/assets.rs'
 check "tree sort mode persists in session" grep_q 'tree_sort: TreeSortMode' crates/core/src/session.rs
 check "tree default sort keeps folders first with deterministic lowercase name order" bash -c 'gq -q "default_with_folders_first" crates/app/src/ui/file_tree.rs && gq -q "to_lowercase" crates/app/src/ui/file_tree.rs && gq -q "a.name.cmp" crates/app/src/ui/file_tree.rs'
@@ -441,7 +807,7 @@ check "vault switching waits for durable saves" bash -c 'gq -q "struct PendingVa
 check "vault switching replaces current workspace root rather than opening a second vault window" grep_q 'window\.replace_root\(app, move \|window, cx\|' crates/app/src/ui/window.rs
 check "vault switching rechecks durable state after target preparation" bash -c 'gq -q "let can_replace" crates/app/src/ui/window.rs && gq -q "New edits arrived while opening the next vault" crates/app/src/ui/window.rs'
 check "folder rail button restores file-tree mode" bash -c 'gq -A55 "fn rail_open_vault_button" crates/app/src/ui/window.rs | grep -q "show_file_tree"'
-check "the top-left chrome is the vault selector and the folder button is gone" bash -c 'gq -q "fn top_vault_selector" crates/app/src/ui/window.rs && ! gq -q "top_open_vault_button" crates/app/src/ui/window.rs && ! gq -q "top-open-vault\"" crates/app/src/ui/window.rs && gq -A30 "fn top_vault_selector" crates/app/src/ui/window.rs | grep -q "vault-switcher-trigger" && gq -A30 "fn top_vault_selector" crates/app/src/ui/window.rs | grep -q "toggle_vault_switcher" && python3 - <<"PY55A"
+check "the top-left chrome is the vault selector alone and the folder button is gone" bash -c 'gq -q "fn top_vault_selector" crates/app/src/ui/window.rs && ! gq -q "top_open_vault_button" crates/app/src/ui/window.rs && ! gq -q "top-open-vault\"" crates/app/src/ui/window.rs && gq -A30 "fn top_vault_selector" crates/app/src/ui/window.rs | grep -q "vault-switcher-trigger" && gq -A30 "fn top_vault_selector" crates/app/src/ui/window.rs | grep -q "toggle_vault_switcher" && python3 - <<"PY57B"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
@@ -455,14 +821,71 @@ def body(name):
     chunk = source[start:start + 1 + end]
     return chunk[: chunk.rindex("}") + 1]
 topbar = body("render_topbar")
-# The selector takes the whole strip left of the sidebar toggle, which is what the folder button and
-# the drag area used to share. A selector that stopped at a fixed width would clip the vault name in
-# exactly the state where it is the only way to change vaults.
 selector = topbar.index("self.top_vault_selector(cx)")
-toggle = topbar.index("self.top_toggle_sidebar_button(cx)")
-assert selector < toggle, "the selector is the left neighbour of the toggle"
+# Iteration 57 moved the sidebar toggle out of the topbar and into the bottom bar, so the selector is
+# the whole left chrome now. The traffic-light pad stays a drag region in front of it.
+assert "self.top_toggle_sidebar_button" not in topbar, "the sidebar toggle left the topbar"
 assert topbar.index("WindowControlArea::Drag") < selector, "the traffic-light pad is not a hitbox for the selector"
-PY55A'
+# The breadcrumb is the flexible child of the bar and now leads it; the history stack follows it.
+assert "self.render_document_breadcrumbs(cx)" in topbar, topbar
+assert topbar.index("self.render_document_breadcrumbs(cx)") < topbar.index("self.history_button("), topbar
+# The history stack sits *to the right of* the page pair: the chevrons move the *document* (the
+# coarse gesture a reader reaches for while reading), the arrows move the *flow* (the fine gesture
+# for getting back to where you were), so the pair leads the cluster and history closes it.
+assert topbar.index("self.render_editor_page_controls(cx)") < topbar.index("self.history_button("), "the history stack is right of the page pair"
+assert topbar.index("self.history_button(") < topbar.index("self.render_git_navigation_controls(cx)"), topbar
+assert "self.render_reading_mode_control" not in topbar, "reading mode left the topbar"
+PY57B'
+check "the vault selector is text-wide, capped, git-labelled and has no disclosure triangle" bash -c 'python3 - <<"PY57C"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+sel = body("top_vault_selector")
+assert "TRIANGLE_RIGHT" not in sel, "the selector no longer carries a disclosure triangle"
+assert "max_w(rems(TOP_CHROME_COLLAPSED_WIDTH / 16.0))" in sel, sel
+assert ".flex_1()" not in sel, "the selector sizes to its text, not to the strip"
+assert "git available" in sel, sel
+assert "GitRepoState::Ready" in sel, sel
+PY57C'
+check "the bottom bar leads with the sidebar toggle and closes with the right-pane toggle" bash -c 'python3 - <<"PY57D"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+status = body("render_status")
+toggle = status.index("self.status_sidebar_toggle(cx)")
+rail = status.index(".child(rail)")
+pane = status.index("self.status_right_pane_toggle(cx)")
+assert toggle < rail < pane, "the bar reads toggle, rail, pane toggle"
+rail_body = body("render_activity_rail")
+assert "status_sidebar_toggle" not in rail_body, "the rail does not own the sidebar toggle"
+assert "status_right_pane_toggle" not in rail_body
+sidebar = body("status_sidebar_toggle")
+assert ".id(\"status-toggle-sidebar\")" in sidebar, sidebar
+assert "this.toggle_sidebar(cx)" in sidebar, sidebar
+assert "icons::PANEL_LEFT,\n                RAIL_ICON_SIZE,\n                if active { ACCENT } else { ICON_MUTED }," in sidebar, sidebar
+pane_body = body("status_right_pane_toggle")
+assert ".id(\"status-toggle-right-pane\")" in pane_body, pane_body
+assert "this.toggle_right_pane(cx)" in pane_body, pane_body
+assert "icons::PANEL_RIGHT,\n                RAIL_ICON_SIZE,\n                if active { ACCENT } else { ICON_MUTED }," in pane_body, pane_body
+PY57D'
 check "sidebar hidden state is enforced before rail/tree rendering" bash -c 'gq -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs && gq -q "when_some(sidebar" crates/app/src/ui/window.rs'
 check "sidebar visibility is vault-owned with an app fallback" bash -c 'gq -q "pub sidebar_visible: bool" crates/core/src/session.rs && gq -q "pub sidebar_visible: bool" crates/core/src/vault/metadata.rs && gq -q "presentation.sidebar_visible = self.app.sidebar_visible" crates/app/src/ui/window.rs && ! gq -q "normal_sidebar_visible" crates/app/src/ui/window.rs'
 check "sidebar resize handle uses horizontal resize cursor" bash -c 'gq -q "sidebar-resize-handle" crates/app/src/ui/window.rs && gq -q "CursorStyle::ResizeLeftRight" crates/app/src/ui/window.rs'
@@ -472,7 +895,7 @@ check "settings overlay occludes workspace hit testing" bash -c 'gq -A90 "fn ren
 check "settings interface page mutates real sidebar/status settings" bash -c 'gq -q "settings-sidebar-visible" crates/app/src/ui/window.rs && gq -q "settings-status-visible" crates/app/src/ui/window.rs'
 check "settings editor page mutates persisted font size" bash -c 'gq -q "settings-font-smaller" crates/app/src/ui/window.rs && gq -q "settings-font-larger" crates/app/src/ui/window.rs && gq -q "editor_font_size" crates/app/src/ui/window.rs'
 check "settings files page mutates real tree sort" grep_q 'settings-tree-sort' crates/app/src/ui/window.rs
-check "the status-bar setting gates the readouts and never the mode rail" bash -c 'python3 - <<"PY55B"
+check "the status-bar setting gates the readouts and never the rail or the panel toggles" bash -c 'python3 - <<"PY55B"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
@@ -497,6 +920,11 @@ assert "show_status_bar" not in status[gate:], "nothing inside the gate reads th
 # And the bar is not conditional at all: a renderer that returned an empty div when the setting was
 # off is exactly the shape that made the rail unreachable.
 assert "return div();" not in status, "the bar is never skipped"
+# Iteration 57 added the two panel toggles to this bar, and they sit outside the gate as well: the
+# sidebar toggle leads the rail and the pane toggle closes the bar, and each is the only way to reach
+# its panel, so a preference about readouts may not take either off the screen.
+assert "self.status_sidebar_toggle(cx)" in status[:gate], "the sidebar toggle is inside the setting gate"
+assert "self.status_right_pane_toggle(cx)" in status[gate:], "the pane toggle is inside the setting gate"
 PY55B'
 check "context menu explicitly occludes underlying hitboxes" bash -c 'gq -A35 "fn render_context_menu" crates/app/src/ui/window.rs | grep -q "occlude()"'
 check "context menu has visible hover and active states" bash -c 'gq -A25 "let item_base" crates/app/src/ui/window.rs | grep -q "hover" && gq -A25 "let item_base" crates/app/src/ui/window.rs | grep -q "active"'
@@ -578,7 +1006,7 @@ check "Git init callout uses blue outline instead of blue fill" bash -c 'gq -A55
 check "Git preview badge includes selected commit date" bash -c 'gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "PREVIEW ·" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "committed_at"'
 check "Git navigation resets stale preview and history generations" bash -c 'gq -A30 "fn reset_git_view_for_navigation" crates/app/src/ui/window.rs | grep -q "history_open = false" && gq -A30 "fn reset_git_view_for_navigation" crates/app/src/ui/window.rs | grep -q "preview_generation"'
 check "Git command regression preserves unrelated staged files" bash -c 'gq -q "commit_history_and_historical_read_are_strictly_file_scoped" crates/app/src/git/command.rs && gq -q "unrelated staged state must survive" crates/app/src/git/command.rs'
-check "global reading mode is persisted and exposed by a book SVG toggle" bash -c 'gq -q "pub reading_mode: bool" crates/core/src/session.rs && gq -q "icons::BOOK_OPEN" crates/app/src/ui/window.rs && gq -A16 "fn toggle_reading_mode" crates/app/src/ui/window.rs | grep -q "persist_app_settings"'
+check "global reading mode is persisted and exposed by the document context menu" bash -c 'gq -q "pub reading_mode: bool" crates/core/src/session.rs && gq -q "context-document-reading" crates/app/src/ui/window.rs && ! gq -q "reading-mode-control" crates/app/src/ui/window.rs && gq -A16 "fn toggle_reading_mode" crates/app/src/ui/window.rs | grep -q "persist_app_settings"'
 check "reading mode suppresses source-marker reveal and editing" bash -c 'gq -A70 "fn render_editor" crates/app/src/ui/window.rs | grep -q "reading_mode" && gq -A8 "fn editor_is_read_only" crates/app/src/ui/window.rs | grep -q "reading_mode"'
 check "minimap mode and width are persisted with safe bounds" bash -c 'gq -q "pub minimap_mode: MinimapMode" crates/core/src/session.rs && gq -q "MINIMAP_WIDTH_MIN: f32 = 40.0" crates/core/src/session.rs && gq -q "MINIMAP_WIDTH_MAX: f32 = 96.0" crates/core/src/session.rs && gq -q "clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX)" crates/core/src/session.rs'
 check "minimap source scanning is coalesced on a dedicated worker" bash -c 'gq -q "inkvault-minimap" crates/app/src/minimap/worker.rs && gq -q "while let Ok(newer) = rx.try_recv" crates/app/src/minimap/worker.rs'
@@ -948,7 +1376,7 @@ check "code-copy payload allocation is deferred until click" bash -c 'gq -q "fn 
 check "the full-pane plugin preview skips the fully occluded workspace and transform stores pre-split cached lines" bash -c 'gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window.rs && gq -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window.rs && gq -A2 "let transform_preview_open" crates/app/src/ui/window.rs | grep -q "let shell = if transform_preview_open {" && ! gq -q "plugin_command_picker_open" crates/app/src/ui/window.rs'
 check "minimap has foreground wheel ownership and platform input is scoped to editor text surface" bash -c 'gq -q "editor-minimap-interaction" crates/app/src/ui/window.rs && gq -A30 "editor-minimap-interaction" crates/app/src/ui/window.rs | grep -q "stop_propagation" && gq -q "editor-scroll-surface" crates/app/src/ui/window.rs && gq -A75 "if editor_accepts_platform_input" crates/app/src/ui/window.rs | grep -q "window.handle_input"'
 check "minimap code gray differs from editor background and paints fenced surfaces" bash -c 'gq -q "background: bgra(BG_EDITOR)" crates/app/src/ui/minimap.rs && gq -q "code_background: bgra(MINIMAP_CODE_BG)" crates/app/src/ui/minimap.rs && gq -q "code_surface_is_visually_distinct_from_minimap_background" crates/app/src/ui/minimap.rs && gq -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
-check "Editor focus control is visible beside reading mode in the top command bar and has command/menu fallbacks" bash -c 'gq -A120 "fn render_topbar" crates/app/src/ui/window.rs | grep -q "render_reading_mode_control" && gq -A120 "fn render_topbar" crates/app/src/ui/window.rs | grep -q "render_editor_focus_control" && gq -q "ToggleEditorFocus" crates/app/src/commands.rs && gq -q "cmd-shift-enter.*ToggleEditorFocus" crates/app/src/keymap.rs && gq -q "Focus Editor.*ToggleEditorFocus" crates/app/src/platform/app_menu.rs && gq -q "editor.toggle_focus" crates/app/src/spotlight/commands.rs'
+check "Editor focus control is visible in the top command bar and has command/menu fallbacks" bash -c 'gq -A130 "fn render_topbar" crates/app/src/ui/window.rs | grep -q "render_editor_focus_control" && ! gq -A130 "fn render_topbar" crates/app/src/ui/window.rs | grep -q "render_reading_mode_control" && gq -q "ToggleEditorFocus" crates/app/src/commands.rs && gq -q "cmd-shift-enter.*ToggleEditorFocus" crates/app/src/keymap.rs && gq -q "Focus Editor.*ToggleEditorFocus" crates/app/src/platform/app_menu.rs && gq -q "editor.toggle_focus" crates/app/src/spotlight/commands.rs'
 check "Editor focus icon asset is bundled and registered" bash -c 'test -s crates/app/assets/icons/focus-expand.svg && gq -q "focus-expand.svg" crates/app/src/assets.rs && gq -q "FOCUS_EXPAND" crates/app/src/ui/icons.rs'
 check "Iteration 18 performance note records Nexus child-view and shaping findings" bash -c 'gq -q "Entity<PaneView>" docs/architecture/inkvault-render-performance-iteration-18.md && gq -q "ShapedLine" docs/architecture/inkvault-render-performance-iteration-18.md && gq -q "occluded" docs/architecture/inkvault-render-performance-iteration-18.md'
 check "original build verification documentation remains in the result" test -f docs/build/verification.md
@@ -959,7 +1387,7 @@ check "Iteration 18 report is bundled" test -f docs/iteration_reports/inkvault-i
 check "Iteration 19 focus accessor is consumed without dead-code warning" bash -c 'gq -A6 "fn editor_focus_mode_active" crates/app/src/ui/window.rs | grep -q "is_active(WorkspaceBlockTarget::Editor)"'
 check "Iteration 19 minimap raster test has an explicit pixel array type" bash -c 'gq -q "let pixel = |x: usize, y: usize| -> \[u8; 4\]" crates/app/src/minimap/rasterizer.rs'
 check "focus shell keeps the top command bar while hiding tabs sidebar and hidden minimap work" bash -c 'gq -q "let topbar = self.render_topbar(window, cx)" crates/app/src/ui/window.rs && gq -q "!editor_focus_active && self.app.settings.show_tabs" crates/app/src/ui/window.rs && gq -q "!editor_focus_active && self.app.sidebar_visible" crates/app/src/ui/window.rs && gq -A18 "fn minimap_should_reserve" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active" && gq -A18 "fn maybe_dispatch_minimap" crates/app/src/ui/window.rs | grep -q "editor_focus_mode_active"'
-check "scroll-to-top action lives in the top command bar instead of a floating overlay" bash -c 'gq -q "fn render_scroll_to_top_control" crates/app/src/ui/window.rs && gq -q "controls.child(self.render_scroll_to_top_control(cx))" crates/app/src/ui/window.rs && ! gq -q "editor-scroll-to-top-floating" crates/app/src/ui/window.rs'
+check "the editor page controls live in the top command bar instead of a floating overlay" bash -c 'gq -q "fn render_editor_page_controls" crates/app/src/ui/window.rs && gq -q "self.render_editor_page_controls(cx)" crates/app/src/ui/window.rs && ! gq -q "editor-scroll-to-top-floating" crates/app/src/ui/window.rs'
 check "editor scrollbar position and drag use whole-document source authority" bash -c 'gq -q "fn scrollbar_progress_from_units" crates/app/src/ui/window.rs && gq -q "block_index_for_source_line" crates/app/src/ui/window.rs && gq -q "document_scrollbar_progress_uses_stable_whole_document_units" crates/app/src/ui/window.rs && ! gq -q "\.scroll_px_offset_for_scrollbar()" crates/app/src/ui/window.rs && ! gq -q "\.max_offset_for_scrollbar()" crates/app/src/ui/window.rs'
 check "reading mode applies CommonMark soft and hard line-break semantics" bash -c 'gq -q "build_reading_display_map" crates/core/src/display_map/builder.rs && gq -q "reading_hard_break_marker" crates/core/src/display_map/builder.rs && gq -q "reading_mode_collapses_commonmark_soft_line_breaks_to_spaces" crates/core/tests/display_map_golden.rs && gq -q "reading_mode_preserves_commonmark_hard_line_breaks_without_markers" crates/core/tests/display_map_golden.rs'
 check "focus control uses a borderless two-diagonal-arrow icon" bash -c 'gq -q "M10 14 5.5 18.5" crates/app/assets/icons/focus-expand.svg && gq -q "M14 10 18.5 5.5" crates/app/assets/icons/focus-expand.svg && ! gq -A30 "fn render_editor_focus_control" crates/app/src/ui/window.rs | grep -q "border_1"'
@@ -1334,7 +1762,7 @@ check "Iteration 30 Read Aloud restart keeps private audible state and empty-pla
 check "Iteration 30 Read Aloud keeps bounded concurrent synthesis and a following prefetch path" bash -c 'gq -q "MAX_SYNTHESIS_IN_FLIGHT: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "fn prefetch_read_aloud_following" crates/app/src/ui/window.rs && gq -q "prefetch_read_aloud_following(self.read_aloud.generation)" crates/app/src/ui/window.rs'
 check "Iteration 30 speech projection reuses Reading semantics and strips TTS formatting noise" bash -c 'gq -q "build_reading_display_map" crates/core/src/speech.rs && gq -q "list_content_start" crates/core/src/speech.rs && gq -q "normalized.ch = '''.'''" crates/core/src/speech.rs && gq -q "list_items_keep_structural_pauses_while_sharing_provider_chunks" crates/core/src/speech.rs'
 check "Iteration 30 activity rail persists separate system and Community Plugin orders" bash -c 'gq -q "pub activity_rail_system_order" crates/core/src/session.rs && gq -q "pub activity_rail_plugin_order" crates/core/src/session.rs && gq -q "enum ActivityRailSection" crates/app/src/ui/window.rs && gq -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window.rs && gq -q "reordered_activity_rail_preference" crates/app/src/ui/window.rs'
-check "Iteration 30 Community Plugin rail remains after a visible section separator" bash -c 'gq -q "const RAIL_SECTION_DIVIDER_ALPHA: f32 = 0.35;" crates/app/src/ui/window.rs && gq -A45 "fn render_activity_rail" crates/app/src/ui/window.rs | grep -q "BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA)" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window.rs | grep -q "rail_plugin_button" && python3 - <<"PY55C"
+check "Iteration 30 Community Plugin rail remains after a visible section separator" bash -c 'gq -q "const RAIL_SECTION_DIVIDER_ALPHA: f32 = 0.35;" crates/app/src/ui/window.rs && gq -A50 "fn render_activity_rail" crates/app/src/ui/window.rs | grep -q "rail_section_divider()" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window.rs | grep -q "rail_plugin_button" && python3 - <<"PY55C"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
@@ -1349,10 +1777,11 @@ def body(name):
     return chunk[: chunk.rindex("}") + 1]
 rail = body("render_activity_rail")
 # The rail reads left to right, so the section rule is a one-pixel *vertical* element between the
-# system modes and the plugin commands, and the plugins come after it.
-divider = rail.index("RAIL_SECTION_DIVIDER_WIDTH")
+# system modes and the plugin commands, and the plugins come after it. Iteration 57 moved the shape of
+# the rule into `rail_section_divider` so the bottom bar can draw the same one; the rail still emits it
+# in the same place, before the plugin entries.
+divider = rail.index("rail_section_divider()")
 assert divider < rail.index("rail_plugin_button"), "the plugin entries follow the rule"
-assert ".h(px(RAIL_SECTION_DIVIDER_HEIGHT))" in rail, "the rule is a vertical element, not a spacer"
 assert "if !inline_plugins.is_empty()" in rail, "a rule with nothing after it separates nothing"
 PY55C'
 check "Iteration 30 report is bundled" test -f docs/iteration_reports/inkvault-iteration-30-report.md
@@ -2307,7 +2736,7 @@ from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
 # Focus mode can end without the toggle (last tab closed, empty-workspace repair), so every clear
 # site has to route through the same helper or the remembered flag goes stale.
-toggle = s[s.index("fn toggle_editor_focus_mode"):s.index("fn render_scroll_to_top_control")]
+toggle = s[s.index("fn toggle_editor_focus_mode"):s.index("fn render_editor_page_controls")]
 assert "sync_editor_focus_mode_panels" in toggle
 tick = s[s.index("fn tick(&mut self"):s.index("fn drain_open_requests")]
 assert "sync_editor_focus_mode_panels(false)" in tick
@@ -2842,7 +3271,7 @@ check "Iteration 52 right pane is resizable, host-shaped and outline-first" bash
   gq -q "fn render_right_pane" crates/app/src/ui/window.rs &&
   gq -q "fn render_right_pane_body" crates/app/src/ui/window.rs &&
   gq -q "fn render_right_pane_switcher" crates/app/src/ui/window.rs &&
-  gq -q "fn render_right_pane_control" crates/app/src/ui/window.rs &&
+  gq -q "fn status_right_pane_toggle" crates/app/src/ui/window.rs &&
   gq -q "fn begin_right_pane_resize" crates/app/src/ui/window.rs &&
   gq -q "fn update_right_pane_resize" crates/app/src/ui/window.rs &&
   gq -q "fn end_right_pane_resize" crates/app/src/ui/window.rs &&
@@ -2888,11 +3317,12 @@ assert "right_pane::width_after_drag" in window
 switcher = body("right_pane_mode_button")
 assert "if active { ACCENT } else { ICON_MUTED }" in switcher, switcher
 
-# The toggle sits to the *left* of the editor-fullscreen control, so fullscreen stays the rightmost
-# thing in the strip as the pane opens and closes.
+# The pane toggle left the topbar for the bottom bar in iteration 57; the editor-fullscreen control
+# stays the rightmost thing in the topbar cluster, so fullscreen does not move as the pane opens.
 topbar = body("render_topbar")
-focus = topbar.index("self.render_editor_focus_control(cx)")
-assert topbar.index("self.render_right_pane_control(cx)") < focus
+assert "self.render_right_pane_control" not in topbar, "the pane toggle left the topbar"
+assert ".child(self.render_editor_focus_control(cx));" in topbar, "fullscreen closes the topbar cluster"
+assert "self.status_right_pane_toggle(cx)" in body("render_status"), "the pane toggle lives in the bottom bar"
 
 # The pane is a sibling of the editor column, after it, and focus mode hides it like the sidebar.
 shell = window[window.index("let sidebar ="):window.index("let quick_open =")]
@@ -4101,7 +4531,101 @@ check "every window is clamped to the display it opens on" bash -c '
   grep -q "fn fit_min_size_to_display" crates/app/src/bootstrap.rs &&
   grep -q "fn display_for_window" crates/app/src/bootstrap.rs &&
   grep -q "WindowBounds::Windowed(fit_to_display" crates/app/src/bootstrap.rs &&
-  grep -q "window_min_size: Some(fit_min_size_to_display\|let window_min_size = fit_min_size_to_display" crates/app/src/bootstrap.rs
+  { grep -q "window_min_size: Some(fit_min_size_to_display" crates/app/src/bootstrap.rs ||
+    grep -q "let window_min_size = fit_min_size_to_display" crates/app/src/bootstrap.rs; }
+'
+
+# --- Iteration 57: shell chrome ----------------------------------------------------------------
+#
+# The topbar lost its reading-mode control and its sidebar toggle, gained a page-up/page-down pair and
+# a text-sized vault selector; the bottom bar gained the sidebar toggle on its left and the right-pane
+# toggle on its right; the Auto minimap learned to yield to the right pane. These guards pin each of
+# those arrangements by extracting the renderer it lives in, not by grepping a bare name.
+check "the rail lights a mode icon only while the sidebar is on screen" bash -c 'python3 - <<"PY57E"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+for name, mode in (("rail_open_vault_button", "SidebarPanelMode::Tree"),
+                   ("rail_flat_files_button", "SidebarPanelMode::FlatFiles"),
+                   ("rail_git_changes_button", "SidebarPanelMode::GitChanges")):
+    flat = " ".join(body(name).split())
+    wanted = "let active = self.app.sidebar_visible && self.sidebar_panel_mode == " + mode + ";"
+    assert wanted in flat, name
+PY57E'
+check "the bottom bar reuses the rail section divider before the sidebar toggle" bash -c 'python3 - <<"PY57F"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+start = source.index("fn rail_section_divider(")
+helper = source[start:source.index("\n}", start)]
+assert "RAIL_SECTION_DIVIDER_WIDTH" in helper and "RAIL_SECTION_DIVIDER_HEIGHT" in helper, helper
+assert "RAIL_SECTION_DIVIDER_ALPHA" in helper, helper
+assert "rail_section_divider()" in body("render_status"), "the bar draws the divider before the rail"
+assert "rail_section_divider()" in body("render_activity_rail"), "the rail draws it before its plugin modes"
+flat = " ".join(source.split())
+assert flat.count("bg(BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA))") == 1, "the divider rule is spelled once"
+PY57F'
+check "the auto minimap yields to the right pane" bash -c 'python3 - <<"PY57G"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+reserve = body("minimap_should_reserve")
+assert "MinimapMode::Always =>" in reserve and "MinimapMode::Auto =>" in reserve, reserve
+auto = reserve.index("MinimapMode::Auto =>")
+assert reserve.index("MinimapMode::Always =>") < auto, "the arms are in their declared order"
+assert "self.right_pane_visible()" in reserve[auto:], "the pane check belongs to the Auto arm"
+assert "self.right_pane_visible()" not in reserve[:auto], "Always keeps the minimap regardless of the pane"
+PY57G'
+check "the top command bar is shorter with one control box and one glyph size" bash -c 'python3 - <<"PY57H"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+assert "const NORMAL_TOPBAR_HEIGHT: f32 = 40.0;" in source, "the bar is 40 px"
+assert "const TOPBAR_CONTROL_WIDTH: f32 = 32.0;" in source
+assert "const TOPBAR_CONTROL_HEIGHT: f32 = 28.0;" in source
+assert "const TOPBAR_ICON_SIZE: f32 = 15.0;" in source
+flat = " ".join(source.split())
+assert "EDITOR_TOOLBAR_CONTROL_SIZE" not in flat, "the old mixed control size is gone"
+PY57H'
+check "the reading-mode glyph is retired with the control that used it" bash -c '
+  ! grep -q "BOOK_OPEN" crates/app/src/ui/icons.rs &&
+  grep -q "icons/book-open.svg\" => Some(include_bytes" crates/app/src/assets.rs &&
+  test -s crates/app/assets/icons/book-open.svg
+'
+check "Iteration 57 decision record and report are bundled" bash -c '
+  test -f docs/adr/0056-iteration-57-shell-chrome-toggles-and-page-controls.md &&
+  test -f docs/adr/0057-iteration-57-second-pass-page-step-in-content-space-and-a-read-only-lock.md &&
+  test -f docs/adr/0058-iteration-57-third-pass-a-page-turn-travels-one-straight-pixel-line.md &&
+  grep -q "ADR-0056" docs/adr/README.md &&
+  grep -q "ADR-0057" docs/adr/README.md &&
+  grep -q "ADR-0058" docs/adr/README.md &&
+  test -f docs/iteration_reports/inkvault-iteration-57-report.md
 '
 
 audit_end_ms=$(date +%s)

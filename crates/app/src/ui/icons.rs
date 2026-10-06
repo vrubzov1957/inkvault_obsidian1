@@ -57,7 +57,6 @@ pub const TTS_NEXT: &str = "icons/tts-next.svg";
 pub const TTS_PREVIOUS_PARAGRAPH: &str = "icons/tts-previous-paragraph.svg";
 pub const TTS_NEXT_PARAGRAPH: &str = "icons/tts-next-paragraph.svg";
 pub const TTS_FOLLOW: &str = "icons/tts-follow.svg";
-pub const BOOK_OPEN: &str = "icons/book-open.svg";
 pub const TTS_SPEAKER: &str = "icons/tts-speaker.svg";
 pub const READ_ALOUD_MINIMIZE: &str = "icons/read-aloud-minimize.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
@@ -87,6 +86,11 @@ pub const FIND_REPLACE_DOWN: &str = "icons/find-replace-down.svg";
 /// `Svg` element paints nothing, which shows up in the UI as an empty control rather than as an
 /// error. `assets::tests::every_declared_icon_resolves_through_the_asset_source` iterates this
 /// array, so a new icon constant that was never registered fails the build instead of shipping.
+///
+/// The list is a subset of the bundled files, not a mirror of them: `book-open.svg` is still
+/// registered in `assets.rs` (the directory walk in `assets::tests` requires that) but no longer
+/// has a constant, because iteration 57 removed the toolbar reading-mode control that was its only
+/// user. A registered file with no constant is legal; the reverse is not.
 ///
 /// Test-only: nothing in the production UI needs to enumerate icons, and compiling it into the
 /// binary would make it dead code there.
@@ -128,7 +132,6 @@ pub const ALL: &[&str] = &[
     TTS_PREVIOUS_PARAGRAPH,
     TTS_NEXT_PARAGRAPH,
     TTS_FOLLOW,
-    BOOK_OPEN,
     TTS_SPEAKER,
     READ_ALOUD_MINIMIZE,
     FOCUS_EXPAND,

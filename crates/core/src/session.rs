@@ -313,6 +313,11 @@ pub struct AppSettings {
     pub show_status_bar: bool,
     /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
     pub reading_mode: bool,
+    /// Global read-only lock. It blocks every editor mutation while leaving the caret, the selection
+    /// and the rendered formatting exactly as they are — unlike `reading_mode`, which changes the
+    /// presentation rather than the permissions. It follows the workspace rather than individual
+    /// notes, so every note the reader navigates to is locked as well.
+    pub read_only_mode: bool,
     /// Use the host operating system spelling dictionaries for editor typo decoration. Supported
     /// platform adapters are macOS AppKit and the Windows Spell Checking API.
     pub spellcheck: bool,
@@ -372,6 +377,7 @@ impl Default for AppSettings {
             sidebar_visible: true,
             show_status_bar: true,
             reading_mode: false,
+            read_only_mode: false,
             spellcheck: cfg!(any(target_os = "macos", target_os = "windows")),
             minimap_mode: MinimapMode::Off,
             loose_search: true,
@@ -1086,6 +1092,26 @@ mod tests {
         assert_eq!(
             legacy.spellcheck,
             cfg!(any(target_os = "macos", target_os = "windows"))
+        );
+    }
+
+    /// The read-only lock is a persisted, workspace-wide permission, and it defaults *off* for a
+    /// settings file written before it existed — an upgrade must never lock a vault that the writer
+    /// was happily editing a moment earlier.
+    #[test]
+    fn read_only_mode_round_trips_and_defaults_off_for_legacy_settings() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.read_only_mode, "the lock starts off");
+        settings.read_only_mode = true;
+        let encoded = serde_json::to_string(&settings).expect("serialize settings");
+        let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize settings");
+        assert!(decoded.read_only_mode, "the lock survives a round trip");
+
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"schema":1}"#).expect("legacy settings parse");
+        assert!(
+            !legacy.read_only_mode,
+            "an older settings file is not locked"
         );
     }
 
