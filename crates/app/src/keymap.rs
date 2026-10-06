@@ -72,6 +72,21 @@ pub fn bind(cx: &mut App) {
         // Same physical key on common ANSI layouts where the key left of `1` emits a backtick.
         KeyBinding::new("cmd-`", ToggleCodeBlock, None),
         KeyBinding::new("ctrl-`", ToggleCodeBlock, None),
+        // The same physical key once more, for a layout that gives it no Command character at all.
+        //
+        // GPUI names a keystroke by the character macOS derives for the physical key under the
+        // *Command* layout, and the keymap matches on that name alone (`should_match` falls back to
+        // `key_char`, which macOS leaves empty whenever Command is down). On Russian - PC the key
+        // above Tab is `ё` -- keycode 10, where a US ISO keyboard has `§` -- and that layout defines
+        // no Command entry for it, so the keystroke arrives with an empty key. An empty key is the
+        // only name that can match it, and `"cmd-"` parses to exactly that. Naming the character
+        // instead (`cmd-ё`) cannot work: `ё` never reaches the keymap while Command is held, so a
+        // table of per-language spellings would be dead code that looks alive.
+        //
+        // Pinned by `the_code_block_chord_can_name_a_key_the_command_layout_has_no_character_for`.
+        // See ADR-0062 for the measurement and for the alternatives this rejects.
+        KeyBinding::new("cmd-", ToggleCodeBlock, None),
+        KeyBinding::new("ctrl-", ToggleCodeBlock, None),
         KeyBinding::new("cmd-alt-1", ToggleHeading1, None),
         KeyBinding::new("ctrl-alt-1", ToggleHeading1, None),
         KeyBinding::new("cmd-alt-2", ToggleHeading2, None),
@@ -95,4 +110,44 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("cmd-alt-backspace", StopReadAloud, None),
         KeyBinding::new("ctrl-alt-backspace", StopReadAloud, None),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::Keystroke;
+
+    /// The code block's chord has to reach a key that the Command layout gives no character for.
+    ///
+    /// GPUI names a keystroke by the character macOS derives for the physical key under the *Command*
+    /// layout, and the keymap matches on that name alone. On the Russian - PC layout the key above Tab
+    /// is `ё` (keycode 10, where a US ISO keyboard has `§`) and that layout defines no Command entry
+    /// for it, so the keystroke arrives as `Keystroke { key: "", modifiers: { platform } }`.
+    ///
+    /// So the binding is only live if `"cmd-"` parses to an empty key. This test is that check: if it
+    /// fails, the chord is unreachable on that layout and the binding in `bind` is a dead entry that
+    /// looks alive. It also checks that the two character-named spellings still name *their*
+    /// characters, so the three bindings are three keys rather than one repeated.
+    #[test]
+    fn the_code_block_chord_can_name_a_key_the_command_layout_has_no_character_for() {
+        let empty =
+            Keystroke::parse("cmd-").expect("`cmd-` must parse, or `KeyBinding::new` panics");
+        assert_eq!(
+            empty.key, "",
+            "the binding is on the empty key or it is on nothing"
+        );
+        assert_eq!(empty.key_char, None);
+        assert!(
+            empty.modifiers.platform,
+            "the empty key only means anything with Command"
+        );
+        assert!(
+            !empty.modifiers.control && !empty.modifiers.alt && !empty.modifiers.shift,
+            "an extra modifier would narrow the binding to a chord nobody presses"
+        );
+
+        let iso = Keystroke::parse("cmd-§").expect("`cmd-§` parses");
+        assert_eq!(iso.key, "§", "a two-byte key keeps its own name");
+        let ansi = Keystroke::parse("cmd-`").expect("`cmd-` parses");
+        assert_eq!(ansi.key, "`");
+    }
 }

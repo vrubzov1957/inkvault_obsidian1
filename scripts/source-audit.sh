@@ -4119,60 +4119,93 @@ assert "self.render_sidebar_filter(cx)" in sidebar
 assert "SidebarPanelMode::Tree | SidebarPanelMode::FlatFiles" in sidebar, (
     "the two file views, and no other sidebar surface"
 )
-field = body("render_sidebar_filter")
-assert ".id(\"sidebar-filter-input\")" in field
+# The field itself is shared: `render_filter_field` is the one builder and the sidebar row delegates
+# to it. The delegate is asserted separately, so the sidebar cannot lose its field without a failure
+# that names it.
+delegate = body("render_sidebar_filter")
+assert "self.render_filter_field(FilterTarget::Sidebar, SIDEBAR_FILTER_HEIGHT, cx)" in delegate, (
+    delegate
+)
+field = body("render_filter_field")
+assert ".id(target.input_id())" in field
 assert "ElementInputHandler::new(element_bounds, entity.clone())" in field, (
     "a platform input, not a label with a caret"
 )
-assert "begin_sidebar_filter_pointer(event, window, cx)" in field
-assert ".id(\"sidebar-filter-clear\")" in field and "clear_sidebar_filter(cx)" in field
+assert "this.begin_filter_pointer(target, event, window, cx)" in field
+assert ".id(target.clear_id())" in field and "this.clear_filter(target, cx)" in field
 assert "icons::CLOSE" in field, "a cross on the right is what resets it"
 # The input semantics every other field in the shell has: word selection, drag selection, caret
 # motion to a character and to an edge, the clipboard, select-all, and a key handler that defers
-# printable text to the platform instead of consuming it.
+# printable text to the platform instead of consuming it. One implementation, addressed to one of
+# the two fields by `FilterTarget`.
 for method in (
-    "fn focus_sidebar_filter",
-    "fn begin_sidebar_filter_pointer",
-    "fn sidebar_filter_word_utf16",
-    "fn update_sidebar_filter_drag",
-    "fn end_sidebar_filter_drag",
-    "fn move_sidebar_filter_caret",
-    "fn move_sidebar_filter_caret_to_edge",
-    "fn replace_sidebar_filter_text",
-    "fn delete_sidebar_filter_text",
-    "fn handle_sidebar_filter_key",
-    "fn copy_sidebar_filter_selection",
-    "fn cut_sidebar_filter_selection",
-    "fn paste_sidebar_filter_clipboard",
-    "fn select_all_sidebar_filter",
+    "fn filter_field",
+    "fn filter_field_mut",
+    "fn active_filter_target",
+    "fn focus_filter",
+    "fn release_filter_fields",
+    "fn begin_filter_pointer",
+    "fn update_filter_drag",
+    "fn end_filter_drag",
+    "fn move_filter_caret",
+    "fn move_filter_caret_to_edge",
+    "fn replace_filter_text",
+    "fn delete_filter_text",
+    "fn handle_filter_key",
+    "fn copy_filter_selection",
+    "fn cut_filter_selection",
+    "fn paste_filter_clipboard",
+    "fn select_all_filter",
 ):
     assert method in source, method
-assert "word_range_utf16(&self.sidebar_filter.query, caret_utf16)" in source, (
+assert "fn sidebar_filter_folded" in source, "the two sidebar views still share one fold"
+# The word segmenter is the one every other field uses, and it is called from the shared module
+# rather than from a window method.
+filter_module = Path("crates/app/src/ui/filter_field.rs").read_text(encoding="utf-8")
+assert "word_range_utf16(&self.query, caret_utf16)" in filter_module, (
     "the same segmenter every other field uses"
 )
-# Claiming the keyboard means clearing the others. That -- not the dispatch order -- is what keeps a
-# paste from landing in a second field.
-claim = body("focus_sidebar_filter")
-assert "self.sidebar_filter.focused = true;" in claim
+# Claiming the keyboard means clearing the others, and the two filter fields are claimed together:
+# the loop is what makes "exactly one filter is focused" true by construction rather than by
+# remembering to clear the other one. That -- not the dispatch order -- is what keeps a paste from
+# landing in a second field.
+claim = body("focus_filter")
+assert "for candidate in FilterTarget::ALL {" in claim, claim
+assert "self.filter_field_mut(candidate).focused = candidate == target;" in claim, claim
 assert "self.search.input_focused = false;" in claim
 assert "self.find.input_focused = false;" in claim
 assert "self.close_vault_switcher(cx);" in claim
-# ...and every other text surface clears this one when it takes the keyboard.
-assert "self.sidebar_filter.focused = false;" in body("begin_search_input_pointer")
-assert "self.sidebar_filter.focused = false;" in body("open_find_in_file")
-assert "self.sidebar_filter.focused = false;" in body("open_find_replace")
-assert "self.sidebar_filter.focused = false;" in body("focus_find_field")
-assert "this.sidebar_filter.focused = false;" in body("render_vault_switcher_search_field")
-# The editor stops claiming platform input while the filter has it, and the note gives it back on a
-# click without discarding the query -- the filter is a view of the tree, not a mode.
-assert "&& !self.sidebar_filter.focused" in body("editor_accepts_platform_input")
-assert "this.sidebar_filter.focused = false;" in source
-# Every dispatch point knows about the field: keys, clipboard, select-all, caret and drag. The count
-# is a floor rather than an equality so a new call site cannot silently skip the list.
-assert "self.sidebar_filter_accepts_platform_input()" in body("on_key_down")
-assert "self.sidebar_filter_accepts_platform_input()" in body("character_index_for_point")
-assert source.count("self.sidebar_filter_accepts_platform_input()") >= 15, source.count(
-    "self.sidebar_filter_accepts_platform_input()"
+release = body("release_filter_fields")
+assert "for target in FilterTarget::ALL {" in release, release
+assert "self.filter_field_mut(target).focused = false;" in release, release
+# ...and every other text surface releases both fields when it takes the keyboard.
+assert "self.release_filter_fields();" in body("begin_search_input_pointer")
+assert "self.release_filter_fields();" in body("open_find_in_file")
+assert "self.release_filter_fields();" in body("open_find_replace")
+assert "self.release_filter_fields();" in body("focus_find_field")
+assert "this.release_filter_fields();" in body("render_vault_switcher_search_field")
+# The editor stops claiming platform input while either filter has it, and the note gives it back on
+# a click without discarding the query -- a filter is a view of a list, not a mode.
+editor_input = body("editor_accepts_platform_input")
+assert "&& !self.sidebar_filter.focused" in editor_input
+assert "&& !self.outline_filter.focused" in editor_input
+# Every dispatch point resolves the focused field through one function: keys, clipboard, select-all,
+# caret and drag. Asserted method by method rather than as a bare count, so a method that forgets
+# the fields is named by the failure.
+for method in (
+    "text_for_range",
+    "selected_text_range",
+    "marked_text_range",
+    "unmark_text",
+    "replace_text_in_range",
+    "replace_and_mark_text_in_range",
+    "bounds_for_range",
+    "character_index_for_point",
+    "on_key_down",
+):
+    assert "self.active_filter_target()" in body(method), method
+assert "self.handle_filter_key(target, event)" in body("on_key_down"), (
+    "the key handler is addressed to the field that owns the keyboard"
 )
 # The filter narrows what the two views project. It is not a search: the tree keeps the ancestors of
 # a match so the match still has a path back to the root, the flat list drops the rows that do not
@@ -4203,31 +4236,35 @@ def body(name):
             end = min(end, found)
     chunk = source[start:start + 1 + end]
     return chunk[: chunk.rindex("}") + 1]
-field = body("render_sidebar_filter")
-assert ".h(rems(SIDEBAR_FILTER_HEIGHT / 16.0))" in field, "the row takes the filter height constant"
+field = body("render_filter_field")
+assert ".h(rems(row_height / 16.0))" in field, "the row takes the caller height"
 # The row is the tab bar height and draws no rule of its own. The tab strip and this filter are the
 # two rows that meet above the sidebar, and a filter row a few pixels shorter leaves a seam where the
 # sidebar top edge steps in under the strip; a rule under the row separated the field from the list
 # it filters rather than from the chrome above it.
-row = field[field.index(".id(\"sidebar-filter\")"):field.index(".id(\"sidebar-filter-input\")")]
+row = field[field.index(".id(target.row_id())"):field.index(".id(target.input_id())")]
 assert ".border_b_1()" not in row, "the filter row draws no rule of its own"
 assert ".border_color(BORDER)" not in row, "and carries no colour for one"
 # The field pads on the left only: its right edge belongs to the clear control, so the field reaches
 # the panel edge instead of stopping short for a control that is not there yet.
-fstart = field.index(".id(\"sidebar-filter-input\")")
-fend = field.index(".id(\"sidebar-filter-text\")")
+fstart = field.index(".id(target.input_id())")
+fend = field.index(".id(target.text_id())")
 assert ".pl_2()" in field[fstart:fend], "the field keeps only its left padding"
 assert ".px_2()" not in field[fstart:fend], "its right edge belongs to the clear control"
 # The control is painted inside the field and after the input handler, so it is what the pointer
 # meets; and it is claimed by the same condition that reserves its slot, so an empty field keeps the
 # whole width while the reserved slot is never left behind on its own.
 input_at = field.index("ElementInputHandler::new(element_bounds, entity.clone())")
-clear_at = field.index(".id(\"sidebar-filter-clear\")")
+clear_at = field.index(".id(target.clear_id())")
 assert input_at < clear_at, "the control is painted after the input handler"
 assert ".absolute()" in field[clear_at:clear_at + 260], "painted inside the field, not laid out beside it"
 assert ".when(!query.is_empty(), |field| {" in field, "the slot and the control share one condition"
 assert ".invisible()" not in field, "an unpainted control still claims layout space"
 assert "SIDEBAR_FILTER_CLEAR_RESERVE / 16.0" in field, "the text run gives up the control width"
+# The sidebar row names its own target and its own height, so the two surfaces cannot end up sharing
+# one field or one row height.
+sidebar_row = body("render_sidebar_filter")
+assert "FilterTarget::Sidebar" in sidebar_row and "SIDEBAR_FILTER_HEIGHT" in sidebar_row, sidebar_row
 PY55Q'
 check "Iteration 55 the plugin command chooser is bounded by the window and paints no scrim over the editor" bash -c 'python3 - <<"PY55R"
 from pathlib import Path
@@ -4606,7 +4643,7 @@ PY57G'
 check "the top command bar is shorter with one control box and one glyph size" bash -c 'python3 - <<"PY57H"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
-assert "const NORMAL_TOPBAR_HEIGHT: f32 = 40.0;" in source, "the bar is 40 px"
+assert "const NORMAL_TOPBAR_HEIGHT: f32 = 36.0;" in source, "the bar is 36 px"
 assert "const TOPBAR_CONTROL_WIDTH: f32 = 32.0;" in source
 assert "const TOPBAR_CONTROL_HEIGHT: f32 = 28.0;" in source
 assert "const TOPBAR_ICON_SIZE: f32 = 15.0;" in source
@@ -4626,6 +4663,366 @@ check "Iteration 57 decision record and report are bundled" bash -c '
   grep -q "ADR-0057" docs/adr/README.md &&
   grep -q "ADR-0058" docs/adr/README.md &&
   test -f docs/iteration_reports/inkvault-iteration-57-report.md
+'
+check "Iteration 58 the outline strip is a heading filter and not a label" bash -c 'python3 - <<"PY58A"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+pane = Path("crates/app/src/ui/right_pane.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+header = body("render_right_pane_header")
+assert ".render_filter_field(" in header, header
+assert "FilterTarget::Outline" in header, header
+assert "right_pane::RIGHT_PANE_HEADER_HEIGHT" in header, header
+# The label builder is retired: the strip is the pane heading filter now, and the mode glyph already
+# carries the meaning through its hover tooltip.
+assert "pub fn header" not in pane, "the pane header label builder is retired"
+assert "right_pane::header(" not in source, "nothing calls the retired header label"
+# No painted literal label either: the strip paints the field, not the word Outline.
+assert "\"Outline\"" not in header, "the strip paints a literal label"
+PY58A'
+check "Iteration 58 one filter builder serves both list surfaces with distinct ids and slots" bash -c 'python3 - <<"PY58B"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+module = Path("crates/app/src/ui/filter_field.rs").read_text(encoding="utf-8")
+mod_rs = Path("crates/app/src/ui/mod.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+sidebar = body("render_sidebar_filter")
+assert "self.render_filter_field(FilterTarget::Sidebar, SIDEBAR_FILTER_HEIGHT, cx)" in sidebar, sidebar
+field = body("render_filter_field")
+for call in (
+    ".id(target.row_id())",
+    ".id(target.input_id())",
+    ".id(target.text_id())",
+    ".id(target.clear_id())",
+):
+    assert call in field, call
+assert "this.begin_filter_pointer(target, event, window, cx)" in field
+assert "this.clear_filter(target, cx)" in field
+assert "icons::CLOSE" in field, "the field keeps its clear cross"
+# The two targets are one enum with a distinct cell slot each, so one shared cell cannot describe only
+# the last field painted, and the markup ids are per-target static strings rather than a format call.
+assert "pub enum FilterTarget {" in module
+assert "pub const ALL: [Self; 2] = [Self::Sidebar, Self::Outline];" in module
+assert "pub mod filter_field;" in mod_rs
+PY58B'
+check "Iteration 58 the heading filter narrows the outline and the active row is resolved in filtered space" bash -c 'python3 - <<"PY58C"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+outline = body("right_pane_outline")
+assert ".filter(|heading| self.outline_filter.matches(&heading.text))" in outline, (
+    "the outline list is filtered through the shared matcher"
+)
+# The caret heading is resolved by offset against the *filtered* rows: the highlight addresses a row,
+# and a heading the filter removed has no row to point at.
+assert ".position(|heading| heading.offset == active.offset)" in outline, outline
+filter_at = outline.index(".filter(|heading| self.outline_filter.matches(&heading.text))")
+position_at = outline.index(".position(|heading| heading.offset == active.offset)")
+assert filter_at < position_at, "the rows are filtered before the active row is resolved"
+PY58C'
+check "Iteration 58 the outline centre is a request consumed after the row splice" bash -c 'python3 - <<"PY58D"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+visible = body("set_right_pane_visible")
+show = visible.index("if visible {")
+hide = visible.index("} else {")
+call = visible.index("self.request_outline_center();")
+assert show < call < hide, "showing the pane centres the outline; hiding it does not"
+mode = body("set_right_pane_mode")
+assert mode.index("self.request_outline_center();") < mode.index(
+    "if self.app.settings.right_pane_mode == mode {"
+), "a second click on the mode icon still re-centres"
+render = body("render_outline_pane")
+splice = render.index("self.sync_outline_list_rows(headings);")
+consume = render.index("if self.pending_outline_center {")
+centre = render.index("self.centre_outline_row(active);")
+assert splice < consume < centre, "the rows are spliced, then the centre request is consumed"
+assert "if let Some(active) = active {" in render, "a filtered-out heading has no row to centre"
+row = body("centre_outline_row")
+assert "offset_in_item: px(0.0)" in row, "the anchor stays a real row, so the offset is never negative"
+assert "rows_visible / 2" in row, "half a viewport of rows above the target is the whole arithmetic"
+PY58D'
+check "Iteration 58 every markdown command asks one shared formatting predicate" bash -c 'python3 - <<"PY58E"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+predicate = body("markdown_formatting_document")
+assert "self.formatting_targets_editor()" in predicate, predicate
+assert ".is_markdown()" in predicate, "the predicate is what restricts formatting to markdown"
+for command in (
+    "apply_markdown_wrap",
+    "apply_markdown_separator",
+    "apply_markdown_heading",
+    "apply_markdown_code_block",
+):
+    assert "self.markdown_formatting_document()" in body(command), command
+PY58E'
+check "Iteration 58 the two list filters are one control in one module" bash -c 'python3 - <<"PY58F"
+from pathlib import Path
+module = Path("crates/app/src/ui/filter_field.rs").read_text(encoding="utf-8")
+mod_rs = Path("crates/app/src/ui/mod.rs").read_text(encoding="utf-8")
+assert "pub mod filter_field;" in mod_rs
+assert "pub enum FilterTarget {" in module
+assert "pub struct FilterField {" in module
+assert "pub const FILTER_TEXT_SIZE: f32 = 11.0;" in module, "one text size for both fields"
+assert "pub fn matches(&self, text: &str) -> bool {" in module, "one matcher for both surfaces"
+assert "pub fn folded(&self) -> String {" in module, "one fold for both surfaces"
+PY58F'
+check "Iteration 58 the code block copy control confirms in place" bash -c 'python3 - <<"PY58H"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+def toplevel(name):
+    start = source.index("fn " + name + "(")
+    return source[start : source.index("\n}\n", start) + 3]
+# The label is the confirmation: the one control reads COPY and then COPIED, rather than a second
+# widget appearing beside it.
+row = toplevel("render_editor_block")
+assert "code_copy_confirmed: bool," in row, "the row is told whether it is the confirmed block"
+assert (
+    "let copy_label = if code_copy_confirmed {\n"
+    "                \"COPIED\"\n"
+    "            } else {\n"
+    "                \"COPY\"\n"
+    "            };"
+) in row, row
+assert ".child(copy_label)" in row, "the control paints the label, not a literal"
+assert "min_w(rems(CODE_COPY_CONTROL_MIN_WIDTH / 16.0))" in row, (
+    "the wider label does not reflow the language chip beside it"
+)
+assert "this.confirm_code_copy(copy_document, index, cx);" in row, (
+    "the click tells the window which block was copied"
+)
+confirm = body("confirm_code_copy")
+assert "self.code_copied = Some(CodeCopyConfirmation {" in confirm, confirm
+assert "Timer::after(CODE_COPY_CONFIRMATION_TTL).await;" in confirm, "the label reverts on a timer"
+assert "confirmation.token == token" in confirm, "an older timer cannot clear a newer confirmation"
+assert "const CODE_COPY_CONFIRMATION_TTL: Duration = Duration::from_millis(3000);" in source
+PY58H'
+check "Iteration 58 the breadcrumb shows the speaker while the voice is on this note" bash -c 'python3 - <<"PY58I"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+trail = body("render_document_breadcrumbs")
+lock_at = trail.index("icons::icon(icons::LOCK, 12.0, ICON_MUTED)")
+speaker_at = trail.index("icons::icon(icons::TTS_SPEAKER, 12.0, ICON_MUTED)")
+assert lock_at < speaker_at, "the speaker is further right than the read-only lock"
+assert "icons::icon(icons::TTS_SPEAKER, 12.0, ACCENT)" not in trail, (
+    "the speaker wears the chrome grey the lock wears, like every other icon on the bar; the accent "
+    "is reserved for the control the reader is acting on"
+)
+assert "if self.read_aloud_targets_active_document() {" in trail, trail
+predicate = body("read_aloud_targets_active_document")
+assert "self.vault.active_document == Some(plan.document_id)" in predicate, (
+    "the icon is about this note, not about Read Aloud in general"
+)
+assert "PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error" in predicate, (
+    "a paused session still counts; a stopped or failed one does not"
+)
+PY58I'
+check "Iteration 58 the bottom bar shows the player speaker while sound is playing" bash -c 'python3 - <<"PY58J"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+status = body("render_status")
+speaker_at = status.index(".when_some(read_aloud_button, |bar, button| bar.child(button))")
+readouts_at = status.index(".when(readouts, |bar| {")
+assert speaker_at < readouts_at, (
+    "the speaker leads the strip and is outside the readouts gate, so it sits left of the save readout"
+)
+assert "let read_aloud_button = self\n            .read_aloud_is_audible()\n            .then(|| self.status_read_aloud_button(cx));" in status, status
+audible = body("read_aloud_is_audible")
+assert (
+    "self.read_aloud.is_audible() && self.read_aloud.status == PlaybackStatus::Playing" in audible
+), (
+    "the player is the authority on whether sound is playing, and a pause must not claim sound: the "
+    "player flag alone records that the chunk has started, which a pause preserves so a resume can "
+    "return straight to Playing, so it stays true through a pause"
+)
+button = body("status_read_aloud_button")
+assert ".id(\"status-read-aloud\")" in button, button
+assert "this.follow_read_aloud_position(window, cx);" in button, button
+assert "icons::icon(icons::TTS_SPEAKER, 12.0, ICON_MUTED)" in button, button
+assert "icons::icon(icons::TTS_SPEAKER, 12.0, ACCENT)" not in button, (
+    "the status speaker wears the chrome grey too, so the two indicators read as one family"
+)
+follow = body("follow_read_aloud_position")
+assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" in follow, (
+    "a note being read in another tab is opened before the position is shown"
+)
+assert "self.ensure_current_read_aloud_visible();" in follow, follow
+assert "document.editor.set_cursor(placed, false).is_ok()" in follow, (
+    "the click places the caret at the spoken chunk even when follow is off"
+)
+PY58J'
+check "Iteration 58 the filtered rows mark the text that matched" bash -c 'python3 - <<"PY58K"
+from pathlib import Path
+field = Path("crates/app/src/ui/filter_field.rs").read_text(encoding="utf-8")
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+# One rule asked two ways: the yes/no answer is written in terms of the place, so a row the filter
+# kept is a row the highlighter can mark, and the two cannot drift.
+assert "pub fn match_range(&self, text: &str) -> Option<Range<usize>> {" in field, (
+    "the field must expose the matched span, not just whether it matched"
+)
+assert "folded_match(&self.folded(), text)" in field, "the range asks the shared rule"
+assert "needle.is_empty() || folded_match(&needle, text).is_some()" in field, (
+    "matches must be written in terms of the same rule the highlighter asks"
+)
+rule = field[field.index("fn folded_match("):]
+rule = rule[: rule.index("\n}\n") + 3]
+assert "haystack[start..end].eq_ignore_ascii_case(needle)" in rule, (
+    "the ASCII path compares bytes, so the per-row per-frame call allocates nothing"
+)
+assert "for (start, _) in text.char_indices() {" in rule, (
+    "matches may only begin at a character boundary, or the range is not a valid slice"
+)
+assert "folded.extend(ch.to_lowercase());" in rule, (
+    "the non-ASCII path folds as it goes, so the range is measured in the original string and not in "
+    "a lowercased copy whose byte lengths can differ"
+)
+def toplevel(name):
+    start = window.index("fn " + name + "(")
+    return window[start : window.index("\n}\n", start) + 3]
+highlight = toplevel("filter_match_highlights")
+assert ".match_range(text)" in highlight, (
+    "the mark asks the filter for the matched span rather than re-searching the text"
+)
+assert "background_color: Some(Hsla::from(SEARCH_MATCH_BG))" in highlight, (
+    "the filter mark is the mark the search palette already puts on its matched terms"
+)
+for name in ("render_tree", "render_flat_files", "render_outline_pane"):
+    start = window.index("fn " + name + "(")
+    body = window[start : window.index("\n    fn ", start)]
+    assert "filter_match_highlights(" in body, name + " must mark the text that matched"
+# Each surface marks with the field it filtered with, so the mark cannot point at text the filter
+# never looked at.
+assert "let tree_filter = self.sidebar_filter.clone();" in window, (
+    "the tree marks with the field that produced its rows"
+)
+assert "let flat_filter = self.sidebar_filter.clone();" in window
+assert "let outline_filter = self.outline_filter.clone();" in window
+assert "filter_match_highlights(&tree_filter, &display_name)" in window
+assert "filter_match_highlights(&flat_filter, &display_name)" in window
+# The outline marks the label it *painted*: the ellipsis can cut the match off, and a range past the
+# visible text would mark nothing at best.
+assert "let label_highlights = filter_match_highlights(&outline_filter, &label);" in window
+assert "StyledText::new(display_name).with_highlights(highlights)" in window
+assert "StyledText::new(label).with_highlights(label_highlights)" in window
+PY58K'
+check "Iteration 58 the code block chord can name a key the command layout has no character for" bash -c 'python3 - <<"PY58L"
+from pathlib import Path
+source = Path("crates/app/src/keymap.rs").read_text(encoding="utf-8")
+
+# One physical key, three spellings, each with its control twin. The third is the one that carries
+# the rule: a layout may give the key no Command character at all, and then the keystroke arrives
+# with an empty key. Removing any of the six makes the chord unreachable on a layout that needs it.
+for chord in ("cmd-§", "ctrl-§", "cmd-`", "ctrl-`", "cmd-", "ctrl-"):
+    binding = "KeyBinding::new(\"%s\", ToggleCodeBlock, None)" % chord
+    assert binding in source, binding
+
+# An empty key reads as a typo unless the rule is written down where it is used, and the spelling
+# that looks like the fix but cannot work has to be named, or it will be added again.
+assert "An empty key is the" in source
+assert "only name that can match it" in source
+assert "cmd-ё" in source, "the comment must name the spelling that cannot work"
+
+# And the rule is only as good as the test that asks the parser the same question.
+import re
+test = "the_code_block_chord_can_name_a_key_the_command_layout_has_no_character_for"
+assert "fn " + test + "(" in source, test
+assert "Keystroke::parse(\"cmd-\")" in source, "the test must ask the parser about the empty key"
+# The whole call and its whole message. The check is made against the source with every run of
+# whitespace collapsed, because the call is wider than the rustfmt call limit and rustfmt -- not this
+# guard -- decides where it wraps. A prefix of the call would still match a call that asserts
+# something else, which is the mutation the probe injects.
+flat = re.sub(r"\s+", " ", source)
+assert "assert_eq!( empty.key, \"\", \"the binding is on the empty key or it is on nothing\" );" in flat, \
+    "the test must assert the empty key"
+PY58L'
+check "Iteration 58 decision record and report are bundled" bash -c '
+  test -f docs/adr/0059-iteration-58-a-heading-filter-in-the-outline-strip.md &&
+  grep -q "ADR-0059" docs/adr/README.md &&
+  test -f docs/adr/0060-iteration-58-second-pass-the-copy-control-confirms-in-place-and-two-speaker-indicators.md &&
+  grep -q "ADR-0060" docs/adr/README.md &&
+  test -f docs/adr/0061-iteration-58-third-pass-chrome-grey-speakers-a-silent-pause-and-the-filter-mark.md &&
+  grep -q "ADR-0061" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0061-iteration-58-third-pass-chrome-grey-speakers-a-silent-pause-and-the-filter-mark.md &&
+  test -f docs/adr/0062-iteration-58-fourth-pass-the-code-block-chord-names-a-key-with-no-command-character.md &&
+  grep -q "ADR-0062" docs/adr/README.md &&
+  test -f docs/iteration_reports/inkvault-iteration-58-report.md
 '
 
 audit_end_ms=$(date +%s)

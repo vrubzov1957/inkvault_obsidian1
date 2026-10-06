@@ -60,6 +60,7 @@ use crate::{
             move_manual_path_before, ordered_flat_file_paths, ordered_paths,
             visible_rows_with_manual_order,
         },
+        filter_field::{FilterField, FilterTarget},
         icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
         right_pane::{self, RightPaneContent},
@@ -177,19 +178,19 @@ const SIDEBAR_RESIZE_GRAB_WIDTH: f32 = 11.0;
 const SIDEBAR_RESIZE_GRAB_OUTSIDE: f32 = 4.0;
 const SIDEBAR_RESIZE_GRAB_GROUP: &str = "sidebar-resize-grab";
 
-/// The sidebar name filter's row height, field height and glyph size.
+/// The sidebar name filter's row height and field height.
 ///
-/// The triple is fixed here because the field is measured twice over — once by the row that paints
+/// The pair is fixed here because the field is measured twice over — once by the row that paints
 /// the text, once by the point-to-offset arithmetic that walks the same string at the same size —
-/// and two literals that drift apart put the caret in the wrong gap. `SIDEBAR_FILTER_TEXT_SIZE`
-/// belongs to both of them.
+/// and two literals that drift apart put the caret in the wrong gap. The *size* is not here: it is
+/// `FilterTarget::text_size`, because the right pane's heading filter shares the field and the
+/// painter and the hit test have to read one number for both surfaces.
 ///
 /// The row is the tab bar's height and not a height of its own. The tab strip and this filter are
 /// the two rows that meet above the sidebar, and a filter row even a few pixels shorter leaves a
 /// seam: the sidebar's top edge steps in under the tab strip instead of continuing it.
 const SIDEBAR_FILTER_HEIGHT: f32 = TABBAR_HEIGHT;
 const SIDEBAR_FILTER_INPUT_HEIGHT: f32 = 26.0;
-const SIDEBAR_FILTER_TEXT_SIZE: f32 = 11.0;
 /// The clear control's box, and the room the field keeps for it.
 ///
 /// The control is painted *inside* the field rather than laid out beside it, so the field can span
@@ -228,10 +229,12 @@ const TOPBAR_ICON_SIZE: f32 = 15.0;
 const EDITOR_TOOLBAR_CONTROL_GAP: f32 = 4.0;
 /// The top command bar's height, and therefore the y a popup anchored under it starts at.
 ///
-/// Shorter than it was (48): the bar carries the vault selector, the breadcrumb and the editor controls,
-/// and the 40 px row is enough for a 28 px control without the bar reading as the heaviest band in the
-/// window. The git-history popup and the document context menu both anchor off this value.
-const NORMAL_TOPBAR_HEIGHT: f32 = 40.0;
+/// Shorter than it was (48, then 40): the bar carries the vault selector, the breadcrumb and the
+/// editor controls, and a 28 px control in a 36 px row still reads as a control in a bar rather than
+/// as a control in a box. The bar is the one band every frame paints, so its height is also the one
+/// number the workspace gives up to chrome above the note. The git-history popup, the vault-switcher
+/// popup and the document context menu all anchor off this value, so they move with it.
+const NORMAL_TOPBAR_HEIGHT: f32 = 36.0;
 /// Width of one Windows caption button.
 ///
 /// Windows draws caption buttons 46px wide at 100% scaling. Borrowing the width is what makes the
@@ -1293,6 +1296,40 @@ fn shaped_single_line_width(
             .shape_line(text.to_owned().into(), px(font_size_px), &runs, None)
             .width,
     )
+}
+
+/// The match highlight for a filtered row's label.
+///
+/// One function for the three filtered list surfaces — the sidebar's tree, the sidebar's flat view
+/// and the right pane's outline — so they cannot disagree about what a match looks like. It is the
+/// same look the search palette gives its matched terms (`spotlight_title_text`), because both answer
+/// the same question: *this* is the text that put the row on screen.
+///
+/// `text` must be the string the row actually paints, not the name the filter matched against. The
+/// two are not always the same — a Markdown file's label is its stem while the filter reads the whole
+/// file name — and a range computed against one string is meaningless in the other.
+///
+/// Empty when the query is empty or does not occur in `text`: an empty filter matches everything, and
+/// a row kept for a *different* reason (a folder kept because a file below it matched) has no
+/// substring of its own to mark.
+#[must_use]
+fn filter_match_highlights(
+    filter: &FilterField,
+    text: &str,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    filter
+        .match_range(text)
+        .map(|range| {
+            vec![(
+                range,
+                HighlightStyle {
+                    color: Some(Hsla::from(TEXT)),
+                    background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
+                    ..Default::default()
+                },
+            )]
+        })
+        .unwrap_or_default()
 }
 
 /// UTF-8-safe trailing ellipsis for the GPUI 0.2.2 text-overflow workaround above. The caller
@@ -4817,36 +4854,14 @@ struct ActivityRailDragState {
     dragging: bool,
 }
 
-/// The sidebar's name filter: the query, its selection, and whether the field owns the keyboard.
+/// The sidebar's name filter and the right pane's heading filter.
 ///
-/// One struct rather than five more fields on the window. The facts are only ever meaningful
-/// together — a selection is meaningless without the query it indexes into — and keeping them
-/// together is what lets `Default` mean "empty filter, no focus", which is the state the window
-/// starts in and the state `Cmd+A`/paste/copy all have to agree about.
-///
-/// Offsets are UTF-16, like every other text field in the shell, because that is the unit the
-/// platform input handler speaks; `utf8_offset_for_utf16_in_str` is the one conversion into byte
-/// offsets and it is applied at the same boundary every time.
-#[derive(Clone, Debug)]
-struct SidebarFilterState {
-    query: String,
-    focused: bool,
-    selection_utf16: Range<usize>,
-    selection_reversed: bool,
-    marked_range_utf16: Option<Range<usize>>,
-}
-
-impl Default for SidebarFilterState {
-    fn default() -> Self {
-        Self {
-            query: String::new(),
-            focused: false,
-            selection_utf16: 0..0,
-            selection_reversed: false,
-            marked_range_utf16: None,
-        }
-    }
-}
+/// One struct rather than five more fields on the window, and one struct for *both* fields rather
+/// than one each: the facts are only ever meaningful together — a selection is meaningless without
+/// the query it indexes into — and the two surfaces are the same control, so they are the same code
+/// (`ui::filter_field`). Offsets are UTF-16, like every other text field in the shell, because that
+/// is the unit the platform input handler speaks.
+type SidebarFilterState = FilterField;
 
 #[derive(Clone, Debug)]
 enum FileOperationKind {
@@ -5940,6 +5955,29 @@ enum EditorPageTurn {
     Landed,
 }
 
+/// A code block whose copy control is showing its confirmation.
+///
+/// The label reverts on a timer rather than on the next click, so the expiry has to be able to tell
+/// *which* confirmation it is retiring: copying a second block while the first is still confirmed
+/// must not be undone early by the first confirmation's timer. The token is that identity, and the
+/// document is part of it because the same block index exists in every document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeCopyConfirmation {
+    document_id: DocumentId,
+    block_index: usize,
+    token: u64,
+}
+
+/// How long a code block's copy control reads `COPIED` before it goes back to `COPY`.
+const CODE_COPY_CONFIRMATION_TTL: Duration = Duration::from_millis(3000);
+
+/// The copy control's width, sized for the longer of its two labels.
+///
+/// The control is laid out beside the language chip, so a label that grew the box would shift the
+/// chip left for the three seconds the confirmation is up. Reserving the wider label's width costs
+/// the difference between `COPY` and `COPIED` once and keeps the header still.
+const CODE_COPY_CONTROL_MIN_WIDTH: f32 = 46.0;
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -6137,13 +6175,37 @@ pub struct WorkspaceWindow {
     search_mouse_selection_anchor_utf16: Option<usize>,
     /// The sidebar's name filter. See [`SidebarFilterState`].
     sidebar_filter: SidebarFilterState,
-    /// Where the filter's text was painted, for point-to-offset mapping.
+    /// The right pane's heading filter, painted in place of the pane's header strip.
+    ///
+    /// A separate field rather than a second reader of the sidebar's: the two filter *different*
+    /// lists, and one query narrowing both would make the outline and the file tree agree about a
+    /// string neither of them owns.
+    outline_filter: SidebarFilterState,
+    /// Where each filter's text was painted, for point-to-offset mapping, indexed by
+    /// [`FilterTarget`].
     ///
     /// A `RefCell` for the same reason the search field's is one: the bounds are only known inside
-    /// the paint callback, and the value has to be readable from the next pointer event.
-    sidebar_filter_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    /// The UTF-16 offset the filter's drag-selection is anchored at, while the button is held.
-    sidebar_filter_mouse_selection_anchor_utf16: Option<usize>,
+    /// the paint callback, and the value has to be readable from the next pointer event. One cell
+    /// per target, because only the field that was painted can answer for a point — a shared cell
+    /// would describe whichever one painted last.
+    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 2]>>,
+    /// The UTF-16 offset a filter's drag-selection is anchored at, while the button is held,
+    /// indexed by [`FilterTarget`].
+    filter_mouse_selection_anchor_utf16: [Option<usize>; 2],
+    /// Set when the outline should centre itself on the heading the caret is in, consumed by
+    /// `render_outline_pane` on the next frame that has the rows.
+    ///
+    /// A request rather than a scroll performed at the click: the list's item count is spliced
+    /// during render, so a `scroll_to` issued before that clamps against the previous count.
+    pending_outline_center: bool,
+    /// The code block whose copy control is showing `COPIED`, if any.
+    ///
+    /// One slot rather than a set: copying a second block replaces the first, which is what a reader
+    /// who copies twice expects to see. It is keyed on the document as well as the index, so a block
+    /// with the same index in another note does not inherit the confirmation.
+    code_copied: Option<CodeCopyConfirmation>,
+    /// Monotone source of [`CodeCopyConfirmation::token`].
+    code_copy_token: u64,
     /// Hit-test geometry for the find bar's two one-line fields, indexed by `find_field_slot`.
     ///
     /// Both fields are painted in the same frame, so one shared cell would only ever describe the
@@ -6526,8 +6588,12 @@ impl WorkspaceWindow {
             search_input_bounds: Rc::new(RefCell::new(None)),
             search_mouse_selection_anchor_utf16: None,
             sidebar_filter: SidebarFilterState::default(),
-            sidebar_filter_bounds: Rc::new(RefCell::new(None)),
-            sidebar_filter_mouse_selection_anchor_utf16: None,
+            outline_filter: SidebarFilterState::default(),
+            filter_bounds: Rc::new(RefCell::new([None, None])),
+            filter_mouse_selection_anchor_utf16: [None, None],
+            pending_outline_center: false,
+            code_copied: None,
+            code_copy_token: 0,
             find_input_bounds: Rc::new(RefCell::new([None, None])),
             find_mouse_selection_anchor: None,
             git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
@@ -6946,6 +7012,41 @@ impl WorkspaceWindow {
             message: message.into(),
             expires_at: Instant::now() + Duration::from_millis(2200),
         });
+    }
+
+    /// Put `COPIED` on the code block that was just copied, and take it off again on its own.
+    ///
+    /// The label is a confirmation of *this* copy, so it is addressed by document and block index
+    /// rather than by "a copy happened": two notes both have a block 3. The token makes the expiry
+    /// task retire its own confirmation only — a second copy started before the first has expired
+    /// replaces the slot and bumps the token, so the older timer finds a token it does not own and
+    /// leaves the newer label alone.
+    fn confirm_code_copy(
+        &mut self,
+        document_id: DocumentId,
+        block_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let token = self.code_copy_token.wrapping_add(1).max(1);
+        self.code_copy_token = token;
+        self.code_copied = Some(CodeCopyConfirmation {
+            document_id,
+            block_index,
+            token,
+        });
+        cx.spawn(async move |this, cx| {
+            Timer::after(CODE_COPY_CONFIRMATION_TTL).await;
+            let _ = this.update(cx, move |workspace, cx| {
+                if workspace
+                    .code_copied
+                    .is_some_and(|confirmation| confirmation.token == token)
+                {
+                    workspace.code_copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Put a message on the find bar's own event line for [`FIND_EVENT_TTL`].
@@ -7784,6 +7885,81 @@ impl WorkspaceWindow {
         if accepted {
             self.read_aloud_follow_caret = Some(placed);
         }
+    }
+
+    /// Whether Read Aloud is engaged on the note on screen.
+    ///
+    /// Engaged means a plan exists and the session has not ended: `Preparing`, `Playing` and
+    /// `Paused` all count, because a pause is a session the reader has not stopped. `Idle`,
+    /// `Finished` and `Error` do not, because there is no queue left to report. The plan carries the
+    /// document it was built for, so the answer is a statement about *this* note rather than about
+    /// Read Aloud in general.
+    fn read_aloud_targets_active_document(&self) -> bool {
+        self.read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|plan| self.vault.active_document == Some(plan.document_id))
+            && !matches!(
+                self.read_aloud.status,
+                PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
+            )
+    }
+
+    /// Whether the voice is coming out of the speakers right now.
+    ///
+    /// The player's own "a chunk is playing" answer, **and** a status that says the chunk is running.
+    /// The player's flag on its own is not enough: it records that the current chunk has *started*,
+    /// and a pause deliberately preserves that so a resume can return straight to `Playing` instead
+    /// of re-preparing — so the flag stays true through a pause, while the pause has silenced the
+    /// audio. A pause produces no sound, so the status has to agree before this is true. `Preparing`
+    /// is silent for the same reason, and a finished session is silent because the flag is cleared.
+    ///
+    /// It is deliberately stricter than [`Self::read_aloud_targets_active_document`], because the two
+    /// indicators answer different questions — "is this note being read" against "is sound playing".
+    fn read_aloud_is_audible(&self) -> bool {
+        self.read_aloud.is_audible() && self.read_aloud.status == PlaybackStatus::Playing
+    }
+
+    /// The file a document belongs to, for navigation back to the spoken note.
+    fn file_id_for_document(&self, document_id: DocumentId) -> Option<FileId> {
+        self.vault
+            .documents
+            .get(&document_id)
+            .map(|document| document.file_id)
+    }
+
+    /// Go to the position the voice is reading, opening the spoken note if it is not on screen.
+    ///
+    /// The click is a navigation request, so the caret is placed at the start of the chunk being
+    /// spoken even when follow is off: follow is a *mode* that keeps the caret there chunk after
+    /// chunk, and a reader who asks to be taken to the voice once has asked for a move, not for the
+    /// mode.
+    fn follow_read_aloud_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document_id) = self.read_aloud.plan.as_ref().map(|plan| plan.document_id) else {
+            return;
+        };
+        if self.vault.active_document != Some(document_id) {
+            let Some(file_id) = self.file_id_for_document(document_id) else {
+                return;
+            };
+            self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+        }
+        // Scrolls to the spoken line, and moves the caret itself only when follow is on.
+        self.ensure_current_read_aloud_visible();
+        if let Some(placed) = self
+            .read_aloud
+            .current()
+            .map(|segment| segment.source.start)
+        {
+            let _ = self
+                .vault
+                .documents
+                .get_mut(&document_id)
+                .is_some_and(|document| document.editor.set_cursor(placed, false).is_ok());
+            self.reset_caret_blink();
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
     }
 
     fn queue_read_aloud_window(&mut self, generation: u64) {
@@ -10746,11 +10922,11 @@ impl WorkspaceWindow {
             }
             return;
         }
-        if self.sidebar_filter_accepts_platform_input() {
+        if let Some(target) = self.active_filter_target() {
             // `false` is the key handler saying "this key is platform input" -- printable text and
             // IME reach the field through `EntityInputHandler` instead, exactly like the other
             // fields. The `return` is what keeps the editor from also seeing the keystroke.
-            if self.handle_sidebar_filter_key(event) {
+            if self.handle_filter_key(target, event) {
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -11000,6 +11176,7 @@ impl WorkspaceWindow {
             && self.font_picker.is_none()
             && !(self.find.open && self.find.input_focused)
             && !self.sidebar_filter.focused
+            && !self.outline_filter.focused
             && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
     }
@@ -12478,7 +12655,7 @@ impl WorkspaceWindow {
         // The two text surfaces are mutually exclusive: whichever one the user reaches for takes
         // the keyboard, so a paste cannot land in a field that is no longer the visible target.
         self.find.input_focused = false;
-        self.sidebar_filter.focused = false;
+        self.release_filter_fields();
         let caret = self.search_input_utf16_for_point(event.position, window);
         // Only a plain press starts a drag selection; the word and select-all gestures are complete
         // on mouse-down, exactly like the find bar and the rename field.
@@ -12546,70 +12723,87 @@ impl WorkspaceWindow {
         self.search_mouse_selection_anchor_utf16 = None;
     }
 
-    // ---- The sidebar name filter -------------------------------------------------------------
+    // ---- The list filters ---------------------------------------------------------------------
     //
-    // A real text field, not a label with a caret: it has a selection, a caret, word selection,
-    // clipboard support and IME, and it shares every one of those with the sidebar search and the
-    // find bar instead of growing a second notion of any of them. What it does *not* share is a
-    // search. It filters the names already on screen and never reaches the index, the disk or a
-    // file's contents.
+    // Two surfaces filter a list by typing: the left sidebar's name filter and the right pane's
+    // heading filter. Each is a real text field, not a label with a caret: it has a selection, a
+    // caret, word selection, drag selection, clipboard support and IME, and it shares every one of
+    // those with the sidebar search and the find bar instead of growing a second notion of any of
+    // them — and with the other filter, which is why the state and the text editing live in
+    // `ui::filter_field` and only the *target* is spelled here.
+    //
+    // Neither filter is a search. They narrow the names already on screen and never reach the index,
+    // the disk or a file's contents.
 
-    /// The filter's query in the one form both views compare against: trimmed and folded.
+    /// The field `target` names.
+    fn filter_field(&self, target: FilterTarget) -> &FilterField {
+        match target {
+            FilterTarget::Sidebar => &self.sidebar_filter,
+            FilterTarget::Outline => &self.outline_filter,
+        }
+    }
+
+    fn filter_field_mut(&mut self, target: FilterTarget) -> &mut FilterField {
+        match target {
+            FilterTarget::Sidebar => &mut self.sidebar_filter,
+            FilterTarget::Outline => &mut self.outline_filter,
+        }
+    }
+
+    /// Which filter owns the keyboard, if either.
     ///
-    /// Folding once, here, is what keeps the tree and the flat list from disagreeing about whether
+    /// Exactly one field in the shell is focused — `focus_filter` is what makes that true — so the
+    /// platform input handler resolves the target once and every branch below it is the same code
+    /// for both fields.
+    fn active_filter_target(&self) -> Option<FilterTarget> {
+        FilterTarget::ALL
+            .into_iter()
+            .find(|target| self.filter_field(*target).accepts_platform_input())
+    }
+
+    fn filter_accepts_platform_input(&self, target: FilterTarget) -> bool {
+        self.filter_field(target).accepts_platform_input()
+    }
+
+    /// The sidebar filter's query in the one form both sidebar views compare against: trimmed and
+    /// folded.
+    ///
+    /// Folding once is what keeps the tree and the flat list from disagreeing about whether
     /// `Target.md` matches `target`: two call sites each doing their own `to_lowercase` is two
-    /// chances for the two views to answer differently.
+    /// chances for the two views to answer differently. The fold itself is `FilterField::folded`,
+    /// shared with the outline's heading filter.
     #[must_use]
     fn sidebar_filter_folded(&self) -> String {
-        self.sidebar_filter.query.trim().to_lowercase()
+        self.sidebar_filter.folded()
     }
 
-    fn sidebar_filter_accepts_platform_input(&self) -> bool {
-        self.sidebar_filter.focused
+    /// Where `target`'s text was painted, for point-to-offset mapping.
+    fn filter_bounds_for(&self, target: FilterTarget) -> Option<Bounds<Pixels>> {
+        self.filter_bounds.borrow()[target.index()]
     }
 
-    fn normalized_sidebar_filter_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
-        let total = self.sidebar_filter.query.encode_utf16().count();
-        if range.start > total || range.end > total {
-            return None;
-        }
-        Some(range.start.min(range.end)..range.start.max(range.end))
-    }
-
-    fn sidebar_filter_caret_utf16(&self) -> usize {
-        let range = self
-            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
-            .unwrap_or_else(|| {
-                let end = self.sidebar_filter.query.encode_utf16().count();
-                end..end
-            });
-        if self.sidebar_filter.selection_reversed {
-            range.start
-        } else {
-            range.end
-        }
-    }
-
-    fn set_sidebar_filter_selection(&mut self, anchor: usize, caret: usize) {
-        let total = self.sidebar_filter.query.encode_utf16().count();
-        let anchor = anchor.min(total);
-        let caret = caret.min(total);
-        self.sidebar_filter.selection_utf16 = anchor.min(caret)..anchor.max(caret);
-        self.sidebar_filter.selection_reversed = caret < anchor;
-        self.sidebar_filter.marked_range_utf16 = None;
-    }
-
-    fn sidebar_filter_utf16_for_point(&self, point: Point<Pixels>, window: &mut Window) -> usize {
-        let Some(bounds) = self.sidebar_filter_bounds.borrow().as_ref().cloned() else {
-            return self.sidebar_filter_caret_utf16();
+    /// The UTF-16 offset under `point` in `target`'s field, by walking the query at the size it was
+    /// painted at.
+    ///
+    /// `FilterTarget::text_size` is the one number the painter and this walk share; a second literal
+    /// is a caret that lands in the wrong gap between two glyphs.
+    fn filter_utf16_for_point(
+        &self,
+        target: FilterTarget,
+        point: Point<Pixels>,
+        window: &mut Window,
+    ) -> usize {
+        let field = self.filter_field(target);
+        let Some(bounds) = self.filter_bounds_for(target) else {
+            return field.caret_utf16();
         };
         let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
         let ui_font = font(self.app.settings.ui_font_family.clone());
         let font_id = window.text_system().resolve_font(&ui_font);
-        let font_size = ui_text_px(&self.app.settings, SIDEBAR_FILTER_TEXT_SIZE);
+        let font_size = ui_text_px(&self.app.settings, target.text_size());
         let mut width = 0.0_f32;
         let mut utf16 = 0usize;
-        for ch in self.sidebar_filter.query.chars() {
+        for ch in field.query.chars() {
             let advance = window
                 .text_system()
                 .advance(font_id, font_size, ch)
@@ -12624,43 +12818,62 @@ impl WorkspaceWindow {
         utf16
     }
 
-    /// Give the filter the keyboard and take it away from every other text surface.
+    /// Give one filter the keyboard and take it away from every other text surface.
     ///
     /// Every text surface in the shell claims the keyboard by clearing the others'. A field that
     /// only raised its own flag would leave a paste to land in whichever surface the dispatcher
     /// happened to check first — which is exactly the leak that a second input introduces, and the
-    /// reason the dispatch order is never the thing that keeps the inputs apart.
-    fn focus_sidebar_filter(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_filter.focused = true;
+    /// reason the dispatch order is never the thing that keeps the inputs apart. The loop is what
+    /// makes "exactly one filter is focused" true by construction instead of by remembering to clear
+    /// the other one.
+    fn focus_filter(&mut self, target: FilterTarget, cx: &mut Context<Self>) {
+        for candidate in FilterTarget::ALL {
+            self.filter_field_mut(candidate).focused = candidate == target;
+        }
         self.search.input_focused = false;
         self.find.input_focused = false;
         self.close_vault_switcher(cx);
     }
 
-    fn begin_sidebar_filter_pointer(
+    /// Take the keyboard away from both filter fields.
+    ///
+    /// A surface that takes the keyboard releases the fields rather than the fields watching for it,
+    /// and the pair is released together: a paste cannot land in a field that is no longer the
+    /// visible target, which is the whole reason a second filter field is safe to add.
+    fn release_filter_fields(&mut self) {
+        for target in FilterTarget::ALL {
+            self.filter_field_mut(target).focused = false;
+        }
+    }
+
+    fn begin_filter_pointer(
         &mut self,
+        target: FilterTarget,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_sidebar_filter(cx);
-        let caret = self.sidebar_filter_utf16_for_point(event.position, window);
+        self.focus_filter(target, cx);
+        let caret = self.filter_utf16_for_point(target, event.position, window);
         // Only a plain press starts a drag selection; the word and select-all gestures are complete
         // on mouse-down, exactly like the sidebar search and the rename field.
-        self.sidebar_filter_mouse_selection_anchor_utf16 = None;
+        self.filter_mouse_selection_anchor_utf16[target.index()] = None;
         if event.click_count >= 3 {
             // A one-line field has no line to select, so the third click means "all of it".
-            let end = self.sidebar_filter.query.encode_utf16().count();
-            self.set_sidebar_filter_selection(0, end);
+            self.filter_field_mut(target).select_all();
         } else if event.click_count == 2 {
-            let word = self.sidebar_filter_word_utf16(caret);
-            self.set_sidebar_filter_selection(word.start, word.end);
+            // `FilterField::word_utf16` is the same segmenter the find bar, the rename field and the
+            // sidebar search use, so a double click selects the same span in every field.
+            let word = self.filter_field(target).word_utf16(caret);
+            self.filter_field_mut(target)
+                .set_selection(word.start, word.end);
         } else {
             let anchor = if event.modifiers.shift {
-                let range = self
-                    .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
+                let field = self.filter_field(target);
+                let range = field
+                    .normalized_range(&field.selection_utf16)
                     .unwrap_or(caret..caret);
-                if self.sidebar_filter.selection_reversed {
+                if field.selection_reversed {
                     range.end
                 } else {
                     range.start
@@ -12668,227 +12881,113 @@ impl WorkspaceWindow {
             } else {
                 caret
             };
-            self.set_sidebar_filter_selection(anchor, caret);
-            self.sidebar_filter_mouse_selection_anchor_utf16 = Some(anchor);
+            self.filter_field_mut(target).set_selection(anchor, caret);
+            self.filter_mouse_selection_anchor_utf16[target.index()] = Some(anchor);
         }
         self.reset_caret_blink();
         window.focus(&self.focus_handle);
         cx.notify();
     }
 
-    /// The UTF-16 range of the word under `caret_utf16` in the sidebar filter.
-    ///
-    /// `word_range_utf16` despite the name in its doc: the same segmenter the find bar, the rename
-    /// field and the sidebar search already use, so a double click selects the same span in every
-    /// field in the shell.
-    fn sidebar_filter_word_utf16(&self, caret_utf16: usize) -> Range<usize> {
-        word_range_utf16(&self.sidebar_filter.query, caret_utf16)
-    }
-
-    /// Extend the filter selection while the left button is held.
-    fn update_sidebar_filter_drag(
+    /// Extend `target`'s selection while the left button is held.
+    fn update_filter_drag(
         &mut self,
+        target: FilterTarget,
         event: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.pressed_button != Some(MouseButton::Left)
-            || !self.sidebar_filter_accepts_platform_input()
+            || !self.filter_accepts_platform_input(target)
         {
             return;
         }
-        let Some(anchor) = self.sidebar_filter_mouse_selection_anchor_utf16 else {
+        let Some(anchor) = self.filter_mouse_selection_anchor_utf16[target.index()] else {
             return;
         };
-        let caret = self.sidebar_filter_utf16_for_point(event.position, window);
-        if caret != self.sidebar_filter_caret_utf16() {
-            self.set_sidebar_filter_selection(anchor, caret);
+        let caret = self.filter_utf16_for_point(target, event.position, window);
+        if caret != self.filter_field(target).caret_utf16() {
+            self.filter_field_mut(target).set_selection(anchor, caret);
             self.reset_caret_blink();
             cx.notify();
         }
     }
 
-    fn end_sidebar_filter_drag(&mut self) {
-        self.sidebar_filter_mouse_selection_anchor_utf16 = None;
+    fn end_filter_drag(&mut self, target: FilterTarget) {
+        self.filter_mouse_selection_anchor_utf16[target.index()] = None;
     }
 
-    fn sidebar_filter_adjacent_caret_utf16(&self, caret: usize, forward: bool) -> usize {
-        let total = self.sidebar_filter.query.encode_utf16().count();
-        let caret = caret.min(total);
-        let byte = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, caret, false);
-        if forward {
-            self.sidebar_filter.query[byte..]
-                .chars()
-                .next()
-                .map(|ch| caret.saturating_add(ch.len_utf16()).min(total))
-                .unwrap_or(total)
-        } else {
-            self.sidebar_filter.query[..byte]
-                .chars()
-                .next_back()
-                .map(|ch| caret.saturating_sub(ch.len_utf16()))
-                .unwrap_or(0)
-        }
+    fn move_filter_caret(&mut self, target: FilterTarget, forward: bool, extend: bool) {
+        self.filter_field_mut(target).move_caret(forward, extend);
     }
 
-    fn move_sidebar_filter_caret(&mut self, forward: bool, extend: bool) {
-        let range = self
-            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
-            .unwrap_or_else(|| {
-                let end = self.sidebar_filter.query.encode_utf16().count();
-                end..end
-            });
-        let caret = if self.sidebar_filter.selection_reversed {
-            range.start
-        } else {
-            range.end
-        };
-        if !extend && !range.is_empty() {
-            let collapsed = if forward { range.end } else { range.start };
-            self.set_sidebar_filter_selection(collapsed, collapsed);
-            return;
-        }
-        let anchor = if self.sidebar_filter.selection_reversed {
-            range.end
-        } else {
-            range.start
-        };
-        let next = self.sidebar_filter_adjacent_caret_utf16(caret, forward);
-        self.set_sidebar_filter_selection(if extend { anchor } else { next }, next);
+    fn move_filter_caret_to_edge(&mut self, target: FilterTarget, end: bool, extend: bool) {
+        self.filter_field_mut(target)
+            .move_caret_to_edge(end, extend);
     }
 
-    fn move_sidebar_filter_caret_to_edge(&mut self, end: bool, extend: bool) {
-        let range = self
-            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
-            .unwrap_or(0..0);
-        let anchor = if self.sidebar_filter.selection_reversed {
-            range.end
-        } else {
-            range.start
-        };
-        let caret = if end {
-            self.sidebar_filter.query.encode_utf16().count()
-        } else {
-            0
-        };
-        self.set_sidebar_filter_selection(if extend { anchor } else { caret }, caret);
-    }
-
-    fn replace_sidebar_filter_text(
+    fn replace_filter_text(
         &mut self,
+        target: FilterTarget,
         requested: Option<Range<usize>>,
         new_text: &str,
         marked_selection: Option<Range<usize>>,
     ) -> bool {
-        let mut replacement = self
-            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
-            .unwrap_or_else(|| {
-                let end = self.sidebar_filter.query.encode_utf16().count();
-                end..end
-            });
-        if let Some(marked) = self.sidebar_filter.marked_range_utf16.clone() {
-            if let Some(normalized) = self.normalized_sidebar_filter_utf16_range(&marked) {
-                replacement = normalized;
-            }
-        } else if replacement.is_empty()
-            && let Some(requested) = requested
-            && let Some(normalized) = self.normalized_sidebar_filter_utf16_range(&requested)
-        {
-            replacement = normalized;
-        }
-        let start =
-            utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, replacement.start, false);
-        let end = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, replacement.end, true);
-        // The value is one line and it is compared against one line of text, so a pasted newline
-        // becomes a space rather than truncating the filter at the first line break.
-        let text = new_text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-        self.sidebar_filter.query.replace_range(start..end, &text);
-        let inserted = text.encode_utf16().count();
-        let inserted_range = replacement.start..replacement.start.saturating_add(inserted);
-        if let Some(relative) = marked_selection {
-            self.sidebar_filter.marked_range_utf16 = Some(inserted_range.clone());
-            let anchor = inserted_range
-                .start
-                .saturating_add(relative.start.min(inserted));
-            let caret = inserted_range
-                .start
-                .saturating_add(relative.end.min(inserted));
-            self.sidebar_filter.selection_utf16 = anchor.min(caret)..anchor.max(caret);
-            self.sidebar_filter.selection_reversed = caret < anchor;
-        } else {
-            self.sidebar_filter.marked_range_utf16 = None;
-            let caret = inserted_range.end;
-            self.sidebar_filter.selection_utf16 = caret..caret;
-            self.sidebar_filter.selection_reversed = false;
-        }
+        let changed =
+            self.filter_field_mut(target)
+                .replace_text(requested, new_text, marked_selection);
         self.reset_caret_blink();
-        true
+        changed
     }
 
-    fn delete_sidebar_filter_text(&mut self, backward: bool) -> bool {
-        let range = self
-            .normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)
-            .unwrap_or_else(|| {
-                let end = self.sidebar_filter.query.encode_utf16().count();
-                end..end
-            });
-        let delete = if !range.is_empty() {
-            range
-        } else {
-            let caret = self.sidebar_filter_caret_utf16();
-            let adjacent = self.sidebar_filter_adjacent_caret_utf16(caret, !backward);
-            if adjacent == caret {
-                return false;
-            }
-            adjacent.min(caret)..adjacent.max(caret)
-        };
-        self.replace_sidebar_filter_text(Some(delete), "", None)
+    fn delete_filter_text(&mut self, target: FilterTarget, backward: bool) -> bool {
+        let removed = self.filter_field_mut(target).delete_text(backward);
+        if removed {
+            self.reset_caret_blink();
+        }
+        removed
     }
 
-    /// The cross on the right of the field: empty the filter, keep the keyboard.
-    fn clear_sidebar_filter(&mut self, cx: &mut Context<Self>) {
-        if self.sidebar_filter.query.is_empty() {
+    /// The cross on the right of a field: empty it, keep the keyboard.
+    fn clear_filter(&mut self, target: FilterTarget, cx: &mut Context<Self>) {
+        if !self.filter_field_mut(target).clear() {
             return;
         }
-        self.sidebar_filter.query.clear();
-        self.sidebar_filter.selection_utf16 = 0..0;
-        self.sidebar_filter.selection_reversed = false;
-        self.sidebar_filter.marked_range_utf16 = None;
         self.reset_caret_blink();
         cx.notify();
     }
 
-    fn handle_sidebar_filter_key(&mut self, event: &KeyDownEvent) -> bool {
+    fn handle_filter_key(&mut self, target: FilterTarget, event: &KeyDownEvent) -> bool {
         match event.keystroke.key.as_str() {
             // Escape hands the keyboard back to the list without discarding the query. The filter is
-            // a *view* of the tree, and the one key a user reaches for to stop typing must not also
+            // a *view* of the list, and the one key a user reaches for to stop typing must not also
             // undo what they typed; the cross on the field is what clears it.
             "escape" => {
-                self.sidebar_filter.focused = false;
+                self.filter_field_mut(target).focused = false;
                 true
             }
             "backspace" => {
-                self.delete_sidebar_filter_text(true);
+                self.delete_filter_text(target, true);
                 true
             }
             "delete" => {
-                self.delete_sidebar_filter_text(false);
+                self.delete_filter_text(target, false);
                 true
             }
             "left" => {
-                self.move_sidebar_filter_caret(false, event.keystroke.modifiers.shift);
+                self.move_filter_caret(target, false, event.keystroke.modifiers.shift);
                 true
             }
             "right" => {
-                self.move_sidebar_filter_caret(true, event.keystroke.modifiers.shift);
+                self.move_filter_caret(target, true, event.keystroke.modifiers.shift);
                 true
             }
             "home" => {
-                self.move_sidebar_filter_caret_to_edge(false, event.keystroke.modifiers.shift);
+                self.move_filter_caret_to_edge(target, false, event.keystroke.modifiers.shift);
                 true
             }
             "end" => {
-                self.move_sidebar_filter_caret_to_edge(true, event.keystroke.modifiers.shift);
+                self.move_filter_caret_to_edge(target, true, event.keystroke.modifiers.shift);
                 true
             }
             "a" | "c" | "v" | "x"
@@ -12909,52 +13008,35 @@ impl WorkspaceWindow {
         }
     }
 
-    fn sidebar_filter_selected_text(&self) -> Option<String> {
-        let range =
-            self.normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)?;
-        if range.is_empty() {
-            return None;
-        }
-        let start = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.start, false);
-        let end = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.end, true);
-        self.sidebar_filter.query.get(start..end).map(str::to_owned)
-    }
-
-    fn copy_sidebar_filter_selection(&self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.sidebar_filter_selected_text() else {
+    fn copy_filter_selection(&self, target: FilterTarget, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.filter_field(target).selected_text() else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
     }
 
-    fn cut_sidebar_filter_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.sidebar_filter_selected_text() else {
+    fn cut_filter_selection(&mut self, target: FilterTarget, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.filter_field(target).selected_text() else {
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.replace_sidebar_filter_text(
-            Some(self.sidebar_filter.selection_utf16.clone()),
-            "",
-            None,
-        )
+        let selection = self.filter_field(target).selection_utf16.clone();
+        self.replace_filter_text(target, Some(selection), "", None)
     }
 
-    fn paste_sidebar_filter_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+    fn paste_filter_clipboard(&mut self, target: FilterTarget, cx: &mut Context<Self>) -> bool {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return false;
         };
         if text.is_empty() {
             return false;
         }
-        self.replace_sidebar_filter_text(None, &text, None)
+        self.replace_filter_text(target, None, &text, None)
     }
 
-    fn select_all_sidebar_filter(&mut self) -> bool {
-        let end = self.sidebar_filter.query.encode_utf16().count();
-        self.sidebar_filter.selection_utf16 = 0..end;
-        self.sidebar_filter.selection_reversed = false;
-        self.sidebar_filter.marked_range_utf16 = None;
+    fn select_all_filter(&mut self, target: FilterTarget) -> bool {
+        self.filter_field_mut(target).select_all();
         true
     }
 
@@ -14688,7 +14770,7 @@ impl WorkspaceWindow {
         self.find.input_focused = true;
         self.find.field = FindField::Query;
         self.search.input_focused = false;
-        self.sidebar_filter.focused = false;
+        self.release_filter_fields();
         self.context_menu = None;
         self.reset_caret_blink();
         cx.notify();
@@ -14701,7 +14783,7 @@ impl WorkspaceWindow {
         self.find.input_focused = true;
         self.find.field = FindField::Replace;
         self.search.input_focused = false;
-        self.sidebar_filter.focused = false;
+        self.release_filter_fields();
         self.context_menu = None;
         self.reset_caret_blink();
         cx.notify();
@@ -15541,6 +15623,7 @@ impl WorkspaceWindow {
             && self.rename_edit.is_none()
             && !(self.find.open && self.find.input_focused)
             && !self.sidebar_filter.focused
+            && !self.outline_filter.focused
             && !self.search_captures_keyboard()
     }
 
@@ -19423,7 +19506,11 @@ impl WorkspaceWindow {
             return;
         }
         self.app.settings.right_pane_visible = visible;
-        if !visible {
+        if visible {
+            // Showing the pane is a request to *use* the outline, so it opens on the heading the
+            // caret is in rather than at the top of the note.
+            self.request_outline_center();
+        } else {
             // A hidden pane cannot be dragged, and a stale grab hover would keep promoting the
             // resize cursor over the editor.
             self.right_pane_resize_active = false;
@@ -19434,8 +19521,24 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Ask the outline to bring the caret's heading into the middle of the pane.
+    ///
+    /// A request rather than a scroll performed here: the outline's rows are spliced during render,
+    /// so a `scroll_to` issued now would clamp against the previous frame's item count. The flag is
+    /// consumed by `render_outline_pane`, on the frame that has both the rows and the viewport.
+    fn request_outline_center(&mut self) {
+        self.pending_outline_center = true;
+    }
+
+    /// Switch the pane's mode.
+    ///
+    /// Clicking the mode's own icon re-centres the outline even when the mode does not change: the
+    /// control is the one the reader reaches for to find "where am I", and a second click that did
+    /// nothing would be a dead control.
     fn set_right_pane_mode(&mut self, mode: RightPaneMode, cx: &mut Context<Self>) {
+        self.request_outline_center();
         if self.app.settings.right_pane_mode == mode {
+            cx.notify();
             return;
         }
         self.app.settings.right_pane_mode = mode;
@@ -19993,7 +20096,7 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.mode = SearchMode::Spotlight;
         self.search.input_focused = true;
-        self.sidebar_filter.focused = false;
+        self.release_filter_fields();
         self.search.query.clear();
         self.search.reset_input_caret_to_end();
         self.search.clear_input_history();
@@ -20023,7 +20126,7 @@ impl WorkspaceWindow {
         self.invalidate_search_dispatch();
         self.search.mode = SearchMode::Global;
         self.search.input_focused = true;
-        self.sidebar_filter.focused = false;
+        self.release_filter_fields();
         self.search.reset_input_caret_to_end();
         self.search.clear_input_history();
         self.search_mouse_selection_anchor_utf16 = None;
@@ -20161,18 +20264,26 @@ impl WorkspaceWindow {
         self.rename_edit.is_none()
             && !self.settings_open
             && !self.sidebar_filter.focused
+            && !self.outline_filter.focused
             && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
             && !self.editor_is_read_only()
     }
 
-    fn apply_markdown_wrap(&mut self, marker: &str, cx: &mut Context<Self>) {
+    /// The document a Markdown formatting command may edit, if there is one.
+    ///
+    /// One place for the whole rule, because it is one rule: the editor must be the target
+    /// ([`Self::formatting_targets_editor`]) *and* the document must be Markdown. A command that
+    /// writes `**bold**`, `# `, `---` or a fenced block into a `.rs` or `.json` file is corruption
+    /// rather than formatting — the syntax has no meaning there and nothing will render it — so every
+    /// Markdown command asks this question and none of them answers it for itself. `Cmd+§` used to
+    /// be the one command that skipped it, which is exactly the shape of defect a shared predicate
+    /// removes: three siblings had the check and the fourth silently did not.
+    fn markdown_formatting_document(&self) -> Option<DocumentId> {
         if !self.formatting_targets_editor() {
-            return;
+            return None;
         }
-        let Some(document_id) = self.vault.active_document else {
-            return;
-        };
+        let document_id = self.vault.active_document?;
         let is_markdown = self
             .vault
             .documents
@@ -20181,9 +20292,13 @@ impl WorkspaceWindow {
                 self.document_language_for_path(&document.relative_path)
                     .is_markdown()
             });
-        if !is_markdown {
+        is_markdown.then_some(document_id)
+    }
+
+    fn apply_markdown_wrap(&mut self, marker: &str, cx: &mut Context<Self>) {
+        let Some(document_id) = self.markdown_formatting_document() else {
             return;
-        }
+        };
         let edited = self
             .vault
             .documents
@@ -20208,10 +20323,7 @@ impl WorkspaceWindow {
     /// below. The editor adapter owns the shape; this handler owns the same target rules every
     /// other formatting command uses.
     fn apply_markdown_separator(&mut self, cx: &mut Context<Self>) {
-        if !self.formatting_targets_editor() {
-            return;
-        }
-        let Some(document_id) = self.vault.active_document else {
+        let Some(document_id) = self.markdown_formatting_document() else {
             return;
         };
         let edited = self
@@ -20235,10 +20347,7 @@ impl WorkspaceWindow {
     }
 
     fn apply_markdown_heading(&mut self, level: usize, cx: &mut Context<Self>) {
-        if !self.formatting_targets_editor() {
-            return;
-        }
-        let Some(document_id) = self.vault.active_document else {
+        let Some(document_id) = self.markdown_formatting_document() else {
             return;
         };
         let edited = self
@@ -20261,11 +20370,13 @@ impl WorkspaceWindow {
         }
     }
 
+    /// `Cmd+§`: fence the selection, or the current line when nothing is selected.
+    ///
+    /// The shape of the fence — every physical line the selection touches, one undo step, and a
+    /// second press removing the fence the caret is inside — is the editor adapter's
+    /// (`toggle_markdown_code_block`); this handler owns only the target rules.
     fn apply_markdown_code_block(&mut self, cx: &mut Context<Self>) {
-        if !self.formatting_targets_editor() {
-            return;
-        }
-        let Some(document_id) = self.vault.active_document else {
+        let Some(document_id) = self.markdown_formatting_document() else {
             return;
         };
         let edited = self
@@ -20553,8 +20664,8 @@ impl WorkspaceWindow {
             self.copy_rename_selection(cx)
         } else if self.vault_switcher_accepts_platform_input() {
             self.copy_vault_switcher_selection(cx)
-        } else if self.sidebar_filter_accepts_platform_input() {
-            self.copy_sidebar_filter_selection(cx)
+        } else if let Some(target) = self.active_filter_target() {
+            self.copy_filter_selection(target, cx)
         } else if self.search_accepts_platform_input() {
             self.copy_search_input_selection(cx)
         } else if self.find_accepts_platform_input() {
@@ -20571,8 +20682,8 @@ impl WorkspaceWindow {
             self.cut_rename_selection(cx)
         } else if self.vault_switcher_accepts_platform_input() {
             self.cut_vault_switcher_selection(cx)
-        } else if self.sidebar_filter_accepts_platform_input() {
-            self.cut_sidebar_filter_selection(cx)
+        } else if let Some(target) = self.active_filter_target() {
+            self.cut_filter_selection(target, cx)
         } else if self.search_accepts_platform_input() {
             self.cut_search_input_selection(cx)
         } else if self.find_accepts_platform_input() {
@@ -20589,8 +20700,8 @@ impl WorkspaceWindow {
             self.paste_rename_clipboard(cx)
         } else if self.vault_switcher_accepts_platform_input() {
             self.paste_vault_switcher_clipboard(cx)
-        } else if self.sidebar_filter_accepts_platform_input() {
-            self.paste_sidebar_filter_clipboard(cx)
+        } else if let Some(target) = self.active_filter_target() {
+            self.paste_filter_clipboard(target, cx)
         } else if self.search_accepts_platform_input() {
             self.paste_search_input_clipboard(cx)
         } else if self.find_accepts_platform_input() {
@@ -20610,8 +20721,8 @@ impl WorkspaceWindow {
             self.paste_rename_clipboard(cx)
         } else if self.vault_switcher_accepts_platform_input() {
             self.paste_vault_switcher_clipboard(cx)
-        } else if self.sidebar_filter_accepts_platform_input() {
-            self.paste_sidebar_filter_clipboard(cx)
+        } else if let Some(target) = self.active_filter_target() {
+            self.paste_filter_clipboard(target, cx)
         } else if self.search_accepts_platform_input() {
             self.paste_search_input_clipboard(cx)
         } else if self.find_accepts_platform_input() {
@@ -20628,8 +20739,8 @@ impl WorkspaceWindow {
             self.select_all_rename()
         } else if self.vault_switcher_accepts_platform_input() {
             self.select_all_vault_switcher()
-        } else if self.sidebar_filter_accepts_platform_input() {
-            self.select_all_sidebar_filter()
+        } else if let Some(target) = self.active_filter_target() {
+            self.select_all_filter(target)
         } else if self.search_accepts_platform_input() {
             self.select_all_search_input()
         } else if self.find_accepts_platform_input() {
@@ -21975,6 +22086,10 @@ impl WorkspaceWindow {
             .tree_drag
             .as_ref()
             .is_some_and(|drag| drag.dragging && drag.view == SidebarFileView::Tree);
+        // The row closure cannot borrow the window, so the filter is cloned in: it is a short query
+        // and a caret, and the alternative is threading the field through every row. The rows are
+        // built from this same field, so the mark and the filter cannot disagree.
+        let tree_filter = self.sidebar_filter.clone();
         let tree = list(self.tree_list.clone(), move |index, window, _app| {
             let _telemetry = render_telemetry::scope(Stage::SidebarTreeRowMaterialize);
             render_telemetry::increment(Counter::SidebarTreeRowsMaterialized);
@@ -22183,7 +22298,8 @@ impl WorkspaceWindow {
                     label = label.child(edit.value.clone());
                 }
             } else {
-                label = label.child(display_name);
+                let highlights = filter_match_highlights(&tree_filter, &display_name);
+                label = label.child(StyledText::new(display_name).with_highlights(highlights));
             }
 
             let external_status_control = external_status.map(|status| {
@@ -22451,6 +22567,9 @@ impl WorkspaceWindow {
             .as_ref()
             .is_some_and(|drag| drag.dragging && drag.view == SidebarFileView::Flat);
         let rows_for_list = rows.clone();
+        // As in the tree: the same field that produced the rows marks them, so the highlight cannot
+        // point at text the filter did not look at.
+        let flat_filter = self.sidebar_filter.clone();
         let files = list(self.flat_list.clone(), move |index, window, _app| {
             let _telemetry = render_telemetry::scope(Stage::SidebarFlatRowMaterialize);
             render_telemetry::increment(Counter::SidebarFlatRowsMaterialized);
@@ -22621,7 +22740,8 @@ impl WorkspaceWindow {
                             .when_some(caret, |content, caret| content.child(caret)),
                     );
             } else {
-                name = name.child(display_name);
+                let highlights = filter_match_highlights(&flat_filter, &display_name);
+                name = name.child(StyledText::new(display_name).with_highlights(highlights));
             }
             let hover_group = SharedString::from(format!("flat-file-row-hover-{}", id.0));
             let menu_weak = weak.clone();
@@ -23226,36 +23346,53 @@ impl WorkspaceWindow {
     /// edge.
     /// The sidebar's always-visible name filter.
     ///
-    /// Fixed at the top of the panel and present in both file views. It is chrome for the list
-    /// rather than the list's first row: a filter that scrolled away with the rows it filters would
-    /// be a filter the user has to scroll back up to find, and it is rendered from one place so the
-    /// tree and the flat list cannot drift into having two different filters.
+    /// The field itself is `render_filter_field`, shared with the right pane's heading filter: the
+    /// two surfaces are the same control over two different lists. This is the sidebar's call — its
+    /// target, and the tab bar's own height so the row continues the strip above it.
+    fn render_sidebar_filter(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        self.render_filter_field(FilterTarget::Sidebar, SIDEBAR_FILTER_HEIGHT, cx)
+    }
+
+    /// One filter field, as a row `row_height` tall.
+    ///
+    /// Fixed at the top of the surface it filters and present in every view of that list. It is
+    /// chrome for the list rather than the list's first row: a filter that scrolled away with the
+    /// rows it filters would be a filter the user has to scroll back up to find, and it is rendered
+    /// from one place so the two surfaces cannot drift into having two different filters.
     ///
     /// It narrows the names already on screen. It is not a search — nothing here asks the index, the
-    /// disk or a file's contents anything — and the query it carries is the same one both views
-    /// fold and compare against their own rows.
-    fn render_sidebar_filter(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let query = self.sidebar_filter.query.clone();
-        let caret_utf16 = self.sidebar_filter_caret_utf16();
+    /// disk or a file's contents anything — and the query it carries is the same one the view it
+    /// belongs to folds and compares against its own rows.
+    fn render_filter_field(
+        &self,
+        target: FilterTarget,
+        row_height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let field = self.filter_field(target);
+        let query = field.query.clone();
+        let caret_utf16 = field.caret_utf16();
         let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
         let before = query[..caret_byte].to_owned();
         let after = if query.is_empty() {
-            "Filter by name…".to_owned()
+            target.placeholder().to_owned()
         } else {
             query[caret_byte..].to_owned()
         };
         let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret = if self.sidebar_filter.focused && self.caret_visible {
+        let caret = if field.focused && self.caret_visible {
             "▏"
         } else {
             ""
         };
-        let bounds = self.sidebar_filter_bounds.clone();
+        let bounds = self.filter_bounds.clone();
+        let slot = target.index();
+        let clear_tooltip = target.clear_tooltip();
         let entity = cx.entity();
         let focus = self.focus_handle.clone();
         div()
-            .id("sidebar-filter")
-            .h(rems(SIDEBAR_FILTER_HEIGHT / 16.0))
+            .id(target.row_id())
+            .h(rems(row_height / 16.0))
             .flex_none()
             // No rule under the row. The field draws its own border, and a second line spanning the
             // panel under it separates the field from the list it filters rather than from the chrome
@@ -23265,7 +23402,7 @@ impl WorkspaceWindow {
             .items_center()
             .child(
                 div()
-                    .id("sidebar-filter-input")
+                    .id(target.input_id())
                     .relative()
                     .flex_1()
                     .min_w(rems(0.0 / 16.0))
@@ -23282,12 +23419,12 @@ impl WorkspaceWindow {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .cursor(CursorStyle::IBeam)
-                    .text_size(ui_text_px(&self.app.settings, SIDEBAR_FILTER_TEXT_SIZE))
+                    .text_size(ui_text_px(&self.app.settings, target.text_size()))
                     .text_color(input_color)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            this.begin_sidebar_filter_pointer(event, window, cx);
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.begin_filter_pointer(target, event, window, cx);
                         }),
                     )
                     // The run of text is its own box so it can end where the control begins.
@@ -23295,7 +23432,7 @@ impl WorkspaceWindow {
                     // *under* the control: the glyphs would show through it.
                     .child(
                         div()
-                            .id("sidebar-filter-text")
+                            .id(target.text_id())
                             .flex_1()
                             .min_w(rems(0.0 / 16.0))
                             .flex()
@@ -23321,7 +23458,7 @@ impl WorkspaceWindow {
                     .child(
                         canvas(
                             move |element_bounds, _, _| {
-                                *bounds.borrow_mut() = Some(element_bounds);
+                                bounds.borrow_mut()[slot] = Some(element_bounds);
                             },
                             move |element_bounds, _, window, app| {
                                 window.handle_input(
@@ -23342,7 +23479,7 @@ impl WorkspaceWindow {
                     .when(!query.is_empty(), |field| {
                         field.child(
                             div()
-                                .id("sidebar-filter-clear")
+                                .id(target.clear_id())
                                 .absolute()
                                 .top(px(0.0))
                                 .bottom(px(0.0))
@@ -23354,15 +23491,15 @@ impl WorkspaceWindow {
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(BG_HOVER))
-                                .tooltip(|_, app| {
+                                .tooltip(move |_, app| {
                                     app.new(|_| ControlTooltip {
-                                        text: SharedString::from("Clear the name filter"),
+                                        text: SharedString::from(clear_tooltip),
                                     })
                                     .into()
                                 })
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.clear_sidebar_filter(cx)),
-                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_filter(target, cx);
+                                }))
                                 .child(icons::icon(icons::CLOSE, 12.0, ICON_MUTED)),
                         )
                     }),
@@ -23545,8 +23682,8 @@ impl WorkspaceWindow {
         let _telemetry_scope = render_telemetry::scope(Stage::RightPaneBuild);
         let mode = self.app.settings.right_pane_mode;
         let width = self.app.settings.right_pane_width;
-        let text_size = ui_text_px(&self.app.settings, 11.5);
         let resize_cursor = self.right_pane_resize_owns_cursor();
+        let header = self.render_right_pane_header(mode, cx);
         let body = self.render_right_pane_body(mode, cx);
         let switcher = self.render_right_pane_switcher(cx);
         div()
@@ -23559,7 +23696,7 @@ impl WorkspaceWindow {
             .bg(BG_SIDEBAR)
             .flex()
             .flex_col()
-            .child(right_pane::header(mode.label(), text_size))
+            .child(header)
             .child(body)
             .child(switcher)
             .child(
@@ -23630,6 +23767,29 @@ impl WorkspaceWindow {
             )
     }
 
+    /// The strip at the top of the pane.
+    ///
+    /// A pane whose content is a *list of headings* filters that list from its header: the field is
+    /// where the eye already is when the list is long, and it is the same control the sidebar puts
+    /// over its names. A mode that showed something other than a list of names would get the mode's
+    /// own name instead, because a filter over content it cannot narrow would be a control that
+    /// silently does nothing.
+    fn render_right_pane_header(
+        &self,
+        mode: RightPaneMode,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        match mode {
+            RightPaneMode::Outline => self
+                .render_filter_field(
+                    FilterTarget::Outline,
+                    right_pane::RIGHT_PANE_HEADER_HEIGHT,
+                    cx,
+                )
+                .into_any_element(),
+        }
+    }
+
     /// Turn the selected mode into the content the pane frames.
     ///
     /// This `match` is the pane's extension seam. A new mode — an AI chat, a plugin-contributed
@@ -23653,6 +23813,12 @@ impl WorkspaceWindow {
     }
 
     /// The outline of the active note, or the reason there is none.
+    ///
+    /// The heading filter narrows this list, and the caret's heading is resolved against the
+    /// **filtered** rows: the highlight and the centring both address rows, not headings, so a
+    /// heading the filter removed must have no row to point at. When the filter excludes every
+    /// heading the pane shows an empty list rather than "No headings in this note", which would be a
+    /// statement about the note and not about the filter.
     fn right_pane_outline(&mut self, mode: RightPaneMode) -> RightPaneContent {
         let Some(document_id) = self.vault.active_document else {
             return RightPaneContent::Empty("No note is open");
@@ -23670,11 +23836,47 @@ impl WorkspaceWindow {
         if headings.is_empty() {
             return RightPaneContent::Empty(right_pane::empty_message(mode));
         }
-        let active =
-            self.vault.documents.get(&document_id).and_then(|document| {
-                active_outline_index(&headings, document.editor.cursor_offset())
-            });
+        let cursor = self
+            .vault
+            .documents
+            .get(&document_id)
+            .map(|document| document.editor.cursor_offset());
+        let active_heading = cursor
+            .and_then(|cursor| active_outline_index(&headings, cursor))
+            .and_then(|index| headings.get(index));
+        // Shadowed on purpose: from here on `headings` *is* the list the pane shows, and every
+        // question below (which row is active) is a question about that list.
+        let headings: Arc<[OutlineHeading]> = headings
+            .iter()
+            .filter(|heading| self.outline_filter.matches(&heading.text))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        let active = active_heading.and_then(|active| {
+            headings
+                .iter()
+                .position(|heading| heading.offset == active.offset)
+        });
         RightPaneContent::Outline { headings, active }
+    }
+
+    /// Put outline row `active` in the middle of the pane.
+    ///
+    /// The list is scrolled by choosing the row that should sit at the **top**, so `offset_in_item`
+    /// stays zero and the index is never negative: a negative offset is legal to the list but paints
+    /// nothing above its anchor, and the anchor is a row that exists. Half a viewport of fixed-height
+    /// rows above the target is the whole arithmetic. When the pane has not been laid out yet the
+    /// measured height is zero, the target lands at the top, and the heading is visible rather than
+    /// centred — which is the honest answer for a frame that cannot measure itself.
+    fn centre_outline_row(&self, active: usize) {
+        let row_height = right_pane::RIGHT_PANE_ROW_HEIGHT;
+        let viewport = f32::from(self.outline_list.viewport_bounds().size.height);
+        let rows_visible = (viewport / row_height).floor().max(0.0) as usize;
+        let top = active.saturating_sub(rows_visible / 2);
+        self.outline_list.scroll_to(ListOffset {
+            item_ix: top,
+            offset_in_item: px(0.0),
+        });
     }
 
     fn render_outline_pane(
@@ -23683,7 +23885,16 @@ impl WorkspaceWindow {
         active: Option<usize>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        // The rows are spliced first: `scroll_to` clamps against the list's item count, so a request
+        // consumed before the splice would be clamped against the previous frame's rows.
         self.sync_outline_list_rows(headings);
+        if self.pending_outline_center {
+            self.pending_outline_center = false;
+            // Nothing to centre when the filter removed the caret's heading: it has no row.
+            if let Some(active) = active {
+                self.centre_outline_row(active);
+            }
+        }
         let rows = headings.clone();
         let weak = cx.weak_entity();
         let font_family = self.app.settings.tree_font_family.clone();
@@ -23691,6 +23902,10 @@ impl WorkspaceWindow {
         let shape_size = f32::from(font_size);
         let width = self.app.settings.right_pane_width;
         let scrollbar = self.render_scrollbar(ScrollbarKind::RightPane, cx);
+        // As in the sidebar: the field that narrowed the list is the one that marks it. The
+        // highlight is computed from the *painted* label, because the ellipsis may have cut the
+        // match off, and a range pointing past the visible text would mark nothing at best.
+        let outline_filter = self.outline_filter.clone();
         let outline = list(self.outline_list.clone(), move |index, window, _app| {
             let _row_scope = render_telemetry::scope(Stage::RightPaneRowMaterialize);
             render_telemetry::increment(Counter::RightPaneRowsMaterialized);
@@ -23714,6 +23929,7 @@ impl WorkspaceWindow {
                 &font_family,
                 shape_size,
             );
+            let label_highlights = filter_match_highlights(&outline_filter, &label);
             let offset = heading.offset;
             let click_weak = weak.clone();
             div()
@@ -23733,7 +23949,7 @@ impl WorkspaceWindow {
                 .text_color(if is_active { TEXT } else { TEXT_MUTED })
                 .hover(|style| style.bg(BG_HOVER))
                 .when(is_active, |row| row.bg(BG_SELECTED))
-                .child(label)
+                .child(StyledText::new(label).with_highlights(label_highlights))
                 .on_mouse_down(MouseButton::Left, move |_, window, app| {
                     app.stop_propagation();
                     let _ = click_weak.update(app, |this, cx| {
@@ -25658,6 +25874,23 @@ impl WorkspaceWindow {
                     .child(icons::icon(icons::LOCK, 12.0, ICON_MUTED)),
             );
         }
+        // The speaker reports that the voice is on *this* note — reading it, or waiting to, even
+        // paused, because a pause is a session the reader has not stopped. It is the Read Aloud
+        // plugin's own glyph, and it is the breadcrumb's last element so it sits to the right of the
+        // lock: the lock qualifies the file's permissions, this qualifies the session over the file.
+        // It wears the same muted chrome as the lock and as every other icon on the bar, because it
+        // is a statement about the file rather than an alert — the accent is the shell's mark for the
+        // thing the reader is acting on, and a second accent here would compete with it.
+        if self.read_aloud_targets_active_document() {
+            trail = trail.child(
+                div()
+                    .flex_none()
+                    .ml_1()
+                    .flex()
+                    .items_center()
+                    .child(icons::icon(icons::TTS_SPEAKER, 12.0, ICON_MUTED)),
+            );
+        }
         trail
     }
 
@@ -27043,10 +27276,10 @@ impl WorkspaceWindow {
                         this.find.input_focused = false;
                         changed = true;
                     }
-                    // Reaching for the note is how the sidebar filter gives the keyboard back. Its
-                    // query stays: it is still the filter the panel is showing.
-                    if this.sidebar_filter.focused {
-                        this.sidebar_filter.focused = false;
+                    // Reaching for the note is how a filter gives the keyboard back. Its query
+                    // stays: it is still the filter the panel is showing.
+                    if this.active_filter_target().is_some() {
+                        this.release_filter_fields();
                         changed = true;
                     }
                     if changed {
@@ -27091,7 +27324,7 @@ impl WorkspaceWindow {
             self.find.replace_visible = true;
         }
         self.search.input_focused = false;
-        self.sidebar_filter.focused = false;
+        self.release_filter_fields();
         window.focus(&self.focus_handle);
         self.reset_caret_blink();
         cx.notify();
@@ -28689,6 +28922,47 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The speaker the bottom bar shows while Read Aloud is producing sound.
+    ///
+    /// A control rather than a readout — it is the way back to a note being read in another tab — so
+    /// it is built outside the readouts gate, like the rail and the pane toggle. It sits immediately
+    /// left of the save readout, which puts the two things that are true *right now* (sound is
+    /// playing, the file is saved) side by side.
+    fn status_read_aloud_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let spoken_file = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .and_then(|plan| self.file_id_for_document(plan.document_id));
+        let tooltip = SharedString::from(
+            spoken_file
+                .and_then(|file_id| self.vault.tree.node(file_id))
+                .map(|node| format!("Read Aloud is reading {} — go to the position", node.name))
+                .unwrap_or_else(|| {
+                    "Read Aloud is playing — go to the position being read".to_owned()
+                }),
+        );
+        div()
+            .id("status-read-aloud")
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .rounded_sm()
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: tooltip.clone(),
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.follow_read_aloud_position(window, cx);
+            }))
+            .child(icons::icon(icons::TTS_SPEAKER, 12.0, ICON_MUTED))
+    }
+
     /// The bottom bar: the sidebar toggle and the mode rail on the left, the file readouts and the
     /// right-pane toggle on the right, one full-width strip.
     ///
@@ -28708,6 +28982,11 @@ impl WorkspaceWindow {
     /// with it.
     fn render_status(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let rail = self.render_activity_rail(cx);
+        // Built before the chain so the speaker is one `&mut cx` borrow rather than a closure that
+        // captures the context; it is present only while sound is actually playing.
+        let read_aloud_button = self
+            .read_aloud_is_audible()
+            .then(|| self.status_read_aloud_button(cx));
         let readouts = self.app.settings.show_status_bar;
         let save = self
             .vault
@@ -28776,6 +29055,10 @@ impl WorkspaceWindow {
                     .gap_4()
                     .text_size(ui_text_px(&self.app.settings, 10.5))
                     .text_color(TEXT_MUTED)
+                    // The speaker leads the strip so it sits immediately left of the save readout,
+                    // and it is outside the `readouts` gate: it is the way back to the voice, not a
+                    // statistic about the file.
+                    .when_some(read_aloud_button, |bar, button| bar.child(button))
                     .when(readouts, |bar| {
                         bar.child(
                             self.app
@@ -29627,7 +29910,7 @@ impl WorkspaceWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.vault_switcher_input_focused = true;
-                    this.sidebar_filter.focused = false;
+                    this.release_filter_fields();
                     let end = this.vault_switcher_query.encode_utf16().count();
                     this.set_vault_switcher_selection(end, end);
                     this.reset_caret_blink();
@@ -32508,13 +32791,13 @@ impl EntityInputHandler for WorkspaceWindow {
             let end = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.end, true);
             return self.vault_switcher_query.get(start..end).map(str::to_owned);
         }
-        if self.sidebar_filter_accepts_platform_input() {
-            let range = self.normalized_sidebar_filter_utf16_range(&range_utf16)?;
+        if let Some(target) = self.active_filter_target() {
+            let field = self.filter_field(target);
+            let range = field.normalized_range(&range_utf16)?;
             adjusted_range.replace(range.clone());
-            let start =
-                utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.start, false);
-            let end = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.end, true);
-            return self.sidebar_filter.query.get(start..end).map(str::to_owned);
+            let start = utf8_offset_for_utf16_in_str(&field.query, range.start, false);
+            let end = utf8_offset_for_utf16_in_str(&field.query, range.end, true);
+            return field.query.get(start..end).map(str::to_owned);
         }
         if self.search_accepts_platform_input() {
             let range = self.normalized_search_input_utf16_range(&range_utf16)?;
@@ -32560,12 +32843,12 @@ impl EntityInputHandler for WorkspaceWindow {
                 reversed: self.vault_switcher_input_selection_reversed,
             });
         }
-        if self.sidebar_filter_accepts_platform_input() {
-            let range =
-                self.normalized_sidebar_filter_utf16_range(&self.sidebar_filter.selection_utf16)?;
+        if let Some(target) = self.active_filter_target() {
+            let field = self.filter_field(target);
+            let range = field.normalized_range(&field.selection_utf16)?;
             return Some(UTF16Selection {
                 range,
-                reversed: self.sidebar_filter.selection_reversed,
+                reversed: field.selection_reversed,
             });
         }
         if self.search_accepts_platform_input() {
@@ -32623,12 +32906,12 @@ impl EntityInputHandler for WorkspaceWindow {
                 .as_ref()
                 .and_then(|range| self.normalized_vault_switcher_utf16_range(range));
         }
-        if self.sidebar_filter_accepts_platform_input() {
-            return self
-                .sidebar_filter
+        if let Some(target) = self.active_filter_target() {
+            let field = self.filter_field(target);
+            return field
                 .marked_range_utf16
                 .as_ref()
-                .and_then(|range| self.normalized_sidebar_filter_utf16_range(range));
+                .and_then(|range| field.normalized_range(range));
         }
         if self.search_accepts_platform_input() {
             return self
@@ -32657,8 +32940,8 @@ impl EntityInputHandler for WorkspaceWindow {
             cx.notify();
             return;
         }
-        if self.sidebar_filter_accepts_platform_input() {
-            self.sidebar_filter.marked_range_utf16 = None;
+        if let Some(target) = self.active_filter_target() {
+            self.filter_field_mut(target).marked_range_utf16 = None;
             cx.notify();
             return;
         }
@@ -32689,8 +32972,8 @@ impl EntityInputHandler for WorkspaceWindow {
             }
             return;
         }
-        if self.sidebar_filter_accepts_platform_input() {
-            if self.replace_sidebar_filter_text(range_utf16, new_text, None) {
+        if let Some(target) = self.active_filter_target() {
+            if self.replace_filter_text(target, range_utf16, new_text, None) {
                 cx.notify();
             }
             return;
@@ -32767,12 +33050,12 @@ impl EntityInputHandler for WorkspaceWindow {
             }
             return;
         }
-        if self.sidebar_filter_accepts_platform_input() {
+        if let Some(target) = self.active_filter_target() {
             let marked_selection = new_selected_range_utf16.or_else(|| {
                 let end = new_text.encode_utf16().count();
                 Some(end..end)
             });
-            if self.replace_sidebar_filter_text(range_utf16, new_text, marked_selection) {
+            if self.replace_filter_text(target, range_utf16, new_text, marked_selection) {
                 cx.notify();
             }
             return;
@@ -32875,15 +33158,16 @@ impl EntityInputHandler for WorkspaceWindow {
                 size(px(1.0), element_bounds.size.height),
             ));
         }
-        if self.sidebar_filter_accepts_platform_input() {
+        if let Some(target) = self.active_filter_target() {
             // Same arithmetic as the field's own point-to-offset mapping, at the same size: the IME
             // candidate window and the caret must agree about where the composition is.
-            let range = self.normalized_sidebar_filter_utf16_range(&range_utf16)?;
-            let byte = utf8_offset_for_utf16_in_str(&self.sidebar_filter.query, range.start, false);
-            let prefix = &self.sidebar_filter.query[..byte];
+            let field = self.filter_field(target);
+            let range = field.normalized_range(&range_utf16)?;
+            let byte = utf8_offset_for_utf16_in_str(&field.query, range.start, false);
+            let prefix = &field.query[..byte];
             let ui_font = font(self.app.settings.ui_font_family.clone());
             let font_id = window.text_system().resolve_font(&ui_font);
-            let font_size = ui_text_px(&self.app.settings, SIDEBAR_FILTER_TEXT_SIZE);
+            let font_size = ui_text_px(&self.app.settings, target.text_size());
             let prefix_width = prefix.chars().fold(0.0_f32, |width, ch| {
                 width
                     + window
@@ -32975,8 +33259,8 @@ impl EntityInputHandler for WorkspaceWindow {
         if self.search_accepts_platform_input() {
             return Some(self.search_input_utf16_for_point(point, window));
         }
-        if self.sidebar_filter_accepts_platform_input() {
-            return Some(self.sidebar_filter_utf16_for_point(point, window));
+        if let Some(target) = self.active_filter_target() {
+            return Some(self.filter_utf16_for_point(target, point, window));
         }
         let document_id = self.vault.active_document?;
         let layout = self
@@ -33610,6 +33894,12 @@ impl Render for EditorSurface {
         let theme_generation = theme::generation(cx);
         let row_workspace_weak = workspace_weak.clone();
         let row_workspace_entity = workspace_entity.clone();
+        // The code block whose copy control is still confirming, as a plain pair, so the row closure
+        // does not have to borrow the workspace during prepaint. `code_copied` is `Copy`, so this is a
+        // snapshot of the current frame rather than a handle.
+        let copied_block = workspace
+            .code_copied
+            .map(|confirmation| (confirmation.document_id, confirmation.block_index));
         let editor_list = list(workspace.editor_list.clone(), move |index, window, app| {
             let _telemetry_scope = render_telemetry::scope(Stage::EditorRowMaterialize);
             render_telemetry::increment(Counter::EditorRowsMaterialized);
@@ -33761,6 +34051,10 @@ impl Render for EditorSurface {
             }
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
+            // Read off the frame's snapshot of the confirmation rather than re-entering the workspace
+            // during prepaint: the flag is a plain `(document, block)` pair, and the list closure is
+            // rebuilt on every render, so it is current whenever the row is.
+            let code_copy_confirmed = copied_block == Some((document_id, index));
             let inline_title = (index == 0).then(|| {
                 render_inline_title_block(
                     row_workspace_entity.read(app),
@@ -33777,6 +34071,7 @@ impl Render for EditorSurface {
                 round_top,
                 round_bottom,
                 copy_range,
+                code_copy_confirmed,
                 &source_for_list,
                 editor_font_size,
                 &editor_font_family,
@@ -34300,7 +34595,9 @@ impl Render for WorkspaceWindow {
                 this.update_tree_drag(event, cx);
                 this.update_activity_rail_drag(event, cx);
                 this.update_search_input_drag(event, window, cx);
-                this.update_sidebar_filter_drag(event, window, cx);
+                for target in FilterTarget::ALL {
+                    this.update_filter_drag(target, event, window, cx);
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -34315,7 +34612,9 @@ impl Render for WorkspaceWindow {
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
                     this.end_search_input_drag();
-                    this.end_sidebar_filter_drag();
+                    for target in FilterTarget::ALL {
+                        this.end_filter_drag(target);
+                    }
                     // Safety net: a drag-selection released anywhere in the window must not leave an
                     // autoscroll task scrolling in the background.
                     this.stop_editor_drag_autoscroll();
@@ -34331,7 +34630,9 @@ impl Render for WorkspaceWindow {
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
                     this.end_search_input_drag();
-                    this.end_sidebar_filter_drag();
+                    for target in FilterTarget::ALL {
+                        this.end_filter_drag(target);
+                    }
                     this.stop_editor_drag_autoscroll();
                 }),
             )
@@ -34850,6 +35151,7 @@ fn render_editor_block(
     round_top: bool,
     round_bottom: bool,
     copy_range: Option<Range<usize>>,
+    code_copy_confirmed: bool,
     source_owner: &Arc<str>,
     editor_font_size: f32,
     editor_font_family: &str,
@@ -35155,6 +35457,19 @@ fn render_editor_block(
                 .map(str::to_ascii_uppercase);
             let copy_source = Arc::clone(source_owner);
             let copy_weak = (*weak).clone();
+            // Bound before the closure so the handler can name the note this block belongs to: the
+            // confirmation is addressed by (document, block), because every note has a block 3.
+            let copy_document = document_id;
+            let copy_label = if code_copy_confirmed {
+                "COPIED"
+            } else {
+                "COPY"
+            };
+            let copy_label_color = if code_copy_confirmed {
+                ACCENT
+            } else {
+                TEXT_MUTED
+            };
             row = row.child(
                 div()
                     .absolute()
@@ -35180,13 +35495,14 @@ fn render_editor_block(
                         div()
                             .id(SharedString::from(format!("code-copy-{index}")))
                             .h(rems(22.0 / 16.0))
+                            .min_w(rems(CODE_COPY_CONTROL_MIN_WIDTH / 16.0))
                             .px_2()
                             .rounded_sm()
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(rems(10.0 / 16.0))
-                            .text_color(TEXT_MUTED)
+                            .text_color(copy_label_color)
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
                             .on_click(move |_, _, app| {
@@ -35199,10 +35515,11 @@ fn render_editor_block(
                                 app.write_to_clipboard(ClipboardItem::new_string(copy_text));
                                 let _ = copy_weak.update(app, |this, cx| {
                                     this.show_notice("Code copied");
+                                    this.confirm_code_copy(copy_document, index, cx);
                                     cx.notify();
                                 });
                             })
-                            .child("COPY"),
+                            .child(copy_label),
                     ),
             );
         }
@@ -36006,10 +36323,10 @@ fn rename_word_range(value: &str, cursor: usize) -> Range<usize> {
 ///
 /// The one-line search fields address their text in UTF-16 code units (that is what the platform
 /// text-input protocol hands them), while word segmentation is a byte-oriented job on `&str`. This
-/// bridges the two in one place, so the sidebar field, the find bar and the rename field all answer
-/// a double click with the same range.
+/// bridges the two in one place, so the sidebar field, the find bar, the rename field and both list
+/// filters all answer a double click with the same range.
 #[must_use]
-fn word_range_utf16(value: &str, caret_utf16: usize) -> Range<usize> {
+pub(crate) fn word_range_utf16(value: &str, caret_utf16: usize) -> Range<usize> {
     if value.is_empty() {
         return 0..0;
     }
@@ -36325,7 +36642,7 @@ fn editor_utf16_range_from_source(
     Some(start.min(end)..start.max(end))
 }
 
-fn utf8_offset_for_utf16_in_str(text: &str, utf16: usize, prefer_after: bool) -> usize {
+pub(crate) fn utf8_offset_for_utf16_in_str(text: &str, utf16: usize, prefer_after: bool) -> usize {
     let total = text.encode_utf16().count();
     let target = utf16.min(total);
     let mut units = 0usize;

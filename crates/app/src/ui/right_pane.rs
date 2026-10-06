@@ -29,6 +29,11 @@ pub const RIGHT_PANE_RESIZE_GRAB_OUTSIDE: f32 = 4.0;
 pub const RIGHT_PANE_RESIZE_GRAB_GROUP: &str = "right-pane-resize-grab";
 
 /// Height of the pane's header strip.
+///
+/// The strip is the pane's heading filter (`WorkspaceWindow::render_right_pane_header`), so this is
+/// also the filter row's height. The mode's own name is not painted here: the switcher button's
+/// hover tooltip carries it, and a header that repeated the icon the reader just clicked would be
+/// two labels for one control.
 pub const RIGHT_PANE_HEADER_HEIGHT: f32 = 34.0;
 /// Height of the mode-switcher strip at the bottom of the pane.
 pub const RIGHT_PANE_SWITCHER_HEIGHT: f32 = 32.0;
@@ -126,22 +131,6 @@ pub fn message_body(text: &'static str, text_size: Pixels) -> Div {
         .text_size(text_size)
         .text_color(shell::TEXT_MUTED.with_alpha(0.8))
         .child(text)
-}
-
-/// The pane's header strip: which mode is showing, so a pane with several modes is self-describing.
-#[must_use]
-pub fn header(label: &'static str, text_size: Pixels) -> Div {
-    div()
-        .h(rems(RIGHT_PANE_HEADER_HEIGHT / 16.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .px_3()
-        .border_b_1()
-        .border_color(shell::BORDER)
-        .text_size(text_size)
-        .text_color(shell::TEXT_MUTED)
-        .child(label)
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ pub mod editor;
 pub mod editor_block;
 pub mod editor_viewport_paint;
 pub mod file_tree;
+pub mod filter_field;
 pub mod icons;
 pub mod minimap;
 pub mod quick_open;
