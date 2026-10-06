@@ -1,7 +1,8 @@
 # InkVault — Iteration 58 report
 
 **Date:** 2026-10-06
-**Status:** SUCCESS
+**Status:** SUCCESS, with one request unfulfilled — **the code-block chord still does not work on a layout
+macOS gives no Command character for** (the fourth pass; see that section and "What matters next" item 7).
 
 Baseline: the end of iteration 57 (`docs/iteration_reports/inkvault-iteration-57-report.md`, audit
 `PASS=788 FAIL=0`, 788 guards; 605 tests across 21 suites). This is a field-request iteration: seven changes
@@ -9,8 +10,9 @@ to the workspace shell — four about the right pane's outline, one about the to
 first five were built (a copy confirmation and two speaker indicators) — followed by a **third pass of three
 corrections** to what that second batch had just built (the two speakers' colour, a pause that left the
 status-bar speaker on screen, and the missing match highlight in the two filtered lists), and then a **fourth
-pass** fixing the code-block chord on a keyboard layout macOS gives no Command character for. The working map
-for the iteration, with the code locations and the design decisions, is
+pass** that attempted to fix the code-block chord on a keyboard layout macOS gives no Command character for —
+**it did not work, and the chord is still broken there**; that section records what was measured, what was
+tried, and what is left. The working map for the iteration, with the code locations and the design decisions, is
 `docs/working/inkvault-iteration-58-worklog.md`.
 
 The architectural decisions are recorded in four ADRs, because each later batch arrived after the previous
@@ -136,6 +138,12 @@ next".
 
 ### The fourth pass — the chord on a layout with no Command character
 
+> **Status: attempted, and it did NOT work. The code-block chord is still broken on the reporting machine and
+> needs further work.** The empty-key binding is live at the keymap — that half is proven — but pressing `Cmd`
+> plus the key above Tab still does nothing on the Russian – PC layout. Everything below is the diagnosis and
+> the attempt; what is left is in **"Not fixed: what remains"** at the end of this section, and it is the first
+> item of "What matters next".
+
 The reader then reported that request 4's chord **does not work on their machine**: pressing `Cmd` and the key
 above Tab does nothing. That key is `ё` on their layout. The obvious reading — "the app hardcodes `§`, so add
 `cmd-ё`" — is wrong, and the pass measured the truth instead of arguing it.
@@ -158,11 +166,11 @@ keymap while Command is held. A scan of keycodes 0–127 confirms the signature:
 keys, which GPUI names from the `NSF1..NSF35`/arrow constants and which therefore never arrive as an empty
 key); on ABC there is no printable one at all.
 
-**The fix: bind the empty key.** `bind` gains `KeyBinding::new("cmd-", ToggleCodeBlock, None)` and its `ctrl-`
-twin. `"cmd-"` parses to `key == ""` with only Command set — verified by running it, not by reading the
-parser — so the binding names **exactly the keys a layout gives no Command character**, which on Russian – PC
-is precisely the key above Tab. This is a rule, not a table: a per-language list would be incomplete by
-construction, because for some layouts there is no character to name.
+**The attempted fix: bind the empty key.** `bind` gains `KeyBinding::new("cmd-", ToggleCodeBlock, None)` and
+its `ctrl-` twin. `"cmd-"` parses to `key == ""` with only Command set — verified by running it, not by reading
+the parser — so the binding names **exactly the keys a layout gives no Command character**, which on
+Russian – PC is precisely the key above Tab. This is a rule, not a table: a per-language list would be
+incomplete by construction, because for some layouts there is no character to name.
 
 The rule is written where it is used (the binding carries the keycode, the layout, the measured fact, and the
 spelling that looks like the fix but cannot work), pinned by a unit test that asks the parser the same
@@ -171,6 +179,46 @@ question, and covered by a new guard. ADR-0062 records the measurement and the t
 physical keycode with a local `NSEvent` monitor (the literal fix, rejected *for now* — it needs a new platform
 module, `objc2-app-kit`'s `NSEvent` feature and an unsafe FFI surface, macOS-only, for one chord; it is the
 recorded fallback if the empty key proves unreliable).
+
+#### Not fixed: what remains
+
+The binding is **live at the keymap** — that half is proven by a test and a guard — and it **still does nothing
+in practice**, so the chord is unreachable on that layout. Two explanations survive and cannot be told apart
+today:
+
+1. **The keystroke never reaches the keymap.** GPUI's macOS `keyDown` hands a Command press with no `key_char`
+   to the **input context first** and only runs the keymap if the input context declines
+   (`gpui-0.2.2/src/platform/mac/window.rs:1709`); and before the keymap runs at all, GPUI walks the focus
+   path's key listeners and stops if any of them stops propagation (`src/window.rs:3878`). Either could be
+   consuming a keystroke whose key is empty.
+2. **The binding fires and the command refuses.** `ToggleCodeBlock` is gated by
+   `markdown_formatting_document()`, so a focused editor on a Markdown document is required.
+
+The second cannot be ruled out, and the reason is itself a defect worth fixing: **`ToggleCodeBlock` has no
+second entry point.** It is registered in `keymap.rs`, handled in `window.rs` and declared in `commands.rs` —
+there is no palette entry, no menu item and no toolbar control — so the command can be invoked *only* by the
+chord that does not work. A failure therefore cannot be localised between the two explanations, and every
+attempt to fix it is a guess. That is the thing to fix first, not the chord.
+
+The remaining work, in order:
+
+1. **Give the command a layout-independent way in.** GPUI resolves a *named* key from the keycode, not from
+   the layout, so a chord such as `Cmd+Alt+Enter` is identical on every layout. Binding it is two lines, and it
+   settles the question by experiment rather than by argument: if it fences a code block, the command and its
+   gate are fine and the problem is the key name; if it does nothing, the gate is the problem and the chord was
+   never the cause.
+2. **Then the physical-keycode route recorded in ADR-0062** — a local `NSEvent` monitor matching keycode 10
+   (and 50), layout-proof by construction. It remains the right *final* answer for the key above Tab, and it is
+   the wrong thing to build before knowing whether the keymap is reached at all.
+
+The empty-key bindings are **kept**. They are correct wherever they can fire, they are inert on a layout where
+every printable key has a Command character, and removing them would discard the only name that can reach a key
+whose Command translation is empty. They are simply not sufficient on their own.
+
+ADR-0062's Verification section anticipated exactly this — *"Not verified, and it cannot be by reading: whether
+the event actually reaches the keymap"* — and its Consequences claim that the chord reaches such a key is now
+**falsified by observation**. The record is left frozen, as the append-only rule requires; the outcome lives
+here and in "What matters next".
 
 ## Changed / new files
 
@@ -201,6 +249,7 @@ recorded fallback if the empty key proves unreliable).
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **passed** (exit 0). One finding was fixed on the way: `filter_bounds_for` cloned an `Option<Bounds<Pixels>>` that is `Copy` (`clone_on_copy`). The only remaining output is a `future-incompat` **warning** about the transitive `block` and `proc-macro-error2` crates, which is informational and not a lint. |
 | `cargo test --workspace --locked` | **passed** (exit 0; 21 suites, **622 tests**, 0 failed — baseline 605; 11 `filter_field` tests from the first pass, five more from the third, and the chord test from the fourth) |
 | `cargo deny check` | **not-run** — `cargo deny` is not installed in this environment |
+| manual: the code-block chord on the reporting layout | **FAILED** — `Cmd` + the key above Tab does nothing on Russian – PC after the fourth pass. This is the one check that did not pass, and it is the reason the report's status line is qualified. The keymap half is pinned by a test and a guard; the half that is not is whether the keystroke reaches the keymap at all, and it is unresolved (see "Not fixed: what remains"). |
 
 ## Architecture decisions
 
@@ -377,16 +426,24 @@ fenced code block):
   highlight calls `ReadAloudState::is_audible()` directly, deliberately, so a paused session still shows the
   passage). A reader who pauses sees the passage marked but no "sound is playing" glyph — which is the correct
   pair of answers to the two different questions, but it is a pair a reader has to learn rather than assume.
+* **The empty-key chord does not work, and this is the outcome, not a caveat.** It was tried on the
+  reporting machine, on the reporting layout (Russian – PC), and `Cmd+ё` still does not turn the selection
+  into a code block. The measurement above is therefore necessary but not sufficient: it proves the binding
+  *can* name the key, and the chord still does not fire. The two surviving explanations are (a) the event
+  never reaches the keymap — GPUI's macOS `keyDown` hands a Command press with no `key_char` to the **input
+  context first**, and the focus path's key listeners may stop propagation before the keymap runs — or
+  (b) the binding fires and `ToggleCodeBlock` refuses. The report cannot distinguish them, because
+  `ToggleCodeBlock` has no second entry point (see the next bullet), so a failure cannot be localised.
+* **`ToggleCodeBlock` is reachable only through the chord.** It is registered in `keymap.rs`, handled in
+  `window.rs`, and declared in `commands.rs`; it is in no palette, no menu and no toolbar. That is why the
+  chord's failure is a dead end rather than a bug hunt: with one entry point there is nothing to bisect
+  against, and no way to ask "does the command work when it is not the chord that is broken?".
 * The empty-key chord is **inert** on a layout where every printable key has a Command character (ABC, for
   instance): it can never fire there, and it is not wrong, just unused. On a layout that gives *several*
   printable keys an empty Command character the binding fires for all of them — a chord doing something on a
-  key the reader did not expect. On the layouts measured there is exactly one such key.
-* **Whether the chord actually reaches the keymap on the reporting machine is unverified.** GPUI's macOS
-  `keyDown` hands a Command press with no `key_char` to the **input context first** and only runs the keymap
-  if the input context declines — the same path every working Command chord in the app takes (`Cmd+C`
-  included), so the expectation is that it declines. But it is an expectation, not a result: the guard, the
-  test and the ADR all stop at the keymap's edge. If the chord still does nothing on that layout, the
-  physical-keycode monitor recorded in ADR-0062 is the next step.
+  key the reader did not expect. On the layouts measured there is exactly one such key. This is now a
+  secondary concern: the binding does not fire on the one layout where it was supposed to, so its blast
+  radius is not the thing to fix first.
 * The chord is bound to an **empty key**, which is invisible in any UI that lists shortcuts: the shell has no
   such list today (see "What matters next"), so nothing displays a chord that reads as blank. A future
   shortcut-inventory surface will have to decide how to render it.
@@ -419,11 +476,24 @@ fenced code block):
    needs; a label containing the query three times shows one marked span. Returning a `Vec<Range>` would need
    a decision about overlap and about how many marks are useful before the row becomes noise — a small design
    question, not a small edit.
-7. **Confirm the chord on a real build, on the reporting layout.** The keymap half is pinned by a test and a
-   guard; the half that is not is whether the input context lets the event through (see "Known limitations").
-   If it does not, the physical-keycode monitor in ADR-0062 is the fallback, and it would also remove the
-   empty-key binding's blast radius — which is the argument for doing it eventually even if the empty key
-   works today.
+7. **NEEDS FURTHER WORK — the code-block chord is still broken on the reporting layout.** This is the one
+   item in this report that is a failure rather than a deferral. `Cmd+ё` (the key above Tab on Russian – PC)
+   does not turn the selection into a code block, and the fourth pass did not fix it. What is *done* and
+   frozen: the measurement, the empty-key binding, the unit test, the guard `PY58L`, and ADR-0062. What is
+   *not* done is the part that matters to the reader. The ordered work, chosen so the next experiment
+   settles the ambiguity instead of guessing at it:
+   a. **Add a layout-independent named-key chord first, and keep the empty-key binding.** A named key such
+      as `Cmd+Alt+Enter` is resolved by GPUI from the **keycode**, so it is identical on every layout and
+      cannot be defeated by a layout that gives a printable key no Command character. If that chord fires,
+      the fault is in how the empty key is named or matched — the physical-key monitor below then has a
+      target. If it also does nothing, the fault is *after* the keymap (the command, or the event never
+      arriving), and the monitor is the wrong fix.
+   b. **Then build the physical-keycode `NSEvent` monitor recorded in ADR-0062**, if (a) points at the
+      naming. It keys off the keycode rather than a character, which is what the empty key cannot express,
+      and it also removes the empty-key binding's blast radius.
+   c. **Give `ToggleCodeBlock` a second entry point** — the "Formatting" group in item 1. This is not only
+      discoverability: it is the only way to tell "the chord did not fire" from "the command refused",
+      because it gives the command a path that does not go through the chord.
 8. **A shortcut-inventory surface.** The chord question keeps surfacing because the shell has no list of its
    own chords, and request 4's discoverability gap is the same gap. A surface that lists every binding would
    have made the dead chord visible long before a reader hit it — and it would have to render the empty key,

@@ -328,10 +328,34 @@ no guard, which is why it could be dead with four gates green.
   construction); a local `NSEvent` monitor matching the physical keycode (the literal fix — layout-proof, but
   needs a new platform module, `objc2-app-kit`'s `NSEvent` feature which is currently off, and unsafe FFI,
   macOS-only, for one chord; it is the recorded fallback).
-- **Unverified:** whether the event reaches the keymap on device. GPUI's macOS `keyDown` hands a Command press
-  with no `key_char` to the **input context first** (`src/platform/mac/window.rs:1709`) and only runs the
-  keymap if it declines — the same path `Cmd+C` takes, so the expectation is that it declines, but it is an
-  expectation. If the chord still does nothing, the keycode monitor is next.
+- **CONFIRMED NOT WORKING.** The reader tried it on the reporting machine, on Russian – PC, and `Cmd+ё` still
+  does nothing. The measurement above is necessary but not sufficient: it proves the binding *can* name the
+  key; the chord still does not fire. Two explanations survive and cannot be told apart today:
+  1. **The keystroke never reaches the keymap.** GPUI's macOS `keyDown` hands a Command press with no `key_char`
+     to the **input context first** (`src/platform/mac/window.rs:1709`) and only runs the keymap if it declines;
+     and the focus path's key listeners can stop propagation before the keymap runs (`src/window.rs:3878`).
+  2. **The binding fires and `ToggleCodeBlock` refuses** — it is gated by `markdown_formatting_document()`.
+  The second cannot be ruled out because **`ToggleCodeBlock` has no second entry point**: it is registered in
+  `keymap.rs`, handled in `window.rs:20430` and declared in `commands.rs:37`, with no palette, menu or toolbar
+  entry. So a failure cannot be localised, and every fix is a guess.
+
+**The remaining work, in order (this is the "needs further work" note the reader asked for).**
+1. **Give the command a layout-independent way in, first.** GPUI resolves a *named* key from the keycode, not
+   from the layout, so a chord such as `Cmd+Alt+Enter` is identical on every layout. Binding it is two lines and
+   it settles the question by experiment: if it fences a code block, the command and its gate are fine and the
+   problem is the key name; if it does nothing, the gate is the problem and the chord was never the cause.
+2. **Then the physical-keycode `NSEvent` monitor recorded in ADR-0062**, if (1) points at the naming — a local
+   monitor matching keycode 10 (and 50), layout-proof by construction. It is the right *final* answer for the
+   key above Tab and the wrong thing to build before knowing whether the keymap is reached at all.
+3. **Give `ToggleCodeBlock` a second entry point** (the "Formatting" palette group, item 1 of "What matters
+   next" in the report) — not only discoverability, but the only way to tell "the chord did not fire" from
+   "the command refused".
+
+The empty-key bindings are **kept**: they are correct wherever they can fire, inert on a layout where every
+printable key has a Command character, and removing them would discard the only name that can reach a key whose
+Command translation is empty. They are simply not sufficient on their own. ADR-0062's Verification section
+anticipated exactly this (*"Not verified … whether the event actually reaches the keymap"*) and its
+Consequences claim is now **falsified by observation**; the record stays frozen, as append-only requires.
 
 ---
 
@@ -443,6 +467,13 @@ requires all four files, all four index lines, and the `Supersedes:` marker in A
 **One clippy finding, fixed:** `filter_bounds_for` cloned an `Option<Bounds<Pixels>>` that is `Copy`
 (`clone_on_copy`). The only remaining clippy output is a `future-incompat` warning about the transitive
 `block` / `proc-macro-error2` crates — informational, not a lint.
+
+**The one failure.** Four gates green, probe 85/85 non-vacuous, and the iteration still ships one broken
+request: the code-block chord does not fire on Russian – PC. It is worth stating plainly in the closing log
+because the gates cannot see it. A gate proves what it looks at; the manual check is the only gate that looks
+at the *reader's keyboard*, and it is the only one that failed. The report's status line is qualified for this
+reason, the "Checks" table carries the failure as a row, and the ordered remaining work is in §3.8 above and
+in "What matters next" item 7 of the report.
 
 **Tree pristine** after every probe run: no `*.probebak`, `git status` shows only the intended iteration-58
 paths.
