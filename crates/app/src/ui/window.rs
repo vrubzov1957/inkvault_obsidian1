@@ -85,11 +85,11 @@ use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, BorderStyle, Bounds, ClipboardItem, Context,
     Corners, CursorStyle, DefiniteLength, Edges, ElementInputHandler, Entity, EntityInputHandler,
     FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Render, Rgba, ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement,
-    StyledText, TextAlign, TextLayout, TextRun, Timer, UTF16Selection, WeakEntity, Window,
-    WindowControlArea, canvas, div, fill, font, img, list, outline, prelude::*, px, relative, rems,
-    size,
+    ListOffset, ListScrollEvent, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent, ShapedLine, SharedString,
+    StatefulInteractiveElement, StyledText, TextAlign, TextLayout, TextRun, Timer, UTF16Selection,
+    WeakEntity, Window, WindowControlArea, canvas, div, fill, font, img, list, outline, prelude::*,
+    px, relative, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -6709,6 +6709,7 @@ impl WorkspaceWindow {
         workspace.read_aloud_backend = workspace
             .read_aloud_backend_from_settings()
             .unwrap_or(SpeechBackend::System);
+        workspace.install_sidebar_scroll_handlers(cx);
         // Legacy session tabs are migrated to flow tabs on the first coalesced session flush.
         workspace.mark_session_dirty();
         workspace
@@ -7554,10 +7555,11 @@ impl WorkspaceWindow {
             .as_ref()
             .and_then(|plan| self.vault.documents.get(&plan.document_id))
             .map(|document| document.file_id);
-        if let Some(file_id) = spoken_file
-            && self.vault.active_file() != Some(file_id)
-        {
-            self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+        if let Some(file_id) = spoken_file {
+            // "To file" is a request to be put in front of the spoken note, so it takes the same
+            // three-way route the status-bar speaker takes: an existing tab for the file wins, the
+            // current tab is used only when it is free, and a pinned tab is left alone.
+            self.reveal_read_aloud_file(file_id);
         }
         if self.read_aloud.current().is_some() {
             self.ensure_current_read_aloud_visible();
@@ -7920,6 +7922,25 @@ impl WorkspaceWindow {
         self.read_aloud.is_audible() && self.read_aloud.status == PlaybackStatus::Playing
     }
 
+    /// Whether a Read Aloud session is live at all, on any note.
+    ///
+    /// A plan exists and the session has not ended: `Preparing`, `Playing` and `Paused` all count,
+    /// `Idle` has no plan (it is cleared by `stop()`), and `Finished`/`Error` leave no queue to
+    /// report. This is the same shape as [`Self::read_aloud_targets_active_document`] with the
+    /// document term dropped, and deliberately so: that predicate asks "is the voice on *this*
+    /// note", this one asks "is there a player to go back to".
+    ///
+    /// It gates the **presence** of the status-bar speaker; [`Self::read_aloud_is_audible`] gates its
+    /// colour. The two are different questions and are meant to disagree: a paused or preparing
+    /// session has a live player and no sound.
+    fn read_aloud_session_active(&self) -> bool {
+        self.read_aloud.plan.is_some()
+            && !matches!(
+                self.read_aloud.status,
+                PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
+            )
+    }
+
     /// The file a document belongs to, for navigation back to the spoken note.
     fn file_id_for_document(&self, document_id: DocumentId) -> Option<FileId> {
         self.vault
@@ -7938,11 +7959,10 @@ impl WorkspaceWindow {
         let Some(document_id) = self.read_aloud.plan.as_ref().map(|plan| plan.document_id) else {
             return;
         };
-        if self.vault.active_document != Some(document_id) {
-            let Some(file_id) = self.file_id_for_document(document_id) else {
-                return;
-            };
-            self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+        if self.vault.active_document != Some(document_id)
+            && let Some(file_id) = self.file_id_for_document(document_id)
+        {
+            self.reveal_read_aloud_file(file_id);
         }
         // Scrolls to the spoken line, and moves the caret itself only when follow is on.
         self.ensure_current_read_aloud_visible();
@@ -7960,6 +7980,36 @@ impl WorkspaceWindow {
         }
         window.focus(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Put the reader in front of a note Read Aloud is speaking, without destroying a tab.
+    ///
+    /// Three outcomes, in this order:
+    ///
+    /// 1. **A tab already shows the file** → focus that tab. The file is on screen; replacing the
+    ///    tab in front of the reader would close a place they were in for no reason.
+    /// 2. **The current tab can take it** (a tab exists and is not pinned) → open the file in it.
+    /// 3. **Neither** — the current tab is locked to another file, or there is no tab at all → open
+    ///    a new tab.
+    ///
+    /// The third case is why this cannot simply be [`NavigationDisposition::CurrentTab`]: that
+    /// request is *refused* for a pinned tab (`navigate_to_file` shows "Tab is locked"), and a click
+    /// that visibly does nothing is exactly the defect this exists to fix. The lock is a statement
+    /// about the current tab's content, and honouring it means going somewhere else — not staying
+    /// put.
+    fn reveal_read_aloud_file(&mut self, file_id: FileId) {
+        if let Some(tab_id) = self.vault.tab_showing_file(file_id) {
+            if self.vault.active_tab != Some(tab_id) {
+                self.activate_tab_flow(tab_id);
+            }
+            return;
+        }
+        let disposition = if self.vault.active_tab.is_some() && !self.vault.active_tab_is_locked() {
+            NavigationDisposition::CurrentTab
+        } else {
+            NavigationDisposition::NewTab
+        };
+        self.navigate_to_file(file_id, disposition);
     }
 
     fn queue_read_aloud_window(&mut self, generation: u64) {
@@ -19020,7 +19070,7 @@ impl WorkspaceWindow {
         self.search.mode = SearchMode::None;
         self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::Tree;
-        self.request_sidebar_reveal_for_active_file();
+        self.enter_sidebar_file_view(SidebarFileView::Tree);
         self.set_sidebar_visible(true, cx);
     }
 
@@ -19028,8 +19078,34 @@ impl WorkspaceWindow {
         self.search.mode = SearchMode::None;
         self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::FlatFiles;
-        self.request_sidebar_reveal_for_active_file();
+        self.enter_sidebar_file_view(SidebarFileView::Flat);
         self.set_sidebar_visible(true, cx);
+    }
+
+    /// What showing a file panel means for the list's scroll: follow centres, otherwise the reader's
+    /// remembered position comes back.
+    ///
+    /// The two modes own two `ListState`s, so a switch between them does not lose either position by
+    /// itself — the list *is* the memory of where it was. What a switch can lose is the reader's
+    /// position, because follow's centring moves whichever list is on screen: once the tree has been
+    /// centred on the active file, its own offset is no longer where the reader left it. So the rule
+    /// is stated once, here, and both switches ask it: **following → centred reveal; not following →
+    /// re-arm the remembered top for the mode being shown.** Restoring is skipped when the list is
+    /// already at that row (see `restore_pending_tree_scroll`), so the common case costs nothing and
+    /// the reader's sub-row offset is not snapped away.
+    fn enter_sidebar_file_view(&mut self, view: SidebarFileView) {
+        if self.vault.session.sidebar_follow_active_file {
+            self.request_sidebar_reveal_for_active_file();
+            return;
+        }
+        match view {
+            SidebarFileView::Tree => {
+                self.pending_tree_scroll_restore = self.vault.session.sidebar_tree_top_path.clone();
+            }
+            SidebarFileView::Flat => {
+                self.pending_flat_scroll_restore = self.vault.session.sidebar_flat_top_path.clone();
+            }
+        }
     }
 
     fn show_git_changes(&mut self, cx: &mut Context<Self>) {
@@ -19920,7 +19996,13 @@ impl WorkspaceWindow {
             return;
         };
         match kind {
-            ScrollbarKind::Tree => self.tree_list.scrollbar_drag_started(),
+            ScrollbarKind::Tree => {
+                // The custom scrollbar drives the list through `scroll_to`, which the wheel handler
+                // cannot see, so the reader's drag has to end follow here or the thumb would be
+                // pulled back under the cursor on the next frame.
+                self.disable_sidebar_follow_for_manual_scroll();
+                self.tree_list.scrollbar_drag_started();
+            }
             ScrollbarKind::Editor => {
                 self.disable_read_aloud_follow_for_manual_scroll();
                 self.editor_list.scrollbar_drag_started();
@@ -21537,7 +21619,77 @@ impl WorkspaceWindow {
             self.expand_tree_ancestors_for_file(file_id);
         }
         self.pending_sidebar_reveal = Some(file_id);
+        // Following is centring, not merely revealing. The reveal that stops at the nearest edge is
+        // the right answer for "the app moved the reader somewhere" (a rename, a jump), but follow
+        // is a mode the reader asked for: it says "keep this file in the middle of the list", and a
+        // file parked against the top or bottom edge of the viewport is exactly the state the mode
+        // exists to avoid. The centre is the only position that is stable as the reader moves
+        // between tabs — an edge reveal drifts every time the file's index changes by one.
+        self.pending_sidebar_reveal_center = true;
+    }
+
+    /// A wheel or a scrollbar drag over the file list is the reader taking the scroll back.
+    ///
+    /// Follow is a *mode* over the list's scroll position, so the two cannot both own it. The
+    /// reader's hand wins: the same rule the editor's Read Aloud follow already follows
+    /// ([`Self::disable_read_aloud_follow_for_manual_scroll`]), applied to the sidebar flag. Without
+    /// it, follow would keep yanking the list back to the active file under the reader's cursor and
+    /// scrolling the sidebar would be impossible while the mode was on.
+    ///
+    /// The pending reveal is dropped with the flag for the same reason: a reveal that was queued but
+    /// not yet consumed would otherwise fire on the next frame and move the list one last time, after
+    /// the reader had already taken over.
+    fn disable_sidebar_follow_for_manual_scroll(&mut self) {
+        if !self.vault.session.sidebar_follow_active_file {
+            return;
+        }
+        self.vault.session.sidebar_follow_active_file = false;
+        self.pending_sidebar_reveal = None;
         self.pending_sidebar_reveal_center = false;
+        self.mark_session_dirty();
+    }
+
+    /// Watch the two file lists for a scroll the reader performed.
+    ///
+    /// The two `ListState`s report a scroll through different doors and only one of them is the
+    /// reader's. `set_scroll_handler` fires from the wheel path alone (`StateInner::scroll`, reached
+    /// only from the `on_mouse_event` registered by `List::paint`), while `scroll_to`,
+    /// `scroll_to_reveal_item` and `scroll_by` write the offset directly and stay silent. That
+    /// asymmetry is the whole point: it is what separates "the reader took the scroll back" from
+    /// "the app moved the list for the reader", so follow's own centring and the startup restore
+    /// cannot switch follow off. The custom scrollbar is a third door and is hooked in
+    /// [`Self::begin_scrollbar_drag`], because a drag calls `scroll_to` and is therefore invisible
+    /// here.
+    ///
+    /// Installed once, from the constructor: `set_scroll_handler` replaces the handler it is given,
+    /// and building a fresh `Box` every frame would be a per-frame allocation for a listener that
+    /// never changes.
+    fn install_sidebar_scroll_handlers(&mut self, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        self.tree_list.set_scroll_handler({
+            let weak = weak.clone();
+            move |event: &ListScrollEvent, _, app| {
+                // An empty list cannot be scrolled by the reader, so a wheel over it is not a
+                // request to stop following.
+                if event.count == 0 {
+                    return;
+                }
+                let _ = weak.update(app, |this, cx| {
+                    this.disable_sidebar_follow_for_manual_scroll();
+                    cx.notify();
+                });
+            }
+        });
+        self.flat_list
+            .set_scroll_handler(move |event: &ListScrollEvent, _, app| {
+                if event.count == 0 {
+                    return;
+                }
+                let _ = weak.update(app, |this, cx| {
+                    this.disable_sidebar_follow_for_manual_scroll();
+                    cx.notify();
+                });
+            });
     }
 
     fn toggle_sidebar_follow_active(&mut self, cx: &mut Context<Self>) {
@@ -21611,7 +21763,9 @@ impl WorkspaceWindow {
         let Some(path) = self.pending_tree_scroll_restore.take() else {
             return;
         };
-        if let Some(index) = rows.iter().position(|row| row.node.relative_path == path) {
+        if let Some(index) = rows.iter().position(|row| row.node.relative_path == path)
+            && self.tree_list.logical_scroll_top().item_ix != index
+        {
             self.tree_list.scroll_to(ListOffset {
                 item_ix: index,
                 offset_in_item: px(0.0),
@@ -21623,7 +21777,9 @@ impl WorkspaceWindow {
         let Some(path) = self.pending_flat_scroll_restore.take() else {
             return;
         };
-        if let Some(index) = rows.iter().position(|row| row.relative_path == path) {
+        if let Some(index) = rows.iter().position(|row| row.relative_path == path)
+            && self.flat_list.logical_scroll_top().item_ix != index
+        {
             self.flat_list.scroll_to(ListOffset {
                 item_ix: index,
                 offset_in_item: px(0.0),
@@ -21632,6 +21788,14 @@ impl WorkspaceWindow {
     }
 
     fn capture_sidebar_view_state_model(&mut self) -> bool {
+        // Following owns the list's scroll, so there is no reader position to remember while it is
+        // on: the top of the list is wherever follow last put it, not where the reader left it. The
+        // remembered path is deliberately frozen instead, because it is the answer to "where was the
+        // reader" and that question has no answer while a mode is driving the list. The next manual
+        // scroll ends follow and the capture resumes from the position the reader's own hand set.
+        if self.vault.session.sidebar_follow_active_file {
+            return false;
+        }
         let mut changed = false;
         if self.pending_tree_scroll_restore.is_none() && !self.tree_list_ids.is_empty() {
             let index = self
@@ -28922,13 +29086,22 @@ impl WorkspaceWindow {
         }
     }
 
-    /// The speaker the bottom bar shows while Read Aloud is producing sound.
+    /// The speaker the bottom bar shows while Read Aloud has a live player.
     ///
     /// A control rather than a readout — it is the way back to a note being read in another tab — so
     /// it is built outside the readouts gate, like the rail and the pane toggle. It sits immediately
     /// left of the save readout, which puts the two things that are true *right now* (sound is
     /// playing, the file is saved) side by side.
+    ///
+    /// **Presence and colour answer two different questions.** The button is on screen whenever the
+    /// player exists at all ([`Self::read_aloud_session_active`]) — a paused or still-preparing
+    /// session is one the reader wants to get back to, and hiding the only route to it while it is
+    /// paused made "go back to the note being read" disappear exactly when the reader had to hunt for
+    /// it. The accent marks the narrower fact that sound is coming out
+    /// ([`Self::read_aloud_is_audible`]), so the same control reads as "a session is live" and "a
+    /// session is live *and audible*" without a second widget.
     fn status_read_aloud_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let audible = self.read_aloud_is_audible();
         let spoken_file = self
             .read_aloud
             .plan
@@ -28937,7 +29110,14 @@ impl WorkspaceWindow {
         let tooltip = SharedString::from(
             spoken_file
                 .and_then(|file_id| self.vault.tree.node(file_id))
-                .map(|node| format!("Read Aloud is reading {} — go to the position", node.name))
+                .map(|node| {
+                    let verb = if audible {
+                        "is reading"
+                    } else {
+                        "is paused on"
+                    };
+                    format!("Read Aloud {verb} {} — go to the position", node.name)
+                })
                 .unwrap_or_else(|| {
                     "Read Aloud is playing — go to the position being read".to_owned()
                 }),
@@ -28960,7 +29140,11 @@ impl WorkspaceWindow {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.follow_read_aloud_position(window, cx);
             }))
-            .child(icons::icon(icons::TTS_SPEAKER, 12.0, ICON_MUTED))
+            .child(icons::icon(
+                icons::TTS_SPEAKER,
+                12.0,
+                if audible { ACCENT } else { ICON_MUTED },
+            ))
     }
 
     /// The bottom bar: the sidebar toggle and the mode rail on the left, the file readouts and the
@@ -28983,9 +29167,10 @@ impl WorkspaceWindow {
     fn render_status(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let rail = self.render_activity_rail(cx);
         // Built before the chain so the speaker is one `&mut cx` borrow rather than a closure that
-        // captures the context; it is present only while sound is actually playing.
+        // captures the context; it is present whenever a Read Aloud player exists, and the accent on
+        // the glyph is what says whether it is producing sound right now.
         let read_aloud_button = self
-            .read_aloud_is_audible()
+            .read_aloud_session_active()
             .then(|| self.status_read_aloud_button(cx));
         let readouts = self.app.settings.show_status_bar;
         let save = self

@@ -299,6 +299,22 @@ impl VaultModel {
         self.active_tab().is_some_and(|tab| tab.locked)
     }
 
+    /// The tab currently showing `file_id`, preferring the active one.
+    ///
+    /// A file can be open in more than one tab; the active tab wins when it is one of them, because
+    /// "go to this file" must never move the reader off a tab that is already showing it. The
+    /// fallback is the first match in tab order, which is stable across renders and is the tab a
+    /// reader scanning the strip would name.
+    ///
+    /// This answers "is this file already on screen somewhere", which is the question a navigation
+    /// request has to ask before it decides to replace the current tab: replacing a tab when the
+    /// file is already open in another one silently throws away the reader's place in the file in
+    /// front of them.
+    #[must_use]
+    pub fn tab_showing_file(&self, file_id: FileId) -> Option<TabId> {
+        tab_showing_file_in(&self.tabs, self.active_tab, file_id)
+    }
+
     pub fn go_back(&mut self) -> Option<FileId> {
         if self.active_tab_is_locked() {
             return None;
@@ -616,6 +632,32 @@ fn trim_history(history: &mut Vec<FileId>) {
     }
 }
 
+/// The tab showing `file_id`, preferring the active one.
+///
+/// A file can be open in more than one tab; the active tab wins when it is one of them, because
+/// "go to this file" must never move the reader off a tab that is already showing it. The fallback
+/// is the first match in tab order, which is stable across renders and is the tab a reader scanning
+/// the strip would name.
+///
+/// This answers "is this file already on screen somewhere", which is the question a navigation
+/// request has to ask before it decides to replace the current tab: replacing a tab when the file is
+/// already open in another one silently throws away the reader's place in the file in front of them.
+fn tab_showing_file_in(
+    tabs: &[NavigationTab],
+    active_tab: Option<TabId>,
+    file_id: FileId,
+) -> Option<TabId> {
+    if active_tab.is_some_and(|id| {
+        tabs.iter()
+            .any(|tab| tab.id == id && tab.current_file == Some(file_id))
+    }) {
+        return active_tab;
+    }
+    tabs.iter()
+        .find(|tab| tab.current_file == Some(file_id))
+        .map(|tab| tab.id)
+}
+
 fn path_items(tree: &VaultTreeSnapshot) -> Vec<PathItem> {
     tree.nodes
         .iter()
@@ -801,5 +843,41 @@ mod tests {
             None,
             "an index outside the strip has no neighbour"
         );
+    }
+
+    #[test]
+    fn a_file_open_in_a_tab_is_found_before_a_tab_is_replaced() {
+        let tabs = [tab(1, Some(7), false), tab(2, Some(9), false)];
+        assert_eq!(
+            tab_showing_file_in(&tabs, Some(TabId(1)), FileId(9)),
+            Some(TabId(2)),
+            "the tab already showing the file is the one to focus"
+        );
+        assert_eq!(
+            tab_showing_file_in(&tabs, Some(TabId(1)), FileId(5)),
+            None,
+            "a file in no tab has no tab to focus"
+        );
+    }
+
+    #[test]
+    fn the_active_tab_wins_when_it_already_shows_the_file() {
+        let tabs = [tab(1, Some(7), false), tab(2, Some(7), false)];
+        assert_eq!(
+            tab_showing_file_in(&tabs, Some(TabId(2)), FileId(7)),
+            Some(TabId(2)),
+            "focusing the file must not move the reader off the tab they are on"
+        );
+        assert_eq!(
+            tab_showing_file_in(&tabs, None, FileId(7)),
+            Some(TabId(1)),
+            "with no active tab the first match in tab order is named"
+        );
+    }
+
+    #[test]
+    fn an_empty_tab_shows_no_file() {
+        let tabs = [tab(1, None, false)];
+        assert_eq!(tab_showing_file_in(&tabs, Some(TabId(1)), FileId(7)), None);
     }
 }

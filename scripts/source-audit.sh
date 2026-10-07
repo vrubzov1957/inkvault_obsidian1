@@ -4884,14 +4884,14 @@ assert "PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error"
     "a paused session still counts; a stopped or failed one does not"
 )
 PY58I'
-check "Iteration 58 the bottom bar shows the player speaker while sound is playing" bash -c 'python3 - <<"PY58J"
+check "Iteration 59 the bottom bar speaker is the live session and lights up while sound plays" bash -c 'python3 - <<"PY59B"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 def body(name):
     start = source.index("fn " + name + "(")
     rest = source[start + 1:]
     end = len(rest)
-    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
         found = rest.find(marker)
         if found != -1:
             end = min(end, found)
@@ -4903,7 +4903,16 @@ readouts_at = status.index(".when(readouts, |bar| {")
 assert speaker_at < readouts_at, (
     "the speaker leads the strip and is outside the readouts gate, so it sits left of the save readout"
 )
-assert "let read_aloud_button = self\n            .read_aloud_is_audible()\n            .then(|| self.status_read_aloud_button(cx));" in status, status
+# Presence is the session, not the sound: the button is built while a player exists, so a paused or
+# still-preparing session still has a route back to the note it is reading.
+assert "let read_aloud_button = self\n            .read_aloud_session_active()\n            .then(|| self.status_read_aloud_button(cx));" in status, status
+session = body("read_aloud_session_active")
+assert "self.read_aloud.plan.is_some()" in session, (
+    "a live session is a plan that exists; Idle clears the plan, so a status test alone is not enough"
+)
+assert "PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error" in session, (
+    "a paused or preparing session still has a player to go back to; a stopped or failed one does not"
+)
 audible = body("read_aloud_is_audible")
 assert (
     "self.read_aloud.is_audible() && self.read_aloud.status == PlaybackStatus::Playing" in audible
@@ -4915,19 +4924,18 @@ assert (
 button = body("status_read_aloud_button")
 assert ".id(\"status-read-aloud\")" in button, button
 assert "this.follow_read_aloud_position(window, cx);" in button, button
-assert "icons::icon(icons::TTS_SPEAKER, 12.0, ICON_MUTED)" in button, button
-assert "icons::icon(icons::TTS_SPEAKER, 12.0, ACCENT)" not in button, (
-    "the status speaker wears the chrome grey too, so the two indicators read as one family"
+assert "let audible = self.read_aloud_is_audible();" in button, (
+    "the colour asks the narrower question, once, at the top of the button"
+)
+assert "if audible { ACCENT } else { ICON_MUTED }" in button, (
+    "the accent marks sound right now; the chrome grey marks a live session that is silent"
 )
 follow = body("follow_read_aloud_position")
-assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" in follow, (
-    "a note being read in another tab is opened before the position is shown"
-)
 assert "self.ensure_current_read_aloud_visible();" in follow, follow
 assert "document.editor.set_cursor(placed, false).is_ok()" in follow, (
     "the click places the caret at the spoken chunk even when follow is off"
 )
-PY58J'
+PY59B'
 check "Iteration 58 the filtered rows mark the text that matched" bash -c 'python3 - <<"PY58K"
 from pathlib import Path
 field = Path("crates/app/src/ui/filter_field.rs").read_text(encoding="utf-8")
@@ -5012,6 +5020,186 @@ flat = re.sub(r"\s+", " ", source)
 assert "assert_eq!( empty.key, \"\", \"the binding is on the empty key or it is on nothing\" );" in flat, \
     "the test must assert the empty key"
 PY58L'
+check "Iteration 59 the go-to-file control reuses a tab instead of clobbering one" bash -c 'python3 - <<"PY59A"
+from pathlib import Path
+model = Path("crates/app/src/models/vault_model.rs").read_text(encoding="utf-8")
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def method(source, name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+def toplevel(source, name):
+    start = source.index("fn " + name + "(")
+    return source[start : source.index("\n}\n", start) + 3]
+
+# The lookup answers "is this file already on screen somewhere". The active tab is named only when it
+# is the one showing the file, so focusing a file never moves the reader off the tab they are on; the
+# fallback is the first tab in tab order that shows it.
+lookup = toplevel(model, "tab_showing_file_in")
+assert "if active_tab.is_some_and(|id| {" in lookup, lookup
+assert "tab.id == id && tab.current_file == Some(file_id)" in lookup, (
+    "the active tab is named only when it is itself showing the file"
+)
+assert ".find(|tab| tab.current_file == Some(file_id))" in lookup, (
+    "the fallback is the first tab in tab order that shows the file"
+)
+assert "tab_showing_file_in(&self.tabs, self.active_tab, file_id)" in method(model, "tab_showing_file"), (
+    "the model method asks the one rule rather than repeating it"
+)
+
+# Three outcomes, in order: an existing tab wins, the current tab takes the file only when it is
+# free, and a pinned tab or an empty strip means a new tab. A refusal is what the request replaces.
+reveal = method(window, "reveal_read_aloud_file")
+assert "if let Some(tab_id) = self.vault.tab_showing_file(file_id) {" in reveal, reveal
+assert "self.activate_tab_flow(tab_id);" in reveal, "an existing tab is focused, not replaced"
+assert "if self.vault.active_tab.is_some() && !self.vault.active_tab_is_locked() {" in reveal, (
+    "the current tab is used only when a tab exists and is not pinned"
+)
+assert "NavigationDisposition::CurrentTab" in reveal, reveal
+assert "NavigationDisposition::NewTab" in reveal, (
+    "a pinned tab means a new tab; going nowhere is the defect this replaces"
+)
+
+# Both doors ask it, and neither still replaces the current tab on its own.
+jump = method(window, "jump_to_current_read_aloud_chunk")
+assert "self.reveal_read_aloud_file(file_id);" in jump, jump
+assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" not in jump, (
+    "To file must not go straight to the current tab any more"
+)
+follow = method(window, "follow_read_aloud_position")
+assert "self.reveal_read_aloud_file(file_id);" in follow, follow
+assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" not in follow, (
+    "the status speaker takes the same route as To file"
+)
+PY59A'
+check "Iteration 59 a manual scroll of the file list ends the follow" bash -c 'python3 - <<"PY59C"
+from pathlib import Path
+import re
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+# The reader taking the scroll back is the one event that ends follow, and it has to leave no queued
+# reveal behind: a pending reveal would fire on the next frame and move the list one last time, after
+# the reader had already taken over.
+disable = body("disable_sidebar_follow_for_manual_scroll")
+assert "if !self.vault.session.sidebar_follow_active_file {" in disable, disable
+assert "self.vault.session.sidebar_follow_active_file = false;" in disable, (
+    "the flag itself is what the icon reads, so the icon cannot disagree with the list"
+)
+assert "self.pending_sidebar_reveal = None;" in disable, disable
+assert "self.pending_sidebar_reveal_center = false;" in disable, disable
+assert "self.mark_session_dirty();" in disable, "the choice is persisted like the toggle it replaces"
+
+# The wheel is the reader; `scroll_to` is the app. Only the wheel path calls the scroll handler, which
+# is what makes this hook unable to fire from the follow own centring or the startup restore.
+install = body("install_sidebar_scroll_handlers")
+assert install.count("set_scroll_handler") == 2, install
+assert "self.tree_list" in install, "the tree view reports the reader own scroll"
+assert "self.flat_list" in install, "the flat view reports the reader own scroll"
+assert install.count("if event.count == 0 {") == 2, (
+    "an empty list cannot be scrolled, so a wheel over it is not a request to stop following"
+)
+assert install.count("this.disable_sidebar_follow_for_manual_scroll();") == 2, install
+assert install.count("cx.notify();") == 2, (
+    "the icon is painted by this view, so the handler repaints it rather than relying on the list"
+)
+assert "workspace.install_sidebar_scroll_handlers(cx);" in source, (
+    "installed once from the constructor, not per frame"
+)
+
+# The custom scrollbar drives the list through `scroll_to`, which the wheel handler cannot see, so the
+# drag has to end follow itself or the thumb is pulled back under the cursor.
+drag = body("begin_scrollbar_drag")
+arm = drag[drag.index("ScrollbarKind::Tree =>"):]
+arm = arm[: arm.index("ScrollbarKind::Editor =>")]
+assert "self.disable_sidebar_follow_for_manual_scroll();" in arm, (
+    "a drag of the tree scrollbar is a reader scroll too"
+)
+assert "self.tree_list.scrollbar_drag_started();" in arm, arm
+PY59C'
+check "Iteration 59 following centres the list and the reader own position survives it" bash -c 'python3 - <<"PY59D"
+from pathlib import Path
+import re
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+# Following is centring. The request only runs while the mode is on, so reveal and centre are the same
+# request there, and the edge reveal that stops at the nearest row is not what the mode promises. The
+# clear in the no-active-file branch above is a different thing and is not read here.
+reveal = body("request_sidebar_reveal_for_active_file")
+queued = reveal[reveal.index("self.pending_sidebar_reveal = Some(file_id);"):]
+assert "self.pending_sidebar_reveal_center = true;" in queued, (
+    "follow keeps the active file in the middle of the list, not against an edge"
+)
+assert "self.pending_sidebar_reveal_center = false;" not in queued, (
+    "the reveal this function queues is always a centred one"
+)
+
+# A mode switch asks the one rule: following centres, otherwise the remembered top for that mode comes
+# back. The two lists are separate, so the switch itself loses nothing; what it can lose is the reader
+# position, because follow centring has moved the list that was on screen.
+enter = body("enter_sidebar_file_view")
+assert "if self.vault.session.sidebar_follow_active_file {" in enter, enter
+assert "self.request_sidebar_reveal_for_active_file();" in enter, enter
+assert "self.pending_tree_scroll_restore = self.vault.session.sidebar_tree_top_path.clone();" in enter, (
+    "the tree remembers its own top, separately from the flat list"
+)
+assert "self.pending_flat_scroll_restore = self.vault.session.sidebar_flat_top_path.clone();" in enter, (
+    "the flat list remembers its own top, separately from the tree"
+)
+tree_switch = body("show_file_tree")
+assert "self.enter_sidebar_file_view(SidebarFileView::Tree);" in tree_switch, tree_switch
+flat_switch = body("show_flat_files")
+assert "self.enter_sidebar_file_view(SidebarFileView::Flat);" in flat_switch, flat_switch
+
+# The remembered top is the reader position, so it is frozen while a mode owns the list: the top is
+# then wherever follow last put it, which is not an answer to "where was the reader".
+capture = flat(body("capture_sidebar_view_state_model"))
+assert "if self.vault.session.sidebar_follow_active_file { return false; }" in capture, (
+    "follow owns the scroll, so there is no reader position to record while it is on"
+)
+
+# Restoring a remembered top must not snap the reader sub-row offset to the row top when the list is
+# already there: the row is the memory, the offset inside it is the reader own.
+for name, list_field in (
+    ("restore_pending_tree_scroll", "self.tree_list"),
+    ("restore_pending_flat_scroll", "self.flat_list"),
+):
+    restore = body(name)
+    assert "&& " + list_field + ".logical_scroll_top().item_ix != index" in restore, (
+        name + " must skip the scroll when the list already sits on the remembered row"
+    )
+PY59D'
 check "Iteration 58 decision record and report are bundled" bash -c '
   test -f docs/adr/0059-iteration-58-a-heading-filter-in-the-outline-strip.md &&
   grep -q "ADR-0059" docs/adr/README.md &&
@@ -5023,6 +5211,13 @@ check "Iteration 58 decision record and report are bundled" bash -c '
   test -f docs/adr/0062-iteration-58-fourth-pass-the-code-block-chord-names-a-key-with-no-command-character.md &&
   grep -q "ADR-0062" docs/adr/README.md &&
   test -f docs/iteration_reports/inkvault-iteration-58-report.md
+'
+
+check "Iteration 59 decision record and report are bundled" bash -c '
+  test -f docs/adr/0063-iteration-59-going-to-the-spoken-note-reuses-a-tab-and-follow-yields-to-the-reader.md &&
+  grep -q "ADR-0063" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0063-iteration-59-going-to-the-spoken-note-reuses-a-tab-and-follow-yields-to-the-reader.md &&
+  test -f docs/iteration_reports/inkvault-iteration-59-report.md
 '
 
 audit_end_ms=$(date +%s)
