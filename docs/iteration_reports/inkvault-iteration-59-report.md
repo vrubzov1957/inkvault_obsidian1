@@ -319,3 +319,10 @@ performed inside the function the handler calls. Both now fail the audit instead
   gpui test harness (`TestAppContext` appears nowhere), so no automated test can press a wheel: the panic
   is reachable only through a real window's event dispatch. The guard pins the structure; the rebuild
   confirms the behaviour.
+* **Confirmed after the correction.** The reader rebuilt and installed the fixed app
+  (`/Applications/InkVault.app`, `CFBundleVersion 20261008.001532`) and scrolling the file list no longer
+  crashes. The build was additionally attributed to the fixed source without any symbols: Rust embeds
+  `file:line` in every `tracing!` macro, and the fourteen highest `ui/window.rs:<line>` references found in
+  the binary land **exactly** on `tracing!` calls in the corrected source — under the alternative
+  hypothesis (a pre-fix build, whose references would be shifted by the 45 lines this fix inserts) they
+  would not.
