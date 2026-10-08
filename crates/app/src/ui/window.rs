@@ -6114,6 +6114,14 @@ pub struct WorkspaceWindow {
     search_results_revealed: Option<(u64, usize)>,
     pending_sidebar_reveal: Option<FileId>,
     pending_sidebar_reveal_center: bool,
+    /// A session capture+persist a sidebar scroll handler asked for but may not perform itself.
+    ///
+    /// `set_scroll_handler` is invoked from `StateInner::scroll` while the list's own `RefCell` is
+    /// `borrow_mut`'d, so a handler that reaches `capture_sidebar_view_state_model` — which reads
+    /// `ListState::logical_scroll_top()` — re-enters the cell and aborts the process with
+    /// `already borrowed: BorrowMutError`. The request is queued here and applied by [`Self::tick`],
+    /// at most one `EVENT_PUMP` later, where no list borrow is held.
+    deferred_session_dirty: bool,
     pending_tree_scroll_restore: Option<VaultRelativePath>,
     pending_flat_scroll_restore: Option<VaultRelativePath>,
     last_sidebar_view_state_capture: Option<Instant>,
@@ -6560,6 +6568,7 @@ impl WorkspaceWindow {
             search_results_revealed: None,
             pending_sidebar_reveal: None,
             pending_sidebar_reveal_center: false,
+            deferred_session_dirty: false,
             pending_tree_scroll_restore: initial_tree_scroll_restore,
             pending_flat_scroll_restore: initial_flat_scroll_restore,
             last_sidebar_view_state_capture: None,
@@ -6954,6 +6963,10 @@ impl WorkspaceWindow {
         changed |= self.maybe_auto_commit_git();
         changed |= self.maybe_dispatch_minimap();
         changed |= self.capture_live_view_state_if_changed();
+        // Drains a persist queued by a sidebar scroll handler, which cannot capture the position
+        // itself because it runs inside the list's own `RefCell` borrow. Ahead of the capture below so
+        // the reader's new top row is recorded by this same frame.
+        changed |= self.apply_deferred_session_dirty();
         changed |= self.capture_sidebar_view_state_if_changed();
         changed |= self.maybe_persist_session();
         changed |= self.maybe_persist_decorations();
@@ -21639,6 +21652,14 @@ impl WorkspaceWindow {
     /// The pending reveal is dropped with the flag for the same reason: a reveal that was queued but
     /// not yet consumed would otherwise fire on the next frame and move the list one last time, after
     /// the reader had already taken over.
+    ///
+    /// **The persist is queued, not performed.** This function is reachable from
+    /// [`Self::install_sidebar_scroll_handlers`], which gpui calls while the list's own `RefCell` is
+    /// `borrow_mut`'d; `mark_session_dirty` reaches `capture_sidebar_view_state_model`, which *reads*
+    /// that same list, so calling it here would re-enter the cell and abort the process with
+    /// `already borrowed: BorrowMutError`. Clearing the flag and dropping the reveal are plain field
+    /// writes and stay here, so the icon and the list agree on the same frame; only the capture moves
+    /// to [`Self::tick`] via [`Self::deferred_session_dirty`].
     fn disable_sidebar_follow_for_manual_scroll(&mut self) {
         if !self.vault.session.sidebar_follow_active_file {
             return;
@@ -21646,7 +21667,24 @@ impl WorkspaceWindow {
         self.vault.session.sidebar_follow_active_file = false;
         self.pending_sidebar_reveal = None;
         self.pending_sidebar_reveal_center = false;
+        self.deferred_session_dirty = true;
+    }
+
+    /// Perform a session capture+persist a scroll handler queued instead of performing.
+    ///
+    /// The sidebar's scroll handlers run inside the list's own `RefCell` borrow, and the capture reads
+    /// `ListState::logical_scroll_top()`, so the capture cannot run there (see
+    /// [`Self::deferred_session_dirty`]). It runs here, on the pump, where no list borrow is held —
+    /// and the reader's new top row is already in the list by then, because `StateInner::scroll`
+    /// writes `logical_scroll_top` *before* it calls the handler. So the position this records is the
+    /// one the reader just scrolled to, which is exactly what "scrolling remembers where the reader
+    /// left it" promises.
+    fn apply_deferred_session_dirty(&mut self) -> bool {
+        if !std::mem::take(&mut self.deferred_session_dirty) {
+            return false;
+        }
         self.mark_session_dirty();
+        true
     }
 
     /// Watch the two file lists for a scroll the reader performed.
@@ -21664,6 +21702,13 @@ impl WorkspaceWindow {
     /// Installed once, from the constructor: `set_scroll_handler` replaces the handler it is given,
     /// and building a fresh `Box` every frame would be a per-frame allocation for a listener that
     /// never changes.
+    ///
+    /// **The handler must not touch either list.** gpui calls it from `StateInner::scroll` while
+    /// `list_state.0` is `borrow_mut`'d, so anything the handler reaches that reads a list state —
+    /// `logical_scroll_top()`, and through it `capture_sidebar_view_state_model`, and through *that*
+    /// `mark_session_dirty` — re-enters the cell and aborts the process with `already borrowed:
+    /// BorrowMutError`. The handler therefore only sets a flag; the work that has to read the list is
+    /// drained by [`Self::tick`] (see [`Self::deferred_session_dirty`]).
     fn install_sidebar_scroll_handlers(&mut self, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         self.tree_list.set_scroll_handler({

@@ -1,7 +1,15 @@
 # InkVault — Iteration 59 report
 
 **Date:** 2026-10-08
-**Status:** SUCCESS — all four requests built, all four gates green, every new guard proven able to fail.
+**Status:** SUCCESS, **after a correction to the shipped build.** All four requests were built and all four
+gates were green — and then the packaged build **aborted the process the moment the reader scrolled the
+file list**. The cause was in this iteration's own change, it was found from the crash report and the gpui
+source, and it is fixed, guarded and probed; see **"Correction: the shipped build crashed on a file-list
+scroll"** below. The correction is ADR-0064 and it supersedes one rule in ADR-0063.
+
+> **Read this report as two parts.** Everything down to "What the gates caught" describes the iteration as
+> it was first delivered and verified (audit `PASS=804`, 625 tests). The correction at the end adds one
+> guard, one ADR and one deferred field; the final numbers are audit `PASS=805`, 625 tests, probe 44/44.
 
 Baseline: the end of iteration 58 (`docs/iteration_reports/inkvault-iteration-58-report.md`, audit
 `PASS=800 FAIL=0`, 800 guards; 622 tests across 21 suites). This iteration is four field requests about
@@ -207,3 +215,107 @@ Unit tests (`crates/app/src/models/vault_model.rs`):
    tab) and `active_tab_is_locked` (the *current* tab's pin) are separate rules that `reveal_read_aloud_file`
    composes. If a future navigation intent needs the same three-way choice, it should ask this function
    rather than restate the composition.
+
+---
+
+## Correction: the shipped build crashed on a file-list scroll
+
+**What the reader reported.** "Rust panic (the app closes when trying to scroll the file list) — probably a
+gpui interaction problem." The crash report
+(`crash.md`, and the same report in `~/Library/Logs/DiagnosticReports/`) is
+`inkvault-2026-10-08-025903.ips`: `EXC_CRASH (SIGABRT)`, `abort() called`, on the main thread, four seconds
+after launch, with `-[NSWindow(NSEventRouting) _reallySendEvent:]` → `-[NSApplication sendEvent:]` at the
+bottom of the stack. It carries no Rust frames — the packaged binary has no function symbols — so the
+mechanism had to be established from the source rather than from the report.
+
+**First, whose code is it.** The installed binary was checked for a string that exists only in this
+iteration: `"is paused on"` (the new tooltip verb) is present, as are `"is reading"` and
+`"Clear the heading filter"`. So the crashing build **does** contain iteration 59, and the file-list scroll
+is exactly the surface this iteration changed. That ruled out "an older build, some other bug" before any
+code was read.
+
+### The mechanism
+
+`List::paint` registers the wheel listener (`gpui-0.2.2/src/elements/list.rs:1081`) and it calls
+`list_state.0.borrow_mut().scroll(…)` (`:1085`). `StateInner::scroll` invokes the installed
+`scroll_handler` **while that `borrow_mut` is still held** (`:487` → `:525`). So anything the handler
+reaches that reads the same list re-enters the `RefCell` — and `ListState::logical_scroll_top` is exactly
+such a read (`:318`, `self.0.borrow()`).
+
+The handler this iteration installed called `disable_sidebar_follow_for_manual_scroll()`, which ended with
+`self.mark_session_dirty()` → `sync_session_model()` → `capture_sidebar_view_state_model()` →
+**`self.tree_list.logical_scroll_top()`** → `already borrowed: BorrowMutError` → panic → abort. Four
+seconds after launch, on the first wheel over the file list.
+
+**This iteration had made that read unavoidable.** The early return added to the capture by ADR-0063 —
+
+```rust
+if self.vault.session.sidebar_follow_active_file {
+    return false;
+}
+```
+
+— exists so that follow's own centring is not recorded as the reader's position. But
+`disable_sidebar_follow_for_manual_scroll` clears that flag on its **first** line, so by the time the dirty
+mark reached the capture the guard was already off and the capture ran. The line meant to skip the capture
+is the line that let it happen.
+
+**Why the editor's twin never crashed.** `disable_read_aloud_follow_for_manual_scroll` looks like the same
+function for the same purpose, is registered on a wheel handler too, and is safe — because it persists
+**app settings** (`persist_app_settings`) and not the session, and app settings do not read a list. The
+parallel between the two was the trap: only the sidebar version's persist reads the list it is scrolling.
+
+### The fix (ADR-0064)
+
+The state change stays synchronous — the flag clear and the reveal drop are plain field writes, and they
+must be immediate because the flag is what the toolbar icon paints. Only the persist is queued:
+
+```rust
+// disable_sidebar_follow_for_manual_scroll
+self.vault.session.sidebar_follow_active_file = false;
+self.pending_sidebar_reveal = None;
+self.pending_sidebar_reveal_center = false;
+self.deferred_session_dirty = true;      // was: self.mark_session_dirty();
+```
+
+and drained by `tick`, one `EVENT_PUMP` (32 ms) later, where no list borrow is held. The capture is still
+correct rather than lucky: `StateInner::scroll` writes `logical_scroll_top` **before** it calls the
+handler, so by the time the pump drains the queue the list is already at the row the reader scrolled to —
+the position recorded is the reader's, which is what "scrolling remembers where the reader left it"
+promises. `tick` already exists for exactly this shape of problem and says so about another case, so the
+deferral is this codebase's established idiom, not a new mechanism.
+
+**Rejected and recorded:** making the capture tolerate a held borrow (`try_borrow` → skip). It trades a
+crash for a *silent* loss of the reader's position, and hides the next instance of the bug instead of
+preventing it.
+
+### The guard that was missing
+
+The invariant is a **re-entrancy contract**, and no guard in the repo asserted it: 804 guards, four green
+gates, and the crash still shipped. The new guard
+`Iteration 59 correction the sidebar scroll handler cannot re-enter the list it is scrolling` pins that the
+handler installer contains **no** `mark_session_dirty`, `logical_scroll_top`,
+`capture_sidebar_view_state_model` or `scroll_to`; that `disable_sidebar_follow_for_manual_scroll` queues
+instead of marking; and that the queue is drained from `tick`.
+
+Its five probe cases include the crash itself — the handler marking the session dirty, and the persist
+performed inside the function the handler calls. Both now fail the audit instead of aborting the app.
+
+### What the correction cost, and what it teaches
+
+* Gates after the correction: audit `PASS=805 FAIL=0`, `cargo fmt --all --check` exit 0, clippy exit 0,
+  625 tests across 21 suites, 0 failed. Probe `non-vacuous 44/44` (6 guard labels) on the **first** run.
+  `cargo deny` not installed → **not run**.
+* **A handler's contract is about what it may touch, not only about what it does.** The handler was
+  correct in every way the guards could see: it fired on the right door, it checked `event.count`, it
+  cleared the right flag. What it *reached* was the defect, and no guard asked that question.
+* **A guard's early return can be defeated by the line above it.** The capture's skip was written for
+  follow's centring and silently stopped applying the moment the caller cleared the flag first. Two
+  changes in one iteration, each right on its own, composed into a crash.
+* **`set_scroll_handler` is not `on_scroll_wheel`.** The editor's wheel hook is a listener on a `div`, so
+  it runs outside every list borrow; the list's own scroll handler runs *inside* one. Same idea, different
+  contract — which is why the "parallel" with the editor's follow-disabling was misleading.
+* **The runtime proof is the reader's rebuild, and that is stated rather than implied.** This repo has no
+  gpui test harness (`TestAppContext` appears nowhere), so no automated test can press a wheel: the panic
+  is reachable only through a real window's event dispatch. The guard pins the structure; the rebuild
+  confirms the behaviour.

@@ -216,3 +216,28 @@ array is `${pipestatus[1]}` — lowercase, and 1-based.) The recipe in
   green gates saw nothing because **no guard asserted it**. An accepted rule with no guard is a rule the
   code can drift away from silently.
 
+
+---
+
+## 8. Correction after shipping: the file-list scroll crashed the app
+
+The packaged build aborted on the first wheel over the file list. Full account in the report's
+"Correction" section and in **ADR-0064**; the short version:
+
+- **Cause:** gpui calls a `set_scroll_handler` callback from `StateInner::scroll` **while the list's own
+  `RefCell` is `borrow_mut`'d** (`list.rs` 1085 → 487 → 525). The handler called
+  `disable_sidebar_follow_for_manual_scroll` → `mark_session_dirty` → `sync_session_model` →
+  `capture_sidebar_view_state_model` → `self.tree_list.logical_scroll_top()` (`self.0.borrow()`, `:318`)
+  → `already borrowed: BorrowMutError` → panic → abort.
+- **Why the new early return did not save it:** the capture skips while `sidebar_follow_active_file` is
+  set, but the caller clears that flag on its first line — so the capture ran.
+- **Fix:** the state change stays synchronous; the persist is queued (`deferred_session_dirty`) and drained
+  by `tick` via `apply_deferred_session_dirty`, where no list borrow is held. The position is still the
+  reader's, because `StateInner::scroll` writes `logical_scroll_top` *before* calling the handler.
+- **Guard:** `Iteration 59 correction the sidebar scroll handler cannot re-enter the list it is scrolling`
+  (`PY59E`) — the installer must contain no `mark_session_dirty` / `logical_scroll_top` /
+  `capture_sidebar_view_state_model` / `scroll_to`.
+- **Gates after the correction:** audit `PASS=805 FAIL=0`, fmt/clippy clean, 625 tests, probe
+  `non-vacuous 47/47` (6 labels). `cargo deny` not-run.
+- **Not verified at runtime by me:** the repo has no gpui test harness, so no automated test can press a
+  wheel. The rebuild plus a real scroll is the reader's check.

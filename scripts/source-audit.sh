@@ -5107,7 +5107,10 @@ assert "self.vault.session.sidebar_follow_active_file = false;" in disable, (
 )
 assert "self.pending_sidebar_reveal = None;" in disable, disable
 assert "self.pending_sidebar_reveal_center = false;" in disable, disable
-assert "self.mark_session_dirty();" in disable, "the choice is persisted like the toggle it replaces"
+assert "self.deferred_session_dirty = true;" in disable, (
+    "the choice is persisted like the toggle it replaces -- queued for the pump, because this "
+    "function is reachable from the scroll handler and the capture reads the list it is scrolling"
+)
 
 # The wheel is the reader; `scroll_to` is the app. Only the wheel path calls the scroll handler, which
 # is what makes this hook unable to fire from the follow own centring or the startup restore.
@@ -5200,6 +5203,54 @@ for name, list_field in (
         name + " must skip the scroll when the list already sits on the remembered row"
     )
 PY59D'
+check "Iteration 59 correction the sidebar scroll handler cannot re-enter the list it is scrolling" bash -c 'python3 - <<"PY59E"
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+# gpui invokes the scroll handler from `StateInner::scroll` while the list own `RefCell` is
+# `borrow_mut` (list.rs 1085 -> 487 -> 525). Reading `logical_scroll_top()` there re-enters the cell
+# and aborts the process with `already borrowed: BorrowMutError`; `mark_session_dirty` reaches that
+# read through `capture_sidebar_view_state_model`. So the handler may set a flag and nothing else.
+install = body("install_sidebar_scroll_handlers")
+assert install.count("this.disable_sidebar_follow_for_manual_scroll();") == 2, install
+assert "mark_session_dirty" not in install, (
+    "the handler must not mark the session dirty: that reaches capture_sidebar_view_state_model, "
+    "which reads logical_scroll_top() of the very list whose borrow the handler runs inside"
+)
+assert "logical_scroll_top" not in install, install
+assert "capture_sidebar_view_state_model" not in install, install
+assert "scroll_to" not in install, (
+    "a handler that moves a list would be scrolling the list it is already scrolling"
+)
+
+# The state change itself stays synchronous, so the icon and the list agree on the same frame; only
+# the capture is queued.
+disable = body("disable_sidebar_follow_for_manual_scroll")
+assert "self.deferred_session_dirty = true;" in disable, disable
+assert "mark_session_dirty" not in disable, (
+    "this function is reachable from the scroll handler, so marking dirty here is the crash"
+)
+
+# The queue is drained on the pump, where no list borrow is held.
+flush = body("apply_deferred_session_dirty")
+assert "!std::mem::take(&mut self.deferred_session_dirty)" in flush, flush
+assert "self.mark_session_dirty();" in flush, (
+    "the queued persist is what actually marks the session dirty"
+)
+assert "changed |= self.apply_deferred_session_dirty();" in source, (
+    "the queue is drained by tick, which runs outside any list borrow"
+)
+PY59E'
 check "Iteration 58 decision record and report are bundled" bash -c '
   test -f docs/adr/0059-iteration-58-a-heading-filter-in-the-outline-strip.md &&
   grep -q "ADR-0059" docs/adr/README.md &&
@@ -5217,6 +5268,9 @@ check "Iteration 59 decision record and report are bundled" bash -c '
   test -f docs/adr/0063-iteration-59-going-to-the-spoken-note-reuses-a-tab-and-follow-yields-to-the-reader.md &&
   grep -q "ADR-0063" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0063-iteration-59-going-to-the-spoken-note-reuses-a-tab-and-follow-yields-to-the-reader.md &&
+  test -f docs/adr/0064-iteration-59-correction-the-sidebar-scroll-handler-queues-its-persist.md &&
+  grep -q "ADR-0064" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0064-iteration-59-correction-the-sidebar-scroll-handler-queues-its-persist.md &&
   test -f docs/iteration_reports/inkvault-iteration-59-report.md
 '
 
