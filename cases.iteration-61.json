@@ -1,0 +1,95 @@
+{
+  "cases": [
+    {
+      "name": "PY61A drag names a place, not a smoothed distance",
+      "breaks": [
+        "Iteration 61 a scrollbar track press pages the surface and a drag is never smoothed"
+      ],
+      "mutations": [
+        {
+          "file": "crates/app/src/ui/window.rs",
+          "find": "        let top = (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, travel);",
+          "replace": "        let top = pointer_ratio.clamp(0.0, 1.0);"
+        }
+      ]
+    },
+    {
+      "name": "PY61B the scale is fixed to MINIMAP_VISUAL_ROW_PITCH_PX",
+      "breaks": [
+        "Iteration 61 the minimap is a fixed-scale map translated by the scroll progress"
+      ],
+      "mutations": [
+        {
+          "file": "crates/app/src/ui/minimap.rs",
+          "find": "            let pitch = MINIMAP_VISUAL_ROW_PITCH_PX as f32;",
+          "replace": "            let pitch = 4.0;"
+        }
+      ]
+    },
+    {
+      "name": "PY61B the atlas is translated by the drift, not a fixed window",
+      "breaks": [
+        "Iteration 61 the minimap is a fixed-scale map translated by the scroll progress"
+      ],
+      "mutations": [
+        {
+          "file": "crates/app/src/ui/minimap.rs",
+          "find": "            let y = -(offset_rows * pitch) / scale_factor;",
+          "replace": "            let y = 0.0;"
+        }
+      ]
+    },
+    {
+      "name": "PY61C the gestures share the painter's geometry (no thumb anchor)",
+      "breaks": [
+        "Iteration 61 the minimap marker is anchored on the scrollbar thumb centre"
+      ],
+      "mutations": [
+        {
+          "file": "crates/app/src/ui/window.rs",
+          "find": "    fn minimap_band_geometry(&self) -> Option<(f32, f32, f32, f32)> {",
+          "replace": "    fn minimap_band_geometry_legacy(&self) -> Option<(f32, f32, f32, f32)> {"
+        }
+      ]
+    },
+    {
+      "name": "PY61D the editor scroll tween keeps its nine frames",
+      "breaks": [
+        "Iteration 61 the scroll tween keeps its length and the cadence is unchanged"
+      ],
+      "mutations": [
+        {
+          "file": "crates/app/src/ui/window.rs",
+          "find": "const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 9;",
+          "replace": "const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 7;"
+        }
+      ]
+    },
+    {
+      "name": "PY61D the minimap click tween stays gone",
+      "breaks": [
+        "Iteration 61 the scroll tween keeps its length and the cadence is unchanged"
+      ],
+      "mutations": [
+        {
+          "file": "crates/app/src/ui/window.rs",
+          "find": "const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);",
+          "replace": "const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);\nconst MINIMAP_SCROLL_FRAMES: u8 = 9;"
+        }
+      ]
+    },
+    {
+      "name": "bundling ADR-0071 records its predecessor",
+      "breaks": [
+        "Iteration 61 decision record and report are bundled"
+      ],
+      "mutations": [
+        {
+          "file": "docs/adr/0071-iteration-61-fifth-correction-the-minimap-follows-the-specified-model.md",
+          "find": "Supersedes:",
+          "replace": "Predecessors:"
+        }
+      ]
+    }
+  ]
+}

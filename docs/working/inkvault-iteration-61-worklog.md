@@ -370,3 +370,57 @@ audit `SUMMARY: PASS=816 FAIL=0` · fmt `--check` exit 0 · clippy exit 0 · `ca
 * **A guard label is part of the case list**: renaming or re-scoping a guard means re-filing its cases, or the
   probe reports the old name and the guard looks unproven.
 
+
+# Fifth correction (ADR-0071) — the minimap follows the specified model
+
+**Date:** 2026-10-09
+**Supersedes:** ADR-0069 and ADR-0070 in full.
+
+The fourth correction's "band is the authority, fit-or-drift window, margin follow" model still lagged, the drag
+jumped, and the band never reached the panel bottom. The field handed over an exact Sublime-style spec and this
+correction reimplements to it.
+
+## The decision
+
+* One scale `s = MINIMAP_VISUAL_ROW_PITCH_PX / editor line height`. The atlas is `H_map = H_doc × s` tall and is
+  **translated** by `mapOffset = p × (H_map − H_view)`, never clipped to a window.
+* The editor scrollbar is the single source of truth. `scrollTop → p`; both the highlight top and the map offset
+  come from `p`. Nothing else is stored.
+* Highlight height `H_slider = H_view × s` is **fixed**; its screen top `= p × (H_view − H_slider)` touches the
+  panel top at `p = 0` and bottom at `p = 1`.
+* Painter and gestures share `minimap_scroll_geometry(total, start, end, panel)` and `minimap_map_offset(total, panel, p)`
+  (now `pub` in `crates/app/src/ui/minimap.rs`).
+
+## The fix
+
+* `minimap.rs` `render`: removed `follow_window_start`, `minimap_row_pitch`, `MINIMAP_MIN_MARKER_HEIGHT_PX`, the
+  `bottom_padding_rows` parameter and the window/marker machinery. Draw the atlas at `map_height = (total_rows *
+  pitch) / scale_factor` translated by `y = -(offset_rows * pitch) / scale_factor`; draw the band at `top =
+  (top_rows * pitch) / scale_factor`, `viewport_height = (slider_rows * pitch) / scale_factor` (no height clamp).
+  `panel_rows` is the *exact* `logical_height × scale / pitch` so `H_slider` is constant; `panel_capacity` (ceiled)
+  still sizes the atlas sample budget.
+* `window.rs`: removed `minimap_marker_anchor_fraction`, `minimap_is_drifting`, `minimap_target_source_line`,
+  `animate_editor_to_minimap_ratio`, `minimap_bottom_padding_units`. Added `minimap_band_scale`,
+  `minimap_click_progress`, `minimap_band_geometry`, `minimap_total_rows`. Drag sets `p = sliderScreenTop /
+  (H_view − H_slider)`; a click computes `contentY / s − H_view / 2`; both route through `apply_scrollbar_progress`.
+* Tests rewritten to the six acceptance criteria; `the_band_height_does_not_change_during_a_scroll` compares against
+  the analytic `span.min(total).min(panel)` with a float-safe `1e-3` tolerance (the previous `f32::EPSILON` was
+  tighter than the noise from reconstructing `viewport_end = scroll + span`).
+
+## Gates
+
+audit `SUMMARY: PASS=816 FAIL=0` · fmt `--check` exit 0 · clippy exit 0 · `cargo test` 21 suites /
+**626 tests / 0 failed** · probe **non-vacuous 7/7** (`guard_probe.py` + `cases.iteration-61.json` written at last;
+the earlier "50/50" note referred to a cases file that never existed) · `cargo deny` not-run.
+
+## Durable lessons
+
+* **A clip window at a fixed pitch is the wrong object.** It couples the minimap to the editor's instantaneous
+  window, which is exactly what makes the drag chase its own tail and the band never reach the bottom. A fixed-scale
+  *translated* map removes the coupling: position comes from `p` alone.
+* **The editor scrollbar is the one source of truth.** Derive everything else; do not store a second copy that can
+  fall out of sync.
+* **Pin the analytic constant, not a sampled one.** The band-height test now asserts `slider == span.min(total).min(panel)`
+  with a tolerance wider than construction noise, so it still catches a real scroll-dependence.
+* **Write the probe when you claim it.** The "50/50" note was fiction; a guard is only proven non-vacuous by a real
+  `guard_probe.py` + cases file, which now exist (7/7).

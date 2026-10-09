@@ -507,8 +507,6 @@ const MINIMAP_AUTO_LINE_THRESHOLD: u32 = 200;
 const MINIMAP_WHEEL_LINE_PX: f32 = 20.0;
 const MINIMAP_WHEEL_SCROLL_MULTIPLIER: f32 = 4.0;
 const MINIMAP_DRAG_THRESHOLD_PX: f32 = 4.0;
-const MINIMAP_SCROLL_FRAMES: u8 = 9;
-const MINIMAP_SCROLL_FRAME: Duration = Duration::from_millis(14);
 const SCROLL_TO_TOP_FRAMES: u8 = 9;
 const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
 /// An in-document scroll tween. Nine frames of 14 ms is about 126 ms: long enough that the eye reads
@@ -4822,7 +4820,8 @@ struct ScrollbarDrag {
 #[derive(Clone, Copy, Debug)]
 struct MinimapPointerGesture {
     press_y: f32,
-    marker_height_fraction: f32,
+    /// Where in the band the reader took hold, as a panel fraction. The drag keeps that point under the
+    /// hand, so the band does not jump on the first move.
     grab_offset_fraction: f32,
     dragging: bool,
 }
@@ -16175,70 +16174,6 @@ impl WorkspaceWindow {
         EDITOR_BOTTOM_PADDING / self.editor_page_metric_row_height().max(1.0)
     }
 
-    /// The panel fraction the minimap's viewport marker should be painted at.
-    ///
-    /// The minimap panel and the editor viewport are one flex row of the same height, so this fraction
-    /// is directly usable as a minimap-panel fraction. It is the single number that lets a drifting
-    /// minimap stay visually locked to the scrollbar: the minimap places its retained window so its own
-    /// viewport marker lands on this fraction instead of on an 18 % follow margin of its own invention.
-    ///
-    /// The marker and the scrollbar thumb answer the same question -- "which part of the note is on
-    /// screen" -- and sit in the same row, so the eye compares them directly. Lining up their *tops*
-    /// makes the shorter one look offset by half the difference; the anchor is therefore the thumb's
-    /// **centre** less half the marker's own height, so the two centres coincide.
-    ///
-    /// `marker_rows` is the marker's extent in minimap visual rows (from
-    /// [`Self::minimap_viewport_rows`]), and the panel's own row count is its height converted with the
-    /// same pitch the painter uses -- so the marker's height fraction is known here rather than in the
-    /// painter, and the painter keeps taking one number. `None` means the editor has no scrollbar at
-    /// all (the document fits), which is exactly the case where the minimap must keep its own
-    /// short-document geometry and a click must jump to the exact place the reader pointed at.
-    fn minimap_marker_anchor_fraction(&self, marker_rows: f32, scale_factor: f32) -> Option<f32> {
-        let (_origin_y, viewport_height, visible_fraction, progress) =
-            self.scrollbar_metrics(ScrollbarKind::Editor)?;
-        let (thumb_top, thumb_height) = vertical_scrollbar_geometry(
-            viewport_height,
-            visible_fraction,
-            progress,
-            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
-        )?;
-        if viewport_height <= 0.5 {
-            return None;
-        }
-        let panel_rows = (viewport_height * scale_factor.max(1.0)
-            / crate::minimap::model::MINIMAP_VISUAL_ROW_PITCH_PX as f32)
-            .max(1.0);
-        let marker_fraction = (marker_rows.max(1.0) / panel_rows).clamp(0.0, 1.0);
-        let thumb_centre = (thumb_top + thumb_height / 2.0) / viewport_height;
-        Some((thumb_centre - marker_fraction / 2.0).clamp(0.0, 1.0))
-    }
-
-    /// Whether the minimap is currently drifting, i.e. the document is taller than the panel can
-    /// show at the fixed visual-row pitch. This is the same predicate the painter uses to decide
-    /// between a sliding window and a top-pinned atlas, expressed on the app side so the pointer
-    /// gesture can pick the matching navigation model.
-    fn minimap_is_drifting(&self) -> bool {
-        let Some(snapshot) = self.minimap_snapshot.as_ref() else {
-            return false;
-        };
-        let cache = self.minimap_texture_cache.borrow();
-        cache.is_drifting(snapshot)
-    }
-
-    fn minimap_target_source_line(&self, ratio: f32) -> Option<usize> {
-        let ratio = ratio.clamp(0.0, 1.0);
-        if let Some(snapshot) = self.minimap_snapshot.as_ref() {
-            let visual_row = self
-                .minimap_texture_cache
-                .borrow()
-                .visual_row_for_pointer(ratio, snapshot);
-            return Some(snapshot.source_line_for_visual_row(visual_row));
-        }
-        self.editor
-            .current_projection()
-            .map(|map| ((map.source_line_count.saturating_sub(1) as f32) * ratio).round() as usize)
-    }
-
     fn scroll_editor_to_source_line(&mut self, source_line: usize, cx: &mut Context<Self>) {
         let Some(map) = self.editor.current_projection() else {
             return;
@@ -16591,45 +16526,6 @@ impl WorkspaceWindow {
         })
         .detach();
         true
-    }
-
-    fn animate_editor_to_minimap_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
-        let Some(document_id) = self.vault.active_document else {
-            return;
-        };
-        if self.editor_is_historical_preview() {
-            return;
-        }
-        let Some(target_line) = self.minimap_target_source_line(ratio) else {
-            return;
-        };
-        let start_line = self.current_editor_top_source_line(document_id);
-        if start_line == target_line {
-            self.scroll_editor_to_source_line(target_line, cx);
-            return;
-        }
-        self.disable_read_aloud_follow_for_manual_scroll();
-        self.scroll_to_top_generation = self.scroll_to_top_generation.wrapping_add(1);
-        self.minimap_scroll_generation = self.minimap_scroll_generation.wrapping_add(1).max(1);
-        let generation = self.minimap_scroll_generation;
-        cx.spawn(async move |this, cx| {
-            for step in 1..=MINIMAP_SCROLL_FRAMES {
-                Timer::after(MINIMAP_SCROLL_FRAME).await;
-                let _ = this.update(cx, move |workspace, cx| {
-                    if workspace.minimap_scroll_generation != generation {
-                        return;
-                    }
-                    let source_line = editor_scroll_tween_line(
-                        start_line,
-                        target_line,
-                        step,
-                        MINIMAP_SCROLL_FRAMES,
-                    );
-                    workspace.scroll_editor_to_source_line(source_line, cx);
-                });
-            }
-        })
-        .detach();
     }
 
     fn scroll_editor_from_minimap_wheel(
@@ -17102,6 +16998,51 @@ impl WorkspaceWindow {
         )
     }
 
+    /// The band's share of the panel, `H_slider / H_view`, from the one geometry the painter uses.
+    ///
+    /// The band is the only thing a pointer gesture may name (ADR-0071): its height is fixed while the
+    /// viewport, the scale and the document are, and its position is `p * (1 - s)`. `None` when there is
+    /// no minimap to point at.
+    fn minimap_band_scale(&self) -> Option<f32> {
+        let (panel_rows, _p, slider, _offset) = self.minimap_band_geometry()?;
+        Some((slider / panel_rows).clamp(0.0, 1.0))
+    }
+
+    /// The scroll progress a click at panel fraction `ratio` asks for.
+    ///
+    /// `contentY = clickY + mapOffset`, then `scrollTop = contentY / s - H_view / 2`: the clicked row
+    /// ends up in the middle of the viewport. The drift has to be added back first, because the map is
+    /// translated rather than clipped.
+    fn minimap_click_progress(&self, ratio: f32) -> Option<f32> {
+        let (panel_rows, _p, slider, offset) = self.minimap_band_geometry()?;
+        let content_row = ratio.clamp(0.0, 1.0) * panel_rows + offset;
+        let top_row = content_row - slider / 2.0;
+        let travel = (self.minimap_total_rows()? - slider).max(1.0);
+        Some((top_row / travel).clamp(0.0, 1.0))
+    }
+
+    /// `(panel rows, p, band rows, map offset rows)` -- the scrollbar's geometry, read from the editor.
+    fn minimap_band_geometry(&self) -> Option<(f32, f32, f32, f32)> {
+        let map = self.editor.current_projection()?;
+        let (start, end) = self.minimap_viewport_rows(map);
+        let panel_rows = self
+            .minimap_texture_cache
+            .borrow()
+            .visible_row_capacity()
+            .max(1) as f32;
+        let total = self.minimap_total_rows()?;
+        let (p, slider, _top) =
+            crate::ui::minimap::minimap_scroll_geometry(total, start, end, panel_rows);
+        let offset = crate::ui::minimap::minimap_map_offset(total, panel_rows, p);
+        Some((panel_rows, p, slider, offset))
+    }
+
+    fn minimap_total_rows(&self) -> Option<f32> {
+        self.minimap_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.visual_row_count.max(1) as f32)
+    }
+
     fn minimap_pointer_ratio(&self, pointer_y: f32) -> Option<f32> {
         let bounds = self.minimap_interaction_bounds.borrow().as_ref().copied()?;
         let height = f32::from(bounds.size.height);
@@ -17140,20 +17081,14 @@ impl WorkspaceWindow {
             // plain click cannot be lost when the pointer-up lands on an overlay/root fallback.
             // Marker drags remain thresholded below, matching a normal scrollbar interaction.
             self.minimap_pointer_gesture = None;
-            if self.minimap_is_drifting() {
-                // A drifting minimap is locked to the scrollbar, so a panel fraction no longer names
-                // a stable document position: the atlas under the pointer is a sliding window that
-                // has already been placed for the current viewport. Clicking above the marker pages
-                // up and below it pages down, which is the gesture the same surface has in Sublime
-                // Text. A document that fits keeps the exact-jump behaviour below.
-                let direction = if local_ratio < marker_start {
-                    -1.0
-                } else {
-                    1.0
-                };
-                self.page_editor_viewport(direction, cx);
-            } else {
-                self.animate_editor_to_minimap_ratio(local_ratio, cx);
+            // A click on the map centres the viewport on the clicked row, which is the gesture the same
+            // surface has in Sublime Text: `scrollTop = clamp(contentY / s - H_view / 2, 0, H_doc - H_view)`
+            // with `contentY = clickY + mapOffset`. Everything else follows from the scroll position.
+            if let Some(target) = self.minimap_click_progress(local_ratio)
+                && let Some((_origin_y, viewport_height, _visible_fraction, _progress)) =
+                    self.scrollbar_metrics(ScrollbarKind::Editor)
+            {
+                self.apply_scrollbar_progress(ScrollbarKind::Editor, target, viewport_height, cx);
             }
             return;
         }
@@ -17162,7 +17097,6 @@ impl WorkspaceWindow {
             (local_ratio - marker_start).clamp(0.0, marker_height_fraction.max(0.0));
         self.minimap_pointer_gesture = Some(MinimapPointerGesture {
             press_y: pointer_y,
-            marker_height_fraction,
             grab_offset_fraction,
             dragging: false,
         });
@@ -17191,24 +17125,20 @@ impl WorkspaceWindow {
         let Some(pointer_ratio) = self.minimap_pointer_ratio(pointer_y) else {
             return;
         };
-        // Dragging names a place in the note the way the click animation does, so the grab point stays
-        // under the pointer while the marker top is clamped to the overview track. The mapping is stable
-        // because the panel is a true miniature (ADR-0069): the whole note is fitted to it, so a panel
-        // fraction names a document row directly and never has to read the window the painter placed.
-        let max_marker_start = (1.0 - gesture.marker_height_fraction).max(0.0);
-        let target_marker_start =
-            (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, max_marker_start);
-        // The bottom of the marker's travel is the end of the document, and the end of the document is
-        // *past* the last block: the editor's last block carries its own bottom padding, so naming the
-        // last source line stops the drag short of it. The documented past-the-end request is the one
-        // move that lands there, and it is the same move the jump-to-bottom control makes. Direct, not
-        // animated: the pointer is what is moving, so the smoothing is the hand's.
-        if max_marker_start > 0.0 && target_marker_start >= max_marker_start - f32::EPSILON {
-            self.scroll_editor_to_bottom(cx);
+        // The band's new screen top keeps the grab point under the hand, and `p` is that top over the
+        // band's own travel: `p = sliderScreenTop / (H_view - H_slider)`, exactly as the specification
+        // has it. The scroll position is then the only thing set; the map's offset and the band's own
+        // position are recomputed from it on the next frame, so nothing can drift out of sync.
+        let Some(slider_fraction) = self.minimap_band_scale() else {
             return;
-        }
-        if let Some(source_line) = self.minimap_target_source_line(target_marker_start) {
-            self.scroll_editor_to_source_line(source_line, cx);
+        };
+        let travel = (1.0 - slider_fraction).max(f32::EPSILON);
+        let top = (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, travel);
+        let target = (top / travel).clamp(0.0, 1.0);
+        if let Some((_origin_y, viewport_height, _visible_fraction, _progress)) =
+            self.scrollbar_metrics(ScrollbarKind::Editor)
+        {
+            self.apply_scrollbar_progress(ScrollbarKind::Editor, target, viewport_height, cx);
         }
     }
 
@@ -34256,23 +34186,6 @@ impl Render for EditorSurface {
         } else {
             (0.0, 1.0)
         };
-        // The band is the authority; the drifting window follows it (ADR-0070). So the anchor is only
-        // offered while the note *fits* the panel, where `follow_window_start` returns zero anyway and the
-        // anchor is inert. On a long note `None` selects the margin follow, which places the window from
-        // the viewport's own rows -- the minimap is the slave and the band keeps its computed size.
-        let minimap_marker_fraction = if minimap_visible && !workspace.minimap_is_drifting() {
-            let marker_rows = (minimap_viewport_end - minimap_viewport_start).max(1.0);
-            workspace.minimap_marker_anchor_fraction(marker_rows, window.scale_factor())
-        } else {
-            None
-        };
-        // The editor's free space past the last line, in document rows -- the unit the minimap's rows
-        // are. The painter needs it to size the drifting window and to paint the same free space.
-        let minimap_bottom_padding_rows = if minimap_visible {
-            workspace.minimap_bottom_padding_units().round().max(0.0) as u32
-        } else {
-            0
-        };
         let map_for_list = map.clone();
         let source_for_list = source.clone();
         let block_count = map.blocks.len();
@@ -34762,10 +34675,8 @@ impl Render for EditorSurface {
                         snapshot,
                         minimap_viewport_start,
                         minimap_viewport_end,
-                        minimap_marker_fraction,
                         theme_generation,
                         minimap_texture_cache.clone(),
-                        minimap_bottom_padding_rows,
                     ))
                 })
                 .child(bounds_capture)

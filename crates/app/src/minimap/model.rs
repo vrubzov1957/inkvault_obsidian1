@@ -83,6 +83,9 @@ impl MinimapSnapshot {
         self.visual_row_count.max(1) as f32
     }
 
+    /// Only the minimap's tests and the worker's tests use this now: the painter and the pointer
+    /// gestures are driven by `ui::minimap::minimap_scroll_geometry` instead (ADR-0071).
+    #[cfg(test)]
     #[must_use]
     pub fn source_line_for_visual_row(&self, visual_row: f32) -> usize {
         if self.source_visual_starts.len() < 2 {

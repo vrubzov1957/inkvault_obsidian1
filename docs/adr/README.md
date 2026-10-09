@@ -74,3 +74,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0068: Iteration 61 second correction — the minimap drag travels, the padding is a row count, and the marker is bounded instead of snapped](0068-iteration-61-second-correction-the-drag-travels-and-the-padding-is-rows.md)
 - [ADR-0069: Iteration 61 third correction — the minimap is a miniature, not a window](0069-iteration-61-third-correction-the-minimap-is-a-miniature-not-a-window.md)
 - [ADR-0070: Iteration 61 fourth correction — the band is the authority, and the minimap fits or drifts](0070-iteration-61-fourth-correction-the-band-is-the-authority.md)
+- [ADR-0071: Iteration 61 fifth correction — the minimap follows the specified model](0071-iteration-61-fifth-correction-the-minimap-follows-the-specified-model.md)

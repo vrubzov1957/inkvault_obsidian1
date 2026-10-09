@@ -523,3 +523,70 @@ subjects are gone.
   scale rule, the floor and the drift are pinned structurally only.
 * **The `//` link at a wrap boundary** (iteration 60) and **the code-block chord** (ADR-0062) remain open.
 
+
+## Fifth correction (ADR-0071) — the minimap follows the specified Sublime-style model
+
+The fourth correction's "band is the authority, fit-or-drift window, margin follow" model still produced a
+drag feedback loop, a lag, and a band that never reached the bottom of the panel. The field re-specified the
+behaviour exactly (Sublime Text as the reference), and this correction reimplements the minimap + visible-region
+highlight to that spec. ADR-0071 **supersedes** ADR-0069 and ADR-0070 in full; the fourth correction's section
+above is retained for history.
+
+### The model
+
+* `H_view` = minimap panel height; `H_doc` = full document height (visual rows × line height);
+  `s` = minimap scale (`MINIMAP_VISUAL_ROW_PITCH_PX` / editor line height). `H_map = H_doc × s` (full atlas
+  height); `H_slider = H_view × s` (highlight height, **fixed** — recomputed only on viewport/scale/size change).
+* **The editor scrollbar is the single source of truth.** `scrollTop` → `p = scrollTop / (H_doc − H_view)`
+  (0 when `H_doc ≤ H_view`); the highlight screen top and the map offset are both derived from `p` on every
+  change, never stored as independent state.
+* **Drift:** `mapOffset = p × (H_map − H_view)` (0 when `H_map ≤ H_view`), so the map shifts on any non-zero
+  scroll. At 10 % scroll with `H_map = 1.5 × H_view`, the offset is 5 % of `H_view`.
+* **Highlight:** height `H_slider` (fixed); screen top `= p × (H_view − H_slider)` — touches the panel top at
+  `p = 0` and its bottom at `p = 1`, fixing "never reaches the bottom".
+* **Interaction:** drag → `p = sliderScreenTop / (H_view − H_slider)` then `scrollTop = p × (H_doc − H_view)`;
+  click → `scrollTop = clamp(contentY / s − H_view / 2, 0, H_doc − H_view)`; wheel over the minimap scrolls the
+  editor.
+* **Recompute** on window resize / text edit / block fold / line wrap.
+
+The painter (`crates/app/src/ui/minimap.rs`) and the pointer gestures (`crates/app/src/ui/window.rs`) share one
+`minimap_scroll_geometry(total, start, end, panel)` and one `minimap_map_offset(total, panel, p)`. The atlas is
+drawn at its full `H_map` and **translated** by the drift (no clip window), so at `p = 1` its bottom is exactly
+the panel bottom. The band height uses the panel's *exact* row height (`logical_height × scale / pitch`), not a
+ceiling, so `H_slider` is constant at every scroll position and the band never needs a height clamp that would
+shrink it.
+
+### Acceptance criteria
+
+1. `scrollTop = 0` → map + highlight at the panel top. 2. `scrollTop = max` → map + highlight at the bottom, last
+line highlighted. 3. The 5 % drift example holds. 4. Drift is monotone with the scroll. 5. Band height is constant
+during a scroll. 6. The band never leaves the panel. Unit tests `the_band_touches_the_panel_top_at_the_start_and_its_bottom_at_the_end`,
+`the_map_drifts_by_the_documented_fraction_of_the_panel`, `the_map_drifts_monotonically_with_the_scroll`,
+`the_band_height_does_not_change_during_a_scroll`, `the_band_never_leaves_the_panel` pin these.
+
+### Gates after the fifth correction
+
+| Gate | Command | Result |
+|---|---|---|
+| Source audit | `bash ./scripts/source-audit.sh` | `SUMMARY: PASS=816 FAIL=0`, no stderr noise |
+| Formatting | `cargo fmt --all --check` | exit 0 |
+| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| Tests | `cargo test --workspace --locked` | 21 suites, **626 tests, 0 failed** |
+| Dependency audit | `cargo deny` | **not-run** — not installed |
+| Guard probe | `python3 -u guard_probe.py scripts/source-audit.sh cases.iteration-61.json --root .` | **non-vacuous 7/7** (new cases file; the earlier "50/50" note described a cases file that was never written) |
+
+Guards touched by this correction: `Iteration 61 the minimap is a fixed-scale map translated by the scroll
+progress` (PY61B, pins the fixed pitch, the full `H_map` draw and the translation), `Iteration 61 the minimap marker
+is anchored on the scrollbar thumb centre` (PY61C, pins that the anchor is gone and the gestures share the painter's
+geometry), `Iteration 61 a scrollbar track press pages the surface and a drag is never smoothed` (PY61A, pins the
+drag maps a place, not a distance), `Iteration 61 the scroll tween keeps its length and the cadence is unchanged`
+(PY61D, pins the nine-frame editor tween and the gone minimap click tween), and the bundling guard (pins ADR-0071
+records its predecessor).
+
+### Known limitations after the fifth correction
+
+* **No end-to-end coverage**: no gpui test harness exists here, so the drift and the click/drag mapping are pinned
+  structurally (unit tests on `minimap_scroll_geometry` / `minimap_map_offset`) and by the audit, not by a rendered
+  harness.
+* **`cargo deny` is absent**, so the dependency audit is reported `not-run`, never passing.
+* The open items from earlier corrections (the `//` wrap-boundary link, the code-block chord) remain open.

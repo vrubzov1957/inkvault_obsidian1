@@ -1298,7 +1298,7 @@ check "minimap represents wrapped visual rows and tiny character-cell patterns" 
 check "minimap viewport keeps stable source geometry while its viewport marker supports explicit dragging" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
-view = s[s.index("fn minimap_viewport_rows"):s.index("fn minimap_target_source_line")]
+view = s[s.index("fn minimap_viewport_rows"):s.index("fn minimap_pointer_ratio")]
 assert "editor_scrollbar_units" in view and "visual_row_for_source_units" in view
 assert ".bounds_for_item(" not in view
 gesture = s[s.index("fn begin_minimap_gesture"):s.index("fn editor_is_historical_preview")]
@@ -1329,7 +1329,7 @@ check "Markdown highlight survives collapsed delimiters as semantic boundaries" 
 check "rich clipboard preserves Obsidian-style marks brackets and list continuation" bash -c 'gq -q "preserves_browser_citation_brackets_and_literal_stars" crates/app/src/rich_clipboard.rs && gq -q "generic_block_css_does_not_invent_semantic_bold_but_span_css_does" crates/app/src/rich_clipboard.rs && gq -q "list_line_breaks_keep_obsidian_style_continuation_indent" crates/app/src/rich_clipboard.rs && gq -q "block_content_inside_list_stays_under_the_list_item" crates/app/src/rich_clipboard.rs && gq -q "mark_tag_maps_to_obsidian_highlight_syntax" crates/app/src/rich_clipboard.rs'
 check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = image.content_key" crates/app/src/ui/window.rs && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs'
 check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'gq -q "inkvault-inline-image" crates/app/src/inline_image.rs && gq -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && gq -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "last_access" crates/app/src/inline_image.rs && gq -q "evict_ready_to_fit" crates/app/src/inline_image.rs && gq -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && gq -q "https://example.com/image.png" crates/app/src/inline_image.rs && gq -q "window.drop_image" crates/app/src/ui/window.rs'
-check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'gq -q "source_visual_starts" crates/app/src/minimap/model.rs && gq -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && gq -q "follow_window_start" crates/app/src/ui/minimap.rs && gq -q "short_minimap_never_scrolls_into_blank_panel_space" crates/app/src/ui/minimap.rs && gq -q "long_minimap_follows_smoothly_without_quantized_texture_jumps" crates/app/src/ui/minimap.rs && gq -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
+check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'gq -q "source_visual_starts" crates/app/src/minimap/model.rs && gq -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && gq -q "minimap_scroll_geometry" crates/app/src/ui/minimap.rs && gq -q "minimap_map_offset" crates/app/src/ui/minimap.rs && gq -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
 check "scrollbar uses stable thumb extent plus fractional current-item position" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
@@ -1686,7 +1686,7 @@ check "Iteration 26 minimap viewport highlight keeps stable source-unit extent d
 from pathlib import Path
 s=Path("crates/app/src/ui/window.rs").read_text()
 a=s.index("fn minimap_viewport_rows")
-b=s.index("fn minimap_target_source_line", a)
+b=s.index("fn minimap_pointer_ratio", a)
 chunk=s[a:b]
 # The extent is the viewport own row count, from the settings-derived body-text pitch, so a selection
 # repaint cannot change it and no measured row bound is consulted (ADR-0070).
@@ -1694,7 +1694,7 @@ assert "self.editor_page_metric_row_height()" in chunk
 assert "let span = visible_visual_rows;" in chunk
 assert ".bounds_for_item(" not in chunk
 ui=Path("crates/app/src/ui/minimap.rs").read_text()
-assert "a_note_that_fits_is_scaled_to_the_panel_and_a_long_one_stops_at_the_readable_floor" in ui
+assert "let slider = span.min(total).min(panel);" in ui
 PY2'
 check "Iteration 26 editor selection uses a dedicated persisted-theme semantic color" bash -c 'grep -q '"'"'"editor.selection.background": "#313F5CFF"'"'"' crates/app/assets/themes/inkvault-classic.json && grep -q '"'"'"editor.selection.background": "#344A68FF"'"'"' crates/app/assets/themes/inkvault-aurora.json && gq -q "EditorSelectionBackground" crates/app/src/theme/mod.rs && gq -q "EDITOR_SELECTION_BG" crates/app/src/ui/shell.rs crates/app/src/ui/editor_block.rs && gq -q "pub theme: ThemeSelection" crates/core/src/vault/metadata.rs'
 check "Iteration 26 context menus use an occluding backdrop so clicking a trigger again closes first" bash -c 'python3 - <<"PY2"
@@ -1741,7 +1741,7 @@ check "Iteration 27 Smart Search research evaluation and report are bundled" bas
 # Iteration 28 follow-up: persistent Loose search, Unicode fixture cleanup and scroll-cost guard.
 check "Iteration 28 loose search is persisted in settings and exposed in both settings surfaces" bash -c 'gq -q "pub loose_search: bool" crates/core/src/session.rs && gq -q "settings-window-loose-search" crates/app/src/ui/window.rs && gq -q "settings-loose-search" crates/app/src/ui/window.rs && gq -q "workspace.search.loose_search = settings.loose_search" crates/app/src/ui/window.rs'
 check "Iteration 28 search fixture uses real Unicode paths and covers canonical gjhn layout recovery" bash -c 'test -f "fixtures/search-eval/corpus/русский/порт.md" && grep -q '"'"'"query": "gjhn"'"'"' fixtures/search-eval/queries.jsonl && ! find fixtures/search-eval/corpus -type f -name '"'"'*#U*'"'"' | grep -q .'
-check "Iteration 28 minimap scrolling reuses retained raster content across small deltas" bash -c 'gq -q "fn image_for_snapshot" crates/app/src/ui/minimap.rs && gq -q "rasterize_sampled_atlas" crates/app/src/ui/minimap.rs && gq -q "long_minimap_follows_smoothly_without_quantized_texture_jumps" crates/app/src/ui/minimap.rs'
+check "Iteration 28 minimap scrolling reuses retained raster content across small deltas" bash -c 'gq -q "fn image_for_snapshot" crates/app/src/ui/minimap.rs && gq -q "rasterize_sampled_atlas" crates/app/src/ui/minimap.rs && gq -q "the_map_drifts_monotonically_with_the_scroll" crates/app/src/ui/minimap.rs'
 
 # Iteration 30: viewport paint boundary, typed TTS world, host-owned provider UI/transport and CI.
 check "Iteration 30 editor static rows use one viewport paint boundary" bash -c 'test -f crates/app/src/ui/editor_viewport_paint.rs && gq -q "pub struct ViewportScene" crates/app/src/ui/editor_viewport_paint.rs && gq -q "editor_viewport_paint::line_placeholder" crates/app/src/ui/window.rs && gq -q "editor_viewport_paint::number_placeholder" crates/app/src/ui/window.rs && gq -q "editor_viewport_paint::overlay(viewport_scene)" crates/app/src/ui/window.rs'
@@ -1824,7 +1824,7 @@ PY2'
 check "Iteration 31 correction keeps minimap scroll off raster and virtual-row measurement hot paths" bash -c 'gq -q "fn image_for_snapshot" crates/app/src/ui/minimap.rs && gq -q "rasterize_sampled_atlas" crates/app/src/minimap/rasterizer.rs crates/app/src/ui/minimap.rs && gq -q "sampled_atlas_keeps_late_geometric_samples_without_virtual_height_allocation" crates/app/src/minimap/rasterizer.rs && python3 - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
-view = s[s.index("fn minimap_viewport_rows"):s.index("fn minimap_target_source_line")]
+view = s[s.index("fn minimap_viewport_rows"):s.index("fn minimap_pointer_ratio")]
 assert "editor_scrollbar_units" in view and "visual_row_for_source_units" in view
 assert ".bounds_for_item(" not in view
 ui = Path("crates/app/src/ui/minimap.rs").read_text()
@@ -1833,7 +1833,7 @@ assert "window_start_visual_row" not in identity
 assert "MINIMAP_TEXTURE_WINDOW_STEP_ROWS" not in ui
 assert "MINIMAP_TILE_VISUAL_ROWS" not in ui
 assert "fill(bounds, BG_EDITOR)" not in ui
-assert "long_minimap_follows_smoothly_without_quantized_texture_jumps" in ui
+assert "the_map_drifts_monotonically_with_the_scroll" in ui
 PY2'
 check "Iteration 31 target telemetry gates dead minimap raster helper and adds opt-in render diagnostics" bash -c 'test -f crates/app/src/render_telemetry.rs && gq -q "INKVAULT_RENDER_TELEMETRY" crates/app/src/render_telemetry.rs Justfile && gq -q "debug-dev \*args:" Justfile && gq -q "render_telemetry::init_from_env" crates/app/src/main.rs && gq -q "Stage::EditorRowMaterialize" crates/app/src/ui/window.rs && gq -q "Stage::EditorViewportPaint" crates/app/src/ui/editor_viewport_paint.rs && gq -q "Stage::MinimapPaint" crates/app/src/ui/minimap.rs && gq -q "known_paint_ops" crates/app/src/render_telemetry.rs && python3 - <<"PY2"
 from pathlib import Path
@@ -2036,7 +2036,7 @@ check "Iteration 38 metadata tooltips avoid the hovered file or breadcrumb with 
 check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "SPELLCHECK_DEBOUNCE" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window.rs && gq -q "wavy: true" crates/app/src/ui/editor_block.rs && gq -q "misspelling_uses_wavy_system_style_without_replacing_selection_background" crates/app/src/ui/editor_block.rs'
 check "Iteration 38 global create is root-scoped while folder context menus provide the parent" bash -c 'gq -A8 "fn spawn_create" crates/app/src/ui/window.rs | grep -q "spawn_create_with_parent(folder, None)" && gq -q "fn context_create_parent" crates/app/src/ui/window.rs && gq -q "spawn_create_with_parent(false, note_parent.clone())" crates/app/src/ui/window.rs && gq -q "spawn_create_with_parent(true, folder_parent.clone())" crates/app/src/ui/window.rs'
 check "Iteration 38 tree toolbar toggles all folders and exposes action tooltips" bash -c 'gq -q "Collapse all folders" crates/app/src/ui/window.rs && gq -q "Expand all folders" crates/app/src/ui/window.rs && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window.rs | grep -q "this.vault.expanded.clear()" && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window.rs | grep -q "collect()" && gq -A30 "fn tree_sort_button" crates/app/src/ui/window.rs | grep -q "tooltip" && gq -A35 "fn new_note_button" crates/app/src/ui/window.rs | grep -q "tooltip" && gq -A35 "fn new_folder_button" crates/app/src/ui/window.rs | grep -q "tooltip"'
-check "Iteration 38 minimap distinguishes click animation from viewport-marker drag" bash -c 'gq -q "MINIMAP_DRAG_THRESHOLD_PX" crates/app/src/ui/window.rs && gq -q "fn animate_editor_to_minimap_ratio" crates/app/src/ui/window.rs && gq -q "fn begin_minimap_gesture" crates/app/src/ui/window.rs && gq -q "pressed_on_marker" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_started" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_ended" crates/app/src/ui/window.rs && gq -q "viewport_marker_fraction" crates/app/src/ui/minimap.rs && gq -q "viewport_marker_fraction_uses_the_retained_minimap_window" crates/app/src/ui/minimap.rs'
+check "Iteration 38 minimap distinguishes click animation from viewport-marker drag" bash -c 'gq -q "MINIMAP_DRAG_THRESHOLD_PX" crates/app/src/ui/window.rs && gq -q "fn minimap_click_progress" crates/app/src/ui/window.rs && gq -q "fn begin_minimap_gesture" crates/app/src/ui/window.rs && gq -q "pressed_on_marker" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_started" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_ended" crates/app/src/ui/window.rs && gq -q "viewport_marker_fraction" crates/app/src/ui/minimap.rs && gq -q "the_band_fraction_matches_the_painted_band" crates/app/src/ui/minimap.rs'
 check "Iteration 38 architecture decision and report are bundled" bash -c 'test -f docs/adr/0029-iteration-38-editor-input-spellcheck-and-minimap-gesture.md && gq -q "ADR-0029" docs/adr/README.md && gq -q "35.16. Iteration 38" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-38-report.md'
 
 # Iteration 39: caret/viewport ownership, exact minimap pointer geometry, cross-platform system
@@ -2054,7 +2054,7 @@ check "Iteration 39 architecture decision and report are bundled" bash -c 'test 
 # system-language spelling, selection replacement, index-health repair/telemetry and sidebar state.
 check "Iteration 40 edit reveal follows viewport edges without recentering or restoring the virtual title" bash -c 'gq -q "queue_active_caret_reveal_after_layout()" crates/app/src/ui/window.rs && gq -q "edit_reveal_never_recenters_a_caret_that_is_already_visible" crates/app/src/ui/window.rs && ! gq -q "pending_caret_reveal_center_when_low" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window.rs && ! gq -q "caret_visibility_scroll_delta_with_policy" crates/app/src/ui/window.rs && gq -q "preserve_scroll" crates/app/src/ui/window.rs && gq -q "smallest coherent invalidation" crates/app/src/ui/window.rs'
 check "Iteration 40 native text input and paste replace the active editor selection" bash -c 'gq -q "fn editor_platform_replacement_range" crates/app/src/ui/window.rs && gq -q "platform_text_input_prefers_nonempty_editor_selection_over_collapsed_native_range" crates/app/src/ui/window.rs && gq -A45 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "document.editor.insert" && gq -A45 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "platform_edit_applied"'
-check "Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling" bash -c 'gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window.rs | grep -q "animate_editor_to_minimap_ratio(local_ratio" && gq -q "marker_height_fraction" crates/app/src/ui/window.rs && gq -q "grab_offset_fraction" crates/app/src/ui/window.rs && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "target_marker_start" && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "minimap_target_source_line" && gq -A30 "fn scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs | grep -q "gesture.dragging"'
+check "Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling" bash -c 'gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window.rs | grep -q "minimap_click_progress(local_ratio" && gq -q "grab_offset_fraction" crates/app/src/ui/window.rs && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "grab_offset_fraction" && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "let target = (top / travel).clamp(0.0, 1.0);" && gq -A30 "fn scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs | grep -q "gesture.dragging"'
 check "Iteration 40 spelling discovers and intersects user/system dictionaries on macOS and Windows" bash -c 'gq -q "userPreferredLanguages" crates/app/src/platform/macos.rs && gq -q "availableLanguages" crates/app/src/platform/macos.rs && gq -q "Get-WinUserLanguageList" crates/app/src/platform/windows.rs && gq -q "get_SupportedLanguages" crates/app/src/platform/windows.rs && gq -q "Cyrillic" crates/app/src/platform/macos.rs crates/app/src/platform/windows.rs && gq -q "common = common.filter" crates/app/src/platform/macos.rs && gq -q "common.IntersectWith(misses)" crates/app/src/platform/windows.rs'
 check "Iteration 40 search health audit compares files, FTS and source metadata before targeted repair" bash -c 'gq -q "pub struct IndexExpectedDocument" crates/search-index/src/model.rs && gq -q "AuditDocuments" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "document_audit_rows" crates/search-index/src/lib.rs && gq -q "fts_document_paths" crates/search-index/src/lib.rs && gq -q "outdated_paths" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "health-audit expected=" crates/app/src/ui/window.rs && gq -q "health-repair repaired=" crates/app/src/ui/window.rs'
 check "Iteration 40 search diagnostics are guaranteed visible when render diagnostics are enabled" bash -c 'gq -q "console_diagnostics = enabled || env_enabled(\"INKVAULT_RENDER_TELEMETRY\")" crates/app/src/diagnostics.rs && test "$(grep -c "\[search-telemetry\]" crates/app/src/ui/window.rs)" -ge 6'
@@ -2720,18 +2720,24 @@ assert ".left(px(-rename_scroll))" in title, "the inline title text box must be 
 assert "inline_title_bounds" in title, "the offset must be computed against the painted row width"
 assert "bounds_capture" in title, "the row must capture its painted width"
 PY51A'
-check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "drift_window_places_the_viewport_on_the_scrollbar_fraction" crates/app/src/ui/minimap.rs && gq -q "minimap_marker_anchor_fraction" crates/app/src/ui/window.rs && gq -q "minimap_is_drifting" crates/app/src/ui/window.rs && gq -q "page_editor_viewport" crates/app/src/ui/window.rs && python3 - <<"PY51B"
+check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "the_map_drifts_by_the_documented_fraction_of_the_panel" crates/app/src/ui/minimap.rs && gq -q "minimap_band_geometry" crates/app/src/ui/window.rs && gq -q "minimap_click_progress" crates/app/src/ui/window.rs && gq -q "apply_scrollbar_progress" crates/app/src/ui/window.rs && python3 - <<"PY51B"
 from pathlib import Path
 ui = Path("crates/app/src/ui/minimap.rs").read_text()
 # The marker keeps being painted from the viewport rows; the lock is a placement, not a second
 # geometry path, so a short document is unchanged and the atlas stays a pure transform.
-assert "fn follow_window_start(" in ui
-assert "marker_fraction: Option<f32>" in ui
+assert "pub fn minimap_scroll_geometry(" in ui
+assert "pub fn minimap_map_offset(" in ui
 window = Path("crates/app/src/ui/window.rs").read_text()
 gesture = window[window.index("fn begin_minimap_gesture"):window.index("fn editor_is_historical_preview")]
-assert "minimap_is_drifting()" in gesture, "the track click must branch on the drift regime"
-assert "page_editor_viewport" in gesture, "a drifting minimap pages instead of teleporting"
-assert "animate_editor_to_minimap_ratio" in gesture, "a short document keeps the exact jump"
+assert "minimap_click_progress" in gesture, (
+    "a track click centres the viewport on the clicked row, as Sublime Text does"
+)
+assert "animate_editor_to_minimap_ratio" not in gesture, (
+    "the click animation tween is gone: the click goes through the scrollbar progress"
+)
+assert "page_editor_viewport" not in gesture, (
+    "no paging either: one gesture, one answer, derived from the scroll position"
+)
 PY51B'
 check "Iteration 51 editor fullscreen remembers and restores the Read Aloud panel" bash -c 'gq -q "read_aloud_panel_was_open" crates/app/src/ui/window.rs && gq -q "fn sync_editor_focus_mode_panels" crates/app/src/ui/window.rs && gq -q "fn focus_mode_panel_transition" crates/app/src/ui/window.rs && gq -q "editor_fullscreen_remembers_whether_read_aloud_was_visible" crates/app/src/ui/window.rs && python3 - <<"PY51C"
 from pathlib import Path
@@ -5301,33 +5307,34 @@ flat = re.sub(r"\s+", " ", view)
 tight = re.sub(r"\s+", "", view)
 
 # The extent is the viewport own row count, from the settings-derived body-text pitch -- the same
-# authority `editor_scrollbar_units` uses -- and it is used directly (ADR-0070).
+# authority `editor_scrollbar_units` uses -- and it is used directly (ADR-0071).
 assert "let visible_visual_rows = (viewport_height / self.editor_page_metric_row_height()) .max(1.0) .min(total_visual);" in flat, (
     "the band extent must be measured in the viewport own visual rows"
 )
 assert "let span = visible_visual_rows;" in flat, flat
 # The wrap-mapped composition is gone: on a wrapped note it inflated the extent, and at the end of a note
-# it undershot by the bottom padding, which is the "does not reach the bottom" report.
-assert "stable_viewport_visual_span" not in tight, (
-    "the wrap-mapped span must not come back: the viewport own row count has neither fault"
-)
-assert "viewport_marker_visual_span" not in tight, (
-    "the min-composition must not come back either"
-)
+# it undershot by the bottom padding.
+assert "stable_viewport_visual_span" not in tight
+assert "viewport_marker_visual_span" not in tight
 assert ".bounds_for_item(" not in view, (
     "measured row bounds must never drive the band extent"
 )
 
 ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
-assert "fn stable_viewport_visual_span" not in ui, (
-    "the superseded helper must be gone, not merely unused"
+# One geometry, one place: the band is p * (1 - s) and the drift is p * (H_map - H_view).
+rule_start = ui.index("fn minimap_scroll_geometry(")
+rule = ui[rule_start : ui.index("\n}\n", rule_start)]
+assert "let slider = span.min(total).min(panel);" in rule, rule
+assert "let top = p * (panel - slider).max(0.0);" in rule, rule
+tight_ui = re.sub(r"\s+", "", ui)
+assert "fnminimap_map_offset(total_rows:f32,panel_rows:f32,p:f32)" in tight_ui, (
+    "the drift must be its own function, so the spec example is testable"
 )
-assert "fn viewport_marker_visual_span" not in ui, (
-    "the superseded helper must be gone, not merely unused"
-)
-assert "a_note_that_fits_is_scaled_to_the_panel_and_a_long_one_stops_at_the_readable_floor" in ui, (
-    "the scale rule must carry its regression test"
-)
+# The scrollbar is the source of truth: no independent window state, and no fit rule (a fitted panel
+# is what made the band a hairline on a long note).
+assert "window_start_visual_row" not in tight_ui
+assert "follow_window_start" not in tight_ui
+assert "fn minimap_row_pitch" not in ui
 PY60A'
 check "Iteration 60 a link keeps its underline and is never waved as a misspelling" bash -c 'python3 - <<"PY60B"
 from pathlib import Path
@@ -5530,16 +5537,12 @@ for name in ("update_scrollbar_drag", "update_minimap_drag"):
 # (ADR-0069): a panel fraction names a document row directly, so nothing has to read the window the
 # painter last placed -- which is what made the position chase its own tail.
 minimap_drag = tight(body(s, "update_minimap_drag"))
-assert "letmax_marker_start=(1.0-gesture.marker_height_fraction).max(0.0);" in minimap_drag, (
-    "the drag must clamp the marker top to the overview track"
+assert "lettop=(pointer_ratio-gesture.grab_offset_fraction).clamp(0.0,travel);" in minimap_drag, (
+    "the band new screen top keeps the grab point under the hand"
 )
-assert (
-    "lettarget_marker_start=(pointer_ratio-gesture.grab_offset_fraction).clamp(0.0,max_marker_start);"
-) in minimap_drag, "the grab point must stay under the pointer"
-assert "self.scroll_editor_to_bottom(cx);" in minimap_drag, (
-    "the end of the travel is the end of the document, which is past the last block"
+assert "lettarget=(top/travel).clamp(0.0,1.0);" in minimap_drag, (
+    "p = sliderScreenTop / (H_view - H_slider)"
 )
-assert "minimap_target_source_line" in minimap_drag, minimap_drag
 assert "last_pointer_ratio" not in tight(s), (
     "the travel model is reverted: a drag names a place, it does not accumulate a distance"
 )
@@ -5611,105 +5614,51 @@ assert "workspace.begin_scrollbar_drag(ScrollbarKind::Editor,pointer_y,cx);" in 
 )
 assert ".child(thumb)" in editor, editor
 PY61A'
-check "Iteration 61 the drifting minimap window carries the editor bottom padding" bash -c 'python3 - <<"PY61B"
+check "Iteration 61 the minimap is a fixed-scale map translated by the scroll progress" bash -c 'python3 - <<"PY61B"
 import re
 from pathlib import Path
 
-window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
-tight_window = re.sub(r"\s+", "", window)
-
-# The padding is the editor own free space, in ROWS -- the unit every other minimap quantity uses. The
-# first version converted it into panel *pixels*, which is about twenty-nine times too large, because
-# one panel pixel is one document row while one editor row is `editor_page_metric_row_height()` of them.
-assert "fnminimap_bottom_padding_units(&self)->f32{" in tight_window, (
-    "the padding must be one named conversion on the app side"
-)
-assert "EDITOR_BOTTOM_PADDING/self.editor_page_metric_row_height().max(1.0)" in tight_window, (
-    "one body row of the editor is the unit, so the padding is a row count and not panel pixels"
-)
-
-# The marker lives in a space that includes that free space, and its top is *bounded* by the deepest
-# scroll the editor has -- never snapped, which is what flipped it several times a second.
-view_start = window.index("fn minimap_viewport_rows(")
-view = re.sub(r"\s+", "", window[view_start : window.index("\n    fn ", view_start)])
-assert "letmax_top_units=(total_source_units-stable_visible_units+padding_units).max(0.0);" in view, (
-    "the deepest scroll is total - visible + padding"
-)
-assert "letvirtual_total=total_visual+padding_units;" in view, (
-    "the marker space must include the free space past the last line"
-)
-assert "frame.top_units.clamp(0.0,max_top_units)" in view, view
-assert "frame.at_real_bottom" not in view, (
-    "the snap that flipped the marker is gone; a bound replaces it"
-)
-
-# The painter fits the whole note to the panel, padding included, so a panel fraction names a row.
 ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
 tight_ui = re.sub(r"\s+", "", ui)
-assert "bottom_padding_rows:u32," in tight_ui, "the painter must take the padding as document rows"
-assert (
-    "letvirtual_rows=snapshot.visual_row_count.max(1).saturating_add(bottom_padding_rows);"
-) in tight_ui, "the fitted height must include the free space past the last line"
-assert "letpitch=minimap_row_pitch(heightasf32,virtual_rows);" in tight_ui, (
-    "the pitch must come from the one scale rule"
-)
-assert "letvisible_visual_rows=((heightasf32/pitch).ceil()asu32).max(1);" in tight_ui, (
-    "the panel row capacity must follow the pitch the atlas is drawn at"
-)
-assert "fnminimap_bottom_padding_rows" not in tight_ui, (
-    "the old panel-pixel conversion must be gone, not merely unused"
-)
-# The scale rule itself: fit when the note fits, stop at the readable floor when it does not, so a long
-# note drifts and its band stays a readable height.
-rule_start = ui.index("fn minimap_row_pitch(")
-rule = ui[rule_start : ui.index("\n}\n", rule_start)]
-assert "(panel_height_device / virtual_rows.max(1) as f32).max(MINIMAP_VISUAL_ROW_PITCH_PX as f32)" in rule, rule
-# The band has a floor of its own, so it is never a hairline on a very long note.
-assert "MINIMAP_MIN_MARKER_HEIGHT_PX: f32 = 18.0;" in ui, (
-    "the band needs a slider floor, the way Sublime visible-region band has one"
-)
-assert "letmin_device=MINIMAP_MIN_MARKER_HEIGHT_PX*scale_factor;" in tight_ui, (
-    "the floor must be applied where the band is painted"
-)
 
+# A fixed scale: one document row is MINIMAP_VISUAL_ROW_PITCH_PX device px, so the atlas is H_map and
+# is translated by the drift rather than clipped to a window.
+assert "letpitch=MINIMAP_VISUAL_ROW_PITCH_PXasf32;" in tight_ui, (
+    "the scale is fixed; the old fit rule made the band a hairline on a long note"
+)
+assert "letmap_height=(total_rows*pitch)/scale_factor;" in tight_ui, (
+    "the atlas is drawn at its full H_map height"
+)
+assert "lety=-(offset_rows*pitch)/scale_factor;" in tight_ui, (
+    "the atlas is translated, so at p = 1 its bottom is the panel bottom"
+)
+assert "lettop=(top_rows*pitch)/scale_factor;" in tight_ui, (
+    "the band top is p * (H_view - H_slider), which touches the panel top and bottom at the ends"
+)
+# The band height is fixed during a scroll, and the band never leaves the panel.
+assert "letviewport_height=((slider_rows*pitch)/scale_factor)" in tight_ui, tight_ui
+# The pointer gestures go through the same geometry the painter uses.
+assert "pub fn minimap_scroll_geometry(" in ui and "pub fn minimap_map_offset(" in ui
 PY61B'
 check "Iteration 61 the minimap marker is anchored on the scrollbar thumb centre" bash -c 'python3 - <<"PY61C"
 import re
 from pathlib import Path
 
-s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
-start = s.index("fn minimap_marker_anchor_fraction(")
-rest = s[start + 1:]
-end = len(rest)
-for marker in ("\n    fn ", "\n    pub fn ", "\nfn ", "\n}"):
-    found = rest.find(marker)
-    if found != -1:
-        end = min(end, found)
-anchor = s[start:start + 1 + end]
-anchor = anchor[: anchor.rindex("}") + 1]
-tight = re.sub(r"\s+", "", anchor)
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+tight = re.sub(r"\s+", "", window)
 
-assert "letthumb_centre=(thumb_top+thumb_height/2.0)/viewport_height;" in tight, (
-    "the anchor is the thumb centre, not its top edge"
+# The thumb anchor is gone: the band is computed from the scroll progress, so it can never be pinned.
+assert "minimap_marker_anchor_fraction" not in tight, (
+    "the thumb anchor is what pinned the band, which is the lag the field reported"
 )
-assert "Some((thumb_centre-marker_fraction/2.0).clamp(0.0,1.0))" in tight, (
-    "half the marker own height is subtracted so the two centres coincide"
+assert "fnminimap_band_geometry(&self)->Option<(f32,f32,f32,f32)>{" in tight, (
+    "the pointer gestures must go through the one geometry the painter uses"
 )
-assert "letmarker_fraction=(marker_rows.max(1.0)/panel_rows).clamp(0.0,1.0);" in tight, anchor
-assert "MINIMAP_VISUAL_ROW_PITCH_PX" in anchor, (
-    "the panel row count must use the same pitch the painter does"
+assert "let(p,slider,_top)=crate::ui::minimap::minimap_scroll_geometry(total,start,end,panel_rows);" in tight, (
+    "the geometry must be the painter own function, not a second opinion"
 )
-assert "crate::minimap::model::MINIMAP_VISUAL_ROW_PITCH_PX" in tight, anchor
-
-whole = re.sub(r"\s+", "", s)
-assert "editor_scrollbar_thumb_fraction" not in whole, (
-    "the thumb-top fraction must not survive as a second anchor"
-)
-assert "ifminimap_visible&&!workspace.minimap_is_drifting(){" in whole, (
-    "the anchor must be offered only while the note fits the panel"
-)
-assert "workspace.minimap_marker_anchor_fraction(marker_rows,window.scale_factor())" in whole, (
-    "the anchor needs the marker row extent and the device scale"
+assert "crate::ui::minimap::minimap_map_offset(total,panel_rows,p);" in tight, (
+    "the map offset must be computed from the same p the painter used"
 )
 PY61C'
 check "Iteration 61 the scroll tween keeps its length and the cadence is unchanged" bash -c 'python3 - <<"PY61D"
@@ -5722,11 +5671,12 @@ s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 assert "const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 9;" in s, (
     "the app-driven scroll tween must keep its nine-frame settle"
 )
-assert "const MINIMAP_SCROLL_FRAMES: u8 = 9;" in s, "the minimap click tween must keep it too"
+assert "const MINIMAP_SCROLL_FRAMES" not in s, (
+    "the minimap click tween is gone: a click goes through the scrollbar progress"
+)
 assert "const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);" in s, (
     "the cadence stays at about one 60 Hz frame"
 )
-assert "const MINIMAP_SCROLL_FRAME: Duration = Duration::from_millis(14);" in s
 # The curve is untouched, so a turn still decelerates and a page turn still travels one motion. Pinned
 # inside `editor_scroll_eased` itself: the same expression appears again in the jump-to-top decay, so a
 # bare file-wide presence check would be satisfied by the other occurrence.
@@ -5752,6 +5702,9 @@ check "Iteration 61 decision record and report are bundled" bash -c '
   test -f docs/adr/0070-iteration-61-fourth-correction-the-band-is-the-authority.md &&
   grep -q "ADR-0070" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0070-iteration-61-fourth-correction-the-band-is-the-authority.md &&
+  test -f docs/adr/0071-iteration-61-fifth-correction-the-minimap-follows-the-specified-model.md &&
+  grep -q "ADR-0071" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0071-iteration-61-fifth-correction-the-minimap-follows-the-specified-model.md &&
   test -f docs/iteration_reports/inkvault-iteration-61-report.md
 '
 
