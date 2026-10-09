@@ -420,7 +420,7 @@ longer depends on anything the drag produces. `MinimapPointerGesture` is back to
 | Source audit | `bash ./scripts/source-audit.sh` | `SUMMARY: PASS=816 FAIL=0`, no stderr noise |
 | Formatting | `cargo fmt --all --check` | exit 0 |
 | Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
-| Tests | `cargo test --workspace --locked` | 21 suites, **627 tests, 0 failed** |
+| Tests | `cargo test --workspace --locked` | 21 suites, **626 tests, 0 failed** (two removed, one added) |
 | Dependency audit | `cargo deny` | **not-run** -- not installed |
 | Guard probe | `guard_probe.py ... cases.iteration-61.json` | first run `41/43` (two stale anchors), then **`42/42`** |
 
@@ -436,5 +436,90 @@ drifting minimap window carries the editor bottom padding` pins the fit and asse
   sampled rows) is squeezed into the panel, which is what a miniature looks like -- but it is a visible
   change from what the panel looked like before.
 * **No end-to-end coverage** for the drag or the panel: no gpui test harness exists here.
+* **The `//` link at a wrap boundary** (iteration 60) and **the code-block chord** (ADR-0062) remain open.
+
+---
+
+## Fourth correction: the band is the authority, and the minimap fits or drifts
+
+**Status:** SUCCESS. Committed on top of `cc2d573`. One new ADR:
+`docs/adr/0070-iteration-61-fourth-correction-the-band-is-the-authority.md`, which **supersedes** one rule in
+ADR-0069 (the unconditional fit) and one in ADR-0065 (the extent composition), quoting each. The reference
+for the minimap's UX is **Sublime Text**, which fits the buffer when it fits and drifts when it does not.
+
+### What the field reported
+
+The fit was much better, with two faults and one hypothesis:
+
+1. the visible-region band was **always narrow**;
+2. the band did not **reach the bottom**;
+3. the drift was missed, and it should come back with the band as the authority and the minimap as the slave.
+
+### One root cause
+
+Fitting a long note to the panel makes the band a hairline, and the composition that was meant to correct the
+band's height undershoots exactly at the end of the note:
+
+* on a 10 000-row note in an 800 px panel, one row is 0.08 px, so a 27-row viewport is **2 px** -- neither
+  visible nor grabbable;
+* `min(source_span, visible_visual_rows)` undershoots at the end because the visible *source lines* run past
+  the document's end and the wrap map clamps, so the span shrinks by the bottom padding exactly when the
+  reader is at the bottom.
+
+### The fix
+
+**One scale rule**, extracted as `ui::minimap::minimap_row_pitch` so it is testable without a paint closure:
+
+```
+pitch        = max(panel_height_device / virtual_rows, MINIMAP_VISUAL_ROW_PITCH_PX)
+panel_rows   = ceil(panel_height_device / pitch)
+virtual_rows = visual_row_count + bottom_padding_rows
+```
+
+A note that fits is scaled into the panel exactly as ADR-0069 decided, so the drag keeps its stable mapping. A
+longer note stops at the floor: the atlas is then **taller than the panel**, so the window has something to
+drift over and the band keeps its computed size -- Sublime's behaviour on a long file.
+
+**The band is the authority.** Its extent is the viewport's own row count
+(`viewport_height / editor_page_metric_row_height()`) used **directly** -- which is what the field asked for
+when it said to work out how many lines fit and use that volume -- drawn at whatever scale the atlas is drawn
+at, so on a long note it is a real height. The window is placed **from the band**: while the note fits the
+anchor is offered (and `follow_window_start`'s early return makes it inert), and while it drifts `None`
+selects the **margin follow**, which places the window from the viewport's own rows with its own hysteresis.
+The band's size and position are never derived from the window.
+
+**The band has a floor of its own**, `MINIMAP_MIN_MARKER_HEIGHT_PX = 18.0` logical px, grown about its own
+centre and clamped into the panel: a slider needs a floor, and Sublime's band has one. Its position stays
+exact; only its size is generous.
+
+`stable_viewport_visual_span` and `viewport_marker_visual_span` are **deleted** with their tests; their rule
+("the extent is the viewport's own row count") is preserved and now applied directly.
+
+### Gates after the fourth correction
+
+| Gate | Command | Result |
+|---|---|---|
+| Source audit | `bash ./scripts/source-audit.sh` | `SUMMARY: PASS=816 FAIL=0`, no stderr noise |
+| Formatting | `cargo fmt --all --check` | exit 0 |
+| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| Tests | `cargo test --workspace --locked` | 21 suites, **626 tests, 0 failed** (two removed, one added) |
+| Dependency audit | `cargo deny` | **not-run** -- not installed |
+| Guard probe | `guard_probe.py ... cases.iteration-61.json` | **`50/50`** on the first run |
+
+Guards touched: `Iteration 26 minimap viewport highlight keeps stable source-unit extent…` and
+`Iteration 60 the minimap marker extent is the viewport row count…` re-pin the direct extent and assert both
+superseded helpers are gone; `Iteration 61 the drifting minimap window carries the editor bottom padding`
+pins the scale rule and the band's floor; `Iteration 61 the minimap marker is anchored on the scrollbar thumb
+centre` pins that the anchor is offered only while the note fits. Unit test
+`a_note_that_fits_is_scaled_to_the_panel_and_a_long_one_stops_at_the_readable_floor` replaces the two whose
+subjects are gone.
+
+### Known limitations after the fourth correction
+
+* **On a drifting note the drag reads the window**, so the mapping shifts when the margin follow moves the
+  window (as the band nears an edge). That is the same shift Sublime's minimap makes, and it is the one place
+  the drag is not exact.
+* **No end-to-end coverage**: no gpui test harness exists here (`TestAppContext` appears nowhere), so the
+  scale rule, the floor and the drift are pinned structurally only.
 * **The `//` link at a wrap boundary** (iteration 60) and **the code-block chord** (ADR-0062) remain open.
 

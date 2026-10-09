@@ -16127,7 +16127,6 @@ impl WorkspaceWindow {
         // actually exists.
         let max_top_units = (total_source_units - stable_visible_units + padding_units).max(0.0);
         let top_source_units = frame.top_units.clamp(0.0, max_top_units);
-        let visible_source_units = frame.visible_units;
         let total_visual = snapshot.visual_row_count.max(1) as f32;
         // The marker's extent and position live in a space that includes the editor's free space past
         // the last line: the panel is a 1:1 miniature in rows, so the padding is the same number of
@@ -16140,28 +16139,25 @@ impl WorkspaceWindow {
             top_source_units,
         )
         .clamp(0.0, virtual_total);
-        // The marker's *extent* is a count of the visual rows the reader can see, and that is a
-        // property of the viewport alone: one row of body text is `editor_page_metric_row_height()`
-        // px (the same settings-derived pitch `editor_scrollbar_units` uses), so the viewport covers
-        // `viewport_height / that` rows. `stable_viewport_visual_span` answers the same question the
-        // long way round -- it maps the visible *source lines* through the snapshot's wrap map -- and
-        // that map can only ever turn the viewport's row count into a *larger* number of visual rows,
-        // because a wrapped source line is several rows. On a note whose lines wrap the mapped span
-        // was therefore too tall, and its size changed as different amounts of wrapping scrolled into
-        // view, which is the marker height the field report calls wrong and the "jump" at its bottom
-        // edge. The smaller of the two is the honest extent, and on an unwrapped note they are equal.
+        // The marker's *extent* is a count of the visual rows the reader can see, and that is a property
+        // of the viewport alone: one row of body text is `editor_page_metric_row_height()` px (the same
+        // settings-derived pitch `editor_scrollbar_units` uses), so the viewport covers
+        // `viewport_height / that` rows. This is the honest band the minimap draws, exactly as Sublime
+        // Text draws it, and it is what the field asked for when it said to work out how many lines fit
+        // and use that volume.
+        //
+        // The wrap-mapped span is deliberately not consulted any more. It answered the same question the
+        // long way round -- mapping the visible *source lines* through the snapshot's wrap map -- and on a
+        // note whose lines wrap that map turns the viewport's row count into a *larger* number of rows,
+        // which was the too-tall marker of the first report. The `min` that corrected it then undershot at
+        // the end of a note, because the visible source lines run past the document's end and the map
+        // clamps: the band shrank by the bottom padding exactly when the reader was at the bottom, which is
+        // the "does not reach the bottom" the second report names. The viewport's own row count has neither
+        // fault, so it is used directly.
         let visible_visual_rows = (viewport_height / self.editor_page_metric_row_height())
             .max(1.0)
             .min(total_visual);
-        let span = crate::ui::minimap::viewport_marker_visual_span(
-            crate::ui::minimap::stable_viewport_visual_span(
-                snapshot,
-                total_source_units,
-                visible_source_units,
-                top_source_units,
-            ),
-            visible_visual_rows,
-        );
+        let span = visible_visual_rows;
         let end = (start + span).clamp(start, virtual_total);
         (start, end.max((start + 1.0).min(virtual_total)))
     }
@@ -34260,9 +34256,11 @@ impl Render for EditorSurface {
         } else {
             (0.0, 1.0)
         };
-        // Lock the drifting minimap to the editor scrollbar, centred on the thumb. `None` (no
-        // scrollbar: the document fits) leaves the minimap on its own short-document geometry.
-        let minimap_marker_fraction = if minimap_visible {
+        // The band is the authority; the drifting window follows it (ADR-0070). So the anchor is only
+        // offered while the note *fits* the panel, where `follow_window_start` returns zero anyway and the
+        // anchor is inert. On a long note `None` selects the margin follow, which places the window from
+        // the viewport's own rows -- the minimap is the slave and the band keeps its computed size.
+        let minimap_marker_fraction = if minimap_visible && !workspace.minimap_is_drifting() {
             let marker_rows = (minimap_viewport_end - minimap_viewport_start).max(1.0);
             workspace.minimap_marker_anchor_fraction(marker_rows, window.scale_factor())
         } else {

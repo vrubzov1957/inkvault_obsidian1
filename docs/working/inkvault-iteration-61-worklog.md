@@ -326,3 +326,47 @@ anchors) -> **`42/42`** · `cargo deny` not-run.
 * **`u32 as u32` fails `-D warnings`.** Check clippy, not just `cargo check`: the cast compiled fine and only
   clippy rejected it.
 
+---
+
+# Fourth correction: the band is the authority, and the minimap fits or drifts
+
+**Status:** SUCCESS. ADR-0070 supersedes one rule in ADR-0069 (the unconditional fit) and one in ADR-0065
+(the extent composition). Reference for the UX: **Sublime Text**. Report: the "Fourth correction" section at
+the end of `docs/iteration_reports/inkvault-iteration-61-report.md`.
+
+## The two faults and the hypothesis
+1. the band was always narrow; 2. it did not reach the bottom; 3. the drift was missed and should come back
+with the band authoritative and the minimap a slave.
+
+## One root cause
+Fitting a long note to the panel makes the band a hairline (27 rows of 10 000 = 2 px), and
+`min(source_span, visible_visual_rows)` undershoots at the end of a note because the visible *source lines*
+run past the document's end and the wrap map clamps -- so the span shrank by the bottom padding exactly when
+the reader was at the bottom.
+
+## The fix
+* **One scale rule** (`minimap_row_pitch`): `max(panel_height_device / virtual_rows, MINIMAP_VISUAL_ROW_PITCH_PX)`.
+  A note that fits is scaled into the panel (ADR-0069's drag stays stable); a longer one stops at the floor,
+  so the atlas is taller than the panel and the window drifts -- Sublime's behaviour on a long file.
+* **The band is the authority**: its extent is the viewport's own row count used directly, drawn at the
+  atlas's scale. The window is placed **from the band** -- anchor while it fits (inert), margin follow while
+  it drifts. The band's size and position never come from the window.
+* **A floor for the band**: `MINIMAP_MIN_MARKER_HEIGHT_PX = 18.0`, grown about its centre, clamped into the
+  panel.
+* `stable_viewport_visual_span` / `viewport_marker_visual_span` deleted with their tests; the rule is now
+  applied directly.
+
+## Gates
+audit `SUMMARY: PASS=816 FAIL=0` · fmt `--check` exit 0 · clippy exit 0 · `cargo test` 21 suites /
+**626 tests / 0 failed** · probe **`50/50` on the first run** · `cargo deny` not-run.
+
+## Durable lessons
+* **A "fit everything" scale is wrong for a long document.** It makes the viewport band invisible. Fit only
+  when it fits; otherwise keep a readable pitch and drift -- that is what Sublime does.
+* **A composition of two authorities can undershoot at the boundary.** `min(mapped, viewport_rows)` looked
+  safe and failed exactly at the end of the note, where the mapped authority clamps. Prefer the one authority
+  that has no boundary case.
+* **A band needs a floor.** Every real slider has one; without it a long document has a 2 px handle.
+* **A guard label is part of the case list**: renaming or re-scoping a guard means re-filing its cases, or the
+  probe reports the old name and the guard looks unproven.
+

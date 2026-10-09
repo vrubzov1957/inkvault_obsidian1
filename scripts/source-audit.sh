@@ -1688,11 +1688,13 @@ s=Path("crates/app/src/ui/window.rs").read_text()
 a=s.index("fn minimap_viewport_rows")
 b=s.index("fn minimap_target_source_line", a)
 chunk=s[a:b]
-assert "stable_viewport_visual_span" in chunk
+# The extent is the viewport own row count, from the settings-derived body-text pitch, so a selection
+# repaint cannot change it and no measured row bound is consulted (ADR-0070).
+assert "self.editor_page_metric_row_height()" in chunk
+assert "let span = visible_visual_rows;" in chunk
 assert ".bounds_for_item(" not in chunk
 ui=Path("crates/app/src/ui/minimap.rs").read_text()
-assert "pub fn stable_viewport_visual_span" in ui
-assert "viewport_highlight_span_uses_stable_source_units_not_row_measurements" in ui
+assert "a_note_that_fits_is_scaled_to_the_panel_and_a_long_one_stops_at_the_readable_floor" in ui
 PY2'
 check "Iteration 26 editor selection uses a dedicated persisted-theme semantic color" bash -c 'grep -q '"'"'"editor.selection.background": "#313F5CFF"'"'"' crates/app/assets/themes/inkvault-classic.json && grep -q '"'"'"editor.selection.background": "#344A68FF"'"'"' crates/app/assets/themes/inkvault-aurora.json && gq -q "EditorSelectionBackground" crates/app/src/theme/mod.rs && gq -q "EDITOR_SELECTION_BG" crates/app/src/ui/shell.rs crates/app/src/ui/editor_block.rs && gq -q "pub theme: ThemeSelection" crates/core/src/vault/metadata.rs'
 check "Iteration 26 context menus use an occluding backdrop so clicking a trigger again closes first" bash -c 'python3 - <<"PY2"
@@ -5296,30 +5298,35 @@ def body(source, name):
 window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 view = body(window, "minimap_viewport_rows")
 flat = re.sub(r"\s+", " ", view)
+tight = re.sub(r"\s+", "", view)
 
 # The extent is the viewport own row count, from the settings-derived body-text pitch -- the same
-# authority `editor_scrollbar_units` uses -- composed with the source-unit span through the one helper.
+# authority `editor_scrollbar_units` uses -- and it is used directly (ADR-0070).
 assert "let visible_visual_rows = (viewport_height / self.editor_page_metric_row_height()) .max(1.0) .min(total_visual);" in flat, (
-    "the marker extent must be measured in the viewport own visual rows"
+    "the band extent must be measured in the viewport own visual rows"
 )
-assert "let span = crate::ui::minimap::viewport_marker_visual_span(" in flat, (
-    "the extent must be composed through viewport_marker_visual_span"
+assert "let span = visible_visual_rows;" in flat, flat
+# The wrap-mapped composition is gone: on a wrapped note it inflated the extent, and at the end of a note
+# it undershot by the bottom padding, which is the "does not reach the bottom" report.
+assert "stable_viewport_visual_span" not in tight, (
+    "the wrap-mapped span must not come back: the viewport own row count has neither fault"
 )
-assert "let end = (start + span).clamp(start, virtual_total);" in flat, flat
+assert "viewport_marker_visual_span" not in tight, (
+    "the min-composition must not come back either"
+)
 assert ".bounds_for_item(" not in view, (
-    "measured row bounds must never drive the marker extent"
+    "measured row bounds must never drive the band extent"
 )
 
 ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
-flat_ui = re.sub(r"\s+", " ", ui)
-assert "pub fn viewport_marker_visual_span(source_unit_span: f32, visible_visual_rows: f32) -> f32 {" in flat_ui, (
-    "the composition helper must exist with its two named authorities"
+assert "fn stable_viewport_visual_span" not in ui, (
+    "the superseded helper must be gone, not merely unused"
 )
-assert "source_unit_span.min(visible_visual_rows).max(1.0)" in flat_ui, (
-    "the smaller of the mapped span and the viewport row count is the honest extent"
+assert "fn viewport_marker_visual_span" not in ui, (
+    "the superseded helper must be gone, not merely unused"
 )
-assert "the_marker_extent_is_the_viewport_row_count_on_a_wrapped_note" in ui, (
-    "the composition must carry its regression test"
+assert "a_note_that_fits_is_scaled_to_the_panel_and_a_long_one_stops_at_the_readable_floor" in ui, (
+    "the scale rule must carry its regression test"
 )
 PY60A'
 check "Iteration 60 a link keeps its underline and is never waved as a misspelling" bash -c 'python3 - <<"PY60B"
@@ -5643,17 +5650,26 @@ assert "bottom_padding_rows:u32," in tight_ui, "the painter must take the paddin
 assert (
     "letvirtual_rows=snapshot.visual_row_count.max(1).saturating_add(bottom_padding_rows);"
 ) in tight_ui, "the fitted height must include the free space past the last line"
-assert "letpitch=heightasf32/virtual_rowsasf32;" in tight_ui, (
-    "the panel must be a true miniature: the whole note fitted to it, not a window at a fixed pitch"
+assert "letpitch=minimap_row_pitch(heightasf32,virtual_rows);" in tight_ui, (
+    "the pitch must come from the one scale rule"
 )
-assert "letvisible_visual_rows=virtual_rows;" in tight_ui, (
-    "the whole note must be visible, so the marker can be dragged anywhere"
+assert "letvisible_visual_rows=((heightasf32/pitch).ceil()asu32).max(1);" in tight_ui, (
+    "the panel row capacity must follow the pitch the atlas is drawn at"
 )
 assert "fnminimap_bottom_padding_rows" not in tight_ui, (
     "the old panel-pixel conversion must be gone, not merely unused"
 )
-assert "MINIMAP_VISUAL_ROW_PITCH_PX" not in tight_ui, (
-    "no fixed pitch may survive in the painter: it is what made the panel a window"
+# The scale rule itself: fit when the note fits, stop at the readable floor when it does not, so a long
+# note drifts and its band stays a readable height.
+rule_start = ui.index("fn minimap_row_pitch(")
+rule = ui[rule_start : ui.index("\n}\n", rule_start)]
+assert "(panel_height_device / virtual_rows.max(1) as f32).max(MINIMAP_VISUAL_ROW_PITCH_PX as f32)" in rule, rule
+# The band has a floor of its own, so it is never a hairline on a very long note.
+assert "MINIMAP_MIN_MARKER_HEIGHT_PX: f32 = 18.0;" in ui, (
+    "the band needs a slider floor, the way Sublime visible-region band has one"
+)
+assert "letmin_device=MINIMAP_MIN_MARKER_HEIGHT_PX*scale_factor;" in tight_ui, (
+    "the floor must be applied where the band is painted"
 )
 
 PY61B'
@@ -5688,6 +5704,9 @@ assert "crate::minimap::model::MINIMAP_VISUAL_ROW_PITCH_PX" in tight, anchor
 whole = re.sub(r"\s+", "", s)
 assert "editor_scrollbar_thumb_fraction" not in whole, (
     "the thumb-top fraction must not survive as a second anchor"
+)
+assert "ifminimap_visible&&!workspace.minimap_is_drifting(){" in whole, (
+    "the anchor must be offered only while the note fits the panel"
 )
 assert "workspace.minimap_marker_anchor_fraction(marker_rows,window.scale_factor())" in whole, (
     "the anchor needs the marker row extent and the device scale"
@@ -5730,6 +5749,9 @@ check "Iteration 61 decision record and report are bundled" bash -c '
   test -f docs/adr/0069-iteration-61-third-correction-the-minimap-is-a-miniature-not-a-window.md &&
   grep -q "ADR-0069" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0069-iteration-61-third-correction-the-minimap-is-a-miniature-not-a-window.md &&
+  test -f docs/adr/0070-iteration-61-fourth-correction-the-band-is-the-authority.md &&
+  grep -q "ADR-0070" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0070-iteration-61-fourth-correction-the-band-is-the-authority.md &&
   test -f docs/iteration_reports/inkvault-iteration-61-report.md
 '
 

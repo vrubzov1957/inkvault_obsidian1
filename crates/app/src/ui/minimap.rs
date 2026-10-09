@@ -1,4 +1,5 @@
 use crate::{
+    minimap::model::MINIMAP_VISUAL_ROW_PITCH_PX,
     minimap::{
         MinimapSnapshot,
         rasterizer::{MinimapPalette, rasterize_sampled_atlas},
@@ -108,6 +109,14 @@ impl MinimapTextureCache {
     }
 }
 
+/// The smallest the viewport band is ever painted, in logical px.
+///
+/// Sublime Text's visible-region band has a floor for the same reason: on a long note the honest
+/// fraction of the panel is a hairline -- a couple of device pixels -- which is neither visible nor
+/// grabbable. The band is grown about its own centre to this floor and clamped into the panel, so its
+/// position still names the scroll position exactly and only its size is generous.
+pub const MINIMAP_MIN_MARKER_HEIGHT_PX: f32 = 18.0;
+
 /// Paint a retained sampled-row atlas plus a separate viewport highlight.
 ///
 /// `bottom_padding_rows` is the editor's own bottom padding in **document rows** -- the same unit as
@@ -143,26 +152,25 @@ pub fn render(
             let logical_height = f32::from(bounds.size.height).max(1.0);
             let width = (logical_width * scale_factor).ceil().max(1.0) as u32;
             let height = (logical_height * scale_factor).ceil().max(1.0) as u32;
-            // The panel is a **true miniature**: the whole note is scaled to fit it, so a panel fraction
-            // names a place in the note directly.
+            // The panel is a **miniature**, the way Sublime Text's is, with one scale rule:
             //
-            // It used to be a *window* onto the note at a fixed pitch of one row per logical pixel, and a
-            // window cannot be dragged. Three symptoms, one cause: the marker is pinned to the scrollbar
-            // lock, so the window content slid under a marker that would not follow the hand (the lag);
-            // the mapping from a panel fraction to a row had to read the window the painter last placed,
-            // and the painter places that window from the position the drag produces, so the position
-            // chased its own tail (the jump); and one drag could only ever cover one window-ful, which on
-            // a long note is a few percent of the document, so the bottom was unreachable.
+            // * if the whole note fits at a readable row pitch, the note is **fitted** to the panel, so a
+            //   panel fraction names a place in the note directly and nothing has to be read back;
+            // * if it does not -- a long note -- the pitch stops at `MINIMAP_VISUAL_ROW_PITCH_PX` and the
+            //   atlas becomes **taller than the panel**, so the window drifts to keep the viewport band on
+            //   screen. That is Sublime's behaviour on a long file, and it is what makes the band a
+            //   readable height instead of a hairline: the band is `viewport rows * pitch`, so its size
+            //   follows the content's scale rather than shrinking with the note.
             //
-            // The note's own bottom padding is part of the fitted height, so the free space past the last
-            // line paints as free space at the bottom of the panel -- the atlas is only
-            // `visual_row_count` rows tall and stops that far short.
+            // The note's own bottom padding is part of the row total, so the window can run that far past
+            // the last line: the atlas is only `visual_row_count` rows tall and stops short of the panel's
+            // bottom edge, which is the free space the editor shows.
             let virtual_rows = snapshot
                 .visual_row_count
                 .max(1)
                 .saturating_add(bottom_padding_rows);
-            let pitch = height as f32 / virtual_rows as f32;
-            let visible_visual_rows = virtual_rows;
+            let pitch = minimap_row_pitch(height as f32, virtual_rows);
+            let visible_visual_rows = ((height as f32 / pitch).ceil() as u32).max(1);
             let window_start_visual_row = {
                 let cache = texture_cache.borrow();
                 follow_window_start(
@@ -200,10 +208,12 @@ pub fn render(
                         bounds: clip_bounds,
                     }),
                     |window| {
-                        // The atlas is only `visual_row_count` rows tall while the fitted space is
-                        // `virtual_rows`, so on a note the reader has not reached the bottom of, it ends
-                        // that far above the panel's own bottom edge.
-                        let virtual_height = (virtual_rows as f32 * pitch) / scale_factor;
+                        // The atlas is `visual_row_count` rows tall while the scrollable total is
+                        // `virtual_rows`, so it stops `bottom_padding_rows` short of the end -- the free
+                        // space the editor shows below the last line. On a long note the atlas is taller
+                        // than the panel and the window drifts over it.
+                        let virtual_height =
+                            (snapshot.visual_row_count.max(1) as f32 * pitch) / scale_factor;
                         let y = -(window_start_visual_row as f32 * pitch) / scale_factor;
                         let image_bounds = gpui::Bounds::new(
                             gpui::Point::new(bounds.origin.x, bounds.origin.y + px(y)),
@@ -224,6 +234,26 @@ pub fn render(
                 .clamp(0.0, height as f32);
             let end_device = ((viewport_end_row - window_start_visual_row as f32) * pitch)
                 .clamp(start_device, height as f32);
+            // The floor is applied in device pixels and clamped into the panel, so a band at either end
+            // of a long note stays inside the panel and still names the position exactly.
+            let min_device = MINIMAP_MIN_MARKER_HEIGHT_PX * scale_factor;
+            let mut start_device = start_device;
+            let mut end_device = end_device;
+            if end_device - start_device < min_device {
+                let centre = (start_device + end_device) / 2.0;
+                start_device = centre - min_device / 2.0;
+                end_device = centre + min_device / 2.0;
+                let over_top = -start_device;
+                if over_top > 0.0 {
+                    start_device += over_top;
+                    end_device += over_top;
+                }
+                let over_bottom = end_device - height as f32;
+                if over_bottom > 0.0 {
+                    start_device = (start_device - over_bottom).max(0.0);
+                    end_device = height as f32;
+                }
+            }
             let top = start_device / scale_factor;
             let mut viewport_height = ((end_device - start_device) / scale_factor).max(2.0);
             if top + viewport_height > logical_height {
@@ -244,6 +274,19 @@ pub fn render(
         },
     )
     .size_full()
+}
+
+/// Device pixels per document row for the minimap.
+///
+/// The one scale rule: **fit the note if it fits, otherwise stop at the readable floor.** A note that fits
+/// is scaled into the panel, so a panel fraction names a place in the note directly. A longer note stops at
+/// `MINIMAP_VISUAL_ROW_PITCH_PX`, which makes the atlas taller than the panel -- the window then drifts to
+/// keep the viewport band on screen, the way Sublime Text's minimap does on a long file. It is also what
+/// keeps the band readable: the band is `viewport rows * pitch`, so at the floor it is a real height rather
+/// than the hairline the fully-fitted scale would give it on a very long note.
+#[must_use]
+fn minimap_row_pitch(panel_height_device: f32, virtual_rows: u32) -> f32 {
+    (panel_height_device / virtual_rows.max(1) as f32).max(MINIMAP_VISUAL_ROW_PITCH_PX as f32)
 }
 
 /// Map the editor's stable source-line scroll units to exact minimap visual rows. This conversion
@@ -270,39 +313,6 @@ pub fn visual_row_for_source_units(
         .visual_end_row_for_source_line(line)
         .max(start + 1.0);
     start + (end - start) * fraction
-}
-
-#[must_use]
-pub fn stable_viewport_visual_span(
-    snapshot: &MinimapSnapshot,
-    total_source_units: f32,
-    visible_source_units: f32,
-    top_source_units: f32,
-) -> f32 {
-    if total_source_units <= f32::EPSILON {
-        return 1.0;
-    }
-    let visual_start = visual_row_for_source_units(snapshot, total_source_units, top_source_units);
-    let visual_end = visual_row_for_source_units(
-        snapshot,
-        total_source_units,
-        (top_source_units + visible_source_units).min(total_source_units),
-    );
-    (visual_end - visual_start).max(1.0)
-}
-
-/// The viewport marker's extent, in the visual rows the minimap's vertical geometry is built from.
-///
-/// `source_unit_span` is [`stable_viewport_visual_span`]'s answer: the visual rows covered by the
-/// viewport's *source lines*. `visible_visual_rows` is the viewport's own height expressed in rows of
-/// body text. The two answer the same question and can only differ one way — a wrapped source line is
-/// several visual rows, so mapping the viewport's row count through the source-unit map *over*-counts
-/// it. The smaller value is therefore the honest extent, and on a note whose lines do not wrap the two
-/// are equal, so nothing moves. Using the mapped span alone made the marker too tall on wrapped notes,
-/// and its height changed as different amounts of wrapping scrolled into view.
-#[must_use]
-pub fn viewport_marker_visual_span(source_unit_span: f32, visible_visual_rows: f32) -> f32 {
-    source_unit_span.min(visible_visual_rows).max(1.0)
 }
 
 /// Pick the sticky window start for the retained minimap atlas.
@@ -388,8 +398,8 @@ fn bgra(color: impl Into<Rgba>) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::{
-        MinimapTextureCache, follow_window_start, palette, stable_viewport_visual_span,
-        viewport_marker_visual_span, visual_row_for_source_units,
+        MINIMAP_VISUAL_ROW_PITCH_PX, MinimapTextureCache, follow_window_start, minimap_row_pitch,
+        palette, visual_row_for_source_units,
     };
     use crate::minimap::MinimapSnapshot;
     use inkvault_core::{DocumentId, Revision};
@@ -408,24 +418,25 @@ mod tests {
         assert_eq!(follow_window_start(80, 400, 60.0, 80.0, Some(0.5), 30), 0);
     }
 
+    /// The scale rule: fit when the note fits, stop at the readable floor when it does not. The floor is
+    /// what makes the viewport band a real height on a long note, and what makes the atlas taller than the
+    /// panel so the window has something to drift over.
     #[test]
-    fn viewport_highlight_span_uses_stable_source_units_not_row_measurements() {
-        let snapshot = MinimapSnapshot {
-            document_id: DocumentId(1),
-            revision: Revision(1),
-            source_line_count: 4,
-            visual_row_count: 7,
-            max_columns: 83,
-            source_visual_starts: Arc::from([0, 2, 3, 6, 7]),
-            sampled_rows: Arc::from([]),
-        };
-        let first = stable_viewport_visual_span(&snapshot, 4.0, 1.5, 0.25);
-        let repeated = stable_viewport_visual_span(&snapshot, 4.0, 1.5, 0.25);
-        assert!((first - repeated).abs() <= f32::EPSILON);
-        assert!(first > 1.0);
-
-        let at_bottom = stable_viewport_visual_span(&snapshot, 4.0, 1.0, 3.0);
-        assert!((at_bottom - 1.0).abs() <= f32::EPSILON);
+    fn a_note_that_fits_is_scaled_to_the_panel_and_a_long_one_stops_at_the_readable_floor() {
+        // 800 logical px at 2x is 1600 device px. 400 rows fit comfortably: the fit wins.
+        let fitted = minimap_row_pitch(1600.0, 400);
+        assert!((fitted - 4.0).abs() < 0.001, "fitted pitch was {fitted}");
+        assert!(
+            fitted * 400.0 <= 1600.0 + 0.001,
+            "the fitted note must fit the panel"
+        );
+        // 10 000 rows do not: the pitch stops at the floor and the atlas is taller than the panel.
+        let floored = minimap_row_pitch(1600.0, 10_000);
+        assert!((floored - MINIMAP_VISUAL_ROW_PITCH_PX as f32).abs() < 0.001);
+        assert!(
+            floored * 10_000.0 > 1600.0,
+            "a long note must overflow, which is what drifts"
+        );
     }
 
     #[test]
@@ -484,21 +495,6 @@ mod tests {
     /// The marker's extent is the viewport's own row count whenever the source-unit map would
     /// over-count it — which is exactly the wrapped-note case the field report calls out. On an
     /// unwrapped note the two authorities agree, so nothing moves.
-    #[test]
-    fn the_marker_extent_is_the_viewport_row_count_on_a_wrapped_note() {
-        // Ten source lines that wrap into twenty visual rows: the map turns the viewport's ten rows
-        // into twenty, and the marker must stay at ten.
-        assert!((viewport_marker_visual_span(20.0, 10.0) - 10.0).abs() < 0.001);
-        // An unwrapped note: the two agree and the answer is that value.
-        assert!((viewport_marker_visual_span(10.0, 10.0) - 10.0).abs() < 0.001);
-        // A viewport taller than the note never yields a marker shorter than one row.
-        assert!((viewport_marker_visual_span(0.4, 0.2) - 1.0).abs() < 0.001);
-    }
-
-    /// The scrollbar-locked regime. The invariant that matters is not the window start itself but
-    /// the marker position it produces: `(viewport_start - start) / visible_rows` must equal the
-    /// fraction the editor scrollbar thumb sits at. These assertions are written against that
-    /// fraction so a future change to the formula cannot silently break the visual lock.
     #[test]
     fn drift_window_places_the_viewport_on_the_scrollbar_fraction() {
         let total = 10_000u32;
