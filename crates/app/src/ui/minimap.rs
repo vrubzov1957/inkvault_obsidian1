@@ -267,6 +267,20 @@ pub fn stable_viewport_visual_span(
     (visual_end - visual_start).max(1.0)
 }
 
+/// The viewport marker's extent, in the visual rows the minimap's vertical geometry is built from.
+///
+/// `source_unit_span` is [`stable_viewport_visual_span`]'s answer: the visual rows covered by the
+/// viewport's *source lines*. `visible_visual_rows` is the viewport's own height expressed in rows of
+/// body text. The two answer the same question and can only differ one way — a wrapped source line is
+/// several visual rows, so mapping the viewport's row count through the source-unit map *over*-counts
+/// it. The smaller value is therefore the honest extent, and on a note whose lines do not wrap the two
+/// are equal, so nothing moves. Using the mapped span alone made the marker too tall on wrapped notes,
+/// and its height changed as different amounts of wrapping scrolled into view.
+#[must_use]
+pub fn viewport_marker_visual_span(source_unit_span: f32, visible_visual_rows: f32) -> f32 {
+    source_unit_span.min(visible_visual_rows).max(1.0)
+}
+
 /// Pick the sticky window start for the retained minimap atlas.
 ///
 /// The atlas is at most `MAX_MINIMAP_ROWS` rows and is clipped to a sliding window of
@@ -351,7 +365,7 @@ fn bgra(color: impl Into<Rgba>) -> [u8; 4] {
 mod tests {
     use super::{
         MinimapTextureCache, follow_window_start, palette, stable_viewport_visual_span,
-        visual_row_for_source_units,
+        viewport_marker_visual_span, visual_row_for_source_units,
     };
     use crate::minimap::MinimapSnapshot;
     use inkvault_core::{DocumentId, Revision};
@@ -441,6 +455,20 @@ mod tests {
         let next = follow_window_start(1000, visible, 83.0, 97.0, None, shifted);
         assert!(next >= shifted);
         assert!(next.saturating_sub(shifted) <= 2);
+    }
+
+    /// The marker's extent is the viewport's own row count whenever the source-unit map would
+    /// over-count it — which is exactly the wrapped-note case the field report calls out. On an
+    /// unwrapped note the two authorities agree, so nothing moves.
+    #[test]
+    fn the_marker_extent_is_the_viewport_row_count_on_a_wrapped_note() {
+        // Ten source lines that wrap into twenty visual rows: the map turns the viewport's ten rows
+        // into twenty, and the marker must stay at ten.
+        assert!((viewport_marker_visual_span(20.0, 10.0) - 10.0).abs() < 0.001);
+        // An unwrapped note: the two agree and the answer is that value.
+        assert!((viewport_marker_visual_span(10.0, 10.0) - 10.0).abs() < 0.001);
+        // A viewport taller than the note never yields a marker shorter than one row.
+        assert!((viewport_marker_visual_span(0.4, 0.2) - 1.0).abs() < 0.001);
     }
 
     /// The scrollbar-locked regime. The invariant that matters is not the window start itself but

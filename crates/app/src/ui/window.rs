@@ -2588,8 +2588,15 @@ impl SettingsWindow {
                 if reading_changed {
                     workspace.editor.pending_scroll_source_line = Some(top_source_line);
                     workspace.editor.pending_scroll_line = None;
-                } else if zoom_changed {
+                } else {
+                    // The list is rebuilt below (`editor_list_document = None`), which drops its scroll
+                    // offset, so *every* non-reading-mode setting change has to re-arm the top block
+                    // or the editor snaps to the top of the note. This used to be `else if
+                    // zoom_changed`, which left the spell-check toggle (and show-source, editor width,
+                    // line numbers, minimap, tree sort, ...) with no anchor at all -- turning system
+                    // spell checking off scrolled the reader to the start of the file.
                     workspace.editor.pending_scroll_line = Some(top_line);
+                    workspace.editor.pending_scroll_source_line = None;
                 }
                 workspace.reset_minimap_for_navigation();
                 workspace.mark_session_dirty();
@@ -5978,6 +5985,23 @@ const CODE_COPY_CONFIRMATION_TTL: Duration = Duration::from_millis(3000);
 /// the difference between `COPY` and `COPIED` once and keeps the header still.
 const CODE_COPY_CONTROL_MIN_WIDTH: f32 = 46.0;
 
+/// Where a single find-bar replacement wrote, and the revision it produced.
+///
+/// `EditorAdapter::undo` restores the snapshot taken *before* the edit — the rope **and** the cursor
+/// — so undoing a replacement leaves the reader wherever the caret happened to sit, not at the text
+/// that came back. This anchor names the change site so the next Undo can take them there.
+///
+/// The revision is part of the anchor on purpose: an anchor that outlived its edit would move the
+/// reader for an unrelated undo, and any intervening edit bumps the revision, so "the document is
+/// still exactly as this replacement left it" is the whole test. A replace-all records nothing — a
+/// change spread over the whole note has no one site to return to.
+#[derive(Clone, Copy, Debug)]
+struct ReplaceUndoReveal {
+    document_id: DocumentId,
+    revision: Revision,
+    offset: SourceOffset,
+}
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -6122,6 +6146,8 @@ pub struct WorkspaceWindow {
     /// `already borrowed: BorrowMutError`. The request is queued here and applied by [`Self::tick`],
     /// at most one `EVENT_PUMP` later, where no list borrow is held.
     deferred_session_dirty: bool,
+    /// Where a single find-bar replacement wrote; consumed by the next Undo (see [`ReplaceUndoReveal`]).
+    pending_replace_undo_reveal: Option<ReplaceUndoReveal>,
     pending_tree_scroll_restore: Option<VaultRelativePath>,
     pending_flat_scroll_restore: Option<VaultRelativePath>,
     last_sidebar_view_state_capture: Option<Instant>,
@@ -6569,6 +6595,7 @@ impl WorkspaceWindow {
             pending_sidebar_reveal: None,
             pending_sidebar_reveal_center: false,
             deferred_session_dirty: false,
+            pending_replace_undo_reveal: None,
             pending_tree_scroll_restore: initial_tree_scroll_restore,
             pending_flat_scroll_restore: initial_flat_scroll_restore,
             last_sidebar_view_state_capture: None,
@@ -15142,6 +15169,18 @@ impl WorkspaceWindow {
         });
         match applied {
             Some(Ok(Some(outcome))) => {
+                // A *single* replacement remembers where it wrote, so the next Undo can return the
+                // reader to the text it restored instead of to the caret `undo` happens to put back.
+                // A replace-all records nothing (there is no one site to return to) and clears any
+                // anchor a previous single replace left behind.
+                self.pending_replace_undo_reveal = match ranges {
+                    [range] => Some(ReplaceUndoReveal {
+                        document_id,
+                        revision: outcome.revision,
+                        offset: range.start,
+                    }),
+                    _ => None,
+                };
                 self.platform_edit_applied(document_id, &outcome, cx);
                 cx.notify();
                 summary
@@ -15512,6 +15551,33 @@ impl WorkspaceWindow {
         // centred on is a row of the shaped line, and the line alone cannot name it.
         self.editor.pending_centred_scroll_offset = Some(offset);
         self.editor.pending_scroll_line = None;
+    }
+
+    /// Bring `offset` into view, centred, unless the row it sits on is already on screen.
+    ///
+    /// The same shape as [`Self::scroll_to_active_find_match`] and for the same reason: this names a
+    /// place to *read*, so it lands in the middle of the viewport rather than against an edge, and a
+    /// row the reader can already see is left alone so the view does not move for a change that is
+    /// already in front of them. Used by the Undo that follows a single find-bar replacement.
+    fn reveal_editor_source_offset(&mut self, offset: SourceOffset) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        let offset = offset.0.min(source.len());
+        let line = source[..offset]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        if self.editor_source_line_is_on_screen(line) {
+            return;
+        }
+        self.editor.pending_centred_scroll_offset = Some(offset);
+        self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_source_line = None;
     }
 
     /// Whether the block holding `source_line` is inside the editor viewport, whole.
@@ -16056,11 +16122,27 @@ impl WorkspaceWindow {
             top_source_units,
         )
         .clamp(0.0, total_visual);
-        let span = crate::ui::minimap::stable_viewport_visual_span(
-            snapshot,
-            total_source_units,
-            visible_source_units,
-            top_source_units,
+        // The marker's *extent* is a count of the visual rows the reader can see, and that is a
+        // property of the viewport alone: one row of body text is `editor_page_metric_row_height()`
+        // px (the same settings-derived pitch `editor_scrollbar_units` uses), so the viewport covers
+        // `viewport_height / that` rows. `stable_viewport_visual_span` answers the same question the
+        // long way round -- it maps the visible *source lines* through the snapshot's wrap map -- and
+        // that map can only ever turn the viewport's row count into a *larger* number of visual rows,
+        // because a wrapped source line is several rows. On a note whose lines wrap the mapped span
+        // was therefore too tall, and its size changed as different amounts of wrapping scrolled into
+        // view, which is the marker height the field report calls wrong and the "jump" at its bottom
+        // edge. The smaller of the two is the honest extent, and on an unwrapped note they are equal.
+        let visible_visual_rows = (viewport_height / self.editor_page_metric_row_height())
+            .max(1.0)
+            .min(total_visual);
+        let span = crate::ui::minimap::viewport_marker_visual_span(
+            crate::ui::minimap::stable_viewport_visual_span(
+                snapshot,
+                total_source_units,
+                visible_source_units,
+                top_source_units,
+            ),
+            visible_visual_rows,
         );
         let end = (start + span).clamp(start, total_visual);
         (start, end.max((start + 1.0).min(total_visual)))
@@ -20856,6 +20938,25 @@ impl WorkspaceWindow {
         let Some(id) = self.vault.active_document else {
             return;
         };
+        // An Undo may be the undo of a single find-bar replacement. The anchor names the change site
+        // and the revision that replacement produced; the revision must still be the document's, or
+        // the anchor describes an edit something has since been built on top of and must not move the
+        // reader. A redo never consumes it -- only an Undo undoes the replacement.
+        let replace_reveal =
+            if undo {
+                self.pending_replace_undo_reveal
+                    .take()
+                    .filter(|anchor| {
+                        anchor.document_id == id
+                            && self.vault.documents.get(&id).is_some_and(|document| {
+                                document.editor.revision() == anchor.revision
+                            })
+                    })
+                    .map(|anchor| anchor.offset)
+            } else {
+                self.pending_replace_undo_reveal = None;
+                None
+            };
         let changed = if let Some(document) = self.vault.documents.get_mut(&id) {
             let changed = if undo {
                 document.editor.undo()
@@ -20872,6 +20973,12 @@ impl WorkspaceWindow {
             false
         };
         if changed {
+            // `undo` restores the pre-edit cursor, so the reader would otherwise be left wherever the
+            // caret happened to sit rather than at the text the replacement had overwritten. The
+            // anchor is the one thing that says where that was.
+            if let Some(offset) = replace_reveal {
+                self.reveal_editor_source_offset(offset);
+            }
             self.sync_reveal_to_active_cursor();
         }
     }
@@ -26105,6 +26212,12 @@ impl WorkspaceWindow {
 
     fn render_topbar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let editor_focus_active = self.editor_focus_mode_active();
+        // The read-only lock has no chrome signal of its own beyond the breadcrumb's 12 px glyph, so
+        // the bar itself carries the tint: a purple cast over whatever surface the theme gives the
+        // bar. It is a paint-only change -- nothing about the layout or the state moves -- which is
+        // the promise ADR-0057 makes about the toggle.
+        let read_only = self.app.settings.read_only_mode;
+        let bar_surface = crate::ui::shell::topbar_surface;
         // The left chrome is sized to the vault selector's own text now, not to the sidebar's width. It
         // used to mirror the panel so the two edges lined up, which also meant a fixed-width strip with a
         // right border — a separator that read as "the sidebar starts here" while the sidebar actually
@@ -26116,7 +26229,7 @@ impl WorkspaceWindow {
             let mut chrome = div()
                 .h_full()
                 .flex_none()
-                .bg(BG_TAB)
+                .bg(bar_surface(BG_TAB, read_only))
                 .pr_2()
                 .flex()
                 .items_center()
@@ -26146,7 +26259,7 @@ impl WorkspaceWindow {
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .h_full()
-            .bg(BG_TAB)
+            .bg(bar_surface(BG_TAB, read_only))
             .flex()
             .items_center()
             .px_3()
@@ -26200,7 +26313,7 @@ impl WorkspaceWindow {
             .h(rems(NORMAL_TOPBAR_HEIGHT / 16.0))
             .w_full()
             .flex_none()
-            .bg(BG_TAB_BAR)
+            .bg(bar_surface(BG_TAB_BAR, read_only))
             .border_b_1()
             .border_color(BORDER)
             .flex()

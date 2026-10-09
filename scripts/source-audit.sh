@@ -5274,6 +5274,201 @@ check "Iteration 59 decision record and report are bundled" bash -c '
   test -f docs/iteration_reports/inkvault-iteration-59-report.md
 '
 
+# Iteration 60: the minimap marker extent, the link spell-check exclusion, the settings-change scroll
+# anchor, the undo-after-replace navigation and the read-only top bar tint.
+check "Iteration 60 the minimap marker extent is the viewport row count and not the wrapped source-unit span" bash -c 'python3 - <<"PY60A"
+import re
+from pathlib import Path
+
+def body(source, name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+view = body(window, "minimap_viewport_rows")
+flat = re.sub(r"\s+", " ", view)
+
+# The extent is the viewport own row count, from the settings-derived body-text pitch -- the same
+# authority `editor_scrollbar_units` uses -- composed with the source-unit span through the one helper.
+assert "let visible_visual_rows = (viewport_height / self.editor_page_metric_row_height()) .max(1.0) .min(total_visual);" in flat, (
+    "the marker extent must be measured in the viewport own visual rows"
+)
+assert "let span = crate::ui::minimap::viewport_marker_visual_span(" in flat, (
+    "the extent must be composed through viewport_marker_visual_span"
+)
+assert "let end = (start + span).clamp(start, total_visual);" in flat, flat
+assert ".bounds_for_item(" not in view, (
+    "measured row bounds must never drive the marker extent"
+)
+
+ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
+flat_ui = re.sub(r"\s+", " ", ui)
+assert "pub fn viewport_marker_visual_span(source_unit_span: f32, visible_visual_rows: f32) -> f32 {" in flat_ui, (
+    "the composition helper must exist with its two named authorities"
+)
+assert "source_unit_span.min(visible_visual_rows).max(1.0)" in flat_ui, (
+    "the smaller of the mapped span and the viewport row count is the honest extent"
+)
+assert "the_marker_extent_is_the_viewport_row_count_on_a_wrapped_note" in ui, (
+    "the composition must carry its regression test"
+)
+PY60A'
+check "Iteration 60 a link keeps its underline and is never waved as a misspelling" bash -c 'python3 - <<"PY60B"
+from pathlib import Path
+
+s = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
+start = s.index("let visible_misspellings = if replacement")
+guard = s[start:s.index("} else {", start)]
+assert "|| style == TextStyleId::Code" in guard, guard
+assert "|| style == TextStyleId::Link" in guard, (
+    "a Link run must be excluded from the misspelling overlay, exactly like a Code run"
+)
+# The link underline itself is still set, and the superseded claim that the wave replaces it is gone.
+assert "if matches!(style, TextStyleId::Link) {" in s
+assert "the misspelling overlay later replaces with its red wave" not in s, (
+    "the superseded rule must not survive in the source comment"
+)
+assert "a_link_keeps_its_underline_and_is_never_waved_as_a_misspelling" in s, (
+    "the exclusion must carry its regression test"
+)
+PY60B'
+check "Iteration 60 a settings change keeps the editor top instead of snapping to the start" bash -c 'python3 - <<"PY60C"
+import re
+from pathlib import Path
+
+s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = s.index("fn apply_to_workspace")
+rest = s[start + 1:]
+end = len(rest)
+for marker in ("\n    fn ", "\n    pub fn ", "\nfn ", "\n}"):
+    found = rest.find(marker)
+    if found != -1:
+        end = min(end, found)
+chunk = s[start:start + 1 + end]
+chunk = chunk[: chunk.rindex("}") + 1]
+flat = re.sub(r"\s+", " ", chunk)
+
+# The list is rebuilt unconditionally, so every non-reading-mode change has to re-arm the top block.
+assert "workspace.editor_list_document = None;" in flat
+assert "if reading_changed { workspace.editor.pending_scroll_source_line = Some(top_source_line); workspace.editor.pending_scroll_line = None; } else {" in flat, (
+    "the reading-mode branch must stay the source-line anchor"
+)
+assert "workspace.editor.pending_scroll_line = Some(top_line); workspace.editor.pending_scroll_source_line = None;" in flat, (
+    "every non-reading-mode change must re-arm the top block, not only a zoom change"
+)
+assert "else if zoom_changed" not in flat, (
+    "gating the anchor on zoom left the spell-check toggle with no anchor at all"
+)
+PY60C'
+check "Iteration 60 the undo after a single find-bar replacement returns to the change site" bash -c 'python3 - <<"PY60D"
+import re
+from pathlib import Path
+
+s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+tight = re.sub(r"\s+", "", s)
+
+# The anchor names the document, the change site and the revision the replacement produced -- the
+# revision is what keeps a later Undo from claiming an unrelated edit.
+struct = s[s.index("struct ReplaceUndoReveal {"):s.index("pub struct WorkspaceWindow {")]
+assert "document_id: DocumentId," in struct, struct
+assert "revision: Revision," in struct, struct
+assert "offset: SourceOffset," in struct, struct
+assert "pending_replace_undo_reveal: Option<ReplaceUndoReveal>," in s
+assert "pending_replace_undo_reveal: None," in s, "the field must be initialised"
+
+def body(source, name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+replace = body(s, "apply_find_replacement")
+assert "self.pending_replace_undo_reveal=matchranges{" in re.sub(r"\s+", "", replace), (
+    "the replacement must record the site it wrote to"
+)
+assert "[range]=>Some(ReplaceUndoReveal{" in re.sub(r"\s+", "", replace), (
+    "only a single replacement has a site to return to; a replace-all records nothing"
+)
+assert "offset:range.start," in re.sub(r"\s+", "", replace)
+
+history = body(s, "edit_history")
+tight_history = re.sub(r"\s+", "", history)
+assert "self.pending_replace_undo_reveal.take()" in tight_history, (
+    "the anchor is consumed by the Undo, not left for a later one"
+)
+assert "document.editor.revision()==anchor.revision" in tight_history, (
+    "the anchor only applies while the document is still exactly as the replacement left it"
+)
+assert "ifletSome(offset)=replace_reveal{self.reveal_editor_source_offset(offset);}" in tight_history, history
+assert "self.sync_reveal_to_active_cursor();" in tight_history, history
+
+reveal = body(s, "reveal_editor_source_offset")
+tight_reveal = re.sub(r"\s+", "", reveal)
+assert "self.editor.pending_centred_scroll_offset=Some(offset);" in tight_reveal, (
+    "the change site is revealed through the same centred scroll the find bar own hit uses"
+)
+assert "ifself.editor_source_line_is_on_screen(line){return;}" in tight_reveal, reveal
+PY60D'
+check "Iteration 60 read-only mode tints the top bar" bash -c 'python3 - <<"PY60E"
+import re
+from pathlib import Path
+
+shell = Path("crates/app/src/ui/shell.rs").read_text(encoding="utf-8")
+flat_shell = re.sub(r"\s+", " ", shell)
+assert "pub const READ_ONLY_TOPBAR_TINT: Rgba = Rgba {" in flat_shell, (
+    "the tint must be a fixed overlay, not a theme surface a theme can repaint"
+)
+assert "pub fn topbar_surface(token: ThemeColorToken, read_only: bool) -> Hsla {" in flat_shell, (
+    "one helper so the bar three grounds cannot drift apart"
+)
+assert "base.blend(READ_ONLY_TOPBAR_TINT)" in flat_shell, (
+    "the tint is composited over the bar own surface, not substituted for it"
+)
+
+s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = s.index("fn render_topbar")
+rest = s[start + 1:]
+end = len(rest)
+for marker in ("\n    fn ", "\n    pub fn ", "\nfn ", "\n}"):
+    found = rest.find(marker)
+    if found != -1:
+        end = min(end, found)
+chunk = s[start:start + 1 + end]
+chunk = chunk[: chunk.rindex("}") + 1]
+flat = re.sub(r"\s+", " ", chunk)
+
+assert "let read_only = self.app.settings.read_only_mode;" in flat, (
+    "the tint is the read-only lock the menu toggles, not reading mode"
+)
+assert "let bar_surface = crate::ui::shell::topbar_surface;" in flat, flat
+assert flat.count(".bg(bar_surface(BG_TAB, read_only))") == 2, (
+    "both the left chrome and the control strip must take the tint"
+)
+assert ".bg(bar_surface(BG_TAB_BAR, read_only))" in flat, (
+    "the bar itself must take the tint too, or an opaque child covers it"
+)
+assert ".bg(BG_TAB)" not in flat, "no topbar ground may bypass the tint helper"
+assert ".bg(BG_TAB_BAR)" not in flat, "no topbar ground may bypass the tint helper"
+PY60E'
+check "Iteration 60 decision record and report are bundled" bash -c '
+  test -f docs/adr/0065-iteration-60-the-minimap-marker-extent-and-four-ui-corrections.md &&
+  grep -q "ADR-0065" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0065-iteration-60-the-minimap-marker-extent-and-four-ui-corrections.md &&
+  test -f docs/iteration_reports/inkvault-iteration-60-report.md
+'
+
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))
 total_ms=$((audit_end_ms - audit_start_ms))

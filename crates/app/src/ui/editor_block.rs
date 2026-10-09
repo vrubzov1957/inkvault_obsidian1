@@ -341,8 +341,15 @@ pub fn prepare_with_document_language(
                 Some(0..value.len())
             }
         });
+        // A link carries its own underline as its identity. The misspelling overlay would replace
+        // that underline with the red wave, so a flagged word inside a link label (or a flagged bare
+        // URL) read as a *misspelling* and lost the only cue that says "this is a link". The platform
+        // scan has no Markdown structure -- it flags the whole source -- so the exclusion has to
+        // happen here, where the run's own style is known. `Code` runs are already out for the same
+        // reason: a code span is not prose the reader asked to have spell-checked.
         let visible_misspellings = if replacement
             || style == TextStyleId::Code
+            || style == TextStyleId::Link
             || document_code_like
         {
             Vec::new()
@@ -555,9 +562,10 @@ fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> Highlig
     }
     // A link is marked by an underline as well as by colour. Colour alone is not a signal every
     // reader can see, and it is the only cue that survives a light-on-light theme; the underline
-    // carries the link colour rather than the text colour so the two cues agree. This is the plain
-    // underline the misspelling overlay later replaces with its red wave, so a misspelled link
-    // still reads as a misspelling.
+    // carries the link colour rather than the text colour so the two cues agree. The misspelling
+    // overlay deliberately does *not* replace this underline (see the `visible_misspellings` filter in
+    // `prepare_with_document_language`): the underline is what makes a link a link, so a flagged word
+    // inside a link keeps it and is not waved.
     if matches!(style, TextStyleId::Link) {
         highlight.underline = Some(UnderlineStyle {
             thickness: px(1.0),
@@ -1073,6 +1081,59 @@ mod tests {
                 && style.underline.is_some_and(|underline| underline.wavy)
                 && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
         }));
+    }
+
+    /// A link is identified by its underline, so the misspelling overlay must not replace that
+    /// underline with the red wave: a flagged word inside a link would lose the only cue that says it
+    /// is a link at all. The platform scan flags the whole source and knows no Markdown structure, so
+    /// the exclusion has to happen where the run's own style is known.
+    #[test]
+    fn a_link_keeps_its_underline_and_is_never_waved_as_a_misspelling() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(21),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(21),
+                text: "https://exmple.com/xy".into(),
+                style: TextStyleId::Link,
+            }],
+        };
+        let prepared = prepare(
+            &block,
+            &BlockDecorations {
+                selection: None,
+                caret: None,
+                caret_visible: false,
+                search_matches: Arc::from([]),
+                active_search_match: None,
+                find_matches: Arc::from([]),
+                // `exmple` is flagged, exactly as the platform scan flags it inside the URL.
+                misspellings: Arc::from([SourceOffset(8)..SourceOffset(14)]),
+                read_aloud_offset: None,
+            },
+        );
+        assert!(
+            prepared
+                .highlights
+                .iter()
+                .all(|(_, style)| style.underline.is_none_or(|underline| !underline.wavy)),
+            "a link must never carry the red misspelling wave"
+        );
+        assert!(
+            prepared
+                .highlights
+                .iter()
+                .any(|(_, style)| style.underline.is_some_and(|underline| !underline.wavy)),
+            "the link keeps its own plain underline"
+        );
     }
 
     /// The three match/selection backgrounds are layered, not alternatives: every match gets the

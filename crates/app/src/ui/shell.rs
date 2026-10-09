@@ -1,4 +1,35 @@
 use crate::theme::{ThemeColorRole, ThemeColorToken};
+use gpui::{Hsla, Rgba};
+
+/// The wash the top bar takes while read-only mode is on.
+///
+/// Deliberately a fixed overlay rather than a theme role. The whole point of the tint is that it is
+/// the *same* unmistakable signal in every theme, so it must not be a surface a theme can repaint;
+/// it is composited over the bar's own background with `Rgba::blend`, which leaves the theme's
+/// surface visible underneath and keeps the cast consistent when a theme changes. `#8250DF` at 16 %
+/// — the light palette's emphasis violet — reads as a purple cast over both a dark and a light bar
+/// without disturbing the glyphs or the icons drawn on top of it.
+pub const READ_ONLY_TOPBAR_TINT: Rgba = Rgba {
+    r: 130.0 / 255.0,
+    g: 80.0 / 255.0,
+    b: 223.0 / 255.0,
+    a: 0.16,
+};
+
+/// The surface `token` resolves to for the top bar, tinted while `read_only` is on.
+///
+/// One helper rather than three inline blends so the bar's three grounds (the left chrome, the
+/// control strip and the bar itself) cannot drift apart: they may resolve to different tokens, but
+/// they must take the *same* read-only treatment or the tint reads as a seam.
+#[must_use]
+pub fn topbar_surface(token: ThemeColorToken, read_only: bool) -> Hsla {
+    let base = token.rgba();
+    Hsla::from(if read_only {
+        base.blend(READ_ONLY_TOPBAR_TINT)
+    } else {
+        base
+    })
+}
 
 // Semantic color handles. Their values are resolved from the foreground-owned GlobalTheme at
 // render time; first-party UI code keeps stable token names instead of carrying raw RGB literals.
