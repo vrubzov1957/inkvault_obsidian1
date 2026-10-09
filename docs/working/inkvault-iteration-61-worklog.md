@@ -271,3 +271,58 @@ session also rewrote `docs/iteration_reports/inkvault-iteration-61-report.md` at
 first correction section. The report was restored from the commit and the second correction appended. The
 bump is left uncommitted and is not part of this iteration.
 
+---
+
+# Third correction: the minimap is a miniature, not a window
+
+**Status:** SUCCESS. ADR-0069 supersedes one rule in ADR-0068 (the drag's travel model) and one in ADR-0044
+(the drift regime). Report: the "Third correction" section at the end of
+`docs/iteration_reports/inkvault-iteration-61-report.md`.
+
+## What went wrong in the second correction
+
+The travel model was reverted. It was right that a drag must not read a value the drag itself produces, and
+wrong about what to do instead: it kept the window and tried to move *through* it by the pointer's travel. One
+drag across the panel therefore moved the note by one window-ful -- about 8 % of a 10 000-row note -- which is
+why the bottom became unreachable and the panel felt slow.
+
+## The actual cause
+
+The panel was never a miniature. It was painted at a **fixed pitch of one row per logical pixel**, so a note
+taller than the panel could not fit: the panel showed a **sliding window** of `height / pitch` rows, and the
+whole drift machinery existed to place that window.
+
+A window cannot be dragged:
+* a panel fraction can only be turned into a row by reading `window_start_visual_row`, which the painter
+  writes from the position the drag produces -- the position chases its own tail (**the jump**);
+* the marker is pinned by the drift lock, so the content slid under a marker that would not move (**the lag**);
+* one drag covers one window-ful, so the bottom was a dozen drags away (**unreachable**).
+
+## The fix
+
+`virtual_rows = visual_row_count + bottom_padding_rows; pitch = panel_height_device / virtual_rows`. The whole
+note is fitted to the panel, so a panel fraction names a row directly. `visible_visual_rows == virtual_rows`,
+so `is_drifting` is false everywhere and `follow_window_start` returns `0` -- the window machinery stays in the
+source, inert, and still tested. The padding is inside the fitted height while the atlas is only
+`visual_row_count` rows tall, so the free space past the last line paints at the bottom of the panel.
+
+The drag is restored to what it was before ADR-0068 (grab point under the pointer, `scroll_editor_to_bottom` at
+the end of the travel). `last_pointer_ratio` and `visible_row_capacity` are gone.
+
+**Kept from ADR-0068**: the padding is a row count, and the marker's top is bounded rather than snapped.
+
+## Gates (third correction)
+
+audit `SUMMARY: PASS=816 FAIL=0` · `cargo fmt --all --check` exit 0 · clippy exit 0 ·
+`cargo test --workspace --locked` 21 suites / **627 tests / 0 failed** · probe **first run `41/43`** (two stale
+anchors) -> **`42/42`** · `cargo deny` not-run.
+
+## Durable lessons
+
+* **When three symptoms share one cause, fix the cause.** I fixed the drag twice; the defect was the panel.
+* **A fixed pitch makes a panel a window, and a window cannot be dragged.** Fit it.
+* **A drag must not read a value the drag produces** -- but the answer is not to travel through the broken
+  geometry; it is to remove the geometry that makes the mapping self-referential.
+* **`u32 as u32` fails `-D warnings`.** Check clippy, not just `cargo check`: the cast compiled fine and only
+  clippy rejected it.
+

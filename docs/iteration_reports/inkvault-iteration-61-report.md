@@ -347,3 +347,94 @@ make: it arrived from a parallel session in the same checkout, along with a rewr
 dropped the first correction section (restored here from the commit). Both are left as they are; the bump
 is not part of this iteration's commit.
 
+---
+
+## Third correction: the minimap is a miniature, not a window
+
+**Status:** SUCCESS. Committed on top of `9a0764d`. One new ADR:
+`docs/adr/0069-iteration-61-third-correction-the-minimap-is-a-miniature-not-a-window.md`, which
+**supersedes** one rule in ADR-0068 (the drag's travel model -- reverted) and one in ADR-0044 (the drift
+regime -- gone), quoting each.
+
+### What the field reported after the second correction
+
+1. dragging the minimap **still jumped**;
+2. the bottom became **unreachable**;
+3. the minimap movement **lagged the cursor**.
+
+### The cause was never the drag
+
+The panel was not a miniature. It was painted at a **fixed pitch of one row per logical pixel**
+(`MINIMAP_VISUAL_ROW_PITCH_PX = 2` device px = 1 logical px at 2x), so a note taller than the panel could
+not fit: the panel showed a *sliding window* of `height / pitch` rows -- about 800 rows of a 10 000-row note
+-- and the whole drift machinery existed to choose where that window sat.
+
+A window cannot be dragged:
+
+* **The jump.** A panel fraction can only be turned into a document row by reading
+  `window_start_visual_row`, which the painter writes every frame from the position the drag produces. The
+  position chased its own tail.
+* **The lag.** The marker is pinned by the drift lock -- it always lands at the thumb's fraction of the
+  panel -- so however the note moved, the marker stayed put and the *content* slid under it. Moving the
+  pointer moved the content, not the marker.
+* **The unreachable bottom.** One drag across the panel covers one window-ful. On a 10 000-row note that is
+  about 8 % of the document, so the bottom was a dozen drags away.
+
+My second correction tried to move *through* the window by the pointer's travel. That kept the window, so it
+kept all three symptoms and added a fourth: the travel was measured in window rows, which is why it felt
+slow. It is reverted.
+
+### The fix
+
+The panel now fits the note:
+
+```
+virtual_rows = visual_row_count + bottom_padding_rows
+pitch        = panel_height_device / virtual_rows
+```
+
+The whole note is scaled into the panel, so a panel fraction names a document row **directly** -- no window,
+nothing to read back, no loop; the marker's height is `visible / total` of the panel, as a thumb should be;
+and `visible_visual_rows == virtual_rows`, so `is_drifting` is false on every document and
+`follow_window_start` returns `0`. The window machinery stays in the source, inert, and still tested.
+
+The note's own bottom padding is part of the fitted height while the atlas is still only
+`visual_row_count` rows tall, so at the bottom of a note the atlas stops that far above the panel's bottom
+edge -- the free space the editor shows, painted in the panel.
+
+The drag is restored to what it was before ADR-0068: the grab point stays under the pointer, the marker top
+is clamped to the track, and the end of the travel is `scroll_editor_to_bottom` (the documented past-the-end
+request, because the end of the document is past the last block). It is stable now, because the mapping no
+longer depends on anything the drag produces. `MinimapPointerGesture` is back to
+`marker_height_fraction` / `grab_offset_fraction`; `last_pointer_ratio` and
+`MinimapTextureCache::visible_row_capacity` are gone.
+
+**Kept from ADR-0068**, both correct: the padding is a **row count**
+(`EDITOR_BOTTOM_PADDING / editor_page_metric_row_height()`), and the marker's top is **bounded**
+(`clamp(0, total - visible + padding)`) rather than snapped.
+
+### Gates after the third correction
+
+| Gate | Command | Result |
+|---|---|---|
+| Source audit | `bash ./scripts/source-audit.sh` | `SUMMARY: PASS=816 FAIL=0`, no stderr noise |
+| Formatting | `cargo fmt --all --check` | exit 0 |
+| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| Tests | `cargo test --workspace --locked` | 21 suites, **627 tests, 0 failed** |
+| Dependency audit | `cargo deny` | **not-run** -- not installed |
+| Guard probe | `guard_probe.py ... cases.iteration-61.json` | first run `41/43` (two stale anchors), then **`42/42`** |
+
+`Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling` goes back
+to its original tokens now that the drag is the one it always was; `Iteration 61 a scrollbar track press
+pages the surface...` re-pins the restored drag and asserts `last_pointer_ratio` is gone; `Iteration 61 the
+drifting minimap window carries the editor bottom padding` pins the fit and asserts no
+`MINIMAP_VISUAL_ROW_PITCH_PX` survives in the painter.
+
+### Known limitations after the third correction
+
+* **The minimap is now a genuine miniature vertically.** On a very long note the atlas (bounded to 4096
+  sampled rows) is squeezed into the panel, which is what a miniature looks like -- but it is a visible
+  change from what the panel looked like before.
+* **No end-to-end coverage** for the drag or the panel: no gpui test harness exists here.
+* **The `//` link at a wrap boundary** (iteration 60) and **the code-block chord** (ADR-0062) remain open.
+

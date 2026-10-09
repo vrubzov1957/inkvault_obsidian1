@@ -4822,11 +4822,8 @@ struct ScrollbarDrag {
 #[derive(Clone, Copy, Debug)]
 struct MinimapPointerGesture {
     press_y: f32,
-    /// The panel fraction the pointer was at on the previous move. A drag advances the editor by the
-    /// pointer's *travel* rather than by an absolute fraction, because the absolute fraction would have
-    /// to be read through the window the painter last placed -- and the painter places that window from
-    /// the position this drag produces, so the two chase each other and both jump.
-    last_pointer_ratio: f32,
+    marker_height_fraction: f32,
+    grab_offset_fraction: f32,
     dragging: bool,
 }
 
@@ -17164,9 +17161,13 @@ impl WorkspaceWindow {
             }
             return;
         }
+        let marker_height_fraction = (marker_end - marker_start).clamp(0.0, 1.0);
+        let grab_offset_fraction =
+            (local_ratio - marker_start).clamp(0.0, marker_height_fraction.max(0.0));
         self.minimap_pointer_gesture = Some(MinimapPointerGesture {
             press_y: pointer_y,
-            last_pointer_ratio: local_ratio,
+            marker_height_fraction,
+            grab_offset_fraction,
             dragging: false,
         });
         cx.notify();
@@ -17194,44 +17195,25 @@ impl WorkspaceWindow {
         let Some(pointer_ratio) = self.minimap_pointer_ratio(pointer_y) else {
             return;
         };
-        // A drifting panel shows a sliding *window* of the note, so an absolute panel fraction can only
-        // be turned into a document position by reading the window the painter last placed -- and the
-        // painter places that window from the position this drag produces. That is a feedback loop: the
-        // position chases its own tail, and the editor and the marker jump against each other several
-        // times a second. The drag therefore moves the editor by the pointer's **travel**, one panel row
-        // of pointer to one row of note, which is also what the hand expects. The move goes through the
-        // scrollbar's own progress path, so a drag on the minimap and a drag on the bar land on the same
-        // geometry -- sub-row offsets included -- and the bottom of the note is reachable.
-        let Some((_origin_y, viewport_height, _visible_fraction, progress)) =
-            self.scrollbar_metrics(ScrollbarKind::Editor)
-        else {
-            // The note fits the panel: there is no window to chase, so the panel shows the whole note
-            // and the reader is pointing at a place. That mapping is stable, and it is the one the
-            // click animation uses too.
-            if let Some(source_line) = self.minimap_target_source_line(pointer_ratio) {
-                self.scroll_editor_to_source_line(source_line, cx);
-            }
-            return;
-        };
-        let panel_rows = self
-            .minimap_texture_cache
-            .borrow()
-            .visible_row_capacity()
-            .max(1) as f32;
-        let step_rows = (pointer_ratio - gesture.last_pointer_ratio) * panel_rows;
-        gesture.last_pointer_ratio = pointer_ratio;
-        self.minimap_pointer_gesture = Some(gesture);
-        if step_rows.abs() <= f32::EPSILON {
+        // Dragging names a place in the note the way the click animation does, so the grab point stays
+        // under the pointer while the marker top is clamped to the overview track. The mapping is stable
+        // because the panel is a true miniature (ADR-0069): the whole note is fitted to it, so a panel
+        // fraction names a document row directly and never has to read the window the painter placed.
+        let max_marker_start = (1.0 - gesture.marker_height_fraction).max(0.0);
+        let target_marker_start =
+            (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, max_marker_start);
+        // The bottom of the marker's travel is the end of the document, and the end of the document is
+        // *past* the last block: the editor's last block carries its own bottom padding, so naming the
+        // last source line stops the drag short of it. The documented past-the-end request is the one
+        // move that lands there, and it is the same move the jump-to-bottom control makes. Direct, not
+        // animated: the pointer is what is moving, so the smoothing is the hand's.
+        if max_marker_start > 0.0 && target_marker_start >= max_marker_start - f32::EPSILON {
+            self.scroll_editor_to_bottom(cx);
             return;
         }
-        let travel_rows = (self
-            .minimap_snapshot
-            .as_ref()
-            .map_or(1.0, |snapshot| snapshot.visual_row_count.max(1) as f32)
-            - (viewport_height / self.editor_page_metric_row_height()).max(1.0))
-        .max(1.0);
-        let target = (progress + step_rows / travel_rows).clamp(0.0, 1.0);
-        self.apply_scrollbar_progress(ScrollbarKind::Editor, target, viewport_height, cx);
+        if let Some(source_line) = self.minimap_target_source_line(target_marker_start) {
+            self.scroll_editor_to_source_line(source_line, cx);
+        }
     }
 
     fn finish_minimap_gesture(&mut self, pointer_y: Option<f32>, cx: &mut Context<Self>) {

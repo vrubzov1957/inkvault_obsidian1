@@ -1,7 +1,6 @@
 use crate::{
     minimap::{
         MinimapSnapshot,
-        model::MINIMAP_VISUAL_ROW_PITCH_PX,
         rasterizer::{MinimapPalette, rasterize_sampled_atlas},
     },
     render_telemetry::{self, Counter, Stage},
@@ -64,22 +63,15 @@ impl MinimapTextureCache {
     }
 
     /// Whether the atlas is currently clipped to a sliding window, i.e. the document has more visual
-    /// rows than the panel can show at the fixed pitch. The painter decides between a sliding window
-    /// and a top-pinned atlas from exactly this predicate, and the pointer gesture has to pick the
-    /// matching navigation model, so it lives with the geometry that owns it.
+    /// rows than the panel can show. The painter decides between a sliding window and a top-pinned
+    /// atlas from exactly this predicate, and the pointer gesture has to pick the matching navigation
+    /// model, so it lives with the geometry that owns it.
+    ///
+    /// ADR-0069 fits the whole note to the panel, so this is false on every document: the window
+    /// machinery below it stays, and is simply inert.
     #[must_use]
     pub fn is_drifting(&self, snapshot: &MinimapSnapshot) -> bool {
         snapshot.visual_row_count > self.visible_visual_rows.max(1)
-    }
-
-    /// The panel's row capacity: how many document rows the panel can show at the fixed pitch.
-    ///
-    /// The window and the marker are both measured in these rows, and a drag needs the same number to
-    /// turn the pointer's travel into a distance, so it is one number with one owner rather than a
-    /// second estimate made from the panel's pixel height.
-    #[must_use]
-    pub fn visible_row_capacity(&self) -> u32 {
-        self.visible_visual_rows.max(1)
     }
 
     fn image_for_snapshot(
@@ -151,28 +143,31 @@ pub fn render(
             let logical_height = f32::from(bounds.size.height).max(1.0);
             let width = (logical_width * scale_factor).ceil().max(1.0) as u32;
             let height = (logical_height * scale_factor).ceil().max(1.0) as u32;
-            let visible_visual_rows = height.saturating_add(MINIMAP_VISUAL_ROW_PITCH_PX - 1)
-                / MINIMAP_VISUAL_ROW_PITCH_PX;
-
-            // The drifting window gets the editor's own bottom padding as extra rows, so at the bottom
-            // of a note the panel can show the same free space below the last line that the editor
-            // does. The atlas is still only `visual_row_count` rows tall, so the extra rows paint as
-            // that free space. A document that fits is *not* padded -- it must not become scrollable --
-            // which is what `follow_window_start`'s own early return protects.
-            let drifting = snapshot.visual_row_count > visible_visual_rows.max(1);
-            let window_total_rows = if drifting {
-                snapshot
-                    .visual_row_count
-                    .max(1)
-                    .saturating_add(bottom_padding_rows)
-            } else {
-                snapshot.visual_row_count.max(1)
-            };
+            // The panel is a **true miniature**: the whole note is scaled to fit it, so a panel fraction
+            // names a place in the note directly.
+            //
+            // It used to be a *window* onto the note at a fixed pitch of one row per logical pixel, and a
+            // window cannot be dragged. Three symptoms, one cause: the marker is pinned to the scrollbar
+            // lock, so the window content slid under a marker that would not follow the hand (the lag);
+            // the mapping from a panel fraction to a row had to read the window the painter last placed,
+            // and the painter places that window from the position the drag produces, so the position
+            // chased its own tail (the jump); and one drag could only ever cover one window-ful, which on
+            // a long note is a few percent of the document, so the bottom was unreachable.
+            //
+            // The note's own bottom padding is part of the fitted height, so the free space past the last
+            // line paints as free space at the bottom of the panel -- the atlas is only
+            // `visual_row_count` rows tall and stops that far short.
+            let virtual_rows = snapshot
+                .visual_row_count
+                .max(1)
+                .saturating_add(bottom_padding_rows);
+            let pitch = height as f32 / virtual_rows as f32;
+            let visible_visual_rows = virtual_rows;
             let window_start_visual_row = {
                 let cache = texture_cache.borrow();
                 follow_window_start(
-                    window_total_rows,
-                    visible_visual_rows.max(1),
+                    virtual_rows,
+                    visible_visual_rows,
                     viewport_start_row,
                     viewport_end_row,
                     marker_fraction,
@@ -205,9 +200,10 @@ pub fn render(
                         bounds: clip_bounds,
                     }),
                     |window| {
-                        let pitch = MINIMAP_VISUAL_ROW_PITCH_PX as f32;
-                        let virtual_height =
-                            (snapshot.visual_row_count.max(1) as f32 * pitch) / scale_factor;
+                        // The atlas is only `visual_row_count` rows tall while the fitted space is
+                        // `virtual_rows`, so on a note the reader has not reached the bottom of, it ends
+                        // that far above the panel's own bottom edge.
+                        let virtual_height = (virtual_rows as f32 * pitch) / scale_factor;
                         let y = -(window_start_visual_row as f32 * pitch) / scale_factor;
                         let image_bounds = gpui::Bounds::new(
                             gpui::Point::new(bounds.origin.x, bounds.origin.y + px(y)),
@@ -224,7 +220,6 @@ pub fn render(
             // Keep the viewport marker as a separate overlay over the retained atlas. It must
             // never become part of cached minimap pixels, otherwise every scroll frame invalidates
             // the expensive content image.
-            let pitch = MINIMAP_VISUAL_ROW_PITCH_PX as f32;
             let start_device = ((viewport_start_row - window_start_visual_row as f32) * pitch)
                 .clamp(0.0, height as f32);
             let end_device = ((viewport_end_row - window_start_visual_row as f32) * pitch)
