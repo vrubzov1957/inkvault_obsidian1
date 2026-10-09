@@ -965,7 +965,7 @@ check "plugin transform comparison uses one paired virtualized preview list" bas
 check "minimap code rows preserve code surface background" bash -c 'gq -q "MinimapRowBackground::Code" crates/app/src/minimap/worker.rs && gq -q "code_background" crates/app/src/minimap/rasterizer.rs && gq -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
 check "minimap wheel uses accelerated editor ListState scrolling" bash -c 'gq -q "MINIMAP_WHEEL_SCROLL_MULTIPLIER" crates/app/src/ui/window.rs && gq -q "scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs && gq -q "self.editor_list.scroll_by" crates/app/src/ui/window.rs'
 check "workspace focus mode has an ADR and a transient block target" bash -c 'test -f docs/adr/0007-transient-workspace-block-focus-mode.md && gq -q "WorkspaceBlockTarget::Editor" crates/app/src/ui/window.rs && gq -q "FOCUS_EXPAND" crates/app/src/ui/icons.rs'
-check "custom scrollbar thumb is rounded and vertically draggable" bash -c 'gq -q "tree-scrollbar-thumb" crates/app/src/ui/window.rs && gq -q "editor-scrollbar-thumb" crates/app/src/ui/window.rs && gq -A20 "let thumb = div()" crates/app/src/ui/window.rs | grep -q "rounded_full" && gq -q "CursorStyle::ResizeUpDown" crates/app/src/ui/window.rs'
+check "custom scrollbar thumb is rounded and vertically draggable" bash -c 'gq -q "tree-scrollbar-thumb" crates/app/src/ui/window.rs && gq -q "editor-scrollbar-thumb" crates/app/src/ui/window.rs && gq -A20 "let thumb = div()" crates/app/src/ui/window.rs | grep -q "rounded_full" && gq -A20 "let thumb = div()" crates/app/src/ui/window.rs | grep -q "this.begin_scrollbar_drag(kind, pointer_y, cx);"'
 check "iteration-6 Git integration research is bundled" test -f docs/architecture/inkvault-git-integration-research-v1.md
 check "Git research keeps commands off the GPUI thread and uses porcelain v2" bash -c 'gq -q "serialized background worker" docs/architecture/inkvault-git-integration-research-v1.md && gq -q "porcelain=v2" docs/architecture/inkvault-git-integration-research-v1.md'
 check "Git history preview research preserves live document state" grep_q 'ephemeral read-only projection' docs/architecture/inkvault-git-integration-research-v1.md
@@ -5473,7 +5473,7 @@ check "Iteration 60 decision record and report are bundled" bash -c '
 
 # Iteration 61: a scrollbar track press jumps the surface, the minimap takes the editor bottom padding
 # and centres on the thumb, and the scroll tween is shorter.
-check "Iteration 61 a scrollbar track press jumps the surface and centres the thumb on the pointer" bash -c 'python3 - <<"PY61A"
+check "Iteration 61 a scrollbar track press pages the surface and a drag is never smoothed" bash -c 'python3 - <<"PY61A"
 import re
 from pathlib import Path
 
@@ -5493,19 +5493,39 @@ def body(source, name):
 def tight(chunk):
     return re.sub(r"\s+", "", chunk)
 
-# A press on the empty track centres the thumb on the pointer and arms the drag with that same grab
-# offset, so the press can become a drag without a second jump.
-jump = tight(body(s, "jump_scrollbar_to_pointer"))
-assert "letgrab=thumb_height/2.0;" in jump, (
-    "a track press must centre the thumb on the pointer, not put its top under the pointer"
+# A press on the empty track PAGES the surface. The direction comes from the pointer side of the
+# thumb; the editor routes to the very animated turn the page pair runs, and the three list scrollbars
+# page by one viewport of track. The jump-to-the-pointer gesture iteration 61 added is gone.
+page = tight(body(s, "page_scrollbar_from_pointer"))
+assert "letdirection=ifpointer_y-origin_y<thumb_top+thumb_height/2.0{-1.0}else{1.0};" in page, (
+    "the pointer side of the thumb decides the page direction"
 )
-assert "letthumb_top=(pointer_y-origin_y-grab).clamp(0.0,travel);" in jump, jump
-assert "self.arm_scrollbar_drag(kind,grab,cx);" in jump, (
-    "the press must arm the drag so it can become a drag without a second jump"
+assert "ifkind==ScrollbarKind::Editor{self.page_editor_viewport(direction,cx);return;}" in page, (
+    "the editor track press must be the animated page turn the page pair runs"
 )
-assert "self.apply_scrollbar_progress(kind,thumb_top/travel,viewport_height,cx);" in jump, jump
+assert "letstep=visible_fraction/(1.0-visible_fraction).max(f32::EPSILON);" in page, (
+    "a page is one viewport of track, so no per-kind unit table is needed"
+)
+assert "self.apply_scrollbar_progress(kind,target,viewport_height,cx);" in page, page
+assert "jump_scrollbar_to_pointer" not in tight(s), (
+    "the jump-the-thumb-to-the-pointer gesture must be gone, not merely unused"
+)
 
-# The drag and the press share both halves, so they cannot disagree about a track fraction.
+# A scroll the reader own hand drives is a direct move, never a tween: the hand is the smoothing, and
+# animating under it is the "sticky" the field reported.
+for name in ("update_scrollbar_drag", "update_minimap_drag"):
+    drag = tight(body(s, name))
+    assert "request_editor_scroll_tween" not in drag, name
+    assert "request_animated_editor_scroll" not in drag, name
+    assert "animate_editor_to_minimap_ratio" not in drag, name
+
+# The scrollbar shows no cursor of its own: the up/down arrow it used to set on hover is gone from the
+# bar and from the root drag state.
+assert "CursorStyle::ResizeUpDown" not in s, (
+    "the scrollbar must not change the pointer: the up/down arrow is not an affordance here"
+)
+
+# The thumb drag and the track press share the two halves the drag already needed.
 begin = tight(body(s, "begin_scrollbar_drag"))
 assert "self.arm_scrollbar_drag(kind,pointer_y-origin_y-thumb_top,cx);" in begin, begin
 update = tight(body(s, "update_scrollbar_drag"))
@@ -5525,7 +5545,22 @@ assert "self.outline_list.scroll_to(ListOffset{item_ix,offset_in_item:px(0.0),})
     progress
 )
 
-# Every scrollbar wraps its thumb in a track whose press jumps, and the thumb stays the track child so
+# The bottom of the track is the end of the *document*, which is past the last block because of the
+# editor bottom padding. The documented past-the-end request of the list is the only move that lands there.
+target_offset = tight(body(s, "editor_scrollbar_target_offset"))
+assert "iftarget_progress>=0.999{" in target_offset, target_offset
+assert "item_ix:item_count," in target_offset, (
+    "the bottom of the track must reach the real bottom of the note, not the top of the last block"
+)
+
+# The minimap marker drag reaches the same bottom.
+minimap_drag = tight(body(s, "update_minimap_drag"))
+assert "target_marker_start>=max_marker_start-f32::EPSILON" in minimap_drag, (
+    "the bottom of the marker travel is the end of the document"
+)
+assert "self.scroll_editor_to_bottom(cx);" in minimap_drag, minimap_drag
+
+# Every scrollbar wraps its thumb in a track whose press pages, and the thumb stays the track child so
 # its own press wins.
 shared = tight(body(s, "render_scrollbar"))
 for pair in (
@@ -5535,8 +5570,8 @@ for pair in (
     "(\"right-pane-scrollbar-thumb\",\"right-pane-scrollbar-track\")",
 ):
     assert pair in shared, (pair, shared)
-assert "this.jump_scrollbar_to_pointer(kind,pointer_y,cx);" in shared, (
-    "the shared track must jump the surface the pointer is over"
+assert "this.page_scrollbar_from_pointer(kind,pointer_y,cx);" in shared, (
+    "the shared track must page the surface the pointer is over"
 )
 assert "this.begin_scrollbar_drag(kind,pointer_y,cx);" in shared, (
     "a press on the thumb itself still starts the drag"
@@ -5550,8 +5585,11 @@ editor_start = s.index("fn render_editor_surface_scrollbar(")
 editor = tight(s[editor_start : s.index("\n}\n", editor_start)])
 assert "id(\"editor-scrollbar-track\")" in editor, editor
 assert "id(\"editor-scrollbar-thumb\")" in editor, editor
-assert "jump_scrollbar_to_pointer(ScrollbarKind::Editor,pointer_y,cx);" in editor, (
+assert "page_scrollbar_from_pointer(ScrollbarKind::Editor,pointer_y,cx);" in editor, (
     "the editor scrollbar must carry the same track"
+)
+assert "workspace.begin_scrollbar_drag(ScrollbarKind::Editor,pointer_y,cx);" in editor, (
+    "the editor thumb press must still start the drag"
 )
 assert ".child(thumb)" in editor, editor
 PY61A'
@@ -5621,16 +5659,17 @@ assert "workspace.minimap_marker_anchor_fraction(marker_rows,window.scale_factor
     "the anchor needs the marker row extent and the device scale"
 )
 PY61C'
-check "Iteration 61 the scroll tween is seven frames and the cadence is unchanged" bash -c 'python3 - <<"PY61D"
+check "Iteration 61 the scroll tween keeps its length and the cadence is unchanged" bash -c 'python3 - <<"PY61D"
 from pathlib import Path
 
 s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
-# The count is the lever, not the cadence: 14 ms is about one 60 Hz frame already, so a shorter cadence
-# would only make steps land in the same painted frame.
-assert "const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 7;" in s, (
-    "the editor scroll tween must be seven frames"
+# Iteration 61 first shortened these to seven frames while chasing a "sticky" scroll; the field then
+# reported the *transition* (a find hit, a page turn) as less pleasant, so the length is back to nine.
+# The stickiness was a drag, and a drag is a direct move -- see the guard above.
+assert "const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 9;" in s, (
+    "the app-driven scroll tween must keep its nine-frame settle"
 )
-assert "const MINIMAP_SCROLL_FRAMES: u8 = 7;" in s, "the minimap tween must be seven frames too"
+assert "const MINIMAP_SCROLL_FRAMES: u8 = 9;" in s, "the minimap click tween must keep it too"
 assert "const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);" in s, (
     "the cadence stays at about one 60 Hz frame"
 )
@@ -5641,13 +5680,16 @@ assert "const MINIMAP_SCROLL_FRAME: Duration = Duration::from_millis(14);" in s
 curve_start = s.index("fn editor_scroll_eased(")
 curve = s[curve_start : s.index("\n}\n", curve_start)]
 assert "1.0 - (1.0 - t).powi(3)" in curve, (
-    "the ease-out curve must not change; only the duration is shortened"
+    "the ease-out curve must not change; only its length is a decision"
 )
 PY61D'
 check "Iteration 61 decision record and report are bundled" bash -c '
   test -f docs/adr/0066-iteration-61-scrollbar-track-jump-minimap-centring-and-a-shorter-tween.md &&
   grep -q "ADR-0066" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0066-iteration-61-scrollbar-track-jump-minimap-centring-and-a-shorter-tween.md &&
+  test -f docs/adr/0067-iteration-61-correction-the-track-pages-and-a-drag-is-never-smoothed.md &&
+  grep -q "ADR-0067" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0067-iteration-61-correction-the-track-pages-and-a-drag-is-never-smoothed.md &&
   test -f docs/iteration_reports/inkvault-iteration-61-report.md
 '
 

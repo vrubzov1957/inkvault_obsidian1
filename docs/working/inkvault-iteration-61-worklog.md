@@ -167,3 +167,50 @@ directly (`:37935`, `:37975`, `:38018`), so they follow the constant; the ease-o
   source line from the field.
 * **Iteration 58's code-block chord is still dead** on a layout macOS gives no Command character for
   (ADR-0062).
+
+---
+
+# Correction (same iteration, after the field read the first pass)
+
+**Status:** SUCCESS. ADR-0067 supersedes two rules in ADR-0066 (frozen, untouched). Report: the
+"Correction" section at the end of `docs/iteration_reports/inkvault-iteration-61-report.md`.
+
+## The five reports and what changed
+
+1. **The track press should go back / page instead.** `jump_scrollbar_to_pointer` →
+   `page_scrollbar_from_pointer`: the pointer's side of the thumb gives the direction; the **editor** routes
+   to `page_editor_viewport(±1)` (the animated turn the page pair runs); the three list scrollbars page by
+   one viewport of track (`visible / (1 - visible)` of progress); the tree's press ends follow like a wheel.
+2. **A drag must not be smoothed.** Both drag paths were *already* direct `scroll_to` calls, so this was a
+   missing **guard**, not a missing fix: the audit now refuses a drag path that reaches for
+   `request_editor_scroll_tween` / `request_animated_editor_scroll` / `animate_editor_to_minimap_ratio`.
+   The hand is the smoothing; the tween is for a scroll the app performs *on* the reader.
+3. **The transition should be smooth again.** `EDITOR_SCROLL_TWEEN_FRAMES` and `MINIMAP_SCROLL_FRAMES` back
+   to **9** (≈126 ms); cadence and the `1 - (1 - t)^3` curve untouched. The "stickiness" lived in the drag
+   paths, so shortening the tween fixed nothing and cost the transition.
+4. **The bottom never reached the editor's bottom.** The editor's last block carries its own bottom padding,
+   so the end of the document is *past* the last block. `editor_scrollbar_target_offset` returned
+   `item_count - 1` (the last block's **top**) where its own comment said the list should clamp — the list
+   only clamps at or past `item_count`, which is what it returns now. `update_minimap_drag` mapped the
+   bottom of the travel to the last *source line*; it now calls `scroll_editor_to_bottom`, the same
+   documented past-the-end request the jump-to-bottom control makes. This is also the reported "jump": the
+   minimap's bottom left the editor short, so the editor's position and the lock's window disagreed and the
+   next scroll snapped them together.
+5. **No cursor on the scrollbar.** Both `CursorStyle::ResizeUpDown` sites removed (the thumb's hover one and
+   the root's drag-time one). An up/down arrow is a splitter's cursor; the bar is not a splitter.
+
+## Gates (correction)
+
+audit `SUMMARY: PASS=816 FAIL=0` · `cargo fmt --all --check` exit 0 · clippy exit 0 ·
+`cargo test --workspace --locked` 21 suites / **628 tests / 0 failed** · probe **first run `28/30`** (one
+`PROBE BUG`: a non-unique anchor shared with `begin_minimap_gesture`; one `VACUOUS`: the amended thumb guard
+satisfied by the *other* thumb's `begin_scrollbar_drag`) → **`31/31`** · `cargo deny` not-run.
+
+## Two durable lessons from the correction
+
+* **"Already true" still needs a guard.** The drag paths were un-animated all along; the field perceived
+  smoothing and the honest answer was a *guard* on the invariant, not a code change. Without it, the next
+  `request_animated_editor_scroll` from a drag path ships silently.
+* **A `-A N` window over a pattern that matches twice is a vacuous assertion.** `grep -A20 "let thumb =
+  div()"` prints *both* thumbs, so mutating one left the other satisfying the check. Pin the exact call
+  text that only the intended site has.

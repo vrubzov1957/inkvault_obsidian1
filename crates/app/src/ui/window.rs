@@ -507,16 +507,20 @@ const MINIMAP_AUTO_LINE_THRESHOLD: u32 = 200;
 const MINIMAP_WHEEL_LINE_PX: f32 = 20.0;
 const MINIMAP_WHEEL_SCROLL_MULTIPLIER: f32 = 4.0;
 const MINIMAP_DRAG_THRESHOLD_PX: f32 = 4.0;
-const MINIMAP_SCROLL_FRAMES: u8 = 7;
+const MINIMAP_SCROLL_FRAMES: u8 = 9;
 const MINIMAP_SCROLL_FRAME: Duration = Duration::from_millis(14);
 const SCROLL_TO_TOP_FRAMES: u8 = 9;
 const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
-/// An in-document scroll tween. Seven frames of 14 ms is about 98 ms: long enough that the eye reads
+/// An in-document scroll tween. Nine frames of 14 ms is about 126 ms: long enough that the eye reads
 /// motion rather than a cut, short enough that the viewport has settled before the reader looks for
-/// what moved. The count is the lever, not the cadence: 14 ms is already about one 60 Hz frame, so a
-/// shorter cadence would only make steps land in the same painted frame, while a shorter *count*
-/// shortens the ease-out's slow tail — the part that reads as the viewport sticking at the end.
-const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 7;
+/// what moved.
+///
+/// Iteration 61 shortened this to seven frames while chasing a "sticky" scroll, and the field reported
+/// the *transition* — a find hit, a page turn — as less pleasant, so it is nine again. The stickiness
+/// was never here: a scroll the reader's own hand drives is a direct `scroll_to` and must stay one,
+/// because the hand is the smoothing. This tween exists for a scroll the app performs *on* the reader,
+/// and those are the ones that want the longer settle.
+const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 9;
 const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);
 /// How much of the previous screen a page turn leaves behind, in **lines of body text**.
 ///
@@ -17172,6 +17176,16 @@ impl WorkspaceWindow {
         let max_marker_start = (1.0 - gesture.marker_height_fraction).max(0.0);
         let target_marker_start =
             (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, max_marker_start);
+        // The bottom of the marker's travel is the end of the document, and the end of the document is
+        // *past* the last block: the editor's last block carries its own bottom padding, so naming the
+        // last source line stops the drag short of it and the minimap's bottom could never reach the
+        // editor's bottom. The list's documented past-the-end request is the one move that lands there,
+        // and it is the same move the jump-to-bottom control makes. Direct, not animated: the pointer
+        // is what is moving, so the smoothing is the hand's.
+        if max_marker_start > 0.0 && target_marker_start >= max_marker_start - f32::EPSILON {
+            self.scroll_editor_to_bottom(cx);
+            return;
+        }
         if let Some(source_line) = self.minimap_target_source_line(target_marker_start) {
             self.scroll_editor_to_source_line(source_line, cx);
         }
@@ -19915,11 +19929,14 @@ impl WorkspaceWindow {
             };
         }
         if target_progress >= 0.999 {
-            // Let ListState perform its own bottom clamp from the final item. Source-unit estimates
-            // cannot know the cold row's final wrapped height, and using them here used to stop a
-            // scrollbar drag before the document's real bottom.
+            // Let ListState perform its own bottom clamp. `item_count` is the *past-the-end* request
+            // the list documents for "the end of the document" -- it lays out from there, finds
+            // nothing below, and walks upward until the viewport is full -- so this reaches the note's
+            // real bottom, which is past the last block's own height by the editor's bottom padding.
+            // `item_count - 1` stopped one screenful short of it. Source-unit estimates cannot know the
+            // cold row's final wrapped height, which is why the estimate is not used here at all.
             return ListOffset {
-                item_ix: item_count.saturating_sub(1),
+                item_ix: item_count,
                 offset_in_item: px(0.0),
             };
         }
@@ -20114,15 +20131,18 @@ impl WorkspaceWindow {
         self.arm_scrollbar_drag(kind, pointer_y - origin_y - thumb_top, cx);
     }
 
-    /// A press on the empty track: put the surface where the pointer is, then keep the pointer as the
-    /// drag origin so the press can become a drag without a second jump.
+    /// A press on the empty scrollbar track **pages** the surface it belongs to.
     ///
-    /// The thumb is **centred** on the click rather than put under it. The reader pointed at a *place*,
-    /// so the place they pointed at is what should end up in the middle of the viewport; putting the
-    /// thumb's top under the pointer instead would land them half a thumb above where they aimed. It is
-    /// also what makes a click and a drag the same gesture: a drag grabs the thumb wherever it was
-    /// pressed, and a click is that gesture with the grab point at the thumb's centre.
-    fn jump_scrollbar_to_pointer(
+    /// This replaced iteration 61's jump-the-thumb-to-the-pointer. A jump throws the reader's place
+    /// away on a gesture they only meant as "further down", and a track press lands *near* the thumb
+    /// rather than on a position anyone aimed at, so the thumb's own drag is the only way to name a
+    /// position. A page keeps the reading position as the unit of travel. The editor's page is the very
+    /// turn the page pair runs -- animation, page history and landing included -- so a track press and a
+    /// page key travel identically; the three list scrollbars have no turn of their own and page by one
+    /// viewport of track.
+    ///
+    /// The pointer's side of the thumb decides the direction, exactly as the two page keys do.
+    fn page_scrollbar_from_pointer(
         &mut self,
         kind: ScrollbarKind,
         pointer_y: f32,
@@ -20133,7 +20153,7 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        let Some((_, thumb_height)) = vertical_scrollbar_geometry(
+        let Some((thumb_top, thumb_height)) = vertical_scrollbar_geometry(
             viewport_height,
             visible_fraction,
             progress,
@@ -20141,14 +20161,25 @@ impl WorkspaceWindow {
         ) else {
             return;
         };
-        let travel = (viewport_height - thumb_height).max(0.0);
-        if travel <= 0.0 {
+        let direction = if pointer_y - origin_y < thumb_top + thumb_height / 2.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        if kind == ScrollbarKind::Editor {
+            self.page_editor_viewport(direction, cx);
             return;
         }
-        let grab = thumb_height / 2.0;
-        let thumb_top = (pointer_y - origin_y - grab).clamp(0.0, travel);
-        self.arm_scrollbar_drag(kind, grab, cx);
-        self.apply_scrollbar_progress(kind, thumb_top / travel, viewport_height, cx);
+        if kind == ScrollbarKind::Tree {
+            // The tree's scroll is owned by follow while it is on, and a track press is the reader's
+            // hand, so it ends follow the same way a wheel does.
+            self.disable_sidebar_follow_for_manual_scroll();
+        }
+        // A page is one viewport of *track*: `visible / (total - visible)` is exactly the progress a
+        // viewport of travel spans, so this needs no per-kind unit table.
+        let step = visible_fraction / (1.0 - visible_fraction).max(f32::EPSILON);
+        let target = (progress + direction * step).clamp(0.0, 1.0);
+        self.apply_scrollbar_progress(kind, target, viewport_height, cx);
     }
 
     /// Record that the pointer now owns the thumb, and tell the surface it is being dragged.
@@ -20342,7 +20373,6 @@ impl WorkspaceWindow {
             .h(px((thumb_height - inset * 2.0).max(width)))
             .rounded_full()
             .bg(SCROLLBAR_THUMB)
-            .cursor(CursorStyle::ResizeUpDown)
             .hover(|style| style.bg(TEXT_MUTED))
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
                 app.stop_propagation();
@@ -20351,11 +20381,12 @@ impl WorkspaceWindow {
                     this.begin_scrollbar_drag(kind, pointer_y, cx);
                 });
             });
-        // The track is the whole scrollbar column, painted behind the thumb. It exists so the empty
-        // space above and below the thumb is a target rather than a hole: a press there jumps the
-        // surface to the pointer. The thumb is its child, so gpui's deepest-first dispatch runs the
-        // thumb's own handler first and the `stop_propagation` above keeps a thumb press from also
-        // jumping.
+        // The track is the whole scrollbar column, painted behind the thumb, and it exists so the empty
+        // space above and below the thumb is a target rather than a hole: a press there **pages** the
+        // surface, the way a scrollbar track does elsewhere. The thumb is its child, so gpui's
+        // deepest-first dispatch runs the thumb's own handler first and the `stop_propagation` above
+        // keeps a thumb press from also paging. No cursor is set anywhere on the bar: the up/down arrow
+        // it used to show is not an affordance the reader asked for, and the bar is not a splitter.
         div()
             .id(track_id)
             .absolute()
@@ -20367,7 +20398,7 @@ impl WorkspaceWindow {
                 app.stop_propagation();
                 let pointer_y = f32::from(event.position.y);
                 let _ = track_weak.update(app, |this, cx| {
-                    this.jump_scrollbar_to_pointer(kind, pointer_y, cx);
+                    this.page_scrollbar_from_pointer(kind, pointer_y, cx);
                 });
             })
             .child(thumb)
@@ -34117,7 +34148,6 @@ fn render_editor_surface_scrollbar(
         .h(px((thumb_height - inset * 2.0).max(width)))
         .rounded_full()
         .bg(SCROLLBAR_THUMB)
-        .cursor(CursorStyle::ResizeUpDown)
         .hover(|style| style.bg(TEXT_MUTED))
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
             app.stop_propagation();
@@ -34126,8 +34156,9 @@ fn render_editor_surface_scrollbar(
                 workspace.begin_scrollbar_drag(ScrollbarKind::Editor, pointer_y, cx);
             });
         });
-    // The empty track is a target too: a press above or below the thumb jumps the editor to the
-    // pointer. The thumb is the track's child, so its own press wins (see `render_scrollbar`).
+    // The empty track is a target too: a press above or below the thumb pages the editor, with the
+    // same animated turn the page pair uses. The thumb is the track's child, so its own press wins
+    // (see `render_scrollbar`).
     div()
         .id("editor-scrollbar-track")
         .absolute()
@@ -34139,7 +34170,7 @@ fn render_editor_surface_scrollbar(
             app.stop_propagation();
             let pointer_y = f32::from(event.position.y);
             let _ = track_weak.update(app, |workspace, cx| {
-                workspace.jump_scrollbar_to_pointer(ScrollbarKind::Editor, pointer_y, cx);
+                workspace.page_scrollbar_from_pointer(ScrollbarKind::Editor, pointer_y, cx);
             });
         })
         .child(thumb)
@@ -35055,9 +35086,6 @@ impl Render for WorkspaceWindow {
                 self.sidebar_resize_owns_cursor() || self.right_pane_resize_owns_cursor(),
                 |root| root.cursor(CursorStyle::ResizeLeftRight),
             )
-            .when(self.scrollbar_drag.is_some(), |root| {
-                root.cursor(CursorStyle::ResizeUpDown)
-            })
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.update_scrollbar_drag(event, cx);
                 this.update_sidebar_resize(event, cx);

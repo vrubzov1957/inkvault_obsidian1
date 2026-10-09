@@ -162,3 +162,88 @@ Manual checks (no automated harness can reach them — this repo has no gpui tes
 3. **Iteration 58's code-block chord is still dead** on a layout macOS gives no Command character for
    (ADR-0062): a layout-independent named-key chord first, then the physical-keycode `NSEvent` monitor,
    and a second entry point for `ToggleCodeBlock`.
+
+---
+
+## Correction: the track pages, a drag is never smoothed, and the tween keeps its length
+
+**Status:** SUCCESS. Read everything above as the iteration as it was first delivered; this section is the
+correction, and it carries the final numbers. Committed on top of `777ce7c`. One new ADR:
+`docs/adr/0067-iteration-61-correction-the-track-pages-and-a-drag-is-never-smoothed.md`, which **supersedes
+two rules in ADR-0066** — the track press "centres the thumb on the click", and the tween dropping "from 9
+to 7" — quoting each. ADR-0066 is frozen and untouched.
+
+### What the field reported
+
+Five things, all about iteration 61's own changes: the minimap's bottom never reached the editor's bottom
+and scrolling afterwards made both jump; a drag on the scrollbar or the minimap marker should not be
+smoothed at all ("the smoothing is the hand"); the track press should go back to what it was, or page with
+the page-up/down effect; the app-driven transition should be a bit smoother again, as it was; and hovering
+the scrollbar showed an up/down arrow cursor.
+
+### What changed
+
+1. **The track press pages.** `jump_scrollbar_to_pointer` → `page_scrollbar_from_pointer`. The pointer's
+   side of the thumb decides the direction; the **editor** routes to `page_editor_viewport(±1)` — the very
+   turn the page pair runs, animation and page history included — and the three list scrollbars page by one
+   viewport of track (`visible / (1 - visible)` of progress, so no per-kind unit table). The tree's track
+   press also ends follow, the same way a wheel does.
+2. **A drag is never smoothed.** `update_scrollbar_drag` and `update_minimap_drag` both moved the list
+   through a direct `scroll_to` already — the hand was the smoothing, and no tween was involved — so this
+   was a missing *guard* rather than a missing fix: the audit now refuses a drag path that reaches for
+   `request_editor_scroll_tween`, `request_animated_editor_scroll` or `animate_editor_to_minimap_ratio`.
+3. **The tween is nine frames again** (`EDITOR_SCROLL_TWEEN_FRAMES`, `MINIMAP_SCROLL_FRAMES`), cadence and
+   curve untouched. The "stickiness" iteration 61 chased lived in the drag paths, not in the transition, so
+   the transition was shortened for nothing.
+4. **The bottom of the track and of the marker's travel is the end of the *document*.** The editor's last
+   block carries its own bottom padding, so the end is *past* the last block. `editor_scrollbar_target_offset`
+   returned `item_count - 1` (the last block's **top**) where its own comment said the intent was to let the
+   list clamp — and the list only clamps at or past `item_count`, so that is what it returns now. And
+   `update_minimap_drag` mapped the bottom of the travel to the last *source line*; it now calls
+   `scroll_editor_to_bottom`, the same documented past-the-end request the jump-to-bottom control makes.
+   This is also the mechanism behind the reported jump: the minimap's bottom left the editor short of its
+   bottom, so the editor's position and the window the lock placed for the marker disagreed, and the next
+   scroll snapped them together.
+5. **The scrollbar shows no cursor of its own.** Both `CursorStyle::ResizeUpDown` sites are gone — the
+   thumb's hover one and the root's drag-time one. An up/down arrow is a *splitter's* cursor and the
+   scrollbar is not a splitter.
+
+### Gates after the correction
+
+| Gate | Command | Result |
+|---|---|---|
+| Source audit | `bash ./scripts/source-audit.sh` | `SUMMARY: PASS=816 FAIL=0`, 0 `FAIL` lines, no stderr noise |
+| Formatting | `cargo fmt --all --check` | exit 0 |
+| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| Tests | `cargo test --workspace --locked` | 21 suites, **628 tests, 0 failed** |
+| Dependency audit | `cargo deny` | **not-run** — not installed |
+| Guard probe | `guard_probe.py … cases.iteration-61.json` | first run `non-vacuous 28/30`, then **`31/31`** |
+
+The guard set changed with the behaviour: `Iteration 61 a scrollbar track press pages the surface and a
+drag is never smoothed` (renamed and rewritten from the jump guard), `Iteration 61 the scroll tween keeps
+its length and the cadence is unchanged` (renamed, nine frames), and `custom scrollbar thumb is rounded and
+vertically draggable` (amended: draggability is pinned on the thumb's own press handler, `this.begin_scrollbar_drag(kind,
+pointer_y, cx)`, now that the cursor it used to pin is gone). The bundling guard also requires ADR-0067.
+
+**The probe's first run of the correction found two holes, and both were real.**
+
+* `PROBE BUG: mutation anchor is not unique` for `self.page_editor_viewport(direction, cx)` — it also
+  occurs in `begin_minimap_gesture`, where the drifting minimap's track click pages. The case now anchors on
+  the `if kind == ScrollbarKind::Editor {` line that only the new function has.
+* `VACUOUS (cannot fail)` for the amended thumb guard: its `-A20 "let thumb = div()"` window prints *both*
+  thumbs, so mutating the shared one left the editor's `begin_scrollbar_drag` satisfying the check. The
+  assertion now pins the shared thumb's exact call, `this.begin_scrollbar_drag(kind, pointer_y, cx)`, which
+  the editor's `…(ScrollbarKind::Editor, …)` cannot satisfy — and the editor thumb's own drag is asserted
+  separately in the page guard. This is the "a second unrelated occurrence of the same token" trap from the
+  guard-probe skill, caught by the probe rather than by review.
+
+### Known limitations after the correction
+
+* **The exact appearance at the very bottom still needs the reader's rebuild.** Item 4 makes the bottom
+  reachable and removes the disagreement between the editor's position and the marker's window; how much
+  free space the panel shows there is the `minimap_bottom_padding_rows` lever from the first pass.
+* **Items 1, 2, 4 and 5 have no automated end-to-end coverage** — no gpui test harness in this repo
+  (`TestAppContext` appears nowhere), so no test can press a track, drag a thumb or hover a scrollbar. The
+  guards pin the structure; the rebuild confirms the behaviour.
+* **The `//` link at a wrap boundary is still open** from iteration 60, and **iteration 58's code-block
+  chord** is still dead (ADR-0062).
