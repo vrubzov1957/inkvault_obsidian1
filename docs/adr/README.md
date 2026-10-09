@@ -69,3 +69,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0063: Iteration 59 — going to the spoken note reuses a tab, the status speaker is the live session, and follow centres and yields to the reader](0063-iteration-59-going-to-the-spoken-note-reuses-a-tab-and-follow-yields-to-the-reader.md)
 - [ADR-0064: Iteration 59 correction — the sidebar scroll handler queues its persist, because it runs inside the list's own borrow](0064-iteration-59-correction-the-sidebar-scroll-handler-queues-its-persist.md)
 - [ADR-0065: Iteration 60 — the minimap marker's extent is the viewport's own row count, and four UI corrections](0065-iteration-60-the-minimap-marker-extent-and-four-ui-corrections.md)
+- [ADR-0066: Iteration 61 — a scrollbar track press jumps the surface, the minimap takes the editor's bottom padding and centres on the thumb, and the scroll tween is shorter](0066-iteration-61-scrollbar-track-jump-minimap-centring-and-a-shorter-tween.md)

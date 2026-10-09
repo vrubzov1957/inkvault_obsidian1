@@ -1,0 +1,169 @@
+# InkVault — Iteration 61 worklog (working map)
+
+**Baseline:** the end of iteration 60 (`e23924f`, audit `PASS=811 FAIL=0`, 627 tests / 21 suites,
+probe `18/18`). Working tree clean at `c9c0aa3`.
+
+**Task:** one field request plus three refinements of the same two surfaces.
+
+---
+
+## 1. A click on the empty scrollbar track must jump the surface there
+
+**Where.** `window.rs::render_scrollbar` (≈20219) renders **only the thumb** — an absolutely-positioned
+rounded rect at the thumb's geometry, with an `on_mouse_down` that starts a drag. Nothing covers the
+track, so a press on the empty space above/below the thumb hits whatever is underneath (the editor
+surface) and the scrollbar does nothing. `window.rs::render_editor_surface_scrollbar` (≈33981) is the
+editor's near-duplicate of the same element.
+
+The four scrollbars are `ScrollbarKind::{Tree, Editor, GitHistory, RightPane}`; `scrollbar_metrics`
+(19945) returns `(origin_y, viewport_height, visible_fraction, progress)`, and
+`vertical_scrollbar_geometry` (37026) turns that into `(thumb_top, thumb_height)`.
+
+**Mechanism of the existing drag.** `begin_scrollbar_drag(kind, pointer_y, cx)` (20074) records
+`ScrollbarDrag { kind, pointer_delta }` with `pointer_delta = pointer_y - origin_y - thumb_top` — the
+distance from the pointer to the thumb's top edge, so the thumb stays under the pointer.
+`update_scrollbar_drag` (20115) then recomputes `thumb_top = pointer_y - origin_y - pointer_delta`,
+`target_progress = thumb_top / travel`, and applies it through a four-arm `match` on `kind`.
+
+**Fix.**
+- Factor the `match` out of `update_scrollbar_drag` into `apply_scrollbar_progress(kind,
+  target_progress, viewport_height, cx)` — one place that turns a track fraction into a scroll, shared
+  by the drag and the click.
+- Factor the "the pointer owns the thumb now" part of `begin_scrollbar_drag` into
+  `arm_scrollbar_drag(kind, pointer_delta, cx)` (the `scrollbar_drag_started` / follow-disabling calls
+  plus the field write).
+- New `jump_scrollbar_to_pointer(kind, pointer_y, cx)`: arms a drag whose grab offset is
+  `thumb_height / 2` (so the thumb is **centred** on the click — the reader pointed at a *place*, so the
+  place ends up in the middle of the viewport) and applies the resulting progress. Because it arms the
+  drag, a click can become a drag without a second jump.
+- Wrap each thumb in a **track** element: `.absolute().top(0).right(0).bottom(0).w(width + inset*2)` with
+  the track's `on_mouse_down` calling `jump_scrollbar_to_pointer`. The thumb is a *child* of the track, so
+  GPUI's deepest-first dispatch runs the thumb's handler first and its `stop_propagation()` keeps the
+  track from also firing. Geometry is unchanged: the thumb's `.right(inset)` is still the same edge.
+- Applied to all four scrollbars, so the behaviour is one rule rather than an editor special case.
+
+**Note on the early returns.** When there is no thumb (`scrollbar_metrics` or the geometry returns
+`None` — the document fits) there is no track either: nothing to scroll to.
+
+## 2. Minimap: a reasonable margin and slack at the bottom
+
+**Where.** `ui/minimap.rs::render` (117) — `follow_window_start` (≈299) decides where the retained
+atlas window sits; `window.rs::minimap_viewport_rows` (16084) decides where the marker is painted.
+
+**Mechanism.** The atlas is `visual_row_count` rows tall and the drifting window is clamped to
+`[0, visual_row_count - visible_rows]`. The editor, by contrast, gives its **last block**
+`EDITOR_BOTTOM_PADDING` (140 px, `ui/editor.rs:11`) of bottom padding, so at the bottom of a note the
+reader can scroll past the last line into free space. The minimap has no such space: the drifting window
+runs out of track while the editor still has distance to travel, so the scrollbar lock
+(`follow_window_start`'s `marker_fraction` regime, ADR-0044) is **clamped** in the last few percent and
+the marker's painted position — which the lock is what keeps stable — jumps.
+
+**Fix.** When the atlas is actually clipped (drifting), give the window the editor's own bottom padding
+as extra rows:
+
+```
+window_total_rows = visual_row_count + minimap_bottom_padding_rows(scale_factor)
+minimap_bottom_padding_rows(scale) = round(EDITOR_BOTTOM_PADDING * scale / MINIMAP_VISUAL_ROW_PITCH_PX)
+```
+
+The conversion is the faithful one: the padding is `EDITOR_BOTTOM_PADDING` *logical* px in a panel that
+is the same logical height as the editor viewport, and one minimap row is `pitch / scale` logical px.
+
+Only the drifting case is padded: a document that fits must not become scrollable, which is what the
+existing `follow_window_start` test `short_minimap_never_scrolls_into_blank_panel_space` pins.
+
+## 3. Minimap: centre the marker on the scrollbar thumb, not the two tops
+
+**Where.** `window.rs::editor_scrollbar_thumb_fraction` (16160) returns the thumb's **top** fraction and
+`render_editor_surface` (≈34082) passes it as the minimap's `marker_fraction`, which
+`follow_window_start` uses to place the window so the marker's **top** lands there.
+
+**Mechanism.** The two indicators answer the same question and sit in the same flex row, so they are
+compared directly; lining up their tops makes the shorter one look offset by half the difference.
+
+**Fix.** Return the **anchor** fraction the marker should be painted at: the thumb's centre less half the
+marker's own height fraction. The marker's height is known on the app side (`minimap_viewport_rows`
+returns its row extent; the panel's row count is `viewport_height * scale / pitch`), so the anchor is
+computable before the painter runs. `None` (no scrollbar — the document fits) still leaves the minimap on
+its own short-document geometry.
+
+The marker's hit test (`MinimapTextureCache::viewport_marker_fraction`) is unaffected: it derives the
+marker's fraction from the *painted* window, so it follows the anchor automatically.
+
+## 4. The scroll transition feels sticky — shorten it a little
+
+**Where.** `EDITOR_SCROLL_TWEEN_FRAMES = 9` × `EDITOR_SCROLL_TWEEN_FRAME = 14 ms` (≈126 ms) in
+`window.rs:517`; `MINIMAP_SCROLL_FRAMES = 9` × `MINIMAP_SCROLL_FRAME = 14 ms` (≈126 ms) at `:510`. The
+curve is `editor_scroll_eased = 1 - (1 - t)^3` (`:715`) — a cubic ease-out, so 87.5 % of the distance is
+covered in the first half of the time and the remaining 12.5 % takes the other half. That tail is the
+"sticky" part.
+
+**Fix.** Reduce the **frame count** (9 → 7) for both tweens, leaving the 14 ms cadence alone: the cadence
+is already close to one 60 Hz frame, so shortening it would only make steps coalesce, while a shorter
+count shortens the slow tail in proportion. 126 ms → 98 ms.
+
+`SCROLL_TO_TOP_FRAMES` is left alone (it is unused — the "jump to bottom" control is a direct
+`ListState::scroll_to`, per the memory note). The page-turn tests read `EDITOR_SCROLL_TWEEN_FRAMES`
+directly (`:37935`, `:37975`, `:38018`), so they follow the constant; the ease-out stays concave, so
+`assert_page_turn_is_one_motion`'s "non-increasing frame distances" still holds.
+
+---
+
+## Files this iteration will touch
+
+| File | Item | What |
+|---|---|---|
+| `crates/app/src/ui/window.rs` | 1, 3, 4 | track + jump + `apply_scrollbar_progress` + `arm_scrollbar_drag`; marker anchor fraction; tween frame counts |
+| `crates/app/src/ui/minimap.rs` | 2 | bottom-padding rows in the drifting window total |
+| `scripts/source-audit.sh` | all | new guards + the bundling guard |
+| `~/.workbuddy-ai/skills/inkvault-guard-probe/cases.iteration-61.json` | all | probe cases |
+| `docs/adr/0066-…md` + `docs/adr/README.md` | all | the decision record |
+| `docs/iteration_reports/inkvault-iteration-61-report.md` | — | the report |
+
+## Gates
+
+`bash -n` before every audit run; `bash ./scripts/source-audit.sh`; `cargo fmt --all` then
+`cargo fmt --all --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test
+--workspace --locked`; the guard probe; `cargo deny` → not-run (not installed).
+
+## Status board (final)
+
+| # | Item | Status |
+|---|---|---|
+| 1 | scrollbar track click jumps | **DONE** — a track element per scrollbar, press centres the thumb on the pointer, arms the drag; shared `arm_scrollbar_drag` / `apply_scrollbar_progress` |
+| 2 | minimap bottom margin/slack | **DONE** — the drifting window total carries the editor's bottom padding in rows, so the lock stops clamping at the very bottom |
+| 3 | marker centred on the thumb | **DONE** — `minimap_marker_anchor_fraction` = thumb centre − half the marker's height fraction |
+| 4 | slightly faster transition | **DONE** — `EDITOR_SCROLL_TWEEN_FRAMES` / `MINIMAP_SCROLL_FRAMES` 9 → 7 (126 ms → 98 ms); the cadence and the ease-out curve untouched |
+
+## Gates (final)
+
+* `bash ./scripts/source-audit.sh` → `SUMMARY: PASS=816 FAIL=0` (baseline 811, +5), no stderr noise.
+* `cargo fmt --all --check` exit 0 · `cargo clippy --workspace --all-targets --locked -- -D warnings` exit 0.
+* `cargo test --workspace --locked` → 21 suites, **628 tests, 0 failed** (baseline 627).
+* `python3 -u guard_probe.py scripts/source-audit.sh …/cases.iteration-61.json --root .` → first run
+  `non-vacuous 23/24` with one `PROBE BUG` (a non-unique anchor that exposed a genuinely weak file-wide
+  curve assertion), then `non-vacuous 24/24` after the guard was scoped to `editor_scroll_eased`.
+* `cargo deny` → **not-run** (not installed).
+* Tree verified pristine after the probe: no `*.probebak`, `git status --porcelain` shows only the
+  intended changes.
+
+## Three old guards amended (each keeps its own invariant, each has a probe case)
+
+* `custom scrollbar thumb is rounded and vertically draggable` — the thumb chain is now pinned through
+  `let thumb = div()` instead of a fixed `-A35` window after `fn render_scrollbar`, which the track element
+  pushed past.
+* `Iteration 51 minimap drift locks to the scrollbar and pages on a track click` — the anchor symbol is now
+  `minimap_marker_anchor_fraction`; `editor_scrollbar_thumb_fraction` no longer exists.
+* `Iteration 59 a manual scroll of the file list ends the follow` — the tree arm's follow-disabling now
+  lives in `arm_scrollbar_drag`, which **every** press that owns the thumb goes through (a thumb drag and
+  a press on the empty track alike), so the rule is asserted where it now applies to both.
+
+## What the next iteration should read first
+
+* **Item 2 is the one change with no harness behind it.** The conversion and its gating are guarded, but
+  how much free space the panel shows at the extreme bottom is only confirmable in a real window; the lever
+  is `minimap_bottom_padding_rows`.
+* **The `//` link at a wrap boundary is still open** from iteration 60 (worklog item 4) and needs the exact
+  source line from the field.
+* **Iteration 58's code-block chord is still dead** on a layout macOS gives no Command character for
+  (ADR-0062).

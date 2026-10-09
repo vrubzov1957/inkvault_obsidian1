@@ -507,14 +507,16 @@ const MINIMAP_AUTO_LINE_THRESHOLD: u32 = 200;
 const MINIMAP_WHEEL_LINE_PX: f32 = 20.0;
 const MINIMAP_WHEEL_SCROLL_MULTIPLIER: f32 = 4.0;
 const MINIMAP_DRAG_THRESHOLD_PX: f32 = 4.0;
-const MINIMAP_SCROLL_FRAMES: u8 = 9;
+const MINIMAP_SCROLL_FRAMES: u8 = 7;
 const MINIMAP_SCROLL_FRAME: Duration = Duration::from_millis(14);
 const SCROLL_TO_TOP_FRAMES: u8 = 9;
 const SCROLL_TO_TOP_FRAME: Duration = Duration::from_millis(14);
-/// An in-document scroll tween. Nine frames of 14 ms is about 126 ms: long enough that the eye
-/// reads motion rather than a cut, short enough that the viewport has settled before the reader
-/// looks for what moved.
-const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 9;
+/// An in-document scroll tween. Seven frames of 14 ms is about 98 ms: long enough that the eye reads
+/// motion rather than a cut, short enough that the viewport has settled before the reader looks for
+/// what moved. The count is the lever, not the cadence: 14 ms is already about one 60 Hz frame, so a
+/// shorter cadence would only make steps land in the same painted frame, while a shorter *count*
+/// shortens the ease-out's slow tail — the part that reads as the viewport sticking at the end.
+const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 7;
 const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);
 /// How much of the previous screen a page turn leaves behind, in **lines of body text**.
 ///
@@ -16148,25 +16150,42 @@ impl WorkspaceWindow {
         (start, end.max((start + 1.0).min(total_visual)))
     }
 
-    /// The editor scrollbar thumb's top edge as a fraction of the editor viewport height.
+    /// The panel fraction the minimap's viewport marker should be painted at.
     ///
-    /// The minimap panel and the editor viewport are one flex row of the same height, so this
-    /// fraction is directly usable as a minimap-panel fraction. It is the single number that lets a
-    /// drifting minimap stay visually locked to the scrollbar: the minimap places its retained
-    /// window so its own viewport marker lands on this fraction instead of on an 18 % follow margin
-    /// of its own invention. `None` means the editor has no scrollbar at all (the document fits),
-    /// which is exactly the case where the minimap must keep its own short-document geometry and a
-    /// click must jump to the exact place the user pointed at.
-    fn editor_scrollbar_thumb_fraction(&self) -> Option<f32> {
+    /// The minimap panel and the editor viewport are one flex row of the same height, so this fraction
+    /// is directly usable as a minimap-panel fraction. It is the single number that lets a drifting
+    /// minimap stay visually locked to the scrollbar: the minimap places its retained window so its own
+    /// viewport marker lands on this fraction instead of on an 18 % follow margin of its own invention.
+    ///
+    /// The marker and the scrollbar thumb answer the same question -- "which part of the note is on
+    /// screen" -- and sit in the same row, so the eye compares them directly. Lining up their *tops*
+    /// makes the shorter one look offset by half the difference; the anchor is therefore the thumb's
+    /// **centre** less half the marker's own height, so the two centres coincide.
+    ///
+    /// `marker_rows` is the marker's extent in minimap visual rows (from
+    /// [`Self::minimap_viewport_rows`]), and the panel's own row count is its height converted with the
+    /// same pitch the painter uses -- so the marker's height fraction is known here rather than in the
+    /// painter, and the painter keeps taking one number. `None` means the editor has no scrollbar at
+    /// all (the document fits), which is exactly the case where the minimap must keep its own
+    /// short-document geometry and a click must jump to the exact place the reader pointed at.
+    fn minimap_marker_anchor_fraction(&self, marker_rows: f32, scale_factor: f32) -> Option<f32> {
         let (_origin_y, viewport_height, visible_fraction, progress) =
             self.scrollbar_metrics(ScrollbarKind::Editor)?;
-        let (thumb_top, _thumb_height) = vertical_scrollbar_geometry(
+        let (thumb_top, thumb_height) = vertical_scrollbar_geometry(
             viewport_height,
             visible_fraction,
             progress,
             SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
         )?;
-        (viewport_height > 0.5).then(|| (thumb_top / viewport_height).clamp(0.0, 1.0))
+        if viewport_height <= 0.5 {
+            return None;
+        }
+        let panel_rows = (viewport_height * scale_factor.max(1.0)
+            / crate::minimap::model::MINIMAP_VISUAL_ROW_PITCH_PX as f32)
+            .max(1.0);
+        let marker_fraction = (marker_rows.max(1.0) / panel_rows).clamp(0.0, 1.0);
+        let thumb_centre = (thumb_top + thumb_height / 2.0) / viewport_height;
+        Some((thumb_centre - marker_fraction / 2.0).clamp(0.0, 1.0))
     }
 
     /// Whether the minimap is currently drifting, i.e. the document is taller than the panel can
@@ -20090,38 +20109,27 @@ impl WorkspaceWindow {
         ) else {
             return;
         };
-        match kind {
-            ScrollbarKind::Tree => {
-                // The custom scrollbar drives the list through `scroll_to`, which the wheel handler
-                // cannot see, so the reader's drag has to end follow here or the thumb would be
-                // pulled back under the cursor on the next frame.
-                self.disable_sidebar_follow_for_manual_scroll();
-                self.tree_list.scrollbar_drag_started();
-            }
-            ScrollbarKind::Editor => {
-                self.disable_read_aloud_follow_for_manual_scroll();
-                self.editor_list.scrollbar_drag_started();
-            }
-            ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_started(),
-            ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_started(),
-        }
-        self.scrollbar_drag = Some(ScrollbarDrag {
-            kind,
-            pointer_delta: pointer_y - origin_y - thumb_top,
-        });
-        cx.notify();
+        // The grab offset is where on the thumb the reader pressed, so the thumb does not jump under
+        // the pointer on the way to the first move.
+        self.arm_scrollbar_drag(kind, pointer_y - origin_y - thumb_top, cx);
     }
 
-    fn update_scrollbar_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.scrollbar_drag else {
-            return;
-        };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.end_scrollbar_drag(cx);
-            return;
-        }
+    /// A press on the empty track: put the surface where the pointer is, then keep the pointer as the
+    /// drag origin so the press can become a drag without a second jump.
+    ///
+    /// The thumb is **centred** on the click rather than put under it. The reader pointed at a *place*,
+    /// so the place they pointed at is what should end up in the middle of the viewport; putting the
+    /// thumb's top under the pointer instead would land them half a thumb above where they aimed. It is
+    /// also what makes a click and a drag the same gesture: a drag grabs the thumb wherever it was
+    /// pressed, and a click is that gesture with the grab point at the thumb's centre.
+    fn jump_scrollbar_to_pointer(
+        &mut self,
+        kind: ScrollbarKind,
+        pointer_y: f32,
+        cx: &mut Context<Self>,
+    ) {
         let Some((origin_y, viewport_height, visible_fraction, progress)) =
-            self.scrollbar_metrics(drag.kind)
+            self.scrollbar_metrics(kind)
         else {
             return;
         };
@@ -20137,10 +20145,55 @@ impl WorkspaceWindow {
         if travel <= 0.0 {
             return;
         }
-        let thumb_top =
-            (f32::from(event.position.y) - origin_y - drag.pointer_delta).clamp(0.0, travel);
-        let target_progress = (thumb_top / travel).clamp(0.0, 1.0);
-        match drag.kind {
+        let grab = thumb_height / 2.0;
+        let thumb_top = (pointer_y - origin_y - grab).clamp(0.0, travel);
+        self.arm_scrollbar_drag(kind, grab, cx);
+        self.apply_scrollbar_progress(kind, thumb_top / travel, viewport_height, cx);
+    }
+
+    /// Record that the pointer now owns the thumb, and tell the surface it is being dragged.
+    ///
+    /// `pointer_delta` is the distance from the pointer to the thumb's top edge. The surface is told
+    /// before the field is written because the two list kinds that carry follow state have to yield it
+    /// first: a drag drives the list through `scroll_to`, which the wheel handler cannot see, so the
+    /// mode would otherwise pull the thumb back under the cursor on the next frame.
+    fn arm_scrollbar_drag(
+        &mut self,
+        kind: ScrollbarKind,
+        pointer_delta: f32,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            ScrollbarKind::Tree => {
+                self.disable_sidebar_follow_for_manual_scroll();
+                self.tree_list.scrollbar_drag_started();
+            }
+            ScrollbarKind::Editor => {
+                self.disable_read_aloud_follow_for_manual_scroll();
+                self.editor_list.scrollbar_drag_started();
+            }
+            ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_started(),
+            ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_started(),
+        }
+        self.scrollbar_drag = Some(ScrollbarDrag {
+            kind,
+            pointer_delta,
+        });
+        cx.notify();
+    }
+
+    /// Move the surface `kind` scrolls to `target_progress` (0.0 is the top, 1.0 the bottom).
+    ///
+    /// The one place a track fraction becomes a scroll, shared by the drag and by a press on the empty
+    /// track, so the two can never disagree about what a fraction means.
+    fn apply_scrollbar_progress(
+        &mut self,
+        kind: ScrollbarKind,
+        target_progress: f32,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
             ScrollbarKind::Tree => {
                 let item_count = self.tree_list.item_count();
                 if item_count > 0 {
@@ -20203,6 +20256,37 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    fn update_scrollbar_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.scrollbar_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_scrollbar_drag(cx);
+            return;
+        }
+        let Some((origin_y, viewport_height, visible_fraction, progress)) =
+            self.scrollbar_metrics(drag.kind)
+        else {
+            return;
+        };
+        let Some((_, thumb_height)) = vertical_scrollbar_geometry(
+            viewport_height,
+            visible_fraction,
+            progress,
+            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
+        ) else {
+            return;
+        };
+        let travel = (viewport_height - thumb_height).max(0.0);
+        if travel <= 0.0 {
+            return;
+        }
+        let thumb_top =
+            (f32::from(event.position.y) - origin_y - drag.pointer_delta).clamp(0.0, travel);
+        let target_progress = (thumb_top / travel).clamp(0.0, 1.0);
+        self.apply_scrollbar_progress(drag.kind, target_progress, viewport_height, cx);
+    }
+
     fn end_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
         let Some(drag) = self.scrollbar_drag.take() else {
             return;
@@ -20221,11 +20305,15 @@ impl WorkspaceWindow {
         kind: ScrollbarKind,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let id = match kind {
-            ScrollbarKind::Tree => "tree-scrollbar-thumb",
-            ScrollbarKind::Editor => "editor-scrollbar-thumb",
-            ScrollbarKind::GitHistory => "git-history-scrollbar-thumb",
-            ScrollbarKind::RightPane => "right-pane-scrollbar-thumb",
+        let (id, track_id) = match kind {
+            ScrollbarKind::Tree => ("tree-scrollbar-thumb", "tree-scrollbar-track"),
+            ScrollbarKind::Editor => ("editor-scrollbar-thumb", "editor-scrollbar-track"),
+            ScrollbarKind::GitHistory => {
+                ("git-history-scrollbar-thumb", "git-history-scrollbar-track")
+            }
+            ScrollbarKind::RightPane => {
+                ("right-pane-scrollbar-thumb", "right-pane-scrollbar-track")
+            }
         };
         let Some((_origin_y, viewport_height, visible_fraction, progress)) =
             self.scrollbar_metrics(kind)
@@ -20241,10 +20329,11 @@ impl WorkspaceWindow {
             return div().id(id);
         };
         let weak = cx.weak_entity();
+        let track_weak = cx.weak_entity();
         let zoom = self.app.settings.ui_zoom;
         let inset = SCROLLBAR_INSET * zoom;
         let width = SCROLLBAR_WIDTH * zoom;
-        div()
+        let thumb = div()
             .id(id)
             .absolute()
             .top(px(thumb_top + inset))
@@ -20261,7 +20350,27 @@ impl WorkspaceWindow {
                 let _ = weak.update(app, |this, cx| {
                     this.begin_scrollbar_drag(kind, pointer_y, cx);
                 });
+            });
+        // The track is the whole scrollbar column, painted behind the thumb. It exists so the empty
+        // space above and below the thumb is a target rather than a hole: a press there jumps the
+        // surface to the pointer. The thumb is its child, so gpui's deepest-first dispatch runs the
+        // thumb's own handler first and the `stop_propagation` above keeps a thumb press from also
+        // jumping.
+        div()
+            .id(track_id)
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .w(px(width + inset * 2.0))
+            .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+                app.stop_propagation();
+                let pointer_y = f32::from(event.position.y);
+                let _ = track_weak.update(app, |this, cx| {
+                    this.jump_scrollbar_to_pointer(kind, pointer_y, cx);
+                });
             })
+            .child(thumb)
     }
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
@@ -33998,7 +34107,8 @@ fn render_editor_surface_scrollbar(
     let zoom = workspace.app.settings.ui_zoom;
     let inset = SCROLLBAR_INSET * zoom;
     let width = SCROLLBAR_WIDTH * zoom;
-    div()
+    let track_weak = weak.clone();
+    let thumb = div()
         .id("editor-scrollbar-thumb")
         .absolute()
         .top(px(thumb_top + inset))
@@ -34015,7 +34125,24 @@ fn render_editor_surface_scrollbar(
             let _ = weak.update(app, |workspace, cx| {
                 workspace.begin_scrollbar_drag(ScrollbarKind::Editor, pointer_y, cx);
             });
+        });
+    // The empty track is a target too: a press above or below the thumb jumps the editor to the
+    // pointer. The thumb is the track's child, so its own press wins (see `render_scrollbar`).
+    div()
+        .id("editor-scrollbar-track")
+        .absolute()
+        .top(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .w(px(width + inset * 2.0))
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+            app.stop_propagation();
+            let pointer_y = f32::from(event.position.y);
+            let _ = track_weak.update(app, |workspace, cx| {
+                workspace.jump_scrollbar_to_pointer(ScrollbarKind::Editor, pointer_y, cx);
+            });
         })
+        .child(thumb)
 }
 
 impl Render for EditorSurface {
@@ -34077,10 +34204,11 @@ impl Render for EditorSurface {
         } else {
             (0.0, 1.0)
         };
-        // Lock the drifting minimap to the editor scrollbar. `None` (no scrollbar: the document
-        // fits) leaves the minimap on its own short-document geometry.
+        // Lock the drifting minimap to the editor scrollbar, centred on the thumb. `None` (no
+        // scrollbar: the document fits) leaves the minimap on its own short-document geometry.
         let minimap_marker_fraction = if minimap_visible {
-            workspace.editor_scrollbar_thumb_fraction()
+            let marker_rows = (minimap_viewport_end - minimap_viewport_start).max(1.0);
+            workspace.minimap_marker_anchor_fraction(marker_rows, window.scale_factor())
         } else {
             None
         };

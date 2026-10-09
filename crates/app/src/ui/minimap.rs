@@ -5,7 +5,10 @@ use crate::{
         rasterizer::{MinimapPalette, rasterize_sampled_atlas},
     },
     render_telemetry::{self, Counter, Stage},
-    ui::shell::{ACCENT, BG_EDITOR, CODE, EDITOR_TEXT, LINK, MINIMAP_CODE_BG, TEXT_MUTED},
+    ui::{
+        editor::EDITOR_BOTTOM_PADDING,
+        shell::{ACCENT, BG_EDITOR, CODE, EDITOR_TEXT, LINK, MINIMAP_CODE_BG, TEXT_MUTED},
+    },
 };
 use gpui::{ContentMask, RenderImage, Rgba, canvas, fill, prelude::*, px, size};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -139,10 +142,27 @@ pub fn render(
             let visible_visual_rows = height.saturating_add(MINIMAP_VISUAL_ROW_PITCH_PX - 1)
                 / MINIMAP_VISUAL_ROW_PITCH_PX;
 
+            // The drifting window gets the editor's own bottom padding as extra rows. The editor's
+            // last block carries `EDITOR_BOTTOM_PADDING` px of free space, so at the bottom of a note
+            // the reader can scroll past the last line into blank; without the same space here the
+            // window ran out of track while the editor still had distance to travel, the scrollbar
+            // lock clamped in the last few percent, and the marker's bottom edge jumped. The atlas is
+            // still only `visual_row_count` rows tall, so the extra rows paint as the same free space
+            // the editor shows. A document that fits is *not* padded -- it must not become scrollable
+            // -- which is what `follow_window_start`'s own early return protects.
+            let drifting = snapshot.visual_row_count > visible_visual_rows.max(1);
+            let window_total_rows = if drifting {
+                snapshot
+                    .visual_row_count
+                    .max(1)
+                    .saturating_add(minimap_bottom_padding_rows(scale_factor))
+            } else {
+                snapshot.visual_row_count.max(1)
+            };
             let window_start_visual_row = {
                 let cache = texture_cache.borrow();
                 follow_window_start(
-                    snapshot.visual_row_count.max(1),
+                    window_total_rows,
                     visible_visual_rows.max(1),
                     viewport_start_row,
                     viewport_end_row,
@@ -281,6 +301,21 @@ pub fn viewport_marker_visual_span(source_unit_span: f32, visible_visual_rows: f
     source_unit_span.min(visible_visual_rows).max(1.0)
 }
 
+/// The editor's own bottom padding, expressed in minimap visual rows.
+///
+/// The editor gives its last block `EDITOR_BOTTOM_PADDING` logical px of free space below the text, and
+/// the minimap panel is the same logical height as the editor viewport, so the faithful conversion is
+/// the padding times the device scale divided by the row pitch -- one row is `pitch / scale` logical px.
+/// Giving the drifting window this much extra travel is what lets the scrollbar lock hold all the way
+/// down instead of clamping, and it is why the panel shows the same free space below the last line that
+/// the editor does.
+#[must_use]
+fn minimap_bottom_padding_rows(scale_factor: f32) -> u32 {
+    (EDITOR_BOTTOM_PADDING * scale_factor.max(1.0) / MINIMAP_VISUAL_ROW_PITCH_PX as f32)
+        .round()
+        .max(0.0) as u32
+}
+
 /// Pick the sticky window start for the retained minimap atlas.
 ///
 /// The atlas is at most `MAX_MINIMAP_ROWS` rows and is clipped to a sliding window of
@@ -364,8 +399,8 @@ fn bgra(color: impl Into<Rgba>) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::{
-        MinimapTextureCache, follow_window_start, palette, stable_viewport_visual_span,
-        viewport_marker_visual_span, visual_row_for_source_units,
+        MinimapTextureCache, follow_window_start, minimap_bottom_padding_rows, palette,
+        stable_viewport_visual_span, viewport_marker_visual_span, visual_row_for_source_units,
     };
     use crate::minimap::MinimapSnapshot;
     use inkvault_core::{DocumentId, Revision};
@@ -469,6 +504,18 @@ mod tests {
         assert!((viewport_marker_visual_span(10.0, 10.0) - 10.0).abs() < 0.001);
         // A viewport taller than the note never yields a marker shorter than one row.
         assert!((viewport_marker_visual_span(0.4, 0.2) - 1.0).abs() < 0.001);
+    }
+
+    /// The drifting window's extra travel is the editor's own bottom padding converted to rows. It is
+    /// what keeps the scrollbar lock from clamping at the very bottom, which is what made the marker's
+    /// bottom edge jump while the editor still had free space below the last line.
+    #[test]
+    fn the_drifting_window_carries_the_editor_bottom_padding() {
+        // 140 logical px at scale 2 is 280 device px, which is 140 rows at the 2 px pitch.
+        assert_eq!(minimap_bottom_padding_rows(2.0), 140);
+        assert_eq!(minimap_bottom_padding_rows(1.0), 70);
+        // A missing scale factor still yields the padding rather than nothing.
+        assert_eq!(minimap_bottom_padding_rows(0.0), 70);
     }
 
     /// The scrollbar-locked regime. The invariant that matters is not the window start itself but

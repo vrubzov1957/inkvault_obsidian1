@@ -965,7 +965,7 @@ check "plugin transform comparison uses one paired virtualized preview list" bas
 check "minimap code rows preserve code surface background" bash -c 'gq -q "MinimapRowBackground::Code" crates/app/src/minimap/worker.rs && gq -q "code_background" crates/app/src/minimap/rasterizer.rs && gq -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
 check "minimap wheel uses accelerated editor ListState scrolling" bash -c 'gq -q "MINIMAP_WHEEL_SCROLL_MULTIPLIER" crates/app/src/ui/window.rs && gq -q "scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs && gq -q "self.editor_list.scroll_by" crates/app/src/ui/window.rs'
 check "workspace focus mode has an ADR and a transient block target" bash -c 'test -f docs/adr/0007-transient-workspace-block-focus-mode.md && gq -q "WorkspaceBlockTarget::Editor" crates/app/src/ui/window.rs && gq -q "FOCUS_EXPAND" crates/app/src/ui/icons.rs'
-check "custom scrollbar thumb is rounded and vertically draggable" bash -c 'gq -q "tree-scrollbar-thumb" crates/app/src/ui/window.rs && gq -q "editor-scrollbar-thumb" crates/app/src/ui/window.rs && gq -A35 "fn render_scrollbar" crates/app/src/ui/window.rs | grep -q "rounded_full" && gq -q "CursorStyle::ResizeUpDown" crates/app/src/ui/window.rs'
+check "custom scrollbar thumb is rounded and vertically draggable" bash -c 'gq -q "tree-scrollbar-thumb" crates/app/src/ui/window.rs && gq -q "editor-scrollbar-thumb" crates/app/src/ui/window.rs && gq -A20 "let thumb = div()" crates/app/src/ui/window.rs | grep -q "rounded_full" && gq -q "CursorStyle::ResizeUpDown" crates/app/src/ui/window.rs'
 check "iteration-6 Git integration research is bundled" test -f docs/architecture/inkvault-git-integration-research-v1.md
 check "Git research keeps commands off the GPUI thread and uses porcelain v2" bash -c 'gq -q "serialized background worker" docs/architecture/inkvault-git-integration-research-v1.md && gq -q "porcelain=v2" docs/architecture/inkvault-git-integration-research-v1.md'
 check "Git history preview research preserves live document state" grep_q 'ephemeral read-only projection' docs/architecture/inkvault-git-integration-research-v1.md
@@ -2718,7 +2718,7 @@ assert ".left(px(-rename_scroll))" in title, "the inline title text box must be 
 assert "inline_title_bounds" in title, "the offset must be computed against the painted row width"
 assert "bounds_capture" in title, "the row must capture its painted width"
 PY51A'
-check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "drift_window_places_the_viewport_on_the_scrollbar_fraction" crates/app/src/ui/minimap.rs && gq -q "editor_scrollbar_thumb_fraction" crates/app/src/ui/window.rs && gq -q "minimap_is_drifting" crates/app/src/ui/window.rs && gq -q "page_editor_viewport" crates/app/src/ui/window.rs && python3 - <<"PY51B"
+check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "drift_window_places_the_viewport_on_the_scrollbar_fraction" crates/app/src/ui/minimap.rs && gq -q "minimap_marker_anchor_fraction" crates/app/src/ui/window.rs && gq -q "minimap_is_drifting" crates/app/src/ui/window.rs && gq -q "page_editor_viewport" crates/app/src/ui/window.rs && python3 - <<"PY51B"
 from pathlib import Path
 ui = Path("crates/app/src/ui/minimap.rs").read_text()
 # The marker keeps being painted from the viewport rows; the lock is a placement, not a second
@@ -5130,8 +5130,10 @@ assert "workspace.install_sidebar_scroll_handlers(cx);" in source, (
 )
 
 # The custom scrollbar drives the list through `scroll_to`, which the wheel handler cannot see, so the
-# drag has to end follow itself or the thumb is pulled back under the cursor.
-drag = body("begin_scrollbar_drag")
+# drag has to end follow itself or the thumb is pulled back under the cursor. Iteration 61 moved the arm
+# into `arm_scrollbar_drag`, which *every* press that owns the thumb goes through -- a thumb drag and a
+# press on the empty track alike -- so the rule is asserted there, where it now applies to both.
+drag = body("arm_scrollbar_drag")
 arm = drag[drag.index("ScrollbarKind::Tree =>"):]
 arm = arm[: arm.index("ScrollbarKind::Editor =>")]
 assert "self.disable_sidebar_follow_for_manual_scroll();" in arm, (
@@ -5467,6 +5469,186 @@ check "Iteration 60 decision record and report are bundled" bash -c '
   grep -q "ADR-0065" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0065-iteration-60-the-minimap-marker-extent-and-four-ui-corrections.md &&
   test -f docs/iteration_reports/inkvault-iteration-60-report.md
+'
+
+# Iteration 61: a scrollbar track press jumps the surface, the minimap takes the editor bottom padding
+# and centres on the thumb, and the scroll tween is shorter.
+check "Iteration 61 a scrollbar track press jumps the surface and centres the thumb on the pointer" bash -c 'python3 - <<"PY61A"
+import re
+from pathlib import Path
+
+s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def body(source, name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+def tight(chunk):
+    return re.sub(r"\s+", "", chunk)
+
+# A press on the empty track centres the thumb on the pointer and arms the drag with that same grab
+# offset, so the press can become a drag without a second jump.
+jump = tight(body(s, "jump_scrollbar_to_pointer"))
+assert "letgrab=thumb_height/2.0;" in jump, (
+    "a track press must centre the thumb on the pointer, not put its top under the pointer"
+)
+assert "letthumb_top=(pointer_y-origin_y-grab).clamp(0.0,travel);" in jump, jump
+assert "self.arm_scrollbar_drag(kind,grab,cx);" in jump, (
+    "the press must arm the drag so it can become a drag without a second jump"
+)
+assert "self.apply_scrollbar_progress(kind,thumb_top/travel,viewport_height,cx);" in jump, jump
+
+# The drag and the press share both halves, so they cannot disagree about a track fraction.
+begin = tight(body(s, "begin_scrollbar_drag"))
+assert "self.arm_scrollbar_drag(kind,pointer_y-origin_y-thumb_top,cx);" in begin, begin
+update = tight(body(s, "update_scrollbar_drag"))
+assert "self.apply_scrollbar_progress(drag.kind,target_progress,viewport_height,cx);" in update, update
+arm = tight(body(s, "arm_scrollbar_drag"))
+assert "self.scrollbar_drag=Some(ScrollbarDrag{kind,pointer_delta,});" in arm, arm
+assert "self.tree_list.scrollbar_drag_started();" in arm, arm
+assert "self.editor_list.scrollbar_drag_started();" in arm, (
+    "the editor drag must still yield read-aloud follow"
+)
+progress = tight(body(s, "apply_scrollbar_progress"))
+assert (
+    "self.editor_scrollbar_target_offset(target_progress,viewport_height,item_count,)"
+) in progress, progress
+assert "self.tree_list.scroll_to(ListOffset{item_ix,offset_in_item:px(0.0),});" in progress, progress
+assert "self.outline_list.scroll_to(ListOffset{item_ix,offset_in_item:px(0.0),});" in progress, (
+    progress
+)
+
+# Every scrollbar wraps its thumb in a track whose press jumps, and the thumb stays the track child so
+# its own press wins.
+shared = tight(body(s, "render_scrollbar"))
+for pair in (
+    "(\"tree-scrollbar-thumb\",\"tree-scrollbar-track\")",
+    "(\"editor-scrollbar-thumb\",\"editor-scrollbar-track\")",
+    "(\"git-history-scrollbar-thumb\",\"git-history-scrollbar-track\")",
+    "(\"right-pane-scrollbar-thumb\",\"right-pane-scrollbar-track\")",
+):
+    assert pair in shared, (pair, shared)
+assert "this.jump_scrollbar_to_pointer(kind,pointer_y,cx);" in shared, (
+    "the shared track must jump the surface the pointer is over"
+)
+assert "this.begin_scrollbar_drag(kind,pointer_y,cx);" in shared, (
+    "a press on the thumb itself still starts the drag"
+)
+assert ".child(thumb)" in shared, "the thumb must be the track child so its own press wins"
+
+# The editor scrollbar is a free function, so it needs its own extractor: the shared `body` above stops
+# at the first column-0 closing brace and then trims back to the last inner brace, which would cut the
+# `.child(thumb)` that follows the track closure. Slice to the function own end instead.
+editor_start = s.index("fn render_editor_surface_scrollbar(")
+editor = tight(s[editor_start : s.index("\n}\n", editor_start)])
+assert "id(\"editor-scrollbar-track\")" in editor, editor
+assert "id(\"editor-scrollbar-thumb\")" in editor, editor
+assert "jump_scrollbar_to_pointer(ScrollbarKind::Editor,pointer_y,cx);" in editor, (
+    "the editor scrollbar must carry the same track"
+)
+assert ".child(thumb)" in editor, editor
+PY61A'
+check "Iteration 61 the drifting minimap window carries the editor bottom padding" bash -c 'python3 - <<"PY61B"
+import re
+from pathlib import Path
+
+ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
+flat = re.sub(r"\s+", " ", ui)
+assert "fn minimap_bottom_padding_rows(scale_factor: f32) -> u32 {" in flat, (
+    "the padding must be a named conversion, not an inline literal"
+)
+assert "EDITOR_BOTTOM_PADDING * scale_factor.max(1.0) / MINIMAP_VISUAL_ROW_PITCH_PX as f32" in flat, (
+    "the editor own bottom padding is the quantity converted to rows"
+)
+
+tight = re.sub(r"\s+", "", ui)
+# The padding is only for a window that is actually clipped: a document that fits must not become
+# scrollable, which is what the follow function own early return protects.
+assert "letdrifting=snapshot.visual_row_count>visible_visual_rows.max(1);" in tight, (
+    "the padding is gated on the drifting regime"
+)
+assert (
+    "letwindow_total_rows=ifdrifting{snapshot.visual_row_count.max(1).saturating_add("
+    "minimap_bottom_padding_rows(scale_factor))}else{snapshot.visual_row_count.max(1)};"
+) in tight, "the padding is added to the drifting window total and to nothing else"
+assert "follow_window_start(window_total_rows," in tight, (
+    "the padded total is what the window placement is computed from"
+)
+assert "the_drifting_window_carries_the_editor_bottom_padding" in ui, (
+    "the conversion must carry its regression test"
+)
+PY61B'
+check "Iteration 61 the minimap marker is anchored on the scrollbar thumb centre" bash -c 'python3 - <<"PY61C"
+import re
+from pathlib import Path
+
+s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = s.index("fn minimap_marker_anchor_fraction(")
+rest = s[start + 1:]
+end = len(rest)
+for marker in ("\n    fn ", "\n    pub fn ", "\nfn ", "\n}"):
+    found = rest.find(marker)
+    if found != -1:
+        end = min(end, found)
+anchor = s[start:start + 1 + end]
+anchor = anchor[: anchor.rindex("}") + 1]
+tight = re.sub(r"\s+", "", anchor)
+
+assert "letthumb_centre=(thumb_top+thumb_height/2.0)/viewport_height;" in tight, (
+    "the anchor is the thumb centre, not its top edge"
+)
+assert "Some((thumb_centre-marker_fraction/2.0).clamp(0.0,1.0))" in tight, (
+    "half the marker own height is subtracted so the two centres coincide"
+)
+assert "letmarker_fraction=(marker_rows.max(1.0)/panel_rows).clamp(0.0,1.0);" in tight, anchor
+assert "MINIMAP_VISUAL_ROW_PITCH_PX" in anchor, (
+    "the panel row count must use the same pitch the painter does"
+)
+assert "crate::minimap::model::MINIMAP_VISUAL_ROW_PITCH_PX" in tight, anchor
+
+whole = re.sub(r"\s+", "", s)
+assert "editor_scrollbar_thumb_fraction" not in whole, (
+    "the thumb-top fraction must not survive as a second anchor"
+)
+assert "workspace.minimap_marker_anchor_fraction(marker_rows,window.scale_factor())" in whole, (
+    "the anchor needs the marker row extent and the device scale"
+)
+PY61C'
+check "Iteration 61 the scroll tween is seven frames and the cadence is unchanged" bash -c 'python3 - <<"PY61D"
+from pathlib import Path
+
+s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+# The count is the lever, not the cadence: 14 ms is about one 60 Hz frame already, so a shorter cadence
+# would only make steps land in the same painted frame.
+assert "const EDITOR_SCROLL_TWEEN_FRAMES: u8 = 7;" in s, (
+    "the editor scroll tween must be seven frames"
+)
+assert "const MINIMAP_SCROLL_FRAMES: u8 = 7;" in s, "the minimap tween must be seven frames too"
+assert "const EDITOR_SCROLL_TWEEN_FRAME: Duration = Duration::from_millis(14);" in s, (
+    "the cadence stays at about one 60 Hz frame"
+)
+assert "const MINIMAP_SCROLL_FRAME: Duration = Duration::from_millis(14);" in s
+# The curve is untouched, so a turn still decelerates and a page turn still travels one motion. Pinned
+# inside `editor_scroll_eased` itself: the same expression appears again in the jump-to-top decay, so a
+# bare file-wide presence check would be satisfied by the other occurrence.
+curve_start = s.index("fn editor_scroll_eased(")
+curve = s[curve_start : s.index("\n}\n", curve_start)]
+assert "1.0 - (1.0 - t).powi(3)" in curve, (
+    "the ease-out curve must not change; only the duration is shortened"
+)
+PY61D'
+check "Iteration 61 decision record and report are bundled" bash -c '
+  test -f docs/adr/0066-iteration-61-scrollbar-track-jump-minimap-centring-and-a-shorter-tween.md &&
+  grep -q "ADR-0066" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0066-iteration-61-scrollbar-track-jump-minimap-centring-and-a-shorter-tween.md &&
+  test -f docs/iteration_reports/inkvault-iteration-61-report.md
 '
 
 audit_end_ms=$(date +%s)
