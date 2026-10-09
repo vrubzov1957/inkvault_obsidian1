@@ -247,3 +247,103 @@ pointer_y, cx)`, now that the cursor it used to pin is gone). The bundling guard
   guards pin the structure; the rebuild confirms the behaviour.
 * **The `//` link at a wrap boundary is still open** from iteration 60, and **iteration 58's code-block
   chord** is still dead (ADR-0062).
+
+---
+
+## Second correction: the minimap drag travels, and the padding is a row count
+
+**Status:** SUCCESS. Committed on top of `3a09a13`. One new ADR:
+`docs/adr/0068-iteration-61-second-correction-the-drag-travels-and-the-padding-is-rows.md`, which
+**supersedes** one rule in ADR-0066 (the padding's conversion formula) and one in ADR-0067 (the drag's
+`scroll_editor_to_bottom` special case), quoting each.
+
+### What the field reported
+
+1. Dragging along the minimap made **both the editor and the marker jump several times a second** --
+   "something conflicts in the position calculation".
+2. Scrolling to the bottom with the minimap showed the position wrongly: no free space like the editor
+   has, and it **jumped** at the bottom -- sometimes no margin, more often "as if the whole text is
+   visible".
+
+### 1. The drag was a feedback loop; it now travels
+
+`update_minimap_drag` turned the pointer's **absolute** panel fraction into a document position through
+`minimap_target_source_line` -> `MinimapTextureCache::visual_row_for_pointer`, which reads
+`window_start_visual_row` -- the window the **painter** last placed. But the painter places that window
+from the position the drag itself produces. **The position chased its own tail**, and the editor and the
+marker jumped against each other on every frame the pointer moved. That is the reported conflict.
+
+The drag now advances the editor by the pointer's **travel**: `step_rows = d(panel fraction) x panel_rows`,
+applied as a delta to the scrollbar progress and executed through `apply_scrollbar_progress`. No loop -- a
+delta never reads the window -- and it makes a minimap drag and a scrollbar drag one behaviour on one
+geometry, sub-row offsets included. The bottom is reached for free, so the `scroll_editor_to_bottom`
+special case is gone. A note that **fits** the panel keeps the absolute mapping, because there is no window
+to chase there.
+
+The panel's row capacity now comes from the cache (`visible_row_capacity`), the same number the window is
+measured in, rather than a second estimate from the panel's pixel height.
+
+### 2. The padding was a pixel count; it is now a row count
+
+`minimap_bottom_padding_rows(scale) = round(EDITOR_BOTTOM_PADDING * scale / MINIMAP_VISUAL_ROW_PITCH_PX)`
+converted the padding into **minimap panel pixels**. But one panel pixel is one **document row** -- the
+atlas is 1:1 in rows, and the pitch is 2 device px = 1 logical px at 2x -- while one editor row is
+`editor_page_metric_row_height()`, about 29 px. The number was therefore about **29x too large**, which is
+why the free space never appeared where it was asked for.
+
+It is now `minimap_bottom_padding_units() = EDITOR_BOTTOM_PADDING / editor_page_metric_row_height()`: a
+count of **editor body rows**, the unit every other quantity in this geometry uses. It is computed on the
+app side and passed to the painter as `bottom_padding_rows` -- one number, one owner.
+
+### 3. The marker is bounded, not snapped
+
+`minimap_viewport_rows` replaced the observed top with `total - visible` whenever the document end had
+been observed (`frame.at_real_bottom`). That threw the padding away **and** flipped the marker by up to a
+whole screenful whenever the observation was withheld -- and `rows_are_current` is false on most frames of
+a wheel or a drag, so the flip happened several times a second. The observed top is now **bounded** by the
+deepest scroll that exists (`total - visible + padding`). A bound cannot flip. `frame.at_real_bottom` is no
+longer read there at all.
+
+The marker's space also gains the padding (`virtual_total = total_visual + padding_units`), so at the
+bottom its bottom reaches the padded end while the atlas -- still only `visual_row_count` rows tall --
+stops short of it. That is the free space the editor shows, painted in the panel.
+
+### Gates after the second correction
+
+| Gate | Command | Result |
+|---|---|---|
+| Source audit | `bash ./scripts/source-audit.sh` | `SUMMARY: PASS=816 FAIL=0`, no stderr noise |
+| Formatting | `cargo fmt --all --check` | exit 0 |
+| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| Tests | `cargo test --workspace --locked` | 21 suites, **627 tests, 0 failed** (the removed panel-pixel test) |
+| Dependency audit | `cargo deny` | **not-run** -- not installed |
+| Guard probe | `guard_probe.py ... cases.iteration-61.json` | first run `38/39` (one stale anchor), then **`39/39`** |
+
+**Lock caveat.** The three cargo gates ran against the *working tree's* `Cargo.lock`, which carries a
+`wasmtime 48.0.1 -> 48.0.5` bump from a parallel session in the same checkout. That bump is deliberately
+**not** part of this commit (the parallel session's own plan is a separate PR), so a reader building the
+committed tree re-resolves to `48.0.1` -- the pin iteration 60 was gated on, unchanged.
+
+Two existing guards were amended for the moved mechanism, each keeping its own invariant and each with a
+probe case: `Iteration 60 the minimap marker extent is the viewport row count...` (the marker's end clamp
+now lives in the padded space) and `Iteration 40 minimap track click and marker drag are independent from
+accelerated wheel scrolling` (the gesture carries `last_pointer_ratio` and the drag moves by `step_rows`
+rather than by `marker_height_fraction` / `grab_offset_fraction` / `target_marker_start`).
+
+### Known limitations after the second correction
+
+* **The visible free space in the panel is small.** The minimap is a 1:29 miniature vertically, so the
+  editor's 140 px of bottom padding is about five panel rows. It is present and proportional; making it
+  look like the editor's on-screen margin would mean showing *more* free space than the editor has. The
+  lever is `minimap_bottom_padding_units`.
+* **Still no end-to-end coverage** for the drag, the marker or the padding (no gpui test harness;
+  `TestAppContext` appears nowhere).
+* **The `//` link at a wrap boundary** (iteration 60) and **the code-block chord** (ADR-0062) remain open.
+
+### Note on the working tree
+
+`Cargo.toml` and `Cargo.lock` carry a `wasmtime 48.0.1 -> 48.0.5` bump that this iteration did **not**
+make: it arrived from a parallel session in the same checkout, along with a rewrite of this report that
+dropped the first correction section (restored here from the commit). Both are left as they are; the bump
+is not part of this iteration's commit.
+

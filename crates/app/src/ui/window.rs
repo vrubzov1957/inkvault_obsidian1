@@ -4822,8 +4822,11 @@ struct ScrollbarDrag {
 #[derive(Clone, Copy, Debug)]
 struct MinimapPointerGesture {
     press_y: f32,
-    marker_height_fraction: f32,
-    grab_offset_fraction: f32,
+    /// The panel fraction the pointer was at on the previous move. A drag advances the editor by the
+    /// pointer's *travel* rather than by an absolute fraction, because the absolute fraction would have
+    /// to be read through the window the painter last placed -- and the painter places that window from
+    /// the position this drag produces, so the two chase each other and both jump.
+    last_pointer_ratio: f32,
     dragging: bool,
 }
 
@@ -16115,19 +16118,31 @@ impl WorkspaceWindow {
             stable_top_units,
             self.editor_scrollbar_observed_units(map.blocks.len()),
         );
-        let top_source_units = if frame.at_real_bottom {
-            (frame.total_units - frame.visible_units).max(0.0)
-        } else {
-            frame.top_units
-        };
+        // The editor's last block carries `EDITOR_BOTTOM_PADDING`, so the deepest scroll it has is
+        // `total - visible + padding`, not `total - visible`.
+        let padding_units = self.minimap_bottom_padding_units();
+        // The marker is drawn from the observed top, *bounded* by that deepest scroll. The old code
+        // snapped the top to `total - visible` whenever the document end had been observed on screen.
+        // That both threw the bottom padding away and flipped the marker by up to a whole screenful
+        // whenever the observation was withheld for a frame -- `rows_are_current` is false on most
+        // frames of a wheel or a drag -- which is the several-times-a-second jump the field reported.
+        // A bound cannot flip: it only ever pulls a saturated top back to the deepest position that
+        // actually exists.
+        let max_top_units = (total_source_units - stable_visible_units + padding_units).max(0.0);
+        let top_source_units = frame.top_units.clamp(0.0, max_top_units);
         let visible_source_units = frame.visible_units;
         let total_visual = snapshot.visual_row_count.max(1) as f32;
+        // The marker's extent and position live in a space that includes the editor's free space past
+        // the last line: the panel is a 1:1 miniature in rows, so the padding is the same number of
+        // rows here as it is in the editor, and the marker's bottom can reach the padded end instead of
+        // stopping at the last row of text.
+        let virtual_total = total_visual + padding_units;
         let start = crate::ui::minimap::visual_row_for_source_units(
             snapshot,
             total_source_units,
             top_source_units,
         )
-        .clamp(0.0, total_visual);
+        .clamp(0.0, virtual_total);
         // The marker's *extent* is a count of the visual rows the reader can see, and that is a
         // property of the viewport alone: one row of body text is `editor_page_metric_row_height()`
         // px (the same settings-derived pitch `editor_scrollbar_units` uses), so the viewport covers
@@ -16150,8 +16165,21 @@ impl WorkspaceWindow {
             ),
             visible_visual_rows,
         );
-        let end = (start + span).clamp(start, total_visual);
-        (start, end.max((start + 1.0).min(total_visual)))
+        let end = (start + span).clamp(start, virtual_total);
+        (start, end.max((start + 1.0).min(virtual_total)))
+    }
+
+    /// The editor's own bottom padding, in editor body rows.
+    ///
+    /// The last block carries `EDITOR_BOTTOM_PADDING` logical px and one body row is
+    /// `editor_page_metric_row_height()` px, so this is how many rows of free space the editor can
+    /// scroll into past the last line. It is deliberately in **rows**, the unit every other quantity
+    /// here uses: iteration 61 first converted it into minimap *panel pixels*
+    /// (`* scale / pitch`), which made it about twenty-nine times too large -- one panel pixel is one
+    /// document row, while an editor row is `editor_page_metric_row_height()` of them -- so the number
+    /// meant nothing and the free space never appeared.
+    fn minimap_bottom_padding_units(&self) -> f32 {
+        EDITOR_BOTTOM_PADDING / self.editor_page_metric_row_height().max(1.0)
     }
 
     /// The panel fraction the minimap's viewport marker should be painted at.
@@ -17136,13 +17164,9 @@ impl WorkspaceWindow {
             }
             return;
         }
-        let marker_height_fraction = (marker_end - marker_start).clamp(0.0, 1.0);
-        let grab_offset_fraction =
-            (local_ratio - marker_start).clamp(0.0, marker_height_fraction.max(0.0));
         self.minimap_pointer_gesture = Some(MinimapPointerGesture {
             press_y: pointer_y,
-            marker_height_fraction,
-            grab_offset_fraction,
+            last_pointer_ratio: local_ratio,
             dragging: false,
         });
         cx.notify();
@@ -17170,25 +17194,44 @@ impl WorkspaceWindow {
         let Some(pointer_ratio) = self.minimap_pointer_ratio(pointer_y) else {
             return;
         };
-        // Dragging follows the minimap's own visual/source projection directly. The accelerated
-        // wheel path is deliberately not involved: the grab point remains under the pointer while
-        // the marker top is clamped to the overview track.
-        let max_marker_start = (1.0 - gesture.marker_height_fraction).max(0.0);
-        let target_marker_start =
-            (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, max_marker_start);
-        // The bottom of the marker's travel is the end of the document, and the end of the document is
-        // *past* the last block: the editor's last block carries its own bottom padding, so naming the
-        // last source line stops the drag short of it and the minimap's bottom could never reach the
-        // editor's bottom. The list's documented past-the-end request is the one move that lands there,
-        // and it is the same move the jump-to-bottom control makes. Direct, not animated: the pointer
-        // is what is moving, so the smoothing is the hand's.
-        if max_marker_start > 0.0 && target_marker_start >= max_marker_start - f32::EPSILON {
-            self.scroll_editor_to_bottom(cx);
+        // A drifting panel shows a sliding *window* of the note, so an absolute panel fraction can only
+        // be turned into a document position by reading the window the painter last placed -- and the
+        // painter places that window from the position this drag produces. That is a feedback loop: the
+        // position chases its own tail, and the editor and the marker jump against each other several
+        // times a second. The drag therefore moves the editor by the pointer's **travel**, one panel row
+        // of pointer to one row of note, which is also what the hand expects. The move goes through the
+        // scrollbar's own progress path, so a drag on the minimap and a drag on the bar land on the same
+        // geometry -- sub-row offsets included -- and the bottom of the note is reachable.
+        let Some((_origin_y, viewport_height, _visible_fraction, progress)) =
+            self.scrollbar_metrics(ScrollbarKind::Editor)
+        else {
+            // The note fits the panel: there is no window to chase, so the panel shows the whole note
+            // and the reader is pointing at a place. That mapping is stable, and it is the one the
+            // click animation uses too.
+            if let Some(source_line) = self.minimap_target_source_line(pointer_ratio) {
+                self.scroll_editor_to_source_line(source_line, cx);
+            }
+            return;
+        };
+        let panel_rows = self
+            .minimap_texture_cache
+            .borrow()
+            .visible_row_capacity()
+            .max(1) as f32;
+        let step_rows = (pointer_ratio - gesture.last_pointer_ratio) * panel_rows;
+        gesture.last_pointer_ratio = pointer_ratio;
+        self.minimap_pointer_gesture = Some(gesture);
+        if step_rows.abs() <= f32::EPSILON {
             return;
         }
-        if let Some(source_line) = self.minimap_target_source_line(target_marker_start) {
-            self.scroll_editor_to_source_line(source_line, cx);
-        }
+        let travel_rows = (self
+            .minimap_snapshot
+            .as_ref()
+            .map_or(1.0, |snapshot| snapshot.visual_row_count.max(1) as f32)
+            - (viewport_height / self.editor_page_metric_row_height()).max(1.0))
+        .max(1.0);
+        let target = (progress + step_rows / travel_rows).clamp(0.0, 1.0);
+        self.apply_scrollbar_progress(ScrollbarKind::Editor, target, viewport_height, cx);
     }
 
     fn finish_minimap_gesture(&mut self, pointer_y: Option<f32>, cx: &mut Context<Self>) {
@@ -34243,6 +34286,13 @@ impl Render for EditorSurface {
         } else {
             None
         };
+        // The editor's free space past the last line, in document rows -- the unit the minimap's rows
+        // are. The painter needs it to size the drifting window and to paint the same free space.
+        let minimap_bottom_padding_rows = if minimap_visible {
+            workspace.minimap_bottom_padding_units().round().max(0.0) as u32
+        } else {
+            0
+        };
         let map_for_list = map.clone();
         let source_for_list = source.clone();
         let block_count = map.blocks.len();
@@ -34735,6 +34785,7 @@ impl Render for EditorSurface {
                         minimap_marker_fraction,
                         theme_generation,
                         minimap_texture_cache.clone(),
+                        minimap_bottom_padding_rows,
                     ))
                 })
                 .child(bounds_capture)

@@ -2052,7 +2052,7 @@ check "Iteration 39 architecture decision and report are bundled" bash -c 'test 
 # system-language spelling, selection replacement, index-health repair/telemetry and sidebar state.
 check "Iteration 40 edit reveal follows viewport edges without recentering or restoring the virtual title" bash -c 'gq -q "queue_active_caret_reveal_after_layout()" crates/app/src/ui/window.rs && gq -q "edit_reveal_never_recenters_a_caret_that_is_already_visible" crates/app/src/ui/window.rs && ! gq -q "pending_caret_reveal_center_when_low" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window.rs && ! gq -q "caret_visibility_scroll_delta_with_policy" crates/app/src/ui/window.rs && gq -q "preserve_scroll" crates/app/src/ui/window.rs && gq -q "smallest coherent invalidation" crates/app/src/ui/window.rs'
 check "Iteration 40 native text input and paste replace the active editor selection" bash -c 'gq -q "fn editor_platform_replacement_range" crates/app/src/ui/window.rs && gq -q "platform_text_input_prefers_nonempty_editor_selection_over_collapsed_native_range" crates/app/src/ui/window.rs && gq -A45 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "document.editor.insert" && gq -A45 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "platform_edit_applied"'
-check "Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling" bash -c 'gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window.rs | grep -q "animate_editor_to_minimap_ratio(local_ratio" && gq -q "marker_height_fraction" crates/app/src/ui/window.rs && gq -q "grab_offset_fraction" crates/app/src/ui/window.rs && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "target_marker_start" && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "minimap_target_source_line" && gq -A30 "fn scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs | grep -q "gesture.dragging"'
+check "Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling" bash -c 'gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window.rs | grep -q "animate_editor_to_minimap_ratio(local_ratio" && gq -q "last_pointer_ratio" crates/app/src/ui/window.rs && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "step_rows" && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "minimap_target_source_line" && gq -A30 "fn scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs | grep -q "gesture.dragging"'
 check "Iteration 40 spelling discovers and intersects user/system dictionaries on macOS and Windows" bash -c 'gq -q "userPreferredLanguages" crates/app/src/platform/macos.rs && gq -q "availableLanguages" crates/app/src/platform/macos.rs && gq -q "Get-WinUserLanguageList" crates/app/src/platform/windows.rs && gq -q "get_SupportedLanguages" crates/app/src/platform/windows.rs && gq -q "Cyrillic" crates/app/src/platform/macos.rs crates/app/src/platform/windows.rs && gq -q "common = common.filter" crates/app/src/platform/macos.rs && gq -q "common.IntersectWith(misses)" crates/app/src/platform/windows.rs'
 check "Iteration 40 search health audit compares files, FTS and source metadata before targeted repair" bash -c 'gq -q "pub struct IndexExpectedDocument" crates/search-index/src/model.rs && gq -q "AuditDocuments" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "document_audit_rows" crates/search-index/src/lib.rs && gq -q "fts_document_paths" crates/search-index/src/lib.rs && gq -q "outdated_paths" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "health-audit expected=" crates/app/src/ui/window.rs && gq -q "health-repair repaired=" crates/app/src/ui/window.rs'
 check "Iteration 40 search diagnostics are guaranteed visible when render diagnostics are enabled" bash -c 'gq -q "console_diagnostics = enabled || env_enabled(\"INKVAULT_RENDER_TELEMETRY\")" crates/app/src/diagnostics.rs && test "$(grep -c "\[search-telemetry\]" crates/app/src/ui/window.rs)" -ge 6'
@@ -5305,7 +5305,7 @@ assert "let visible_visual_rows = (viewport_height / self.editor_page_metric_row
 assert "let span = crate::ui::minimap::viewport_marker_visual_span(" in flat, (
     "the extent must be composed through viewport_marker_visual_span"
 )
-assert "let end = (start + span).clamp(start, total_visual);" in flat, flat
+assert "let end = (start + span).clamp(start, virtual_total);" in flat, flat
 assert ".bounds_for_item(" not in view, (
     "measured row bounds must never drive the marker extent"
 )
@@ -5519,6 +5519,34 @@ for name in ("update_scrollbar_drag", "update_minimap_drag"):
     assert "request_animated_editor_scroll" not in drag, name
     assert "animate_editor_to_minimap_ratio" not in drag, name
 
+# The minimap drag moves the editor by the pointer TRAVEL, not by an absolute panel fraction: the
+# absolute fraction has to be read through the window the painter last placed, and the painter places
+# that window from the position this drag produces -- a feedback loop that makes both jump.
+minimap_drag = tight(body(s, "update_minimap_drag"))
+assert "letstep_rows=(pointer_ratio-gesture.last_pointer_ratio)*panel_rows;" in minimap_drag, (
+    "the minimap drag must advance by the pointer travel"
+)
+assert "gesture.last_pointer_ratio=pointer_ratio;" in minimap_drag, minimap_drag
+assert "letpanel_rows=self.minimap_texture_cache.borrow().visible_row_capacity().max(1)asf32;" in minimap_drag, (
+    "the travel is measured in the panel row capacity, the window own unit"
+)
+assert "let target = (progress + step_rows / travel_rows).clamp(0.0, 1.0);" in re.sub(
+    r"\s+", " ", body(s, "update_minimap_drag")
+), "the drag must move the scrollbar progress, so it lands on the same geometry as the bar"
+assert "self.apply_scrollbar_progress(ScrollbarKind::Editor,target,viewport_height,cx);" in minimap_drag, (
+    "the drag must go through the shared progress path"
+)
+assert "target_marker_start" not in minimap_drag, (
+    "the absolute panel fraction mapping is the feedback loop and must be gone"
+)
+assert "scroll_editor_to_bottom" not in minimap_drag, (
+    "the bottom is reached by the progress path, not by a special case"
+)
+# A note that fits has no window to chase, so the absolute mapping is stable there and stays.
+assert "minimap_target_source_line" in minimap_drag, (
+    "a fitting note keeps the exact-jump mapping, which has no window to chase"
+)
+
 # The scrollbar shows no cursor of its own: the up/down arrow it used to set on hover is gone from the
 # bar and from the root drag state.
 assert "CursorStyle::ResizeUpDown" not in s, (
@@ -5546,19 +5574,12 @@ assert "self.outline_list.scroll_to(ListOffset{item_ix,offset_in_item:px(0.0),})
 )
 
 # The bottom of the track is the end of the *document*, which is past the last block because of the
-# editor bottom padding. The documented past-the-end request of the list is the only move that lands there.
+# editor bottom padding. The documented past-the-end request is the only move that lands there.
 target_offset = tight(body(s, "editor_scrollbar_target_offset"))
 assert "iftarget_progress>=0.999{" in target_offset, target_offset
 assert "item_ix:item_count," in target_offset, (
     "the bottom of the track must reach the real bottom of the note, not the top of the last block"
 )
-
-# The minimap marker drag reaches the same bottom.
-minimap_drag = tight(body(s, "update_minimap_drag"))
-assert "target_marker_start>=max_marker_start-f32::EPSILON" in minimap_drag, (
-    "the bottom of the marker travel is the end of the document"
-)
-assert "self.scroll_editor_to_bottom(cx);" in minimap_drag, minimap_drag
 
 # Every scrollbar wraps its thumb in a track whose press pages, and the thumb stays the track child so
 # its own press wins.
@@ -5597,30 +5618,50 @@ check "Iteration 61 the drifting minimap window carries the editor bottom paddin
 import re
 from pathlib import Path
 
-ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
-flat = re.sub(r"\s+", " ", ui)
-assert "fn minimap_bottom_padding_rows(scale_factor: f32) -> u32 {" in flat, (
-    "the padding must be a named conversion, not an inline literal"
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+tight_window = re.sub(r"\s+", "", window)
+
+# The padding is the editor own free space, in ROWS -- the unit every other minimap quantity uses. The
+# first version converted it into panel *pixels*, which is about twenty-nine times too large, because
+# one panel pixel is one document row while one editor row is `editor_page_metric_row_height()` of them.
+assert "fnminimap_bottom_padding_units(&self)->f32{" in tight_window, (
+    "the padding must be one named conversion on the app side"
 )
-assert "EDITOR_BOTTOM_PADDING * scale_factor.max(1.0) / MINIMAP_VISUAL_ROW_PITCH_PX as f32" in flat, (
-    "the editor own bottom padding is the quantity converted to rows"
+assert "EDITOR_BOTTOM_PADDING/self.editor_page_metric_row_height().max(1.0)" in tight_window, (
+    "one body row of the editor is the unit, so the padding is a row count and not panel pixels"
 )
 
-tight = re.sub(r"\s+", "", ui)
-# The padding is only for a window that is actually clipped: a document that fits must not become
-# scrollable, which is what the follow function own early return protects.
-assert "letdrifting=snapshot.visual_row_count>visible_visual_rows.max(1);" in tight, (
+# The marker lives in a space that includes that free space, and its top is *bounded* by the deepest
+# scroll the editor has -- never snapped, which is what flipped it several times a second.
+view_start = window.index("fn minimap_viewport_rows(")
+view = re.sub(r"\s+", "", window[view_start : window.index("\n    fn ", view_start)])
+assert "letmax_top_units=(total_source_units-stable_visible_units+padding_units).max(0.0);" in view, (
+    "the deepest scroll is total - visible + padding"
+)
+assert "letvirtual_total=total_visual+padding_units;" in view, (
+    "the marker space must include the free space past the last line"
+)
+assert "frame.top_units.clamp(0.0,max_top_units)" in view, view
+assert "frame.at_real_bottom" not in view, (
+    "the snap that flipped the marker is gone; a bound replaces it"
+)
+
+# The painter takes the same number, sizes the drifting window with it, and shares the panel row
+# capacity with the drag.
+ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
+tight_ui = re.sub(r"\s+", "", ui)
+assert "bottom_padding_rows:u32," in tight_ui, "the painter must take the padding as document rows"
+assert "letdrifting=snapshot.visual_row_count>visible_visual_rows.max(1);" in tight_ui, (
     "the padding is gated on the drifting regime"
 )
-assert (
-    "letwindow_total_rows=ifdrifting{snapshot.visual_row_count.max(1).saturating_add("
-    "minimap_bottom_padding_rows(scale_factor))}else{snapshot.visual_row_count.max(1)};"
-) in tight, "the padding is added to the drifting window total and to nothing else"
-assert "follow_window_start(window_total_rows," in tight, (
-    "the padded total is what the window placement is computed from"
+assert ".max(1).saturating_add(bottom_padding_rows)" in tight_ui, (
+    "the drifting window total must carry the padding"
 )
-assert "the_drifting_window_carries_the_editor_bottom_padding" in ui, (
-    "the conversion must carry its regression test"
+assert "fnminimap_bottom_padding_rows" not in tight_ui, (
+    "the old panel-pixel conversion must be gone, not merely unused"
+)
+assert "pub fn visible_row_capacity(&self) -> u32 {" in ui, (
+    "the panel row capacity needs one owner, shared with the drag"
 )
 PY61B'
 check "Iteration 61 the minimap marker is anchored on the scrollbar thumb centre" bash -c 'python3 - <<"PY61C"
@@ -5690,6 +5731,9 @@ check "Iteration 61 decision record and report are bundled" bash -c '
   test -f docs/adr/0067-iteration-61-correction-the-track-pages-and-a-drag-is-never-smoothed.md &&
   grep -q "ADR-0067" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0067-iteration-61-correction-the-track-pages-and-a-drag-is-never-smoothed.md &&
+  test -f docs/adr/0068-iteration-61-second-correction-the-drag-travels-and-the-padding-is-rows.md &&
+  grep -q "ADR-0068" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0068-iteration-61-second-correction-the-drag-travels-and-the-padding-is-rows.md &&
   test -f docs/iteration_reports/inkvault-iteration-61-report.md
 '
 

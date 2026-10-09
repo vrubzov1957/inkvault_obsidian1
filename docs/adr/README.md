@@ -71,3 +71,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0065: Iteration 60 — the minimap marker's extent is the viewport's own row count, and four UI corrections](0065-iteration-60-the-minimap-marker-extent-and-four-ui-corrections.md)
 - [ADR-0066: Iteration 61 — a scrollbar track press jumps the surface, the minimap takes the editor's bottom padding and centres on the thumb, and the scroll tween is shorter](0066-iteration-61-scrollbar-track-jump-minimap-centring-and-a-shorter-tween.md)
 - [ADR-0067: Iteration 61 correction — the scrollbar track pages, a drag is never smoothed, and the tween keeps its length](0067-iteration-61-correction-the-track-pages-and-a-drag-is-never-smoothed.md)
+- [ADR-0068: Iteration 61 second correction — the minimap drag travels, the padding is a row count, and the marker is bounded instead of snapped](0068-iteration-61-second-correction-the-drag-travels-and-the-padding-is-rows.md)

@@ -214,3 +214,60 @@ satisfied by the *other* thumb's `begin_scrollbar_drag`) → **`31/31`** · `car
 * **A `-A N` window over a pattern that matches twice is a vacuous assertion.** `grep -A20 "let thumb =
   div()"` prints *both* thumbs, so mutating one left the other satisfying the check. Pin the exact call
   text that only the intended site has.
+
+---
+
+# Second correction (same iteration, after the field read the second pass)
+
+**Status:** SUCCESS. ADR-0068 supersedes one rule in ADR-0066 (the padding's conversion) and one in
+ADR-0067 (the drag's `scroll_editor_to_bottom`). Report: the "Second correction" section at the end of
+`docs/iteration_reports/inkvault-iteration-61-report.md`.
+
+## The two reports and what changed
+
+1. **Dragging the minimap made the editor and the marker jump several times a second.** The drag mapped the
+   pointer's *absolute* panel fraction through `minimap_target_source_line` ->
+   `MinimapTextureCache::visual_row_for_pointer`, which reads `window_start_visual_row` -- the window the
+   painter last placed -- and the painter places that window from the position the drag produces. A feedback
+   loop. The drag now advances the editor by the pointer's **travel**
+   (`step_rows = d(panel fraction) * panel_rows`), applied as a delta to the scrollbar progress through
+   `apply_scrollbar_progress`: no loop, and the minimap drag and the scrollbar drag are one geometry. A note
+   that fits keeps the absolute mapping (no window to chase). The `scroll_editor_to_bottom` special case is
+   gone; the progress path reaches the bottom itself.
+2. **The bottom showed no free space and jumped.** Two bugs, both mine from the first correction:
+   * the padding was converted into minimap **panel pixels** (`* scale / pitch`), which is ~29x too large
+     because one panel pixel is one *document row* while one editor row is `editor_page_metric_row_height()`
+     -- so the free space never appeared. It is now `EDITOR_BOTTOM_PADDING / editor_page_metric_row_height()`,
+     a count of editor body rows, computed on the app side and passed to the painter.
+   * `minimap_viewport_rows` **snapped** the observed top to `total - visible` whenever the document end had
+     been observed, which threw the padding away and flipped the marker by up to a screenful whenever the
+     observation was withheld (`rows_are_current` is false on most frames of a wheel or a drag) -- the
+     several-times-a-second jump. It is now a **bound** (`clamp(0, total - visible + padding)`), and the
+     marker's space is `virtual_total = total_visual + padding_units` so its bottom can reach the padded end.
+
+## Gates (second correction)
+
+audit `SUMMARY: PASS=816 FAIL=0` · `cargo fmt --all --check` exit 0 · clippy exit 0 ·
+`cargo test --workspace --locked` 0 failed · probe **first run `38/39`** (one stale anchor for the removed
+`target_marker_start` branch) -> **`39/39`** · `cargo deny` not-run.
+
+Two existing guards amended, each with a probe case: `Iteration 60 the minimap marker extent...` (the end
+clamp now lives in the padded space) and `Iteration 40 minimap track click and marker drag are independent
+from accelerated wheel scrolling` (`last_pointer_ratio` / `step_rows` replace
+`marker_height_fraction` / `grab_offset_fraction` / `target_marker_start`).
+
+## Two durable lessons
+
+* **A drag must not read a value that the drag itself produces.** The window start is a function of the
+  scroll position, so mapping the pointer through it is a closed loop; a *delta* is open by construction.
+* **Panel pixels and document rows are different units, and the minimap's rows are document rows.** Anything
+  measured in "rows" for the minimap must be divided by the editor's row pitch, never multiplied by the
+  device scale.
+
+## Concurrent work in the same checkout
+
+`Cargo.toml` / `Cargo.lock` carry a `wasmtime 48.0.1 -> 48.0.5` bump from a parallel session, and that
+session also rewrote `docs/iteration_reports/inkvault-iteration-61-report.md` at 20:32 local, dropping the
+first correction section. The report was restored from the commit and the second correction appended. The
+bump is left uncommitted and is not part of this iteration.
+
