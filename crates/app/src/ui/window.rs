@@ -20082,54 +20082,38 @@ impl WorkspaceWindow {
         self.arm_scrollbar_drag(kind, pointer_y - origin_y - thumb_top, cx);
     }
 
-    /// A press on the empty scrollbar track **pages** the surface it belongs to.
+    /// A press on the empty scrollbar track jumps to the clicked position, animated through the
+    /// scrollbar progress -- identical to a click on the minimap (ADR-0071 fifth-correction note).
     ///
-    /// This replaced iteration 61's jump-the-thumb-to-the-pointer. A jump throws the reader's place
-    /// away on a gesture they only meant as "further down", and a track press lands *near* the thumb
-    /// rather than on a position anyone aimed at, so the thumb's own drag is the only way to name a
-    /// position. A page keeps the reading position as the unit of travel. The editor's page is the very
-    /// turn the page pair runs -- animation, page history and landing included -- so a track press and a
-    /// page key travel identically; the three list scrollbars have no turn of their own and page by one
-    /// viewport of track.
-    ///
-    /// The pointer's side of the thumb decides the direction, exactly as the two page keys do.
-    fn page_scrollbar_from_pointer(
+    /// A press names a position directly: the clicked point becomes the centre of the viewport. The
+    /// editor scrollbar reuses the minimap's own `minimap_click_progress` so a press at the same height
+    /// lands on the same row; the other scrollbars centre the clicked fraction directly. The editor's
+    /// own scroll tween carries the move, so a track press and a minimap click travel identically -- the
+    /// same easing, the same settle. The thumb's own drag is still the only way to scrub continuously.
+    fn jump_scrollbar_from_pointer(
         &mut self,
         kind: ScrollbarKind,
         pointer_y: f32,
         cx: &mut Context<Self>,
     ) {
-        let Some((origin_y, viewport_height, visible_fraction, progress)) =
+        let Some((origin_y, viewport_height, visible_fraction, _progress)) =
             self.scrollbar_metrics(kind)
         else {
             return;
         };
-        let Some((thumb_top, thumb_height)) = vertical_scrollbar_geometry(
-            viewport_height,
-            visible_fraction,
-            progress,
-            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
-        ) else {
-            return;
-        };
-        let direction = if pointer_y - origin_y < thumb_top + thumb_height / 2.0 {
-            -1.0
+        // The clicked track fraction names a document position directly. The scrollbar track and the
+        // minimap panel both span the full height and represent the whole scroll range, so the same
+        // screen height yields the same fraction on either.
+        let click_fraction = ((pointer_y - origin_y) / viewport_height).clamp(0.0, 1.0);
+        // Centre the clicked point in the viewport, the way a minimap click does. The editor scrollbar
+        // delegates to the minimap's click math so the two are byte-for-byte identical; the drift is
+        // already inside `minimap_click_progress`, so nothing can land a row off.
+        let target = if kind == ScrollbarKind::Editor {
+            self.minimap_click_progress(click_fraction)
+                .unwrap_or_else(|| (click_fraction - visible_fraction / 2.0).clamp(0.0, 1.0))
         } else {
-            1.0
+            (click_fraction - visible_fraction / 2.0).clamp(0.0, 1.0)
         };
-        if kind == ScrollbarKind::Editor {
-            self.page_editor_viewport(direction, cx);
-            return;
-        }
-        if kind == ScrollbarKind::Tree {
-            // The tree's scroll is owned by follow while it is on, and a track press is the reader's
-            // hand, so it ends follow the same way a wheel does.
-            self.disable_sidebar_follow_for_manual_scroll();
-        }
-        // A page is one viewport of *track*: `visible / (total - visible)` is exactly the progress a
-        // viewport of travel spans, so this needs no per-kind unit table.
-        let step = visible_fraction / (1.0 - visible_fraction).max(f32::EPSILON);
-        let target = (progress + direction * step).clamp(0.0, 1.0);
         self.apply_scrollbar_progress(kind, target, viewport_height, cx);
     }
 
@@ -20333,11 +20317,12 @@ impl WorkspaceWindow {
                 });
             });
         // The track is the whole scrollbar column, painted behind the thumb, and it exists so the empty
-        // space above and below the thumb is a target rather than a hole: a press there **pages** the
-        // surface, the way a scrollbar track does elsewhere. The thumb is its child, so gpui's
-        // deepest-first dispatch runs the thumb's own handler first and the `stop_propagation` above
-        // keeps a thumb press from also paging. No cursor is set anywhere on the bar: the up/down arrow
-        // it used to show is not an affordance the reader asked for, and the bar is not a splitter.
+        // space above and below the thumb is a target rather than a hole: a press there **jumps to the
+        // clicked position** (animated through the scrollbar progress), identical to a minimap click.
+        // The thumb is its child, so gpui's deepest-first dispatch runs the thumb's own handler first and
+        // the `stop_propagation` above keeps a thumb press from also jumping. No cursor is set anywhere on
+        // the bar: the up/down arrow it used to show is not an affordance the reader asked for, and the bar
+        // is not a splitter.
         div()
             .id(track_id)
             .absolute()
@@ -20349,7 +20334,7 @@ impl WorkspaceWindow {
                 app.stop_propagation();
                 let pointer_y = f32::from(event.position.y);
                 let _ = track_weak.update(app, |this, cx| {
-                    this.page_scrollbar_from_pointer(kind, pointer_y, cx);
+                    this.jump_scrollbar_from_pointer(kind, pointer_y, cx);
                 });
             })
             .child(thumb)
@@ -34107,9 +34092,9 @@ fn render_editor_surface_scrollbar(
                 workspace.begin_scrollbar_drag(ScrollbarKind::Editor, pointer_y, cx);
             });
         });
-    // The empty track is a target too: a press above or below the thumb pages the editor, with the
-    // same animated turn the page pair uses. The thumb is the track's child, so its own press wins
-    // (see `render_scrollbar`).
+    // The empty track is a target too: a press above or below the thumb jumps to the clicked position,
+    // animated through the scrollbar progress and identical to a minimap click (ADR-0071 fifth-correction
+    // note). The thumb is the track's child, so its own press wins (see `render_scrollbar`).
     div()
         .id("editor-scrollbar-track")
         .absolute()
@@ -34121,7 +34106,7 @@ fn render_editor_surface_scrollbar(
             app.stop_propagation();
             let pointer_y = f32::from(event.position.y);
             let _ = track_weak.update(app, |workspace, cx| {
-                workspace.page_scrollbar_from_pointer(ScrollbarKind::Editor, pointer_y, cx);
+                workspace.jump_scrollbar_from_pointer(ScrollbarKind::Editor, pointer_y, cx);
             });
         })
         .child(thumb)

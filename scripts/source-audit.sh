@@ -5487,7 +5487,7 @@ check "Iteration 60 decision record and report are bundled" bash -c '
 
 # Iteration 61: a scrollbar track press jumps the surface, the minimap takes the editor bottom padding
 # and centres on the thumb, and the scroll tween is shorter.
-check "Iteration 61 a scrollbar track press pages the surface and a drag is never smoothed" bash -c 'python3 - <<"PY61A"
+check "Iteration 61 a scrollbar track press jumps to the clicked position and a drag is never smoothed" bash -c 'python3 - <<"PY61A"
 import re
 from pathlib import Path
 
@@ -5507,22 +5507,25 @@ def body(source, name):
 def tight(chunk):
     return re.sub(r"\s+", "", chunk)
 
-# A press on the empty track PAGES the surface. The direction comes from the pointer side of the
-# thumb; the editor routes to the very animated turn the page pair runs, and the three list scrollbars
-# page by one viewport of track. The jump-to-the-pointer gesture iteration 61 added is gone.
-page = tight(body(s, "page_scrollbar_from_pointer"))
-assert "letdirection=ifpointer_y-origin_y<thumb_top+thumb_height/2.0{-1.0}else{1.0};" in page, (
-    "the pointer side of the thumb decides the page direction"
+# A press on the empty track JUMPS to the clicked position, animated through the scrollbar progress --
+# identical to a click on the minimap (ADR-0071 fifth-correction note). The editor scrollbar delegates
+# to the minimap own click math so a press at the same height lands on the same row; the other
+# scrollbars centre the clicked fraction directly. The old "page the surface" gesture is gone.
+jump = tight(body(s, "jump_scrollbar_from_pointer"))
+assert "letclick_fraction=((pointer_y-origin_y)/viewport_height).clamp(0.0,1.0);" in jump, (
+    "the clicked track height names a document fraction exactly as the minimap panel does"
 )
-assert "ifkind==ScrollbarKind::Editor{self.page_editor_viewport(direction,cx);return;}" in page, (
-    "the editor track press must be the animated page turn the page pair runs"
+assert "ifkind==ScrollbarKind::Editor{self.minimap_click_progress(click_fraction)" in jump, (
+    "the editor track press reuses the minimap click math so both land on the same row"
 )
-assert "letstep=visible_fraction/(1.0-visible_fraction).max(f32::EPSILON);" in page, (
-    "a page is one viewport of track, so no per-kind unit table is needed"
+assert "self.apply_scrollbar_progress(kind,target,viewport_height,cx);" in jump, (
+    "the animated scrollbar progress carries the move, the same easing a minimap click uses"
 )
-assert "self.apply_scrollbar_progress(kind,target,viewport_height,cx);" in page, page
-assert "jump_scrollbar_to_pointer" not in tight(s), (
-    "the jump-the-thumb-to-the-pointer gesture must be gone, not merely unused"
+assert "page_editor_viewport" not in jump, (
+    "the editor track press no longer pages -- it jumps to the clicked row"
+)
+assert "page_scrollbar_from_pointer" not in tight(s), (
+    "the page-the-surface gesture must be gone, not merely renamed"
 )
 
 # A scroll the reader own hand drives is a direct move, never a tween: the hand is the smoothing, and
@@ -5591,8 +5594,8 @@ for pair in (
     "(\"right-pane-scrollbar-thumb\",\"right-pane-scrollbar-track\")",
 ):
     assert pair in shared, (pair, shared)
-assert "this.page_scrollbar_from_pointer(kind,pointer_y,cx);" in shared, (
-    "the shared track must page the surface the pointer is over"
+assert "this.jump_scrollbar_from_pointer(kind,pointer_y,cx);" in shared, (
+    "the shared track must jump to the clicked position, identical to a minimap click"
 )
 assert "this.begin_scrollbar_drag(kind,pointer_y,cx);" in shared, (
     "a press on the thumb itself still starts the drag"
@@ -5606,8 +5609,8 @@ editor_start = s.index("fn render_editor_surface_scrollbar(")
 editor = tight(s[editor_start : s.index("\n}\n", editor_start)])
 assert "id(\"editor-scrollbar-track\")" in editor, editor
 assert "id(\"editor-scrollbar-thumb\")" in editor, editor
-assert "page_scrollbar_from_pointer(ScrollbarKind::Editor,pointer_y,cx);" in editor, (
-    "the editor scrollbar must carry the same track"
+assert "jump_scrollbar_from_pointer(ScrollbarKind::Editor,pointer_y,cx);" in editor, (
+    "the editor scrollbar must jump to the clicked position, identical to a minimap click"
 )
 assert "workspace.begin_scrollbar_drag(ScrollbarKind::Editor,pointer_y,cx);" in editor, (
     "the editor thumb press must still start the drag"

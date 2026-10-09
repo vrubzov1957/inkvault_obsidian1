@@ -3,13 +3,31 @@
     {
       "name": "PY61A drag names a place, not a smoothed distance",
       "breaks": [
-        "Iteration 61 a scrollbar track press pages the surface and a drag is never smoothed"
+        "Iteration 61 a scrollbar track press jumps to the clicked position and a drag is never smoothed"
       ],
       "mutations": [
         {
           "file": "crates/app/src/ui/window.rs",
           "find": "        let top = (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, travel);",
           "replace": "        let top = pointer_ratio.clamp(0.0, 1.0);"
+        }
+      ]
+    },
+    {
+      "name": "PY61A scrollbar track press jumps to the clicked row, not a page",
+      "breaks": [
+        "Iteration 61 a scrollbar track press jumps to the clicked position and a drag is never smoothed"
+      ],
+      "mutations": [
+        {
+          "file": "crates/app/src/ui/window.rs",
+          "find": "            self.minimap_click_progress(click_fraction)",
+          "replace": "            self.page_editor_viewport(-1.0, cx); return;"
+        },
+        {
+          "file": "crates/app/src/ui/window.rs",
+          "find": "fn jump_scrollbar_from_pointer(",
+          "replace": "fn jump_scrollbar_from_pointer( // page_scrollbar_from_pointer"
         }
       ]
     },

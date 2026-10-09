@@ -177,7 +177,6 @@ pub fn render(
             let logical_width = f32::from(bounds.size.width).max(1.0);
             let logical_height = f32::from(bounds.size.height).max(1.0);
             let width = (logical_width * scale_factor).ceil().max(1.0) as u32;
-            let height = (logical_height * scale_factor).ceil().max(1.0) as u32;
 
             // The minimap is a **fixed-scale miniature**, the way Sublime Text's is: one document row is
             // `MINIMAP_VISUAL_ROW_PITCH_PX` device px, so the atlas is `H_map = H_doc * s` tall and is
