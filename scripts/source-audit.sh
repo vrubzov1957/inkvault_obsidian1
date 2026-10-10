@@ -2770,7 +2770,7 @@ check "Iteration 51 .md association registers on all three platforms and routes 
 check "Iteration 51 Read Aloud follow owns the caret and any hand-made caret move ends it" bash -c 'gq -q "read_aloud_follow_caret" crates/app/src/ui/window.rs && gq -q "fn disable_read_aloud_follow_for_manual_caret" crates/app/src/ui/window.rs && python3 - <<"PY51D"
 from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
-follow = s[s.index("fn ensure_current_read_aloud_visible"):s.index("fn queue_read_aloud_window")]
+follow = s[s.index("fn ensure_current_read_aloud_visible"):s.index("fn read_aloud_targets_active_document")]
 assert "self.read_aloud.follow" in follow, "the caret must only move while follow is on"
 assert "set_cursor(placed, false)" in follow, "follow places a caret, not a selection"
 assert "read_aloud_follow_caret = Some(placed)" in follow
@@ -5090,14 +5090,26 @@ assert "NavigationDisposition::NewTab" in reveal, (
     "a pinned tab means a new tab; going nowhere is the defect this replaces"
 )
 
-# Both doors ask it, and neither still replaces the current tab on its own.
+# Three doors now ask one helper, and none of them still replaces the current tab on its own. The
+# helper is the only place the reveal is called, so the doors cannot drift apart -- and it carries the
+# one rule that is true for every caller: a note already on screen is left alone. Revealing it anyway
+# would replace the tab the reader is in with another tab showing the same note.
+spoken = method(window, "reveal_spoken_document")
+assert "self.reveal_read_aloud_file(file_id);" in spoken, spoken
+assert "if self.vault.active_document == Some(document_id) {" in spoken, (
+    "an already-active note is answered without revealing it"
+)
+assert "self.vault.active_document == Some(document_id)" in spoken, (
+    "the caller is told whether the spoken note ended up on screen, so a caret is only written when "
+    "it did"
+)
 jump = method(window, "jump_to_current_read_aloud_chunk")
-assert "self.reveal_read_aloud_file(file_id);" in jump, jump
+assert "self.reveal_spoken_document();" in jump, jump
 assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" not in jump, (
     "To file must not go straight to the current tab any more"
 )
 follow = method(window, "follow_read_aloud_position")
-assert "self.reveal_read_aloud_file(file_id);" in follow, follow
+assert "self.reveal_spoken_document();" in follow, follow
 assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" not in follow, (
     "the status speaker takes the same route as To file"
 )
@@ -5889,6 +5901,533 @@ check "Iteration 62 decision record and report are bundled" bash -c '
   grep -q "ADR-0072" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0072-iteration-62-one-authority-for-the-band-an-honest-drift-and-a-click-that-travels.md &&
   test -f docs/iteration_reports/inkvault-iteration-62-report.md
+'
+check "Iteration 63 an editor drag names a source-line position and its round trip is the identity" bash -c 'python3 - <<"PY63A"
+from pathlib import Path
+import re
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def method(name):
+    start = window.index("fn " + name + "(")
+    rest = window[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return window[start:start + 1 + end]
+
+def toplevel(name):
+    start = window.index("fn " + name + "(")
+    return window[start:window.index("\n}\n", start) + 3]
+
+def code(chunk):
+    # Comments are stripped before a "must not appear" assertion, or a doc comment that *names* the
+    # forbidden call -- which is exactly how the reason gets recorded -- would defeat the guard. The
+    # rule is about the code, not about the prose that explains why the code is what it is.
+    return "\n".join(
+        line for line in chunk.split("\n") if not line.lstrip().startswith("//")
+    )
+
+# Both drags name a position through the editor source-unit progress -- and neither through the pixel
+# domain. ADR-0073 moved them there and ADR-0074 moved them back: `max_offset_for_scrollbar` is
+# computed from `items.summary().height`, and an unmeasured `ListItem` contributes `height: px(0.)`,
+# so the number describes the overdraw band rather than the document. A drag expressed in it moved the
+# note by roughly `2 * EDITOR_LIST_OVERDRAW_PX` whatever the pointer did, and could not reach the end.
+drag = method("update_scrollbar_drag")
+assert "self.apply_scrollbar_progress(drag.kind, target_progress, viewport_height, cx);" in drag, (
+    "the editor thumb names a source-line position"
+)
+assert "max_offset_for_scrollbar" not in drag, (
+    "the drag must not move through the pixel domain, which cannot describe an unmeasured document"
+)
+assert "set_offset_from_scrollbar" not in drag, drag
+band = method("update_minimap_drag")
+assert "self.apply_scrollbar_progress(ScrollbarKind::Editor, target, viewport_height, cx);" in band, (
+    "the band drag and the thumb drag are one gesture, so they name the position the same way"
+)
+
+# One row metric, and one block height, for both directions of the mapping. Two copies would be two
+# chances for the round trip to stop being the identity -- and a drag that does not round-trip is a
+# drag that jumps.
+assert "fn editor_scrollbar_row_height(&self) -> f32 {" in window, (
+    "the scrollbar row metric must have one definition"
+)
+metric = method("editor_scrollbar_row_height")
+assert "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT" in metric, metric
+forward = method("editor_scrollbar_units")
+assert "self.editor_scrollbar_row_height()" in forward, (
+    "the forward direction must use the shared row metric"
+)
+assert "stable_fraction_within_block(" in forward, (
+    "the forward direction must divide by the shared block height"
+)
+
+# The inverse direction, and the defect it replaces: the in-block offset used to come from GPUI
+# `bounds_for_item`, which answers None for every row that has not been laid out. A drag aims past the
+# rendered band immediately, so the offset collapsed to zero and the position snapped to the top of
+# each block in turn -- the note advanced in steps one block tall. That is the reported jerk.
+target = method("editor_scrollbar_target_offset")
+assert "bounds_for_item" not in code(target), (
+    "the target must not take the in-block offset from a measured row that may not exist"
+)
+assert "stable_offset_within_block(" in target, (
+    "the target must name the in-block offset in the stable space the forward direction divides by"
+)
+assert "self.editor_block_line_metric(item_ix)" in target, (
+    "the inverse direction must use the same per-block line height as the forward one"
+)
+flat_target = re.sub(r"\s+", " ", target)
+assert (
+    "stable_offset_within_block( target_units, range.start, "
+    "self.editor_block_line_metric(item_ix), span, )" in flat_target
+), flat_target
+# The end of the track must still reach the note real bottom, and only through the past-the-end request.
+assert "item_ix: item_count," in flat_target, (
+    "the bottom of the note is reached by the past-the-end request, not by item_count - 1"
+)
+
+# The shared helpers the two directions are written in.
+height = toplevel("stable_block_height")
+assert "(line_height * span as f32).max(line_height)" in height, (
+    "a block height is its span of lines, never less than one line"
+)
+assert "range.end.saturating_sub(range.start).max(1)" in toplevel("stable_block_span"), (
+    "a block that spans no source line still spans one, or the height divides by zero"
+)
+inverse = toplevel("stable_offset_within_block")
+assert "((target_units - block_start as f32) / span as f32).clamp(0.0, 0.999)" in inverse, inverse
+assert "px(stable_block_height(line_height, span) * fraction)" in inverse, (
+    "the inverse must be the exact inverse of the forward fraction"
+)
+# The sign is part of the contract. GPUI reads `offset_in_item` as a distance *into* the block -- it
+# adds it to the item start (`list.rs:333`, `:467`, `:482`), clamps it at zero (`:707`) and subtracts
+# it from the item origin (`:813`) -- so a negative one does not scroll backwards, it pushes the block
+# down. That was the reported "text goes down, then jumps up", once per block.
+assert "-stable_block_height" not in code(inverse), (
+    "the in-block offset is a distance into the block; a negative one pushes the block down"
+)
+assert "px(start_offset_px * remaining_factor)" in code(method("scroll_editor_to_top")), (
+    "the scroll-to-top tween animates the same positive offset down to zero"
+)
+assert "stable_block_height(line_height, span)" in toplevel("stable_fraction_within_block"), (
+    "the forward fraction must divide by the same height the inverse multiplies by"
+)
+
+# ... and the height itself must count what the block really paints, not how many source lines it
+# has. The editor wraps at the readable column (ADR-0076), so a block of wrapped prose paints more
+# rows than it has lines: sized by a line count it is short by the wrap factor, and a drag moves the
+# note at that fraction of the pointer rate inside the block and jumps at its end.
+measured = toplevel("measured_block_line_height")
+assert "row.block_index != block_index" in measured, (
+    "the measured line height must be taken from the block own captured lines"
+)
+assert "total += height;" in measured and "count += 1;" in measured, measured
+assert "(count > 0).then(|| total / count as f32)" in measured, (
+    "the mean of the painted lines, so a partly painted tall block is not an undercount"
+)
+assert "!height.is_finite() || height <= 0.0" in measured, (
+    "a row with no usable height must be skipped rather than drag the mean to zero"
+)
+assert "fn editor_block_line_height(&self, block_index: usize) -> Option<f32> {" in window, (
+    "the block line height must have one definition"
+)
+block_metric = method("editor_block_line_metric")
+assert "self.editor_block_line_height(block_index)" in block_metric, block_metric
+assert ".unwrap_or_else(|| self.editor_scrollbar_row_height())" in block_metric, (
+    "the settings metric is the fallback for a block no frame has painted, not the authority"
+)
+forward_flat = re.sub(r"\s+", " ", forward)
+assert (
+    "stable_fraction_within_block( logical_top.offset_in_item, "
+    "self.editor_block_line_metric(item_ix), span, )" in forward_flat
+), forward_flat
+# The extent stays on the settings metric: ADR-0065 forbids a measured extent, and a thumb that
+# resized as the painted band changed is the flicker that rule exists to prevent.
+assert "let visible_units = (viewport_height / estimated_row).max(1.0).min(total_units);" in forward, (
+    "the thumb extent must keep the settings-only metric, measured heights must not resize it"
+)
+assert "fn a_block_is_as_tall_as_its_wrapped_lines_paint() {" in window, (
+    "the wrapped-block height must be a unit test"
+)
+
+# And the identity is a test, not a hope.
+assert "fn a_scrollbar_unit_survives_the_round_trip_through_a_block_offset() {" in window, (
+    "the round trip must be a unit test"
+)
+assert "fn a_stable_block_height_is_at_least_one_row() {" in window, (
+    "the block height must be a unit test"
+)
+
+# A click still travels, and only a click: the tween keeps its shared ease, its length and its
+# generation, so a page turn, a find hit or a newer press still cancels it.
+tween = method("animate_editor_scroll_to_progress")
+assert "EDITOR_SCROLL_TWEEN_FRAMES" in tween, tween
+assert "editor_scroll_eased" in tween, "the click keeps the shared ease"
+assert "editor_scroll_tween_generation" in tween, (
+    "the click stays keyed on the generation, so a newer gesture cancels it"
+)
+assert "set_offset_from_scrollbar" not in tween, (
+    "the click travels rather than snapping, so it must not use a pixel-domain setter"
+)
+PY63A'
+check "Iteration 63 follow resolves and focuses the spoken note before it moves the reader" bash -c 'python3 - <<"PY63B"
+from pathlib import Path
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def method(name):
+    start = window.index("fn " + name + "(")
+    rest = window[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return window[start:start + 1 + end]
+
+# The one route that puts the reader in front of the spoken note. Three controls ask it -- the status
+# speaker, the player To file, and turning follow on -- so the three-way tab choice is written once.
+spoken = method("reveal_spoken_document")
+assert "fn reveal_spoken_document(&mut self) -> bool {" in spoken, (
+    "the route answers whether the spoken note ended up on screen"
+)
+assert "self.read_aloud.plan.as_ref().map(|plan| plan.document_id)" in spoken, spoken
+assert "if self.vault.active_document == Some(document_id) {" in spoken, (
+    "a note already on screen is left alone: revealing it would replace the tab the reader is in "
+    "with another tab showing the same note"
+)
+assert "self.file_id_for_document(document_id)" in spoken, spoken
+assert "self.reveal_read_aloud_file(file_id);" in spoken, (
+    "the three-way tab choice is the one reveal route, not a second copy of it"
+)
+assert "self.vault.active_document == Some(document_id)" in spoken, (
+    "the answer is read back from the vault rather than assumed"
+)
+
+# The jump is a move *inside* the note, so it must not run before the note is on screen: a caret
+# written first lands in whatever note happened to be open, at an offset from another document.
+follow = method("follow_read_aloud_position")
+resolve = follow.index("self.reveal_spoken_document()")
+scroll = follow.index("self.ensure_current_read_aloud_visible()")
+assert resolve < scroll, "the note is resolved and focused before the position is applied"
+assert "let on_screen = self.reveal_spoken_document();" in follow, follow
+assert "if on_screen" in follow, (
+    "the caret is only written when the spoken note is the one on screen"
+)
+assert "document.editor.set_cursor(placed, false).is_ok()" in follow, (
+    "the click still places the caret at the spoken chunk"
+)
+
+# To file takes the same route as the speaker, and neither goes straight to the current tab.
+jump = method("jump_to_current_read_aloud_chunk")
+assert "self.reveal_spoken_document();" in jump, jump
+assert "self.ensure_current_read_aloud_visible();" in jump, jump
+assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" not in jump, (
+    "To file must not go straight to the current tab any more"
+)
+
+# Turning follow on is the third door, and it is the reported one: follow is a promise to keep the
+# reader in front of the spoken note, so it resolves the file too rather than scrolling whichever
+# note was already on screen to a line that belongs to another document.
+toggle = method("set_read_aloud_follow")
+assert "self.reveal_spoken_document();" in toggle, (
+    "turning follow on must resolve and focus the file, not only scroll"
+)
+assert "self.ensure_current_read_aloud_visible();" in toggle, toggle
+
+# A session cannot outlive the note it speaks. A plan is document-bound, and the vault prunes a clean
+# document once no tab references it, so the pump ends a session whose note is gone -- before it asks
+# for the plan, so no caller can look at the plan alone and believe the session is healthy.
+tick = window[window.index("fn tick(&mut self"):window.index("fn drain_open_requests")]
+assert "!self.vault.documents.contains_key(&plan.document_id)" in tick, (
+    "the pump must notice that the note the plan names is no longer open"
+)
+assert "self.read_aloud_session_active()" in tick, (
+    "only a live session is stopped; a finished one has nothing to end"
+)
+assert "self.stop_read_aloud(cx);" in tick, tick
+stop = tick.index("!self.vault.documents.contains_key(&plan.document_id)")
+change = tick.index("let read_aloud_change = self.read_aloud.plan.as_ref().and_then(")
+assert stop < change, (
+    "the session is ended before the plan is asked for, or the same frame would act on a dead plan"
+)
+PY63B'
+check "Iteration 63 a table row draws its own highlights and answers the pointer per cell" bash -c 'python3 - <<"PY63C"
+from pathlib import Path
+import re
+model = Path("crates/core/src/display_map/model.rs").read_text(encoding="utf-8")
+builder = Path("crates/core/src/display_map/builder.rs").read_text(encoding="utf-8")
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def toplevel(source, name):
+    start = source.index("fn " + name + "(")
+    return source[start:source.index("\n}\n", start) + 3]
+
+# The projection records where each cell text landed, because the offsets cannot be recovered from
+# the texts alone: a cell holding bold markup draws four bytes fewer than it holds.
+assert "pub visible: Range<usize>," in model, (
+    "a rendered cell must record the range of the row visible text it owns"
+)
+row = toplevel(builder, "project_table_row")
+assert "visible: visible..end," in row, row
+assert "runs.push(VisualRun::Hidden {" in row, (
+    "the chrome between cells is hidden rather than dropped, so the bytes stay addressable for the "
+    "mapping in the other direction"
+)
+assert "visible_run_text(&cell_runs)" in row, (
+    "the cell text is the projection of the cell runs, which is what the recorded range measures"
+)
+
+# The renderer draws the row prepared text, sliced to the range the projection recorded, so the cell
+# carries the row highlights: the writer selection, the search matches and the spoken chunk all
+# address visible bytes of the row. A cell rebuilt from its own text has none of them, and that is
+# exactly why no selection could be seen inside a table.
+block = toplevel(window, "render_editor_block")
+assert "StyledText::new(cell.text.clone())" not in block, (
+    "a cell must not be rebuilt from its own text, which carries no highlights at all"
+)
+flat = re.sub(r"\s+", " ", block)
+assert "let slice = prepared.text.get(cell.visible.clone()).unwrap_or(\"\");" in flat, (
+    "the cell draws the row prepared text at the range the projection recorded for it"
+)
+assert (
+    "let mut highlights = clip_highlights(&prepared.highlights, cell.visible.clone());" in flat
+), "the row highlights are rebased onto the cell rather than discarded"
+assert "let content = StyledText::new(slice.to_owned()).with_highlights(highlights);" in flat, flat
+assert "style.font_weight = Some(FontWeight::BOLD);" in flat, (
+    "the header weight is written onto the row highlights, not added as a competing range"
+)
+assert "cell_capture.borrow_mut().push(EditorPointerCellLayout {" in flat, (
+    "each cell records where it was painted, so the pointer can be measured against it"
+)
+assert "cells: cell_geometries," in flat, (
+    "the row carries its cells instead of a layout of its own"
+)
+
+# A rendered table row has no layout of its own -- the table places the cells, so the second column
+# glyphs are not where a layout of the concatenated cells would put them. The cell under the pointer
+# answers for the row, and the nearest cell answers for the row chrome.
+resolve = toplevel(window, "source_offset_for_pointer_row")
+assert "pointer_cell_for_point(&row.cells.borrow(), point)" in resolve, resolve
+assert "Some(&cell.layout), cell.visible_offset" in resolve, (
+    "the cell the pointer chose names the byte, through its own layout and offset"
+)
+assert "source_offset_for_pointer(block, row.layout.as_ref(), row.visible_offset, point)" in resolve, (
+    "a row with no cells still falls back to its own layout"
+)
+choose = toplevel(window, "pointer_cell_for_point")
+assert "cell.bounds.contains(&point)" in choose, "the cell whose box contains the point wins"
+assert "pointer_cell_horizontal_distance(left, point)" in choose, (
+    "failing that the nearest cell answers, so a click on a column divider still names a byte"
+)
+
+# The property the renderer rests on, asserted rather than assumed, over a bold cell, escaped pipes,
+# CJK and an empty cell. The apostrophe is built rather than typed: a literal one closes the shell
+# string this guard body lives in.
+q = chr(39)
+golden = Path("crates/core/tests/display_map_golden.rs").read_text(encoding="utf-8")
+assert "fn a_rendered_table_row_visible_text_is_exactly_its_cells()" in golden, (
+    "the row visible text equals the cells concatenated must be a test, not an assumption"
+)
+assert "the row" + q + "s visible text is its cells concatenated" in golden, golden
+assert "a cell" + q + "s visible range must begin where the previous one ended" in golden, (
+    "the ranges must tile the row visible text, or a cell would draw another cell bytes"
+)
+
+# And the cell choice is unit-tested on its own: turning a choice into a byte needs a text system,
+# but deciding which cell answers does not.
+assert "fn a_table_row_answers_with_the_cell_under_the_pointer()" in window, (
+    "the per-cell pointer choice must be a unit test"
+)
+PY63C'
+check "Iteration 63 the file title and the tabs carry the read-only lock" bash -c 'python3 - <<"PY63D"
+from pathlib import Path
+import re
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def method(name):
+    start = window.index("fn " + name + "(")
+    rest = window[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return window[start:start + 1 + end]
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+# The breadcrumb is the header own handle on reading mode: a double click toggles the lock, and the
+# topbar already tints itself while read-only is on -- so the header both says the mode and changes it,
+# and no new control has to be found in the bar crowded right-hand cluster.
+#
+# The gesture is bound on the **trail**, the row that fills the middle of the bar -- not on the file-name
+# segment it used to sit on. The reader reported the double click dead while double-clicking the
+# breadcrumb, and the name is the smallest part of that row while the path segments, the separators
+# and the modified label carry nothing. Pinning the row is also what makes the assertion below
+# checkable: the gesture is either on the row or back on the segment, and the second case is refused.
+crumbs = flat(method("render_document_breadcrumbs"))
+assert (
+    "on_mouse_down( MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| { "
+    "if event.click_count >= 2 { this.toggle_read_only_mode(cx); } }), )" in crumbs
+), "a double click on the breadcrumb must toggle read-only mode"
+assert "Double-click: read-only mode" in crumbs, (
+    "the gesture must be named where the file title is, or it is invisible until it is known"
+)
+trail_start = crumbs.index("let mut trail = div()")
+trail_chain = crumbs[trail_start:crumbs.index(".text_size(", trail_start)]
+assert (
+    "on_mouse_down( MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| { "
+    "if event.click_count >= 2 { this.toggle_read_only_mode(cx); } }), )" in trail_chain
+), "the double click must be bound on the trail row, not only on the clipped file-name segment"
+assert ".id(\"breadcrumb-trail\")" in trail_chain, (
+    "the trail needs its own id so the row is a hitbox of its own and not an anonymous flex box"
+)
+# ... and the gesture must NOT be back on the file-name branch. Both halves matter: the first alone is
+# satisfied by a binding anywhere in the function, including the segment that did not answer.
+branch_start = crumbs.index("let item = if is_file {")
+branch = crumbs[branch_start:crumbs.index("} else {", branch_start)]
+assert "on_mouse_down" not in branch, (
+    "the file-name segment must not carry the gesture; the row has to answer for the whole breadcrumb"
+)
+# The row is also deliberately not a native drag region: iteration 22 settled that native window
+# movement belongs on explicit *blank* regions -- the traffic-light pad and the empty-breadcrumb
+# placeholders -- never on a parent that owns a gesture.
+assert "window_control_area(WindowControlArea::Drag)" not in trail_chain, (
+    "the breadcrumb row must not be a drag region, because it owns a gesture"
+)
+
+# A double click on a tab locks or unlocks it -- the gesture the tab strip empty area already answers.
+tabs = flat(method("render_tabbar"))
+assert (
+    "on_mouse_down( MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| { "
+    "if event.click_count >= 2 { this.toggle_tab_lock(tab_id, cx); } }), )" in tabs
+), "a double click on a tab must toggle its lock"
+assert "fn toggle_tab_lock(&mut self, tab_id: TabId, cx: &mut Context<Self>) {" in window, (
+    "the tab lock must have one toggle, shared by the gesture and the context menu"
+)
+
+# A locked tab wears the topbar read-only tint, from the one helper the topbar itself uses, so the two
+# cannot become two purples. With read-only mode off the tint is a no-op, so the purple always means
+# "locked and read-only", never one of the two on its own.
+assert (
+    "bg(crate::ui::shell::topbar_surface( if active { BG_TAB_ACTIVE } else { BG_TAB_INACTIVE }, "
+    "read_only && locked, ))" in tabs
+), "a locked tab must take the same read-only tint as the topbar, and only while read-only is on"
+assert "let read_only = self.app.settings.read_only_mode;" in tabs, (
+    "the tab strip must read the same flag the topbar tints on"
+)
+assert "bar_surface(BG_TAB_BAR, read_only)" in flat(method("render_topbar")), (
+    "the header must still be the tint a locked tab is matching"
+)
+PY63D'
+check "Iteration 63 a hand drag is painted where it wrote and a block is as tall as it paints" bash -c 'python3 - <<"PY63E"
+from pathlib import Path
+import re
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def method(name):
+    start = window.index("fn " + name + "(")
+    rest = window[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return window[start:start + 1 + end]
+
+def toplevel(name):
+    start = window.index("fn " + name + "(")
+    return window[start:window.index("\n}\n", start) + 3]
+
+def chain(chunk):
+    # rustfmt may put a receiver on a line of its own, so flattening leaves "self .field". Collapse
+    # it back, or the assertion names a line break instead of the chain it claims to name.
+    return re.sub(r"\s+", " ", chunk).replace(" .", ".")
+
+# One gesture, one owner: the editor thumb drag and the minimap band drag are the same hand on the
+# same surface, so one predicate answers for both. The three list scrollbars are a different surface
+# and must NOT be swept in -- their rows are one fixed height, so nothing about this applies to them.
+owns = method("editor_scroll_owned_by_hand")
+owns_flat = chain(owns)
+assert "self.scrollbar_drag" in owns_flat, owns_flat
+assert ".is_some_and(|drag| drag.kind == ScrollbarKind::Editor)" in owns_flat, (
+    "the editor thumb drag owns the editor scroll"
+)
+assert "self.minimap_pointer_gesture" in owns_flat, owns_flat
+assert ".is_some_and(|gesture| gesture.dragging)" in owns_flat, (
+    "the minimap band drag owns the editor scroll too, because it writes the same position"
+)
+assert "ScrollbarKind::Tree" not in owns and "ScrollbarKind::RightPane" not in owns, (
+    "the fixed-height list scrollbars are not part of this rule"
+)
+
+# A wheel and a drag must not share an authority. A wheel moves the list by a fixed small step, so the
+# previous prepaint capture is a few pixels behind and is the better answer besides. A drag maps the
+# pointer absolute position, so one frame can move the list a whole screenful: the capture then names
+# where the viewport was, and the thumb and the minimap band are painted there and snap forward on the
+# next frame -- the reported jerk-correction with the other indicator catching up.
+authority = method("editor_position_authority")
+authority_flat = re.sub(r"\s+", " ", authority)
+assert "if self.editor_scroll_owned_by_hand() {" in authority_flat, authority_flat
+assert "EditorPositionAuthority::Stable" in authority_flat, (
+    "a hand on the scroll takes the position from the stable units the drag itself wrote"
+)
+assert "EditorPositionAuthority::Measured" in authority_flat, (
+    "everything else keeps the measured capture, which is the wheel answer ADR-0039 chose"
+)
+enum_start = window.index("enum EditorPositionAuthority {")
+enum_end = window.index("\n}", enum_start)
+enum = window[enum_start:enum_end]
+assert "Measured," in enum and "Stable," in enum, enum
+
+# The resolver itself: the position follows the authority, and the end-of-document claim does NOT --
+# only a measurement can know the tail is on screen, and dropping it while a hand drags would put the
+# bottom of the track out of reach (the regression ADR-0074 had to fix once already).
+units = toplevel("editor_scrollbar_frame_units")
+assert "position: EditorPositionAuthority," in units, (
+    "the resolver must be told which authority names the position"
+)
+assert "EditorPositionAuthority::Measured => observed_top_units," in units, units
+assert "EditorPositionAuthority::Stable => stable_top_units," in units, units
+assert "Some((observed_top_units, _, at_real_bottom))" in units, (
+    "the end claim must still come from the capture even when the position does not"
+)
+assert "(top, at_real_bottom)" in units, (
+    "the authority chooses the position; the capture still supplies the end claim"
+)
+assert "None => (stable_top_units, false)," in units, (
+    "with no capture at all both authorities agree, so the choice cannot empty a frame"
+)
+
+# Both indicators read the same resolver, so they cannot disagree about who owns the scroll.
+assert "self.editor_position_authority()," in method("scrollbar_metrics"), (
+    "the editor scrollbar thumb must consult the authority"
+)
+assert "self.editor_position_authority()," in method("minimap_viewport_rows"), (
+    "the minimap marker is the same frame and must consult it too"
+)
+
+# And the rule is a test, not a hope.
+assert "fn a_hand_drag_names_its_own_position_and_keeps_the_end_claim() {" in window, (
+    "the drag position authority must be a unit test"
+)
+PY63E'
+check "Iteration 63 decision record and report are bundled" bash -c '
+  test -f docs/adr/0073-iteration-63-a-drag-in-pixels-a-reveal-before-the-jump-and-a-table-that-selects.md &&
+  grep -q "ADR-0073" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0073-iteration-63-a-drag-in-pixels-a-reveal-before-the-jump-and-a-table-that-selects.md &&
+  test -f docs/adr/0074-iteration-63-correction-a-drag-names-a-source-line-position-and-the-round-trip-is-the-identity.md &&
+  grep -q "ADR-0074" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0074-iteration-63-correction-a-drag-names-a-source-line-position-and-the-round-trip-is-the-identity.md &&
+  test -f docs/adr/0075-iteration-63-second-correction-the-in-block-offset-is-a-distance-into-the-block.md &&
+  grep -q "ADR-0075" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0075-iteration-63-second-correction-the-in-block-offset-is-a-distance-into-the-block.md &&
+  test -f docs/adr/0076-iteration-63-third-correction-a-drag-is-painted-where-it-wrote-and-a-block-is-as-tall-as-it-paints.md &&
+  grep -q "ADR-0076" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0076-iteration-63-third-correction-a-drag-is-painted-where-it-wrote-and-a-block-is-as-tall-as-it-paints.md &&
+  test -f docs/iteration_reports/inkvault-iteration-63-report.md
 '
 
 audit_end_ms=$(date +%s)

@@ -5282,6 +5282,23 @@ struct EditorPointerRowLayout {
     line_index: usize,
     layout: Option<EditorTextLayout>,
     visible_offset: usize,
+    /// One entry per cell of a rendered Markdown table row, in column order; empty otherwise.
+    ///
+    /// A table row has no layout of its own to measure x against: the table places the cells, so
+    /// the second column's glyphs are not where a layout of the concatenated cells would put them.
+    /// Each cell is measured where it was painted instead, and the cell under the pointer answers
+    /// for the row. Shared with the row's own render rather than copied, and immutable once that
+    /// frame's prepaint has filled it.
+    cells: Rc<RefCell<Vec<EditorPointerCellLayout>>>,
+}
+
+/// One cell of a rendered Markdown table row, as the pointer needs it: where the cell was painted,
+/// the layout of its own text, and where that text begins in the row's visible text.
+#[derive(Clone)]
+struct EditorPointerCellLayout {
+    bounds: Bounds<Pixels>,
+    layout: EditorTextLayout,
+    visible_offset: usize,
 }
 
 /// The edge-autoscroll that keeps a drag-selection growing while the pointer is held at (or past)
@@ -5299,8 +5316,28 @@ struct EditorDragAutoscroll {
 
 #[derive(Clone)]
 struct PendingEditorBlockLayout {
-    layout: EditorTextLayout,
+    /// The row's own text layout, when the row is one run of text. `None` for a rendered Markdown
+    /// table row, which has no such layout — see [`EditorPointerRowLayout::cells`].
+    layout: Option<EditorTextLayout>,
     visible_offset: usize,
+    /// One entry per cell of a rendered Markdown table row; empty for every other row.
+    ///
+    /// Shared rather than owned because a cell's bounds are only known once it has been laid out,
+    /// which happens during prepaint — after `render_editor_block` has already returned. Each cell
+    /// writes its own entry there, and the row's capture reads the list in the same prepaint.
+    cells: Rc<RefCell<Vec<EditorPointerCellLayout>>>,
+}
+
+impl PendingEditorBlockLayout {
+    /// A row that is one run of text: one layout, no cells. Every row except a rendered Markdown
+    /// table row, which is built by the table arm of `render_editor_block` instead.
+    fn text(layout: EditorTextLayout, visible_offset: usize) -> Self {
+        Self {
+            layout: Some(layout),
+            visible_offset,
+            cells: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6887,6 +6924,27 @@ impl WorkspaceWindow {
                 changed = true;
             }
         }
+        // A session cannot outlive the note it speaks. A plan is `(document_id, revision)`-bound
+        // (ADR-0035), and the vault prunes a *clean* document once no tab references it — so
+        // closing the tab of a clean note being read leaves a plan naming a document that no longer
+        // exists. Such a session is unreachable in every direction at once: the band has no
+        // document to paint into, the go-to-the-note route has no file to open, and the position
+        // has nothing to restore. That is the same rule the edit-continuity path already applies
+        // when it finds the note gone, applied here — where the session's document is first asked
+        // for — so no caller can look at the plan alone and believe the session is healthy.
+        if self
+            .read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|plan| !self.vault.documents.contains_key(&plan.document_id))
+            && self.read_aloud_session_active()
+        {
+            self.stop_read_aloud(cx);
+            self.show_notice(
+                "Read Aloud stopped because the note it was reading is no longer open",
+            );
+            changed = true;
+        }
         let read_aloud_change = self.read_aloud.plan.as_ref().and_then(|plan| {
             let document = self.vault.documents.get(&plan.document_id)?;
             let current_revision = document.editor.revision();
@@ -7307,6 +7365,12 @@ impl WorkspaceWindow {
         // the next comparison is against a placement this session actually made.
         self.read_aloud_follow_caret = None;
         if reveal_current {
+            // Follow is a promise to keep the reader in front of the note being read, so turning
+            // it on is the same navigation request the speaker and "To file" make: resolve and
+            // focus the file, *then* let the position follow from it. Scrolling alone scrolled
+            // whichever note happened to be on screen to a line that belongs to the spoken one,
+            // which is the reported "pressing follow does nothing".
+            self.reveal_spoken_document();
             self.ensure_current_read_aloud_visible();
         }
         self.persist_app_settings();
@@ -7594,18 +7658,11 @@ impl WorkspaceWindow {
     }
 
     fn jump_to_current_read_aloud_chunk(&mut self, cx: &mut Context<Self>) {
-        let spoken_file = self
-            .read_aloud
-            .plan
-            .as_ref()
-            .and_then(|plan| self.vault.documents.get(&plan.document_id))
-            .map(|document| document.file_id);
-        if let Some(file_id) = spoken_file {
-            // "To file" is a request to be put in front of the spoken note, so it takes the same
-            // three-way route the status-bar speaker takes: an existing tab for the file wins, the
-            // current tab is used only when it is free, and a pinned tab is left alone.
-            self.reveal_read_aloud_file(file_id);
-        }
+        // "To file" is a request to be put in front of the spoken note, so it takes the same route
+        // the status-bar speaker takes. One helper, so the doors cannot disagree about what "go to
+        // the file being read" means — and so the follow toggle, which is the third door, cannot
+        // stay behind on a route of its own.
+        self.reveal_spoken_document();
         if self.read_aloud.current().is_some() {
             self.ensure_current_read_aloud_visible();
             cx.notify();
@@ -7901,6 +7958,12 @@ impl WorkspaceWindow {
             return;
         };
         let chunk_start = segment.source.start;
+        // A live session always has its note in memory: `tick` ends a session whose document the
+        // vault has pruned, because a plan is `(document_id, revision)`-bound (ADR-0035) and a plan
+        // that names a document nobody holds cannot paint its band, cannot be navigated to, and
+        // cannot have its position restored. The early return therefore only covers a plan the pump
+        // has not looked at yet, and it deliberately leaves no state behind: there is nothing to
+        // scroll and no caret to place in a note that does not exist.
         let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
@@ -8001,20 +8064,18 @@ impl WorkspaceWindow {
     /// chunk, and a reader who asks to be taken to the voice once has asked for a move, not for the
     /// mode.
     fn follow_read_aloud_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(document_id) = self.read_aloud.plan.as_ref().map(|plan| plan.document_id) else {
-            return;
-        };
-        if self.vault.active_document != Some(document_id)
-            && let Some(file_id) = self.file_id_for_document(document_id)
-        {
-            self.reveal_read_aloud_file(file_id);
-        }
+        // Resolve and focus the note first, and only then place the reader inside it: a caret
+        // written before the reveal would land in whatever note happened to be on screen, at an
+        // offset that belongs to another document.
+        let on_screen = self.reveal_spoken_document();
         // Scrolls to the spoken line, and moves the caret itself only when follow is on.
         self.ensure_current_read_aloud_visible();
-        if let Some(placed) = self
-            .read_aloud
-            .current()
-            .map(|segment| segment.source.start)
+        if on_screen
+            && let Some(document_id) = self.read_aloud.plan.as_ref().map(|plan| plan.document_id)
+            && let Some(placed) = self
+                .read_aloud
+                .current()
+                .map(|segment| segment.source.start)
         {
             let _ = self
                 .vault
@@ -8025,6 +8086,39 @@ impl WorkspaceWindow {
         }
         window.focus(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Put the reader in front of the note Read Aloud is speaking.
+    ///
+    /// Three controls ask the same question — the status-bar speaker, the player's "To file", and
+    /// turning follow on — and they have to give the same answer, so the answer is written once.
+    /// The three-way choice itself is [`Self::reveal_read_aloud_file`]'s; what this adds is the one
+    /// thing that is true for every caller: **nothing is done when the spoken note is already the
+    /// active one.** "Go to the file being read" must never replace the tab the reader is in when
+    /// that tab is already showing the file, because the replacement would close the reader's place
+    /// in the file in front of them for no reason.
+    ///
+    /// Returns whether the spoken note is on screen once this returns. A caller that means to write
+    /// a caret should only do so when it is true: the reveal can open a *different* note than the
+    /// one the caret belongs to.
+    ///
+    /// The route is synchronous by construction, which is why there is no queued reveal here. A live
+    /// session always has its note in memory — `tick` ends a session whose document the vault has
+    /// pruned — so the plan can name the file to open, and `navigate_to_file` resolves the document
+    /// it already holds rather than starting a read. The position is then applied by
+    /// [`Self::ensure_current_read_aloud_visible`], on the same turn.
+    fn reveal_spoken_document(&mut self) -> bool {
+        let Some(document_id) = self.read_aloud.plan.as_ref().map(|plan| plan.document_id) else {
+            return false;
+        };
+        if self.vault.active_document == Some(document_id) {
+            return true;
+        }
+        let Some(file_id) = self.file_id_for_document(document_id) else {
+            return false;
+        };
+        self.reveal_read_aloud_file(file_id);
+        self.vault.active_document == Some(document_id)
     }
 
     /// Put the reader in front of a note Read Aloud is speaking, without destroying a tab.
@@ -10934,7 +11028,7 @@ impl WorkspaceWindow {
             let block = map.blocks.get(row.block_index)?;
             Some((
                 row.line_index,
-                source_offset_for_pointer(block, row.layout.as_ref(), row.visible_offset, pointer),
+                source_offset_for_pointer_row(block, &row, pointer),
             ))
         });
         let Some((line_index, offset)) = resolved else {
@@ -16119,6 +16213,7 @@ impl WorkspaceWindow {
             stable_visible_units,
             stable_top_units,
             self.editor_scrollbar_observed_units(map.blocks.len()),
+            self.editor_position_authority(),
         );
         // The editor's last block carries `EDITOR_BOTTOM_PADDING`, so the deepest scroll it has is
         // `total - visible + padding`, not `total - visible`.
@@ -17157,6 +17252,13 @@ impl WorkspaceWindow {
         let travel = (1.0 - slider_fraction).max(f32::EPSILON);
         let top = (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, travel);
         let target = (top / travel).clamp(0.0, 1.0);
+        // The band drag and the editor thumb drag are one gesture on one surface (ADR-0072), so both
+        // name a position the same way: through the editor's source-unit progress. The atlas then
+        // drifts smoothly, because `minimap_scroll_geometry` and `minimap_map_offset` are both
+        // continuous in that progress.
+        //
+        // Not the pixel domain (ADR-0074): `max_offset_for_scrollbar` describes only the rows GPUI has
+        // measured, so a band drag expressed in it could not reach the end of the note at all.
         if let Some((_origin_y, viewport_height, _visible_fraction, _progress)) =
             self.scrollbar_metrics(ScrollbarKind::Editor)
         {
@@ -19765,15 +19867,72 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// The row height the editor's scrollbar geometry is expressed in.
+    ///
+    /// One definition, because the thumb's progress and a drag's target are the two directions of a
+    /// single mapping: the forward direction divides an item's pixel offset by
+    /// [`stable_block_height`] of this metric, and the inverse multiplies by it. Two copies of the
+    /// metric would be two chances for the round trip to stop being the identity — which is exactly
+    /// the defect that made a drag jump (see [`editor_scrollbar_target_offset`]).
+    fn editor_scrollbar_row_height(&self) -> f32 {
+        let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
+        (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0)
+    }
+
+    /// One source line of `block_index` as that block **really paints it**, in pixels.
+    ///
+    /// The pointer-row capture records one row per *line* of a block, and a line's painted height
+    /// already contains every wrapped row it occupies. The mean of a block's captured lines is
+    /// therefore that block's own per-line height *with the wrap factor in it* — the quantity a
+    /// source-line count cannot see, and the reason a block of wrapped prose was sized as if each of
+    /// its lines fitted on one row.
+    ///
+    /// `None` when the block has not been painted, which is the caller's cue to fall back to the
+    /// settings estimate.
+    fn editor_block_line_height(&self, block_index: usize) -> Option<f32> {
+        measured_block_line_height(&self.editor_pointer_rows.borrow(), block_index)
+    }
+
+    /// The line height the scrollbar's two directions must agree on for `block_index`: the block's
+    /// own painted height when the last frame painted it, the settings estimate otherwise.
+    ///
+    /// Both directions call this, in the same frame, for the same block — so
+    /// `progress -> offset -> progress` stays the identity whichever branch answers. The estimate is
+    /// the *fallback*, not the authority: it is the only height defined for a block no frame has
+    /// reached yet, and a block the reader is dragging towards is normally painted (and therefore
+    /// measured) a screenful before it is reached.
+    fn editor_block_line_metric(&self, block_index: usize) -> f32 {
+        self.editor_block_line_height(block_index)
+            .unwrap_or_else(|| self.editor_scrollbar_row_height())
+    }
+
+    /// Whether a hand is dragging the editor's scroll right now — the editor's own thumb, or the
+    /// minimap's band. The two are one gesture on one surface (ADR-0072), and both write an absolute
+    /// position through `apply_scrollbar_progress`, so they share one answer.
+    fn editor_scroll_owned_by_hand(&self) -> bool {
+        self.scrollbar_drag
+            .is_some_and(|drag| drag.kind == ScrollbarKind::Editor)
+            || self
+                .minimap_pointer_gesture
+                .is_some_and(|gesture| gesture.dragging)
+    }
+
+    /// Which source should name the editor viewport's top in this frame's scrollbar geometry.
+    fn editor_position_authority(&self) -> EditorPositionAuthority {
+        if self.editor_scroll_owned_by_hand() {
+            EditorPositionAuthority::Stable
+        } else {
+            EditorPositionAuthority::Measured
+        }
+    }
+
     fn editor_scrollbar_units(&self, viewport_height: f32, item_count: usize) -> (f32, f32, f32) {
         // Keep the thumb geometry independent from GPUI's incrementally measured row bounds.
         // Selection/caret changes can re-shape materialized rows; using those live measurements for
         // thumb extent made the scrollbar flicker and resize while dragging a selection. Stable
         // source-line units plus the configured text metric keep short documents deterministically
         // scrollbar-free and long documents visually steady for the whole revision.
-        let scale = (self.app.settings.font_size / 16.0).clamp(0.75, 1.75);
-        let estimated_row =
-            (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0);
+        let estimated_row = self.editor_scrollbar_row_height();
         let map = self
             .editor
             .current_projection()
@@ -19787,12 +19946,13 @@ impl WorkspaceWindow {
             map.source_line_range_for_block(item_ix).map_or_else(
                 || item_ix as f32,
                 |range| {
-                    let span = range.end.saturating_sub(range.start).max(1) as f32;
-                    let stable_item_height = (estimated_row * span).max(estimated_row);
-                    let within_item = (f32::from(logical_top.offset_in_item).abs()
-                        / stable_item_height)
-                        .clamp(0.0, 0.999);
-                    range.start as f32 + within_item * span
+                    let span = stable_block_span(&range);
+                    let within_item = stable_fraction_within_block(
+                        logical_top.offset_in_item,
+                        self.editor_block_line_metric(item_ix),
+                        span,
+                    );
+                    range.start as f32 + within_item * span as f32
                 },
             )
         } else {
@@ -19926,14 +20086,40 @@ impl WorkspaceWindow {
                 .block_index_for_source_line(target_units.floor() as usize)
                 .unwrap_or(0)
                 .min(item_count.saturating_sub(1));
+            // The offset inside the block is named in the **stable** unit space — the same
+            // `stable_block_height` the forward direction divides by — and that height is the block's
+            // own painted one whenever a frame has painted it (`editor_block_line_metric`), so the two
+            // directions agree and the block is as tall as it really is.
+            //
+            // Asking GPUI *per target* was the jerk. `ListState::bounds_for_item` answers `None` for
+            // every row that has not been laid out, and during a drag the block the pointer aims at is
+            // routinely outside the rendered band — so the offset collapsed to `px(0.0)` and the
+            // position snapped to the *top of that block*. A drag then advanced in steps one block
+            // tall, and the sub-block part of the pointer's travel was discarded. That is the common
+            // path, not an edge case: the rendered band is the viewport plus
+            // `EDITOR_LIST_OVERDRAW_PX` either side, and a drag aims past it immediately.
+            // `bounds_for_item` is still never consulted here, and the offset still never collapses.
+            //
+            // What the height must *be* is a separate question, and iteration 63 answered it twice.
+            // ADR-0074 said "never in GPUI's measured row height" and used the settings metric alone;
+            // that made every **wrapped** block short, because a block of `span` source lines paints
+            // `span` wrapped rows, so a drag moved the note at a fraction of the pointer's rate inside
+            // the block and jumped at its end. ADR-0076 narrows that rule: the height is the block's own
+            // painted line height when the capture has it — which is where the wrap factor lives — and
+            // the settings estimate only for a block no frame has reached.
+            //
+            // Using the *same* height in both directions is what makes `progress -> offset -> progress`
+            // the identity and keeps the mapping continuous as the pointer crosses a block boundary.
             let offset_in_item = map
                 .source_line_range_for_block(item_ix)
-                .and_then(|range| {
-                    let span = range.end.saturating_sub(range.start).max(1) as f32;
-                    let fraction = ((target_units - range.start as f32) / span).clamp(0.0, 0.999);
-                    self.editor_list
-                        .bounds_for_item(item_ix)
-                        .map(|bounds| px(-f32::from(bounds.size.height).max(1.0) * fraction))
+                .map(|range| {
+                    let span = stable_block_span(&range);
+                    stable_offset_within_block(
+                        target_units,
+                        range.start,
+                        self.editor_block_line_metric(item_ix),
+                        span,
+                    )
                 })
                 .unwrap_or(px(0.0));
             return ListOffset {
@@ -20001,11 +20187,25 @@ impl WorkspaceWindow {
                     stable_visible_units,
                     stable_top_units,
                     self.editor_scrollbar_observed_units(item_count),
+                    self.editor_position_authority(),
                 );
                 // `at_real_bottom` is derived from the previous prepaint's painted rows, so during fast
                 // scrolling it can still describe the tail of an earlier frame. `editor_scrollbar_observed_units`
                 // only reports it while the list has not moved since that capture, which keeps the thumb from
                 // resting against the track end while the document still has scrollable distance left.
+                //
+                // The progress stays in the stable source-line units even while a hand drags. A
+                // pixel-domain progress was tried and reverted (ADR-0074): GPUI measures only the rows
+                // it has laid out, so `max_offset_for_scrollbar` reports the overdraw band rather than
+                // the document, and a drag expressed in it moved the note by ~200 px whatever the
+                // pointer did. What a drag needs from this number is not a different unit — it is that
+                // the number round-trips, and `editor_scrollbar_target_offset` uses the same block
+                // height this one divides by, so it does.
+                //
+                // While a hand owns the scroll the *position* also comes from those stable units rather
+                // than from the capture (ADR-0076): a drag moves the list by an arbitrary distance per
+                // frame, so the one-frame-old capture is a whole screenful out and the thumb snapped
+                // forward once per burst of mouse moves.
                 let progress = if frame.at_real_bottom {
                     1.0
                 } else {
@@ -26240,13 +26440,17 @@ impl WorkspaceWindow {
             .child(results)
     }
 
-    fn render_document_breadcrumbs(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    /// The breadcrumb row. `Stateful` because the row owns the read-only double click: `.id()` is what
+    /// promotes a `Div`, and an id is what makes the row a hitbox of its own rather than an anonymous
+    /// flex box that only its children can answer for.
+    fn render_document_breadcrumbs(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let weak = cx.entity().downgrade();
         let Some(file_id) = self.vault.active_file() else {
             return div()
                 .flex_1()
                 .min_w(rems(24.0 / 16.0))
                 .h_full()
+                .id("breadcrumb-empty")
                 .window_control_area(WindowControlArea::Drag);
         };
         let Some(node) = self.vault.tree.node(file_id) else {
@@ -26254,6 +26458,7 @@ impl WorkspaceWindow {
                 .flex_1()
                 .min_w(rems(24.0 / 16.0))
                 .h_full()
+                .id("breadcrumb-empty")
                 .window_control_area(WindowControlArea::Drag);
         };
         let parts = breadcrumb_parts(node.relative_path.0.as_str(), 72);
@@ -26267,10 +26472,31 @@ impl WorkspaceWindow {
             .items_center()
             // The block is the bar's flexible child, so centring its own content is what puts the file
             // name, path and modified time in the middle of the space left of the control cluster. The
-            // element stays `flex_1` (and so stays the drag region); only its content is centred.
+            // element stays `flex_1` (and so stays the bar's flexible child); only its content is
+            // centred.
+            //
+            // Deliberately **not** a `WindowControlArea::Drag` region, though it fills the bar's middle
+            // and looks like free space: the trail carries a gesture of its own, and iteration 22 settled
+            // that native window movement belongs on explicit *blank* regions (the traffic-light pad and
+            // the empty-breadcrumb placeholders), never on a parent that owns a gesture.
+            //
+            // The gesture is bound **here**, on the trail, and not on the file-name segment it used to sit
+            // on. The reader reported the double click dead while double-clicking the breadcrumb, and the
+            // segment is the small part of that row: a hit has to land on the clipped, ellipsised name
+            // itself, while the path segments, the separators and the modified label -- most of the row --
+            // carry nothing. Binding the row makes every part of the breadcrumb answer the gesture, which
+            // is the same shape the tab strip's empty area uses for its own double click.
             .justify_center()
             .gap_1()
-            .window_control_area(WindowControlArea::Drag)
+            .id("breadcrumb-trail")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        this.toggle_read_only_mode(cx);
+                    }
+                }),
+            )
             .text_size(ui_text_px(&self.app.settings, 11.5));
         for (index, part) in parts.iter().enumerate() {
             if index > 0 {
@@ -26305,7 +26531,12 @@ impl WorkspaceWindow {
                                 this.begin_file_tooltip(
                                     tooltip_key.clone(),
                                     full_name.clone(),
-                                    vec![full_modified.clone()],
+                                    vec![
+                                        full_modified.clone(),
+                                        // A double click is invisible until it is known, and this is
+                                        // the only place the file title is named.
+                                        SharedString::from("Double-click: read-only mode"),
+                                    ],
                                     FileTooltipPlacement::Breadcrumb,
                                     window,
                                     cx,
@@ -26315,6 +26546,9 @@ impl WorkspaceWindow {
                             }
                         });
                     })
+                    // The title keeps the *name* of the gesture: this is the one part of the row the
+                    // reader reads as the document, so it is where the tooltip belongs. The gesture
+                    // itself is bound on the trail above, so it answers anywhere in the breadcrumb.
                     .child(part.clone())
                     .into_any_element()
             } else {
@@ -26486,6 +26720,10 @@ impl WorkspaceWindow {
     /// to start below the strip because the strip was drawn over it. The strip is a child of the
     /// editor column now, so there is no spacer and the sidebar's top edge meets the topbar.
     fn render_tabbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        // The same read-only treatment the topbar takes, so a locked tab wears the header's purple
+        // rather than inventing a second signal for a state the header already announces. One helper,
+        // so the two cannot drift into two purples.
+        let read_only = self.app.settings.read_only_mode;
         let mut tabs = div()
             .h_full()
             .flex_1()
@@ -26612,11 +26850,19 @@ impl WorkspaceWindow {
                         .border_color(BORDER)
                         .text_size(ui_text_px(&self.app.settings, 12.5))
                         .text_color(if active { TEXT } else { TEXT_MUTED })
-                        .bg(if active {
-                            BG_TAB_ACTIVE
-                        } else {
-                            BG_TAB_INACTIVE
-                        })
+                        // A locked tab takes the topbar's read-only tint, so the lock reads as the
+                        // same statement the header makes: this document is not going to change under
+                        // you. Unlocked tabs are untouched, and with read-only mode off the tint is a
+                        // no-op — so the purple always means "locked *and* read-only", never one of the
+                        // two on its own.
+                        .bg(crate::ui::shell::topbar_surface(
+                            if active {
+                                BG_TAB_ACTIVE
+                            } else {
+                                BG_TAB_INACTIVE
+                            },
+                            read_only && locked,
+                        ))
                         .child(select)
                         .when(locked, |row| {
                             row.child(
@@ -26629,6 +26875,19 @@ impl WorkspaceWindow {
                             )
                         })
                         .child(close)
+                        // A double click on the tab locks or unlocks it, which is the same gesture the
+                        // tab strip's empty area already answers to. It is bound on the whole tab — the
+                        // label, the padlock and the padding — so the target is as large as the thing
+                        // the lock is about. The label's own single click still activates the tab, and
+                        // activation is idempotent, so the two do not fight.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                if event.click_count >= 2 {
+                                    this.toggle_tab_lock(tab_id, cx);
+                                }
+                            }),
+                        )
                         // The tab's own menu. Right-click is bound on the whole tab, not on the
                         // label, so the padlock and the padding around it are part of the target.
                         .on_mouse_down(
@@ -27464,9 +27723,13 @@ impl WorkspaceWindow {
                         return;
                     }
                     if start_source_line == 0 && start_item_ix == 0 {
+                        // The only distance left is the part of block 0 above the viewport, and it is
+                        // a positive `offset_in_item` (see `stable_offset_within_block`). Animating it
+                        // from its own value down to zero is the whole move; a negative offset here
+                        // would push block 0 down instead and the animation would begin with a jump.
                         workspace.editor_list.scroll_to(ListOffset {
                             item_ix: 0,
-                            offset_in_item: px(-start_offset_px * remaining_factor),
+                            offset_in_item: px(start_offset_px * remaining_factor),
                         });
                         workspace.editor.top_visible_line = 0;
                         workspace.editor.scrolled_from_top = true;
@@ -34615,12 +34878,19 @@ impl Render for EditorSurface {
                 &row_workspace_weak,
                 window,
             );
-            let pointer_layout = text_layout.as_ref().map(|pending| pending.layout.clone());
+            let pointer_layout = text_layout
+                .as_ref()
+                .and_then(|pending| pending.layout.clone());
             let pointer_visible_offset = text_layout
                 .as_ref()
                 .map_or(0, |pending| pending.visible_offset);
+            let pointer_cells = text_layout
+                .as_ref()
+                .map(|pending| pending.cells.clone())
+                .unwrap_or_default();
             let pointer_capture_layout = pointer_layout.clone();
             let ready_layout = pointer_layout;
+            let capture_cells = pointer_cells;
             let capture_map = map_for_list.clone();
             let capture_layouts = editor_block_layouts.clone();
             let capture_pointer_rows = editor_pointer_rows.clone();
@@ -34647,6 +34917,7 @@ impl Render for EditorSurface {
                             line_index,
                             layout: pointer_capture_layout.clone(),
                             visible_offset: pointer_visible_offset,
+                            cells: capture_cells.clone(),
                         });
                         if let Some(layout) = ready_layout.as_ref() {
                             capture_layouts.borrow_mut().push(EditorBlockLayout {
@@ -34801,12 +35072,7 @@ impl Render for EditorSurface {
                     let Some(block) = down_map.blocks.get(row.block_index) else {
                         return;
                     };
-                    let offset = source_offset_for_pointer(
-                        block,
-                        row.layout.as_ref(),
-                        row.visible_offset,
-                        event.position,
-                    );
+                    let offset = source_offset_for_pointer_row(block, &row, event.position);
                     let open_link = event.click_count == 1
                         && (event.modifiers.platform || event.modifiers.control);
                     let task_marker = block.task_marker.clone();
@@ -34872,12 +35138,7 @@ impl Render for EditorSurface {
                 let Some(block) = move_map.blocks.get(row.block_index) else {
                     return;
                 };
-                let offset = source_offset_for_pointer(
-                    block,
-                    row.layout.as_ref(),
-                    row.visible_offset,
-                    event.position,
-                );
+                let offset = source_offset_for_pointer_row(block, &row, event.position);
                 let line_index = row.line_index;
                 let pointer = event.position;
                 let _ = move_weak.update(app, |workspace, cx| {
@@ -35805,6 +36066,10 @@ fn render_editor_block(
             // Only what is left of the row after its own edge and every cell's chrome can hold text.
             let box_widths =
                 table_cell_box_widths(&metrics.min, &metrics.max, readable_width, cell_padding);
+            // One geometry per cell, filled in by the cell itself at prepaint. The row carries them
+            // rather than a layout of its own, because the table places the cells and there is no
+            // single layout whose x-coordinates describe the row.
+            let cell_geometries = Rc::new(RefCell::new(Vec::new()));
             for (cell_index, cell) in table.cells.iter().enumerate() {
                 // Text now wraps instead of being clipped, so alignment has to be expressed on the
                 // text itself: `justify_*` can only place the whole text block, which would leave
@@ -35830,19 +36095,52 @@ fn render_editor_block(
                 if cell_index > 0 {
                     cell_view = cell_view.border_l_1().border_color(BORDER);
                 }
-                let content = if is_header && !cell.text.is_empty() {
-                    StyledText::new(cell.text.clone()).with_highlights(vec![(
-                        0..cell.text.len(),
-                        HighlightStyle {
-                            font_weight: Some(FontWeight::BOLD),
-                            ..Default::default()
+                // The cell draws the row's own prepared text, sliced to the bytes this cell owns.
+                // The row's visible text is exactly the cells concatenated -- the projection hides
+                // the pipes between them -- so the slice *is* the cell's text, and, unlike a string
+                // rebuilt from the cell here, it carries the row's highlights: the writer's
+                // selection, the search matches and the spoken chunk all address visible bytes of
+                // the row, so the slice is the whole of what stands between a table and a
+                // selection that paints.
+                let slice = prepared.text.get(cell.visible.clone()).unwrap_or("");
+                let mut highlights = clip_highlights(&prepared.highlights, cell.visible.clone());
+                if is_header {
+                    // The header is bold. The weight is written onto the highlights the row already
+                    // carries rather than added as a range of its own: those highlights partition
+                    // the cell's bytes, and a second entry over the same byte would be a competing
+                    // answer for it.
+                    for (_, style) in highlights.iter_mut() {
+                        style.font_weight = Some(FontWeight::BOLD);
+                    }
+                }
+                let content = StyledText::new(slice.to_owned()).with_highlights(highlights);
+                let layout = EditorTextLayout::Rich(content.layout().clone());
+                let visible_offset = cell.visible.start;
+                let cell_capture = cell_geometries.clone();
+                cell_view = cell_view.child(content).child(
+                    canvas(
+                        move |bounds, _, _| {
+                            cell_capture.borrow_mut().push(EditorPointerCellLayout {
+                                bounds,
+                                layout: layout.clone(),
+                                visible_offset,
+                            });
                         },
-                    )])
-                } else {
-                    StyledText::new(cell.text.clone())
-                };
-                row = row.child(cell_view.child(content));
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+                row = row.child(cell_view);
             }
+            text_layout = Some(PendingEditorBlockLayout {
+                layout: None,
+                visible_offset: 0,
+                cells: cell_geometries,
+            });
             row
         }
     } else if is_code {
@@ -35886,19 +36184,16 @@ fn render_editor_block(
             .cursor(CursorStyle::IBeam);
         if let Some(line) = cached_line {
             let (text, layout) = editor_shaped_line_canvas(line, line_height);
-            text_layout = Some(PendingEditorBlockLayout {
-                layout,
-                visible_offset: 0,
-            });
+            text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
             row = row.child(text);
         } else {
             let text =
                 StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights.clone());
             let layout = text.layout().clone();
-            text_layout = Some(PendingEditorBlockLayout {
-                layout: EditorTextLayout::Rich(layout),
-                visible_offset: 0,
-            });
+            text_layout = Some(PendingEditorBlockLayout::text(
+                EditorTextLayout::Rich(layout),
+                0,
+            ));
             row = row.child(text);
         }
         if let Some(number_line) = code_number_line {
@@ -35938,8 +36233,9 @@ fn render_editor_block(
                         .h(rems(20.0 / 16.0))
                         .bg(TEXT),
                 );
-            } else if let Some(caret_layout) =
-                text_layout.as_ref().map(|pending| pending.layout.clone())
+            } else if let Some(caret_layout) = text_layout
+                .as_ref()
+                .and_then(|pending| pending.layout.clone())
             {
                 row = row.child(
                     canvas(
@@ -36171,10 +36467,7 @@ fn render_editor_block(
                     clip_highlights(&prepared.highlights, prefix_byte..prepared.text.len()),
                 );
             let layout = EditorTextLayout::Rich(body_text.layout().clone());
-            text_layout = Some(PendingEditorBlockLayout {
-                layout: layout.clone(),
-                visible_offset: prefix_byte,
-            });
+            text_layout = Some(PendingEditorBlockLayout::text(layout.clone(), prefix_byte));
             // Both halves of the row are outlined from the *same* range set. The ranges are
             // row-relative and each overlay clamps to its own half, so the split never has to be
             // applied to them -- it only has to be named. That is the difference between a marker
@@ -36273,14 +36566,14 @@ fn render_editor_block(
                     line_height,
                     (*viewport_scene).clone(),
                 );
-                text_layout = Some(PendingEditorBlockLayout {
-                    layout: EditorTextLayout::Shaped(EditorShapedLineLayout {
+                text_layout = Some(PendingEditorBlockLayout::text(
+                    EditorTextLayout::Shaped(EditorShapedLineLayout {
                         line,
                         bounds,
                         line_height,
                     }),
-                    visible_offset: 0,
-                });
+                    0,
+                ));
                 row = row.child(text);
             } else {
                 let text = StyledText::new(prepared.text.clone())
@@ -36331,10 +36624,10 @@ fn render_editor_block(
                     &prepared.find_match_ranges,
                     prepared.active_find_match.as_ref(),
                 );
-                text_layout = Some(PendingEditorBlockLayout {
-                    layout: EditorTextLayout::Rich(layout),
-                    visible_offset: 0,
-                });
+                text_layout = Some(PendingEditorBlockLayout::text(
+                    EditorTextLayout::Rich(layout),
+                    0,
+                ));
                 row = row.child(text);
                 // The band is added *after* the text child, not before it. The spoken chunk is
                 // already painted as an opaque `search_match` background by the text element
@@ -36352,8 +36645,9 @@ fn render_editor_block(
                 }
             }
             if let Some(caret_byte) = caret_byte
-                && let Some(caret_layout) =
-                    text_layout.as_ref().map(|pending| pending.layout.clone())
+                && let Some(caret_layout) = text_layout
+                    .as_ref()
+                    .and_then(|pending| pending.layout.clone())
             {
                 row = row.child(
                     canvas(
@@ -36578,12 +36872,70 @@ fn editor_offset_for_pointer(
 ) -> Option<SourceOffset> {
     let row = editor_pointer_row_for_point(rows, point)?;
     let block = map.blocks.get(row.block_index)?;
-    Some(source_offset_for_pointer(
-        block,
-        row.layout.as_ref(),
-        row.visible_offset,
-        point,
-    ))
+    Some(source_offset_for_pointer_row(block, &row, point))
+}
+
+/// The source offset under `point` inside one captured row, resolving a rendered table cell first.
+///
+/// A rendered Markdown table row is the one row with no layout of its own: the table places the
+/// cells, so the second column's glyphs are not where a layout of the concatenated cells would put
+/// them, and measuring the pointer against such a layout would name a byte the reader is not
+/// pointing at. Each cell is therefore measured where it was painted, and the cell under the
+/// pointer answers.
+///
+/// A point in the row's own chrome — the border between two cells, the padding around the table —
+/// is answered by the **nearest** cell rather than by nothing. That is what a text editor does with
+/// a click past the end of a line, and it is the only answer that keeps a click on a column divider
+/// inside the column the reader aimed at.
+fn source_offset_for_pointer_row(
+    block: &VisualBlock,
+    row: &EditorPointerRowLayout,
+    point: Point<Pixels>,
+) -> SourceOffset {
+    if let Some(cell) = pointer_cell_for_point(&row.cells.borrow(), point) {
+        return source_offset_for_pointer(block, Some(&cell.layout), cell.visible_offset, point);
+    }
+    source_offset_for_pointer(block, row.layout.as_ref(), row.visible_offset, point)
+}
+
+/// Which cell of a rendered Markdown table row answers for `point`.
+///
+/// The cell whose box contains the point wins. Failing that the **nearest** cell does, so that a
+/// point in the row's own chrome — the border between two cells, the padding around the table —
+/// still names a byte instead of nothing. That is what a text editor does with a click past the end
+/// of a line, and it is the only answer that keeps a click on a column divider inside the column the
+/// reader aimed at.
+///
+/// Split out from the mapping so the *choice* can be tested on its own: it depends only on where the
+/// cells were painted, while turning the choice into a byte needs a text system.
+fn pointer_cell_for_point(
+    cells: &[EditorPointerCellLayout],
+    point: Point<Pixels>,
+) -> Option<&EditorPointerCellLayout> {
+    cells
+        .iter()
+        .find(|cell| cell.bounds.contains(&point))
+        .or_else(|| {
+            cells.iter().min_by(|left, right| {
+                pointer_cell_horizontal_distance(left, point)
+                    .total_cmp(&pointer_cell_horizontal_distance(right, point))
+            })
+        })
+}
+
+/// How far `point` is outside one cell, horizontally. Zero when the point is within the cell's
+/// painted width, which is the case the caller is looking for.
+fn pointer_cell_horizontal_distance(cell: &EditorPointerCellLayout, point: Point<Pixels>) -> f32 {
+    let x = f32::from(point.x);
+    let left = f32::from(cell.bounds.left());
+    let right = f32::from(cell.bounds.right());
+    if x < left {
+        left - x
+    } else if x > right {
+        x - right
+    } else {
+        0.0
+    }
 }
 
 /// Resolve the row a drag-selection should extend to.
@@ -37254,6 +37606,30 @@ struct EditorScrollbarFrameUnits {
     at_real_bottom: bool,
 }
 
+/// Which source names the viewport's **top** this frame.
+///
+/// The extent has one authority (the stable estimate) and the end-of-document claim has one (the
+/// measurement). The position is the quantity that genuinely has two candidates, and which is right
+/// depends on who moved the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorPositionAuthority {
+    /// The measured rows captured by the previous completed prepaint.
+    ///
+    /// The right answer when something *else* moved the viewport — a wheel, a trackpad, a key — because
+    /// nothing else knows the real row heights, and the capture trails the list by one frame's worth of
+    /// motion, which for a wheel tick is a few pixels.
+    Measured,
+    /// The stable source-unit estimate, i.e. the position the app itself last named.
+    ///
+    /// Required while a **hand** owns the scroll. A drag maps the pointer's absolute position, so one
+    /// frame can move the list a whole screenful; the capture then describes a position the list has
+    /// already left, and the thumb and the minimap band are painted a screenful behind the pointer
+    /// before snapping forward — the "jerk-correction" the field reported. A drag already knows the
+    /// position it wrote, and the round trip makes the stable units reproduce it exactly, so there is
+    /// nothing to measure.
+    Stable,
+}
+
 /// Resolve one frame of editor scrollbar / minimap geometry.
 ///
 /// `observed` is the `(top_units, visible_units, at_real_bottom)` triple from
@@ -37262,24 +37638,33 @@ struct EditorScrollbarFrameUnits {
 ///
 /// The extent deliberately keeps the stable source-unit authority: measured row heights change
 /// whenever materialized rows are re-shaped, and letting those measurements drive the thumb length
-/// or the minimap marker height made both of them resize while dragging a selection. The position is
-/// the one quantity that genuinely benefits from the measured rows, because the constant-metric
-/// estimate drifts on documents whose rows are not all the same height. It is therefore taken from
-/// the capture whenever one exists — the capture lags the list by at most one frame, which is
-/// imperceptible, and always preferring it is what removes the frame-by-frame alternation between
-/// two formulas that a wheel gesture used to produce.
+/// or the minimap marker height made both of them resize while dragging a selection.
 ///
-/// `at_real_bottom` is passed through unchanged; the caller that produced it is responsible for
-/// withholding a stale end-of-document claim.
+/// The position comes from `position`: the capture for a list something else moved, the stable units
+/// for a list a hand is dragging. Always preferring the capture is what removes the frame-by-frame
+/// alternation between two formulas that a wheel gesture used to produce, and it is still right for a
+/// wheel — but it is wrong for a drag, and ADR-0076 narrows the rule to say so.
+///
+/// `at_real_bottom` is passed through unchanged, from the capture, whichever authority names the
+/// position; the caller that produced it is responsible for withholding a stale end-of-document claim.
+/// It is *not* subject to `position`, because only a measurement can know that the document end is on
+/// screen, and dropping it while a hand drags would put the bottom of the track out of reach.
 fn editor_scrollbar_frame_units(
     total_units: f32,
     stable_visible_units: f32,
     stable_top_units: f32,
     observed: Option<(f32, f32, bool)>,
+    position: EditorPositionAuthority,
 ) -> EditorScrollbarFrameUnits {
     let (top_units, at_real_bottom) = match observed {
         // The captured `visible_units` is intentionally ignored so the extent keeps one authority.
-        Some((observed_top_units, _, at_real_bottom)) => (observed_top_units, at_real_bottom),
+        Some((observed_top_units, _, at_real_bottom)) => {
+            let top = match position {
+                EditorPositionAuthority::Measured => observed_top_units,
+                EditorPositionAuthority::Stable => stable_top_units,
+            };
+            (top, at_real_bottom)
+        }
         None => (stable_top_units, false),
     };
     EditorScrollbarFrameUnits {
@@ -37296,6 +37681,113 @@ fn scrollbar_progress_from_units(top_units: f32, total_units: f32, visible_units
         return 0.0;
     }
     (top_units / max_top_units).clamp(0.0, 1.0)
+}
+
+/// The mean painted height of the captured lines belonging to `block_index`, in pixels.
+///
+/// One entry of `rows` is one *line* of one block, and its painted height already contains every
+/// wrapped row that line occupies. So the mean is that block's per-line height **with the wrap
+/// factor in it** — a block of wrapped prose answers with the height of its wrapped lines, not with
+/// the height one unwrapped row would have had.
+///
+/// The **mean** rather than the sum, deliberately: a block taller than the painted band would
+/// otherwise be sized by the part of it that happened to be on screen, and would grow as the reader
+/// scrolled through it. The mean of whatever was painted is representative instead, and it is the
+/// quantity the two directions of the scrollbar mapping both need to agree on.
+///
+/// `None` when the block contributed no usable line, which is the caller's cue to fall back to the
+/// settings estimate. Split out of `WorkspaceWindow::editor_block_line_height` so it can be tested
+/// against hand-built rows, without a text system.
+fn measured_block_line_height(rows: &[EditorPointerRowLayout], block_index: usize) -> Option<f32> {
+    let mut total = 0.0_f32;
+    let mut count = 0_u32;
+    for row in rows {
+        if row.block_index != block_index {
+            continue;
+        }
+        let height = f32::from(row.bounds.size.height);
+        if !height.is_finite() || height <= 0.0 {
+            continue;
+        }
+        total += height;
+        count += 1;
+    }
+    (count > 0).then(|| total / count as f32)
+}
+
+/// How many source lines one visual block spans, never zero.
+///
+/// A block is one list item, and its line span is what the editor's stable scrollbar units are
+/// counted in. `max(1)` keeps a block that spans no line at all — a collapsed or empty one — from
+/// dividing by zero in the two directions below.
+fn stable_block_span(range: &std::ops::Range<usize>) -> usize {
+    range.end.saturating_sub(range.start).max(1)
+}
+
+/// The pixel height of one block in the editor's **stable** unit space, from the height of one of
+/// its lines.
+///
+/// The one definition of a block's height, used by both directions of the scrollbar mapping:
+/// `editor_scrollbar_units` divides an item's pixel offset by it to get the thumb's progress, and
+/// `editor_scrollbar_target_offset` multiplies by it to turn a progress back into an offset. They
+/// have to agree or the round trip stops being the identity — and a drag that does not round-trip is
+/// a drag that jumps.
+///
+/// `line_height` is one line's height **as this block really lays it out**, and it is the caller's
+/// job to supply the best one it has — [`WorkspaceWindow::editor_block_line_height`] prefers the
+/// block's own painted height and falls back to the settings estimate. The distinction is the whole
+/// of iteration 63's second field report: a source line is not a painted line, because the editor
+/// wraps at the readable column, so a block of `span` source lines is `span` **wrapped** rows tall.
+/// Sizing it by the settings metric alone made every wrapped block short, and a drag then moved the
+/// note at a fraction of the pointer's rate inside that block and jumped at its end.
+///
+/// `max(line_height)` keeps a block that spans no line at all — a collapsed or empty one — from
+/// dividing by zero in the two directions below.
+fn stable_block_height(line_height: f32, span: usize) -> f32 {
+    (line_height * span as f32).max(line_height)
+}
+
+/// How far into a block a pixel offset reaches, as a fraction of the block's stable height.
+///
+/// The forward direction: a `ListOffset`'s `offset_in_item` to the units the thumb is placed in.
+///
+/// The magnitude is taken because the offset is a distance and the reader is on either side of the
+/// block's top depending on who wrote it: the app writes a positive one (see
+/// [`stable_offset_within_block`]), while GPUI's own autoscroll path can store a negative one
+/// (`list.rs:825`, `:851`). Both name the same distance.
+fn stable_fraction_within_block(offset_in_item: Pixels, line_height: f32, span: usize) -> f32 {
+    (f32::from(offset_in_item).abs() / stable_block_height(line_height, span)).clamp(0.0, 0.999)
+}
+
+/// The pixel offset inside a block that names `target_units`, in the same stable space.
+///
+/// The inverse direction, and the exact inverse of [`stable_fraction_within_block`]: for
+/// `target_units = block_start + fraction * span` it returns `stable_block_height * fraction`.
+/// `block_start` is the block's first source line, so `target_units` and `block_start` are in the
+/// same unit — which is what makes the two functions compose to the identity.
+///
+/// **The sign is part of the contract, and it is positive.** `ListOffset::offset_in_item` is the
+/// distance from the block's own top to the viewport's top — a magnitude *into* the block, never out
+/// of it. GPUI 0.2.2 assumes exactly that, in five places at once:
+///
+/// * `list.rs:333` — `cursor.start().height + current_offset.offset_in_item`;
+/// * `list.rs:467` — `summary.height + logical_scroll_top.offset_in_item - drag_offset`;
+/// * `list.rs:482` — `let start_y = cursor.start().height + scroll_top.offset_in_item;`
+/// * `list.rs:707` — `scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.))`;
+/// * `list.rs:813` — `item_origin.y -= layout_response.scroll_top.offset_in_item`.
+///
+/// A negative offset therefore does not scroll *backwards*; it pushes the block **down** by its own
+/// magnitude (the last line above is a subtraction of a negative), and the reader sees the text drift
+/// the wrong way until the block changes and it snaps forward. That is the reported
+/// "text goes down, then jumps up" — once per block, all the way down the note.
+fn stable_offset_within_block(
+    target_units: f32,
+    block_start: usize,
+    line_height: f32,
+    span: usize,
+) -> Pixels {
+    let fraction = ((target_units - block_start as f32) / span as f32).clamp(0.0, 0.999);
+    px(stable_block_height(line_height, span) * fraction)
 }
 
 fn center_fixed_row_list_item(list: &ListState, index: usize, row_height: f32) {
@@ -38762,11 +39254,91 @@ mod tests {
         assert_eq!(scrollbar_progress_from_units(0.0, 12.0, 12.0), 0.0);
     }
 
+    /// Iteration 63 correction: the thumb's progress and a drag's target are the two directions of
+    /// one mapping, and the round trip must be the identity.
+    ///
+    /// The defect this pins is not a rounding error. The inverse direction used to take the offset
+    /// inside a block from GPUI's `bounds_for_item` — the **measured** height of that one row — which
+    /// answers `None` for every row that has not been laid out, and then collapsed the offset to
+    /// `px(0.0)`. During a drag the aimed-at block is routinely unrendered, so the position snapped to
+    /// the top of each block in turn and the note advanced in steps one block tall. That is the jerk
+    /// the reader reported.
+    ///
+    /// Both directions now share `stable_block_height`, so for any row height, any block span and any
+    /// point inside the block the two compose to the identity. A round trip that is the identity is
+    /// what makes the mapping continuous, and a continuous mapping is what makes a drag track the
+    /// pointer instead of stepping.
+    ///
+    /// The identity is stated against the fraction the units **encode**, not against the nominal
+    /// fraction they were built from. `block_start + fraction * span` is an `f32`, and at
+    /// `block_start = 900` the spacing is already `2^-14` — so `900.001` is stored as
+    /// `900.0009765625` and recovers as `0.0009765625`. That is the input's own resolution, not the
+    /// mapping's error, and it is ~0.0015 px on a 24 px row. Do not loosen the tolerance below to
+    /// absorb it; the second half of the test is where the input is exact.
+    #[test]
+    fn a_scrollbar_unit_survives_the_round_trip_through_a_block_offset() {
+        for estimated_row in [18.0_f32, 24.0, 29.0, 44.0] {
+            for span in [1_usize, 2, 7, 40] {
+                for block_start in [0_usize, 13, 900] {
+                    for fraction in [0.0_f32, 0.001, 0.25, 0.5, 0.998] {
+                        let units = block_start as f32 + fraction * span as f32;
+                        let offset =
+                            stable_offset_within_block(units, block_start, estimated_row, span);
+                        // GPUI reads `offset_in_item` as a distance *into* the block and clamps it at
+                        // zero (`list.rs:707`), subtracting it from the item's origin (`list.rs:813`).
+                        // A negative value would push the block down instead of scrolling past it.
+                        assert!(
+                            offset >= px(0.0),
+                            "row {estimated_row} span {span} start {block_start}: \
+                             the in-block offset must be a non-negative distance, got {offset:?}"
+                        );
+                        let back = stable_fraction_within_block(offset, estimated_row, span);
+                        let encoded =
+                            ((units - block_start as f32) / span as f32).clamp(0.0, 0.999);
+                        assert!(
+                            (back - encoded).abs() < 1e-6,
+                            "row {estimated_row} span {span} start {block_start}: \
+                             {encoded} came back as {back}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // With no cancellation the input is exactly representable, and the round trip returns it.
+        for estimated_row in [18.0_f32, 24.0, 29.0, 44.0] {
+            for span in [1_usize, 2, 7, 40] {
+                for fraction in [0.0_f32, 0.001, 0.25, 0.5, 0.998] {
+                    let units = fraction * span as f32;
+                    let offset = stable_offset_within_block(units, 0, estimated_row, span);
+                    let back = stable_fraction_within_block(offset, estimated_row, span);
+                    assert!(
+                        (back - fraction).abs() < 1e-6,
+                        "row {estimated_row} span {span}: {fraction} came back as {back}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The block height is one definition, and it never collapses to zero — a zero height would divide
+    /// by zero in the forward direction and make the offset meaningless in the inverse one.
+    #[test]
+    fn a_stable_block_height_is_at_least_one_row() {
+        assert_eq!(stable_block_height(24.0, 1), 24.0);
+        assert_eq!(stable_block_height(24.0, 3), 72.0);
+        // A block that spans no source line at all still has a row's worth of height.
+        assert_eq!(stable_block_height(24.0, 0), 24.0);
+        assert_eq!(stable_block_span(&(7..7)), 1);
+        assert_eq!(stable_block_span(&(7..12)), 5);
+    }
+
     /// Iteration 47: a wheel gesture must never make the scrollbar thumb or the minimap marker
     /// alternate between the measured-row observation and the constant-metric estimate. GPUI applies
     /// the wheel during the paint phase, so the captured rows are stale on essentially every frame of
     /// a gesture; discarding the observation on exactly those frames made the position jump between
-    /// two formulas. The capture is one frame old at worst, so it must win unconditionally.
+    /// two formulas. For a wheel the capture is one frame old at worst — one tick's worth of motion —
+    /// so it wins, and this test pins that it still does.
     #[test]
     fn editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture() {
         // A source-line estimate that drifts from the measured rows, as it does on any document
@@ -38787,7 +39359,13 @@ mod tests {
         let mut previous: Option<f32> = None;
         for tick in 1..=40 {
             let (total, visible, top) = stable(tick);
-            let frame = editor_scrollbar_frame_units(total, visible, top, observed(tick));
+            let frame = editor_scrollbar_frame_units(
+                total,
+                visible,
+                top,
+                observed(tick),
+                EditorPositionAuthority::Measured,
+            );
             // The extent keeps one authority for the whole gesture.
             assert_eq!(frame.visible_units, visible);
             // ... and so does the position: the observation, never the estimate.
@@ -38814,28 +39392,163 @@ mod tests {
     #[test]
     fn editor_scrollbar_frame_units_withhold_a_stale_document_end_claim() {
         // The capture is current and the tail of the document is visible.
-        let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, Some((82.0, 44.0, true)));
+        let frame = editor_scrollbar_frame_units(
+            100.0,
+            30.0,
+            70.0,
+            Some((82.0, 44.0, true)),
+            EditorPositionAuthority::Measured,
+        );
         assert!(frame.at_real_bottom);
         assert!((frame.top_units - 82.0).abs() < 0.001);
 
         // Same capture, but the list has moved since it was taken: the end claim is withheld while
         // the position still comes from the measurement rather than the estimate.
-        let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, Some((82.0, 44.0, false)));
+        let frame = editor_scrollbar_frame_units(
+            100.0,
+            30.0,
+            70.0,
+            Some((82.0, 44.0, false)),
+            EditorPositionAuthority::Measured,
+        );
         assert!(!frame.at_real_bottom);
         assert!((frame.top_units - 82.0).abs() < 0.001);
 
         // No usable capture at all: the stable estimate is the whole frame, and it can never claim
         // the document end.
-        let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, None);
+        let frame = editor_scrollbar_frame_units(
+            100.0,
+            30.0,
+            70.0,
+            None,
+            EditorPositionAuthority::Measured,
+        );
         assert!(!frame.at_real_bottom);
         assert!((frame.top_units - 70.0).abs() < 0.001);
         assert!((frame.visible_units - 30.0).abs() < 0.001);
 
         // The measured extent is never adopted, whichever branch resolved the position.
         for observed in [Some((82.0, 44.0, false)), None] {
-            let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, observed);
-            assert!((frame.visible_units - 30.0).abs() < 0.001);
+            for position in [
+                EditorPositionAuthority::Measured,
+                EditorPositionAuthority::Stable,
+            ] {
+                let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, observed, position);
+                assert!((frame.visible_units - 30.0).abs() < 0.001);
+            }
         }
+    }
+
+    /// Iteration 63 second correction: while a **hand** owns the editor's scroll, the position is the
+    /// one the drag wrote, not the previous prepaint's measurement of a position the list has left.
+    ///
+    /// A wheel and a drag are not the same gesture and must not share an authority. A wheel moves the
+    /// list by a fixed small step, so a one-frame-old capture is a few pixels behind and is the more
+    /// accurate answer besides. A drag maps the pointer's **absolute** position, so one frame can move
+    /// the list a whole screenful: the capture then names where the viewport was, and the thumb and the
+    /// minimap band are painted there and snap forward on the next frame — the "jerk-correction, then
+    /// the other system catches up" the field reported. The stable units are the position the drag
+    /// itself wrote, and `editor_scrollbar_target_offset` makes the round trip reproduce it exactly, so
+    /// during a drag there is nothing to measure.
+    ///
+    /// The **end-of-document claim is not subject to this**: only a measurement can know the tail is on
+    /// screen, and dropping it while a hand drags would put the bottom of the track out of reach.
+    #[test]
+    fn a_hand_drag_names_its_own_position_and_keeps_the_end_claim() {
+        // The list has moved a long way since the capture: the measurement is a whole screenful behind.
+        let observed = Some((10.0_f32, 44.0_f32, false));
+        let dragged = editor_scrollbar_frame_units(
+            1_000.0,
+            30.0,
+            700.0,
+            observed,
+            EditorPositionAuthority::Stable,
+        );
+        assert!(
+            (dragged.top_units - 700.0).abs() < 0.001,
+            "a drag must be painted where it wrote, got {}",
+            dragged.top_units
+        );
+        // The same frame with the measurement in charge is the stale answer — the bug.
+        let wheeled = editor_scrollbar_frame_units(
+            1_000.0,
+            30.0,
+            700.0,
+            observed,
+            EditorPositionAuthority::Measured,
+        );
+        assert!((wheeled.top_units - 10.0).abs() < 0.001);
+
+        // A drag at the very bottom still learns that the end is on screen, so the thumb reaches the
+        // end of the track: the flag rides on the capture even though the position does not.
+        let at_end = editor_scrollbar_frame_units(
+            1_000.0,
+            30.0,
+            970.0,
+            Some((970.0, 44.0, true)),
+            EditorPositionAuthority::Stable,
+        );
+        assert!(at_end.at_real_bottom);
+        assert!((at_end.top_units - 970.0).abs() < 0.001);
+
+        // With no capture at all the two authorities agree, so the choice can never be the reason a
+        // frame is empty.
+        for position in [
+            EditorPositionAuthority::Measured,
+            EditorPositionAuthority::Stable,
+        ] {
+            let frame = editor_scrollbar_frame_units(1_000.0, 30.0, 700.0, None, position);
+            assert!((frame.top_units - 700.0).abs() < 0.001);
+            assert!(!frame.at_real_bottom);
+        }
+    }
+
+    /// Iteration 63 second correction: a block is as tall as its lines **paint**, so a block whose
+    /// lines wrap is not sized as if each of them fitted on one row.
+    ///
+    /// This is the quantity the drag's gain is made of. The inverse direction multiplies the fraction
+    /// inside a block by the block's height, and the forward direction divides by the same number; if
+    /// that height counts source lines instead of painted ones, a block of wrapped prose is short by
+    /// the wrap factor and a drag moves the note at that fraction of the pointer's rate inside the
+    /// block, then jumps at the block's end. Sizing it from the capture's own painted rows is what puts
+    /// the wrap factor in — and it needs no wrap model, because the paint already applied one.
+    #[test]
+    fn a_block_is_as_tall_as_its_wrapped_lines_paint() {
+        let painted = |top: f32, height: f32, block_index: usize| {
+            pointer_row(
+                Bounds::new(
+                    Point {
+                        x: px(0.0),
+                        y: px(top),
+                    },
+                    size(px(400.0), px(height)),
+                ),
+                block_index,
+            )
+        };
+        // Block 0 is prose that wraps three times per source line; block 1 is a single plain row.
+        let rows = vec![
+            painted(0.0, 87.0, 0),
+            painted(87.0, 87.0, 0),
+            painted(174.0, 29.0, 1),
+        ];
+        assert_eq!(measured_block_line_height(&rows, 0), Some(87.0));
+        assert_eq!(measured_block_line_height(&rows, 1), Some(29.0));
+        // A block no frame has painted has no measured height, and the caller must fall back.
+        assert_eq!(measured_block_line_height(&rows, 2), None);
+        // Rows that carry no usable height are ignored rather than dragging the mean to zero.
+        let degenerate = vec![painted(0.0, 0.0, 3), painted(0.0, 40.0, 3)];
+        assert_eq!(measured_block_line_height(&degenerate, 3), Some(40.0));
+
+        // The two directions of the mapping agree on the measured height, so the round trip still is
+        // the identity — and the block is three times the height the source-line estimate gave it.
+        let span = 2;
+        let metric = 29.0_f32;
+        let wrapped = stable_block_height(87.0, span);
+        assert!((wrapped - 3.0 * stable_block_height(metric, span)).abs() < 0.001);
+        let offset = stable_offset_within_block(1.0, 0, 87.0, span);
+        assert!((f32::from(offset) - 87.0).abs() < 0.001);
+        assert!((stable_fraction_within_block(offset, 87.0, span) - 0.5).abs() < 1e-6);
     }
 
     fn pointer_row(bounds: Bounds<Pixels>, block_index: usize) -> EditorPointerRowLayout {
@@ -38845,6 +39558,23 @@ mod tests {
             line_index: block_index,
             layout: None,
             visible_offset: 0,
+            cells: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// One table cell as the pointer sees it. The layout is an empty one: which cell answers for a
+    /// point depends only on where the cell was painted, never on what is written in it.
+    fn pointer_cell(left: f32, width: f32, visible_offset: usize) -> EditorPointerCellLayout {
+        EditorPointerCellLayout {
+            bounds: Bounds::new(
+                Point {
+                    x: px(left),
+                    y: px(0.0),
+                },
+                size(px(width), px(20.0)),
+            ),
+            layout: EditorTextLayout::Rich(TextLayout::default()),
+            visible_offset,
         }
     }
 
@@ -38891,6 +39621,53 @@ mod tests {
 
         // An empty band has nothing to resolve against.
         assert!(editor_pointer_row_for_selection(&[], point(0.0)).is_none());
+    }
+
+    /// Iteration 63: a rendered Markdown table row has no layout of its own — the table places the
+    /// cells, so the second column's glyphs are not where a layout of the concatenated cells would
+    /// put them. The cell under the pointer therefore has to answer for the row, and the reason this
+    /// is a test rather than an assumption is that the two rules it encodes are both load-bearing:
+    /// a point inside a cell must name *that* cell, and a point in the row's chrome — a column
+    /// divider, the padding around the table — must name the **nearest** cell rather than nothing,
+    /// which is what keeps a drag-selection alive as the pointer crosses a column boundary.
+    #[test]
+    fn a_table_row_answers_with_the_cell_under_the_pointer() {
+        // Three 100px columns with a 1px divider between them, as the renderer lays them out.
+        let cells = [
+            pointer_cell(0.0, 100.0, 0),
+            pointer_cell(101.0, 100.0, 5),
+            pointer_cell(202.0, 100.0, 10),
+        ];
+        let at = |x: f32| Point {
+            x: px(x),
+            y: px(10.0),
+        };
+        // Answer with the chosen cell's left edge, which is what distinguishes the three.
+        let chosen = |x: f32| {
+            pointer_cell_for_point(&cells, at(x)).map(|cell| f32::from(cell.bounds.left()))
+        };
+
+        // Inside a cell, that cell answers — at its first byte and at its last.
+        assert_eq!(chosen(0.0), Some(0.0));
+        assert_eq!(chosen(99.9), Some(0.0));
+        assert_eq!(chosen(101.0), Some(101.0));
+        assert_eq!(chosen(150.0), Some(101.0));
+        assert_eq!(chosen(250.0), Some(202.0));
+        assert_eq!(chosen(302.0), Some(202.0));
+
+        // In the 1px divider, the nearer of the two neighbours answers. Neither is zero distance, so
+        // this is the nearest-cell rule and not the containment rule.
+        assert_eq!(chosen(100.2), Some(0.0));
+        assert_eq!(chosen(100.8), Some(101.0));
+
+        // Outside the table entirely the edge cell answers, so a drag that leaves the table keeps
+        // selecting instead of dying at its edge.
+        assert_eq!(chosen(-500.0), Some(0.0));
+        assert_eq!(chosen(5000.0), Some(202.0));
+
+        // No cells is no cell answer, so the caller falls back to the row's own layout instead of
+        // being handed a cell that does not exist.
+        assert!(pointer_cell_for_point(&[], at(10.0)).is_none());
     }
 
     /// Iteration 47: autoscroll has to ramp in from the band's inner edge, stay off in the middle of

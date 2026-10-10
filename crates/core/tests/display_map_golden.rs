@@ -508,6 +508,60 @@ fn table_parser_ignores_escaped_and_inline_code_pipes() {
     assert_eq!(header.cells[1].text, "code|pipe");
 }
 
+/// A rendered row draws its cells and nothing else, so its visible text has to *be* the cells --
+/// no pipes, no padding, and no hidden Markdown left in either of them.
+///
+/// This is the property the renderer slices a prepared row by and the pointer maps a position
+/// through, so it is asserted as one rule over every cell rather than cell by cell: the row's
+/// visible text is the cells' texts concatenated, and each cell's recorded range names exactly its
+/// own text. The `\|` case is in here on purpose -- the backslash is syntax the table hides, and a
+/// row that kept it would be one byte wider than the cell it draws.
+#[test]
+fn a_rendered_table_row_visible_text_is_exactly_its_cells() {
+    for source in [
+        "| Name | Count |\n| :--- | ---: |\n| **Vault** | 2 |\n",
+        "| left\\|pipe | `code|pipe` |\n| --- | --- |\n| x | y |\n",
+        "| 日本語 | name |\n| --- | --- |\n| あ | verylongword |\n",
+        "| a |  |\n| --- | --- |\n|  | b |\n",
+    ] {
+        let map = build_display_map(source, Revision(70), usize::MAX);
+        for block in &map.blocks {
+            let Some(row) = block.table_row.as_ref() else {
+                continue;
+            };
+            let visible = block.visible_text();
+            let mut expected = String::new();
+            let mut cursor = 0usize;
+            for cell in &row.cells {
+                assert_eq!(
+                    cell.visible.start, cursor,
+                    "a cell's visible range must begin where the previous one ended"
+                );
+                assert_eq!(
+                    &visible[cell.visible.clone()],
+                    cell.text,
+                    "the row's visible text must hold the cell's text at the cell's own range"
+                );
+                assert_eq!(
+                    cell.visible.end - cell.visible.start,
+                    cell.text.len(),
+                    "a cell's visible range must be its text, byte for byte"
+                );
+                expected.push_str(&cell.text);
+                cursor = cell.visible.end;
+            }
+            assert_eq!(
+                visible, expected,
+                "the row's visible text is its cells concatenated"
+            );
+            assert!(
+                visible.len() < block.source.end.0 - block.source.start.0,
+                "a rendered row hides its chrome, so it must be shorter than its source: {visible:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn rendered_table_carries_table_level_column_metrics_shared_by_every_row() {
     // The widest cell of column 0 is the body row and the widest min-content run is `2026-09-11`;

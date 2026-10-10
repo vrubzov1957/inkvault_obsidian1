@@ -84,6 +84,16 @@ pub enum MarkdownTableRowKind {
 pub struct MarkdownTableCell {
     pub source: Range<SourceOffset>,
     pub text: String,
+    /// Where this cell's text sits inside its row's visible text.
+    ///
+    /// A rendered row draws its cells, so the projection hides the pipes and the padding between
+    /// them and the row's visible text is exactly the cells' texts concatenated. This is the range
+    /// of it that one cell owns, and it is recorded by the projection because that is where the
+    /// source→visible mapping exists: a cell holding `**bold**` draws four bytes fewer than it
+    /// holds, so a caller that sliced the row by the cell's own text length would be wrong by
+    /// exactly the hidden markers. `&block.visible_text()[cell.visible.clone()] == cell.text` holds
+    /// for every cell of every rendered row.
+    pub visible: Range<usize>,
     pub alignment: MarkdownTableAlignment,
 }
 

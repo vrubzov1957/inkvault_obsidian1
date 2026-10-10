@@ -32,6 +32,18 @@ struct TableLineInfo {
     alignments: Vec<MarkdownTableAlignment>,
 }
 
+/// One rendered table row, resolved as the pair the block needs: the row's cell metadata and the
+/// row's own runs.
+///
+/// The two are produced together because they define each other. A cell's visible range is where
+/// its own projection landed among the runs, and the runs *are* those projections -- so building
+/// the cells without the runs is exactly what let the drawn row and the row's visible text
+/// disagree, which is the defect this replaced.
+struct TableRowProjection {
+    row: MarkdownTableRow,
+    runs: Vec<VisualRun>,
+}
+
 #[derive(Clone, Copy)]
 struct VisualBlockContext {
     reveal_line: usize,
@@ -382,32 +394,42 @@ fn build_visual_block(
     } else {
         line_text_style(line.raw)
     };
-    let runs = match line.code_block {
-        Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
-            if show_source || active_code_group == Some(group) {
-                vec![VisualRun::Text {
+    // A rendered table row is projected from its cells rather than from its source, because the row
+    // *draws* the cells and the pipes between them are chrome. The cells and the runs are therefore
+    // resolved together, and the `match` below covers only the rows that are not a rendered table.
+    let (table_row, runs) =
+        if let Some(info) = table_info.filter(|_| !raw_reveal && code_block.is_none()) {
+            let projection = project_table_row(line, info);
+            (Some(projection.row), projection.runs)
+        } else {
+            let runs = match line.code_block {
+                Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
+                    if show_source || active_code_group == Some(group) {
+                        vec![VisualRun::Text {
+                            source: SourceOffset(line.start)..SourceOffset(line.end),
+                            text: line.raw.to_owned(),
+                            style: TextStyleId::Code,
+                        }]
+                    } else {
+                        vec![VisualRun::Hidden {
+                            source: SourceOffset(line.start)..SourceOffset(line.end),
+                        }]
+                    }
+                }
+                Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
                     source: SourceOffset(line.start)..SourceOffset(line.end),
                     text: line.raw.to_owned(),
                     style: TextStyleId::Code,
-                }]
-            } else {
-                vec![VisualRun::Hidden {
-                    source: SourceOffset(line.start)..SourceOffset(line.end),
-                }]
-            }
-        }
-        Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
-            source: SourceOffset(line.start)..SourceOffset(line.end),
-            text: line.raw.to_owned(),
-            style: TextStyleId::Code,
-        }],
-        None if raw_reveal => project_line_revealed(
-            line.raw,
-            line.start,
-            if show_source { None } else { reveal_cursor },
-        ),
-        None => project_line(line.raw, line.start),
-    };
+                }],
+                None if raw_reveal => project_line_revealed(
+                    line.raw,
+                    line.start,
+                    if show_source { None } else { reveal_cursor },
+                ),
+                None => project_line(line.raw, line.start),
+            };
+            (None, runs)
+        };
     VisualBlock {
         source: SourceOffset(line.start)..SourceOffset(line.end),
         line_index,
@@ -417,9 +439,7 @@ fn build_visual_block(
         code_language,
         list_content_start,
         task_marker,
-        table_row: table_info
-            .filter(|_| !raw_reveal && code_block.is_none())
-            .map(|info| build_markdown_table_row(line, info)),
+        table_row,
         block_style,
         runs,
     }
@@ -602,46 +622,128 @@ fn table_separator_alignment(cell: &str) -> Option<MarkdownTableAlignment> {
     })
 }
 
-fn build_markdown_table_row(line: &SourceLine<'_>, info: &TableLineInfo) -> MarkdownTableRow {
+/// Project one rendered table row into the row's cells and the row's own runs.
+///
+/// A rendered row draws its cells, not its source: the pipes and the padding around them are chrome
+/// the reader never sees. The row's runs therefore carry each cell's own inline projection and hide
+/// the chrome between them, so the row's visible text is exactly the cells' texts concatenated.
+/// That is the one property the renderer needs -- it draws each cell by slicing the prepared row --
+/// and the one the pointer needs to map a position inside a cell back to a source byte.
+///
+/// Each cell records where its text landed ([`MarkdownTableCell::visible`]). The offsets cannot be
+/// recovered from the cell texts alone, because a cell holding `**bold**` draws four bytes fewer
+/// than it holds.
+fn project_table_row(line: &SourceLine<'_>, info: &TableLineInfo) -> TableRowProjection {
     let ranges = split_table_cells(line.raw).unwrap_or_default();
-    let cells = info
-        .alignments
-        .iter()
-        .enumerate()
-        .map(|(index, alignment)| {
-            let relative = ranges
-                .get(index)
-                .cloned()
-                .unwrap_or(line.raw.len()..line.raw.len());
-            let source =
-                SourceOffset(line.start + relative.start)..SourceOffset(line.start + relative.end);
-            let text = line
-                .raw
-                .get(relative.clone())
-                .map(|cell| {
-                    visible_run_text(&project_inline(
-                        cell,
-                        line.start + relative.start,
-                        TextStyleId::Body,
-                        RevealMode::inactive(),
-                    ))
-                    .replace("\\|", "|")
-                })
-                .unwrap_or_default();
-            MarkdownTableCell {
+    let mut runs: Vec<VisualRun> = Vec::new();
+    let mut cells = Vec::with_capacity(info.alignments.len());
+    let mut cursor = 0usize;
+    let mut visible = 0usize;
+    for (index, alignment) in info.alignments.iter().enumerate() {
+        let relative = ranges
+            .get(index)
+            .cloned()
+            .unwrap_or(line.raw.len()..line.raw.len());
+        // Everything between the previous cell and this one is chrome: the closing pipe of the
+        // previous cell, the padding on either side of it and this cell's opening pipe. Hidden
+        // rather than dropped, so the bytes stay addressable for the mapping in the other
+        // direction -- a selection that spans two cells covers the pipe in source space even
+        // though there is nothing to paint for it.
+        if relative.start > cursor {
+            runs.push(VisualRun::Hidden {
+                source: SourceOffset(line.start + cursor)
+                    ..SourceOffset(line.start + relative.start),
+            });
+        }
+        let text = line.raw.get(relative.clone()).unwrap_or("");
+        let cell_runs = project_table_cell(text, line.start + relative.start);
+        let cell_text = visible_run_text(&cell_runs);
+        let end = visible + cell_text.len();
+        runs.extend(cell_runs);
+        cells.push(MarkdownTableCell {
+            source: SourceOffset(line.start + relative.start)
+                ..SourceOffset(line.start + relative.end),
+            text: cell_text,
+            visible: visible..end,
+            alignment: *alignment,
+        });
+        visible = end;
+        cursor = relative.end;
+    }
+    if cursor < line.raw.len() {
+        runs.push(VisualRun::Hidden {
+            source: SourceOffset(line.start + cursor)..SourceOffset(line.start + line.raw.len()),
+        });
+    }
+    TableRowProjection {
+        row: MarkdownTableRow {
+            kind: info.kind,
+            group: info.group,
+            cells,
+            // Filled in by `attach_table_column_metrics` once every row of every table exists.
+            columns: Arc::new(MarkdownTableColumns::default()),
+        },
+        runs,
+    }
+}
+
+/// Project one table cell, hiding the `\|` escape as the pipe it stands for.
+///
+/// The row splitter reads `\|` as a literal pipe inside a cell instead of as a delimiter, and a
+/// rendered table draws the pipe and not the backslash -- so the backslash is Markdown syntax and
+/// has to be hidden like any other delimiter. Inline projection knows nothing about tables and
+/// would keep both bytes as text, which would make the drawn cell one byte wider than the cell's
+/// own text and would let a selection cover a backslash nobody can see. A replacement run says
+/// exactly that: two source bytes, one visible pipe.
+fn project_table_cell(text: &str, start: usize) -> Vec<VisualRun> {
+    let mut runs = Vec::new();
+    for run in project_inline(text, start, TextStyleId::Body, RevealMode::inactive()) {
+        let VisualRun::Text {
+            source,
+            text,
+            style,
+        } = run
+        else {
+            runs.push(run);
+            continue;
+        };
+        // Only a run whose text is its source verbatim can be split by byte: a run that already
+        // collapsed something has no per-byte rendering to split. Inline projection never produces
+        // such a run, so this is a guard against a future projector rather than a case in the data.
+        if source.end.0.saturating_sub(source.start.0) != text.len() {
+            runs.push(VisualRun::Text {
                 source,
                 text,
-                alignment: *alignment,
+                style,
+            });
+            continue;
+        }
+        let mut cursor = 0usize;
+        while let Some(offset) = text[cursor..].find("\\|") {
+            let at = cursor + offset;
+            if at > cursor {
+                runs.push(VisualRun::Text {
+                    source: SourceOffset(source.start.0 + cursor)
+                        ..SourceOffset(source.start.0 + at),
+                    text: text[cursor..at].to_owned(),
+                    style,
+                });
             }
-        })
-        .collect();
-    MarkdownTableRow {
-        kind: info.kind,
-        group: info.group,
-        cells,
-        // Filled in by `attach_table_column_metrics` once every row of every table exists.
-        columns: Arc::new(MarkdownTableColumns::default()),
+            runs.push(VisualRun::Replacement {
+                source: SourceOffset(source.start.0 + at)..SourceOffset(source.start.0 + at + 2),
+                label: "|".to_owned(),
+            });
+            cursor = at + 2;
+        }
+        if cursor < text.len() {
+            runs.push(VisualRun::Text {
+                source: SourceOffset(source.start.0 + cursor)..SourceOffset(source.end.0),
+                text: text[cursor..].to_owned(),
+                style,
+            });
+        }
     }
+    runs
 }
 
 /// Resolve table-level column metrics and share them across the rows of each table.

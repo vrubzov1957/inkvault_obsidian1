@@ -76,3 +76,7 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0070: Iteration 61 fourth correction — the band is the authority, and the minimap fits or drifts](0070-iteration-61-fourth-correction-the-band-is-the-authority.md)
 - [ADR-0071: Iteration 61 fifth correction — the minimap follows the specified model](0071-iteration-61-fifth-correction-the-minimap-follows-the-specified-model.md)
 - [ADR-0072: Iteration 62 — one authority for the band, an honest drift, and a click that travels](0072-iteration-62-one-authority-for-the-band-an-honest-drift-and-a-click-that-travels.md)
+- [ADR-0073: Iteration 63 — a drag in pixels, a reveal before the jump, and a table that selects](0073-iteration-63-a-drag-in-pixels-a-reveal-before-the-jump-and-a-table-that-selects.md)
+- [ADR-0074: Iteration 63 correction — a drag names a source-line position, and the round trip must be the identity](0074-iteration-63-correction-a-drag-names-a-source-line-position-and-the-round-trip-is-the-identity.md)
+- [ADR-0075: Iteration 63 second correction — the in-block offset is a distance into the block](0075-iteration-63-second-correction-the-in-block-offset-is-a-distance-into-the-block.md)
+- [ADR-0076: Iteration 63 third correction — a drag is painted where it wrote, and a block is as tall as it paints](0076-iteration-63-third-correction-a-drag-is-painted-where-it-wrote-and-a-block-is-as-tall-as-it-paints.md)
