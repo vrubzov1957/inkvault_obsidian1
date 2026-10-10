@@ -1695,6 +1695,12 @@ assert "let span = visible_visual_rows;" in chunk
 assert ".bounds_for_item(" not in chunk
 ui=Path("crates/app/src/ui/minimap.rs").read_text()
 assert "let slider = span.min(total).min(panel);" in ui
+# The extent is a *count of rows*, never the difference between two rows: the viewport start row
+# saturates at the document last row at the bottom of a note, and subtracting it collapsed the band to
+# the editor bottom padding exactly there (ADR-0072).
+assert "viewport_end_row" not in ui, (
+    "the band extent must never be derived from the viewport end row"
+)
 PY2'
 check "Iteration 26 editor selection uses a dedicated persisted-theme semantic color" bash -c 'grep -q '"'"'"editor.selection.background": "#313F5CFF"'"'"' crates/app/assets/themes/inkvault-classic.json && grep -q '"'"'"editor.selection.background": "#344A68FF"'"'"' crates/app/assets/themes/inkvault-aurora.json && gq -q "EditorSelectionBackground" crates/app/src/theme/mod.rs && gq -q "EDITOR_SELECTION_BG" crates/app/src/ui/shell.rs crates/app/src/ui/editor_block.rs && gq -q "pub theme: ThemeSelection" crates/core/src/vault/metadata.rs'
 check "Iteration 26 context menus use an occluding backdrop so clicking a trigger again closes first" bash -c 'python3 - <<"PY2"
@@ -2036,7 +2042,12 @@ check "Iteration 38 metadata tooltips avoid the hovered file or breadcrumb with 
 check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "SPELLCHECK_DEBOUNCE" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window.rs && gq -q "wavy: true" crates/app/src/ui/editor_block.rs && gq -q "misspelling_uses_wavy_system_style_without_replacing_selection_background" crates/app/src/ui/editor_block.rs'
 check "Iteration 38 global create is root-scoped while folder context menus provide the parent" bash -c 'gq -A8 "fn spawn_create" crates/app/src/ui/window.rs | grep -q "spawn_create_with_parent(folder, None)" && gq -q "fn context_create_parent" crates/app/src/ui/window.rs && gq -q "spawn_create_with_parent(false, note_parent.clone())" crates/app/src/ui/window.rs && gq -q "spawn_create_with_parent(true, folder_parent.clone())" crates/app/src/ui/window.rs'
 check "Iteration 38 tree toolbar toggles all folders and exposes action tooltips" bash -c 'gq -q "Collapse all folders" crates/app/src/ui/window.rs && gq -q "Expand all folders" crates/app/src/ui/window.rs && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window.rs | grep -q "this.vault.expanded.clear()" && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window.rs | grep -q "collect()" && gq -A30 "fn tree_sort_button" crates/app/src/ui/window.rs | grep -q "tooltip" && gq -A35 "fn new_note_button" crates/app/src/ui/window.rs | grep -q "tooltip" && gq -A35 "fn new_folder_button" crates/app/src/ui/window.rs | grep -q "tooltip"'
-check "Iteration 38 minimap distinguishes click animation from viewport-marker drag" bash -c 'gq -q "MINIMAP_DRAG_THRESHOLD_PX" crates/app/src/ui/window.rs && gq -q "fn minimap_click_progress" crates/app/src/ui/window.rs && gq -q "fn begin_minimap_gesture" crates/app/src/ui/window.rs && gq -q "pressed_on_marker" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_started" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_ended" crates/app/src/ui/window.rs && gq -q "viewport_marker_fraction" crates/app/src/ui/minimap.rs && gq -q "the_band_fraction_matches_the_painted_band" crates/app/src/ui/minimap.rs'
+# Iteration 62 replaced the content-space click mapping (`minimap_click_progress`, which named a row in
+# the atlas picture) with the scrollbar-position rule (`scrollbar_track_progress`), and made the click
+# travel through the editor own tween. The guard keeps its own invariant -- a click animates while a
+# viewport-marker drag is a direct move -- so it now pins the shared progress rule and the tween request
+# on the click path instead of the deleted mapping.
+check "Iteration 38 minimap distinguishes click animation from viewport-marker drag" bash -c 'gq -q "MINIMAP_DRAG_THRESHOLD_PX" crates/app/src/ui/window.rs && gq -q "fn scrollbar_track_progress" crates/app/src/ui/window.rs && gq -q "fn begin_minimap_gesture" crates/app/src/ui/window.rs && gq -A80 "fn begin_minimap_gesture" crates/app/src/ui/window.rs | grep -q "animate_editor_scroll_to_progress" && gq -q "pressed_on_marker" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_started" crates/app/src/ui/window.rs && gq -q "scrollbar_drag_ended" crates/app/src/ui/window.rs && gq -q "viewport_marker_fraction" crates/app/src/ui/minimap.rs && gq -q "the_band_fraction_matches_the_painted_band" crates/app/src/ui/minimap.rs'
 check "Iteration 38 architecture decision and report are bundled" bash -c 'test -f docs/adr/0029-iteration-38-editor-input-spellcheck-and-minimap-gesture.md && gq -q "ADR-0029" docs/adr/README.md && gq -q "35.16. Iteration 38" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-38-report.md'
 
 # Iteration 39: caret/viewport ownership, exact minimap pointer geometry, cross-platform system
@@ -2054,7 +2065,7 @@ check "Iteration 39 architecture decision and report are bundled" bash -c 'test 
 # system-language spelling, selection replacement, index-health repair/telemetry and sidebar state.
 check "Iteration 40 edit reveal follows viewport edges without recentering or restoring the virtual title" bash -c 'gq -q "queue_active_caret_reveal_after_layout()" crates/app/src/ui/window.rs && gq -q "edit_reveal_never_recenters_a_caret_that_is_already_visible" crates/app/src/ui/window.rs && ! gq -q "pending_caret_reveal_center_when_low" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window.rs && ! gq -q "caret_visibility_scroll_delta_with_policy" crates/app/src/ui/window.rs && gq -q "preserve_scroll" crates/app/src/ui/window.rs && gq -q "smallest coherent invalidation" crates/app/src/ui/window.rs'
 check "Iteration 40 native text input and paste replace the active editor selection" bash -c 'gq -q "fn editor_platform_replacement_range" crates/app/src/ui/window.rs && gq -q "platform_text_input_prefers_nonempty_editor_selection_over_collapsed_native_range" crates/app/src/ui/window.rs && gq -A45 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "document.editor.insert" && gq -A45 "fn paste_editor_clipboard" crates/app/src/ui/window.rs | grep -q "platform_edit_applied"'
-check "Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling" bash -c 'gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window.rs | grep -q "minimap_click_progress(local_ratio" && gq -q "grab_offset_fraction" crates/app/src/ui/window.rs && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "grab_offset_fraction" && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "let target = (top / travel).clamp(0.0, 1.0);" && gq -A30 "fn scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs | grep -q "gesture.dragging"'
+check "Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling" bash -c 'gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window.rs | grep -q "scrollbar_track_progress(visible_fraction, local_ratio)" && gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window.rs | grep -q "animate_editor_scroll_to_progress(target, viewport_height, cx)" && gq -q "grab_offset_fraction" crates/app/src/ui/window.rs && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "grab_offset_fraction" && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window.rs | grep -q "let target = (top / travel).clamp(0.0, 1.0);" && gq -A30 "fn scroll_editor_from_minimap_wheel" crates/app/src/ui/window.rs | grep -q "gesture.dragging"'
 check "Iteration 40 spelling discovers and intersects user/system dictionaries on macOS and Windows" bash -c 'gq -q "userPreferredLanguages" crates/app/src/platform/macos.rs && gq -q "availableLanguages" crates/app/src/platform/macos.rs && gq -q "Get-WinUserLanguageList" crates/app/src/platform/windows.rs && gq -q "get_SupportedLanguages" crates/app/src/platform/windows.rs && gq -q "Cyrillic" crates/app/src/platform/macos.rs crates/app/src/platform/windows.rs && gq -q "common = common.filter" crates/app/src/platform/macos.rs && gq -q "common.IntersectWith(misses)" crates/app/src/platform/windows.rs'
 check "Iteration 40 search health audit compares files, FTS and source metadata before targeted repair" bash -c 'gq -q "pub struct IndexExpectedDocument" crates/search-index/src/model.rs && gq -q "AuditDocuments" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "document_audit_rows" crates/search-index/src/lib.rs && gq -q "fts_document_paths" crates/search-index/src/lib.rs && gq -q "outdated_paths" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "health-audit expected=" crates/app/src/ui/window.rs && gq -q "health-repair repaired=" crates/app/src/ui/window.rs'
 check "Iteration 40 search diagnostics are guaranteed visible when render diagnostics are enabled" bash -c 'gq -q "console_diagnostics = enabled || env_enabled(\"INKVAULT_RENDER_TELEMETRY\")" crates/app/src/diagnostics.rs && test "$(grep -c "\[search-telemetry\]" crates/app/src/ui/window.rs)" -ge 6'
@@ -2720,7 +2731,7 @@ assert ".left(px(-rename_scroll))" in title, "the inline title text box must be 
 assert "inline_title_bounds" in title, "the offset must be computed against the painted row width"
 assert "bounds_capture" in title, "the row must capture its painted width"
 PY51A'
-check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "the_map_drifts_by_the_documented_fraction_of_the_panel" crates/app/src/ui/minimap.rs && gq -q "minimap_band_geometry" crates/app/src/ui/window.rs && gq -q "minimap_click_progress" crates/app/src/ui/window.rs && gq -q "apply_scrollbar_progress" crates/app/src/ui/window.rs && python3 - <<"PY51B"
+check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "the_map_drifts_by_the_documented_fraction_of_the_panel" crates/app/src/ui/minimap.rs && gq -q "minimap_band_geometry" crates/app/src/ui/window.rs && gq -q "scrollbar_track_progress" crates/app/src/ui/window.rs && gq -q "apply_scrollbar_progress" crates/app/src/ui/window.rs && python3 - <<"PY51B"
 from pathlib import Path
 ui = Path("crates/app/src/ui/minimap.rs").read_text()
 # The marker keeps being painted from the viewport rows; the lock is a placement, not a second
@@ -2729,11 +2740,14 @@ assert "pub fn minimap_scroll_geometry(" in ui
 assert "pub fn minimap_map_offset(" in ui
 window = Path("crates/app/src/ui/window.rs").read_text()
 gesture = window[window.index("fn begin_minimap_gesture"):window.index("fn editor_is_historical_preview")]
-assert "minimap_click_progress" in gesture, (
-    "a track click centres the viewport on the clicked row, as Sublime Text does"
+assert "scrollbar_track_progress" in gesture, (
+    "a track click names a scrollbar position, and the editor scrollbar is the source of truth"
+)
+assert "animate_editor_scroll_to_progress" in gesture, (
+    "a click travels there through the editor own tween, the same ease a find hit or a page turn uses"
 )
 assert "animate_editor_to_minimap_ratio" not in gesture, (
-    "the click animation tween is gone: the click goes through the scrollbar progress"
+    "the old ratio tween is gone: the click goes through the scrollbar progress"
 )
 assert "page_editor_viewport" not in gesture, (
     "no paging either: one gesture, one answer, derived from the scroll position"
@@ -5321,14 +5335,19 @@ assert ".bounds_for_item(" not in view, (
 )
 
 ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
-# One geometry, one place: the band is p * (1 - s) and the drift is p * (H_map - H_view).
+# One geometry, one place: the band top is the scrollbar own progress over the band free travel, and the
+# drift is its own bounded function, so the specification worked example stays testable.
 rule_start = ui.index("fn minimap_scroll_geometry(")
 rule = ui[rule_start : ui.index("\n}\n", rule_start)]
 assert "let slider = span.min(total).min(panel);" in rule, rule
-assert "let top = p * (panel - slider).max(0.0);" in rule, rule
+assert "let travel = (total.min(panel) - slider).max(0.0);" in rule, rule
+assert "let top = progress.clamp(0.0, 1.0) * travel;" in rule, rule
 tight_ui = re.sub(r"\s+", "", ui)
-assert "fnminimap_map_offset(total_rows:f32,panel_rows:f32,p:f32)" in tight_ui, (
-    "the drift must be its own function, so the spec example is testable"
+assert (
+    "fnminimap_map_offset(viewport_start_row:f32,band_top_rows:f32,total_rows:f32,panel_rows:f32,)"
+) in tight_ui, "the drift must be its own function, so the spec example is testable"
+assert "letmax_offset=(total_rows.max(1.0)-panel_rows.max(1.0)).max(0.0);" in tight_ui, (
+    "the drift must be bounded to H_map - H_view, or the atlas slides past its own end"
 )
 # The scrollbar is the source of truth: no independent window state, and no fit rule (a fitted panel
 # is what made the band a hairline on a long note).
@@ -5507,22 +5526,30 @@ def body(source, name):
 def tight(chunk):
     return re.sub(r"\s+", "", chunk)
 
-# A press on the empty track JUMPS to the clicked position, animated through the scrollbar progress --
-# identical to a click on the minimap (ADR-0071 fifth-correction note). The editor scrollbar delegates
-# to the minimap own click math so a press at the same height lands on the same row; the other
-# scrollbars centre the clicked fraction directly. The old "page the surface" gesture is gone.
+# A press on the empty track names a scroll position, and the editor travels there through its own
+# tween -- identical to a click on the minimap (ADR-0072). The clicked fraction is a *scrollbar*
+# fraction, not a place in the minimap picture, so a press at the same screen height means the same
+# progress on either surface. The old content-space click math and the older "page the surface"
+# gesture are both gone.
 jump = tight(body(s, "jump_scrollbar_from_pointer"))
 assert "letclick_fraction=((pointer_y-origin_y)/viewport_height).clamp(0.0,1.0);" in jump, (
-    "the clicked track height names a document fraction exactly as the minimap panel does"
+    "the clicked track height names a scroll fraction"
 )
-assert "ifkind==ScrollbarKind::Editor{self.minimap_click_progress(click_fraction)" in jump, (
-    "the editor track press reuses the minimap click math so both land on the same row"
+assert "lettarget=self.scrollbar_track_progress(visible_fraction,click_fraction);" in jump, (
+    "the press must name a scrollbar position, which is the one rule the minimap shares"
 )
+assert (
+    "ifkind==ScrollbarKind::Editor{self.animate_editor_scroll_to_progress(target,viewport_height,cx);}"
+    in jump
+), "the editor track press must travel through the editor own ease"
 assert "self.apply_scrollbar_progress(kind,target,viewport_height,cx);" in jump, (
-    "the animated scrollbar progress carries the move, the same easing a minimap click uses"
+    "the list scrollbars take the move directly: a list has no tween in this app"
+)
+assert "minimap_click_progress" not in tight(s), (
+    "the content-space click mapping is gone: a click names a scroll position, not a row in the picture"
 )
 assert "page_editor_viewport" not in jump, (
-    "the editor track press no longer pages -- it jumps to the clicked row"
+    "the editor track press no longer pages -- it travels to the clicked position"
 )
 assert "page_scrollbar_from_pointer" not in tight(s), (
     "the page-the-surface gesture must be gone, not merely renamed"
@@ -5638,6 +5665,15 @@ assert "lety=-(offset_rows*pitch)/scale_factor;" in tight_ui, (
 assert "lettop=(top_rows*pitch)/scale_factor;" in tight_ui, (
     "the band top is p * (H_view - H_slider), which touches the panel top and bottom at the ends"
 )
+# The band position comes from the editor scrollbar own progress -- one authority for the band and
+# the thumb (ADR-0072) -- and never from the atlas own rows, which is the frame that ran apart from the
+# scrollbar units on a wrapped note.
+assert "lettop=progress.clamp(0.0,1.0)*travel;" in tight_ui, (
+    "the band must be placed by the scrollbar progress, not by the atlas own rows"
+)
+assert "letoffset=minimap_map_offset(viewport_start_row,top,total,panel);" in tight_ui, (
+    "the drift must be measured from the row the viewport starts at"
+)
 # The band height is fixed during a scroll, and the band never leaves the panel.
 assert "letviewport_height=((slider_rows*pitch)/scale_factor)" in tight_ui, tight_ui
 # The pointer gestures go through the same geometry the painter uses.
@@ -5650,18 +5686,25 @@ from pathlib import Path
 window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 tight = re.sub(r"\s+", "", window)
 
-# The thumb anchor is gone: the band is computed from the scroll progress, so it can never be pinned.
+# The thumb anchor is gone: the band is placed by the scrollbar progress, so it can never be pinned.
 assert "minimap_marker_anchor_fraction" not in tight, (
     "the thumb anchor is what pinned the band, which is the lag the field reported"
 )
 assert "fnminimap_band_geometry(&self)->Option<(f32,f32,f32,f32)>{" in tight, (
     "the pointer gestures must go through the one geometry the painter uses"
 )
-assert "let(p,slider,_top)=crate::ui::minimap::minimap_scroll_geometry(total,start,end,panel_rows);" in tight, (
-    "the geometry must be the painter own function, not a second opinion"
+assert (
+    "let(slider,_top,offset)=crate::ui::minimap::minimap_scroll_geometry(total,start,rows,panel_rows,progress);"
+    in tight
+), "the geometry must be the painter own function, not a second opinion"
+assert "letpanel_rows=self.minimap_texture_cache.borrow().panel_rows();" in tight, (
+    "the gestures must measure against the exact panel the painter drew, not a ceiling of it"
 )
-assert "crate::ui::minimap::minimap_map_offset(total,panel_rows,p);" in tight, (
-    "the map offset must be computed from the same p the painter used"
+assert "letprogress=self.minimap_scroll_progress();" in tight, (
+    "the band and the thumb must read one progress: the editor scrollbar own"
+)
+assert "self.scrollbar_metrics(ScrollbarKind::Editor)" in tight, (
+    "the one progress is the editor scrollbar own, which is the source of truth"
 )
 PY61C'
 check "Iteration 61 the scroll tween keeps its length and the cadence is unchanged" bash -c 'python3 - <<"PY61D"
@@ -5709,6 +5752,143 @@ check "Iteration 61 decision record and report are bundled" bash -c '
   grep -q "ADR-0071" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0071-iteration-61-fifth-correction-the-minimap-follows-the-specified-model.md &&
   test -f docs/iteration_reports/inkvault-iteration-61-report.md
+'
+
+# Iteration 62: the minimap band and the editor scrollbar thumb are placed by one progress, the drift is
+# measured from the row the viewport starts at, and a click travels through the editor own tween while
+# a drag stays a direct move.
+check "Iteration 62 the minimap band and the scrollbar thumb share one progress" bash -c 'python3 - <<"PY62A"
+import re
+from pathlib import Path
+
+ui = Path("crates/app/src/ui/minimap.rs").read_text(encoding="utf-8")
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+flat = re.sub(r"\s+", "", window)
+
+def body(source, name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+def tight(chunk):
+    return re.sub(r"\s+", "", chunk)
+
+# The band position is the scrollbar own progress over the band free travel, so the two indicators
+# cannot disagree; the frame that ran apart from the scrollbar units on a wrapped note is gone.
+rule_start = ui.index("fn minimap_scroll_geometry(")
+rule = ui[rule_start : ui.index("\n}\n", rule_start)]
+assert "let travel = (total.min(panel) - slider).max(0.0);" in rule, rule
+assert "let top = progress.clamp(0.0, 1.0) * travel;" in rule, rule
+assert "progress: f32," in ui, "the progress must be an input, not re-derived from the atlas rows"
+
+# The extent is a count of the viewport own rows and never a difference of rows: the start row saturates
+# at the document last row at the bottom of a note, and subtracting it collapsed the band there.
+view = window[window.index("fn minimap_viewport_rows"):window.index("fn minimap_pointer_ratio")]
+assert "let span = visible_visual_rows;" in view, view
+assert "(start, span)" in view, "the viewport rows must be returned as a count, not an end row"
+
+# One panel height, the painter own exact value, published to the gestures.
+assert "cache.panel_rows = panel_rows;" in ui, ui
+assert "pub fn panel_rows(&self) -> f32 {" in ui, ui
+assert "visible_row_capacity" not in ui, "the ceiled capacity is gone: it disagreed with the paint"
+
+# The one progress the band reads is the editor scrollbar own, through one helper, and both the geometry
+# the gestures use and the hit test the press uses read it.
+assert "fnminimap_scroll_progress(&self)->f32{" in flat, flat
+assert "self.scrollbar_metrics(ScrollbarKind::Editor)" in flat, flat
+band = tight(body(window, "minimap_band_geometry"))
+assert "letprogress=self.minimap_scroll_progress();" in band, band
+assert "letpanel_rows=self.minimap_texture_cache.borrow().panel_rows();" in band, band
+assert "crate::ui::minimap::minimap_scroll_geometry(total,start,rows,panel_rows,progress)" in band, (
+    band
+)
+gesture = tight(body(window, "begin_minimap_gesture"))
+assert "letprogress=self.minimap_scroll_progress();" in gesture, (
+    "the marker hit test must be measured at the progress the band is painted at"
+)
+
+# The offset is bounded to H_map - H_view, so the atlas can never slide past its own end.
+offset = ui[ui.index("fn minimap_map_offset("):ui.index("\n}\n", ui.index("fn minimap_map_offset("))]
+assert "let max_offset = (total_rows.max(1.0) - panel_rows.max(1.0)).max(0.0);" in offset, offset
+assert "(viewport_start_row - band_top_rows).clamp(0.0, max_offset)" in offset, offset
+PY62A'
+check "Iteration 62 a click travels through the editor tween and a drag stays a direct move" bash -c 'python3 - <<"PY62B"
+import re
+from pathlib import Path
+
+s = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+flat = re.sub(r"\s+", "", s)
+
+def body(source, name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+def tight(chunk):
+    return re.sub(r"\s+", "", chunk)
+
+# A click names a scrollbar position: the clicked height becomes a progress, and the clicked point ends
+# up the centre of the viewport -- the rule the three list scrollbars already used.
+track = tight(body(s, "scrollbar_track_progress"))
+assert "(click_fraction-visible_fraction/2.0).clamp(0.0,1.0)" in track, track
+
+# The click travels through the editor own tween, in progress space, so the last frame reaches the real
+# bottom of the note through `apply_scrollbar_progress` -- the same path a drag takes directly.
+animate = tight(body(s, "animate_editor_scroll_to_progress"))
+assert "forstepin1..=frames{" in animate, animate
+assert "Timer::after(EDITOR_SCROLL_TWEEN_FRAME).await;" in animate, animate
+assert "letframes=EDITOR_SCROLL_TWEEN_FRAMES;" in animate, (
+    "the click must use the editor own tween length, not a second animation"
+)
+assert "editor_scroll_eased(step,frames)" in animate, (
+    "the click must use the one ease curve the rest of the editor uses"
+)
+assert "workspace.apply_scrollbar_progress(ScrollbarKind::Editor,progress,viewport_height,cx,);" in animate, (
+    "each frame must move through the one progress-to-scroll path"
+)
+assert "workspace.editor_scroll_tween_generation!=generation" in animate, (
+    "the tween must be owned by the editor generation, so a drag or a page turn cancels it"
+)
+assert "self.disable_read_aloud_follow_for_manual_scroll();" in animate, (
+    "a press is a manual scroll: it ends follow and drops any in-flight app tween"
+)
+
+# Both click surfaces ask for the animation, and neither asks for anything else.
+gesture = tight(body(s, "begin_minimap_gesture"))
+assert "self.animate_editor_scroll_to_progress(target,viewport_height,cx);" in gesture, gesture
+assert "minimap_click_progress" not in flat, (
+    "the content-space click mapping is gone: a click names a scroll position"
+)
+jump = tight(body(s, "jump_scrollbar_from_pointer"))
+assert "self.animate_editor_scroll_to_progress(target,viewport_height,cx);" in jump, jump
+
+# A drag is a direct move, never a tween: the hand is the smoothing (ADR-0067).
+for name in ("update_scrollbar_drag", "update_minimap_drag"):
+    drag = tight(body(s, name))
+    assert "request_editor_scroll_tween" not in drag, name
+    assert "request_animated_editor_scroll" not in drag, name
+    assert "animate_editor_scroll_to_progress" not in drag, name
+    assert "self.apply_scrollbar_progress(" in drag, (
+        name + " must move the list directly, one pointer position at a time"
+    )
+PY62B'
+check "Iteration 62 decision record and report are bundled" bash -c '
+  test -f docs/adr/0072-iteration-62-one-authority-for-the-band-an-honest-drift-and-a-click-that-travels.md &&
+  grep -q "ADR-0072" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0072-iteration-62-one-authority-for-the-band-an-honest-drift-and-a-click-that-travels.md &&
+  test -f docs/iteration_reports/inkvault-iteration-62-report.md
 '
 
 audit_end_ms=$(date +%s)

@@ -16086,6 +16086,12 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The minimap band's rows: `(the row the viewport starts at, how many rows the viewport shows)`.
+    ///
+    /// The second number is a **count of rows**, never an end row. Returning the end row and letting
+    /// the painter subtract made the band collapse at the very bottom of a note: `viewport_start_row`
+    /// saturates at the document's last row there, so the difference shrank to the editor's bottom
+    /// padding -- a sliver of a band exactly when the reader had reached the end (ADR-0072).
     fn minimap_viewport_rows(&self, map: &DisplayMap) -> (f32, f32) {
         let Some(snapshot) = self.minimap_snapshot.as_ref() else {
             return (0.0, 1.0);
@@ -16127,17 +16133,16 @@ impl WorkspaceWindow {
         let max_top_units = (total_source_units - stable_visible_units + padding_units).max(0.0);
         let top_source_units = frame.top_units.clamp(0.0, max_top_units);
         let total_visual = snapshot.visual_row_count.max(1) as f32;
-        // The marker's extent and position live in a space that includes the editor's free space past
-        // the last line: the panel is a 1:1 miniature in rows, so the padding is the same number of
-        // rows here as it is in the editor, and the marker's bottom can reach the padded end instead of
-        // stopping at the last row of text.
-        let virtual_total = total_visual + padding_units;
+        // The marker's *position* is the wrap-mapped row of the viewport's top source unit. It is the
+        // honest answer to "which row is the editor showing first", and the painter uses it to place
+        // the atlas so the band covers exactly that row -- including on a wrapped note, where this row
+        // runs ahead of the scrollbar's own progress.
         let start = crate::ui::minimap::visual_row_for_source_units(
             snapshot,
             total_source_units,
             top_source_units,
         )
-        .clamp(0.0, virtual_total);
+        .clamp(0.0, total_visual);
         // The marker's *extent* is a count of the visual rows the reader can see, and that is a property
         // of the viewport alone: one row of body text is `editor_page_metric_row_height()` px (the same
         // settings-derived pitch `editor_scrollbar_units` uses), so the viewport covers
@@ -16157,8 +16162,21 @@ impl WorkspaceWindow {
             .max(1.0)
             .min(total_visual);
         let span = visible_visual_rows;
-        let end = (start + span).clamp(start, virtual_total);
-        (start, end.max((start + 1.0).min(virtual_total)))
+        (start, span)
+    }
+
+    /// The editor scrollbar's own progress -- `0.0` at the top of the note, `1.0` at its bottom.
+    ///
+    /// This is the one authority the minimap's band and the map's drift are derived from (ADR-0072).
+    /// The band used to compute its own progress from the map's visual rows, which is a *different*
+    /// frame from the scrollbar's stable source-line units: on a note whose lines wrap the two ran
+    /// slightly apart, which is the desync the field reported. Reading the scrollbar's number instead
+    /// makes the band and the thumb the same statement about the same viewport by construction.
+    fn minimap_scroll_progress(&self) -> f32 {
+        self.scrollbar_metrics(ScrollbarKind::Editor)
+            .map_or(0.0, |(_origin_y, _viewport_height, _visible, progress)| {
+                progress
+            })
     }
 
     /// The editor's own bottom padding, in editor body rows.
@@ -17000,41 +17018,43 @@ impl WorkspaceWindow {
 
     /// The band's share of the panel, `H_slider / H_view`, from the one geometry the painter uses.
     ///
-    /// The band is the only thing a pointer gesture may name (ADR-0071): its height is fixed while the
-    /// viewport, the scale and the document are, and its position is `p * (1 - s)`. `None` when there is
-    /// no minimap to point at.
+    /// The band is the only thing a pointer gesture may name (ADR-0072): its height is fixed while the
+    /// viewport, the scale and the document are, and its position is the scrollbar's progress over the
+    /// band's own free travel. `None` when there is no minimap to point at.
     fn minimap_band_scale(&self) -> Option<f32> {
-        let (panel_rows, _p, slider, _offset) = self.minimap_band_geometry()?;
+        let (panel_rows, _progress, slider, _offset) = self.minimap_band_geometry()?;
         Some((slider / panel_rows).clamp(0.0, 1.0))
     }
 
-    /// The scroll progress a click at panel fraction `ratio` asks for.
+    /// The scroll progress a press at `click_fraction` of a scrollbar-height column asks for.
     ///
-    /// `contentY = clickY + mapOffset`, then `scrollTop = contentY / s - H_view / 2`: the clicked row
-    /// ends up in the middle of the viewport. The drift has to be added back first, because the map is
-    /// translated rather than clipped.
-    fn minimap_click_progress(&self, ratio: f32) -> Option<f32> {
-        let (panel_rows, _p, slider, offset) = self.minimap_band_geometry()?;
-        let content_row = ratio.clamp(0.0, 1.0) * panel_rows + offset;
-        let top_row = content_row - slider / 2.0;
-        let travel = (self.minimap_total_rows()? - slider).max(1.0);
-        Some((top_row / travel).clamp(0.0, 1.0))
+    /// The clicked point becomes the **centre of the viewport**, which is what the scrollbar's own
+    /// thumb does when it is dragged: the thumb's centre lands under the pointer, so the place the
+    /// reader pointed at is the middle of the screen.
+    ///
+    /// The fraction is a **scrollbar** fraction, not a place in the minimap's picture. On a long note
+    /// the map drifts, so the content under the cursor is not what lands -- the scrollbar is the source
+    /// of truth and a click names a scroll position (ADR-0072). That is the accepted consequence the
+    /// field asked for, and it is what lets the minimap click and the scrollbar track press be one
+    /// rule: the same screen height yields the same progress on either.
+    fn scrollbar_track_progress(&self, visible_fraction: f32, click_fraction: f32) -> f32 {
+        (click_fraction - visible_fraction / 2.0).clamp(0.0, 1.0)
     }
 
-    /// `(panel rows, p, band rows, map offset rows)` -- the scrollbar's geometry, read from the editor.
+    /// `(panel rows, the scrollbar's progress, band rows, map offset rows)` -- the one geometry.
+    ///
+    /// Read from the editor, so the pointer gestures and the painter cannot disagree: the progress is
+    /// the editor scrollbar's own, the panel height is the painter's exact `panel_rows`, and the band's
+    /// rows and the map's offset come from the same `minimap_scroll_geometry` the paint uses.
     fn minimap_band_geometry(&self) -> Option<(f32, f32, f32, f32)> {
         let map = self.editor.current_projection()?;
-        let (start, end) = self.minimap_viewport_rows(map);
-        let panel_rows = self
-            .minimap_texture_cache
-            .borrow()
-            .visible_row_capacity()
-            .max(1) as f32;
+        let (start, rows) = self.minimap_viewport_rows(map);
+        let panel_rows = self.minimap_texture_cache.borrow().panel_rows();
         let total = self.minimap_total_rows()?;
-        let (p, slider, _top) =
-            crate::ui::minimap::minimap_scroll_geometry(total, start, end, panel_rows);
-        let offset = crate::ui::minimap::minimap_map_offset(total, panel_rows, p);
-        Some((panel_rows, p, slider, offset))
+        let progress = self.minimap_scroll_progress();
+        let (slider, _top, offset) =
+            crate::ui::minimap::minimap_scroll_geometry(total, start, rows, panel_rows, progress);
+        Some((panel_rows, progress, slider, offset))
     }
 
     fn minimap_total_rows(&self) -> Option<f32> {
@@ -17068,10 +17088,11 @@ impl WorkspaceWindow {
             .current_projection()
             .and_then(|map| {
                 self.minimap_snapshot.as_ref().map(|snapshot| {
-                    let (viewport_start, viewport_end) = self.minimap_viewport_rows(map);
+                    let (viewport_start, viewport_rows) = self.minimap_viewport_rows(map);
+                    let progress = self.minimap_scroll_progress();
                     self.minimap_texture_cache
                         .borrow()
-                        .viewport_marker_fraction(snapshot, viewport_start, viewport_end)
+                        .viewport_marker_fraction(snapshot, viewport_start, viewport_rows, progress)
                 })
             })
             .unwrap_or((0.0, 0.0));
@@ -17081,14 +17102,15 @@ impl WorkspaceWindow {
             // plain click cannot be lost when the pointer-up lands on an overlay/root fallback.
             // Marker drags remain thresholded below, matching a normal scrollbar interaction.
             self.minimap_pointer_gesture = None;
-            // A click on the map centres the viewport on the clicked row, which is the gesture the same
-            // surface has in Sublime Text: `scrollTop = clamp(contentY / s - H_view / 2, 0, H_doc - H_view)`
-            // with `contentY = clickY + mapOffset`. Everything else follows from the scroll position.
-            if let Some(target) = self.minimap_click_progress(local_ratio)
-                && let Some((_origin_y, viewport_height, _visible_fraction, _progress)) =
-                    self.scrollbar_metrics(ScrollbarKind::Editor)
+            // A click names a **scrollbar position**, exactly as a press on the scrollbar's empty track
+            // does: the clicked height becomes a progress, and the app then travels there through its
+            // own tween. It deliberately does *not* name the row the pointer was over -- on a drifting
+            // map the two are different places, and the scrollbar is the source of truth (ADR-0072).
+            if let Some((_origin_y, viewport_height, visible_fraction, _progress)) =
+                self.scrollbar_metrics(ScrollbarKind::Editor)
             {
-                self.apply_scrollbar_progress(ScrollbarKind::Editor, target, viewport_height, cx);
+                let target = self.scrollbar_track_progress(visible_fraction, local_ratio);
+                self.animate_editor_scroll_to_progress(target, viewport_height, cx);
             }
             return;
         }
@@ -20082,14 +20104,15 @@ impl WorkspaceWindow {
         self.arm_scrollbar_drag(kind, pointer_y - origin_y - thumb_top, cx);
     }
 
-    /// A press on the empty scrollbar track jumps to the clicked position, animated through the
-    /// scrollbar progress -- identical to a click on the minimap (ADR-0071 fifth-correction note).
+    /// A press on the empty scrollbar track goes to the clicked position, animated through the
+    /// scrollbar progress -- identical to a click on the minimap (ADR-0072).
     ///
-    /// A press names a position directly: the clicked point becomes the centre of the viewport. The
-    /// editor scrollbar reuses the minimap's own `minimap_click_progress` so a press at the same height
-    /// lands on the same row; the other scrollbars centre the clicked fraction directly. The editor's
-    /// own scroll tween carries the move, so a track press and a minimap click travel identically -- the
-    /// same easing, the same settle. The thumb's own drag is still the only way to scrub continuously.
+    /// A press names a **position**, not a row: the clicked point becomes the centre of the viewport,
+    /// which is the same rule the thumb's own drag follows. The editor is moved through its own scroll
+    /// tween, so a track press and a minimap click travel identically -- the same easing, the same
+    /// settle -- while the three list scrollbars take the move directly, because a list has no tween in
+    /// this app and inventing one for the tree would be a second scroll animation. The thumb's own drag
+    /// is still the only way to scrub continuously, and it stays a direct move.
     fn jump_scrollbar_from_pointer(
         &mut self,
         kind: ScrollbarKind,
@@ -20101,20 +20124,16 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        // The clicked track fraction names a document position directly. The scrollbar track and the
-        // minimap panel both span the full height and represent the whole scroll range, so the same
-        // screen height yields the same fraction on either.
+        // The clicked track fraction names a scroll progress. The scrollbar track and the minimap panel
+        // both span the full editor height and both represent the whole scroll range, so the same screen
+        // height yields the same progress on either -- which is what makes the two gestures one rule.
         let click_fraction = ((pointer_y - origin_y) / viewport_height).clamp(0.0, 1.0);
-        // Centre the clicked point in the viewport, the way a minimap click does. The editor scrollbar
-        // delegates to the minimap's click math so the two are byte-for-byte identical; the drift is
-        // already inside `minimap_click_progress`, so nothing can land a row off.
-        let target = if kind == ScrollbarKind::Editor {
-            self.minimap_click_progress(click_fraction)
-                .unwrap_or_else(|| (click_fraction - visible_fraction / 2.0).clamp(0.0, 1.0))
+        let target = self.scrollbar_track_progress(visible_fraction, click_fraction);
+        if kind == ScrollbarKind::Editor {
+            self.animate_editor_scroll_to_progress(target, viewport_height, cx);
         } else {
-            (click_fraction - visible_fraction / 2.0).clamp(0.0, 1.0)
-        };
-        self.apply_scrollbar_progress(kind, target, viewport_height, cx);
+            self.apply_scrollbar_progress(kind, target, viewport_height, cx);
+        }
     }
 
     /// Record that the pointer now owns the thumb, and tell the surface it is being dragged.
@@ -20150,8 +20169,10 @@ impl WorkspaceWindow {
 
     /// Move the surface `kind` scrolls to `target_progress` (0.0 is the top, 1.0 the bottom).
     ///
-    /// The one place a track fraction becomes a scroll, shared by the drag and by a press on the empty
-    /// track, so the two can never disagree about what a fraction means.
+    /// The one place a progress becomes a scroll, shared by the drag, by a press on the empty track and
+    /// by each frame of [`Self::animate_editor_scroll_to_progress`], so nothing can disagree about what a
+    /// progress means. It moves **directly**: the smoothing a reader sees on a click comes from the tween
+    /// that calls it, and a drag must not be smoothed at all (ADR-0067) -- the hand is the smoothing.
     fn apply_scrollbar_progress(
         &mut self,
         kind: ScrollbarKind,
@@ -20219,6 +20240,65 @@ impl WorkspaceWindow {
                 }
             }
         }
+        cx.notify();
+    }
+
+    /// Travel the editor to `target_progress` through the editor's own scroll tween.
+    ///
+    /// A press on the scrollbar's empty track and a press on the minimap both name a **position**, and
+    /// the app then moves the viewport *on* the reader -- so the move gets the app's ease, exactly like a
+    /// find hit or a page turn (ADR-0072). The frames interpolate in **progress space**, which is the
+    /// space the target is defined in, and each one goes through `apply_scrollbar_progress`, so the last
+    /// frame reaches the note's real bottom (past the last block, into the editor's bottom padding) just
+    /// as a drag to the end of the track does.
+    ///
+    /// A drag never comes through here: `update_scrollbar_drag` and `update_minimap_drag` call
+    /// `apply_scrollbar_progress` directly, because the hand is the smoothing (ADR-0067).
+    ///
+    /// The tween is owned by `editor_scroll_tween_generation`, the same generation the editor's own
+    /// tweens use, so a page turn, a find jump, a drag or a newer press cancels it without any of them
+    /// needing to know about this one.
+    fn animate_editor_scroll_to_progress(
+        &mut self,
+        target_progress: f32,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_origin_y, _viewport_height, _visible_fraction, start_progress)) =
+            self.scrollbar_metrics(ScrollbarKind::Editor)
+        else {
+            return;
+        };
+        if self.editor_list.item_count() == 0 {
+            return;
+        }
+        let target = target_progress.clamp(0.0, 1.0);
+        // A press is a manual scroll, so it ends Read Aloud follow and drops any in-flight app tween --
+        // which is also what bumps the generation this tween is about to be keyed on. It has to happen
+        // *before* the generation is read, or the new tween would cancel itself on its first frame.
+        self.disable_read_aloud_follow_for_manual_scroll();
+        let generation = self.editor_scroll_tween_generation;
+        let frames = EDITOR_SCROLL_TWEEN_FRAMES;
+        cx.spawn(async move |this, cx| {
+            for step in 1..=frames {
+                Timer::after(EDITOR_SCROLL_TWEEN_FRAME).await;
+                let _ = this.update(cx, move |workspace, cx| {
+                    if workspace.editor_scroll_tween_generation != generation {
+                        return;
+                    }
+                    let eased = editor_scroll_eased(step, frames);
+                    let progress = start_progress + (target - start_progress) * eased;
+                    workspace.apply_scrollbar_progress(
+                        ScrollbarKind::Editor,
+                        progress,
+                        viewport_height,
+                        cx,
+                    );
+                    workspace.sync_editor_top_anchor();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -34166,10 +34246,17 @@ impl Render for EditorSurface {
         let minimap_texture_cache = workspace.minimap_texture_cache.clone();
         let inline_image_requests = workspace.inline_image_worker.requests.clone();
         let inline_image_cache = workspace.inline_image_cache.clone();
-        let (minimap_viewport_start, minimap_viewport_end) = if minimap_visible {
+        let (minimap_viewport_start, minimap_viewport_rows) = if minimap_visible {
             workspace.minimap_viewport_rows(&map)
         } else {
             (0.0, 1.0)
+        };
+        // The band's position comes from the editor scrollbar's own progress, so the painter and the
+        // gestures are looking at one number (ADR-0072).
+        let minimap_progress = if minimap_visible {
+            workspace.minimap_scroll_progress()
+        } else {
+            0.0
         };
         let map_for_list = map.clone();
         let source_for_list = source.clone();
@@ -34659,7 +34746,8 @@ impl Render for EditorSurface {
                     panel.child(crate::ui::minimap::render(
                         snapshot,
                         minimap_viewport_start,
-                        minimap_viewport_end,
+                        minimap_viewport_rows,
+                        minimap_progress,
                         theme_generation,
                         minimap_texture_cache.clone(),
                     ))

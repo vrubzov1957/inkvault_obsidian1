@@ -75,3 +75,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0069: Iteration 61 third correction — the minimap is a miniature, not a window](0069-iteration-61-third-correction-the-minimap-is-a-miniature-not-a-window.md)
 - [ADR-0070: Iteration 61 fourth correction — the band is the authority, and the minimap fits or drifts](0070-iteration-61-fourth-correction-the-band-is-the-authority.md)
 - [ADR-0071: Iteration 61 fifth correction — the minimap follows the specified model](0071-iteration-61-fifth-correction-the-minimap-follows-the-specified-model.md)
+- [ADR-0072: Iteration 62 — one authority for the band, an honest drift, and a click that travels](0072-iteration-62-one-authority-for-the-band-an-honest-drift-and-a-click-that-travels.md)

@@ -28,38 +28,41 @@ struct TextureIdentity {
 pub struct MinimapTextureCache {
     identity: Option<TextureIdentity>,
     image: Option<Arc<RenderImage>>,
-    /// How many document rows the panel shows at the fixed minimap scale. The band's height, the
-    /// drift and the pointer gestures are all expressed against it, so it is one number with one
-    /// owner rather than a second estimate made from the panel's pixel height.
-    visible_visual_rows: u32,
+    /// The panel's height in **document rows** at the fixed minimap scale -- `H_view / pitch`, the
+    /// painter's exact value, not a ceiling of it. The band's height, the drift and the pointer
+    /// gestures are all expressed against it, so it is one number with one owner rather than a second
+    /// estimate made from the panel's pixel height. The exact value matters: a ceiling disagrees with
+    /// the paint by up to one row, which is a whole band-height's worth of drift on a short note.
+    panel_rows: f32,
 }
 
 impl MinimapTextureCache {
-    /// The panel's row capacity at the fixed minimap scale.
+    /// The panel's height in document rows at the fixed minimap scale.
     #[must_use]
-    pub fn visible_row_capacity(&self) -> u32 {
-        self.visible_visual_rows.max(1)
+    pub fn panel_rows(&self) -> f32 {
+        self.panel_rows.max(1.0)
     }
 
     /// The painted band in panel fractions -- the fixed-height highlight the pointer grabs.
     ///
-    /// The editor's scrollbar is the source of truth (ADR-0071), so the band is a pure function of the
-    /// scroll progress and the scale: top is `p * (1 - s)` and height is `s`, where `s` is the band's
-    /// share of the panel. Nothing here reads a window, because there is no window: the map is a
-    /// fixed-scale atlas that is *translated*, not clipped.
+    /// The editor's scrollbar is the source of truth (ADR-0072), so the band is a pure function of the
+    /// scrollbar's own progress, the viewport's row count and the scale. Nothing here reads a window,
+    /// because there is no window: the map is a fixed-scale atlas that is *translated*, not clipped.
     #[must_use]
     pub fn viewport_marker_fraction(
         &self,
         snapshot: &MinimapSnapshot,
         viewport_start_row: f32,
-        viewport_end_row: f32,
+        viewport_rows: f32,
+        progress: f32,
     ) -> (f32, f32) {
-        let panel_rows = self.visible_visual_rows.max(1) as f32;
-        let (_p, slider_rows, top_rows) = minimap_scroll_geometry(
+        let panel_rows = self.panel_rows();
+        let (slider_rows, top_rows, _offset_rows) = minimap_scroll_geometry(
             snapshot.visual_row_count.max(1) as f32,
             viewport_start_row,
-            viewport_end_row,
+            viewport_rows,
             panel_rows,
+            progress,
         );
         let top = (top_rows / panel_rows).clamp(0.0, 1.0);
         let height = (slider_rows / panel_rows).clamp(0.0, 1.0 - top);
@@ -101,66 +104,83 @@ impl MinimapTextureCache {
 }
 
 /// The minimap's scroll geometry, in **document rows**. One place, three numbers, all of them derived
-/// from the scroll position and the scale (ADR-0071):
+/// from the editor's scrollbar -- the one authority (ADR-0072):
 ///
-/// * `p` -- the scroll progress, `scrollTop / (H_doc - H_view)`, clamped to `0..=1` and zero when the
-///   note fits the viewport.
-/// * `slider_rows` -- the band's height, `H_view * s` in rows, which is exactly the number of rows the
-///   viewport shows. It depends only on the viewport height, the scale and the document, so it does
-///   **not** change during a scroll.
-/// * `top_rows` -- the band's top in panel rows, `p * (H_view - H_slider)` in rows, which is
-///   `scrollTop * s - mapOffset`. At `p = 0` it is `0` and at `p = 1` it is `panel_rows - slider_rows`,
-///   so the band touches the panel's top and bottom at the two ends of the note.
+/// * `slider` -- the band's height, `H_slider / pitch`: the **viewport's own row count**, clamped to
+///   the note and to the panel. It depends only on the viewport height, the scale and the document, so
+///   it does **not** change during a scroll, and it is never derived from the viewport's end row --
+///   that end is clamped into the document and collapsed the band to a sliver at the very bottom.
+/// * `top` -- the band's top in panel rows, `p * (min(H_doc, H_view) - H_slider)`, where `p` is the
+///   scrollbar's own progress. At `p = 0` it is `0` and at `p = 1` it is the whole free travel, so the
+///   band touches the panel's top and bottom at the two ends of the note. Because `p` is the same
+///   number the scrollbar thumb is placed from, the band and the thumb cannot disagree about where the
+///   viewport is.
+/// * `offset` -- the atlas translation, from [`minimap_map_offset`].
+///
+/// `viewport_rows` is a **count of rows**, not an end row. Passing the end instead is the bug this
+/// signature exists to prevent.
 #[must_use]
 pub fn minimap_scroll_geometry(
     total_rows: f32,
     viewport_start_row: f32,
-    viewport_end_row: f32,
+    viewport_rows: f32,
     panel_rows: f32,
+    progress: f32,
 ) -> (f32, f32, f32) {
     let total = total_rows.max(1.0);
     let panel = panel_rows.max(1.0);
-    let span = (viewport_end_row - viewport_start_row).max(1.0);
-    let p = if total <= span {
-        0.0
-    } else {
-        (viewport_start_row / (total - span)).clamp(0.0, 1.0)
-    };
+    let span = viewport_rows.max(1.0);
     let slider = span.min(total).min(panel);
-    let top = p * (panel - slider).max(0.0);
-    (p, slider, top)
+    let travel = (total.min(panel) - slider).max(0.0);
+    let top = progress.clamp(0.0, 1.0) * travel;
+    let offset = minimap_map_offset(viewport_start_row, top, total, panel);
+    (slider, top, offset)
 }
 
-/// The atlas translation in rows -- the drift: `p * (H_map - H_view)`, and zero when the map fits the
-/// panel. It grows monotonically with `p`, so the map moves on any non-zero scroll rather than only at
-/// the edges, and at `p = 1` the map's bottom coincides with the panel's bottom.
+/// The atlas translation in rows -- the drift, and the honest one.
+///
+/// The band is placed by the scrollbar's progress, so the map has to move by exactly as much as is
+/// needed for the band to cover the row the editor's viewport starts at: `viewport_start_row` less the
+/// band's own top. It is bounded to `H_map - H_view`, so the map's bottom edge can never leave the
+/// panel -- which is what makes `p = 1` land the map's bottom edge on the panel's bottom edge, and
+/// what stops the atlas from sliding past its own end when `viewport_start_row` saturates at the
+/// document's last row.
+///
+/// On a **proportional** note (no wrapping, so the viewport's row and the scrollbar's unit advance
+/// together) this reduces exactly to the specification's `p * (H_map - H_view)`: the two terms are
+/// `p * (H_doc - H_view)` and `p * (H_view - H_slider)`, whose difference is `p * (H_map - H_view)`.
+/// On a wrapped note it is the honest value rather than the proportional one, so the band keeps
+/// covering the row the viewport actually starts at. It grows monotonically with the scroll, so the
+/// map moves on any non-zero scroll rather than only at the edges.
 #[must_use]
-pub fn minimap_map_offset(total_rows: f32, panel_rows: f32, p: f32) -> f32 {
-    let map = total_rows.max(1.0);
-    let panel = panel_rows.max(1.0);
-    if map <= panel {
-        0.0
-    } else {
-        p.clamp(0.0, 1.0) * (map - panel)
-    }
+pub fn minimap_map_offset(
+    viewport_start_row: f32,
+    band_top_rows: f32,
+    total_rows: f32,
+    panel_rows: f32,
+) -> f32 {
+    let max_offset = (total_rows.max(1.0) - panel_rows.max(1.0)).max(0.0);
+    (viewport_start_row - band_top_rows).clamp(0.0, max_offset)
 }
 
 /// Paint a retained sampled-row atlas plus a separate viewport highlight.
 ///
-/// `bottom_padding_rows` is the editor's own bottom padding in **document rows** -- the same unit as
-/// `visual_row_count` and as the marker's row positions. One panel pixel is one document row, so it is
-/// also the height the free space paints at.
+/// `viewport_rows` is the viewport's own row count -- the number of document rows the reader can see --
+/// and `progress` is the **editor scrollbar's** progress, `0.0` at the top of the note and `1.0` at its
+/// bottom. The band is placed from that progress, so the band and the scrollbar thumb are the same
+/// statement about the same viewport (ADR-0072); the map's translation is derived from it too, so the
+/// band ends up covering the rows the editor is showing.
 ///
 /// The atlas has at most the bounded minimap sample count (4096 rows), even for a much larger
-/// document. It is stretched to the document's virtual fixed-pitch height and clipped to the
-/// current sticky minimap window. Therefore editor scrolling changes only a transform/clip and the
-/// lightweight highlight geometry. Pixel generation is keyed solely by immutable content/theme/
-/// device identity, following the same retained-content principle used by Nexus' viewport scene
-/// caches.
+/// document. It is stretched to the document's virtual fixed-pitch height and translated by the drift.
+/// Therefore editor scrolling changes only a transform and the lightweight highlight geometry. Pixel
+/// generation is keyed solely by immutable content/theme/device identity, following the same
+/// retained-content principle used by Nexus' viewport scene caches.
 pub fn render(
     snapshot: Arc<MinimapSnapshot>,
     viewport_start_row: f32,
-    viewport_end_row: f32,
+    viewport_rows: f32,
+    progress: f32,
     theme_generation: u64,
     texture_cache: Rc<RefCell<MinimapTextureCache>>,
 ) -> impl IntoElement {
@@ -181,24 +201,24 @@ pub fn render(
             // The minimap is a **fixed-scale miniature**, the way Sublime Text's is: one document row is
             // `MINIMAP_VISUAL_ROW_PITCH_PX` device px, so the atlas is `H_map = H_doc * s` tall and is
             // *translated* by the drift rather than clipped to a window. Everything below is derived from
-            // the editor's scroll position -- the scrollbar is the source of truth (ADR-0071) -- so there
-            // is no independent state to fall out of sync.
+            // the editor's scrollbar -- the scrollbar is the source of truth (ADR-0072) -- so there is no
+            // independent state to fall out of sync.
             let pitch = MINIMAP_VISUAL_ROW_PITCH_PX as f32;
             // The geometry uses the panel's *exact* height in rows (`logical_height * scale / pitch`),
             // not a ceiling. A ceiling would make `H_slider` shrink by up to a row near the bottom as the
             // band is clamped back inside the panel, which breaks "the band height is constant during a
-            // scroll" and "the band never leaves the panel" (ADR-0071, acceptance criteria 5 and 6). The
-            // atlas row budget still uses the ceiling so the sampled content always covers the panel.
+            // scroll" and "the band never leaves the panel" (ADR-0072, acceptance criteria 5 and 6). The
+            // same exact number is published to the cache, so the pointer gestures measure against the
+            // panel the painter drew.
             let panel_rows = (logical_height * scale_factor / pitch).max(1.0);
-            let panel_capacity = panel_rows.ceil().max(1.0);
             let total_rows = snapshot.visual_row_count.max(1) as f32;
-            let (p, slider_rows, top_rows) = minimap_scroll_geometry(
+            let (slider_rows, top_rows, offset_rows) = minimap_scroll_geometry(
                 total_rows,
                 viewport_start_row,
-                viewport_end_row,
+                viewport_rows,
                 panel_rows,
+                progress,
             );
-            let offset_rows = minimap_map_offset(total_rows, panel_rows, p);
 
             let identity = TextureIdentity {
                 document_id: snapshot.document_id,
@@ -211,7 +231,7 @@ pub fn render(
 
             let image = {
                 let mut cache = texture_cache.borrow_mut();
-                cache.visible_visual_rows = panel_capacity as u32;
+                cache.panel_rows = panel_rows;
                 cache.image_for_snapshot(&snapshot, identity, width, palette, window)
             };
 
@@ -243,9 +263,10 @@ pub fn render(
 
             // Keep the viewport band as a separate overlay over the retained atlas. It must never become
             // part of cached minimap pixels, otherwise every scroll frame invalidates the expensive
-            // content image. Its height is `H_slider`, fixed for as long as the viewport, the scale and the
-            // document are; its top is `p * (H_view - H_slider)`, so it touches the panel's top at `p = 0`
-            // and its bottom at `p = 1`.
+            // content image. Its height is `H_slider` -- the viewport's own row count -- fixed for as long
+            // as the viewport, the scale and the document are; its top is `p` times the free travel, so it
+            // touches the panel's top at `p = 0` and its bottom at `p = 1`. `p` is the editor scrollbar's
+            // own progress, which is what makes the band and the thumb move as one.
             let top = (top_rows * pitch) / scale_factor;
             let viewport_height = ((slider_rows * pitch) / scale_factor).max(2.0);
             window.paint_quad(
@@ -326,6 +347,18 @@ mod tests {
     use inkvault_core::{DocumentId, Revision};
     use std::sync::Arc;
 
+    /// The long-note fixture the acceptance criteria are stated against.
+    const TOTAL: f32 = 10_000.0;
+    const SPAN: f32 = 27.0;
+    const PANEL: f32 = 800.0;
+
+    /// The row an unwrapped note's viewport starts at for a given progress. On such a note the
+    /// scrollbar's own units and the map's visual rows advance together, which is the case the
+    /// specification's formulas describe.
+    fn proportional_start(total: f32, span: f32, progress: f32) -> f32 {
+        progress * (total - span)
+    }
+
     #[test]
     fn code_surface_is_visually_distinct_from_minimap_background() {
         let palette = palette();
@@ -349,38 +382,40 @@ mod tests {
     }
 
     /// Acceptance criteria 1 and 2: the band is flush with the panel's top at the start of the note and
-    /// with its bottom at the end, so the last line of the document is always covered.
+    /// with its bottom at the end, so the last line of the document is always covered. The map's bottom
+    /// edge is the panel's bottom edge at `p = 1`, which is what makes the drift "arrive".
     #[test]
     fn the_band_touches_the_panel_top_at_the_start_and_its_bottom_at_the_end() {
-        let (total, span, panel) = (10_000.0f32, 27.0f32, 800.0f32);
-        let (p, _slider, top) = minimap_scroll_geometry(total, 0.0, span, panel);
-        assert_eq!(p, 0.0);
+        let (_slider, top, offset) = minimap_scroll_geometry(TOTAL, 0.0, SPAN, PANEL, 0.0);
         assert_eq!(top, 0.0, "the band must start at the panel top");
+        assert_eq!(offset, 0.0, "a note at its own top does not drift");
 
-        let (p, slider, top) = minimap_scroll_geometry(total, total - span, total, panel);
+        let (slider, top, offset) = minimap_scroll_geometry(TOTAL, TOTAL - SPAN, SPAN, PANEL, 1.0);
         assert!(
-            (p - 1.0).abs() < 0.001,
-            "the end of the note is p = 1, got {p}"
+            (top + slider - PANEL).abs() < 0.001,
+            "the band must end at the panel bottom: {top} + {slider} != {PANEL}"
         );
         assert!(
-            (top + slider - panel).abs() < 0.001,
-            "the band must end at the panel bottom: {top} + {slider} != {panel}"
+            (offset - (TOTAL - PANEL)).abs() < 0.001,
+            "the map's bottom edge must be the panel's bottom edge, offset was {offset}"
         );
     }
 
-    /// Acceptance criterion 3, the worked example from the spec: `H_map = 1.5 * H_view` at 10 % scroll
-    /// drifts the map by 5 % of the panel, and at the end the map's bottom is the panel's bottom.
+    /// Acceptance criterion 3, the worked example from the specification: `H_map = 1.5 * H_view` at 10 %
+    /// scroll drifts the map by 5 % of the panel, and at the end the map's bottom is the panel's bottom.
+    /// This is the guarantee that the honest, row-measured drift still *is* the specified one wherever
+    /// the specified one is well defined.
     #[test]
     fn the_map_drifts_by_the_documented_fraction_of_the_panel() {
         let panel = 800.0f32;
         let total = panel * 1.5;
         let span = 100.0f32;
-        let scroll = 0.1 * (total - span);
-        let (p, _, _) = minimap_scroll_geometry(total, scroll, scroll + span, panel);
-        assert!((p - 0.1).abs() < 0.001, "p was {p}");
-        let offset = minimap_map_offset(total, panel, p);
+        let progress = 0.1f32;
+        let start = proportional_start(total, span, progress);
+        let (_slider, _top, offset) = minimap_scroll_geometry(total, start, span, panel, progress);
         assert!((offset - 0.05 * panel).abs() < 0.5, "offset was {offset}");
-        let offset = minimap_map_offset(total, panel, 1.0);
+        let (_slider, _top, offset) =
+            minimap_scroll_geometry(total, total - span, span, panel, 1.0);
         assert!(
             (offset - (total - panel)).abs() < 0.001,
             "offset was {offset}"
@@ -393,44 +428,51 @@ mod tests {
         let (total, span, panel) = (5_000.0f32, 27.0f32, 800.0f32);
         let mut previous = -1.0;
         for step in 0..=100 {
-            let scroll = (total - span) * step as f32 / 100.0;
-            let (p, _, _) = minimap_scroll_geometry(total, scroll, scroll + span, panel);
-            let offset = minimap_map_offset(total, panel, p);
+            let progress = step as f32 / 100.0;
+            let start = proportional_start(total, span, progress);
+            let (_slider, _top, offset) =
+                minimap_scroll_geometry(total, start, span, panel, progress);
             assert!(offset >= previous, "offset went backwards at step {step}");
             previous = offset;
         }
     }
 
     /// Acceptance criterion 5: the band's height is a property of the viewport, the scale and the
-    /// document -- not of the scroll position.
+    /// document -- not of the scroll position, and not of where the viewport's start row saturates.
     #[test]
     fn the_band_height_does_not_change_during_a_scroll() {
-        let (total, span, panel) = (10_000.0f32, 27.0f32, 800.0f32);
-        // `H_slider` is a property of the viewport, scale and document only: it is
-        // `span.min(total).min(panel)` and must not depend on the scroll position. The tolerance is
-        // loose against the float noise introduced by reconstructing `viewport_end = scroll + span`
-        // each step, but far below any real regression (a scroll-dependent band would shift by a row).
-        let expected = span.min(total).min(panel);
+        let expected = SPAN.min(TOTAL).min(PANEL);
         for step in 0..=20 {
-            let scroll = (total - span) * step as f32 / 20.0;
-            let (_, slider, _) = minimap_scroll_geometry(total, scroll, scroll + span, panel);
+            let progress = step as f32 / 20.0;
+            let start = proportional_start(TOTAL, SPAN, progress);
+            let (slider, _top, _offset) =
+                minimap_scroll_geometry(TOTAL, start, SPAN, PANEL, progress);
             assert!(
                 (slider - expected).abs() < 1e-3,
                 "band height changed at step {step}: {slider} != {expected}"
             );
         }
+        // The end of the note is where the extent used to collapse: the viewport's start row saturates
+        // at the document's last row there, so an extent derived from `end - start` shrank to the
+        // editor's bottom padding -- a sliver of a band exactly when the reader was at the bottom.
+        let (slider, _top, _offset) = minimap_scroll_geometry(TOTAL, TOTAL, SPAN, PANEL, 1.0);
+        assert!(
+            (slider - expected).abs() < 1e-3,
+            "the band collapsed at the end of the note: {slider} != {expected}"
+        );
     }
 
     /// Acceptance criterion 6: the band never leaves the panel.
     #[test]
     fn the_band_never_leaves_the_panel() {
-        let (total, span, panel) = (10_000.0f32, 27.0f32, 800.0f32);
         for step in 0..=50 {
-            let scroll = (total - span) * step as f32 / 50.0;
-            let (_, slider, top) = minimap_scroll_geometry(total, scroll, scroll + span, panel);
+            let progress = step as f32 / 50.0;
+            let start = proportional_start(TOTAL, SPAN, progress);
+            let (slider, top, _offset) =
+                minimap_scroll_geometry(TOTAL, start, SPAN, PANEL, progress);
             assert!(top >= 0.0, "band above the panel at step {step}");
             assert!(
-                top + slider <= panel + 0.001,
+                top + slider <= PANEL + 0.001,
                 "band below the panel at step {step}"
             );
         }
@@ -439,14 +481,55 @@ mod tests {
     /// A note that fits the viewport never drifts and never scrolls, and its band covers the note.
     #[test]
     fn a_note_that_fits_the_viewport_never_drifts() {
-        let (p, slider, top) = minimap_scroll_geometry(80.0, 0.0, 400.0, 800.0);
-        assert_eq!(p, 0.0);
+        let (slider, top, offset) = minimap_scroll_geometry(80.0, 0.0, 400.0, 800.0, 0.0);
         assert_eq!(top, 0.0);
+        assert_eq!(offset, 0.0);
         assert!(
             (slider - 80.0).abs() < 0.001,
             "the band covers the whole note"
         );
-        assert_eq!(minimap_map_offset(80.0, 800.0, 0.0), 0.0);
+    }
+
+    /// The drift's whole purpose: the band must sit over the row the editor's viewport starts at, so the
+    /// picture under the band is the picture on screen. The band's *position* comes from the scrollbar's
+    /// progress, and the map moves to meet it -- including on a wrapped note, where the viewport's row
+    /// runs ahead of the scrollbar's own fraction.
+    #[test]
+    fn the_band_covers_the_row_the_viewport_starts_at() {
+        for step in 0..=20 {
+            let progress = step as f32 / 20.0;
+            let start = proportional_start(TOTAL, SPAN, progress);
+            let (_slider, top, offset) =
+                minimap_scroll_geometry(TOTAL, start, SPAN, PANEL, progress);
+            assert!(
+                ((offset + top) - start).abs() < 0.001,
+                "the band left the viewport's first row at step {step}"
+            );
+        }
+        // A wrapped note: `start` is the wrap-mapped row and is deliberately not `p * (total - span)`.
+        let start = 6_000.0;
+        let (_slider, top, offset) = minimap_scroll_geometry(TOTAL, start, SPAN, PANEL, 0.6);
+        assert!(
+            ((offset + top) - start).abs() < 0.001,
+            "the drift must be measured from the row, not from p"
+        );
+    }
+
+    /// The atlas may never slide past its own end. `viewport_start_row` saturates at the document's last
+    /// row when the editor scrolls into its bottom padding, so the raw difference would overshoot; the
+    /// bound is `H_map - H_view`, and it is exactly reached at the end of the note.
+    #[test]
+    fn the_map_offset_never_leaves_the_panel() {
+        let (_slider, _top, offset) = minimap_scroll_geometry(TOTAL, TOTAL, SPAN, PANEL, 1.0);
+        assert!(
+            (offset - (TOTAL - PANEL)).abs() < 0.001,
+            "a saturated start row must not overshoot, offset was {offset}"
+        );
+        assert_eq!(
+            minimap_map_offset(0.0, 0.0, 80.0, 800.0),
+            0.0,
+            "a map that fits the panel never drifts"
+        );
     }
 
     /// The hit test must agree with the painted band, because the pointer gesture *is* the band.
@@ -464,12 +547,12 @@ mod tests {
         let cache = MinimapTextureCache {
             identity: None,
             image: None,
-            visible_visual_rows: 800,
+            panel_rows: PANEL,
         };
-        let (start, end) = cache.viewport_marker_fraction(&snapshot, 0.0, 27.0);
+        let (start, end) = cache.viewport_marker_fraction(&snapshot, 0.0, SPAN, 0.0);
         assert!((start - 0.0).abs() < 0.001);
-        assert!((end - 27.0 / 800.0).abs() < 0.001);
-        let (start, end) = cache.viewport_marker_fraction(&snapshot, 9_973.0, 10_000.0);
+        assert!((end - SPAN / PANEL).abs() < 0.001);
+        let (start, end) = cache.viewport_marker_fraction(&snapshot, TOTAL - SPAN, SPAN, 1.0);
         assert!(
             (end - 1.0).abs() < 0.001,
             "the band must reach the panel bottom: {start}..{end}"
