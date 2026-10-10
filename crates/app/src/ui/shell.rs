@@ -1,20 +1,45 @@
 use crate::theme::{ThemeColorRole, ThemeColorToken};
 use gpui::{Hsla, Rgba};
 
-/// The wash the top bar takes while read-only mode is on.
+/// The violet the shell draws whenever it means "this is not going to change": `#8250DF`, the light
+/// palette's emphasis violet.
 ///
-/// Deliberately a fixed overlay rather than a theme role. The whole point of the tint is that it is
-/// the *same* unmistakable signal in every theme, so it must not be a surface a theme can repaint;
-/// it is composited over the bar's own background with `Rgba::blend`, which leaves the theme's
-/// surface visible underneath and keeps the cast consistent when a theme changes. `#8250DF` at 16 %
-/// — the light palette's emphasis violet — reads as a purple cast over both a dark and a light bar
-/// without disturbing the glyphs or the icons drawn on top of it.
-pub const READ_ONLY_TOPBAR_TINT: Rgba = Rgba {
+/// One literal for the hue, because the shell now says that in two places that are **not** the same
+/// state: the top bar wears it as a wash while read-only mode is on, and a locked tab's padlock is
+/// drawn in it. Those are independent facts — a tab can be locked with read-only off, and read-only
+/// can be on with nothing locked — so neither may borrow the other's colour and neither may be
+/// gated on the other's flag. What they share is the hue, and this is where it lives.
+///
+/// Deliberately a fixed colour rather than a theme role. The whole point is that it is the *same*
+/// unmistakable signal in every theme, so it must not be a surface a theme can repaint.
+pub const LOCKED_VIOLET: Rgba = Rgba {
     r: 130.0 / 255.0,
     g: 80.0 / 255.0,
     b: 223.0 / 255.0,
-    a: 0.16,
+    a: 1.0,
 };
+
+/// The wash the top bar takes while read-only mode is on.
+///
+/// The violet at 16 %, composited over the bar's own background with `Rgba::blend`, which leaves the
+/// theme's surface visible underneath and keeps the cast consistent when a theme changes. It reads as
+/// a purple cast over both a dark and a light bar without disturbing the glyphs or the icons drawn on
+/// top of it.
+pub const READ_ONLY_TOPBAR_TINT: Rgba = Rgba {
+    a: 0.16,
+    ..LOCKED_VIOLET
+};
+
+/// The colour a locked tab's padlock is drawn in: the violet at full strength.
+///
+/// The padlock is a glyph over a surface, not a surface, so it cannot take the bar's wash — 16 % over
+/// a 12 px icon would be a muddy grey with a hint of purple. It says only one thing ("this tab is
+/// locked"), so it carries the hue alone and nothing about the tab's ground changes. Read-only mode
+/// is a different statement about a different thing and is the top bar's to make.
+#[must_use]
+pub fn locked_icon_color() -> Hsla {
+    Hsla::from(LOCKED_VIOLET)
+}
 
 /// The surface `token` resolves to for the top bar, tinted while `read_only` is on.
 ///

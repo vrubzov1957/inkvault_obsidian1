@@ -617,3 +617,76 @@ Traps hit this round, both already known, both hit *again*:
 
 See the report: `PASS=825 FAIL=0` · `cargo fmt --all --check` exit 0 · clippy `-D warnings` exit 0 ·
 `cargo test --workspace --locked` · probe `non-vacuous 59/59` · `cargo deny` **not-run** (not installed).
+
+## 11. Fourth correction — a locked tab and read-only mode are different states (ADR-0077)
+
+### 11.1 What the reader reported on the ADR-0076 build
+
+> "у табов сейчас фон-редим цветной ставится фиолетовый лишь когда стоит режим read only — не верно, должны
+> быть независимы эти стейты — заморозка таба и заморозка рид онли это разное"
+>
+> "уберем управление цветм фона у табов, вместо этого делаем такой пурпурным именно замочек иконку в табе,
+> какой появляется когда таб заблокирован"
+
+Not a bug — a **modelling error**, and one that passes every gate. Feature (c) had shipped a locked tab
+wearing the header's read-only wash, gated on `read_only && locked`.
+
+### 11.2 Why the coupling is wrong
+
+Freezing a tab and switching the vault to read-only are facts about **different things**: a tab can be
+frozen while the vault is writable, and the vault can be read-only with nothing locked. Compositing them
+gave the worst of both — the purple meant two things at once, and because the gate needed *both* flags, a
+locked tab looked ordinary whenever read-only was off, i.e. almost always. The signal was invisible exactly
+when it mattered.
+
+Second reason, independent of the modelling: a wash works on a **surface** (there is a ground underneath it
+to leave visible), while a padlock is a 12 px **glyph** with nothing beneath it — 16 % of a violet over a tab
+is a muddy grey with a hint of purple. The lock had to be carried by something that takes the hue at full
+strength.
+
+### 11.3 What changed
+
+* `render_tabbar`: `.bg(if active { BG_TAB_ACTIVE } else { BG_TAB_INACTIVE })` — no `topbar_surface`, and
+  `read_only` no longer appears anywhere in the function. `locked` still exists (it selects the padlock).
+* The padlock: `icons::icon(icons::LOCK, 12.0, crate::ui::shell::locked_icon_color())` instead of
+  `ICON_MUTED`.
+* `shell.rs`: one hue literal — `LOCKED_VIOLET` (`#8250DF`) — with `READ_ONLY_TOPBAR_TINT` now derived as
+  `Rgba { a: 0.16, ..LOCKED_VIOLET }`, and `locked_icon_color()` = `Hsla::from(LOCKED_VIOLET)`. The
+  duplication is gone instead of being doubled.
+* `render_topbar` untouched: the header still carries reading mode on its own three grounds.
+
+Why not just drop the `read_only &&` and tint on `locked`? That would make a locked tab purple — the signal
+the reader wants — but in the **read-only** colour, so the tab would say "the vault is read-only" while
+meaning "this tab is pinned". Independence of *states* requires independence of *signals*.
+
+### 11.4 Guard and probe changes
+
+* **`PY63D` re-pinned and renamed** — it was called `Iteration 63 the file title and the tabs carry the
+  read-only lock`, which asserted the coupling ADR-0077 removes. It is now `Iteration 63 the breadcrumb
+  toggles reading mode and a locked tab wears the violet padlock`. New assertions: the tab ground is the
+  plain token expression; `topbar_surface` must **not** appear in `render_tabbar`; `read_only` must **not**
+  appear anywhere in `render_tabbar`; the padlock must be the violet call and **not** `ICON_MUTED`; the wash
+  derives from `..LOCKED_VIOLET`; `locked_icon_color` is `Hsla::from(LOCKED_VIOLET)` and never
+  `Hsla::from(READ_ONLY_TOPBAR_TINT)`; the header still calls `bar_surface(BG_TAB_BAR, read_only)`.
+* Probe 61 → **66** cases (5 new over `PY63D`, 2 new over the bundling guard for ADR-0077).
+* The bundling guard now requires `docs/adr/0077-…md`, its `ADR-0077` line in `README.md` and its
+  `Supersedes:`.
+
+Traps hit this round:
+
+* **A comment defeats a `not in` assertion — again.** My own comment explaining the removed coupling said
+  "`read_only && locked`", which made `"read_only" not in tabs` fail on the clean tree. The comment was
+  reworded. This is the third recurrence; the rule is: a negation over a flattened function body scans the
+  comments too.
+* **rustfmt breaks the icon call onto five lines**, so the flattened anchor is
+  `icons::icon( icons::LOCK, 12.0, crate::ui::shell::locked_icon_color(), )` with spaces after `(` — not
+  the single-line form.
+* **BSD `grep` `\|` — recurrence number four.** `grep -n "a\|b"` printed nothing; use `grep -nE`.
+* **`Rgba { a: 0.16, ..LOCKED_VIOLET }`** compiles fine in a `const` (functional record update is allowed in
+  const context), so the two purples can be one literal without a helper function.
+
+### 11.5 Gates
+
+See the report: `PASS=825 FAIL=0` · `cargo fmt --all --check` exit 0 · clippy `-D warnings` exit 0 ·
+`cargo test --workspace --locked` 21 suites / 634 tests, 0 failed · probe `non-vacuous 66/66` ·
+`cargo deny` **not-run** (not installed).

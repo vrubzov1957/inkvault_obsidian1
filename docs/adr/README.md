@@ -80,3 +80,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0074: Iteration 63 correction — a drag names a source-line position, and the round trip must be the identity](0074-iteration-63-correction-a-drag-names-a-source-line-position-and-the-round-trip-is-the-identity.md)
 - [ADR-0075: Iteration 63 second correction — the in-block offset is a distance into the block](0075-iteration-63-second-correction-the-in-block-offset-is-a-distance-into-the-block.md)
 - [ADR-0076: Iteration 63 third correction — a drag is painted where it wrote, and a block is as tall as it paints](0076-iteration-63-third-correction-a-drag-is-painted-where-it-wrote-and-a-block-is-as-tall-as-it-paints.md)
+- [ADR-0077: Iteration 63 fourth correction — a locked tab and read-only mode are different states](0077-iteration-63-fourth-correction-a-locked-tab-and-read-only-mode-are-different-states.md)

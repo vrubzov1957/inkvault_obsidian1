@@ -26720,10 +26720,12 @@ impl WorkspaceWindow {
     /// to start below the strip because the strip was drawn over it. The strip is a child of the
     /// editor column now, so there is no spacer and the sidebar's top edge meets the topbar.
     fn render_tabbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        // The same read-only treatment the topbar takes, so a locked tab wears the header's purple
-        // rather than inventing a second signal for a state the header already announces. One helper,
-        // so the two cannot drift into two purples.
-        let read_only = self.app.settings.read_only_mode;
+        // A locked tab says exactly one thing and says it with its padlock: the padlock is drawn in
+        // the shell violet, and the tab's ground is left alone. Locking a tab and read-only mode are
+        // independent facts -- a tab can be frozen while the vault is writable, and the vault can be
+        // read-only with nothing locked -- so a locked tab must not borrow the read-only wash, and
+        // the wash must not be gated on a tab's lock. The top bar is the surface that carries
+        // read-only, and it carries it on its own.
         let mut tabs = div()
             .h_full()
             .flex_1()
@@ -26850,19 +26852,16 @@ impl WorkspaceWindow {
                         .border_color(BORDER)
                         .text_size(ui_text_px(&self.app.settings, 12.5))
                         .text_color(if active { TEXT } else { TEXT_MUTED })
-                        // A locked tab takes the topbar's read-only tint, so the lock reads as the
-                        // same statement the header makes: this document is not going to change under
-                        // you. Unlocked tabs are untouched, and with read-only mode off the tint is a
-                        // no-op — so the purple always means "locked *and* read-only", never one of the
-                        // two on its own.
-                        .bg(crate::ui::shell::topbar_surface(
-                            if active {
-                                BG_TAB_ACTIVE
-                            } else {
-                                BG_TAB_INACTIVE
-                            },
-                            read_only && locked,
-                        ))
+                        // The tab's ground is the theme's own active/inactive surface and nothing
+                        // else. It used to take the top bar's wash *and* be gated on two flags at
+                        // once, which made the purple mean two different things and left a locked
+                        // tab looking ordinary whenever the vault was writable. The lock is now
+                        // entirely the padlock's to say.
+                        .bg(if active {
+                            BG_TAB_ACTIVE
+                        } else {
+                            BG_TAB_INACTIVE
+                        })
                         .child(select)
                         .when(locked, |row| {
                             row.child(
@@ -26871,7 +26870,15 @@ impl WorkspaceWindow {
                                     .mr_1()
                                     .flex()
                                     .items_center()
-                                    .child(icons::icon(icons::LOCK, 12.0, ICON_MUTED)),
+                                    // The padlock itself is the signal: the shell violet at full
+                                    // strength, not the bar's 16 % wash and not the muted icon
+                                    // colour. It is unaffected by read-only mode -- a frozen tab is
+                                    // frozen on its own, and the two states never share a gate.
+                                    .child(icons::icon(
+                                        icons::LOCK,
+                                        12.0,
+                                        crate::ui::shell::locked_icon_color(),
+                                    )),
                             )
                         })
                         .child(close)

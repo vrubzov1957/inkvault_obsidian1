@@ -8,7 +8,7 @@ one progress, drift honestly, and travel a click (ADR-0072)"; tree clean). The w
 iteration — every code location, the mechanism of each item and the status board — is
 `docs/working/inkvault-iteration-63-worklog.md`.
 
-Four ADRs record the decisions:
+Five ADRs record the decisions:
 
 * `docs/adr/0073-iteration-63-a-drag-in-pixels-a-reveal-before-the-jump-and-a-table-that-selects.md` —
   **supersedes** two rules, quoting each: ADR-0072's "`update_scrollbar_drag` and `update_minimap_drag` keep
@@ -26,14 +26,21 @@ Four ADRs record the decisions:
   authority: the capture no longer names the position while a **hand** owns the scroll. The second is the
   block height: a block is sized by the lines it **paints**, not by the settings row height. See *The fourth
   field report* below. ADR-0039's extent rule and ADR-0074 §1 both stand untouched.
+* `docs/adr/0077-iteration-63-fourth-correction-a-locked-tab-and-read-only-mode-are-different-states.md` —
+  **supersedes the tab-tint rule** this iteration shipped as feature (c), quoting it. A locked tab no longer
+  takes the header's read-only wash at all; the lock is carried by the padlock, drawn in the same violet at
+  full strength. Freezing a tab and switching the vault to read-only are independent facts, so neither
+  signal is gated on the other's flag. See *The fifth field report* below. ADR-0065 §5 — the header's own
+  wash — stands untouched.
 
-**This report was corrected three times after the first delivery.** Item 1 was shipped four times: the
+**This report was corrected four times after the first delivery.** Item 1 was shipped four times: the
 ADR-0073 version, which broke the drag; the ADR-0074 version, which fixed the jerk but pushed the content the
 wrong way and then snapped it back; the ADR-0075 version, which fixed the sign; and the ADR-0076 version,
 which is the one that stands. All four are recorded here, because the measurement that killed each one is the
 useful part — and because three of the four failures were *in the fix for the first*, which is the shape a
 "quick repair" takes. The same fourth report also found that feature (a), shipped in the first delivery, had
-never worked at all; that one is not a regression but a dead gesture.
+never worked at all; that one is not a regression but a dead gesture. The fifth report corrected feature (c):
+it was not a bug but a modelling error — two independent states had been given one signal.
 
 ## The three field reports
 
@@ -481,6 +488,43 @@ own algebra and each algebra held. What makes the difference is not a better der
 every quantity in the chain, **what is it actually measured in** — pixels or source lines, painted rows or
 logical ones, this frame or the last.
 
+## The fifth field report
+
+> "у табов сейчас фон-редим цветной ставится фиолетовый лишь когда стоит режим read only — не верно, должны
+> быть независимы эти стейты — заморозка таба и заморозка рид онли это разное"
+>
+> "уберем управление цветм фона у табов, вместо этого делаем такой пурпурным именно замочек иконку в табе,
+> какой появляется когда таб заблокирован"
+
+This one is not a bug in the arithmetic sense — nothing was broken, nothing jerked — it is a **modelling
+error**, and it is worth naming as such because it is the kind that passes every gate. Feature (c) had given
+a locked tab the header's read-only wash, gated on `read_only && locked`. The reader's objection is one
+sentence: *freezing a tab and switching the vault to read-only are different facts about different things.*
+
+They are. A tab can be frozen while the vault is writable; the vault can be read-only with nothing locked.
+Compositing them produced the worst of both worlds:
+
+* the purple meant **two** things at once, so it could not be read reliably as either;
+* and because the gate required *both*, a locked tab looked completely ordinary whenever read-only was off —
+  which is most of the time, so the signal was invisible exactly when it mattered.
+
+The fix is two moves, and the second is the one the reader specified: the tab's ground goes back to the
+theme's own `BG_TAB_ACTIVE` / `BG_TAB_INACTIVE`, and the lock is carried by the padlock a locked tab already
+shows, drawn in the shell violet at **full strength** (`crate::ui::shell::locked_icon_color()`) instead of
+`ICON_MUTED`. A wash works on a surface because there is a ground underneath it to leave visible; a 12 px
+glyph has nothing underneath, so 16 % of a violet over a tab is a muddy grey. The hue is still one literal —
+`LOCKED_VIOLET`, which `READ_ONLY_TOPBAR_TINT` is now derived from — so the two carriers cannot drift into
+two purples, which was the whole point of the original shared helper.
+
+`render_tabbar` no longer mentions `read_only` at all, and the guard asserts that: the independence the
+reader asked for has to hold in the code, not only in the comment. Recorded as **ADR-0077**.
+
+### The fifth lesson
+
+A signal that means two things means neither, and gating one state's signal on another state's flag hides it
+whenever the other state is off. **Ask what a colour is claiming before reusing it.** Reuse the *hue*, which
+is cheap and keeps the palette coherent; do not reuse the *statement*.
+
 ## The three iteration-63 features
 
 Three small features were requested alongside the fix. All three are **paint and gesture only** — no new
@@ -546,37 +590,52 @@ bound on the **whole tab** — label, padlock and padding — so the target is a
 about; the label's own single click still activates the tab, and activation is idempotent, so the two do not
 fight.
 
-### (c) A locked tab wears the read-only header's purple
+### (c) A locked tab wears the violet padlock, and nothing else changes
 
-`render_tabbar` reads the same flag the topbar tints on, and passes it to the same helper:
+The first delivery gave a locked tab the **header's read-only wash**, gated on `read_only && locked`. The
+reader rejected it, and the objection is a modelling one: **freezing a tab and switching the vault to
+read-only are different facts about different things.** A tab can be frozen while the vault is writable and
+the vault can be read-only with nothing locked. Compositing the two made the purple mean two things at once
+and — worse — made a locked tab look completely ordinary whenever read-only was off, which is most of the
+time.
+
+So the tab's ground is now just the theme's own surface:
 
 ```rust
-let read_only = self.app.settings.read_only_mode;
-// …
-.bg(crate::ui::shell::topbar_surface(
-    if active { BG_TAB_ACTIVE } else { BG_TAB_INACTIVE },
-    read_only && locked,
+.bg(if active { BG_TAB_ACTIVE } else { BG_TAB_INACTIVE })
+```
+
+and the lock is carried by the padlock that already appears on a locked tab, drawn in the violet at **full
+strength** rather than as a 16 % wash:
+
+```rust
+.child(icons::icon(
+    icons::LOCK,
+    12.0,
+    crate::ui::shell::locked_icon_color(),
 ))
 ```
 
-`topbar_surface(token, read_only)` is the function the topbar itself calls
-(`bar_surface(BG_TAB_BAR, read_only)`), so the two purples **cannot drift into two purples** — there is one
-tint, blended over whichever surface the theme gives. The condition is `read_only && locked`, not `locked`:
-with read-only mode off the tint is a no-op, so the purple always means "locked **and** read-only", never one
-of the two on its own.
+A wash works on a *surface* because there is something underneath it to leave visible; a 12 px glyph has
+nothing underneath, so 16 % of a violet over the tab's own background is a muddy grey with a hint of purple.
+The padlock therefore takes the hue alone — `locked_icon_color()` is `Hsla::from(LOCKED_VIOLET)` — while the
+wash stays `Rgba { a: 0.16, ..LOCKED_VIOLET }`. **One hue literal, two carriers**, and neither state is
+gated on the other: `render_tabbar` no longer mentions `read_only` at all, and the header still tints itself
+on its own surface, which is reading mode's own statement to make.
 
 ## Changed / new files
 
 | File | Item | What and why |
 |---|---|---|
-| `crates/app/src/ui/window.rs` | 1, 2, 3, a–c | Item 1: new `editor_scrollbar_row_height` plus the free `stable_block_span` / `stable_block_height` / `stable_fraction_within_block` / `stable_offset_within_block`, used by **both** `editor_scrollbar_units` and `editor_scrollbar_target_offset`; the pixel-domain drag (`editor_drag_owns_scroll`, `editor_drag_pixel_progress`, `set_editor_scroll_from_drag_progress`) was added and then deleted, and `scrollbar_metrics` is back on the source-unit progress; the in-block offset and `scroll_editor_to_top` are **positive** (ADR-0075). **ADR-0076:** new `measured_block_line_height` (free) plus `editor_block_line_height` / `editor_block_line_metric` / `editor_scroll_owned_by_hand` / `editor_position_authority` and the `EditorPositionAuthority` enum; `stable_block_height` and the two direction helpers take a `line_height` that is the block's **own painted** height; `editor_scrollbar_frame_units` takes the authority and both call sites pass `self.editor_position_authority()`; the `trail` div in `render_document_breadcrumbs` loses `WindowControlArea::Drag`. Item 2: new `reveal_spoken_document`; `follow_read_aloud_position`, `jump_to_current_read_aloud_chunk` and `set_read_aloud_follow` route through it; `tick` ends a session whose document the vault pruned. Item 3: the table arm builds per-cell pointer geometry and draws the row's sliced highlights; new `source_offset_for_pointer_row`, `pointer_cell_for_point`, `pointer_cell_horizontal_distance`; `EditorPointerRowLayout::cells`, `EditorPointerCellLayout`, `PendingEditorBlockLayout::{layout: Option<…>, cells, text}`; four call sites updated. (a) the file-title item in `render_document_breadcrumbs` toggles reading mode on a double click and names the gesture in its tooltip. (b) each tab in `render_tabbar` toggles its lock on a double click. (c) the tab background is `topbar_surface(…, read_only && locked)`. New tests: `a_scrollbar_unit_survives_the_round_trip_through_a_block_offset` (now also asserting a non-negative offset), `a_stable_block_height_is_at_least_one_row`, `a_table_row_answers_with_the_cell_under_the_pointer`. |
+| `crates/app/src/ui/window.rs` | 1, 2, 3, a–c | Item 1: new `editor_scrollbar_row_height` plus the free `stable_block_span` / `stable_block_height` / `stable_fraction_within_block` / `stable_offset_within_block`, used by **both** `editor_scrollbar_units` and `editor_scrollbar_target_offset`; the pixel-domain drag (`editor_drag_owns_scroll`, `editor_drag_pixel_progress`, `set_editor_scroll_from_drag_progress`) was added and then deleted, and `scrollbar_metrics` is back on the source-unit progress; the in-block offset and `scroll_editor_to_top` are **positive** (ADR-0075). **ADR-0076:** new `measured_block_line_height` (free) plus `editor_block_line_height` / `editor_block_line_metric` / `editor_scroll_owned_by_hand` / `editor_position_authority` and the `EditorPositionAuthority` enum; `stable_block_height` and the two direction helpers take a `line_height` that is the block's **own painted** height; `editor_scrollbar_frame_units` takes the authority and both call sites pass `self.editor_position_authority()`; the `trail` div in `render_document_breadcrumbs` loses `WindowControlArea::Drag`. Item 2: new `reveal_spoken_document`; `follow_read_aloud_position`, `jump_to_current_read_aloud_chunk` and `set_read_aloud_follow` route through it; `tick` ends a session whose document the vault pruned. Item 3: the table arm builds per-cell pointer geometry and draws the row's sliced highlights; new `source_offset_for_pointer_row`, `pointer_cell_for_point`, `pointer_cell_horizontal_distance`; `EditorPointerRowLayout::cells`, `EditorPointerCellLayout`, `PendingEditorBlockLayout::{layout: Option<…>, cells, text}`; four call sites updated. (a) the file-title item in `render_document_breadcrumbs` toggles reading mode on a double click and names the gesture in its tooltip. (b) each tab in `render_tabbar` toggles its lock on a double click. (c) **ADR-0077:** the tab background is the plain `if active { BG_TAB_ACTIVE } else { BG_TAB_INACTIVE }` and the padlock is `icons::icon(icons::LOCK, 12.0, crate::ui::shell::locked_icon_color())` — the wash and the `read_only` gate are gone from the tab strip entirely. New tests: `a_scrollbar_unit_survives_the_round_trip_through_a_block_offset` (now also asserting a non-negative offset), `a_stable_block_height_is_at_least_one_row`, `a_table_row_answers_with_the_cell_under_the_pointer`. |
 | `crates/core/src/display_map/model.rs` | 3 | `MarkdownTableCell::visible: Range<usize>`, documented as the range of the row's visible text the cell owns. |
 | `crates/core/src/display_map/builder.rs` | 3 | New `TableRowProjection`; `build_visual_block` resolves `(table_row, runs)` together; `project_table_row` hides the chrome and records each cell's range; new `project_table_cell` hides `\|` behind the pipe it stands for. |
 | `crates/core/tests/display_map_golden.rs` | 3 | New `a_rendered_table_row_visible_text_is_exactly_its_cells` over four sources. |
-| `scripts/source-audit.sh` | — | Five new `Iteration 63` guards (`PY63A`–`PY63E`) plus the bundling guard; `PY63A` **rewritten** for the ADR-0074 correction, re-pinned for the ADR-0075 sign and re-pinned again for the ADR-0076 block height; `PY63D` extended for the breadcrumb row; two guards re-pinned for ADR-0073 and then **restored** by ADR-0074. |
-| `docs/adr/0073-…md`, `docs/adr/0074-…md`, `docs/adr/0075-…md`, `docs/adr/0076-…md`, `docs/adr/README.md` | — | The decision record, its first correction, its second correction, and its third. |
-| `docs/working/inkvault-iteration-63-worklog.md` | — | The working map, plus §8, §9 and §10 for the three corrections. |
-| `~/.workbuddy-ai/skills/inkvault-guard-probe/cases.iteration-63.json` | — | One probe case per new/re-pinned assertion: 33 → **61**. |
+| `crates/app/src/ui/shell.rs` | c | **ADR-0077:** one hue literal — `LOCKED_VIOLET` (`#8250DF`), from which `READ_ONLY_TOPBAR_TINT` is now derived as `Rgba { a: 0.16, ..LOCKED_VIOLET }` — and a new `locked_icon_color()` returning the hue at full strength for the padlock. |
+| `scripts/source-audit.sh` | — | Five new `Iteration 63` guards (`PY63A`–`PY63E`) plus the bundling guard; `PY63A` **rewritten** for the ADR-0074 correction, re-pinned for the ADR-0075 sign and re-pinned again for the ADR-0076 block height; `PY63D` extended for the breadcrumb row, then **re-pinned and renamed** for ADR-0077 (its old name asserted the coupling that ADR removes); two guards re-pinned for ADR-0073 and then **restored** by ADR-0074. |
+| `docs/adr/0073-…md`, `docs/adr/0074-…md`, `docs/adr/0075-…md`, `docs/adr/0076-…md`, `docs/adr/0077-…md`, `docs/adr/README.md` | — | The decision record and its four corrections. |
+| `docs/working/inkvault-iteration-63-worklog.md` | — | The working map, plus §8, §9, §10 and §11 for the four corrections. |
+| `~/.workbuddy-ai/skills/inkvault-guard-probe/cases.iteration-63.json` | — | One probe case per new/re-pinned assertion: 33 → **66**. |
 
 ## Checks
 
@@ -587,7 +646,7 @@ of the two on its own.
 | Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 (the only `warning` line is the pre-existing third-party future-incompat note) |
 | Tests | `cargo test --workspace --locked` | 21 suites, **634 tests, 0 failed** (baseline 628, +6: the golden property, the cell-choice test, the round trip, the block height, the hand-drag authority and the block-as-painted height) |
 | Dependency audit | `cargo deny` | **not-run** — not installed |
-| Guard probe | `python3 -u ~/.workbuddy-ai/skills/inkvault-guard-probe/guard_probe.py scripts/source-audit.sh ~/.workbuddy-ai/skills/inkvault-guard-probe/cases.iteration-63.json --root .` | `non-vacuous 61/61` — 61 cases over the six guards this iteration added or rewrote, no `BROKEN`, no `VACUOUS`, no `UNSTABLE`, no `PROBE BUG`, and the tree byte-identical afterwards (no stray `*.probebak`) |
+| Guard probe | `python3 -u ~/.workbuddy-ai/skills/inkvault-guard-probe/guard_probe.py scripts/source-audit.sh ~/.workbuddy-ai/skills/inkvault-guard-probe/cases.iteration-63.json --root .` | `non-vacuous 66/66` — 66 cases over the six guards this iteration added or rewrote, no `BROKEN`, no `VACUOUS`, no `UNSTABLE`, no `PROBE BUG`, and the tree byte-identical afterwards (no stray `*.probebak`) |
 
 Three rounds of the audit were needed across the first two deliveries, and every failure was a **guard**
 failure rather than a code failure — recorded here because they are the reusable part. The sign fix and the
@@ -651,14 +710,18 @@ Guards added (`scripts/source-audit.sh`):
   `EditorPointerCellLayout`; `source_offset_for_pointer_row` prefers a cell and still falls back;
   `pointer_cell_for_point` is contains-then-nearest; and the two tests (the golden property and the unit
   choice) exist.
-* **`Iteration 63 the file title and the tabs carry the read-only lock`** (`PY63D`) — the double click
-  toggles read-only mode **and** the gesture is named in the file title's tooltip; the binding is pinned to
-  the **`trail` chain** (sliced `let mut trail = div()` → `.text_size(`), which must also carry its own
-  `.id("breadcrumb-trail")`, and the `let item = if is_file {` branch must contain **no** `on_mouse_down` —
-  so the binding cannot creep back onto the one segment that did not answer; the trail must not be a native
-  drag region; a tab's double click toggles its lock; `toggle_tab_lock` is one shared toggle; the tab
-  background is `topbar_surface(…, read_only && locked)` — the same helper the topbar tints with, and only
-  while read-only is on — and `render_tabbar` reads the same `read_only` flag `render_topbar` does.
+* **`Iteration 63 the breadcrumb toggles reading mode and a locked tab wears the violet padlock`**
+  (`PY63D`) — the double click toggles read-only mode **and** the gesture is named in the file title's
+  tooltip; the binding is pinned to the **`trail` chain** (sliced `let mut trail = div()` → `.text_size(`),
+  which must also carry its own `.id("breadcrumb-trail")`, and the `let item = if is_file {` branch must
+  contain **no** `on_mouse_down` — so the binding cannot creep back onto the one segment that did not
+  answer; the trail must not be a native drag region; a tab's double click toggles its lock;
+  `toggle_tab_lock` is one shared toggle; the tab's ground is the theme's own `BG_TAB_ACTIVE` /
+  `BG_TAB_INACTIVE` with **no** `topbar_surface` and **no** `read_only` anywhere in `render_tabbar`, so the
+  lock cannot be gated on reading mode again; the padlock is `icons::icon(icons::LOCK, 12.0,
+  crate::ui::shell::locked_icon_color())` and not `ICON_MUTED`; the wash is `Rgba { a: 0.16,
+  ..LOCKED_VIOLET }` and the padlock `Hsla::from(LOCKED_VIOLET)` — one hue literal, two carriers — and the
+  header still tints itself on its own.
 * **`Iteration 63 a hand drag is painted where it wrote and a block is as tall as it paints`** (`PY63E`) —
   `editor_scroll_owned_by_hand` names exactly the two hand gestures (the editor thumb, the minimap band) and
   **no** other `ScrollbarKind`; `editor_position_authority` branches on it; the resolver takes
@@ -666,8 +729,8 @@ Guards added (`scripts/source-audit.sh`):
   `Stable → stable_top_units`, with `at_real_bottom` still taken from the capture under both arms and
   `None => (stable_top_units, false)`; **both** call sites pass `self.editor_position_authority()`; and the
   unit test exists.
-* **`Iteration 63 decision record and report are bundled`** — **all four** ADRs exist, all four are listed
-  in `docs/adr/README.md`, all four carry a `Supersedes:`, and the report exists.
+* **`Iteration 63 decision record and report are bundled`** — **all five** ADRs exist, all five are listed
+  in `docs/adr/README.md`, all five carry a `Supersedes:`, and the report exists.
 
 Two guards were **re-pinned** for ADR-0073 and then **restored to their original form** by ADR-0074, and one
 more was re-pinned permanently. The temporary ones are worth recording because they are what a wrong decision
@@ -696,8 +759,8 @@ costs:
 ## Build / run / manual verification
 
 The acceptance for items 1 and 3 and for features (a)–(c) is the reader's hand: no automated test in this repo
-can press a scrollbar and feel the travel, watch a table selection paint, or double-click a tab and see it turn
-purple. What is asserted here is the structure the reports named.
+can press a scrollbar and feel the travel, watch a table selection paint, or double-click a tab and see its
+padlock turn violet. What is asserted here is the structure the reports named.
 
 1. `cargo run -p inkvault` (or the packaged app) on a note long enough to scroll.
 2. **Item 1 (the regression that was reported)** — drag the editor scrollbar thumb from the top of the track
@@ -730,6 +793,9 @@ purple. What is asserted here is the structure the reports named.
 9. **Feature (b)** — **double-click a tab**: it must lock, and double-click again to unlock. The same must
    still be reachable from the tab's right-click menu, and a single click on the label must still activate
    the tab.
-10. **Feature (c)** — with read-only mode **on**, a locked tab must wear the header's purple; an **unlocked**
-    tab must not. With read-only mode **off**, a locked tab must **not** be purple — the tint means
-    "locked *and* read-only", never one of the two alone.
+10. **Feature (c)** — with read-only mode **off**, double-click a tab to lock it: the **padlock must turn
+    violet** and the tab's background must not change at all. Now turn read-only mode **on**: the padlock
+    stays exactly as it was and the **header** takes the purple cast — a locked tab must never contribute to
+    the header's colour and the header must never contribute to a tab's. Then unlock the tab with read-only
+    still on: the padlock disappears and the header is still tinted. In a light theme and a dark theme both,
+    the padlock must read as violet rather than as the muted grey the close button uses (ADR-0077).

@@ -6240,7 +6240,7 @@ assert "fn a_table_row_answers_with_the_cell_under_the_pointer()" in window, (
     "the per-cell pointer choice must be a unit test"
 )
 PY63C'
-check "Iteration 63 the file title and the tabs carry the read-only lock" bash -c 'python3 - <<"PY63D"
+check "Iteration 63 the breadcrumb toggles reading mode and a locked tab wears the violet padlock" bash -c 'python3 - <<"PY63D"
 from pathlib import Path
 import re
 window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
@@ -6308,18 +6308,44 @@ assert "fn toggle_tab_lock(&mut self, tab_id: TabId, cx: &mut Context<Self>) {" 
     "the tab lock must have one toggle, shared by the gesture and the context menu"
 )
 
-# A locked tab wears the topbar read-only tint, from the one helper the topbar itself uses, so the two
-# cannot become two purples. With read-only mode off the tint is a no-op, so the purple always means
-# "locked and read-only", never one of the two on its own.
-assert (
-    "bg(crate::ui::shell::topbar_surface( if active { BG_TAB_ACTIVE } else { BG_TAB_INACTIVE }, "
-    "read_only && locked, ))" in tabs
-), "a locked tab must take the same read-only tint as the topbar, and only while read-only is on"
-assert "let read_only = self.app.settings.read_only_mode;" in tabs, (
-    "the tab strip must read the same flag the topbar tints on"
+# A locked tab carries its own statement, and the padlock is what carries it. Locking a tab and
+# read-only mode are INDEPENDENT facts -- a tab can be frozen while the vault is writable and the
+# vault can be read-only with nothing locked -- so the tab strip must not paint read-only at all and
+# the wash must not be gated on a tab lock. The ground is the theme own active or inactive surface,
+# full stop; the violet belongs to the 12 px padlock, which is a glyph and so takes the hue at full
+# strength rather than the bar 16 percent wash.
+assert "bg(if active { BG_TAB_ACTIVE } else { BG_TAB_INACTIVE })" in tabs, (
+    "a tab ground is the theme active or inactive surface and nothing else"
 )
+assert "topbar_surface" not in tabs, (
+    "the tab strip must not borrow the header read-only wash; a locked tab and read-only are different"
+)
+assert "read_only" not in tabs, (
+    "the tab lock must be independent of read-only mode: no read-only flag may gate anything in a tab"
+)
+assert "icons::icon( icons::LOCK, 12.0, crate::ui::shell::locked_icon_color(), )" in tabs, (
+    "the padlock on a locked tab must be drawn in the shell violet"
+)
+assert "icons::icon(icons::LOCK, 12.0, ICON_MUTED)" not in tabs, (
+    "the padlock must not fall back to the muted icon colour, which says nothing about the lock"
+)
+# The hue is one literal, so the two carriers cannot drift into two purples even though the states
+# they carry are different. The wash is the violet at 16 percent over a surface; the padlock is it at
+# full strength.
+shell = flat(Path("crates/app/src/ui/shell.rs").read_text(encoding="utf-8"))
+assert (
+    "pub const READ_ONLY_TOPBAR_TINT: Rgba = Rgba { a: 0.16, ..LOCKED_VIOLET };" in shell
+), "the read-only wash must be the same violet the padlock uses, at 16 percent"
+assert "pub fn locked_icon_color() -> Hsla { Hsla::from(LOCKED_VIOLET) }" in shell, (
+    "the padlock colour must be the shell violet at full strength, not a blend over a surface"
+)
+assert "Hsla::from(READ_ONLY_TOPBAR_TINT)" not in shell, (
+    "the padlock must take the hue, not the wash; a wash over a 12 px glyph is a muddy grey"
+)
+# ... and the header still carries read-only on its own, which is the whole reason the tab strip does
+# not have to.
 assert "bar_surface(BG_TAB_BAR, read_only)" in flat(method("render_topbar")), (
-    "the header must still be the tint a locked tab is matching"
+    "the header must still carry the read-only tint, on its own surface, with no help from the tabs"
 )
 PY63D'
 check "Iteration 63 a hand drag is painted where it wrote and a block is as tall as it paints" bash -c 'python3 - <<"PY63E"
@@ -6427,6 +6453,9 @@ check "Iteration 63 decision record and report are bundled" bash -c '
   test -f docs/adr/0076-iteration-63-third-correction-a-drag-is-painted-where-it-wrote-and-a-block-is-as-tall-as-it-paints.md &&
   grep -q "ADR-0076" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0076-iteration-63-third-correction-a-drag-is-painted-where-it-wrote-and-a-block-is-as-tall-as-it-paints.md &&
+  test -f docs/adr/0077-iteration-63-fourth-correction-a-locked-tab-and-read-only-mode-are-different-states.md &&
+  grep -q "ADR-0077" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0077-iteration-63-fourth-correction-a-locked-tab-and-read-only-mode-are-different-states.md &&
   test -f docs/iteration_reports/inkvault-iteration-63-report.md
 '
 
