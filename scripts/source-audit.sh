@@ -1504,7 +1504,11 @@ check "Iteration 22 small plugin command pickers fit complete cards without scro
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 start = source.index(".id(\"plugin-command-picker-scroll\")")
-body = source[start:start + 1600]
+# The viewport chain, ending where the first card begins. This was a 1600-character window, and
+# Iteration 64 lengthened the chain with a comment until the window stopped reaching its own
+# subject -- a windowed grep that no longer spans the construct it names is the failure mode this
+# slice removes. The end anchor is the card element id, which the chain cannot contain.
+body = source[start:source.index(".id(element_id)", start)]
 # The pre-Iteration-48 form of this rule was `when(command_count > 4, …overflow_y_scroll())`: a
 # count threshold decided whether the list scrolled. That threshold could not see the reported case
 # -- the second card of a *two*-command plugin running past the dialog -- so ADR-0041 replaced it
@@ -1513,7 +1517,9 @@ body = source[start:start + 1600]
 assert ".flex_initial()" in body, "grow 0 keeps a short command list at its content height"
 assert ".flex_1()" not in body, "a growing viewport adds empty scrollable space below a short list"
 assert ".flex_grow()" not in body, "a growing viewport adds empty scrollable space below a short list"
-assert ".max_h(rems(400.0 / 16.0))" in body, "a long list is bounded so the dialog never runs past the window"
+# Iteration 64: the bound is a `ui_px` length, not a `rems` one, so it grows with the interface font
+# size the way the text it bounds does. See the chooser unit guard below for the rule.
+assert ".max_h(ui_px(&self.app.settings, 400.0))" in body, "a long list is bounded so the dialog never runs past the window"
 PY22A'
 check "Iteration 24 titlebar drag ownership stays on intentionally blank top-command/tab-bar regions" bash -c 'python3 - <<"PY2"
 from pathlib import Path
@@ -2421,7 +2427,7 @@ assert (quote + backslash * 2 + quote) in body, "a real hard break is rewritten 
 assert "dropped.binary_search" in source, "the dropped-line set is searched, not scanned per line"
 PY48D'
 check "Iteration 48 markdown cleanup rules carry regression tests" bash -c 'gq -Fq "fn trailing_whitespace_goes_but_an_explicit_hard_break_survives(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn runs_of_blank_lines_collapse_to_one(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_line_holding_only_a_marker_is_dropped_unless_it_owns_nested_content(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn list_marker_padding_is_tightened_to_one_space(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn tightening_marker_padding_never_reparents_a_neighbouring_line(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_document_ends_with_exactly_one_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn stripping_indentation_never_flattens_a_nested_list(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_setext_heading_underline_is_not_an_empty_list_item(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn the_links_appendix_owns_the_trailing_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn an_already_clean_document_is_left_byte_identical(" crates/markdown-cleanup/src/lib.rs'
-check "Iteration 48 the plugin command chooser names its target and is height bounded" bash -c 'gq -Fq "target_file_name: Option<String>," crates/app/src/ui/window.rs && gq -q "fn active_document_file_name" crates/app/src/ui/window.rs && gq -Fq "target_file_name: self.active_document_file_name()," crates/app/src/ui/window.rs && gq -Fq ".max_h(relative(1.0))" crates/app/src/ui/window.rs && gq -Fq ".max_h(rems(400.0 / 16.0))" crates/app/src/ui/window.rs && ! gq -q "when(command_count > 4" crates/app/src/ui/window.rs'
+check "Iteration 48 the plugin command chooser names its target and is height bounded" bash -c 'gq -Fq "target_file_name: Option<String>," crates/app/src/ui/window.rs && gq -q "fn active_document_file_name" crates/app/src/ui/window.rs && gq -Fq "target_file_name: self.active_document_file_name()," crates/app/src/ui/window.rs && gq -Fq ".max_h(relative(1.0))" crates/app/src/ui/window.rs && gq -Fq ".max_h(ui_px(&self.app.settings, 400.0))" crates/app/src/ui/window.rs && ! gq -q "when(command_count > 4" crates/app/src/ui/window.rs'
 check "Iteration 48 plugin readme documents the rule set it applies" bash -c 'gq -q "MD009" plugins/markdown-cleanup/README.md && gq -q "MD012" plugins/markdown-cleanup/README.md && gq -q "MD030" plugins/markdown-cleanup/README.md && gq -q "MD047" plugins/markdown-cleanup/README.md && gq -q "MD064" plugins/markdown-cleanup/README.md'
 check "Iteration 48 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0041-iteration-48-find-replace-virtualized-search-and-markdown-rule-set.md && gq -q "ADR-0041" docs/adr/README.md && gq -q "35.28. Iteration 48" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-48-report.md'
 
@@ -2460,10 +2466,11 @@ check "Iteration 49 the plugin command chooser keeps its last card fully visible
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 start = source.index(".id(\"plugin-command-picker-scroll\")")
-body = source[start:start + 1600]
+# The viewport chain, not a character window: see the note on the Iteration 22 guard above.
+body = source[start:source.index(".id(element_id)", start)]
 assert ".flex_initial()" in body, "the viewport must be allowed to shrink below its content"
-assert ".min_h(rems(0.0 / 16.0))" in body, "a flex item refuses to shrink without an explicit min height"
-assert ".max_h(rems(400.0 / 16.0))" in body, "the bound keeps a long command list inside the dialog"
+assert ".min_h(ui_px(&self.app.settings, 0.0))" in body, "a flex item refuses to shrink without an explicit min height"
+assert ".max_h(ui_px(&self.app.settings, 400.0))" in body, "the bound keeps a long command list inside the dialog"
 assert ".overflow_y_scroll()" in body, "a bound is only useful if the viewport scrolls"
 PY49C'
 check "Iteration 49 the separator command is bound and inserts a lone rule" bash -c 'gq -q "InsertSeparator," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"cmd-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "fn on_insert_separator" crates/app/src/ui/window.rs && gq -q "fn apply_markdown_separator" crates/app/src/ui/window.rs && gq -q "on_action(cx.listener(Self::on_insert_separator))" crates/app/src/ui/window.rs && gq -q "MenuItem::action(\"Insert Separator\", InsertSeparator)" crates/app/src/platform/app_menu.rs && gq -q "pub fn insert_markdown_separator" crates/core/src/document/editor_adapter.rs && gq -q "fn is_thematic_break_line" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_lands_between_blank_lines_on_a_content_line(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_adds_no_blank_line_when_the_neighbourhood_already_has_one(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_is_inert_on_a_line_that_already_holds_a_break(" crates/core/src/document/editor_adapter.rs'
@@ -4307,7 +4314,7 @@ picker = body("render_plugin_command_picker")
 # dialog own header plus two command cards, and the last card was clipped.
 assert ".max_h(relative(1.0))" in picker, "the dialog may use the whole overlay, less its padding"
 assert "relative(0.85)" not in picker, "a fixed fraction of the window is the defect this asserts against"
-assert ".p(px(12.0))" in picker, "the margin lives on the overlay, which is the box the bound resolves against"
+assert ".p(ui_px(&self.app.settings, 12.0))" in picker, "the margin lives on the overlay, which is the box the bound resolves against"
 assert ".mx(px(28.0))" not in picker and ".my(px(24.0))" not in picker, "the dialog carries no margin of its own"
 # No fill behind the dialog. A scrim that greys the whole editor hides the note the dialog is asking
 # about, and the choice it offers is a choice about that note. The overlay still blocks the pointer,
@@ -4422,16 +4429,44 @@ picker = body("render_plugin_command_picker")
 card = picker[picker.index(".id(element_id)"):]
 card = card[: card.index(".child(")]
 assert ".flex_none()" in card, "a command card never shrinks below its own content"
-assert ".py_2()" in card, "and its vertical padding is the compact step that fits two of them"
+assert ".py(ui_px(&self.app.settings, 8.0))" in card, "and its vertical padding is the compact step that fits two of them"
 viewport = picker[picker.index(".id(\"plugin-command-picker-scroll\")"):picker.index(".id(element_id)")]
 assert ".flex_initial()" in viewport, "the viewport shrinks, so the cards do not have to"
-assert ".min_h(rems(0.0 / 16.0))" in viewport, "and it is allowed to shrink below its content"
+assert ".min_h(ui_px(&self.app.settings, 0.0))" in viewport, "and it is allowed to shrink below its content"
 assert ".overflow_y_scroll()" in viewport, "a list that does not fit scrolls as a whole"
-# The dialog own chrome is compacted for the same reason, and the cap is the overlay own box rather
-# than a fraction of the window.
-assert ".p_4()" in picker and ".gap_3()" in picker, "the fixed chrome is one step tighter than p_5 and gap_4"
+# The dialog own chrome, in the unit its text is measured in. Iteration 64 replaced the rem steps
+# (`p_4`, `gap_3`, a card `py_2`) with scaled lengths; see the chooser unit guard below.
+assert ".p(ui_px(&self.app.settings, 16.0))" in picker and ".gap(ui_px(&self.app.settings, 12.0))" in picker, "the chrome is sized in the unit its text is measured in"
 assert ".max_h(relative(1.0))" in picker, "the cap is the overlay own box"
 PY55V'
+check "Iteration 64 the chooser is measured in the unit its text is measured in" bash -c 'python3 - <<"PY64F"
+import re
+from pathlib import Path
+source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+# One factor, two users. The dialog text is `ui_text_px`. A length that has to hold that text must be
+# built from the same factor: a `rems` length carries `ui_zoom` alone, so raising the interface font
+# size grew the text inside a box that stayed put. That is the defect -- at ui_font_size 15 the
+# description was 1.1538x wider than at 13 while its box stayed 445 px, so its last word wrapped and
+# the wrapped line was paid for by the command list, which scrolled and cut the second card.
+scale = body("ui_text_scale")
+assert "ui_font_size / 13.0" in scale, "the interface font size scale is one expression"
+assert "clamp(0.75, 1.7)" in scale, "and it is bounded, so a past-range font size cannot run away with a layout"
+assert "px(base * ui_text_scale(ui_font_size))" in body("scaled_ui_text_px"), "the text uses that one scale"
+assert "px(base * ui_text_scale(settings.ui_font_size) * settings.ui_zoom)" in body("ui_px"), "and a length uses the same factor, times the zoom"
+picker = body("render_plugin_command_picker")
+# The width decides where the description wraps, and the wrap is the one thing the dialog height is
+# computed without. A zero length is zero in every unit, so the overlay insets and the `min_w` guards
+# may stay in rem; a non-zero one may not, and neither may a fixed spacing step.
+for match in re.finditer(r"rems\(([^)]*)\)", picker):
+    assert match.group(1).strip().startswith("0.0"), "a non-zero rem length in the chooser: " + match.group(0)
+assert not re.search(r"\.(?:p|px|py|gap)_\d+\(\)", picker), "the chooser uses a fixed spacing step"
+assert ".max_w(ui_px(&self.app.settings, 560.0))" in picker, "the width that decides the wrap is scaled"
+PY64F'
 check "Iteration 55 a find outline is drawn in the layout that holds the range" bash -c 'gq -Fq "fn find_match_outline_overlay(" crates/app/src/ui/window.rs && gq -Fq "fn a_collapsed_run_answers_with_its_label_only_when_the_match_covers_it()" crates/app/src/ui/editor_block.rs && python3 - <<"PY55W"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
@@ -6782,6 +6817,9 @@ check "Iteration 64 decision record and report are bundled" bash -c '
   test -f docs/adr/0082-iteration-64-fifth-the-code-copy-control-is-hit-at-a-size-it-is-not-drawn-at.md &&
   grep -q "ADR-0082" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0082-iteration-64-fifth-the-code-copy-control-is-hit-at-a-size-it-is-not-drawn-at.md &&
+  test -f docs/adr/0083-iteration-64-sixth-the-command-chooser-is-measured-in-the-unit-its-text-is-measured-in.md &&
+  grep -q "ADR-0083" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0083-iteration-64-sixth-the-command-chooser-is-measured-in-the-unit-its-text-is-measured-in.md &&
   test -f docs/iteration_reports/inkvault-iteration-64-report.md
 '
 

@@ -272,3 +272,121 @@ zip is byte-identical to `docs/iteration_reports/inkvault-iteration-64-report.md
 report also sits at `dist/inkvault-iteration-64-report.md` (the convention iterations 58–63 followed).
 
 
+
+---
+
+## 6. Item 8 (reported mid-iteration): the command chooser cuts its last card
+
+### The report
+> "в корне select.png видишь низ обрезан. а точнее во время выбора уровня уценки markdown wasm плагином
+> нашим - низ обрезается. может потому что перенесся текст на 2 строки (Apply где видишь), может еще
+> почему-то. Но все равно обрезается и предыдущие исполнители пытались это починить и не смогли так как
+> не понимали сути почему это происходит - твоя задача понять суть и починить."
+> then: "эти 2 пункта пролистываются как во внутреннем списке. А визуально мы видим что если бы Apply слово
+> не перенеслось бы на новую строку - вероятно было бы нормально по размерам"
+
+Reproduced from `select.png` (1138x522 @2x = 569x261 logical). The dialog is `render_plugin_command_picker`
+(`window.rs:32147`).
+
+### Measured geometry (from the PNG, not from the comments)
+| What | Device px | Logical px |
+|---|---|---|
+| Dialog | x 5..1122, bottom border y=500 | 558.5 wide, 250 tall |
+| Dialog content box | 19..545 | 526 wide |
+| Cancel button (borders at x=952, x=1088) | 952..1089 | 476..544.5 → **68.5 wide** |
+| Left column (title/target/description) | 19..464 | **445 wide** |
+| Description line 1 (85 chars) | x 39..897 | 19.5..448.5 → **429 wide** |
+| Description line 2 ("Apply.") | x 38..95 | 19..47.5 |
+| Card 1 | y 238..362 | **62 tall** |
+| Card 2 | y 380..466 (clipped) | 43 of 62 |
+
+### The essence
+Two unit systems meet in this dialog:
+
+* **chrome** — `p_4`, `gap_3`, `py_2`, `max_w(rems(560/16))`, `max_h(rems(400/16))` — is in **rem**, and the
+  window's rem is `set_rem_size(px(BASE_REM_SIZE * ui_zoom))` = `16 * ui_zoom` (`window.rs:541, 2092`). So
+  the chrome scales with **`ui_zoom`**.
+* **text** — `ui_text_px(settings, base)` = `base * clamp(ui_font_size/13, 0.75, 1.7) * ui_zoom`
+  (`window.rs:37838-37846`). So the text scales with **`ui_zoom` × `ui_font_size/13`**.
+
+The dialog's width therefore carries a factor the text does not have — and the reader's
+`settings.json` has **`ui_font_size: 15.0`, `ui_zoom: 1.0`**, i.e. **scale 15/13 = 1.1538**.
+
+The description's box is the dialog's content width *minus the Cancel button*, because they share a row:
+
+```
+box = 526 - 12 (gap_3) - 68.5 (Cancel) = 445.5   measured 445  ✓
+text needs 465 px (92 chars @ 5.05 px/char, from line 1's 429 px over 85 chars)
+465 > 445  ->  the last word, "Apply.", wraps
+```
+
+At scale 1.0 the same arithmetic gives text 403 px in a box of 560-32-12-62 = 454 -> **fits with 51 px to
+spare**. That is why every earlier iteration's arithmetic looked right: it was right for
+`ui_font_size = 13`, which is not the font size the reader uses.
+
+### Why the wrapped line cuts the *card*
+The dialog's height is derived from an **intrinsic** measurement of its children, in which the description
+is one line. In the final layout it is two, so the header is one line (~18 px) taller than the height the
+dialog was sized for. A flex column absorbs that from the only child allowed to shrink — the command
+viewport (`flex_initial` + `min_h(0)`) — which is exactly why the reader sees the two commands scroll
+"как во внутреннем списке" and the second card cut.
+
+The arithmetic closes: card 2 shows 43 px of its 62, and one description line at the reader's scale is
+`10 * 1.1538 * 1.42 = 16.4` px. **The dialog is currently exactly as tall as the one-line prediction.**
+
+### The fix
+Remove the unit mismatch for the width that decides the wrap: size the chooser's box in the text's unit.
+New helper next to `ui_text_px`:
+
+```rust
+fn ui_px(settings: &AppSettings, base: f32) -> Pixels   // base * scale(ui_font_size) * ui_zoom
+```
+
+and every length in `render_plugin_command_picker` moves from `rems(..)`/`p_4`/`gap_3`/`py_2` to `ui_px`,
+so the dialog scales as one object with its text at any `ui_font_size`.
+
+### Guards that assert the values this replaces (must be re-pinned, not weakened)
+* `PY22A` (`Iteration 22 small plugin command pickers fit complete cards without scrolling`) — `.max_h(rems(400.0 / 16.0))`
+* `PY49C` (`Iteration 49 the plugin command chooser keeps its last card fully visible`) — `.max_h(rems(400.0 / 16.0))`
+* `PY55R` (`Iteration 55 the plugin command chooser is bounded by the window …`) — `.p(px(12.0))`
+* `PY55V` (`Iteration 55 a command card is never compressed …`) — `.py_2()`, `.p_4()`, `.gap_3()`
+
+### Outcome (item 9)
+
+Implemented as **ADR-0083**. `ui_text_scale(ui_font_size)` is extracted from `scaled_ui_text_px`, and a new
+`ui_px(settings, base)` uses the same factor times `ui_zoom`. Every length in `render_plugin_command_picker`
+moved to `ui_px` — 16 call sites — except the three zero lengths (`rems(0.0 / 16.0)`: the overlay's four
+insets and two `min_w` guards), which the guard explicitly allows.
+
+Three unit tests pin it: a scaled length equals `ui_text_px` for the same base across four font sizes and two
+zooms; it is its nominal value at the reference size (13); and it grows with the font size through the
+clamped scale and with the zoom multiplicatively.
+
+**Five** guards re-pinned, not weakened (one more than the four I predicted — the audit caught it):
+
+| Guard | Was | Now |
+|---|---|---|
+| `Iteration 48 the plugin command chooser names its target and is height bounded` | `.max_h(rems(400.0 / 16.0))` | `.max_h(ui_px(&self.app.settings, 400.0))` |
+| `Iteration 22 small plugin command pickers fit complete cards without scrolling` | a 1600-character window; the rem bound | slice from the scroll id to the first card; the scaled bound |
+| `Iteration 49 the plugin command chooser keeps its last card fully visible` | the same window; two rem lengths | same re-scope; both scaled |
+| `Iteration 55 the plugin command chooser is bounded by the window …` | `.p(px(12.0))` | `.p(ui_px(&self.app.settings, 12.0))` |
+| `Iteration 55 a command card is never the child that gives way` | `.py_2()`, `min_h(rems)`, `.p_4()`, `.gap_3()` | each scaled |
+
+The iteration-22/49 **character window** is worth calling out as its own lesson: it was 1600 characters after
+`.id("plugin-command-picker-scroll")`, and the comment I added to that chain pushed `flex_initial`, `min_h`,
+`max_h` and `overflow_y_scroll` all past the end of the window. The guard went **red**, which is the good
+outcome — a windowed grep that no longer spans its subject *silently stops guarding* when the assertion
+happens to be a `not in` one. Both guards now slice the construct: from the scroll id to the first card's
+element id.
+
+### Gates (item 9)
+
+* `cargo check --workspace --all-targets --locked` — 0 errors.
+* `cargo fmt --all --check` — EXIT=0.
+* `cargo clippy --workspace --all-targets --locked -- -D warnings` — EXIT=0, no warnings.
+* `cargo test --workspace --locked` — EXIT=0, 21 suites, **643 passed / 0 failed** (640 before item 9).
+* `bash ./scripts/source-audit.sh` — **`PASS=832 FAIL=0`** (832 = 831 + the new unit guard), EXIT=0.
+  An intermediate run reported `PASS=831 FAIL=1`; the one failure was the iteration-48 guard above, and it
+  was re-pinned rather than worked around.
+* probe `cases.iteration-64.json` — **`non-vacuous 48/48`**, EXIT=0.
+* `cargo deny` — **not-run**, not installed.

@@ -32156,7 +32156,7 @@ impl WorkspaceWindow {
             .w_full()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(ui_px(&self.app.settings, 8.0))
             // The list is a scroll viewport with a bound of its own rather than one that only appears
             // above some command count: the reported defect was the second card of a *two*-command
             // plugin running past the dialog, and a count threshold cannot see that. A bound here,
@@ -32171,9 +32171,15 @@ impl WorkspaceWindow {
             // content on a tall window. The cards themselves are `flex_none`, so this viewport is the
             // only child that can give way: a command card is never compressed, and a list that does
             // not fit scrolls as a whole rather than losing the height of its last row.
+            //
+            // This viewport is the child that pays for anything above it that turns out taller than
+            // the dialog was sized for. So the header above must not be able to grow *after* the
+            // dialog's height has been decided -- see the description row, whose wrap is the one
+            // width-dependent thing in that header, and `ui_px`, which is how the dialog's width is
+            // kept in step with the text so the wrap decision does not move with the font size.
             .flex_initial()
-            .min_h(rems(0.0 / 16.0))
-            .max_h(rems(400.0 / 16.0))
+            .min_h(ui_px(&self.app.settings, 0.0))
+            .max_h(ui_px(&self.app.settings, 400.0))
             .overflow_y_scroll();
         for command in picker.commands {
             let plugin_id = picker.plugin_id.clone();
@@ -32194,10 +32200,10 @@ impl WorkspaceWindow {
                     // `overflow_hidden`, it had *shrunk*. The only child allowed to give way is the
                     // scroll viewport, and only when the window genuinely cannot hold the content.
                     .flex_none()
-                    .px_3()
+                    .px(ui_px(&self.app.settings, 12.0))
                     // Two cards have to fit inside the dialog's cap along with the header and the
                     // description; `py_2` is the step that buys the second card its whole height back.
-                    .py_2()
+                    .py(ui_px(&self.app.settings, 8.0))
                     .rounded_lg()
                     .border_1()
                     .border_color(BORDER)
@@ -32210,7 +32216,7 @@ impl WorkspaceWindow {
                     }))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(ui_px(&self.app.settings, 4.0))
                     .child(
                         div()
                             .text_size(ui_text_px(&self.app.settings, 12.0))
@@ -32242,14 +32248,14 @@ impl WorkspaceWindow {
             // because the percentage `max_h` below resolves against *this* box. Padding here is what
             // makes that bound "the window less this margin" instead of a fraction of the window
             // that leaves a slice of it unused.
-            .p(px(12.0))
+            .p(ui_px(&self.app.settings, 12.0))
             .flex()
             .justify_center()
             .items_center()
             .child(
                 div()
                     .w_full()
-                    .max_w(rems(560.0 / 16.0))
+                    .max_w(ui_px(&self.app.settings, 560.0))
                     // The whole overlay, i.e. the window less one margin. A fixed fraction of the
                     // window was the defect: at 0.85 the dialog came out a few pixels shorter than
                     // its own header plus two command cards, and the last card was clipped. This
@@ -32263,19 +32269,25 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .shadow_lg()
                     .occlude()
-                    // The dialog's own chrome is one step tighter than it was, because the cap above
-                    // is the window and the window is what it is. Measured on the reported window
-                    // (602 x 309 logical, the dialog capped at 280.5 px): at `p_5`/`gap_4`/`py_3` the
-                    // header, the description and the two cards needed 258 px inside a 240.5 px
-                    // content box, so the list gave way by 17.5 px and the second card came out at
-                    // 50.5 px instead of 68.5 px. `p_4` + `gap_3` + a card's `py_2` reclaim 32 px,
-                    // which puts the content at 234 px -- inside the 248.5 px box the tighter padding
-                    // leaves, with 14.5 px of headroom. Compacting the fixed chrome is what makes the
-                    // content fit the cap instead of the cap trimming the content.
-                    .p_4()
+                    // The dialog's own chrome is written in `ui_px`, i.e. in the same unit as the text it
+                    // holds. It used to be `p_4`/`gap_3`/`py_2`, i.e. rems, and the window's rem size is
+                    // `BASE_REM_SIZE * ui_zoom` -- so the box scaled with the zoom alone while the text
+                    // inside it scaled with the zoom *and* `ui_font_size / 13`. Every earlier attempt to
+                    // fit two command cards tuned one of those constants against a hand-computed budget:
+                    // "at `p_5`/`gap_4`/`py_3` the header, the description and the two cards needed
+                    // 258 px inside a 240.5 px content box ... `p_4` + `gap_3` + a card's `py_2` reclaim
+                    // 32 px, which puts the content at 234 px -- inside the 248.5 px box the tighter
+                    // padding leaves, with 14.5 px of headroom". That arithmetic was correct and it was
+                    // the defect: it silently assumed `ui_font_size = 13`, the only setting at which the
+                    // constants it tuned are in the text's unit. At the reader's 15 the description is
+                    // 1.1538x wider, no longer fits the box the Cancel button leaves it, wraps, and the
+                    // wrapped line is taken out of the command list -- which then scrolls and cuts the
+                    // last card. Scaling the chrome with the text is what removes the assumption rather
+                    // than moving it.
+                    .p(ui_px(&self.app.settings, 16.0))
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap(ui_px(&self.app.settings, 12.0))
                     .child(
                         div()
                             .w_full()
@@ -32283,14 +32295,14 @@ impl WorkspaceWindow {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_3()
+                            .gap(ui_px(&self.app.settings, 12.0))
                             .child(
                                 div()
-                                    .min_w(rems(0.0 / 16.0))
+                                    .min_w(ui_px(&self.app.settings, 0.0))
                                     .flex_1()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(ui_px(&self.app.settings, 4.0))
                                     .child(
                                         div()
                                             .text_size(ui_text_px(&self.app.settings, 14.0))
@@ -32303,7 +32315,7 @@ impl WorkspaceWindow {
                                                 .min_w(rems(0.0 / 16.0))
                                                 .flex()
                                                 .items_center()
-                                                .gap_2()
+                                                .gap(ui_px(&self.app.settings, 8.0))
                                                 .child(
                                                     div()
                                                         .flex_none()
@@ -32340,8 +32352,8 @@ impl WorkspaceWindow {
                             .child(
                                 div()
                                     .id("plugin-command-picker-cancel")
-                                    .px_3()
-                                    .py_2()
+                                    .px(ui_px(&self.app.settings, 12.0))
+                                    .py(ui_px(&self.app.settings, 8.0))
                                     .rounded_md()
                                     .border_1()
                                     .border_color(BORDER)
@@ -37835,14 +37847,33 @@ pub(crate) fn utf8_offset_for_utf16_in_str(text: &str, utf16: usize, prefer_afte
     text.len()
 }
 
+/// The factor by which interface text grows for a given interface font size.
+///
+/// `ui_zoom` is the "make everything bigger" control, and the window's rem size already carries it
+/// (`set_rem_size(px(BASE_REM_SIZE * ui_zoom))`), so a length written in `rems(..)` scales with the zoom
+/// and with nothing else. Text carries a *second* factor on top of the zoom, and this is it. A box whose
+/// width decides where a line of text wraps has to carry that factor too, or raising the interface font
+/// size grows the text inside a box that does not grow with it.
+fn ui_text_scale(ui_font_size: f32) -> f32 {
+    (ui_font_size / 13.0).clamp(0.75, 1.7)
+}
+
 fn scaled_ui_text_px(ui_font_size: f32, base: f32) -> Pixels {
-    let scale = (ui_font_size / 13.0).clamp(0.75, 1.7);
-    px(base * scale)
+    px(base * ui_text_scale(ui_font_size))
 }
 
 fn ui_text_px(settings: &AppSettings, base: f32) -> Pixels {
     let scaled = scaled_ui_text_px(settings.ui_font_size, base);
     px(f32::from(scaled) * settings.ui_zoom)
+}
+
+/// A length in the same unit as `ui_text_px`: `base` at the interface font size's own scale, times the
+/// zoom. Use it for any box that has to grow with the text it holds — in particular a width that decides
+/// where a line wraps. A plain `rems(..)` length scales with `ui_zoom` alone, so a dialog built from
+/// `rems` lengths and `ui_text_px` text is one object measured in two units: raising the interface font
+/// size then grows the text inside a box that stays the same size.
+fn ui_px(settings: &AppSettings, base: f32) -> Pixels {
+    px(base * ui_text_scale(settings.ui_font_size) * settings.ui_zoom)
 }
 
 /// Signed pixels per drag-selection autoscroll tick for a pointer at `pointer_y`, or `None` while the
@@ -40505,6 +40536,64 @@ mod iteration27_rename_tests {
         assert_eq!(read_aloud_offset_in_chunk(&spoken, 0.0), Some(7));
         assert_eq!(read_aloud_offset_in_chunk(&spoken, 0.5), Some(10));
         assert_eq!(read_aloud_offset_in_chunk(&spoken, 1.0), Some(12));
+    }
+
+    /// A length that has to hold a line of text must carry the same factor that text carries.
+    ///
+    /// The chooser's width decides where its description wraps. As a `rems(..)` length it carried
+    /// `ui_zoom` alone, while the text beside it carried `ui_zoom` and `ui_font_size / 13`. At the reader's
+    /// 15 that made the description 1.1538x wider inside a box that had not grown, so it wrapped — and the
+    /// wrapped line was paid for by the command list, which scrolled and cut the last card.
+    #[test]
+    fn a_scaled_length_carries_the_same_factor_as_the_text_it_holds() {
+        for ui_font_size in [10.0_f32, 13.0, 15.0, 22.0] {
+            for ui_zoom in [1.0_f32, 1.5] {
+                let settings = AppSettings {
+                    ui_font_size,
+                    ui_zoom,
+                    ..AppSettings::default()
+                };
+                assert_eq!(
+                    ui_px(&settings, 560.0),
+                    ui_text_px(&settings, 560.0),
+                    "a box and the text inside it must scale together at {ui_font_size}px / {ui_zoom}x"
+                );
+            }
+        }
+    }
+
+    /// The reference interface font size is the setting the dialog's constants were tuned at, so a scaled
+    /// length is its nominal value there. That is what keeps the change invisible at the default.
+    #[test]
+    fn a_scaled_length_is_its_nominal_value_at_the_reference_font_size() {
+        let settings = AppSettings {
+            ui_font_size: DEFAULT_UI_FONT_SIZE,
+            ui_zoom: 1.0,
+            ..AppSettings::default()
+        };
+        assert_eq!(ui_px(&settings, 560.0), px(560.0));
+        assert_eq!(ui_px(&settings, 16.0), px(16.0));
+    }
+
+    /// It tracks both controls: the font size through its own clamped scale, the zoom multiplicatively.
+    #[test]
+    fn a_scaled_length_grows_with_the_font_size_and_the_zoom() {
+        let at = |ui_font_size: f32, ui_zoom: f32| {
+            ui_px(
+                &AppSettings {
+                    ui_font_size,
+                    ui_zoom,
+                    ..AppSettings::default()
+                },
+                100.0,
+            )
+        };
+        // The reader's setting, and the one the reported defect was measured at.
+        assert!((f32::from(at(15.0, 1.0)) - 115.384_62).abs() < 0.01);
+        // The zoom is multiplicative on top of the font scale, exactly as it is for text.
+        assert_eq!(at(13.0, 1.5), px(150.0));
+        // The scale is clamped, so a font size past the range cannot run away with the layout.
+        assert!((f32::from(at(30.0, 1.0)) - 170.0).abs() < 0.01);
     }
 
     #[test]

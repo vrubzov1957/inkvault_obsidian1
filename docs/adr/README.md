@@ -86,3 +86,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0080: Iteration 64 third — the filter field paints its selection](0080-iteration-64-third-the-filter-field-paints-its-selection.md)
 - [ADR-0081: Iteration 64 fourth — a tab carries a persisted colour label](0081-iteration-64-fourth-a-tab-carries-a-persisted-colour-label.md)
 - [ADR-0082: Iteration 64 fifth — the code-copy control is hit at a size it is not drawn at](0082-iteration-64-fifth-the-code-copy-control-is-hit-at-a-size-it-is-not-drawn-at.md)
+- [ADR-0083: Iteration 64 sixth — the command chooser is measured in the unit its text is measured in](0083-iteration-64-sixth-the-command-chooser-is-measured-in-the-unit-its-text-is-measured-in.md)
