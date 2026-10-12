@@ -1314,8 +1314,9 @@ from pathlib import Path
 s = Path("crates/app/src/ui/window.rs").read_text()
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
 assert "editor_scroll_visible_items" not in units
-assert "minimap_snapshot" not in units
-assert "visual_row_count" not in units
+# Iteration 65 (ADR-0084): the extent is scaled by the document-wide wrap ratio, which only the
+# minimap snapshot provides; it stays whole-document, so the thumb does not resize with measured rows.
+assert "wrap_aware_visible_units" in units
 branch = s[s.index("ScrollbarKind::Editor => {", s.index("fn scrollbar_metrics")):s.index("fn begin_scrollbar_drag", s.index("fn scrollbar_metrics"))]
 assert "editor_scrollbar_units" in branch
 PY2'
@@ -1338,7 +1339,11 @@ s = Path("crates/app/src/ui/window.rs").read_text()
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
 assert "source_line_count" in units
 assert "visible_units" in units and "within_item" in units
-assert "minimap_snapshot" not in units and "visual_row_count" not in units
+# Iteration 65 (ADR-0084) superseded the "never read the minimap snapshot" clause: the document-wide
+# wrap factor lives only in the snapshot, so the source-line extent is scaled by it. The extent stays
+# stable -- it is the document-wide wrap ratio, not a per-frame measurement -- and the observed extent
+# is still not consulted here.
+assert "wrap_aware_visible_units" in units
 PY2'
 check "inline range reveal refinement is recorded by accepted ADR-0005" bash -c 'test -f docs/adr/0005-inline-live-preview-reveals-by-source-range.md && gq -q "Status:\*\* Accepted" docs/adr/0005-inline-live-preview-reveals-by-source-range.md && gq -q "supersedes the handbook" docs/adr/0005-inline-live-preview-reveals-by-source-range.md'
 check "Iteration 15 architecture and report are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-15-minimap-rich-preview.md && test -f docs/iteration_reports/inkvault-iteration-15-report.md'
@@ -4248,7 +4253,10 @@ tree_view = body("render_tree")
 assert "matching_rows_with_manual_order(" in tree_view
 assert "let filter = self.sidebar_filter_folded();" in tree_view
 flat_view = body("render_flat_files")
-assert "node.name.to_lowercase().contains(&filter)" in flat_view
+# Iteration 65 (ADR-0084): the flat list is a name filter over the *virtual* name it paints, so a
+# managed Temporary mirror is found by the name the reader knows rather than by its opaque stem.
+assert "flat_node_display_name(&external_entries, node)" in flat_view
+assert ".to_lowercase()" in flat_view and ".contains(&filter)" in flat_view
 assert "fn matching_rows_with_manual_order" in tree
 assert "append_children(&children_by_parent, None, 0, &all_open, &mut projected);" in tree, (
     "the filter sees inside collapsed folders"
@@ -6082,10 +6090,15 @@ assert (
     "stable_fraction_within_block( logical_top.offset_in_item, "
     "self.editor_block_line_metric(item_ix), span, )" in forward_flat
 ), forward_flat
-# The extent stays on the settings metric: ADR-0065 forbids a measured extent, and a thumb that
-# resized as the painted band changed is the flicker that rule exists to prevent.
-assert "let visible_units = (viewport_height / estimated_row).max(1.0).min(total_units);" in forward, (
-    "the thumb extent must keep the settings-only metric, measured heights must not resize it"
+# The extent stays a whole-document, per-revision quantity: iteration 65 (ADR-0084) scales it by the
+# document-wide wrap ratio, but it is still never a per-frame measured height, so the thumb cannot
+# resize as the painted band changes -- the flicker ADR-0065 forbids.
+assert "let viewport_visual_rows = (viewport_height / estimated_row).max(1.0);" in forward, forward
+assert "wrap_aware_visible_units(" in forward, (
+    "the extent must be scaled by the document-wide wrap factor"
+)
+assert "None => viewport_visual_rows.min(total_units)," in forward, (
+    "without a matching snapshot the row count is the fallback, as before"
 )
 assert "fn a_block_is_as_tall_as_its_wrapped_lines_paint() {" in window, (
     "the wrapped-block height must be a unit test"
@@ -6821,6 +6834,147 @@ check "Iteration 64 decision record and report are bundled" bash -c '
   grep -q "ADR-0083" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0083-iteration-64-sixth-the-command-chooser-is-measured-in-the-unit-its-text-is-measured-in.md &&
   test -f docs/iteration_reports/inkvault-iteration-64-report.md
+'
+
+# Iteration 65 (ADR-0084): the Git-history popup hangs from its icon at the tab strip's own y; a
+# numeric-marker link label is annotated once; the editor scrollbar's visible extent accounts for the
+# editor's wrap; and the managed Temporary-files workspace maps virtual names, withholds its tree,
+# defaults to the flat list, closes a mirror from the row, and drops the path operations from its menu.
+check "Iteration 65 the Git-history popup starts at the top bar and overlaps the tab strip" bash -c '
+  python3 - <<"PY65A"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+start = s.index("fn render_git_history_popup")
+end = s.index("fn render_external_close_prompt", start)
+popup = s[start:end]
+assert "let popup_top = NORMAL_TOPBAR_HEIGHT + GIT_HISTORY_POPUP_GAP;" in popup
+assert "TABBAR_HEIGHT" not in popup, "the popup must not be pushed below the tab strip"
+assert ".top(rems(popup_top / 16.0))" in popup
+assert ".right(rems(git_popup_right / 16.0))" in popup
+PY65A'
+
+check "Iteration 65 a numbered-marker link label is annotated once" bash -c '
+  gq -q "fn is_numbered_reference_label" crates/markdown-cleanup/src/lib.rs &&
+  gq -q "is_numbered_reference_label(trimmed)" crates/markdown-cleanup/src/lib.rs &&
+  gq -q "a_numeric_marker_label_is_not_duplicated_in_the_annotation" crates/markdown-cleanup/src/lib.rs
+'
+
+check "Iteration 65 the editor scrollbar extent accounts for the editor wrap factor" bash -c '
+  python3 - <<"PY65C"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+assert "fn wrap_aware_visible_units(" in s
+units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
+assert "wrap_aware_visible_units(" in units
+assert "snapshot.source_line_count as usize == map.source_line_count" in units
+assert "the_visible_source_lines_account_for_wrapping" in s
+PY65C'
+
+check "Iteration 65 the managed Temporary-files workspace maps virtual names and is a flat name-only view" bash -c '
+  gq -q "fn is_temporary_workspace" crates/app/src/ui/window.rs &&
+  gq -q "fn external_entry_statuses" crates/app/src/ui/window.rs &&
+  gq -q "fn flat_node_display_name" crates/app/src/ui/window.rs &&
+  gq -q "flat-file-close-" crates/app/src/ui/window.rs &&
+  gq -q "The file tree view is not available in Temporary files mode." crates/app/src/ui/window.rs &&
+  gq -q "sidebar_panel_mode: if external_workspace.is_some()" crates/app/src/ui/window.rs
+'
+
+check "Iteration 65 the tree context menu withholds folder rename move and trash in the managed workspace" bash -c '
+  python3 - <<"PY65D"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+start = s.index("ContextMenuTarget::Tree(file_id, view) =>")
+end = s.index("fn render_external_close_prompt", start)
+arm = s[start:end]
+gate = "if self.external_workspace.is_none() {"
+assert gate in arm, "the four path operations must be gated on a non-managed workspace"
+guarded = arm[arm.index(gate):]
+for id in ("context-new-folder", "context-rename", "context-move", "context-trash"):
+    assert id in guarded, id
+assert "context-new-note" in arm
+PY65D'
+
+# Item-created handler: the arm that destructures the event, not any of the three `send_blocking`
+# sites that construct it. Each guard below anchors on that arm's own text.
+check "Iteration 65 a created file is revealed in the sidebar list" bash -c '
+  python3 - <<"PY65E"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+anchor = "AppEvent::ItemCreated {\n                relative_path,\n                open_note,\n                display_name,\n                begin_rename,"
+start = s.index(anchor)
+end = s.index("AppEvent::ExternalWorkspaceEntryCreated", start)
+arm = s[start:end]
+assert "self.pending_sidebar_reveal = Some(file_id);" in arm, "the created file must be revealed"
+assert "self.pending_sidebar_reveal_center = true;" in arm
+assert "expand_tree_ancestors_for_file(file_id)" in arm, "a tree reveal must open the parents"
+assert "self.app.sidebar_visible" in arm, "the reveal is armed only while a list is on screen"
+assert "focus_editor_body_start()" in arm
+PY65E'
+
+check "Iteration 65 a context-menu create starts a preselected rename on the new item" bash -c '
+  python3 - <<"PY65F"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+anchor = "AppEvent::ItemCreated {\n                relative_path,\n                open_note,\n                display_name,\n                begin_rename,"
+start = s.index(anchor)
+end = s.index("AppEvent::ExternalWorkspaceEntryCreated", start)
+arm = s[start:end]
+assert "if begin_rename" in arm, "the nested create must ask for a rename"
+assert "&& self.external_workspace.is_none()" in arm, "a managed mirror has no rename"
+assert "self.begin_rename_on(file_id, surface);" in arm
+assert "edit.selection_anchor = Some(0);" in arm, "the whole name must be selected"
+assert "edit.cursor = edit.value.len();" in arm
+start = s.index("fn spawn_create_with_parent")
+create = s[start:s.index("\n    fn ", start)]
+assert "let begin_rename = parent.is_some();" in create, "only a nested create renames"
+assert "begin_rename," in create
+assert "begin_rename: false," in s, "a global create and the import path keep the caret in the body"
+PY65F'
+
+check "Iteration 65 a tree drag onto a folder moves it, and only the flat list drag turns on Manual" bash -c '
+  python3 - <<"PY65G"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+body = s[s.index("fn finish_tree_drag"):s.index("fn persist_vault_metadata")]
+tree = body[body.index("SidebarFileView::Tree =>"):body.index("SidebarFileView::Flat =>")]
+flat = body[body.index("SidebarFileView::Flat =>"):]
+assert "FileOperationKind::Move {" in tree, "a drop on a folder is the shared move"
+assert "destination: Some(target_node.relative_path.clone())" in tree
+assert "A folder cannot be moved into itself or its descendants" in tree
+assert "Drag onto a folder to move; enable Manual sort to reorder" in tree, (
+    "a sibling reorder in the tree stays inert until Manual is chosen"
+)
+assert "move_manual_path_before" in tree
+assert tree.index("move_manual_path_before") < tree.index("tree_sort = TreeSortMode::Manual"), (
+    "the tree only enables Manual after a reorder it was already in"
+)
+assert "flat_file_sort = TreeSortMode::Manual" in flat, "the flat list drag still enables Manual"
+assert "flat_file_sort = TreeSortMode::Manual" not in tree
+PY65G'
+
+check "Iteration 65 a rename in flight keeps the new name on the row and the title" bash -c '
+  python3 - <<"PY65H"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+assert "struct PendingRenamePreview" in s
+assert "fn arm_pending_rename_preview" in s
+spawn = s[s.index("fn spawn_file_operation"):s.index("fn dispatch_git_rename_operation")]
+assert "self.arm_pending_rename_preview(from, to);" in spawn, "the Git path arms it too"
+assert "self.arm_pending_rename_preview(from, &to);" in spawn
+apply = s[s.index("fn apply_reconciled_vault"):s.index("fn request_external_observation")]
+assert "self.vault.tree.by_path(&preview.to).is_some()" in apply, (
+    "the preview retires only when the snapshot carries the destination"
+)
+assert "self.pending_rename_preview = None;" in apply
+assert "preview.label.clone()" in s, "the sidebar row shows the pending name"
+assert "preview.stem.clone()" in s, "the virtual title shows the pending stem"
+PY65H'
+
+check "Iteration 65 decision record and report are bundled" bash -c '
+  test -f docs/adr/0084-iteration-65-the-popup-hangs-from-its-icon-the-scrollbar-extent-is-wrap-aware-and-the-temporary-workspace-is-a-flat-name-list.md &&
+  grep -q "ADR-0084" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0084-iteration-65-the-popup-hangs-from-its-icon-the-scrollbar-extent-is-wrap-aware-and-the-temporary-workspace-is-a-flat-name-list.md &&
+  test -f docs/iteration_reports/inkvault-iteration-65-report.md
 '
 
 audit_end_ms=$(date +%s)

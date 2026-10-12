@@ -1308,6 +1308,31 @@ fn effective_external_status(
     }
 }
 
+/// The name a flat file row shows and is matched on.
+///
+/// A managed external mirror's file on disk is named by an opaque, identity-bearing path, so its
+/// *virtual* `display_name` is the reader's name for it; the tree already shows that name, and the
+/// flat list must show and filter the same one or the two views would disagree about what a file is
+/// called. Everything else keeps the existing rule: a Markdown file shows its stem, any other node
+/// its own name.
+fn flat_node_display_name(
+    external_entries: &HashMap<VaultRelativePath, (ExternalFileStatus, String)>,
+    node: &VaultNode,
+) -> String {
+    external_entries
+        .get(&node.relative_path)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| match &node.kind {
+            VaultNodeKind::Markdown => node
+                .relative_path
+                .0
+                .file_stem()
+                .unwrap_or(node.name.as_str())
+                .to_owned(),
+            _ => node.name.clone(),
+        })
+}
+
 fn rebase_source_ranges_after_edit(
     ranges: &[Range<SourceOffset>],
     outcome: &EditOutcome,
@@ -2329,6 +2354,27 @@ struct ExpectedSelfRename {
     from: VaultRelativePath,
     to: VaultRelativePath,
     allow_reverse: bool,
+}
+
+/// The name a rename keeps showing while its filesystem operation is in flight.
+///
+/// A rename is asynchronous: `commit_rename` clears the editing field as soon as the operation
+/// starts, but the vault snapshot only carries the new path when that operation's reconcile
+/// arrives — an event-loop turn of real filesystem work later. In that gap the sidebar row and the
+/// editor's virtual title fall back to the *old* path, so the name visibly jumps back before the
+/// new one lands. The preview renders the name the user typed on both surfaces until a reconcile
+/// actually carries the destination path, at which point it retires in the same frame the real
+/// snapshot takes over. It is display-only: nothing here mutates the tree, a document path or the
+/// filesystem before the operation itself does.
+#[derive(Clone, Debug)]
+struct PendingRenamePreview {
+    file_id: FileId,
+    /// The destination path; the preview retires once the tree carries this.
+    to: VaultRelativePath,
+    /// The sidebar label. A file keeps its extension, a folder is the new name verbatim.
+    label: String,
+    /// The stem the editor's virtual title draws.
+    stem: String,
 }
 
 #[derive(Clone, Debug)]
@@ -6391,6 +6437,7 @@ pub struct WorkspaceWindow {
     next_caret_toggle: Instant,
     rename_edit: Option<RenameEdit>,
     expected_self_rename: Option<ExpectedSelfRename>,
+    pending_rename_preview: Option<PendingRenamePreview>,
     pending_git_rename: Option<PendingGitRenameDecision>,
     git_rename_in_flight: Option<GitRenameInFlight>,
     mouse_selection_anchor: Option<SourceOffset>,
@@ -6689,7 +6736,14 @@ impl WorkspaceWindow {
             read_aloud_pause_started_at: None,
             read_aloud_offset: None,
             read_aloud_settings_open: false,
-            sidebar_panel_mode: SidebarPanelMode::Tree,
+            // The managed Temporary-files workspace opens on the flat name list: its hierarchy is
+            // identity-managed and its tree view is unavailable, so the flat list is the view that
+            // actually maps the reader's virtual file names. Every ordinary vault keeps the tree.
+            sidebar_panel_mode: if external_workspace.is_some() {
+                SidebarPanelMode::FlatFiles
+            } else {
+                SidebarPanelMode::Tree
+            },
             pending_tts_consent: None,
             pending_read_aloud_document_change: None,
             read_aloud_accepted_stale_revision: None,
@@ -6777,6 +6831,7 @@ impl WorkspaceWindow {
             next_caret_toggle: Instant::now() + CARET_BLINK,
             rename_edit: None,
             expected_self_rename: None,
+            pending_rename_preview: None,
             pending_git_rename: None,
             git_rename_in_flight: None,
             mouse_selection_anchor: None,
@@ -7717,6 +7772,7 @@ impl WorkspaceWindow {
                     relative_path,
                     open_note: true,
                     display_name,
+                    begin_rename: false,
                 });
             }
         });
@@ -9348,6 +9404,9 @@ impl WorkspaceWindow {
             }
             AppEvent::OperationFailed { message } => {
                 self.expected_self_rename = None;
+                // The operation settled without its destination, so the optimistic name is not
+                // coming and the real snapshot must speak again.
+                self.pending_rename_preview = None;
                 self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
@@ -9355,6 +9414,7 @@ impl WorkspaceWindow {
                 relative_path,
                 open_note,
                 display_name,
+                begin_rename,
             } => {
                 self.show_notice(format!("Created {display_name}"));
                 let created_id = self.vault.tree.by_path(&relative_path).map(|node| node.id);
@@ -9390,6 +9450,53 @@ impl WorkspaceWindow {
                         // left alone: their opaque UUID filename is hidden, their visible title comes
                         // from content, and their body may open on generated text.
                         self.focus_editor_body_start();
+                    }
+                }
+                // Bring the new item into view in whichever file list is on screen. A created file
+                // sorts to the top of its folder (or of the whole list), which is exactly where the
+                // reader cannot tell whether the gesture worked; centring its row makes the result of
+                // the command visible instead of leaving them hunting. This is the same reveal the
+                // follow mode uses, but it is deliberately **not** gated on follow: "show me that the
+                // file I just asked for exists" is part of the create gesture, not a mode the reader
+                // opted into. It is only armed while a file list is actually on screen, so a reveal
+                // cannot linger and fire on a later, unrelated mode switch.
+                if self.app.sidebar_visible
+                    && matches!(
+                        self.sidebar_panel_mode,
+                        SidebarPanelMode::Tree | SidebarPanelMode::FlatFiles
+                    )
+                    && let Some(file_id) = created_id
+                {
+                    if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
+                        self.expand_tree_ancestors_for_file(file_id);
+                    }
+                    self.pending_sidebar_reveal = Some(file_id);
+                    self.pending_sidebar_reveal_center = true;
+                }
+                // A nested create (the sidebar's context menu always names a parent) starts a rename
+                // on the new item with the **whole name selected**, so one keystroke replaces the
+                // default name -- the old name is not left behind to backspace over. A root create
+                // (Cmd+N, a toolbar button) keeps the caret in the body instead, which is where a
+                // writer expects to type. The managed external workspace is skipped: a mirror's name
+                // is owned by its original path and has no rename.
+                if begin_rename
+                    && self.external_workspace.is_none()
+                    && let Some(file_id) = created_id
+                {
+                    let surface = if matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles)
+                    {
+                        RenameSurface::Flat
+                    } else {
+                        RenameSurface::Tree
+                    };
+                    self.begin_rename_on(file_id, surface);
+                    if let Some(edit) = self
+                        .rename_edit
+                        .as_mut()
+                        .filter(|edit| edit.file_id == file_id)
+                    {
+                        edit.selection_anchor = Some(0);
+                        edit.cursor = edit.value.len();
                     }
                 }
                 self.mark_session_dirty();
@@ -9606,6 +9713,7 @@ impl WorkspaceWindow {
             }
             AppEvent::OperationSucceeded { message } => {
                 self.expected_self_rename = None;
+                self.pending_rename_preview = None;
                 self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
@@ -9754,6 +9862,17 @@ impl WorkspaceWindow {
             }
         }
         self.vault.replace_tree(tree);
+        // The optimistic rename name retires only once the snapshot that replaced the tree actually
+        // carries the destination path. A watcher reconcile that arrives before the operation's own
+        // reconcile still holds the old path, and retiring on it would reintroduce the very jump the
+        // preview exists to remove.
+        let rename_preview_settled = self
+            .pending_rename_preview
+            .as_ref()
+            .is_some_and(|preview| self.vault.tree.by_path(&preview.to).is_some());
+        if rename_preview_settled {
+            self.pending_rename_preview = None;
+        }
         self.reconcile_manual_created_paths(&deltas);
         self.refresh_external_quick_open_items();
         match self.search.mode {
@@ -12342,20 +12461,48 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Arm the optimistic name a rename shows until its reconcile lands.
+    ///
+    /// Called at the single point where a rename operation is actually dispatched, so the plain
+    /// and the Git path share it and a rename that is abandoned before dispatch (a failed Git
+    /// preflight, a cancelled Git-history prompt) never shows a name that is not coming.
+    fn arm_pending_rename_preview(&mut self, from: &VaultRelativePath, to: &VaultRelativePath) {
+        let Some(file_id) = self.vault.tree.by_path(from).map(|node| node.id) else {
+            return;
+        };
+        let stem =
+            to.0.file_stem()
+                .map(str::to_owned)
+                .unwrap_or_else(|| to.file_name().to_owned());
+        self.pending_rename_preview = Some(PendingRenamePreview {
+            file_id,
+            to: to.clone(),
+            label: to.file_name().to_owned(),
+            stem,
+        });
+    }
+
     fn spawn_file_operation(&mut self, kind: FileOperationKind) {
         if let FileOperationKind::GitRename { from, to } = &kind {
+            self.arm_pending_rename_preview(from, to);
             self.dispatch_git_rename_operation(from.clone(), to.clone());
             return;
         }
         if let FileOperationKind::Rename { from, new_stem } = &kind
-            && let Some(node) = self.vault.tree.by_path(from)
+            && let Some(to) = self.vault.tree.by_path(from).map(|node| {
+                rename_target_relative_path(
+                    from,
+                    new_stem,
+                    !matches!(&node.kind, VaultNodeKind::Folder),
+                )
+            })
         {
-            let is_file = !matches!(&node.kind, VaultNodeKind::Folder);
             self.expected_self_rename = Some(ExpectedSelfRename {
                 from: from.clone(),
-                to: rename_target_relative_path(from, new_stem, is_file),
+                to: to.clone(),
                 allow_reverse: false,
             });
+            self.arm_pending_rename_preview(from, &to);
         }
         let root = self.vault.root.clone();
         let baseline = self.vault.tree.clone();
@@ -13734,6 +13881,55 @@ impl WorkspaceWindow {
     fn toggle_search_whole_word(&mut self) {
         self.search.whole_word = !self.search.whole_word;
         self.search_options_changed();
+    }
+
+    /// Whether this window's workspace is InkVault's managed Temporary-files workspace.
+    ///
+    /// A mirror there has a *virtual* display name and an opaque, identity-managed path, so several
+    /// surfaces deliberately differ from an ordinary vault: the default view is the flat name list,
+    /// the tree is unavailable, and a row closes its mirror instead of exposing the usual file
+    /// operations. One predicate names that mode everywhere rather than each site re-reading
+    /// `external_workspace.is_some()`.
+    fn is_temporary_workspace(&self) -> bool {
+        self.external_workspace.is_some()
+    }
+
+    /// The managed external entries as `path -> (effective status, virtual display name)`.
+    ///
+    /// One map for the tree and the flat list: both must show the same *virtual* name (the reader
+    /// asked for the flat list to map and filter the same name the tree does), and both must resolve
+    /// the same live-edit status. The status folds in this window's own unsaved edits, because a
+    /// document that has not reached its mirror yet is not yet `Synced` even if the persisted entry
+    /// says so.
+    fn external_entry_statuses(&self) -> HashMap<VaultRelativePath, (ExternalFileStatus, String)> {
+        let live_edits = self
+            .vault
+            .documents
+            .values()
+            .filter_map(|document| {
+                (!matches!(document.disk.save_state, SaveState::Clean))
+                    .then_some(document.relative_path.clone())
+            })
+            .collect::<HashSet<_>>();
+        self.external_workspace
+            .as_ref()
+            .map(|session| {
+                session
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        let status = effective_external_status(
+                            entry.status(),
+                            live_edits.contains(&entry.cache_relative_path),
+                        );
+                        (
+                            entry.cache_relative_path.clone(),
+                            (status, entry.display_name.clone()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn external_display_name_for_path(&self, path: &VaultRelativePath) -> Option<&str> {
@@ -19242,10 +19438,32 @@ impl WorkspaceWindow {
 
         match drag.view {
             SidebarFileView::Tree => {
-                if source_node.parent != target_node.parent {
-                    self.show_notice(
-                        "Manual sorting reorders siblings; filesystem moves still use Move",
-                    );
+                // Dropping onto a folder **moves** the source into it. The tree's hierarchy is what a
+                // drag onto a folder means; the same-parent reorder below is a *manual sort* detail,
+                // and one does not stand in for the other. The move goes through the same
+                // `FileOperationKind::Move` the context menu's "Move…" uses, so the dirty-save gate
+                // and the reconcile path are shared rather than duplicated.
+                if matches!(&target_node.kind, VaultNodeKind::Folder) {
+                    if source_node.parent == Some(target_node.id) {
+                        return;
+                    }
+                    if path_is_within(&target_node.relative_path, &source_node.relative_path) {
+                        self.show_notice("A folder cannot be moved into itself or its descendants");
+                        cx.notify();
+                        return;
+                    }
+                    self.begin_file_operation(FileOperationKind::Move {
+                        from: source_node.relative_path.clone(),
+                        destination: Some(target_node.relative_path.clone()),
+                    });
+                    return;
+                }
+                // A sibling reorder is a manual-sort action, so dragging in the tree does **not**
+                // switch the tree into Manual by itself: the reader enables Manual deliberately,
+                // and a drag that silently changes the sort mode is a surprise. The flat list is
+                // where a drag auto-enables Manual.
+                if self.vault.tree_sort != TreeSortMode::Manual {
+                    self.show_notice("Drag onto a folder to move; enable Manual sort to reorder");
                     cx.notify();
                     return;
                 }
@@ -19367,6 +19585,15 @@ impl WorkspaceWindow {
     }
 
     fn show_file_tree(&mut self, cx: &mut Context<Self>) {
+        // The tree is unavailable in the managed Temporary-files workspace: a mirror's name is virtual
+        // and its hierarchy is identity-managed, so a tree of opaque paths would show names the reader
+        // never chose. The rail's tree control stays pressable only to say so -- a silently dead button
+        // would read as a bug -- so this is the shared notice rather than a switch.
+        if self.is_temporary_workspace() {
+            self.show_notice("The file tree view is not available in Temporary files mode.");
+            cx.notify();
+            return;
+        }
         self.search.mode = SearchMode::None;
         self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::Tree;
@@ -20035,7 +20262,29 @@ impl WorkspaceWindow {
             .current_projection()
             .filter(|map| map.blocks.len() == item_count);
         let total_units = map.map_or(item_count.max(1), |map| map.source_line_count.max(1)) as f32;
-        let visible_units = (viewport_height / estimated_row).max(1.0).min(total_units);
+        // The viewport's own height in **rows** is a property of the viewport alone, but a source
+        // line does not occupy one row: the editor wraps at the readable column, so a paragraph line
+        // paints several rows and a viewport therefore shows *fewer source lines* than it has rows.
+        // The thumb counts in source lines, so its extent is the row count scaled by the document's
+        // own wrap factor -- and the minimap snapshot is the one document-wide, per-revision source
+        // of that factor (`visual_row_count` is the wrapped row count; `source_line_count`, the
+        // unwrapped one). Using the raw row count as if every row were a source line made the extent
+        // too long on any wrapping note, so `(total - visible)` was too short and the thumb's
+        // progress ran ahead of the content and moved unevenly -- the field report. The snapshot is
+        // only trusted for the revision it describes; without it, the old bound is the fallback.
+        let viewport_visual_rows = (viewport_height / estimated_row).max(1.0);
+        let visible_units = match map.and_then(|map| {
+            self.minimap_snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.source_line_count as usize == map.source_line_count)
+        }) {
+            Some(snapshot) => wrap_aware_visible_units(
+                total_units,
+                viewport_visual_rows,
+                snapshot.visual_row_count.max(1) as f32,
+            ),
+            None => viewport_visual_rows.min(total_units),
+        };
 
         let logical_top = self.editor_list.logical_scroll_top();
         let item_ix = logical_top.item_ix.min(item_count.saturating_sub(1));
@@ -21698,6 +21947,10 @@ impl WorkspaceWindow {
     }
 
     fn spawn_create_with_parent(&self, folder: bool, parent: Option<VaultRelativePath>) {
+        // A nested create (the sidebar context menu always names a parent) renames the new item
+        // immediately; a root create (Cmd+N, a toolbar button) does not. Decided here because the
+        // parent is the only thing that distinguishes the two, and it is moved into the worker below.
+        let begin_rename = parent.is_some();
         let tx = self.events_tx.clone();
         let root = self.vault.root.clone();
         let baseline = self.vault.tree.clone();
@@ -21753,6 +22006,7 @@ impl WorkspaceWindow {
                                 relative_path,
                                 open_note: !folder,
                                 display_name,
+                                begin_rename,
                             });
                         }
                         (Err(error), _) | (_, Err(error)) => {
@@ -22837,6 +23091,7 @@ impl WorkspaceWindow {
             }
         }
         let rename_edit = self.rename_edit.clone();
+        let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
@@ -22844,35 +23099,7 @@ impl WorkspaceWindow {
         let tree_ui_zoom = self.app.settings.ui_zoom;
         let sidebar_width = self.app.settings.sidebar_width;
         let decorations = self.vault.decorations.clone();
-        let live_external_edits = self
-            .vault
-            .documents
-            .values()
-            .filter_map(|document| {
-                (!matches!(document.disk.save_state, SaveState::Clean))
-                    .then_some(document.relative_path.clone())
-            })
-            .collect::<HashSet<_>>();
-        let external_entries = self
-            .external_workspace
-            .as_ref()
-            .map(|session| {
-                session
-                    .entries
-                    .iter()
-                    .map(|entry| {
-                        let status = effective_external_status(
-                            entry.status(),
-                            live_external_edits.contains(&entry.cache_relative_path),
-                        );
-                        (
-                            entry.cache_relative_path.clone(),
-                            (status, entry.display_name.clone()),
-                        )
-                    })
-                    .collect::<HashMap<_, _>>()
-            })
-            .unwrap_or_default();
+        let external_entries = self.external_entry_statuses();
         let rows_for_list = rows.clone();
         let tree_dragging = self
             .tree_drag
@@ -22903,6 +23130,12 @@ impl WorkspaceWindow {
                         .to_owned(),
                     _ => row.node.name.clone(),
                 });
+            // A rename in flight shows the name the user typed instead of the stale snapshot path,
+            // so the row never falls back to the old name between commit and reconcile.
+            let display_name = pending_rename
+                .as_ref()
+                .filter(|preview| preview.file_id == id)
+                .map_or(display_name, |preview| preview.label.clone());
 
             let tooltip_headline = if is_folder {
                 let (files, folders) = folder_child_counts.get(&id).copied().unwrap_or_default();
@@ -23346,6 +23579,7 @@ impl WorkspaceWindow {
         // The flat view's filter is the same rule the tree uses, minus the hierarchy: a row is on
         // screen when its own name contains the query. The list has no children to keep, so there
         // is nothing to walk and no ancestors to preserve.
+        let external_entries = self.external_entry_statuses();
         let filter = self.sidebar_filter_folded();
         let rows: Arc<[VaultNode]> = flat_files_with_manual_order(
             &self.vault.tree,
@@ -23353,7 +23587,15 @@ impl WorkspaceWindow {
             &self.vault_metadata.manual_flat_file_order,
         )
         .into_iter()
-        .filter(|node| filter.is_empty() || node.name.to_lowercase().contains(&filter))
+        // The filter matches the *painted* name -- the virtual mirror name for a managed entry --
+        // exactly as the tree's own filter does, so a query cannot select a row that then shows no
+        // mark, and a Temporary file is found by the name the reader knows it by.
+        .filter(|node| {
+            filter.is_empty()
+                || flat_node_display_name(&external_entries, node)
+                    .to_lowercase()
+                    .contains(&filter)
+        })
         .collect::<Vec<_>>()
         .into();
         self.sync_flat_list_rows(&rows);
@@ -23363,6 +23605,7 @@ impl WorkspaceWindow {
         let weak = cx.weak_entity();
         let active_file = self.vault.active_file();
         let rename_edit = self.rename_edit.clone();
+        let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
@@ -23389,15 +23632,15 @@ impl WorkspaceWindow {
             let node = &rows_for_list[index];
             let id = node.id;
             let active = active_file == Some(id);
-            let display_name = match &node.kind {
-                VaultNodeKind::Markdown => node
-                    .relative_path
-                    .0
-                    .file_stem()
-                    .unwrap_or(node.name.as_str())
-                    .to_owned(),
-                _ => node.name.clone(),
-            };
+            // The flat list shows the virtual mirror name for a managed entry, the same name the
+            // tree shows and the same one the filter above matched on. A rename in flight overrides
+            // it with the name the user typed, as in the tree.
+            let display_name = flat_node_display_name(&external_entries, node);
+            let display_name = pending_rename
+                .as_ref()
+                .filter(|preview| preview.file_id == id)
+                .map_or(display_name, |preview| preview.label.clone());
+            let external_status = external_entries.get(&node.relative_path).map(|(s, _)| *s);
             let folder_path = node
                 .relative_path
                 .0
@@ -23414,7 +23657,7 @@ impl WorkspaceWindow {
                         .map(str::to_owned)
                 })
                 .flatten();
-            let tooltip_headline = SharedString::from(soft_wrap_filename(&node.name));
+            let tooltip_headline = SharedString::from(soft_wrap_filename(&display_name));
             let mut tooltip_details = vec![
                 SharedString::from(format!("Created: {}", utc_timestamp_label(node.created))),
                 SharedString::from(format!("Modified: {}", utc_timestamp_label(node.modified))),
@@ -23594,6 +23837,38 @@ impl WorkspaceWindow {
                     });
                 })
                 .child(icons::icon(icons::MORE, 13.0, ICON_MUTED));
+            // In the managed Temporary-files workspace the row's hover affordance closes the mirror
+            // instead of opening the menu: a mirror is removed through the export-or-discard
+            // transaction (`request_remove_external_entry`), and the `…` menu it would open is the one
+            // this iteration has already stripped of Rename/Move/Trash. Right-click still opens that
+            // menu, so nothing is lost. A non-managed row keeps the `…`.
+            let row_action = if let Some(status) = external_status {
+                let remove_weak = weak.clone();
+                let relative_path = node.relative_path.clone();
+                div()
+                    .id(SharedString::from(format!("flat-file-close-{}", id.0)))
+                    .size(rems(18.0 / 16.0))
+                    .flex_none()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .invisible()
+                    .group_hover(hover_group.clone(), |style| style.visible())
+                    .hover(|style| style.bg(BG_HOVER))
+                    .text_size(rems(18.0 / 16.0))
+                    .text_color(ICON_MUTED)
+                    .on_mouse_down(MouseButton::Left, move |_, _, app| {
+                        app.stop_propagation();
+                        let _ = remove_weak.update(app, |this, cx| {
+                            this.request_remove_external_entry(relative_path.clone(), status, cx);
+                        });
+                    })
+                    .child("×")
+            } else {
+                more
+            };
 
             let tooltip_weak = weak.clone();
             let tooltip_key = format!("flat-file-tooltip-{}", id.0);
@@ -23672,7 +23947,7 @@ impl WorkspaceWindow {
                                     .bg(tree_label_color(color)),
                             )
                         })
-                        .child(more),
+                        .child(row_action),
                 );
             // See the tree row: the flat list also keeps its fixed background for the active tab's
             // file only, so a press cannot pin a highlight to an unrelated row.
@@ -27612,7 +27887,6 @@ impl WorkspaceWindow {
             None
         };
         let read_only = self.editor_is_read_only();
-        let editor_focus_active = self.editor_focus_mode_active();
         // Git sits in the right-hand document control cluster, and the popup hangs from the same edge so
         // opening or closing the sidebar cannot move it back over the legacy left toolbar area. Iteration
         // 57 left exactly two controls to Git's right — the document ellipsis and the focus control — so
@@ -27622,13 +27896,13 @@ impl WorkspaceWindow {
             + EDITOR_TOOLBAR_CONTROL_GAP
             + TOPBAR_CONTROL_WIDTH
             + EDITOR_TOOLBAR_CONTROL_GAP;
-        let popup_top = NORMAL_TOPBAR_HEIGHT
-            + if !editor_focus_active && self.app.settings.show_tabs {
-                TABBAR_HEIGHT
-            } else {
-                0.0
-            }
-            + GIT_HISTORY_POPUP_GAP;
+        // The popup hangs from the Git icon, not from the top of the editor column: its `top` is the top
+        // bar's own height plus the gap, with **no** tab-strip term. The tab strip is a sibling of the
+        // top bar and the popup paints after the whole shell (see the overlay order in `render`), so a
+        // popup that started below the strip left the reader's eye travelling down a whole tab row and
+        // the popup looked detached from its icon. Overlapping the strip is the intended z-order: the
+        // popup is nearer the reader than both the bar and the tabs.
+        let popup_top = NORMAL_TOPBAR_HEIGHT + GIT_HISTORY_POPUP_GAP;
 
         let mut header_actions = div().flex().items_center().gap_1();
         if read_only {
@@ -33404,33 +33678,38 @@ impl WorkspaceWindow {
                         )
                         .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 }
-                panel =
-                    panel
-                        .child(item_base("context-new-note").child("New Note").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.vault.selected_node = Some(file_id);
-                                this.spawn_create_with_parent(false, note_parent.clone());
-                                this.show_notice("Creating note…");
-                                cx.notify();
-                            }),
-                        ))
-                        .child(
-                            item_base("context-new-folder")
-                                .child("New Folder")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.vault.selected_node = Some(file_id);
-                                    this.spawn_create_with_parent(true, folder_parent.clone());
-                                    this.show_notice("Creating folder…");
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
-                        .child(
-                            item_base("context-rename")
-                                .child("Rename")
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                panel = panel.child(item_base("context-new-note").child("New Note").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.vault.selected_node = Some(file_id);
+                        this.spawn_create_with_parent(false, note_parent.clone());
+                        this.show_notice("Creating note…");
+                        cx.notify();
+                    }),
+                ));
+                // A managed mirror is named by an opaque, identity-bearing path, so a folder it lives
+                // in and its own name are not the reader's to change: New Folder, Rename, Move and
+                // Trash would each rewrite that identity (ADR-0010). They are withheld in the
+                // managed Temporary-files workspace; the mirror is closed through the row's own
+                // status cross, which runs the export-or-discard transaction. New Note stays, because
+                // a new unsourced mirror is deliberately allowed there.
+                if self.external_workspace.is_none() {
+                    panel =
+                        panel
+                            .child(
+                                item_base("context-new-folder")
+                                    .child("New Folder")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.vault.selected_node = Some(file_id);
+                                        this.spawn_create_with_parent(true, folder_parent.clone());
+                                        this.show_notice("Creating folder…");
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                            .child(item_base("context-rename").child("Rename").on_click(
+                                cx.listener(move |this, _, window, cx| {
                                     this.context_menu = None;
                                     let surface = match view {
                                         SidebarFileView::Tree => RenameSurface::Tree,
@@ -33439,33 +33718,35 @@ impl WorkspaceWindow {
                                     this.begin_rename_on(file_id, surface);
                                     window.focus(&this.focus_handle);
                                     cx.notify();
-                                })),
-                        )
-                        .child(
-                            item_base("context-move")
-                                .child("Move…")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                }),
+                            ))
+                            .child(
+                                item_base("context-move")
+                                    .child("Move…")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.begin_move(file_id, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(item_base("context-trash").child("Move to Trash").on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
-                                    this.begin_move(file_id, cx);
+                                    this.begin_trash(file_id);
                                     cx.notify();
-                                })),
-                        )
-                        .child(item_base("context-trash").child("Move to Trash").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.begin_trash(file_id);
+                                }),
+                            ));
+                }
+                panel = panel
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-reveal")
+                            .child("Reveal in File Manager")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reveal_in_file_manager(file_id, cx);
                                 cx.notify();
-                            }),
-                        ))
-                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
-                        .child(
-                            item_base("context-reveal")
-                                .child("Reveal in File Manager")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.reveal_in_file_manager(file_id, cx);
-                                    cx.notify();
-                                })),
-                        );
+                            })),
+                    );
             }
         }
         let close_left = cx.listener(|this, _: &MouseDownEvent, _, cx| {
@@ -35951,6 +36232,14 @@ fn render_inline_title_block(
                 .unwrap_or_else(|| path.file_name())
                 .to_owned()
         });
+    // A rename in flight draws the stem the user typed: the document path still points at the old
+    // snapshot path until the operation's reconcile lands, and without this the title would snap
+    // back to the old name for the frames in between.
+    let filename = workspace
+        .pending_rename_preview
+        .as_ref()
+        .filter(|preview| preview.file_id == file_id)
+        .map_or(filename, |preview| preview.stem.clone());
     let zoom = workspace.app.settings.ui_zoom;
     let font_size = workspace.app.settings.font_size * INLINE_TITLE_FONT_SCALE * zoom;
     let mut title = div()
@@ -38012,6 +38301,26 @@ fn editor_scrollbar_frame_units(
     }
 }
 
+/// How many **source lines** a viewport of `viewport_visual_rows` rows shows in a document that is
+/// `total_units` source lines tall and `total_visual_rows` wrapped rows tall.
+///
+/// The editor wraps at the readable column, so a source line is not one row: `total_visual_rows`
+/// counts the wrapped rows and `total_units` the source lines, and their ratio is the document's own
+/// wrap factor. The scrollbar counts in source lines, so the viewport's source-line height is its row
+/// count **scaled by that factor**. The factor is the document-wide one, so it does not change while
+/// the reader scrolls and the thumb's extent stays still; using the raw row count was correct only
+/// for a document that never wraps, and on a wrapping one it made the extent too long and the
+/// progress run ahead of the content.
+fn wrap_aware_visible_units(
+    total_units: f32,
+    viewport_visual_rows: f32,
+    total_visual_rows: f32,
+) -> f32 {
+    let total_visual = total_visual_rows.max(1.0);
+    let wrap_factor = (viewport_visual_rows / total_visual).clamp(0.0, 1.0);
+    (total_units * wrap_factor).clamp(1.0, total_units.max(1.0))
+}
+
 fn scrollbar_progress_from_units(top_units: f32, total_units: f32, visible_units: f32) -> f32 {
     let max_top_units = (total_units - visible_units).max(0.0);
     if max_top_units <= f32::EPSILON {
@@ -39605,6 +39914,24 @@ mod tests {
         assert!((scrollbar_progress_from_units(485.0, 1_000.0, 30.0) - 0.5).abs() < 0.0001);
         assert_eq!(scrollbar_progress_from_units(0.0, 1_000.0, 30.0), 0.0);
         assert_eq!(scrollbar_progress_from_units(0.0, 12.0, 12.0), 0.0);
+    }
+
+    /// Iteration 65: the thumb's extent is measured in the source lines a viewport really shows, not
+    /// in the rows it has.
+    ///
+    /// A source line the editor wraps paints several rows, so `viewport_rows` alone overstates how
+    /// many source lines are visible, `(total - visible)` is too small, and progress runs ahead. The
+    /// factor is the document-wide visual/source ratio, so an unwrapped document is unchanged and a
+    /// wrapped one is scaled down.
+    #[test]
+    fn the_visible_source_lines_account_for_wrapping() {
+        // Unwrapped: rows == source lines, so the row count is the answer.
+        assert!((wrap_aware_visible_units(1_000.0, 30.0, 1_000.0) - 30.0).abs() < 0.0001);
+        // Wrapped 4x: a 30-row viewport shows 7.5 source lines, not 30.
+        assert!((wrap_aware_visible_units(1_000.0, 30.0, 4_000.0) - 7.5).abs() < 0.0001);
+        // Never below one line, never above the document.
+        assert_eq!(wrap_aware_visible_units(10.0, 30.0, 1_000.0), 1.0);
+        assert_eq!(wrap_aware_visible_units(10.0, 3_000.0, 1_000.0), 10.0);
     }
 
     /// Iteration 63 correction: the thumb's progress and a drag's target are the two directions of

@@ -39,6 +39,10 @@ pub enum AppEvent {
         relative_path: VaultRelativePath,
         open_note: bool,
         display_name: String,
+        /// True when the item was created from the sidebar's context menu (a nested create), which
+        /// then starts a rename on it with the whole name selected. A global create (Cmd+N or a
+        /// toolbar button) leaves this false and keeps the caret in the note body.
+        begin_rename: bool,
     },
     ExternalWorkspaceEntryCreated {
         entry: ExternalEntry,

@@ -166,12 +166,22 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
                             } else {
                                 label
                             };
-                            let replacement =
-                                if label.trim().is_empty() || label.trim() == destination {
-                                    format!("[{number}]")
-                                } else {
-                                    format!("{} [{number}]", label.trim())
-                                };
+                            let trimmed = label.trim();
+                            // A label that is already a numbered marker *is* the annotation: appending
+                            // the generated one produced `1 [1]`, which says the same number twice (the
+                            // field report's `[1 [1], 2 [2], …]`). The marker is kept exactly as the
+                            // author wrote it rather than re-wrapped as `[n]`, because a bare `1`
+                            // following a literal `[` would re-form `[[1]…]]`, and an InkVault note
+                            // parses `[[…]]` as a wikilink -- so `[1](url)` in a bracketed citation
+                            // list must collapse to `1`, not to `[1]`, or the cleanup stops being
+                            // idempotent and the second pass corrupts the document.
+                            let replacement = if trimmed.is_empty() || trimmed == destination {
+                                format!("[{number}]")
+                            } else if is_numbered_reference_label(trimmed) {
+                                trimmed.to_owned()
+                            } else {
+                                format!("{trimmed} [{number}]")
+                            };
                             structural_edits.push(TextEdit {
                                 range: range.clone(),
                                 replacement,
@@ -1369,6 +1379,21 @@ fn link_label_source(source: &str, range: Range<usize>) -> Option<String> {
     Some(slice.to_owned())
 }
 
+/// Whether a link label is already a numbered citation marker rather than prose.
+///
+/// A link whose text is a bare integer (`[1](url)`) or a bracketed one (`[[1]](url)`) is a *citation
+/// marker*: the number is the reference, and the destination belongs in the document-wide Links
+/// appendix. Markdown's own convention for that is a reference-style link, where the inline part is a
+/// bare marker and the target is defined once elsewhere -- so a marker label must become the single
+/// `[n]` the appendix defines, never `n [n]`.
+fn is_numbered_reference_label(label: &str) -> bool {
+    let digits = label
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(label);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn plain_inline_preserving_code(source: &str) -> String {
     let mut out = String::new();
     for event in Parser::new_ext(source, parser_options()) {
@@ -1843,6 +1868,28 @@ mod tests {
         assert!(cleaned.contains("alias [2]"));
         assert!(!cleaned.contains("[ref]:"));
         assert!(cleaned.contains("[1] https://example.com/path"));
+    }
+
+    /// A label that is already a numbered marker is the annotation, not prose in front of it.
+    ///
+    /// The field report's input was a citation list, `[[1](url1), [2](url2), …]`, and the cleanup wrote
+    /// `[1 [1], 2 [2], …]` -- each number said twice. A bare-number (or bracketed-number) label must
+    /// collapse to the single `[n]` the Links appendix defines, so the inline text and the appendix are
+    /// one sequence.
+    #[test]
+    fn a_numeric_marker_label_is_not_duplicated_in_the_annotation() {
+        let source = "[[1](https://a.example), [2](https://b.example)]\n";
+        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert!(cleaned.starts_with("[1, 2]\n"), "{cleaned:?}");
+        assert!(!cleaned.contains("1 [1]"), "{cleaned:?}");
+        assert!(
+            cleaned.contains(&appendix(&["https://a.example", "https://b.example"])),
+            "{cleaned:?}"
+        );
+        // The rewritten document is a fixed point: the markers are no longer links, so a second pass
+        // must not re-annotate them.
+        let again = apply(&cleaned, &transform(&cleaned, CleanupMode::Normalize).edits);
+        assert_eq!(again, cleaned);
     }
 
     #[test]
