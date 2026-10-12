@@ -1,4 +1,5 @@
 use crate::VaultRelativePath;
+use crate::vault::TreeLabelColor;
 use atomic_write_file::AtomicWriteFile;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -612,6 +613,14 @@ pub struct SessionTab {
     /// tab unlocked, which is the state such a session was actually left in.
     #[serde(default)]
     pub locked: bool,
+    /// The tab's colour label, if the reader gave it one.
+    ///
+    /// Defaulted, so a session written before tab colours existed deserialises in place with every
+    /// tab uncoloured — which is the state such a session was actually left in. Kept on the tab
+    /// rather than as a decoration keyed by path, because a tab is not a path: the colour has to
+    /// travel with the tab through close, reopen and reorder exactly as `locked` does.
+    #[serde(default)]
+    pub color: Option<TreeLabelColor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1485,6 +1494,7 @@ mod tests {
                 back: vec![path("docs/older.md")],
                 forward: vec![],
                 locked: false,
+                color: Some(TreeLabelColor::Purple),
             }],
             per_file_cursor_and_scroll_lru: vec![FileCursorScrollState {
                 path: path("docs/a.md"),
@@ -1509,5 +1519,51 @@ mod tests {
             Some(path("archive/older.md"))
         );
         assert_eq!(session.sidebar_flat_top_path, Some(path("archive/a.md")));
+    }
+
+    /// A tab's colour label round-trips, and a session written before colours existed loads with
+    /// every tab uncoloured rather than failing — the same in-place-migration promise `locked` makes.
+    #[test]
+    fn a_tab_colour_round_trips_and_an_older_session_loads_without_one() {
+        let session = VaultSession {
+            tab_flows: vec![
+                SessionTab {
+                    current_path: path("docs/a.md"),
+                    back: vec![],
+                    forward: vec![],
+                    locked: false,
+                    color: Some(TreeLabelColor::Green),
+                },
+                SessionTab {
+                    current_path: path("docs/b.md"),
+                    back: vec![],
+                    forward: vec![],
+                    locked: true,
+                    color: None,
+                },
+            ],
+            ..VaultSession::default()
+        };
+        let json = serde_json::to_string(&session).expect("a session serialises");
+        let restored: VaultSession = serde_json::from_str(&json).expect("and deserialises");
+        assert_eq!(restored.tab_flows, session.tab_flows);
+        assert_eq!(restored.tab_flows[0].color, Some(TreeLabelColor::Green));
+        assert_eq!(restored.tab_flows[1].color, None);
+
+        // The pre-colour shape: a flow with no `color` key at all.
+        let legacy = r#"{
+            "schema": 1,
+            "tab_flows": [
+                { "current_path": "docs/a.md", "back": [], "forward": [], "locked": true }
+            ]
+        }"#;
+        let restored: VaultSession =
+            serde_json::from_str(legacy).expect("a session written before colours still loads");
+        assert_eq!(restored.tab_flows.len(), 1);
+        assert_eq!(restored.tab_flows[0].color, None);
+        assert!(
+            restored.tab_flows[0].locked,
+            "the field that was already there must not be disturbed by the one that was added"
+        );
     }
 }

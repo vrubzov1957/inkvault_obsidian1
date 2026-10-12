@@ -81,3 +81,8 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0075: Iteration 63 second correction — the in-block offset is a distance into the block](0075-iteration-63-second-correction-the-in-block-offset-is-a-distance-into-the-block.md)
 - [ADR-0076: Iteration 63 third correction — a drag is painted where it wrote, and a block is as tall as it paints](0076-iteration-63-third-correction-a-drag-is-painted-where-it-wrote-and-a-block-is-as-tall-as-it-paints.md)
 - [ADR-0077: Iteration 63 fourth correction — a locked tab and read-only mode are different states](0077-iteration-63-fourth-correction-a-locked-tab-and-read-only-mode-are-different-states.md)
+- [ADR-0078: Iteration 64 — the Git surfaces and the padlock take the accent, and the read-only wash becomes a theme role](0078-iteration-64-the-git-surfaces-and-the-padlock-take-the-accent-and-the-wash-is-a-theme-role.md)
+- [ADR-0079: Iteration 64 second — a rename lane measures its own width](0079-iteration-64-second-a-rename-lane-measures-its-own-width.md)
+- [ADR-0080: Iteration 64 third — the filter field paints its selection](0080-iteration-64-third-the-filter-field-paints-its-selection.md)
+- [ADR-0081: Iteration 64 fourth — a tab carries a persisted colour label](0081-iteration-64-fourth-a-tab-carries-a-persisted-colour-label.md)
+- [ADR-0082: Iteration 64 fifth — the code-copy control is hit at a size it is not drawn at](0082-iteration-64-fifth-the-code-copy-control-is-hit-at-a-size-it-is-not-drawn-at.md)

@@ -1071,6 +1071,93 @@ fn tree_label_color(color: TreeLabelColor) -> Rgba {
     }
 }
 
+/// How strongly a tab's colour label tints its ground.
+///
+/// Deliberately gentle, and deliberately unequal: the reader asked for the tab's colour to read as a
+/// *tint* rather than a painted block ("чуть нежнее, не такие яркие — за счёт прозрачности"), so the
+/// label colour is composited over the theme's own tab surface at a low alpha, and an active tab
+/// takes a little more of it than an inactive one — the same relationship the two surfaces already
+/// have between themselves.
+const TAB_LABEL_TINT_ALPHA: f32 = 0.20;
+const TAB_LABEL_TINT_ALPHA_ACTIVE: f32 = 0.30;
+
+/// The ground of one tab: the theme's own active or inactive surface, tinted by the tab's colour
+/// label when it has one.
+///
+/// One blend over a surface the tab would have painted anyway, so a labelled strip costs one
+/// `Rgba::blend` per tab per frame over a handful of tabs. Nothing is cached, nothing is measured
+/// and nothing on the row-shaping path is touched — the performance the report flagged as critical
+/// is the editor's, and it does not see this.
+///
+/// A tab with no label returns the theme's surface **unchanged**, so an unlabelled strip is
+/// byte-identical to what it was before labels existed.
+fn tab_ground(active: bool, color: Option<TreeLabelColor>) -> Rgba {
+    let base = if active {
+        BG_TAB_ACTIVE.rgba()
+    } else {
+        BG_TAB_INACTIVE.rgba()
+    };
+    let Some(color) = color else {
+        return base;
+    };
+    let mut tint = tree_label_color(color);
+    tint.a = if active {
+        TAB_LABEL_TINT_ALPHA_ACTIVE
+    } else {
+        TAB_LABEL_TINT_ALPHA
+    };
+    base.blend(tint)
+}
+
+/// The name a notice gives one label colour, so the confirmation says which swatch landed.
+fn tab_label_color_name(color: TreeLabelColor) -> &'static str {
+    match color {
+        TreeLabelColor::Red => "red",
+        TreeLabelColor::Orange => "orange",
+        TreeLabelColor::Yellow => "yellow",
+        TreeLabelColor::Green => "green",
+        TreeLabelColor::Blue => "blue",
+        TreeLabelColor::Purple => "purple",
+        TreeLabelColor::Gray => "gray",
+    }
+}
+
+/// Where a single-line field's selection highlight falls when its text is split at the caret.
+///
+/// A **forward** selection ends on the caret, so the whole span lies in the text before it; a
+/// **reversed** one begins on the caret, so it lies in the text after it. The two halves are
+/// therefore never both marked, and each returned range is relative to its own half's bytes.
+///
+/// The two equalities the split relies on are asserted rather than assumed: a caller that hands over a
+/// selection which does not touch the caret would otherwise get a highlight in the wrong half with no
+/// symptom, which is the kind of silent wrong that survives a screenshot.
+fn selection_highlight_halves(
+    caret_byte: usize,
+    selection_start_byte: usize,
+    selection_end_byte: usize,
+    reversed: bool,
+) -> (Option<Range<usize>>, Option<Range<usize>>) {
+    if selection_start_byte >= selection_end_byte {
+        return (None, None);
+    }
+    if reversed {
+        debug_assert_eq!(
+            selection_start_byte, caret_byte,
+            "a reversed selection begins on the caret"
+        );
+        (
+            None,
+            Some(0..selection_end_byte.saturating_sub(selection_start_byte)),
+        )
+    } else {
+        debug_assert_eq!(
+            selection_end_byte, caret_byte,
+            "a forward selection ends on the caret"
+        );
+        (Some(selection_start_byte..selection_end_byte), None)
+    }
+}
+
 fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -6157,6 +6244,15 @@ pub struct WorkspaceWindow {
     /// seam the minimap uses, and it is the only way the caret can be kept inside a clipped
     /// single-line field without measuring layout during render.
     inline_title_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Exact painted width of the rename lane in whichever file list is on screen.
+    ///
+    /// The tree and flat lanes used to compute it as `sidebar_width − fixed_width`, a hand-kept sum
+    /// of every sibling's width. That sum over-estimates, and `rename_scroll_offset` clamps its
+    /// travel to `text_width − viewport_width`, so too large a viewport meant too little scroll and
+    /// the caret settled past the right edge — the reported defect. Only one of the two lists is on
+    /// screen at a time and only one rename is ever active, so one cell is enough; it is the same
+    /// seam `inline_title_bounds` already uses for the editor's own rename lane.
+    rename_lane_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     minimap_pointer_gesture: Option<MinimapPointerGesture>,
     minimap_scroll_generation: u64,
     font_catalog: FontCatalogWorker,
@@ -6619,6 +6715,7 @@ impl WorkspaceWindow {
             )),
             minimap_interaction_bounds: Rc::new(RefCell::new(None)),
             inline_title_bounds: Rc::new(RefCell::new(None)),
+            rename_lane_bounds: Rc::new(RefCell::new(None)),
             minimap_pointer_gesture: None,
             minimap_scroll_generation: 0,
             font_catalog,
@@ -21427,6 +21524,28 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Set or clear one tab's colour label and persist the strip.
+    ///
+    /// The label is a session-level fact like the lock, so it goes through the same dirty-marking
+    /// path rather than being written immediately. The notice names the label because the swatch row
+    /// gives no other feedback that the choice landed.
+    fn set_tab_color(
+        &mut self,
+        tab_id: TabId,
+        color: Option<TreeLabelColor>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vault.set_tab_color(tab_id, color) {
+            return;
+        }
+        self.show_notice(match color {
+            Some(color) => format!("Tab labelled {}", tab_label_color_name(color)),
+            None => "Tab label cleared".to_owned(),
+        });
+        self.mark_session_dirty();
+        cx.notify();
+    }
+
     /// Move one tab one slot left (`delta < 0`) or right.
     ///
     /// A locked tab may be reordered: the lock is about closing and about which file the tab shows,
@@ -22718,6 +22837,7 @@ impl WorkspaceWindow {
             }
         }
         let rename_edit = self.rename_edit.clone();
+        let rename_lane_bounds = self.rename_lane_bounds.clone();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
@@ -22875,7 +22995,10 @@ impl WorkspaceWindow {
                         + 16.0
                         + if external_status.is_some() { 22.0 } else { 0.0 }
                         + if tree_label.is_some() { 13.0 } else { 0.0 };
-                    let rename_viewport_width = (sidebar_width - fixed_width).max(48.0);
+                    let rename_viewport_width = rename_lane_width(
+                        *rename_lane_bounds.borrow(),
+                        (sidebar_width - fixed_width).max(48.0),
+                    );
                     let shape_font = font(tree_font_family.clone());
                     let shape_runs = [TextRun {
                         len: edit.value.len(),
@@ -22895,6 +23018,22 @@ impl WorkspaceWindow {
                     let text_width = f32::from(shaped.width);
                     let rename_scroll =
                         rename_scroll_offset(caret_x, text_width, rename_viewport_width);
+                    // Measure the lane this row actually painted. The offset above is computed at
+                    // *build* time, so it can only use the previous frame's measurement -- the same
+                    // one-frame seam `inline_title_bounds` uses, and the reason the first frame of a
+                    // rename falls back to the estimate.
+                    let lane_bounds = rename_lane_bounds.clone();
+                    let lane_capture = canvas(
+                        move |bounds, _, _| {
+                            *lane_bounds.borrow_mut() = Some(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0));
                     let rename_weak = weak.clone();
                     let rename_out_weak = weak.clone();
                     let caret = caret_visible.then(|| {
@@ -22965,7 +23104,8 @@ impl WorkspaceWindow {
                                 .flex_none()
                                 .child(text)
                                 .when_some(caret, |content, caret| content.child(caret)),
-                        );
+                        )
+                        .child(lane_capture);
                 } else {
                     label = label.child(edit.value.clone());
                 }
@@ -23223,6 +23363,7 @@ impl WorkspaceWindow {
         let weak = cx.weak_entity();
         let active_file = self.vault.active_file();
         let rename_edit = self.rename_edit.clone();
+        let rename_lane_bounds = self.rename_lane_bounds.clone();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
@@ -23322,7 +23463,10 @@ impl WorkspaceWindow {
                 // whole flex lane. Reserve only row padding and the right-side action/dot cluster.
                 let fixed_width =
                     24.0 + 18.0 + 12.0 + if tree_label.is_some() { 13.0 } else { 0.0 };
-                let rename_viewport_width = (sidebar_width - fixed_width).max(48.0);
+                let rename_viewport_width = rename_lane_width(
+                    *rename_lane_bounds.borrow(),
+                    (sidebar_width - fixed_width).max(48.0),
+                );
                 let shape_runs = [TextRun {
                     len: edit.value.len(),
                     font: font(tree_font_family.clone()),
@@ -23341,6 +23485,19 @@ impl WorkspaceWindow {
                 let text_width = f32::from(shaped.width);
                 let rename_scroll =
                     rename_scroll_offset(caret_x, text_width, rename_viewport_width);
+                // As in the tree: the lane measures itself, and the first frame falls back.
+                let lane_bounds = rename_lane_bounds.clone();
+                let lane_capture = canvas(
+                    move |bounds, _, _| {
+                        *lane_bounds.borrow_mut() = Some(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0));
                 let rename_weak = weak.clone();
                 let rename_out_weak = weak.clone();
                 let caret = caret_visible.then(|| {
@@ -23410,7 +23567,8 @@ impl WorkspaceWindow {
                             .flex_none()
                             .child(text)
                             .when_some(caret, |content, caret| content.child(caret)),
-                    );
+                    )
+                    .child(lane_capture);
             } else {
                 let highlights = filter_match_highlights(&flat_filter, &display_name);
                 name = name.child(StyledText::new(display_name).with_highlights(highlights));
@@ -23864,8 +24022,13 @@ impl WorkspaceWindow {
                     .rounded_md()
                     .bg(BG_TAB)
                     .border_1()
-                    .border_color(LINK)
-                    .text_color(LINK)
+                    // The Git family speaks the theme's accent, not the link role. A hyperlink
+                    // colour means "this text is a link you can open", which no Git control is; the
+                    // accent is the role the rest of the shell already uses for "this is the
+                    // live/primary one of these" (the bottom bar's active toggles, the editor focus
+                    // control).
+                    .border_color(ACCENT)
+                    .text_color(ACCENT)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -24045,12 +24208,48 @@ impl WorkspaceWindow {
         let query = field.query.clone();
         let caret_utf16 = field.caret_utf16();
         let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
-        let before = query[..caret_byte].to_owned();
-        let after = if query.is_empty() {
+        // The selection is **painted**, exactly as `render_search_input` paints it. Without this the
+        // field *had* a selection — `begin_filter_pointer` sets it on a press, a double click and a
+        // triple click, and the root's `mouse_move` extends it while the button is held — but drew
+        // nothing for it. So every selection gesture looked dead and the clipboard shortcuts looked
+        // broken, which is exactly what was reported.
+        //
+        // The two halves are never both highlighted, and that is a property of the geometry rather
+        // than an optimisation: a forward selection *ends* on the caret, so the whole span lies in
+        // the text before it, while a reversed one *begins* on the caret, so it lies in the text
+        // after it.
+        let selection = field
+            .normalized_range(&field.selection_utf16)
+            .unwrap_or(caret_utf16..caret_utf16);
+        let selection_start_byte = utf8_offset_for_utf16_in_str(&query, selection.start, false);
+        let selection_end_byte = utf8_offset_for_utf16_in_str(&query, selection.end, true);
+        let selection_style = HighlightStyle {
+            color: Some(Hsla::from(TEXT)),
+            background_color: Some(Hsla::from(EDITOR_SELECTION_BG)),
+            ..Default::default()
+        };
+        let (before_selection, after_selection) = selection_highlight_halves(
+            caret_byte,
+            selection_start_byte,
+            selection_end_byte,
+            field.selection_reversed,
+        );
+        let mut before_highlights = Vec::new();
+        if let Some(range) = before_selection {
+            before_highlights.push((range, selection_style));
+        }
+        let before =
+            StyledText::new(query[..caret_byte].to_owned()).with_highlights(before_highlights);
+        let after_text = if query.is_empty() {
             target.placeholder().to_owned()
         } else {
             query[caret_byte..].to_owned()
         };
+        let mut after_highlights = Vec::new();
+        if let Some(range) = after_selection {
+            after_highlights.push((range, selection_style));
+        }
+        let after = StyledText::new(after_text).with_highlights(after_highlights);
         let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
         let caret = if field.focused && self.caret_visible {
             "▏"
@@ -26754,6 +26953,7 @@ impl WorkspaceWindow {
                 let file_id = tab.current_file;
                 let active = self.vault.active_tab == Some(tab_id);
                 let locked = tab.locked;
+                let tab_color = tab.color;
                 let label = file_id
                     .and_then(|file_id| {
                         self.vault
@@ -26852,16 +27052,13 @@ impl WorkspaceWindow {
                         .border_color(BORDER)
                         .text_size(ui_text_px(&self.app.settings, 12.5))
                         .text_color(if active { TEXT } else { TEXT_MUTED })
-                        // The tab's ground is the theme's own active/inactive surface and nothing
-                        // else. It used to take the top bar's wash *and* be gated on two flags at
-                        // once, which made the purple mean two different things and left a locked
-                        // tab looking ordinary whenever the vault was writable. The lock is now
-                        // entirely the padlock's to say.
-                        .bg(if active {
-                            BG_TAB_ACTIVE
-                        } else {
-                            BG_TAB_INACTIVE
-                        })
+                        // The tab's ground is the theme's own active/inactive surface, plus the
+                        // tab's colour label as a gentle tint when it has one. It used to take the
+                        // top bar's wash *and* be gated on two flags at once, which made the purple
+                        // mean two different things and left a locked tab looking ordinary whenever
+                        // the vault was writable. The lock is entirely the padlock's to say, and a
+                        // colour label is entirely this tint's to say; neither borrows the other.
+                        .bg(tab_ground(active, tab_color))
                         .child(select)
                         .when(locked, |row| {
                             row.child(
@@ -26981,10 +27178,13 @@ impl WorkspaceWindow {
 
         let changed = self.active_git_file_changed();
         let preview = self.editor_is_historical_preview();
+        // The accent, not the link role: a changed file is the theme's own "this is the live one",
+        // and a historical preview keeps the warning colour because "you are looking at the past" is
+        // a different statement that must not be folded into the accent.
         let history_color = if preview {
             WARNING
         } else if changed {
-            LINK
+            ACCENT
         } else {
             TEXT_MUTED
         };
@@ -26996,7 +27196,7 @@ impl WorkspaceWindow {
                 .h(rems(TOPBAR_CONTROL_HEIGHT / 16.0))
                 .rounded_sm()
                 .when(history_active, |button| {
-                    button.border_1().border_color(LINK.with_alpha(0.42))
+                    button.border_1().border_color(ACCENT.with_alpha(0.42))
                 })
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER))
@@ -27363,7 +27563,7 @@ impl WorkspaceWindow {
                                                 );
                                             });
                                         })
-                                        .child(icons::icon(icons::PLAY, 14.0, LINK)),
+                                        .child(icons::icon(icons::PLAY, 14.0, ACCENT)),
                                 ),
                         )
                         .into_any_element()
@@ -27466,8 +27666,8 @@ impl WorkspaceWindow {
                     .px_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(LINK)
-                    .text_color(LINK)
+                    .border_color(ACCENT)
+                    .text_color(ACCENT)
                     .cursor_pointer()
                     .hover(|style| style.bg(BG_HOVER))
                     .flex()
@@ -32703,9 +32903,10 @@ impl WorkspaceWindow {
             ContextMenuTarget::Document => 178.0 * zoom,
             ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
             ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
-            // Close / Close Others / Close to the Right, separator, Lock, separator, Move Left /
-            // Move Right: seven 30px rows plus two 9px separators and the panel's 8px padding.
-            ContextMenuTarget::Tab(_) => 236.0 * zoom,
+            // Label picker, separator, Close / Close Others / Close to the Right, separator, Lock,
+            // separator, Move Left / Move Right: a 32px swatch row, seven 30px rows, three 9px
+            // separators and the panel's 8px padding.
+            ContextMenuTarget::Tab(_) => 277.0 * zoom,
         };
         let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
             f32::from(menu.position.x) - menu_width + 30.0 * zoom
@@ -32888,6 +33089,76 @@ impl WorkspaceWindow {
             }
             ContextMenuTarget::Tab(tab_id) => {
                 let locked = self.vault.tab_is_locked(tab_id);
+                // The colour label, in exactly the shape the file menu uses: a "Label" caption, a
+                // cross that clears it, then the fixed swatch row. One shared swatch set and one
+                // shared colour table, so a reader picks the same colour from the same place whether
+                // they are labelling a file or a tab -- and a tab can wear a colour the file list
+                // does not have to be involved in at all.
+                let current_color = self.vault.tab_color(tab_id);
+                let mut label_picker = div()
+                    .id("context-tab-label-picker")
+                    .h(rems(32.0 / 16.0))
+                    .w_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(rems(42.0 / 16.0))
+                            .flex_none()
+                            .text_size(scaled_ui_text_px(ui_font_size, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child("Label"),
+                    )
+                    .child(
+                        div()
+                            .id("context-tab-label-clear")
+                            .size(rems(18.0 / 16.0))
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if current_color.is_none() {
+                                ACCENT
+                            } else {
+                                BORDER
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.set_tab_color(tab_id, None, cx);
+                            }))
+                            .child(div().w(rems(8.0 / 16.0)).h(rems(1.0 / 16.0)).bg(TEXT_MUTED)),
+                    );
+                for color in TREE_LABEL_OPTIONS {
+                    let selected = current_color == Some(color);
+                    label_picker = label_picker.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "context-tab-label-{}-{color:?}",
+                                tab_id.0
+                            )))
+                            .size(rems(18.0 / 16.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(tree_label_color(color))
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(TEXT))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.set_tab_color(tab_id, Some(color), cx);
+                            })),
+                    );
+                }
+                panel = panel
+                    .child(label_picker)
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 // Both reorder rows stay visible when they cannot fire, greyed out rather than
                 // removed, so the menu keeps a stable shape and the tab's position is legible from
                 // which of the two is dimmed.
@@ -36309,34 +36580,62 @@ fn render_editor_block(
                         )
                     })
                     .child(
+                        // The control is drawn at its own size and **hit** at a larger one. The
+                        // word COPY is only as wide as its glyphs, which is a target a reader has
+                        // to aim at; the report asked for a bigger reacting area without a bigger
+                        // drawn one. So the label becomes a pure visual (it carries no handlers and
+                        // no id of its own) and an invisible cover laid over it — and a few pixels
+                        // past it on every side — takes the press. The hover feedback stays on the
+                        // label through a group, so the highlight is still exactly the size of the
+                        // control. The cover's left inset is smaller than the row's gap so it can
+                        // never reach the language chip beside it.
                         div()
-                            .id(SharedString::from(format!("code-copy-{index}")))
-                            .h(rems(22.0 / 16.0))
-                            .min_w(rems(CODE_COPY_CONTROL_MIN_WIDTH / 16.0))
-                            .px_2()
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(rems(10.0 / 16.0))
-                            .text_color(copy_label_color)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
-                            .on_click(move |_, _, app| {
-                                app.stop_propagation();
-                                let copy_text = copy_source
-                                    .get(copy_range.clone())
-                                    .map(|body| body.strip_suffix('\n').unwrap_or(body))
-                                    .unwrap_or("")
-                                    .to_owned();
-                                app.write_to_clipboard(ClipboardItem::new_string(copy_text));
-                                let _ = copy_weak.update(app, |this, cx| {
-                                    this.show_notice("Code copied");
-                                    this.confirm_code_copy(copy_document, index, cx);
-                                    cx.notify();
-                                });
-                            })
-                            .child(copy_label),
+                            .relative()
+                            .flex_none()
+                            .group(SharedString::from(format!("code-copy-group-{index}")))
+                            .child(
+                                div()
+                                    .h(rems(22.0 / 16.0))
+                                    .min_w(rems(CODE_COPY_CONTROL_MIN_WIDTH / 16.0))
+                                    .px_2()
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(rems(10.0 / 16.0))
+                                    .text_color(copy_label_color)
+                                    .group_hover(
+                                        SharedString::from(format!("code-copy-group-{index}")),
+                                        |style| style.bg(BG_HOVER).text_color(TEXT),
+                                    )
+                                    .child(copy_label),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("code-copy-{index}")))
+                                    .absolute()
+                                    .top(px(-4.0))
+                                    .bottom(px(-4.0))
+                                    .right(px(-6.0))
+                                    .left(px(-3.0))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, app| {
+                                        app.stop_propagation();
+                                        let copy_text = copy_source
+                                            .get(copy_range.clone())
+                                            .map(|body| body.strip_suffix('\n').unwrap_or(body))
+                                            .unwrap_or("")
+                                            .to_owned();
+                                        app.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text,
+                                        ));
+                                        let _ = copy_weak.update(app, |this, cx| {
+                                            this.show_notice("Code copied");
+                                            this.confirm_code_copy(copy_document, index, cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
                     ),
             );
         }
@@ -38113,6 +38412,22 @@ fn rename_scroll_offset(caret_x: f32, text_width: f32, viewport_width: f32) -> f
     (caret_x - (viewport_width - right_guard))
         .max(0.0)
         .min(max_scroll)
+}
+
+/// The width a rename lane actually painted, or `estimate` while no frame has measured it yet.
+///
+/// The estimate is a hand-kept sum of the row's other children and it over-estimates, which is what
+/// left the caret past the right edge: [`rename_scroll_offset`] clamps its travel to
+/// `text_width − viewport_width`, so too large a viewport means too little scroll. The captured
+/// width is the lane's own painted width, so it is exact for whatever depth, zoom and sidebar width
+/// the row happens to have. A capture of a lane that is only as wide as its own short text is not a
+/// problem: `max_scroll` is then zero and the offset is zero, which is the right answer.
+fn rename_lane_width(captured: Option<Bounds<Pixels>>, estimate: f32) -> f32 {
+    captured
+        .map(|bounds| f32::from(bounds.size.width))
+        .filter(|width| *width > 1.0)
+        .unwrap_or(estimate)
+        .max(1.0)
 }
 
 fn rename_target_relative_path(
@@ -40195,6 +40510,121 @@ mod iteration27_rename_tests {
     #[test]
     fn short_inline_title_name_never_scrolls() {
         assert_eq!(rename_scroll_offset(120.0, 130.0, 400.0), 0.0);
+    }
+
+    /// A rename lane uses the width it actually painted, and only falls back while no frame has
+    /// measured it. The defect this pins is an over-estimated viewport: `rename_scroll_offset` clamps
+    /// its travel to `text_width − viewport_width`, so too large a viewport means too little scroll
+    /// and the caret settles past the right edge.
+    #[test]
+    fn a_rename_lane_prefers_its_measured_width_over_its_estimate() {
+        let measured = Bounds::new(
+            Point {
+                x: px(0.0),
+                y: px(0.0),
+            },
+            size(px(150.0), px(22.0)),
+        );
+        assert_eq!(rename_lane_width(Some(measured), 400.0), 150.0);
+        // No frame has measured it yet: the estimate is what keeps the first frame sane.
+        assert_eq!(rename_lane_width(None, 400.0), 400.0);
+        // A degenerate capture is not a measurement; the estimate is still the better answer.
+        let empty = Bounds::new(
+            Point {
+                x: px(0.0),
+                y: px(0.0),
+            },
+            size(px(0.0), px(22.0)),
+        );
+        assert_eq!(rename_lane_width(Some(empty), 400.0), 400.0);
+        // A degenerate *estimate* still cannot produce a zero-width lane.
+        assert_eq!(rename_lane_width(None, 0.0), 1.0);
+        assert_eq!(rename_lane_width(Some(empty), 0.0), 1.0);
+    }
+
+    /// The measured lane and the estimate disagree in exactly the direction the report described:
+    /// the estimate lets the caret travel less, so it lands past the right edge.
+    #[test]
+    fn an_over_estimated_lane_is_what_left_the_caret_off_the_edge() {
+        let caret_x = 600.0_f32;
+        let text_width = 640.0_f32;
+        let measured = 150.0_f32;
+        let estimate = 400.0_f32;
+        let with_measured = rename_scroll_offset(caret_x, text_width, measured);
+        let with_estimate = rename_scroll_offset(caret_x, text_width, estimate);
+        assert!(
+            with_estimate < with_measured,
+            "an over-estimated viewport must scroll less, not more"
+        );
+        // With the measured lane the caret sits inside it, less the 8 px right guard.
+        assert!(caret_x - with_measured <= measured - 8.0 + 0.001);
+    }
+
+    /// A single-line field's selection highlight falls in exactly one half of the caret split, and
+    /// the half it falls in is decided by the direction of the selection.
+    #[test]
+    fn a_selection_highlight_falls_in_one_half_of_the_caret_split() {
+        // Forward: the selection ends on the caret, so it is wholly in the text before it.
+        assert_eq!(
+            selection_highlight_halves(4, 1, 4, false),
+            (Some(1..4), None)
+        );
+        // Reversed: it begins on the caret, so it is wholly in the text after it, and the range is
+        // relative to that half's own first byte.
+        assert_eq!(
+            selection_highlight_halves(1, 1, 4, true),
+            (None, Some(0..3))
+        );
+        // An empty selection marks nothing, in either direction.
+        assert_eq!(selection_highlight_halves(2, 2, 2, false), (None, None));
+        assert_eq!(selection_highlight_halves(2, 2, 2, true), (None, None));
+        // A selection over the whole query, caret at its end — the forward shape, and the only shape
+        // a forward selection can have: the caret *is* its end.
+        assert_eq!(
+            selection_highlight_halves(7, 0, 7, false),
+            (Some(0..7), None)
+        );
+        // The same span selected backwards: the caret is its start, so the range is relative to the
+        // half that begins there.
+        assert_eq!(
+            selection_highlight_halves(0, 0, 7, true),
+            (None, Some(0..7))
+        );
+    }
+
+    /// An unlabelled tab is the theme's own surface, byte for byte; a labelled one is a *gentle*
+    /// tint of it, which is what the report asked for and what keeps the strip cheap.
+    #[test]
+    fn a_tab_ground_is_the_theme_surface_until_a_label_tints_it() {
+        let inactive = BG_TAB_INACTIVE.rgba();
+        let active = BG_TAB_ACTIVE.rgba();
+        // No label: unchanged, so an unlabelled strip is what it was before labels existed.
+        assert_eq!(tab_ground(false, None), inactive);
+        assert_eq!(tab_ground(true, None), active);
+        // A label tints the ground but never replaces it: still opaque, and no longer the surface.
+        let labelled = tab_ground(false, Some(TreeLabelColor::Purple));
+        assert_eq!(
+            labelled.a, 1.0,
+            "a tint is a blend, not a translucent paint"
+        );
+        assert_ne!(labelled, inactive);
+        // The tint is *gentle*: the result is nearer the theme's own surface than the raw swatch, in
+        // every channel, which is what "не такие яркие" asked for.
+        let raw = tree_label_color(TreeLabelColor::Purple);
+        let distance = |a: f32, b: f32| (a - b).abs();
+        let to_base = distance(labelled.r, inactive.r) + distance(labelled.g, inactive.g);
+        let to_raw = distance(labelled.r, raw.r) + distance(labelled.g, raw.g);
+        assert!(
+            to_base < to_raw,
+            "the tint must stay nearer the theme's surface than the swatch"
+        );
+        // An active tab takes more of the label than an inactive one, the same way the two surfaces
+        // already differ.
+        let labelled_active = tab_ground(true, Some(TreeLabelColor::Purple));
+        assert!(
+            (labelled_active.r - active.r).abs() > (labelled.r - inactive.r).abs(),
+            "the active tab must take more of the label"
+        );
     }
 
     /// Editor fullscreen must hide the Read Aloud palette and bring it back only when it was on

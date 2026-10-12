@@ -61,6 +61,13 @@ pub enum ThemeColorRole {
     /// band has to read as a faint *lift* on the row, which is the opposite of the search-match
     /// yellow (a dark yellow in the classic dark palette) that it used to borrow.
     ReadAloudLineBackground,
+    /// The wash the top bar takes while read-only mode is on.
+    ///
+    /// Its own role so a theme family can name the cast: InkVault keeps the violet it has always
+    /// had, Aurora names a blue that belongs to it. The value carries its own alpha, because it is
+    /// composited over the bar's ground with `Rgba::blend` rather than painted as a surface. See
+    /// `ui::shell::topbar_surface`.
+    ReadOnlyTopbarTint,
     Border,
     ScrollbarThumb,
     Text,
@@ -144,6 +151,7 @@ impl ThemeColors {
             ThemeColorRole::SearchMatchOutline => self.search_match_outline,
             ThemeColorRole::MarkdownHighlightBackground => self.markdown_highlight_background,
             ThemeColorRole::ReadAloudLineBackground => self.read_aloud_line_background,
+            ThemeColorRole::ReadOnlyTopbarTint => self.read_only_topbar_tint,
             ThemeColorRole::Border => self.border,
             ThemeColorRole::ScrollbarThumb => self.scrollbar_thumb,
             ThemeColorRole::Text => self.text,
@@ -382,6 +390,7 @@ mod tests {
             ThemeColorRole::SearchMatchOutline,
             ThemeColorRole::MarkdownHighlightBackground,
             ThemeColorRole::ReadAloudLineBackground,
+            ThemeColorRole::ReadOnlyTopbarTint,
             ThemeColorRole::Border,
             ThemeColorRole::ScrollbarThumb,
             ThemeColorRole::Text,

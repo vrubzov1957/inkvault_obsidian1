@@ -4,7 +4,9 @@ use inkvault_core::{
     quick_open::{PathItem, PathItemKind, QuickOpenMatcher},
     save::SaveState,
     session::{SessionTab, TreeSortMode, VaultSession},
-    vault::{VaultDecorations, VaultInstanceLock, VaultNodeKind, VaultTreeSnapshot},
+    vault::{
+        TreeLabelColor, VaultDecorations, VaultInstanceLock, VaultNodeKind, VaultTreeSnapshot,
+    },
 };
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +27,13 @@ pub struct NavigationTab {
     /// reopened while leaving a stale lock behind. Persisted in the session, so a lock survives a
     /// restart the way the tab order does.
     pub locked: bool,
+    /// The tab's colour label, if the reader gave it one.
+    ///
+    /// The same enum the file list's labels use, because it is the same *choice* — a fixed swatch a
+    /// reader picks from — even though it is kept somewhere different: on the tab, not on a path. A
+    /// tab is not a path, and the colour has to travel with the tab through close, reopen and
+    /// reorder exactly as the lock does. Persisted in the session for the same reason.
+    pub color: Option<TreeLabelColor>,
 }
 
 pub struct VaultModel {
@@ -257,6 +266,7 @@ impl VaultModel {
             back: Vec::new(),
             forward: Vec::new(),
             locked: false,
+            color: None,
         });
         self.active_tab = Some(id);
         self.sync_active_document();
@@ -274,6 +284,7 @@ impl VaultModel {
             back: Vec::new(),
             forward: Vec::new(),
             locked: false,
+            color: None,
         });
         self.active_tab = Some(id);
         self.sync_active_document();
@@ -386,6 +397,20 @@ impl VaultModel {
         }
         tab.locked = locked;
         true
+    }
+
+    /// This tab's colour label, if the reader gave it one.
+    #[must_use]
+    pub fn tab_color(&self, tab_id: TabId) -> Option<TreeLabelColor> {
+        tab_color_in(&self.tabs, tab_id)
+    }
+
+    /// Set or clear one tab's colour label. Returns whether the label changed.
+    ///
+    /// `None` clears it. A no-op when the label is already the requested one, so a click on the
+    /// swatch a tab already wears does not dirty the session.
+    pub fn set_tab_color(&mut self, tab_id: TabId, color: Option<TreeLabelColor>) -> bool {
+        set_tab_color_in(&mut self.tabs, tab_id, color)
     }
 
     /// The tab's position in the strip, or `None` when it is not open.
@@ -536,6 +561,7 @@ impl VaultModel {
                     .filter_map(|file_id| self.path_for_file(*file_id))
                     .collect(),
                 locked: tab.locked,
+                color: tab.color,
             });
         }
 
@@ -578,6 +604,9 @@ fn restore_tabs(
                 back: Vec::new(),
                 forward: Vec::new(),
                 locked: false,
+                // A legacy `open_tabs` session predates both locking and colours; a tab it restores
+                // has never been given one.
+                color: None,
             })
             .collect::<Vec<_>>()
     } else {
@@ -604,6 +633,7 @@ fn restore_tabs(
                 .filter_map(|path| tree.by_path(path).map(|node| node.id))
                 .collect(),
             locked: flow.locked,
+            color: flow.color,
         });
     }
 
@@ -723,6 +753,37 @@ fn cycled_tab_index(len: usize, index: usize, delta: isize) -> Option<usize> {
     })
 }
 
+/// One tab's colour label, if it has one.
+///
+/// Free rather than a method body so the rule is testable without a vault: a `VaultModel` needs a
+/// root, a tree snapshot and an instance lock, none of which this question is about.
+#[must_use]
+fn tab_color_in(tabs: &[NavigationTab], tab_id: TabId) -> Option<TreeLabelColor> {
+    tabs.iter()
+        .find(|tab| tab.id == tab_id)
+        .and_then(|tab| tab.color)
+}
+
+/// Set or clear one tab's colour label. Returns whether the label actually changed.
+///
+/// A click on the swatch a tab already wears is not a change, so it must not dirty the session — the
+/// session write is what makes the colour survive a restart, and an unchanged strip should not
+/// schedule one.
+fn set_tab_color_in(
+    tabs: &mut [NavigationTab],
+    tab_id: TabId,
+    color: Option<TreeLabelColor>,
+) -> bool {
+    let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+        return false;
+    };
+    if tab.color == color {
+        return false;
+    }
+    tab.color = color;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -734,6 +795,7 @@ mod tests {
             back: Vec::new(),
             forward: Vec::new(),
             locked,
+            color: None,
         }
     }
 
@@ -745,6 +807,7 @@ mod tests {
             back: Vec::new(),
             forward: Vec::new(),
             locked: false,
+            color: None,
         };
         tab.back
             .push(tab.current_file.expect("test tab has a file"));
@@ -761,6 +824,7 @@ mod tests {
             back: Vec::new(),
             forward: Vec::new(),
             locked: false,
+            color: None,
         };
         tab.current_file = Some(FileId(9));
         assert!(tab.back.is_empty());
@@ -879,5 +943,44 @@ mod tests {
     fn an_empty_tab_shows_no_file() {
         let tabs = [tab(1, None, false)];
         assert_eq!(tab_showing_file_in(&tabs, Some(TabId(1)), FileId(7)), None);
+    }
+
+    /// A tab's colour label is set once, cleared once, and reports honestly in between — the report
+    /// is what decides whether the session is written, so a redundant click must not schedule one.
+    #[test]
+    fn a_tab_colour_is_set_cleared_and_reports_only_real_changes() {
+        let mut tabs = [tab(1, Some(1), false), tab(2, Some(2), true)];
+        assert_eq!(tab_color_in(&tabs, TabId(1)), None);
+        assert!(set_tab_color_in(
+            &mut tabs,
+            TabId(1),
+            Some(TreeLabelColor::Purple)
+        ));
+        assert_eq!(tab_color_in(&tabs, TabId(1)), Some(TreeLabelColor::Purple));
+        assert!(
+            !set_tab_color_in(&mut tabs, TabId(1), Some(TreeLabelColor::Purple)),
+            "clicking the swatch a tab already wears is not a change"
+        );
+        assert!(set_tab_color_in(
+            &mut tabs,
+            TabId(1),
+            Some(TreeLabelColor::Green)
+        ));
+        assert_eq!(tab_color_in(&tabs, TabId(1)), Some(TreeLabelColor::Green));
+        assert!(set_tab_color_in(&mut tabs, TabId(1), None));
+        assert_eq!(tab_color_in(&tabs, TabId(1)), None);
+        assert!(
+            !set_tab_color_in(&mut tabs, TabId(1), None),
+            "clearing an uncoloured tab is not a change"
+        );
+        // A colour is the tab's own: labelling one leaves the other alone.
+        assert_eq!(tab_color_in(&tabs, TabId(2)), None);
+        // An unknown tab is refused rather than silently creating one.
+        assert!(!set_tab_color_in(
+            &mut tabs,
+            TabId(99),
+            Some(TreeLabelColor::Red)
+        ));
+        assert_eq!(tab_color_in(&tabs, TabId(99)), None);
     }
 }

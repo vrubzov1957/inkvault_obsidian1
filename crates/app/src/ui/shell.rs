@@ -1,44 +1,31 @@
 use crate::theme::{ThemeColorRole, ThemeColorToken};
-use gpui::{Hsla, Rgba};
+use gpui::Hsla;
 
-/// The violet the shell draws whenever it means "this is not going to change": `#8250DF`, the light
-/// palette's emphasis violet.
+/// The wash the top bar takes while read-only mode is on, as a theme role.
 ///
-/// One literal for the hue, because the shell now says that in two places that are **not** the same
-/// state: the top bar wears it as a wash while read-only mode is on, and a locked tab's padlock is
-/// drawn in it. Those are independent facts — a tab can be locked with read-only off, and read-only
-/// can be on with nothing locked — so neither may borrow the other's colour and neither may be
-/// gated on the other's flag. What they share is the hue, and this is where it lives.
+/// It used to be a fixed literal (`#8250DF` at 16 %) with an ADR saying in as many words that it was
+/// "deliberately **not** a theme role". That was right while there was one theme family; the reader
+/// then asked for the cast to belong to the theme — violet for InkVault, a harmonious blue for
+/// Aurora, in both appearances. So it is a role now, and the built-in default *is* the old violet, so
+/// every theme that does not name `read_only.topbar_tint` keeps exactly the colour it has today
+/// (ADR-0009's compatibility rule: a new token falls back to the built-in appearance).
 ///
-/// Deliberately a fixed colour rather than a theme role. The whole point is that it is the *same*
-/// unmistakable signal in every theme, so it must not be a surface a theme can repaint.
-pub const LOCKED_VIOLET: Rgba = Rgba {
-    r: 130.0 / 255.0,
-    g: 80.0 / 255.0,
-    b: 223.0 / 255.0,
-    a: 1.0,
-};
+/// It stays a **wash**: `topbar_surface` composites it over the bar's own ground, which is what keeps
+/// the theme's surface visible underneath and the cast consistent when a theme changes.
+pub const READ_ONLY_TOPBAR_TINT: ThemeColorToken =
+    ThemeColorToken(ThemeColorRole::ReadOnlyTopbarTint);
 
-/// The wash the top bar takes while read-only mode is on.
-///
-/// The violet at 16 %, composited over the bar's own background with `Rgba::blend`, which leaves the
-/// theme's surface visible underneath and keeps the cast consistent when a theme changes. It reads as
-/// a purple cast over both a dark and a light bar without disturbing the glyphs or the icons drawn on
-/// top of it.
-pub const READ_ONLY_TOPBAR_TINT: Rgba = Rgba {
-    a: 0.16,
-    ..LOCKED_VIOLET
-};
-
-/// The colour a locked tab's padlock is drawn in: the violet at full strength.
+/// The colour a locked tab's padlock is drawn in: the theme's accent.
 ///
 /// The padlock is a glyph over a surface, not a surface, so it cannot take the bar's wash — 16 % over
 /// a 12 px icon would be a muddy grey with a hint of purple. It says only one thing ("this tab is
-/// locked"), so it carries the hue alone and nothing about the tab's ground changes. Read-only mode
-/// is a different statement about a different thing and is the top bar's to make.
+/// locked"), which is the same kind of statement the bottom bar's active toggles make with the accent
+/// and the same one the reader asked for by name. It is **not** the same colour as the read-only wash
+/// any more: locking a tab and switching the vault to read-only are independent facts (ADR-0077), and
+/// two roles carrying two statements is more faithful to that than one hue shared between them.
 #[must_use]
 pub fn locked_icon_color() -> Hsla {
-    Hsla::from(LOCKED_VIOLET)
+    Hsla::from(ACCENT.rgba())
 }
 
 /// The surface `token` resolves to for the top bar, tinted while `read_only` is on.
@@ -50,7 +37,7 @@ pub fn locked_icon_color() -> Hsla {
 pub fn topbar_surface(token: ThemeColorToken, read_only: bool) -> Hsla {
     let base = token.rgba();
     Hsla::from(if read_only {
-        base.blend(READ_ONLY_TOPBAR_TINT)
+        base.blend(READ_ONLY_TOPBAR_TINT.rgba())
     } else {
         base
     })

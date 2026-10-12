@@ -103,6 +103,9 @@ pub struct ThemeStyleRefinement {
     pub markdown_highlight_background: Option<ColorSpec>,
     #[serde(rename = "read_aloud.line_background")]
     pub read_aloud_line_background: Option<ColorSpec>,
+    /// The wash the top bar takes while read-only mode is on. Carries its own alpha.
+    #[serde(rename = "read_only.topbar_tint")]
+    pub read_only_topbar_tint: Option<ColorSpec>,
     #[serde(rename = "warning")]
     pub warning: Option<ColorSpec>,
     #[serde(rename = "error")]
@@ -125,6 +128,18 @@ const fn rgba(hex: u32) -> Rgba {
         a: (hex & 0xff) as f32 / 255.0,
     }
 }
+
+/// The built-in read-only top-bar wash: the light palette's emphasis violet (`#8250DF`) at 16 %.
+///
+/// The literal the shell used before the tint became a theme role, kept here as the default so every
+/// existing theme — bundled or user-written — resolves to exactly the colour it has today. A theme
+/// that wants its own names `read_only.topbar_tint` (see `assets/themes/inkvault-aurora.json`).
+pub const DEFAULT_READ_ONLY_TOPBAR_TINT: Rgba = Rgba {
+    r: 130.0 / 255.0,
+    g: 80.0 / 255.0,
+    b: 223.0 / 255.0,
+    a: 0.16,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeColors {
@@ -164,6 +179,13 @@ pub struct ThemeColors {
     /// invisible here. The sign still differs per theme: the light band lifts the dark chunk colour
     /// and deepens the pale one.
     pub read_aloud_line_background: Rgba,
+    /// The wash the top bar takes while read-only mode is on, composited over the bar's ground.
+    ///
+    /// Its own role so a theme family can name the cast (ADR-0065 originally made it a fixed literal
+    /// on purpose; iteration 64 gives it to the theme). The built-in default is the violet every
+    /// InkVault theme has always used, so a theme that does not name `read_only.topbar_tint` is
+    /// unchanged.
+    pub read_only_topbar_tint: Rgba,
     pub border: Rgba,
     pub scrollbar_thumb: Rgba,
     pub text: Rgba,
@@ -211,6 +233,7 @@ impl ThemeColors {
             search_match_outline: rgba(0xc3ccd8a6),
             markdown_highlight_background: rgba(0x5f5224cc),
             read_aloud_line_background: rgba(0xffe9a33c),
+            read_only_topbar_tint: DEFAULT_READ_ONLY_TOPBAR_TINT,
             border: rgba(0x35393fff),
             scrollbar_thumb: rgba(0x70778099),
             text: rgba(0xdadadaff),
@@ -258,6 +281,7 @@ impl ThemeColors {
             search_match_outline: rgba(0x6b7684b3),
             markdown_highlight_background: rgba(0xffe98acc),
             read_aloud_line_background: rgba(0xf2c94c4d),
+            read_only_topbar_tint: DEFAULT_READ_ONLY_TOPBAR_TINT,
             border: rgba(0xd0d5ddff),
             scrollbar_thumb: rgba(0x7b849080),
             text: rgba(0x24292fff),
@@ -358,6 +382,7 @@ impl ThemeColors {
             "markdown.highlight_background"
         );
         apply!(read_aloud_line_background, "read_aloud.line_background");
+        apply!(read_only_topbar_tint, "read_only.topbar_tint");
         apply!(warning, "warning");
         apply!(error, "error");
         apply!(success, "success");

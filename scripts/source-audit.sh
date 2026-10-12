@@ -1002,7 +1002,7 @@ check "Iteration-7 own dead-code warnings are consumed or removed" bash -c '! gq
 check "Git restore validates active path and closes history only after successful restore" bash -c 'gq -A65 "fn restore_git_preview" crates/app/src/ui/window.rs | grep -q "current_matches" && gq -A65 "fn restore_git_preview" crates/app/src/ui/window.rs | grep -q "history_open = false" && gq -A65 "fn restore_git_preview" crates/app/src/ui/window.rs | grep -q "Restored Git version from"'
 check "Git commit message is the active filename only" bash -c 'gq -A25 "fn dispatch_git_commit" crates/app/src/ui/window.rs | grep -q "rsplit" && gq -A25 "fn dispatch_git_commit" crates/app/src/ui/window.rs | grep -q "message: file_name.to_owned"'
 check "Git history follows back-forward and commit remains in history header" bash -c 'gq -q "render_git_navigation_controls(cx)" crates/app/src/ui/window.rs && gq -q "git-history-commit-now" crates/app/src/ui/window.rs && ! gq -q "git-commit-active-note" crates/app/src/ui/window.rs'
-check "Git init callout uses blue outline instead of blue fill" bash -c 'gq -A55 "fn render_git_sidebar_callout" crates/app/src/ui/window.rs | grep -q "border_color(LINK)" && ! gq -A55 "fn render_git_sidebar_callout" crates/app/src/ui/window.rs | grep -q "\.bg(LINK)"'
+check "Git init callout uses accent outline instead of accent fill" bash -c 'gq -A55 "fn render_git_sidebar_callout" crates/app/src/ui/window.rs | grep -q "border_color(ACCENT)" && ! gq -A55 "fn render_git_sidebar_callout" crates/app/src/ui/window.rs | grep -q "\.bg(ACCENT)"'
 check "Git preview badge includes selected commit date" bash -c 'gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "PREVIEW ·" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "committed_at"'
 check "Git navigation resets stale preview and history generations" bash -c 'gq -A30 "fn reset_git_view_for_navigation" crates/app/src/ui/window.rs | grep -q "history_open = false" && gq -A30 "fn reset_git_view_for_navigation" crates/app/src/ui/window.rs | grep -q "preview_generation"'
 check "Git command regression preserves unrelated staged files" bash -c 'gq -q "commit_history_and_historical_read_are_strictly_file_scoped" crates/app/src/git/command.rs && gq -q "unrelated staged state must survive" crates/app/src/git/command.rs'
@@ -1039,7 +1039,7 @@ check "rem zoom architecture decision is recorded" test -f docs/adr/0003-rem-bas
 check "Git history cache preserves last loaded rows" bash -c 'gq -q "history_cache: HashMap" crates/app/src/models/git_state.rs && gq -A35 "GitResult::History" crates/app/src/ui/window.rs | grep -q "history_cache.insert" && gq -A45 "fn request_git_history" crates/app/src/ui/window.rs | grep -q "history_cache.get"'
 check "Git history list is bounded to five visible rows" bash -c 'gq -A210 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "max_visible_rows = 5usize" && gq -A210 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "self.git_history_list.clone()"'
 check "Git history has keyboard preview and read-only cancel" bash -c 'gq -q "fn step_git_history_preview" crates/app/src/ui/window.rs && gq -A180 "fn on_key_down" crates/app/src/ui/window.rs | grep -q "self.git.history_open" && gq -A250 "fn render_git_history_popup" crates/app/src/ui/window.rs | grep -q "git-history-cancel-preview"'
-check "Git history icon reflects clean changed and preview states" bash -c 'gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "WARNING" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "LINK" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "TEXT_MUTED"'
+check "Git history icon reflects clean changed and preview states" bash -c 'gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "WARNING" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "ACCENT" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window.rs | grep -q "TEXT_MUTED"'
 check "vertical editor movement preserves grapheme column" bash -c 'gq -q "pub fn move_vertical_line" crates/core/src/document/editor_adapter.rs && gq -q "vertical_line_movement_preserves_preferred_grapheme_column" crates/core/tests/editor_properties.rs && gq -q "vertical_line_movement_never_splits_emoji_graphemes" crates/core/tests/editor_properties.rs'
 check "read-only typing attempts show a transient notice" bash -c 'gq -q "fn keystroke_attempts_edit" crates/app/src/ui/window.rs && gq -q "show_read_only_edit_notice" crates/app/src/ui/window.rs'
 check "strong delimiters cannot degrade into single emphasis" bash -c 'gq -q "is_isolated_asterisk" crates/core/src/display_map/builder.rs && gq -q "strong_delimiters_are_never_reinterpreted_as_single_emphasis" crates/core/tests/display_map_golden.rs'
@@ -1047,7 +1047,9 @@ check "code-block spacing no longer depends on hidden fence state" bash -c 'pyth
 from pathlib import Path
 s=Path("crates/app/src/ui/window.rs").read_text()
 start=s.index("fn render_editor_block")
-chunk=s[start:start+22000]
+# Iteration 64 made the code-copy control two elements, which lengthened the function; the window is
+# wide enough to reach both branches of the block-kind dispatch and no further.
+chunk=s[start:start+28000]
 assert chunk.index("if is_code") < chunk.index("else if is_hidden_only")
 PY2'
 check "tree and editor indentation guides are rendered" bash -c 'gq -q "indent_guide_count" crates/app/src/ui/editor_block.rs && gq -q "let mut indent_guides" crates/app/src/ui/window.rs && gq -q "let mut guide_layer" crates/app/src/ui/window.rs'
@@ -1372,7 +1374,10 @@ PY2'
 check "editor and transform preview overdraw are bounded like viewport prefetch" bash -c 'gq -q "EDITOR_LIST_OVERDRAW_PX: f32 = 96.0" crates/app/src/ui/window.rs && gq -q "TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0" crates/app/src/ui/window.rs && ! gq -q "px(720.0)" crates/app/src/ui/window.rs'
 check "32ms session capture does not request a second repaint for every crossed line" bash -c 'gq -A55 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "visual_state_changed" && ! gq -A55 "fn capture_live_view_state_if_changed" crates/app/src/ui/window.rs | grep -q "return session_changed"'
 check "editor list does not deep-clone VisualBlock for every materialized row" bash -c '! gq -Fq "map_for_list.blocks[index].clone()" crates/app/src/ui/window.rs && gq -q "block_index: usize" crates/app/src/ui/window.rs && gq -q "fn block(&self) -> &VisualBlock" crates/app/src/ui/window.rs'
-check "code-copy payload allocation is deferred until click" bash -c 'gq -q "fn code_block_copy_range" crates/app/src/ui/window.rs && ! gq -q "fn code_block_copy_text" crates/app/src/ui/window.rs && gq -A70 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "on_click" && gq -A70 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "to_owned()"'
+# Iteration 64 made the control two elements (a visual label and an invisible hit cover), so the
+# click sits further below the range than it used to; the window is wide enough for the block and
+# still ends well before the next branch, which owns no click of its own.
+check "code-copy payload allocation is deferred until click" bash -c 'gq -q "fn code_block_copy_range" crates/app/src/ui/window.rs && ! gq -q "fn code_block_copy_text" crates/app/src/ui/window.rs && gq -A110 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "on_click" && gq -A110 "if let Some(copy_range)" crates/app/src/ui/window.rs | grep -q "to_owned()"'
 check "the full-pane plugin preview skips the fully occluded workspace and transform stores pre-split cached lines" bash -c 'gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window.rs && gq -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window.rs && gq -A2 "let transform_preview_open" crates/app/src/ui/window.rs | grep -q "let shell = if transform_preview_open {" && ! gq -q "plugin_command_picker_open" crates/app/src/ui/window.rs'
 check "minimap has foreground wheel ownership and platform input is scoped to editor text surface" bash -c 'gq -q "editor-minimap-interaction" crates/app/src/ui/window.rs && gq -A30 "editor-minimap-interaction" crates/app/src/ui/window.rs | grep -q "stop_propagation" && gq -q "editor-scroll-surface" crates/app/src/ui/window.rs && gq -A75 "if editor_accepts_platform_input" crates/app/src/ui/window.rs | grep -q "window.handle_input"'
 check "minimap code gray differs from editor background and paints fenced surfaces" bash -c 'gq -q "background: bgra(BG_EDITOR)" crates/app/src/ui/minimap.rs && gq -q "code_background: bgra(MINIMAP_CODE_BG)" crates/app/src/ui/minimap.rs && gq -q "code_surface_is_visually_distinct_from_minimap_background" crates/app/src/ui/minimap.rs && gq -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
@@ -5474,13 +5479,13 @@ from pathlib import Path
 
 shell = Path("crates/app/src/ui/shell.rs").read_text(encoding="utf-8")
 flat_shell = re.sub(r"\s+", " ", shell)
-assert "pub const READ_ONLY_TOPBAR_TINT: Rgba = Rgba {" in flat_shell, (
-    "the tint must be a fixed overlay, not a theme surface a theme can repaint"
+assert "pub const READ_ONLY_TOPBAR_TINT: ThemeColorToken = ThemeColorToken(ThemeColorRole::ReadOnlyTopbarTint);" in flat_shell, (
+    "the tint is a theme role now (ADR-0078); the bar composites it over its own surface"
 )
 assert "pub fn topbar_surface(token: ThemeColorToken, read_only: bool) -> Hsla {" in flat_shell, (
     "one helper so the bar three grounds cannot drift apart"
 )
-assert "base.blend(READ_ONLY_TOPBAR_TINT)" in flat_shell, (
+assert "base.blend(READ_ONLY_TOPBAR_TINT.rgba())" in flat_shell, (
     "the tint is composited over the bar own surface, not substituted for it"
 )
 
@@ -6240,7 +6245,7 @@ assert "fn a_table_row_answers_with_the_cell_under_the_pointer()" in window, (
     "the per-cell pointer choice must be a unit test"
 )
 PY63C'
-check "Iteration 63 the breadcrumb toggles reading mode and a locked tab wears the violet padlock" bash -c 'python3 - <<"PY63D"
+check "Iteration 63 the breadcrumb toggles reading mode and a locked tab wears the accent padlock" bash -c 'python3 - <<"PY63D"
 from pathlib import Path
 import re
 window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
@@ -6314,8 +6319,11 @@ assert "fn toggle_tab_lock(&mut self, tab_id: TabId, cx: &mut Context<Self>) {" 
 # the wash must not be gated on a tab lock. The ground is the theme own active or inactive surface,
 # full stop; the violet belongs to the 12 px padlock, which is a glyph and so takes the hue at full
 # strength rather than the bar 16 percent wash.
-assert "bg(if active { BG_TAB_ACTIVE } else { BG_TAB_INACTIVE })" in tabs, (
-    "a tab ground is the theme active or inactive surface and nothing else"
+# Iteration 64 replaced the literal ground expression with `tab_ground`, which is the theme own
+# surface plus this tab own colour label. The invariant the original assertion protected -- no wash,
+# no read-only anywhere in the strip -- is unchanged and is still asserted above.
+assert "bg(tab_ground(active, tab_color))" in tabs, (
+    "a tab ground is the theme surface plus this tab colour label, and nothing else"
 )
 assert "topbar_surface" not in tabs, (
     "the tab strip must not borrow the header read-only wash; a locked tab and read-only are different"
@@ -6329,18 +6337,19 @@ assert "icons::icon( icons::LOCK, 12.0, crate::ui::shell::locked_icon_color(), )
 assert "icons::icon(icons::LOCK, 12.0, ICON_MUTED)" not in tabs, (
     "the padlock must not fall back to the muted icon colour, which says nothing about the lock"
 )
-# The hue is one literal, so the two carriers cannot drift into two purples even though the states
-# they carry are different. The wash is the violet at 16 percent over a surface; the padlock is it at
-# full strength.
+# Iteration 64 replaced the shared hue literal (ADR-0078): the padlock is the theme accent and the
+# wash is a theme role of its own. The actual subject of ADR-0077 -- that a locked tab and read-only mode
+# are independent states -- is unchanged, and so is the rule that the padlock takes its colour at full
+# strength rather than the wash.
 shell = flat(Path("crates/app/src/ui/shell.rs").read_text(encoding="utf-8"))
-assert (
-    "pub const READ_ONLY_TOPBAR_TINT: Rgba = Rgba { a: 0.16, ..LOCKED_VIOLET };" in shell
-), "the read-only wash must be the same violet the padlock uses, at 16 percent"
-assert "pub fn locked_icon_color() -> Hsla { Hsla::from(LOCKED_VIOLET) }" in shell, (
-    "the padlock colour must be the shell violet at full strength, not a blend over a surface"
+assert "pub const READ_ONLY_TOPBAR_TINT: ThemeColorToken =" in shell, (
+    "the read-only wash must be a theme role, not a fixed literal"
+)
+assert "pub fn locked_icon_color() -> Hsla { Hsla::from(ACCENT.rgba()) }" in shell, (
+    "the padlock colour must be the theme accent at full strength, not a blend over a surface"
 )
 assert "Hsla::from(READ_ONLY_TOPBAR_TINT)" not in shell, (
-    "the padlock must take the hue, not the wash; a wash over a 12 px glyph is a muddy grey"
+    "the padlock must take the accent, not the wash; a wash over a 12 px glyph is a muddy grey"
 )
 # ... and the header still carries read-only on its own, which is the whole reason the tab strip does
 # not have to.
@@ -6457,6 +6466,323 @@ check "Iteration 63 decision record and report are bundled" bash -c '
   grep -q "ADR-0077" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0077-iteration-63-fourth-correction-a-locked-tab-and-read-only-mode-are-different-states.md &&
   test -f docs/iteration_reports/inkvault-iteration-63-report.md
+'
+
+# Iteration 64: the Git family and the padlock take the theme accent, the read-only wash becomes a
+# theme role, a rename lane measures its own width, the filter fields paint their selection, a tab
+# carries a persisted colour label, and the code-copy control is hit at a size it is not drawn at.
+check "Iteration 64 the Git surfaces and the padlock take the accent and the wash is a theme role" bash -c 'python3 - <<"PY64A"
+from pathlib import Path
+import re
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def method(name):
+    start = window.index("fn " + name + "(")
+    rest = window[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return window[start:start + 1 + end]
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+# The Git controls speak the accent, and the preview state keeps the warning colour: "you are looking
+# at the past" is not the same statement as "this file is changed".
+nav = flat(method("render_git_navigation_controls"))
+assert (
+    "let history_color = if preview { WARNING } else if changed { ACCENT } else { TEXT_MUTED };"
+    in nav
+), "a changed file must be named with the accent, and a preview must keep the warning colour"
+assert "border_color(ACCENT.with_alpha(0.42))" in nav, (
+    "the open history toggle must be outlined with the accent"
+)
+assert "LINK" not in nav, "a Git control must not speak the link blue"
+
+popup = flat(method("render_git_history_popup"))
+assert "icons::icon(icons::PLAY, 14.0, ACCENT)" in popup, (
+    "the per-row restore glyph must be the accent"
+)
+assert "border_color(ACCENT) .text_color(ACCENT)" in popup, (
+    "the Commit now button must be outlined and lettered with the accent"
+)
+assert "LINK" not in popup, "the history popup must not speak the link blue"
+
+callout = flat(method("render_git_sidebar_callout"))
+assert "initialize_git_repo" in callout, "the guard must be looking at the Git callout"
+assert "border_color(ACCENT) .text_color(ACCENT)" in callout, (
+    "Initialize Git must be outlined and lettered with the accent"
+)
+assert "LINK" not in callout, "the Git callout must not speak the link blue"
+
+# The padlock is the accent at full strength, and the wash is a role the bar blends.
+shell = flat(Path("crates/app/src/ui/shell.rs").read_text(encoding="utf-8"))
+assert "pub fn locked_icon_color() -> Hsla { Hsla::from(ACCENT.rgba()) }" in shell, (
+    "the padlock on a locked tab must be drawn in the theme accent"
+)
+assert (
+    "pub const READ_ONLY_TOPBAR_TINT: ThemeColorToken = "
+    "ThemeColorToken(ThemeColorRole::ReadOnlyTopbarTint);" in shell
+), "the read-only wash must be a theme role, not a fixed literal"
+assert "base.blend(READ_ONLY_TOPBAR_TINT.rgba())" in shell, (
+    "the bar must composite the role over its own ground"
+)
+assert "LOCKED_VIOLET" not in shell, "the shared hue literal is deleted"
+
+# ... and nowhere else in the crate, because a second carrier of the deleted literal is exactly the
+# drift the deletion was meant to prevent.
+for source in sorted(Path("crates").rglob("*.rs")):
+    text = source.read_text(encoding="utf-8")
+    assert "LOCKED_VIOLET" not in text, f"{source} still names the deleted hue literal"
+
+theme_mod = flat(Path("crates/app/src/theme/mod.rs").read_text(encoding="utf-8"))
+assert "ReadOnlyTopbarTint," in theme_mod, "the role must join the semantic role list"
+assert "ThemeColorRole::ReadOnlyTopbarTint => self.read_only_topbar_tint," in theme_mod, (
+    "the role must resolve to the new field"
+)
+
+model = flat(Path("crates/app/src/theme/model.rs").read_text(encoding="utf-8"))
+assert "pub read_only_topbar_tint: Rgba," in model, "the palette must carry the role"
+assert model.count("read_only_topbar_tint: DEFAULT_READ_ONLY_TOPBAR_TINT,") >= 2, (
+    "both built-in palettes must default to the violet the shell used to hard-code"
+)
+assert "#[serde(rename = \"read_only.topbar_tint\")]" in model, "the JSON override key"
+assert "apply!(read_only_topbar_tint, \"read_only.topbar_tint\");" in model, "the apply! key"
+assert (
+    "pub const DEFAULT_READ_ONLY_TOPBAR_TINT: Rgba = Rgba { r: 130.0 / 255.0, "
+    "g: 80.0 / 255.0, b: 223.0 / 255.0, a: 0.16, };" in model
+), "the default must be the old violet at 16 percent, or every existing theme changes colour"
+
+aurora = flat(Path("crates/app/assets/themes/inkvault-aurora.json").read_text(encoding="utf-8"))
+assert aurora.count("\"read_only.topbar_tint\"") == 2, (
+    "both Aurora appearances must name their own cast"
+)
+assert "\"read_only.topbar_tint\": \"#65B8FF29\"" in aurora, "Aurora Night names a blue"
+assert "\"read_only.topbar_tint\": \"#1769AA29\"" in aurora, "Aurora Day names a blue"
+classic = Path("crates/app/assets/themes/inkvault-classic.json").read_text(encoding="utf-8")
+assert "read_only.topbar_tint" not in classic, (
+    "Classic must fall back to the built-in default, or the portable variant stops matching it"
+)
+PY64A'
+
+check "Iteration 64 a rename lane measures its own width instead of estimating it" bash -c 'python3 - <<"PY64B"
+from pathlib import Path
+import re
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+w = re.sub(r"\s+", " ", window)
+
+assert "rename_lane_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>," in w, (
+    "the lane needs its own captured-bounds cell"
+)
+assert "rename_lane_bounds: Rc::new(RefCell::new(None))," in w, "and it must be constructed"
+
+assert (
+    "fn rename_lane_width(captured: Option<Bounds<Pixels>>, estimate: f32) -> f32 {" in w
+), "one helper decides between the measurement and the estimate"
+assert (
+    "captured .map(|bounds| f32::from(bounds.size.width)) .filter(|width| *width > 1.0) "
+    ".unwrap_or(estimate) .max(1.0)" in w
+), "a degenerate capture is not a measurement, and a lane is never zero wide"
+
+# Both list lanes ask the helper, and both capture their own width.
+assert w.count("*rename_lane_bounds.borrow()") == 2, (
+    "the tree lane and the flat lane must both read the measured width"
+)
+assert w.count("*lane_bounds.borrow_mut() = Some(bounds);") == 2, (
+    "the tree lane and the flat lane must both capture their own painted bounds"
+)
+assert w.count(".child(lane_capture)") == 2, (
+    "both capture canvases must actually be children of the lane they measure"
+)
+assert "let rename_lane_bounds = self.rename_lane_bounds.clone();" in w, (
+    "the row closure must capture the cell, not borrow it"
+)
+# The estimate survives as the first-frame fallback, and the inline title keeps its own seam.
+assert w.count("(sidebar_width - fixed_width).max(48.0),") >= 2, (
+    "the old estimate must survive as the fallback, or the first frame of every rename shows nothing"
+)
+assert "inline_title_bounds" in w, "the editor lane keeps its own measured seam"
+PY64B'
+
+check "Iteration 64 a filter field paints its selection" bash -c 'python3 - <<"PY64C"
+from pathlib import Path
+import re
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def method(name):
+    start = window.index("fn " + name + "(")
+    rest = window[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return window[start:start + 1 + end]
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+field = flat(method("render_filter_field"))
+assert "selection_highlight_halves(" in field, (
+    "the field must ask where the highlight falls before it builds the halves"
+)
+assert "with_highlights(before_highlights)" in field, "the text before the caret must be styled"
+assert "with_highlights(after_highlights)" in field, "the text after the caret must be styled"
+assert "background_color: Some(Hsla::from(EDITOR_SELECTION_BG))," in field, (
+    "the selection must use the shell own selection role, the one the search field uses"
+)
+assert "let before = query[..caret_byte].to_owned();" not in field, (
+    "the query must be built as styled text, not as plain children"
+)
+
+halves = flat(method("selection_highlight_halves"))
+assert "if selection_start_byte >= selection_end_byte { return (None, None); }" in halves, (
+    "an empty selection marks nothing"
+)
+assert "Some(0..selection_end_byte.saturating_sub(selection_start_byte))" in halves, (
+    "a reversed selection lies wholly after the caret, relative to that half"
+)
+assert "(Some(selection_start_byte..selection_end_byte), None)" in halves, (
+    "a forward selection lies wholly before the caret"
+)
+assert "a reversed selection begins on the caret" in halves, (
+    "the direction the split relies on must be asserted, not assumed"
+)
+assert "a forward selection ends on the caret" in halves, (
+    "and so must the other direction"
+)
+PY64C'
+
+check "Iteration 64 a tab carries a persisted colour label and its ground is a wash of it" bash -c 'python3 - <<"PY64D"
+from pathlib import Path
+import re
+model_rs = re.sub(
+    r"\s+",
+    " ",
+    Path("crates/app/src/models/vault_model.rs").read_text(encoding="utf-8"),
+)
+assert "pub color: Option<TreeLabelColor>," in model_rs, "the tab must carry its own label"
+assert (
+    "pub fn tab_color(&self, tab_id: TabId) -> Option<TreeLabelColor> {" in model_rs
+), "one reader for the label"
+assert (
+    "pub fn set_tab_color(&mut self, tab_id: TabId, color: Option<TreeLabelColor>) -> bool {"
+    in model_rs
+), "one writer for the label"
+assert "fn tab_color_in(tabs: &[NavigationTab], tab_id: TabId) -> Option<TreeLabelColor> {" in model_rs, (
+    "the rule must be testable without a vault"
+)
+assert "fn set_tab_color_in(" in model_rs, "and so must the writer"
+assert "color: tab.color," in model_rs, "the tab must be written back into the session"
+assert "color: flow.color," in model_rs, "and read back out of it"
+assert model_rs.count("color: None,") >= 3, (
+    "a new tab, an empty tab and a legacy open_tabs restore all start uncoloured"
+)
+
+session = re.sub(
+    r"\s+", " ", Path("crates/core/src/session.rs").read_text(encoding="utf-8")
+)
+assert "#[serde(default)] pub color: Option<TreeLabelColor>," in session, (
+    "a session written before tab colours existed must deserialise in place"
+)
+assert "use crate::vault::TreeLabelColor;" in session, "the shared label enum"
+
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def method(name):
+    start = window.index("fn " + name + "(")
+    rest = window[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return window[start:start + 1 + end]
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+w = flat(window)
+assert "fn tab_ground(active: bool, color: Option<TreeLabelColor>) -> Rgba {" in w, (
+    "one helper decides a tab ground"
+)
+assert "const TAB_LABEL_TINT_ALPHA: f32 = 0.20;" in w, "an inactive tab takes a fifth of the label"
+assert "const TAB_LABEL_TINT_ALPHA_ACTIVE: f32 = 0.30;" in w, "the active one takes a little more"
+assert "let Some(color) = color else { return base; };" in w, (
+    "an unlabelled tab must be the theme surface unchanged, byte for byte"
+)
+assert "base.blend(tint)" in w, "a label is composited over that surface, never painted as one"
+
+tabs = flat(method("render_tabbar"))
+assert "let tab_color = tab.color;" in tabs, "the strip must read the label"
+assert ".bg(tab_ground(active, tab_color))" in tabs, (
+    "and paint the ground through the helper"
+)
+assert "read_only" not in tabs, "the strip still says nothing about read-only"
+assert "topbar_surface" not in tabs, "and still borrows no header wash"
+
+menu = flat(method("render_context_menu"))
+assert "\"context-tab-label-picker\"" in menu, "the tab menu must carry the swatch row"
+assert "\"context-tab-label-clear\"" in menu, "with a cross that clears the label"
+assert "context-tab-label-{}-{color:?}" in menu, "and one id per swatch, per tab"
+assert "this.set_tab_color(tab_id, Some(color), cx);" in menu, "a swatch sets the label"
+assert "this.set_tab_color(tab_id, None, cx);" in menu, "the cross clears it"
+assert "for color in TREE_LABEL_OPTIONS {" in menu, (
+    "the tab must offer the same fixed swatches the file menu does"
+)
+PY64D'
+
+check "Iteration 64 the code-copy control is hit at a size it is not drawn at" bash -c 'python3 - <<"PY64E"
+from pathlib import Path
+import re
+window = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+w = re.sub(r"\s+", " ", window)
+start = w.index("if let Some(copy_range)")
+end = w.index("} else if let (Some(image_meta)", start)
+region = w[start:end]
+
+assert "code-copy-group-" in region, "the label and its cover must share a hover group"
+assert (
+    ".group(SharedString::from(format!(\"code-copy-group-{index}\")))" in region
+), "the group must be opened on the control"
+assert (
+    ".group_hover( SharedString::from(format!(\"code-copy-group-{index}\")), "
+    "|style| style.bg(BG_HOVER).text_color(TEXT), )" in region
+), "the hover feedback must stay on the label, not move out to the cover"
+assert (
+    ".id(SharedString::from(format!(\"code-copy-{index}\"))) .absolute()" in region
+), "the cover is what carries the id, and it is absolutely positioned"
+assert ".top(px(-4.0)) .bottom(px(-4.0))" in region, (
+    "the cover must be taller than the one-line control on both sides"
+)
+assert ".right(px(-6.0))" in region, "and wider on the right"
+assert ".left(px(-3.0))" in region, (
+    "the left inset must stay inside the row gap (gap_1 is 4px), or the cover would swallow the "
+    "language chip beside it"
+)
+assert ".cursor_pointer()" in region, "the cover is the cursor target"
+assert "on_click" in region, "and the click target"
+PY64E'
+
+check "Iteration 64 decision record and report are bundled" bash -c '
+  test -f docs/adr/0078-iteration-64-the-git-surfaces-and-the-padlock-take-the-accent-and-the-wash-is-a-theme-role.md &&
+  grep -q "ADR-0078" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0078-iteration-64-the-git-surfaces-and-the-padlock-take-the-accent-and-the-wash-is-a-theme-role.md &&
+  test -f docs/adr/0079-iteration-64-second-a-rename-lane-measures-its-own-width.md &&
+  grep -q "ADR-0079" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0079-iteration-64-second-a-rename-lane-measures-its-own-width.md &&
+  test -f docs/adr/0080-iteration-64-third-the-filter-field-paints-its-selection.md &&
+  grep -q "ADR-0080" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0080-iteration-64-third-the-filter-field-paints-its-selection.md &&
+  test -f docs/adr/0081-iteration-64-fourth-a-tab-carries-a-persisted-colour-label.md &&
+  grep -q "ADR-0081" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0081-iteration-64-fourth-a-tab-carries-a-persisted-colour-label.md &&
+  test -f docs/adr/0082-iteration-64-fifth-the-code-copy-control-is-hit-at-a-size-it-is-not-drawn-at.md &&
+  grep -q "ADR-0082" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0082-iteration-64-fifth-the-code-copy-control-is-hit-at-a-size-it-is-not-drawn-at.md &&
+  test -f docs/iteration_reports/inkvault-iteration-64-report.md
 '
 
 audit_end_ms=$(date +%s)
