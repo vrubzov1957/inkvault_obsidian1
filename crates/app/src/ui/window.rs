@@ -106,7 +106,8 @@ use inkvault_core::{
         DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
         create_unsourced_mirror_entry, discard_external_entry, display_name_from_source,
         export_external_entry, export_external_entry_to, external_workspace_root,
-        prepare_external_workspace, remove_external_entry_if_safe, save_external_session,
+        prepare_external_workspace, remove_external_entry_if_safe, reobserve_external_existence,
+        save_external_session,
     },
     links::{LinkResolution, external_link_at, internal_link_at, resolve_wikilink},
     markdown::{OutlineHeading, active_outline_index, source_line_index_at},
@@ -165,6 +166,17 @@ const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const LIVE_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const SIDEBAR_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const INDEX_HEALTH_RECHECK_DELAY: Duration = Duration::from_millis(180);
+// How often the managed Temporary-files workspace re-checks that its mirrors and their external
+// sources still exist. The pass is a `stat` per file and reads no content, so the interval is set by
+// how long a deleted source may stay invisible, not by cost: five seconds is inside the reader's
+// "understand within about five seconds" and is two orders of magnitude cheaper than the content
+// refresh it replaces.
+const EXTERNAL_EXISTENCE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+// The floor for the same check when it is triggered by the window becoming active. Activation is the
+// reader's own gesture, so it should answer at once — but a focus flap must not turn into a stat
+// storm, and the answer is a fact about the filesystem that does not change between two activations
+// a moment apart.
+const EXTERNAL_EXISTENCE_ACTIVATION_FLOOR: Duration = Duration::from_secs(1);
 const SCROLLBAR_INSET: f32 = 4.0;
 const SCROLLBAR_WIDTH: f32 = 7.0;
 const SCROLLBAR_MIN_THUMB: f32 = 28.0;
@@ -1313,6 +1325,122 @@ fn effective_external_status(
     } else {
         persisted
     }
+}
+
+/// Whether "Save" has to ask for a path before it can write the mirror out.
+///
+/// True when there is no source yet, and true when the source is **gone**: in both cases the
+/// recorded path is not a place to write, so the system Save As dialog is the only honest way to
+/// learn where the file should go. The record is re-checked here rather than trusted — a source
+/// deleted a moment ago is exactly the case this prompt is open for, and writing back to a path
+/// nobody is looking at would silently recreate a file instead of asking. Cancelling that dialog
+/// therefore costs nothing: no byte has been written and the mirror stays.
+fn external_entry_needs_save_as(entry: &ExternalEntry) -> bool {
+    match entry.original_path.as_ref() {
+        None => true,
+        Some(path) => !path.is_file(),
+    }
+}
+
+/// The colour that marks a mirror's status.
+///
+/// One legend, one function, for every surface that lists a mirror: two views of the same file must
+/// not disagree about what is wrong with it. The four states the reader is told about:
+///
+/// * **green** — [`ExternalFileStatus::Unsourced`]: the mirror has no external source anywhere.
+///   Nothing is wrong; there is simply nothing outside the vault to be in step with.
+/// * **grey dot** — [`ExternalFileStatus::Dirty`]: the mirror holds changes the external file has
+///   not seen yet. A state to notice, not a failure.
+/// * **red** — [`ExternalFileStatus::MissingOriginal`], `MissingCache`, `Conflict`: something the
+///   mirror names is gone, or both sides moved at once. These are the states that need a decision.
+/// * **[`ExternalFileStatus::Synced`]** carries no dot at all — there is no news — and shows the
+///   remove control alone.
+fn external_status_color(status: ExternalFileStatus) -> theme::ThemeColorToken {
+    match status {
+        ExternalFileStatus::Unsourced => SUCCESS,
+        ExternalFileStatus::Dirty => ICON_MUTED,
+        ExternalFileStatus::MissingOriginal
+        | ExternalFileStatus::MissingCache
+        | ExternalFileStatus::Conflict => ERROR,
+        ExternalFileStatus::Synced => ICON_MUTED,
+    }
+}
+
+/// Whether a mirror's status earns a dot, or only the remove control.
+///
+/// `Synced` is the absence of news, so its slot holds the affordance alone. This is Sublime's tab
+/// shape: a modified tab shows a dot, an unmodified one shows the close cross.
+fn external_status_has_dot(status: ExternalFileStatus) -> bool {
+    status != ExternalFileStatus::Synced
+}
+
+/// The mirror status control: a status dot that becomes the remove cross under the pointer.
+///
+/// One control for every surface that lists a mirror, and **always visible**: the status is the
+/// reason the reader opens Temporary files at all, and a mark that only appears once the pointer is
+/// already there answers nothing. It is also the reader's only way to close a mirror.
+///
+/// The shape is Sublime's tab. A dot while there is something to report; the cross alone when the
+/// mirror is in step; and, under the pointer, the dot gives way to the cross **in the dot's own
+/// colour**, so the mark the reader is looking at is the mark they are about to press. The click is
+/// the existing export-or-discard transaction, which is where "save it, or drop the mirror?" is
+/// asked; a `Synced` mirror needs no question and is removed outright.
+fn external_status_control(
+    id: &str,
+    status: ExternalFileStatus,
+    relative_path: VaultRelativePath,
+    weak: WeakEntity<WorkspaceWindow>,
+) -> gpui::Stateful<gpui::Div> {
+    let status_color = external_status_color(status);
+    let has_dot = external_status_has_dot(status);
+    // The hover region is the control's own 18 px slot, not the row: the pointer has to be on the
+    // mark for the mark to change, which is what makes the cross feel like it grew out of the dot.
+    let group = SharedString::from(format!("{id}-hover"));
+    let remove_weak = weak;
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .group(group.clone())
+        .relative()
+        .size(rems(18.0 / 16.0))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|style| style.bg(BG_HOVER))
+        .on_mouse_down(MouseButton::Left, move |_, _, app| {
+            app.stop_propagation();
+            let _ = remove_weak.update(app, |this, cx| {
+                this.request_remove_external_entry(relative_path.clone(), status, cx);
+            });
+        })
+        .child(
+            div()
+                .size(rems(6.0 / 16.0))
+                .rounded_full()
+                .bg(status_color)
+                .when(!has_dot, |dot| dot.invisible())
+                .when(has_dot, |dot| {
+                    dot.group_hover(group.clone(), |style| style.opacity(0.0))
+                }),
+        )
+        .child(
+            div()
+                .absolute()
+                .size(rems(18.0 / 16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(rems(18.0 / 16.0))
+                .line_height(rems(18.0 / 16.0))
+                .text_color(status_color)
+                .opacity(if has_dot { 0.0 } else { 1.0 })
+                .when(has_dot, |cross| {
+                    cross.group_hover(group.clone(), |style| style.opacity(1.0))
+                })
+                .child("×"),
+        )
 }
 
 /// The name a flat file row shows and is matched on.
@@ -6546,6 +6674,10 @@ pub struct WorkspaceWindow {
     pending_external_remove_after_save: HashMap<DocumentId, VaultRelativePath>,
     pending_external_discard_after_save: HashMap<DocumentId, VaultRelativePath>,
     pending_external_remove_after_export: Option<VaultRelativePath>,
+    /// When the mirror statuses were last re-checked for *existence* only. The check is a `stat` per
+    /// file with no content read, so it runs on a slow timer and on window activation; this stamp is
+    /// the floor that keeps a focus flap from turning into a stat storm.
+    external_existence_checked_at: Option<Instant>,
     session_dirty_since: Option<Instant>,
     last_live_view_state_capture: Option<Instant>,
     last_persisted_session: VaultSession,
@@ -6633,9 +6765,16 @@ impl WorkspaceWindow {
             theme::on_system_appearance(window.appearance(), cx);
         });
         let window_activation_subscription =
-            cx.observe_window_activation(window, |this, window, _| {
+            cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.revalidate_active_document_on_activation();
+                    // Coming back to the window is the reader's own gesture, so the mirror statuses
+                    // are re-checked at once rather than waiting out the slow clock.
+                    if this
+                        .reobserve_external_existence_if_stale(EXTERNAL_EXISTENCE_ACTIVATION_FLOOR)
+                    {
+                        cx.notify();
+                    }
                 }
             });
         cx.spawn(async move |this, cx| {
@@ -6889,6 +7028,7 @@ impl WorkspaceWindow {
             pending_external_exports: HashSet::new(),
             pending_external_save_targets: HashMap::new(),
             external_close_prompt: None,
+            external_existence_checked_at: None,
             pending_external_remove_after_save: HashMap::new(),
             pending_external_discard_after_save: HashMap::new(),
             pending_external_remove_after_export: None,
@@ -6981,6 +7121,10 @@ impl WorkspaceWindow {
         // of a document the list rewrites a request past the end to the last full screenful. Settling
         // here is what keeps the remembered page positions equal to the ones the reader was shown.
         changed |= self.settle_editor_page_history();
+        // A mirror's external source can be deleted while the window sits focused, and no watcher
+        // covers that path: the slow clock is what makes the status honest without the reader having
+        // to leave and re-enter the vault. Stat-only, so the pump can afford it.
+        changed |= self.reobserve_external_existence_if_stale(EXTERNAL_EXISTENCE_POLL_INTERVAL);
         // A search spinner is a time-derived glyph, so it only turns when the window redraws. The
         // pump already wakes at `EVENT_PUMP` whether or not anything happened, so reporting a change
         // here is all the frame demand it needs -- and it stops the moment the worker answers,
@@ -13974,6 +14118,41 @@ impl WorkspaceWindow {
             .unwrap_or_default()
     }
 
+    /// Re-check that the mirrors and their external sources still exist, at most once per `floor`.
+    ///
+    /// The watcher is the primary authority for external changes, but it watches the *vault*: a file
+    /// deleted outside InkVault is not an event it can see, and the only other place the session is
+    /// refreshed is opening the workspace. That is why a deleted source stayed invisible until the
+    /// reader re-entered the vault. This runs the stat-only pass from core on a slow timer and on
+    /// activation, so the red mark appears within seconds of the deletion rather than on the next
+    /// vault switch, and it never reads a file's contents to do it.
+    ///
+    /// Returns whether anything changed, so the caller can decide to repaint.
+    fn reobserve_external_existence_if_stale(&mut self, floor: Duration) -> bool {
+        if !self.is_temporary_workspace() {
+            return false;
+        }
+        let now = Instant::now();
+        if self
+            .external_existence_checked_at
+            .is_some_and(|last| now.duration_since(last) < floor)
+        {
+            return false;
+        }
+        self.external_existence_checked_at = Some(now);
+        let root = self.vault.root.native.clone();
+        let Some(session) = self.external_workspace.as_mut() else {
+            return false;
+        };
+        match reobserve_external_existence(&root, session) {
+            Ok(changed) => changed,
+            Err(error) => {
+                tracing::warn!(%error, "failed to re-observe the external workspace");
+                false
+            }
+        }
+    }
+
     fn external_display_name_for_path(&self, path: &VaultRelativePath) -> Option<&str> {
         self.external_workspace
             .as_ref()
@@ -20242,22 +20421,6 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    /// Turn the outline's caret-following on or off.
-    ///
-    /// Turning it *on* also recentres once, immediately: the reader has just asked "keep the heading
-    /// I am in visible", and a mode that is on but has not yet acted on the heading they are looking
-    /// at would look like it did nothing. Turning it off changes nothing on screen — the list simply
-    /// stops moving on its own from here.
-    fn toggle_outline_follow(&mut self, cx: &mut Context<Self>) {
-        let enabled = !self.app.settings.outline_follow_caret;
-        self.app.settings.outline_follow_caret = enabled;
-        if enabled {
-            self.request_outline_center();
-        }
-        self.persist_app_settings();
-        cx.notify();
-    }
-
     /// Ask the outline to bring the caret's heading into the middle of the pane.
     ///
     /// A request rather than a scroll performed here: the outline's rows are spliced during render,
@@ -23111,7 +23274,11 @@ impl WorkspaceWindow {
             }
         }
 
-        if entry.original_path.is_some() {
+        // A recorded path is only a place to write while the file it names is still there. With no
+        // source at all, or with a source that has been deleted, "Save" has to ask the system where
+        // the file goes; the export below is one transaction (the external write, then the mirror
+        // removal), and neither a failed write nor a cancelled dialog removes the mirror.
+        if !external_entry_needs_save_as(&entry) {
             self.begin_external_remove_export(prompt.relative_path, None);
             cx.notify();
             return;
@@ -23481,45 +23648,13 @@ impl WorkspaceWindow {
                 label = label.child(StyledText::new(display_name).with_highlights(highlights));
             }
 
-            let external_status_control = external_status.map(|status| {
-                let color = match status {
-                    ExternalFileStatus::Synced => ICON_MUTED,
-                    ExternalFileStatus::Dirty | ExternalFileStatus::Unsourced => SUCCESS,
-                    ExternalFileStatus::MissingOriginal
-                    | ExternalFileStatus::MissingCache
-                    | ExternalFileStatus::Conflict => ERROR,
-                };
-                let remove_weak = weak.clone();
-                let relative_path = row.node.relative_path.clone();
-                div()
-                    .id(SharedString::from(format!("external-status-dot-{}", id.0)))
-                    .relative()
-                    .size(rems(18.0 / 16.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_size(rems(18.0 / 16.0))
-                    .line_height(rems(18.0 / 16.0))
-                    .text_color(ICON_MUTED.with_alpha(0.0))
-                    .hover(|style| style.text_color(ICON_MUTED))
-                    .on_click(move |_, _, app| {
-                        app.stop_propagation();
-                        let _ = remove_weak.update(app, |this, cx| {
-                            this.request_remove_external_entry(relative_path.clone(), status, cx);
-                        });
-                    })
-                    .child(
-                        div()
-                            .absolute()
-                            .top(rems(6.0 / 16.0))
-                            .left(rems(6.0 / 16.0))
-                            .size(rems(6.0 / 16.0))
-                            .rounded_full()
-                            .bg(color),
-                    )
-                    .child(div().relative().child("×"))
+            let external_status_mark = external_status.map(|status| {
+                external_status_control(
+                    &format!("tree-file-status-{}", id.0),
+                    status,
+                    row.node.relative_path.clone(),
+                    weak.clone(),
+                )
             });
 
             let menu_weak = weak.clone();
@@ -23618,7 +23753,7 @@ impl WorkspaceWindow {
                     15.0,
                     TEXT_MUTED,
                 ))
-                .when_some(external_status_control, |line, control| line.child(control))
+                .when_some(external_status_mark, |line, control| line.child(control))
                 .child(label.flex_1())
                 .child(
                     div()
@@ -23971,35 +24106,21 @@ impl WorkspaceWindow {
                     });
                 })
                 .child(icons::icon(icons::MORE, 13.0, ICON_MUTED));
-            // In the managed Temporary-files workspace the row's hover affordance closes the mirror
-            // instead of opening the menu: a mirror is removed through the export-or-discard
-            // transaction (`request_remove_external_entry`), and the `…` menu it would open is the one
+            // In the managed Temporary-files workspace the row's trailing control is the mirror's
+            // *status*, not the `…` menu: a mirror is closed through the export-or-discard
+            // transaction (`request_remove_external_entry`), and the menu it would open is the one
             // this iteration has already stripped of Rename/Move/Trash. Right-click still opens that
-            // menu, so nothing is lost. A non-managed row keeps the `…`.
+            // menu, so nothing is lost. The control is always visible -- in this workspace the status
+            // is the reason the reader is here, and a mark that waits for the pointer answers
+            // nothing -- and it is the same control the tree draws, from the same legend. A
+            // non-managed row keeps the `…`.
             let row_action = if let Some(status) = external_status {
-                let remove_weak = weak.clone();
-                let relative_path = node.relative_path.clone();
-                div()
-                    .id(SharedString::from(format!("flat-file-close-{}", id.0)))
-                    .size(rems(18.0 / 16.0))
-                    .flex_none()
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .invisible()
-                    .group_hover(hover_group.clone(), |style| style.visible())
-                    .hover(|style| style.bg(BG_HOVER))
-                    .text_size(rems(18.0 / 16.0))
-                    .text_color(ICON_MUTED)
-                    .on_mouse_down(MouseButton::Left, move |_, _, app| {
-                        app.stop_propagation();
-                        let _ = remove_weak.update(app, |this, cx| {
-                            this.request_remove_external_entry(relative_path.clone(), status, cx);
-                        });
-                    })
-                    .child("×")
+                external_status_control(
+                    &format!("flat-file-status-{}", id.0),
+                    status,
+                    node.relative_path.clone(),
+                    weak.clone(),
+                )
             } else {
                 more
             };
@@ -25174,7 +25295,7 @@ impl WorkspaceWindow {
             if let Some(active) = active {
                 self.centre_outline_row(active);
             }
-        } else if self.app.settings.outline_follow_caret {
+        } else if right_pane::OUTLINE_FOLLOWS_CARET {
             // Following the caret is a *transition* rule, not a position rule: it fires when the
             // active heading changes and the new row is not among the rows on screen. A pane that
             // re-centred on every repaint would fight the reader's own scroll, and one that
@@ -25376,62 +25497,11 @@ impl WorkspaceWindow {
             .justify_center()
             .gap_1()
             .border_t_1()
-            .border_color(BORDER)
-            // A spacer the width of the follow control, so adding it cannot move the mode group off
-            // the strip's centre. The strip is the pane's only chrome, and a group of icons that
-            // shifts sideways when a control appears beside it reads as the pane having resized.
-            .child(
-                div()
-                    .w(rems(right_pane::RIGHT_PANE_SWITCH_SIZE / 16.0))
-                    .flex_none(),
-            );
+            .border_color(BORDER);
         for mode in RightPaneMode::ALL {
             strip = strip.child(self.right_pane_mode_button(*mode, *mode == active_mode, cx));
         }
-        // The active mode's own control, when it has one. Following is a property of the *outline*,
-        // not of the pane: the pane hosts whatever content a mode contributes, so the control that
-        // changes how that content tracks the caret belongs beside the mode it changes.
-        if active_mode == RightPaneMode::Outline {
-            strip = strip.child(self.outline_follow_button(cx));
-        }
         strip
-    }
-
-    /// The outline's "follow the caret" toggle.
-    ///
-    /// The sidebar's follow control in a different pane: same size, same icon, same accent-when-on
-    /// language, because it is the same idea applied to a different list. It is a *toggle* rather
-    /// than a one-shot because following is a mode the reader is in, and the control's whole job is
-    /// to say whether it is on.
-    fn outline_follow_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let enabled = self.app.settings.outline_follow_caret;
-        let tooltip = if enabled {
-            "Stop following the caret"
-        } else {
-            "Follow the caret in the outline"
-        };
-        div()
-            .id(right_pane::OUTLINE_FOLLOW_BUTTON_ID)
-            .size(rems(right_pane::RIGHT_PANE_SWITCH_SIZE / 16.0))
-            .flex_none()
-            .rounded_sm()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(BG_HOVER))
-            .tooltip(move |_, app| {
-                app.new(|_| ControlTooltip {
-                    text: SharedString::from(tooltip),
-                })
-                .into()
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_outline_follow(cx)))
-            .child(icons::icon(
-                icons::FOCUS_EXPAND,
-                right_pane::RIGHT_PANE_SWITCH_ICON,
-                if enabled { ACCENT } else { ICON_MUTED },
-            ))
     }
 
     fn right_pane_mode_button(
@@ -34121,6 +34191,9 @@ impl WorkspaceWindow {
             .left(rems(0.0 / 16.0))
             .bg(gpui::rgba(0x00000088))
             .occlude()
+            // The margin belongs to the overlay, so the card's `max_h_full` below is a height that
+            // already leaves the window edges clear.
+            .p_6()
             .flex()
             .items_center()
             .justify_center()
@@ -34128,6 +34201,14 @@ impl WorkspaceWindow {
                 div()
                     .w(rems(520.0 / 16.0))
                     .max_w(rems(520.0 / 16.0))
+                    // A short window used to push the three buttons past the card's bottom edge: the
+                    // card had no height cap, so the layout squeezed it and the button row painted
+                    // outside its own background. The card is now capped by the overlay and the
+                    // *body* is the part that gives way, with the header and the buttons pinned; the
+                    // clip is the backstop that makes an escape impossible even if a future child
+                    // forgets its own sizing.
+                    .max_h_full()
+                    .overflow_hidden()
                     .p_5()
                     .rounded_xl()
                     .bg(BG_TAB)
@@ -34139,29 +34220,41 @@ impl WorkspaceWindow {
                     .gap_3()
                     .child(
                         div()
+                            .flex_none()
                             .text_size(ui_text_px(&self.app.settings, 16.0))
                             .text_color(TEXT)
                             .child(format!("Save changes to {display_name}?")),
                     )
                     .child(
                         div()
-                            .text_size(ui_text_px(&self.app.settings, 12.0))
-                            .line_height(ui_text_px(&self.app.settings, 18.0))
-                            .text_color(TEXT_MUTED)
+                            .id("external-close-body")
+                            .flex_1()
+                            .min_h(rems(0.0 / 16.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
                             .child(
-                                "Save writes the current Temporary mirror to its external source. If no source exists yet, InkVault will ask where to save it. Don’t Save removes only the managed mirror; Cancel keeps everything open.",
-                            ),
+                                div()
+                                    .text_size(ui_text_px(&self.app.settings, 12.0))
+                                    .line_height(ui_text_px(&self.app.settings, 18.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(
+                                        "Save writes the current Temporary mirror to its external source. If no source exists yet, InkVault will ask where to save it. Don’t Save removes only the managed mirror; Cancel keeps everything open.",
+                                    ),
+                            )
+                            .when(waiting, |body| {
+                                body.child(
+                                    div()
+                                        .text_size(ui_text_px(&self.app.settings, 11.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child("Finishing the local mirror/save operation…"),
+                                )
+                            }),
                     )
-                    .when(waiting, |dialog| {
-                        dialog.child(
-                            div()
-                                .text_size(ui_text_px(&self.app.settings, 11.0))
-                                .text_color(TEXT_MUTED)
-                                .child("Finishing the local mirror/save operation…"),
-                        )
-                    })
                     .child(
                         div()
+                            .flex_none()
                             .mt_2()
                             .flex()
                             .items_center()

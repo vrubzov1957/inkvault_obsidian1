@@ -353,16 +353,6 @@ pub struct AppSettings {
     pub right_pane_width: f32,
     /// Which content the right pane shows. See [`RightPaneMode`].
     pub right_pane_mode: RightPaneMode,
-    /// Keep the right pane's outline on the heading the caret is in.
-    ///
-    /// The pane already highlights the caret's heading. This adds the second half of "following":
-    /// when the *active heading changes* and its row is outside the visible rows, the list scrolls
-    /// it into view. It is deliberately not "scroll on every caret line": a list that re-centred on
-    /// every keystroke would move under the reader's eyes while they are reading it.
-    ///
-    /// On by default, because the pane's whole purpose is to answer "where am I" — an outline that
-    /// stops answering as soon as the reader scrolls the note is only half a map.
-    pub outline_follow_caret: bool,
     pub minimap_width: f32,
     pub minimap_max_columns: usize,
     /// Last settings category visited in either settings surface.
@@ -403,7 +393,6 @@ impl Default for AppSettings {
             right_pane_visible: false,
             right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
             right_pane_mode: RightPaneMode::Outline,
-            outline_follow_caret: true,
             minimap_width: MINIMAP_DEFAULT_WIDTH,
             minimap_max_columns: 96,
             last_settings_section: SettingsSectionPreference::General,
@@ -1273,16 +1262,13 @@ mod tests {
             right_pane_visible: true,
             right_pane_width: 333.0,
             right_pane_mode: RightPaneMode::Outline,
-            outline_follow_caret: false,
             ..AppSettings::default()
         };
         let json = serde_json::to_string(&settings).expect("serialize");
         let parsed: AppSettings = serde_json::from_str(&json).expect("deserialize");
         assert!(parsed.right_pane_visible);
         assert_eq!(parsed.right_pane_width, 333.0);
-        // An explicit choice survives the round trip, so the toggle is a preference and not a
-        // constant that happens to be written to disk.
-        assert!(!parsed.outline_follow_caret);
+        assert_eq!(parsed.right_pane_mode, RightPaneMode::Outline);
 
         // A settings file written before the pane existed has no key at all; the container-level
         // `#[serde(default)]` is what keeps that load working instead of failing closed.
@@ -1291,12 +1277,6 @@ mod tests {
         assert!(!parsed.right_pane_visible);
         assert_eq!(parsed.right_pane_width, RIGHT_PANE_DEFAULT_WIDTH);
         assert_eq!(parsed.right_pane_mode, RightPaneMode::Outline);
-        // Following the caret is on by default, and an existing settings file that has never heard
-        // of the key has to get the default rather than a `false` from the derived `Default`.
-        assert!(
-            parsed.outline_follow_caret,
-            "the outline must follow the caret on a settings file that predates the key"
-        );
     }
 
     #[test]

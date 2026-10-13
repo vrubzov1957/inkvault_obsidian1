@@ -1662,12 +1662,19 @@ check "Iteration 24 managed search uses metadata display names instead of opaque
 check "Iteration 24 managed status dot is left of label and explicit discard never deletes original" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s=Path("crates/app/src/ui/window.rs").read_text()
-a=s.index("let external_status_control = external_status.map")
-b=s.index("if selected {",a)
-chunk=s[a:b]
-assert chunk.index("external_status_control") < chunk.index(".child(label)") if ".child(label)" in chunk else True
+# Re-pinned by ADR-0086: the mark is one shared control now. The tree still splices it into the row
+# *before* the label, and the 6 px dot still lives inside the control 18 px slot.
+row=s[s.index("let external_status_mark = external_status.map"):]
+row=row[: row.index(".child(label.flex_1())")]
+assert ".when_some(external_status_mark, |line, control| line.child(control))" in row, (
+    "the status mark is drawn left of the label"
+)
+control=s[s.index("fn external_status_control("):]
+control=control[: control.index("\n}\n")]
+assert ".size(rems(6.0 / 16.0))" in control and ".size(rems(18.0 / 16.0))" in control, (
+    "a 6 px mark in an 18 px slot"
+)
 assert "request_remove_external_entry" in s and "render_external_close_prompt" in s
-assert ".size(rems(6.0 / 16.0))" in chunk and ".size(rems(18.0 / 16.0))" in chunk
 core=Path("crates/core/src/external_workspace.rs").read_text()
 assert "pub fn discard_external_entry" in core
 assert "explicit_discard_removes_only_the_mirror_and_metadata" in core
@@ -6879,7 +6886,7 @@ check "Iteration 65 the managed Temporary-files workspace maps virtual names and
   gq -q "fn is_temporary_workspace" crates/app/src/ui/window.rs &&
   gq -q "fn external_entry_statuses" crates/app/src/ui/window.rs &&
   gq -q "fn flat_node_display_name" crates/app/src/ui/window.rs &&
-  gq -q "flat-file-close-" crates/app/src/ui/window.rs &&
+  gq -q "flat-file-status-" crates/app/src/ui/window.rs &&
   gq -q "The file tree view is not available in Temporary files mode." crates/app/src/ui/window.rs &&
   gq -q "sidebar_panel_mode: if external_workspace.is_some()" crates/app/src/ui/window.rs
 '
@@ -7121,7 +7128,7 @@ assert "outline_last_active_row: Option<usize>," in s
 assert "outline_last_active_row: None," in s
 render = s[s.index("fn render_outline_pane("):]
 render = render[: render.index("\n    fn ", 1)]
-assert "} else if self.app.settings.outline_follow_caret {" in render
+assert "} else if right_pane::OUTLINE_FOLLOWS_CARET {" in render
 assert "let changed = self.outline_last_active_row != active;" in render
 assert "self.outline_list.bounds_for_item(active)" in render, "an unmeasured row is off screen"
 assert "let viewport = self.outline_list.viewport_bounds();" in render
@@ -7131,15 +7138,23 @@ assert "self.outline_last_active_row = active;" in render
 reset = s[s.index("fn sync_outline_list_rows("):]
 reset = reset[: reset.index("\n    fn ", 1)]
 assert "self.outline_last_active_row = None;" in reset, "a reset list answers the change afresh"
-assert "fn outline_follow_button(" in s
-assert "right_pane::OUTLINE_FOLLOW_BUTTON_ID" in s
-assert "fn toggle_outline_follow(&mut self, cx: &mut Context<Self>) {" in s
-assert "if active_mode == RightPaneMode::Outline {" in s, "the toggle sits with the mode it changes"
+# The behaviour is a constant, not a preference: there is no control for it anywhere in the pane,
+# and nothing about it reaches the settings file. A toggle here would make one mode read as a
+# pane-level choice, and the switcher strip is not where a reading behaviour is switched off.
+pane = Path("crates/app/src/ui/right_pane.rs").read_text()
+assert "pub const OUTLINE_FOLLOWS_CARET: bool = true;" in pane, (
+    "following is a constant, on, and has no off switch"
+)
+for absent in (
+    "outline_follow_button",
+    "toggle_outline_follow",
+    "OUTLINE_FOLLOW_BUTTON_ID",
+    "outline_follow_caret",
+):
+    assert absent not in s, f"{absent} is a control this behaviour must not have"
 settings = Path("crates/core/src/session.rs").read_text()
-assert "pub outline_follow_caret: bool," in settings
-assert "outline_follow_caret: true," in settings, "following is on by default"
-assert "assert!(\n            parsed.outline_follow_caret," in settings, (
-    "a settings file that predates the key takes the default"
+assert "outline_follow_caret" not in settings, (
+    "a non-disableable behaviour has no business in the persisted settings"
 )
 PY66G'
 
@@ -7208,10 +7223,194 @@ assert "unwrap_or_else(|| save.to_owned())" not in render, (
 )
 PY66I'
 
+check "Iteration 66 a mirror shows its status as a dot that becomes the cross of its own colour" bash -c '
+  python3 - <<"PY66J"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+
+def body(start_marker):
+    chunk = s[s.index(start_marker):]
+    return chunk[: chunk.index("\n}\n")]
+
+def region(start_marker):
+    chunk = s[s.index(start_marker):]
+    nxt = chunk.find("\n    fn ", 1)
+    return chunk if nxt < 0 else chunk[:nxt]
+
+# One legend, one function, for both surfaces.
+legend = body("fn external_status_color(")
+assert "ExternalFileStatus::Unsourced => SUCCESS," in legend, "green: nowhere to mirror to yet"
+assert "ExternalFileStatus::Dirty => ICON_MUTED," in legend, "grey: the mirror holds changes"
+assert (
+    "ExternalFileStatus::MissingOriginal\n        | ExternalFileStatus::MissingCache\n"
+    "        | ExternalFileStatus::Conflict => ERROR," in legend
+), "red: something named is gone, or both sides moved"
+assert "ExternalFileStatus::Synced => ICON_MUTED," in legend, "grey: in step"
+
+# Synced is the absence of news, so its slot holds the affordance alone.
+has_dot = body("fn external_status_has_dot(")
+assert "status != ExternalFileStatus::Synced" in has_dot
+
+control = body("fn external_status_control(")
+head = control[: control.index(".child(")]
+assert "invisible" not in head, "the control itself is never hidden: the status is the point"
+assert ".group(group.clone())" in control, "the hover region is the control, not the row"
+assert ".when(!has_dot, |dot| dot.invisible())" in control, "no dot for a mirror in step"
+assert "dot.group_hover(group.clone(), |style| style.opacity(0.0))" in control, (
+    "the dot gives way under the pointer"
+)
+assert "cross.group_hover(group.clone(), |style| style.opacity(1.0))" in control, (
+    "the cross arrives under the pointer"
+)
+assert ".bg(status_color)" in control, "the dot wears the status colour"
+assert ".text_color(status_color)" in control, "and so does the cross, not a fixed grey"
+assert "this.request_remove_external_entry(relative_path.clone(), status, cx);" in control, (
+    "the press is the export-or-discard transaction, which asks whether to save"
+)
+
+# Both surfaces draw that one control, and neither keeps a legend of its own.
+assert s.count("external_status_color(status)") == 1
+assert s.count("external_status_has_dot(status)") == 1
+assert "external_status_control(" in region("fn render_flat_files("), "the flat list draws it"
+assert "flat-file-status-" in region("fn render_flat_files("), "and gives it a flat-list id"
+assert "external_status_control(" in region("fn render_tree("), "the tree draws it too"
+assert "tree-file-status-" in region("fn render_tree(")
+assert "external-status-dot-" not in s, "the old inline tree control is gone"
+assert "ICON_MUTED.with_alpha(0.0)" not in s, "the cross is coloured by the status"
+assert "ExternalFileStatus::Dirty | ExternalFileStatus::Unsourced => SUCCESS" not in s, (
+    "one legend: Dirty is not the same state as Unsourced"
+)
+PY66J'
+
+check "Iteration 66 a deleted external source is noticed by a stat-only pass on a clock and on activation" bash -c '
+  python3 - <<"PY66K"
+from pathlib import Path
+core = Path("crates/core/src/external_workspace.rs").read_text()
+app = Path("crates/app/src/ui/window.rs").read_text()
+
+def body(src, start_marker):
+    chunk = src[src.index(start_marker):]
+    return chunk[: chunk.index("\n}\n")]
+
+# The pass answers one question -- does it still exist -- and reads no content to answer it.
+pass_body = body(core, "pub fn reobserve_external_existence(")
+assert "read_external_text" not in pass_body, "the pass must not read a mirror"
+assert "fingerprint_if_regular_file" not in pass_body, "nor read an external source"
+assert "is_file()" in pass_body, "existence is a stat, not a read"
+assert "entry.cache_fingerprint = None;" in pass_body, "a missing mirror loses its fingerprint"
+assert "entry.original_missing = true;" in pass_body, "a missing source is recorded"
+assert "entry.observed_external_fingerprint = None;" in pass_body, (
+    "and the stale observation goes with it"
+)
+# Add-only: the source branch is guarded by `!entry.original_missing`, so the pass can establish that
+# a source is gone and can never un-say it. Retracting would mean knowing the new content -- exactly
+# the read this pass exists to avoid.
+assert "&& !entry.original_missing" in pass_body, (
+    "the pass is add-only: it never retracts that a source is gone"
+)
+assert "find_mirror_by_file_name" not in pass_body, (
+    "the mirror-filename repair is a migration concern, not a per-tick walk"
+)
+
+# Two triggers: a slow clock, and the reader coming back to the window.
+assert "const EXTERNAL_EXISTENCE_POLL_INTERVAL: Duration = Duration::from_secs(5);" in app
+assert "const EXTERNAL_EXISTENCE_ACTIVATION_FLOOR: Duration = Duration::from_secs(1);" in app
+gate = body(app, "fn reobserve_external_existence_if_stale(")
+assert "if !self.is_temporary_workspace() {" in gate, "mirrors exist in one workspace only"
+assert "now.duration_since(last) < floor" in gate, "the floor is what bounds the stat rate"
+assert "self.external_existence_checked_at = Some(now);" in gate, (
+    "the clock is stamped before the pass, so a focus flap cannot re-enter it"
+)
+assert "reobserve_external_existence(&root, session)" in gate
+assert (
+    "changed |= self.reobserve_external_existence_if_stale(EXTERNAL_EXISTENCE_POLL_INTERVAL);"
+    in app
+), "the pump runs the slow pass"
+assert (
+    ".reobserve_external_existence_if_stale(EXTERNAL_EXISTENCE_ACTIVATION_FLOOR)" in app
+), "activation runs it at the floor"
+assert "revalidate_active_document_on_activation();" in app, (
+    "activation still re-validates the open document"
+)
+PY66K'
+
+check "Iteration 66 Save on a deleted source asks the system for a path and keeps the mirror if cancelled" bash -c '
+  python3 - <<"PY66L"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+
+def body(start_marker):
+    chunk = s[s.index(start_marker):]
+    return chunk[: chunk.index("\n}\n")]
+
+def region(start_marker):
+    chunk = s[s.index(start_marker):]
+    nxt = chunk.find("\n    fn ", 1)
+    return chunk if nxt < 0 else chunk[:nxt]
+
+# The record is re-checked, not trusted: a source deleted a moment ago is the very case the prompt
+# is open for, and writing back to a path nobody is looking at would silently recreate a file.
+needs = body("fn external_entry_needs_save_as(")
+assert "None => true," in needs, "no source at all: the path must be asked for"
+assert "Some(path) => !path.is_file()," in needs, "a source that is gone is not a place to write"
+
+save = region("fn confirm_external_close_save(")
+assert "if !external_entry_needs_save_as(&entry) {" in save, (
+    "only a live source may be written to in place"
+)
+assert "self.begin_external_remove_export(prompt.relative_path, None);" in save, (
+    "the in-place path is still the export-then-remove transaction"
+)
+assert "cx.prompt_for_new_path(&base, Some(&suggested))" in save, (
+    "a deleted source routes to the system Save As dialog"
+)
+# One transaction: the export is what removes the mirror, and the cancel arm only clears `waiting`,
+# so neither a cancelled dialog nor a failed write can take the mirror with it.
+assert "active.waiting = false;" in save, (
+    "cancelling the dialog only clears the wait: the mirror stays"
+)
+assert "begin_external_remove_export(prompt.relative_path.clone(), Some(path))" in save, (
+    "a chosen path is handed to the same export transaction"
+)
+PY66L'
+
+check "Iteration 66 the close-mirror modal caps its height so its three buttons cannot escape" bash -c '
+  python3 - <<"PY66M"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+
+def region(start_marker):
+    chunk = s[s.index(start_marker):]
+    nxt = chunk.find("\n    fn ", 1)
+    return chunk if nxt < 0 else chunk[:nxt]
+
+modal = region("fn render_external_close_prompt(")
+# The margin lives on the overlay, so the card max_h_full below is a height that already leaves the
+# window edges clear -- and the card can never be taller than the overlay it sits in.
+assert ".p_6()" in modal, "the overlay owns the margin"
+assert ".max_h_full()" in modal, "the card is capped by the overlay it sits in"
+assert ".overflow_hidden()" in modal, "and the clip is the backstop if a child forgets its sizing"
+# The body is the part that gives way; the header and the buttons are pinned.
+assert ".id(\"external-close-body\")" in modal
+assert ".flex_1()" in modal
+assert ".min_h(rems(0.0 / 16.0))" in modal
+assert ".overflow_y_scroll()" in modal, "the description scrolls instead of pushing the buttons out"
+assert modal.count(".flex_none()") >= 2, "the header and the button row both refuse to shrink"
+# The row still carries all three decisions.
+for control in ("external-close-cancel", "external-close-discard", "external-close-save"):
+    assert control in modal, control + " is still drawn"
+PY66M'
+
 check "Iteration 66 decision record, worklog and report are bundled" bash -c '
   test -f docs/adr/0085-iteration-66-the-find-set-has-one-live-authority-an-edit-anchors-the-view-to-content-a-tab-reveals-its-file-and-the-outline-follows-the-caret.md &&
+  test -f docs/adr/0086-iteration-66-the-mirror-status-is-one-legend-and-its-mark-becomes-the-cross.md &&
+  test -f docs/adr/0087-iteration-66-a-mirrors-existence-is-a-cheap-observation-and-save-never-writes-to-a-path-that-is-not-there.md &&
   grep -q "ADR-0085" docs/adr/README.md &&
+  grep -q "ADR-0086" docs/adr/README.md &&
+  grep -q "ADR-0087" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0085-iteration-66-the-find-set-has-one-live-authority-an-edit-anchors-the-view-to-content-a-tab-reveals-its-file-and-the-outline-follows-the-caret.md &&
+  grep -q "Supersedes:" docs/adr/0086-iteration-66-the-mirror-status-is-one-legend-and-its-mark-becomes-the-cross.md &&
+  grep -q "Supersedes:" docs/adr/0087-iteration-66-a-mirrors-existence-is-a-cheap-observation-and-save-never-writes-to-a-path-that-is-not-there.md &&
   test -f docs/working/inkvault-iteration-66-worklog.md &&
   test -f docs/iteration_reports/inkvault-iteration-66-report.md
 '

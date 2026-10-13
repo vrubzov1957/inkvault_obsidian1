@@ -108,11 +108,15 @@ pub fn mode_button_id(mode: RightPaneMode) -> &'static str {
     }
 }
 
-/// Element id of the outline's caret-following toggle.
+/// Whether the outline keeps the caret's heading in view.
 ///
-/// It lives here rather than in the window because it is chrome of the *pane*: the follow control
-/// sits in the switcher strip, which this module owns, and the window only supplies its behaviour.
-pub const OUTLINE_FOLLOW_BUTTON_ID: &str = "right-pane-outline-follow";
+/// A constant rather than a preference, and deliberately not a control: following the caret is what
+/// an outline *is*, not a mode the reader enters. The switcher strip is the pane's chrome and will
+/// host the controls of the modes that come after this one; a per-mode on/off switch there would
+/// make one mode's reading behaviour look like a pane-level choice, and the strip is not where a
+/// "keep my heading visible" decision belongs. Kept named so the behaviour is one greppable
+/// decision instead of a literal buried in a branch.
+pub const OUTLINE_FOLLOWS_CARET: bool = true;
 
 /// Why the pane has nothing to show for `mode`.
 #[must_use]

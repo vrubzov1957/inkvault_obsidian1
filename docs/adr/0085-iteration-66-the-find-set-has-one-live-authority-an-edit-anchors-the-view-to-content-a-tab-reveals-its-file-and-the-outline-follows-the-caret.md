@@ -28,7 +28,7 @@
 
 3. The implicit rule that the right pane's outline moves **only** in response to an explicit request
    (`request_outline_center`, armed by a switcher-icon click and by showing the pane). The outline now
-   also follows the caret, on by default.
+   also follows the caret, unconditionally: it is a constant, not a preference, and it has no control.
 
 4. The implicit rule that a **Git operation's progress is a status-bar message**, stated only in the
    code and pinned by nothing:
@@ -132,15 +132,21 @@ manager use, so a managed mirror reveals its original path from all three surfac
 visible and dims when the tab shows no file, like the two Move rows above it, and the menu's height
 estimate grows by one row.
 
-**4. The outline follows the caret, and moves only when the active row is off screen.** A new
-persisted `AppSettings::outline_follow_caret`, **on by default**, gates a branch in `render_outline_pane`
-that fires only when the active heading **changed** *and* its row is not among the visible rows
-(`bounds_for_item` answers `None` for an unmeasured row; `viewport_bounds` gives the window). It then
-runs the same `centre_outline_row` arithmetic the switcher-icon click runs, so the two gestures land
-identically. `outline_last_active_row` is cleared when the list is reset, because a reset list is a
-different list and "the active row changed" must be answered afresh. A switcher-strip toggle
-(`OUTLINE_FOLLOW_BUTTON_ID`, the sidebar's follow control in a different pane) turns it off; a
-trailing spacer keeps the mode group centred.
+**4. The outline follows the caret, and moves only when the active row is off screen.** A constant,
+`right_pane::OUTLINE_FOLLOWS_CARET` — **`true`, with no control and no settings key** — gates a branch
+in `render_outline_pane` that fires only when the active heading **changed** *and* its row is not among
+the visible rows (`bounds_for_item` answers `None` for an unmeasured row; `viewport_bounds` gives the
+window). It then runs the same `centre_outline_row` arithmetic the switcher-icon click runs, so the
+two gestures land identically. `outline_last_active_row` is cleared when the list is reset, because a
+reset list is a different list and "the active row changed" must be answered afresh.
+
+Following the caret is what an outline *is*, not a mode the reader enters, so it is **not** a
+preference and deliberately has no off switch: the switcher strip is the pane's chrome and will host
+the controls of the modes that come after this one, and a per-mode on/off control there would make one
+mode's reading behaviour read as a pane-level choice. The constant exists so the decision is one
+greppable line rather than a literal buried in a branch. (An earlier draft of this iteration added a
+`OUTLINE_FOLLOW_BUTTON_ID` toggle to the strip; the reader rejected it, and the guard pins its
+absence.)
 
 **5. A Git operation announces itself; it does not park a status message.** Every Git progress and
 outcome message goes through `show_notice` — the floating alert channel, which anchors bottom-right
@@ -173,6 +179,9 @@ disk"), and a message that hid the save state made the bar say less the more it 
 * The outline moves under the reader only when the caret crosses into a heading that is off screen.
   A change whose row is already visible moves nothing, so the pane does not fight the reader's own
   scroll of the heading list.
+* The outline's following cannot be turned off from the UI. That is the intent, not an omission: it
+  is behaviour of the outline, not a mode, and it is a named constant rather than a literal so a
+  future reader can find and change the one line. Nothing about it is persisted.
 * A tab menu one row taller; a dimmed reveal row for a tab with no file, which is the same
   visible-but-inert shape the Move rows already have.
 * No Git message can hang any more, because none of them owns the status slot: a Git operation's
@@ -188,16 +197,16 @@ disk"), and a message that hid the save state made the bar say less the more it 
 
 ## Verification
 
-* `crates/core`'s `right_pane_settings_round_trip_and_an_absent_field_falls_back_to_the_default`
-  asserts both halves of item 4's setting: an explicit `false` survives the round trip, and a settings
-  file with no key at all reads `true` (the container-level `#[serde(default)]` plus the `Default`
-  impl).
+* The outline's follow branch is covered by `Iteration 66 the outline follows the caret on by default
+  and moves only an off-screen row`, which pins the constant's `true` value and asserts the **absence**
+  of every piece of a control: no `outline_follow_button`, no `toggle_outline_follow`, no
+  `OUTLINE_FOLLOW_BUTTON_ID`, and no `outline_follow_caret` key in `session.rs`.
 * New guards `Iteration 66 …`: the one live authority and its five-part condition; the counter's
   third state and `FIND_COUNT_PENDING_LABEL`; the stepper and replace paths reading only the live set;
   the sidebar's `stats_generation` pairing; the edit anchor captured before the projection is thrown
   away and re-resolved through the new map; the anchor's one-shot revision filter; the absence of the
   line-for-index substitution in `reveal_active_caret`; the tab's reveal row and the menu height; the
-  outline's follow branch, its off-screen test, its reset, its setting default and its toggle; every
+  outline's follow branch, its off-screen test, its reset and its constant; every
   Git progress and error message going through the notice channel with **no** statement that writes the
   status bar mentioning Git; the status message rendered immediately left of the character counter and
   no longer replacing the save readout; and the bundling of this record.

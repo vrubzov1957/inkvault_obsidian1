@@ -568,6 +568,54 @@ fn import_one(
     Ok(cache_relative_path)
 }
 
+/// Re-check only whether each mirror and its external source still **exist**.
+///
+/// [`refresh_missing_entries`] reads every mirror and every external file. That is the right cost
+/// when the workspace is opened, and the wrong cost on a timer or on every window activation — but a
+/// file that was *deleted* is exactly the change a watcher cannot report once its event has been
+/// missed, and it is the change the reader notices. This pass answers only the existence question,
+/// with a `stat` per file and no content read at all, so it is cheap enough to run whenever the
+/// window comes back.
+///
+/// It is deliberately **add-only**: it can establish that something is gone, and it can never
+/// retract that news. Retracting it would mean knowing the new content — a read this pass exists to
+/// avoid — and guessing would either claim "in step" about a file nobody has looked at or invent a
+/// conflict. The full refresh, on workspace open, is where news is retracted.
+///
+/// The mirror-filename repair [`refresh_missing_entries`] performs is left out on purpose: a mirror
+/// that *moved* is a migration concern, and looking for it means walking the vault root on every
+/// pass. A missing mirror is simply reported as such.
+///
+/// Returns whether anything changed, so a caller can skip a repaint. Nothing is written to disk:
+/// the session file is persisted by the paths that already own it.
+pub fn reobserve_external_existence(
+    root: &Path,
+    session: &mut ExternalWorkspaceSession,
+) -> Result<bool, ExternalWorkspaceError> {
+    let mut changed = false;
+    for entry in &mut session.entries {
+        let cache_path = root.join(entry.cache_relative_path.0.as_std_path());
+        // A missing mirror is a fact this pass can establish: drop the stored content fingerprint so
+        // `status()` answers `MissingCache`. A *present* mirror cannot be confirmed without reading
+        // it, so a fingerprint that is already `None` is left alone rather than guessed at.
+        if entry.cache_fingerprint.is_some() && !cache_path.is_file() {
+            entry.cache_fingerprint = None;
+            changed = true;
+        }
+        if let Some(original_path) = entry.original_path.as_ref()
+            && !entry.original_missing
+            && !original_path.is_file()
+        {
+            entry.original_missing = true;
+            // The stored observation describes a file that is not there; keep it in step with the
+            // full refresh so nothing downstream compares a live mirror against a stale fingerprint.
+            entry.observed_external_fingerprint = None;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 fn refresh_missing_entries(
     root: &Path,
     session: &mut ExternalWorkspaceSession,
@@ -1096,6 +1144,95 @@ mod tests {
         assert_eq!(
             prepared.session.entries[0].cache_relative_path.0,
             camino::Utf8PathBuf::from("research").join(&before_name)
+        );
+    }
+
+    #[test]
+    fn reobserve_reports_a_deleted_original_without_reading_any_content() {
+        let temp = tempdir().unwrap();
+        let original = temp.path().join("sample.txt");
+        fs::write(&original, "v1").unwrap();
+        let root = temp.path().join("managed");
+        let mut prepared = prepared_in(&root, &original);
+        assert_eq!(
+            prepared.session.entries[0].status(),
+            ExternalFileStatus::Synced
+        );
+
+        fs::remove_file(&original).unwrap();
+        let changed = reobserve_external_existence(&root, &mut prepared.session).unwrap();
+
+        assert!(changed, "a deleted source is a change the pass must report");
+        assert!(prepared.session.entries[0].original_missing);
+        assert_eq!(
+            prepared.session.entries[0].observed_external_fingerprint, None,
+            "the stored observation describes a file that is no longer there"
+        );
+        assert_eq!(
+            prepared.session.entries[0].status(),
+            ExternalFileStatus::MissingOriginal
+        );
+
+        // Idempotent: the second pass has nothing left to learn, and says so.
+        assert!(!reobserve_external_existence(&root, &mut prepared.session).unwrap());
+    }
+
+    #[test]
+    fn reobserve_is_add_only_and_never_retracts_that_a_source_is_gone() {
+        let temp = tempdir().unwrap();
+        let original = temp.path().join("sample.txt");
+        fs::write(&original, "v1").unwrap();
+        let root = temp.path().join("managed");
+        let mut prepared = prepared_in(&root, &original);
+
+        fs::remove_file(&original).unwrap();
+        assert!(reobserve_external_existence(&root, &mut prepared.session).unwrap());
+        assert_eq!(
+            prepared.session.entries[0].status(),
+            ExternalFileStatus::MissingOriginal
+        );
+
+        // The source comes back byte-for-byte, but confirming that means reading it — a read this
+        // pass exists to avoid. It must not retract news it cannot stand behind.
+        fs::write(&original, "v1").unwrap();
+        assert!(
+            !reobserve_external_existence(&root, &mut prepared.session).unwrap(),
+            "the pass must not retract news it cannot confirm"
+        );
+        assert_eq!(
+            prepared.session.entries[0].status(),
+            ExternalFileStatus::MissingOriginal,
+            "only the full refresh retracts a missing source"
+        );
+    }
+
+    #[test]
+    fn reobserve_leaves_a_synced_entry_alone_and_reports_a_missing_mirror() {
+        let temp = tempdir().unwrap();
+        let original = temp.path().join("sample.txt");
+        fs::write(&original, "v1").unwrap();
+        let root = temp.path().join("managed");
+        let mut prepared = prepared_in(&root, &original);
+
+        // Everything present: nothing to report, so a caller can skip a repaint.
+        assert!(!reobserve_external_existence(&root, &mut prepared.session).unwrap());
+        assert_eq!(
+            prepared.session.entries[0].status(),
+            ExternalFileStatus::Synced
+        );
+
+        // The mirror itself is gone, but its external source is untouched.
+        let mirror = root.join(
+            prepared.session.entries[0]
+                .cache_relative_path
+                .0
+                .as_std_path(),
+        );
+        fs::remove_file(&mirror).unwrap();
+        assert!(reobserve_external_existence(&root, &mut prepared.session).unwrap());
+        assert_eq!(
+            prepared.session.entries[0].status(),
+            ExternalFileStatus::MissingCache
         );
     }
 
