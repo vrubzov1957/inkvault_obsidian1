@@ -1,0 +1,1370 @@
+//! Overlays moved out of `window.rs` in iteration 70 (plan phase 3, item 1).
+//!
+//! The context menu, the file and search-result tooltips, the external-close prompt and the
+//! transient notice. Everything is moved verbatim: the types gain `pub(super)` and are globbed
+//! back by `mod.rs`, and the methods resolve by type, so no call site moves.
+
+use super::*;
+
+#[derive(Clone, Debug)]
+pub(super) enum ContextMenuTarget {
+    Editor,
+    Tree(FileId, SidebarFileView),
+    SidebarSort(SidebarFileView),
+    Document,
+    /// The tab strip. The id is the tab the gesture started on, which is *not* necessarily the
+    /// active tab: "Close to the Right" and "Lock" are about the tab under the pointer.
+    Tab(TabId),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ContextMenuState {
+    position: Point<Pixels>,
+    target: ContextMenuTarget,
+    /// Set when the editor menu was opened over a misspelled word.
+    pub(super) spelling: Option<ContextMenuSpelling>,
+}
+
+/// A spelling request raised by the editor's right-click menu rather than by `Alt+Enter`.
+///
+/// Deliberately a second slot instead of a reuse of [`PendingSpellSuggestion`] /
+/// [`SpellSuggestionMenu`]: those two describe the caret-anchored popup, and one shared slot would
+/// let whichever entry point fired last steal the other's answer. The context menu also needs a
+/// different lifetime — it is anchored to the pointer and outlives the click that opened it.
+#[derive(Clone, Debug)]
+pub(super) struct ContextMenuSpelling {
+    request: SpellSuggestionRequest,
+    /// The corrections known for the word before the menu was built.
+    ///
+    /// An empty list means "none", and the menu then draws no block at all. It is deliberately not an
+    /// `Option`: the menu is never allowed to be in a state where it does not know, because a row it
+    /// cannot size is a row it may not draw.
+    pub(super) suggestions: Arc<[String]>,
+}
+
+/// How many corrections the editor's right-click menu offers above Cut/Copy/Paste.
+///
+/// The worker computes up to `MAX_SUGGESTIONS`; a context menu is a quick-fix surface, and the
+/// user asked for the top one to three, so the tail is left to the `Alt+Enter` popup.
+pub(super) const CONTEXT_MENU_SPELLING_ROWS: usize = 3;
+
+/// Stable element ids for the suggestion rows, indexed by row.
+///
+/// Element ids have to be `&'static str`, and a suggestion's own text is neither static nor
+/// unique, so the row's position is what identifies it.
+pub(super) const CONTEXT_MENU_SPELLING_ROW_IDS: [&str; CONTEXT_MENU_SPELLING_ROWS] = [
+    "context-spelling-0",
+    "context-spelling-1",
+    "context-spelling-2",
+];
+
+#[derive(Clone, Debug)]
+pub(super) struct ExternalClosePrompt {
+    pub(super) relative_path: VaultRelativePath,
+    pub(super) waiting: bool,
+}
+
+pub(super) struct ControlTooltip {
+    pub(super) text: SharedString,
+}
+
+impl Render for ControlTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .text_size(px(11.0))
+            .text_color(TEXT_CHROME)
+            .child(self.text.clone())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileTooltipPlacement {
+    Sidebar,
+    Breadcrumb,
+}
+
+pub(super) struct FileTooltipOverlay {
+    key: String,
+    headline: SharedString,
+    details: Vec<SharedString>,
+    /// Optional wrapped, match-highlighted excerpt of the note, shown under the details.
+    preview: Option<FileTooltipPreview>,
+    anchor: Point<Pixels>,
+    placement: FileTooltipPlacement,
+}
+
+/// The wrapped excerpt a file tooltip can carry, with the matched ranges inside `text`.
+///
+/// Kept as text plus ranges rather than a pre-built `StyledText` so the overlay stays plain data:
+/// the element is assembled during the render that shows it, and the placement estimate can measure
+/// the text without touching the text system.
+#[derive(Clone)]
+pub(super) struct FileTooltipPreview {
+    text: SharedString,
+    highlights: Vec<Range<usize>>,
+}
+
+pub(super) struct TtsRenderQueueTooltip {
+    pub(super) lines: Vec<SharedString>,
+}
+
+impl Render for TtsRenderQueueTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div()
+            .max_w(rems(28.0))
+            .px_3()
+            .py_2()
+            .rounded_sm()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .text_size(px(11.0))
+            .text_color(TEXT_CHROME);
+        for line in self.lines.iter().cloned() {
+            root = root.child(div().max_w(rems(26.0)).whitespace_nowrap().child(line));
+        }
+        root
+    }
+}
+
+impl WorkspaceWindow {
+    pub(super) fn open_context_menu(&mut self, target: ContextMenuTarget, position: Point<Pixels>) {
+        self.context_menu = Some(ContextMenuState {
+            position,
+            target,
+            spelling: None,
+        });
+    }
+
+    pub(super) fn open_tree_context_menu(
+        &mut self,
+        file_id: FileId,
+        view: SidebarFileView,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rename_edit.is_some() && !self.commit_rename() {
+            cx.notify();
+            return;
+        }
+        self.vault.selected_node = Some(file_id);
+        self.open_context_menu(ContextMenuTarget::Tree(file_id, view), position);
+        cx.notify();
+    }
+
+    /// Attach the corrections for the misspelled word under the pointer to the open editor context
+    /// menu, out of the cache the last spell-check pass warmed.
+    ///
+    /// Right-clicking must not move the caret, so the caller resolves the offset from the painted
+    /// rows and hands it here; the caret is never consulted.
+    ///
+    /// The menu's height has to be final before it is painted, because a block that appears and is
+    /// then taken away is exactly the jump this menu used to make. The pass that flagged the word
+    /// also asked the platform for that word's corrections, and this function only ever answers about
+    /// a word that pass flagged ([`Self::spell_suggestion_request_at`] refuses any other offset), so
+    /// the lookup is a hit and the geometry is exact on the first paint. A word the pass could not
+    /// answer for — the backend's own per-pass cap, or a backend that does not compute corrections in
+    /// its document pass — contributes no block rather than a row that will vanish.
+    pub(super) fn request_context_menu_spelling(
+        &mut self,
+        offset: SourceOffset,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request) = self.spell_suggestion_request_at(offset.0) else {
+            return;
+        };
+        let suggestions = self
+            .spellcheck_suggestions
+            .get(&request.word.to_lowercase())
+            .cloned()
+            .unwrap_or_default();
+        // A pending `Alt+Enter` popup and this menu are two answers to the same question. Opening the
+        // menu retires the popup so an answer cannot be painted into a surface the user has left.
+        self.spell_suggestion_pending = None;
+        self.spell_suggestion_menu = None;
+        if let Some(menu) = self.context_menu.as_mut() {
+            menu.spelling = Some(ContextMenuSpelling {
+                request,
+                suggestions,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Apply one correction chosen from the editor's right-click menu.
+    ///
+    /// A second entry point into [`Self::replace_spelling`], not a second implementation: the
+    /// menu's remembered range is validated exactly like the popup's, so a click can only ever fix
+    /// the word it was offered for.
+    fn apply_context_menu_spelling(&mut self, replacement: &str, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.context_menu.clone() else {
+            return false;
+        };
+        let Some(spelling) = menu.spelling.as_ref() else {
+            return false;
+        };
+        self.context_menu = None;
+        self.replace_spelling(
+            spelling.request.document_id,
+            spelling.request.revision,
+            &spelling.request.range,
+            &spelling.request.word,
+            replacement,
+            cx,
+        )
+    }
+
+    pub(super) fn begin_file_tooltip(
+        &mut self,
+        key: String,
+        headline: SharedString,
+        details: Vec<SharedString>,
+        placement: FileTooltipPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);
+        let generation = self.file_tooltip_generation;
+        self.file_tooltip_pending_key = Some(key.clone());
+        if self.file_tooltip_overlay.is_some() {
+            self.file_tooltip_overlay = None;
+            cx.notify();
+        }
+        // A preview read off the UI thread can beat the hover delay; see the field's comment.
+        let preview = self
+            .file_tooltip_pending_preview
+            .take()
+            .filter(|(requested, _)| *requested == generation)
+            .map(|(_, preview)| preview);
+        let tooltip = FileTooltipOverlay {
+            key,
+            headline,
+            details,
+            preview,
+            anchor: window.mouse_position(),
+            placement,
+        };
+        let pending_key = tooltip.key.clone();
+        cx.spawn(async move |this, cx| {
+            Timer::after(Duration::from_millis(450)).await;
+            let _ = this.update(cx, move |workspace, cx| {
+                if workspace.file_tooltip_generation != generation
+                    || workspace.file_tooltip_pending_key.as_deref() != Some(pending_key.as_str())
+                {
+                    return;
+                }
+                workspace.file_tooltip_overlay = Some(tooltip);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Attach a hover preview to the tooltip `generation` belongs to.
+    ///
+    /// Called from the background read that produced it. The tooltip may already be on screen, in
+    /// which case the preview is added in place and the card grows; if the hover delay has not
+    /// elapsed yet it is parked for `begin_file_tooltip` to pick up. Either way the generation check
+    /// is the whole safety property: a preview for a hover the pointer has already left is dropped.
+    fn attach_file_tooltip_preview(
+        &mut self,
+        generation: u64,
+        preview: FileTooltipPreview,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_tooltip_generation != generation {
+            return;
+        }
+        let Some(overlay) = self.file_tooltip_overlay.as_mut() else {
+            self.file_tooltip_pending_preview = Some((generation, preview));
+            return;
+        };
+        overlay.preview = Some(preview);
+        cx.notify();
+    }
+
+    pub(super) fn end_file_tooltip(&mut self, key: &str, cx: &mut Context<Self>) {
+        let owns_pending = self.file_tooltip_pending_key.as_deref() == Some(key);
+        let owns_visible = self
+            .file_tooltip_overlay
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.key.as_str() == key);
+        if !owns_pending && !owns_visible {
+            return;
+        }
+        self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);
+        self.file_tooltip_pending_key = None;
+        self.file_tooltip_pending_preview = None;
+        if self.file_tooltip_overlay.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Show the hover card for a sidebar search result.
+    ///
+    /// The card opens with the same name/path pair the file rows use, so the two lists read alike,
+    /// and then adds the part a file row cannot have: an excerpt of the note around the match, with
+    /// the match highlighted. That needs the note's text, which the search index deliberately does
+    /// not keep, so it is read off the UI thread. The card therefore appears at the normal hover
+    /// delay and grows by one wrapped paragraph when the read lands; a hover that ends first is
+    /// dropped by the generation check in [`Self::attach_file_tooltip_preview`].
+    pub(super) fn begin_search_result_tooltip(
+        &mut self,
+        row: &SearchResultRow,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_file_tooltip(
+            search_result_tooltip_key(index),
+            SharedString::from(row.title.clone()),
+            vec![SharedString::from(row.path.clone())],
+            FileTooltipPlacement::Sidebar,
+            window,
+            cx,
+        );
+        let generation = self.file_tooltip_generation;
+        let root = self.vault.root.clone();
+        let relative = VaultRelativePath(row.path.clone().into());
+        let terms = row.terms.to_vec();
+        let range_hint = row.range_hint.clone();
+        let read = cx.background_spawn(async move {
+            let body = std::fs::read_to_string(root.resolve(&relative)).ok()?;
+            search_preview_excerpt(&body, &terms, range_hint)
+        });
+        cx.spawn(async move |this, cx| {
+            let Some((text, highlights)) = read.await else {
+                return;
+            };
+            let _ = this.update(cx, move |workspace, cx| {
+                workspace.attach_file_tooltip_preview(
+                    generation,
+                    FileTooltipPreview {
+                        text: SharedString::from(text),
+                        highlights,
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_file_tooltip_overlay(&self, window: &mut Window) -> gpui::Div {
+        let Some(tooltip) = self.file_tooltip_overlay.as_ref() else {
+            return div();
+        };
+
+        // GPUI 0.2.2's stock tooltip is pointer-anchored and only edge-flips, so file rows use a
+        // tiny workspace-owned overlay instead. Sidebar tooltips prefer the empty area immediately
+        // to the right of the sidebar; breadcrumbs prefer the row below. Only when that placement
+        // cannot fit do we fall back above/right, which keeps the hovered filename unobscured.
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
+        let viewport_height = f32::from(viewport.height);
+        let zoom = self.app.settings.ui_zoom;
+        let gap = 8.0 * zoom;
+        let row_clearance = TREE_ROW_HEIGHT * zoom + gap;
+        let tooltip_width = 26.0 * BASE_REM_SIZE * zoom;
+        // This is deliberately a conservative placement estimate, not a clipping height. The card
+        // itself remains content-sized, while bottom-edge rows choose the above/right fallback.
+        let preview_lines = tooltip.preview.as_ref().map_or(0, |preview| {
+            preview
+                .text
+                .split('\n')
+                .map(|line| {
+                    line.chars()
+                        .count()
+                        .div_ceil(TOOLTIP_PREVIEW_LINE_CHARS)
+                        .max(1)
+                })
+                .sum::<usize>()
+        });
+        let estimated_height =
+            ((104.0 + tooltip.details.len() as f32 * 34.0 + preview_lines as f32 * 18.0) * zoom)
+                .min((viewport_height - gap * 2.0).max(40.0));
+        let anchor_x = f32::from(tooltip.anchor.x);
+        let anchor_y = f32::from(tooltip.anchor.y);
+        let max_x = (viewport_width - tooltip_width - gap).max(gap);
+        let max_y = (viewport_height - estimated_height - gap).max(gap);
+        let clamp_x = |value: f32| value.clamp(gap, max_x);
+        let clamp_y = |value: f32| value.clamp(gap, max_y);
+
+        let (left, top) = match tooltip.placement {
+            FileTooltipPlacement::Sidebar => {
+                let sidebar_right = self.app.settings.sidebar_width * self.app.settings.ui_zoom;
+                if sidebar_right + gap + tooltip_width <= viewport_width - gap {
+                    (sidebar_right + gap, clamp_y(anchor_y - gap))
+                } else if anchor_y + row_clearance + estimated_height <= viewport_height - gap {
+                    (clamp_x(anchor_x + gap), anchor_y + row_clearance)
+                } else {
+                    (
+                        clamp_x(anchor_x + gap),
+                        clamp_y(anchor_y - row_clearance - estimated_height),
+                    )
+                }
+            }
+            FileTooltipPlacement::Breadcrumb => {
+                if anchor_y + row_clearance + estimated_height <= viewport_height - gap {
+                    (clamp_x(anchor_x), anchor_y + row_clearance)
+                } else if anchor_x + gap + tooltip_width <= viewport_width - gap {
+                    (anchor_x + gap, clamp_y(anchor_y - gap))
+                } else {
+                    (
+                        clamp_x(anchor_x),
+                        clamp_y(anchor_y - row_clearance - estimated_height),
+                    )
+                }
+            }
+        };
+
+        let mut card = div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(rems(26.0))
+            .max_w(rems(26.0))
+            .px_3()
+            .py_2()
+            .rounded_sm()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .text_size(px(11.0 * zoom))
+            .text_color(TEXT_CHROME)
+            .child(
+                div()
+                    .max_w(rems(24.0))
+                    .whitespace_normal()
+                    .child(tooltip.headline.clone()),
+            );
+        for detail in tooltip.details.iter().cloned() {
+            card = card.child(
+                div()
+                    .max_w(rems(24.0))
+                    .whitespace_normal()
+                    .text_color(TEXT_MUTED)
+                    .child(detail),
+            );
+        }
+        if let Some(preview) = tooltip.preview.as_ref() {
+            // Wrapped, unlike the details above: a preview is a passage of prose, and the whole point
+            // of the card is to show the reader the sentence the match lives in. The explicit
+            // newlines the excerpt preserved become line breaks because the text is not collapsed.
+            card = card.child(
+                div()
+                    .max_w(rems(24.0))
+                    .whitespace_normal()
+                    .text_color(TEXT_MUTED)
+                    .child(StyledText::new(preview.text.clone()).with_highlights(
+                        preview.highlights.iter().cloned().map(|range| {
+                            (
+                                range,
+                                HighlightStyle {
+                                    color: Some(Hsla::from(TEXT)),
+                                    background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
+                                    ..Default::default()
+                                },
+                            )
+                        }),
+                    )),
+            );
+        }
+        card
+    }
+
+    fn cancel_external_close_prompt(&mut self, cx: &mut Context<Self>) {
+        if self
+            .external_close_prompt
+            .as_ref()
+            .is_some_and(|prompt| !prompt.waiting)
+        {
+            self.external_close_prompt = None;
+        }
+        cx.notify();
+    }
+
+    fn discard_external_close_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.external_close_prompt.clone() else {
+            return;
+        };
+        if prompt.waiting {
+            return;
+        }
+        if let Some(document_id) = self.document_id_for_relative_path(&prompt.relative_path)
+            && self.editor.save_in_flight.contains_key(&document_id)
+        {
+            self.pending_external_discard_after_save
+                .insert(document_id, prompt.relative_path);
+            if let Some(active) = self.external_close_prompt.as_mut() {
+                active.waiting = true;
+            }
+            self.app.status_message =
+                Some("Waiting for the current Temporary mirror write before discarding…".into());
+            cx.notify();
+            return;
+        }
+        self.remove_external_entry_now(&prompt.relative_path, true);
+        cx.notify();
+    }
+
+    pub(super) fn render_context_menu(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(menu) = self.context_menu.clone() else {
+            return div().id("context-menu-empty");
+        };
+        let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
+        let item_base = |id: &'static str| {
+            div()
+                .id(id)
+                .h(rems(30.0 / 16.0))
+                .w_full()
+                .px_3()
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .text_size(scaled_ui_text_px(ui_font_size, 12.5))
+                .text_color(TEXT_CHROME)
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                .active(|style| style.bg(BG_SELECTED).text_color(TEXT))
+        };
+
+        let mut panel = div()
+            .id("context-menu")
+            .absolute()
+            .w(rems(232.0 / 16.0))
+            .p_1()
+            .rounded_md()
+            .bg(BG_TAB)
+            .occlude()
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg();
+        // Context-menu click positions are window-local. Clamp the popup against the drawable
+        // viewport instead of anchoring the document menu to a fixed right offset; the latter
+        // pushed most of the menu outside narrow/restored windows.
+        let viewport = window.viewport_size();
+        let zoom = self.app.settings.ui_zoom;
+        let edge = 8.0 * zoom;
+        let menu_width = 232.0 * zoom;
+        let estimated_height = match &menu.target {
+            ContextMenuTarget::Editor => (142.0 + spelling_block_height(&menu)) * zoom,
+            // Reading mode, Show source, Read-only, separator, Find, separator, Delete file: six 30px
+            // rows plus two 9px separators and the panel's 8px padding. The estimate only has to keep
+            // the menu inside the viewport, so it is the row count that matters, not the exact pixels.
+            ContextMenuTarget::Document => 178.0 * zoom,
+            ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
+            ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
+            // Label picker, separator, Close / Close Others / Close to the Right, separator, Lock,
+            // separator, Move Left / Move Right, separator, Reveal in File Manager: a 32px swatch
+            // row, eight 30px rows, four 9px separators and the panel's 8px padding.
+            ContextMenuTarget::Tab(_) => 316.0 * zoom,
+        };
+        let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
+            f32::from(menu.position.x) - menu_width + 30.0 * zoom
+        } else {
+            f32::from(menu.position.x)
+        };
+        let max_left = (f32::from(viewport.width) - menu_width - edge).max(edge);
+        let left = desired_left.clamp(edge, max_left);
+        let max_top = (f32::from(viewport.height) - estimated_height - edge).max(edge);
+        let desired_top = if matches!(&menu.target, ContextMenuTarget::Document) {
+            // The document ellipsis lives inside the fixed top command bar. Anchor its menu below
+            // that bar so the first menu row never covers the button that opened it.
+            (NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP) * zoom
+        } else {
+            f32::from(menu.position.y)
+        };
+        let top = desired_top.clamp(edge, max_top);
+        panel = panel.left(px(left)).top(px(top));
+
+        // Shared by the Document arm and the Tab arm: a row whose leading slot either holds a check
+        // glyph or stays empty, so the labels line up whether or not the row is the checked one.
+        // Defined here rather than beside `item_base` so the menu's geometry stays one screenful.
+        let checked_row = |id: &'static str, label: &'static str, checked: bool| {
+            item_base(id)
+                .gap_2()
+                .child(
+                    div()
+                        .w(rems(1.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked, |slot| {
+                            slot.child(icons::icon(icons::CHECK, 14.0, TEXT_CHROME))
+                        }),
+                )
+                .child(label)
+        };
+
+        match menu.target {
+            ContextMenuTarget::Editor => {
+                // A misspelled word under the pointer puts its corrections at the very top: fixing
+                // the word is why the menu was opened, and burying it under Cut/Copy/Paste would
+                // make the shortest path the longest one.
+                //
+                // The list is already resolved when the menu opens, so the block is either exactly
+                // the rows below or nothing at all — there is no state in which the menu has to
+                // paint a row and then take it away.
+                if let Some(spelling) = menu.spelling.as_ref()
+                    && !spelling.suggestions.is_empty()
+                {
+                    for (slot, suggestion) in CONTEXT_MENU_SPELLING_ROW_IDS
+                        .into_iter()
+                        .zip(spelling.suggestions.iter())
+                    {
+                        let replacement = suggestion.clone();
+                        panel = panel.child(item_base(slot).child(replacement.clone()).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.apply_context_menu_spelling(&replacement, cx);
+                                cx.notify();
+                            }),
+                        ));
+                    }
+                    panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                }
+                panel = panel
+                    .child(item_base("context-cut").child("Cut").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.cut_editor_selection(cx);
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        item_base("context-copy")
+                            .child("Copy")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.copy_editor_selection(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-paste")
+                            .child("Paste")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.paste_editor_clipboard(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-paste-plain-text")
+                            .child("Paste as Plain Text")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.paste_editor_clipboard_literal(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-select-all")
+                            .child("Select All")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.select_all_editor();
+                                cx.notify();
+                            })),
+                    );
+            }
+            ContextMenuTarget::Document => {
+                let reading_checked = self.app.settings.reading_mode;
+                let source_checked = self.app.settings.show_markdown_source;
+                let read_only_checked = self.app.settings.read_only_mode;
+                panel = panel
+                    .child(
+                        checked_row("context-document-reading", "Reading mode", reading_checked)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.toggle_reading_mode(cx);
+                            })),
+                    )
+                    .child(
+                        checked_row("context-document-source", "Show source", source_checked)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.toggle_show_markdown_source(cx);
+                            })),
+                    )
+                    // Read-only sits with the two presentation toggles because it is offered in the same
+                    // place and read the same way, not because it is one of them: it changes what the
+                    // editor will accept, and leaves what it draws alone.
+                    .child(
+                        checked_row("context-document-read-only", "Read-only", read_only_checked)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.toggle_read_only_mode(cx);
+                            })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-document-find")
+                            .gap_2()
+                            .child(div().w(rems(1.0)).flex_none())
+                            .child("Find…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.open_find_in_file(cx);
+                                cx.notify();
+                            })),
+                    );
+                if let Some(file_id) = self.vault.active_file() {
+                    panel = panel
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                        .child(
+                            item_base("context-document-delete")
+                                .gap_2()
+                                .text_color(ERROR)
+                                .child(div().w(rems(1.0)).flex_none())
+                                .child("Delete file")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    let external =
+                                        this.vault.path_for_file(file_id).and_then(|path| {
+                                            this.external_workspace
+                                                .as_ref()
+                                                .and_then(|session| session.entry_for_cache(&path))
+                                                .map(|entry| (path, entry.status()))
+                                        });
+                                    if let Some((path, status)) = external {
+                                        this.request_remove_external_entry(path, status, cx);
+                                    } else {
+                                        this.begin_trash(file_id);
+                                        cx.notify();
+                                    }
+                                })),
+                        );
+                }
+            }
+            ContextMenuTarget::Tab(tab_id) => {
+                let locked = self.vault.tab_is_locked(tab_id);
+                // The colour label, in exactly the shape the file menu uses: a "Label" caption, a
+                // cross that clears it, then the fixed swatch row. One shared swatch set and one
+                // shared colour table, so a reader picks the same colour from the same place whether
+                // they are labelling a file or a tab -- and a tab can wear a colour the file list
+                // does not have to be involved in at all.
+                let current_color = self.vault.tab_color(tab_id);
+                let mut label_picker = div()
+                    .id("context-tab-label-picker")
+                    .h(rems(32.0 / 16.0))
+                    .w_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(rems(42.0 / 16.0))
+                            .flex_none()
+                            .text_size(scaled_ui_text_px(ui_font_size, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child("Label"),
+                    )
+                    .child(
+                        div()
+                            .id("context-tab-label-clear")
+                            .size(rems(18.0 / 16.0))
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if current_color.is_none() {
+                                ACCENT
+                            } else {
+                                BORDER
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.set_tab_color(tab_id, None, cx);
+                            }))
+                            .child(div().w(rems(8.0 / 16.0)).h(rems(1.0 / 16.0)).bg(TEXT_MUTED)),
+                    );
+                for color in TREE_LABEL_OPTIONS {
+                    let selected = current_color == Some(color);
+                    label_picker = label_picker.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "context-tab-label-{}-{color:?}",
+                                tab_id.0
+                            )))
+                            .size(rems(18.0 / 16.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(tree_label_color(color))
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(TEXT))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.set_tab_color(tab_id, Some(color), cx);
+                            })),
+                    );
+                }
+                panel = panel
+                    .child(label_picker)
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                // Both reorder rows stay visible when they cannot fire, greyed out rather than
+                // removed, so the menu keeps a stable shape and the tab's position is legible from
+                // which of the two is dimmed.
+                let index = self.vault.tab_index(tab_id);
+                let can_move_left = index.is_some_and(|index| index > 0);
+                let can_move_right = index.is_some_and(|index| index + 1 < self.vault.tabs.len());
+                panel = panel
+                    .child(
+                        item_base("context-tab-close")
+                            .child("Close")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.request_close_tab(tab_id, cx);
+                            })),
+                    )
+                    .child(
+                        item_base("context-tab-close-others")
+                            .child("Close Others")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.request_close_other_tabs(tab_id, cx);
+                            })),
+                    )
+                    .child(
+                        item_base("context-tab-close-right")
+                            .child("Close to the Right")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.request_close_tabs_to_the_right(tab_id, cx);
+                            })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        checked_row(
+                            "context-tab-lock",
+                            // The row carries a checkmark, so the label names the *state* the tab is
+                            // in rather than the action a click would take. "Unlock"/"Lock" read as
+                            // commands next to a tick that already says which one is true.
+                            if locked { "Locked" } else { "Unlocked" },
+                            locked,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.toggle_tab_lock(tab_id, cx);
+                        })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-tab-move-left")
+                            .child("Move Left")
+                            .when(!can_move_left, |row| row.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                if can_move_left {
+                                    this.move_tab_by(tab_id, -1, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        item_base("context-tab-move-right")
+                            .child("Move Right")
+                            .when(!can_move_right, |row| row.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                if can_move_right {
+                                    this.move_tab_by(tab_id, 1, cx);
+                                }
+                            })),
+                    );
+                // The tab's file in the system file manager. A tab is a *view* of a file, so the one
+                // verb that belongs to the file rather than to the tab belongs here too -- and it is
+                // the same verb, through the same helper, as the file list's row and the vault
+                // manager's row, so a managed mirror reveals its original path from all three.
+                //
+                // The row stays visible and dims when the tab shows no file, exactly as the two Move
+                // rows above do: a menu that grows and shrinks its rows makes the reader re-read the
+                // whole menu to find the one they wanted.
+                let tab_file = self
+                    .vault
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| tab.current_file);
+                panel = panel
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-tab-reveal")
+                            .child("Reveal in File Manager")
+                            .when(tab_file.is_none(), |row| row.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(file_id) = tab_file {
+                                    this.reveal_in_file_manager(file_id, cx);
+                                }
+                                this.context_menu = None;
+                                cx.notify();
+                            })),
+                    );
+            }
+            ContextMenuTarget::SidebarSort(view) => {
+                let current = match view {
+                    SidebarFileView::Tree => self.vault.tree_sort,
+                    SidebarFileView::Flat => self.vault.flat_file_sort,
+                };
+                let checked = |mode: TreeSortMode, label: &'static str| {
+                    if current == mode {
+                        format!("✓ {label}")
+                    } else {
+                        format!("  {label}")
+                    }
+                };
+                panel = panel
+                    .child(
+                        item_base("context-sort-name-asc")
+                            .child(checked(TreeSortMode::NameAscending, "Name · A → Z"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::NameAscending);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-name-desc")
+                            .child(checked(TreeSortMode::NameDescending, "Name · Z → A"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::NameDescending);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-modified-newest")
+                            .child(checked(TreeSortMode::ModifiedNewest, "Modified · newest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::ModifiedNewest);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-modified-oldest")
+                            .child(checked(TreeSortMode::ModifiedOldest, "Modified · oldest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::ModifiedOldest);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-created-newest")
+                            .child(checked(TreeSortMode::CreatedNewest, "Created · newest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::CreatedNewest);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-created-oldest")
+                            .child(checked(TreeSortMode::CreatedOldest, "Created · oldest"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::CreatedOldest);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        item_base("context-sort-manual")
+                            .child(checked(TreeSortMode::Manual, "Manual"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sidebar_sort(view, TreeSortMode::Manual);
+                                cx.notify();
+                            })),
+                    );
+            }
+            ContextMenuTarget::Tree(file_id, view) => {
+                let create_parent = self.context_create_parent(file_id);
+                let note_parent = create_parent.clone();
+                let folder_parent = create_parent;
+                let current_label = self
+                    .vault
+                    .tree
+                    .node(file_id)
+                    .and_then(|node| self.vault.decorations.tree_label(&node.relative_path));
+                let mut label_picker = div()
+                    .id("context-tree-label-picker")
+                    .h(rems(32.0 / 16.0))
+                    .w_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(rems(42.0 / 16.0))
+                            .flex_none()
+                            .text_size(scaled_ui_text_px(ui_font_size, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child("Label"),
+                    )
+                    .child(
+                        div()
+                            .id("context-tree-label-clear")
+                            .size(rems(18.0 / 16.0))
+                            .flex_none()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if current_label.is_none() {
+                                ACCENT
+                            } else {
+                                BORDER
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_tree_label(file_id, None);
+                                cx.notify();
+                            }))
+                            .child(div().w(rems(8.0 / 16.0)).h(rems(1.0 / 16.0)).bg(TEXT_MUTED)),
+                    );
+                for color in TREE_LABEL_OPTIONS {
+                    let selected = current_label == Some(color);
+                    label_picker = label_picker.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "context-tree-label-{}-{color:?}",
+                                file_id.0
+                            )))
+                            .size(rems(18.0 / 16.0))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(tree_label_color(color))
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(TEXT))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_tree_label(file_id, Some(color));
+                                cx.notify();
+                            })),
+                    );
+                }
+                panel = panel
+                    .child(label_picker)
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+
+                let is_markdown = self
+                    .vault
+                    .tree
+                    .node(file_id)
+                    .is_some_and(|node| matches!(&node.kind, VaultNodeKind::Markdown));
+                if is_markdown && self.app.settings.show_tabs {
+                    panel = panel
+                        .child(
+                            item_base("context-open-new-tab")
+                                .child("Open in New Tab")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.search.pending_jump = None;
+                                    this.navigate_to_file(file_id, NavigationDisposition::NewTab);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                }
+                panel = panel.child(item_base("context-new-note").child("New Note").on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.vault.selected_node = Some(file_id);
+                        this.spawn_create_with_parent(false, note_parent.clone());
+                        this.show_notice("Creating note…");
+                        cx.notify();
+                    }),
+                ));
+                // A managed mirror is named by an opaque, identity-bearing path, so a folder it lives
+                // in and its own name are not the reader's to change: New Folder, Rename, Move and
+                // Trash would each rewrite that identity (ADR-0010). They are withheld in the
+                // managed Temporary-files workspace; the mirror is closed through the row's own
+                // status cross, which runs the export-or-discard transaction. New Note stays, because
+                // a new unsourced mirror is deliberately allowed there.
+                if self.external_workspace.is_none() {
+                    panel =
+                        panel
+                            .child(
+                                item_base("context-new-folder")
+                                    .child("New Folder")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.vault.selected_node = Some(file_id);
+                                        this.spawn_create_with_parent(true, folder_parent.clone());
+                                        this.show_notice("Creating folder…");
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                            .child(item_base("context-rename").child("Rename").on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.context_menu = None;
+                                    let surface = match view {
+                                        SidebarFileView::Tree => RenameSurface::Tree,
+                                        SidebarFileView::Flat => RenameSurface::Flat,
+                                    };
+                                    this.begin_rename_on(file_id, surface);
+                                    window.focus(&this.focus_handle);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                item_base("context-move")
+                                    .child("Move…")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.begin_move(file_id, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(item_base("context-trash").child("Move to Trash").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.begin_trash(file_id);
+                                    cx.notify();
+                                }),
+                            ));
+                }
+                panel = panel
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-reveal")
+                            .child("Reveal in File Manager")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reveal_in_file_manager(file_id, cx);
+                                cx.notify();
+                            })),
+                    );
+            }
+        }
+        let close_left = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            if this.context_menu.take().is_some() {
+                cx.notify();
+            }
+        });
+        let close_right = cx.listener(|this, _: &MouseDownEvent, _, cx| {
+            if this.context_menu.take().is_some() {
+                cx.notify();
+            }
+        });
+        div()
+            .id("context-menu-layer")
+            .absolute()
+            .top(rems(0.0))
+            .right(rems(0.0))
+            .bottom(rems(0.0))
+            .left(rems(0.0))
+            .child(
+                div()
+                    .id("context-menu-backdrop")
+                    .absolute()
+                    .top(rems(0.0))
+                    .right(rems(0.0))
+                    .bottom(rems(0.0))
+                    .left(rems(0.0))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, close_left)
+                    .on_mouse_down(MouseButton::Right, close_right),
+            )
+            .child(panel)
+    }
+
+    pub(super) fn render_external_close_prompt(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(prompt) = self.external_close_prompt.as_ref() else {
+            return div().id("external-close-prompt-empty");
+        };
+        let display_name = self
+            .external_workspace
+            .as_ref()
+            .and_then(|session| session.entry_for_cache(&prompt.relative_path))
+            .map(|entry| entry.display_name.clone())
+            .unwrap_or_else(|| prompt.relative_path.file_name().to_owned());
+        let waiting = prompt.waiting;
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .h(rems(34.0 / 16.0))
+                .px_4()
+                .rounded_md()
+                .border_1()
+                .border_color(BORDER)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(ui_text_px(&self.app.settings, 12.0))
+                .text_color(if waiting { TEXT_MUTED } else { TEXT })
+        };
+
+        div()
+            .id("external-close-prompt")
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .bg(gpui::rgba(0x00000088))
+            .occlude()
+            // The margin belongs to the overlay, so the card's `max_h_full` below is a height that
+            // already leaves the window edges clear.
+            .p_6()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(rems(520.0 / 16.0))
+                    .max_w(rems(520.0 / 16.0))
+                    // A short window used to push the three buttons past the card's bottom edge: the
+                    // card had no height cap, so the layout squeezed it and the button row painted
+                    // outside its own background. The card is now capped by the overlay and the
+                    // *body* is the part that gives way, with the header and the buttons pinned; the
+                    // clip is the backstop that makes an escape impossible even if a future child
+                    // forgets its own sizing.
+                    .max_h_full()
+                    .overflow_hidden()
+                    .p_5()
+                    .rounded_xl()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(ui_text_px(&self.app.settings, 16.0))
+                            .text_color(TEXT)
+                            .child(format!("Save changes to {display_name}?")),
+                    )
+                    .child(
+                        div()
+                            .id("external-close-body")
+                            .flex_1()
+                            .min_h(rems(0.0 / 16.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.app.settings, 12.0))
+                                    .line_height(ui_text_px(&self.app.settings, 18.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(
+                                        "Save writes the current Temporary mirror to its external source. If no source exists yet, InkVault will ask where to save it. Don’t Save removes only the managed mirror; Cancel keeps everything open.",
+                                    ),
+                            )
+                            .when(waiting, |body| {
+                                body.child(
+                                    div()
+                                        .text_size(ui_text_px(&self.app.settings, 11.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child("Finishing the local mirror/save operation…"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .mt_2()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("external-close-cancel")
+                                    .bg(BG_SELECTED)
+                                    .when(!waiting, |control| {
+                                        control
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(BG_HOVER))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_external_close_prompt(cx);
+                                            }))
+                                    })
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                button("external-close-discard")
+                                    .bg(BG_SELECTED)
+                                    .when(!waiting, |control| {
+                                        control
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(BG_HOVER))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.discard_external_close_prompt(cx);
+                                            }))
+                                    })
+                                    .child("Don’t Save"),
+                            )
+                            .child(
+                                button("external-close-save")
+                                    .bg(if waiting { BG_SELECTED } else { ACCENT })
+                                    .border_color(if waiting { BORDER } else { ACCENT })
+                                    .when(!waiting, |control| {
+                                        control
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(BG_HOVER))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_external_close_save(cx);
+                                            }))
+                                    })
+                                    .child("Save"),
+                            ),
+                    ),
+            )
+    }
+
+    pub(super) fn render_notice(&self) -> gpui::Div {
+        let Some(notice) = &self.app.notice else {
+            return div();
+        };
+        div()
+            .absolute()
+            .right(rems(18.0 / 16.0))
+            .bottom(rems(self.status_bar_inset(18.0) / 16.0))
+            .max_w(rems(420.0 / 16.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(BG_SELECTED)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .text_size(ui_text_px(&self.app.settings, 12.0))
+            .text_color(TEXT)
+            .child(notice.message.clone())
+    }
+}
