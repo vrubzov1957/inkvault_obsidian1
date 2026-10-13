@@ -75,7 +75,7 @@ use crate::{
             SCROLLBAR_THUMB, SEARCH_MATCH_BG, SEARCH_MATCH_OUTLINE, SUCCESS, TEXT, TEXT_CHROME,
             TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
-        sidebar::{SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
+        sidebar::{FLAT_TWO_LINE_ROW_HEIGHT, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
         tab_bar::tab_label,
     },
@@ -213,6 +213,44 @@ const SIDEBAR_FILTER_CLEAR_SIZE: f32 = 18.0;
 const SIDEBAR_FILTER_CLEAR_INSET: f32 = 2.0;
 const SIDEBAR_FILTER_CLEAR_RESERVE: f32 =
     SIDEBAR_FILTER_CLEAR_SIZE + 2.0 * SIDEBAR_FILTER_CLEAR_INSET;
+
+/// Character ceiling on a two-line flat row's text preview.
+///
+/// A *safety* bound, not the layout bound. The row clips its preview to the width it actually has,
+/// which in every realistic sidebar is the smaller of the two; this cap only stops a pathological
+/// single-line file — a minified document with no newlines at all — from being carried in the cache
+/// and shaped at its full length once per frame. [`flat_row_preview`] appends its own `…` when the
+/// cap cuts, so a cut is never invisible even in the one case the width would not have caught it.
+const FLAT_ROW_PREVIEW_MAX_CHARS: usize = 128;
+
+/// How far above the flat list's scroll top the warm preview window reaches.
+///
+/// A row or two, so a scroll *up* finds its previews already read instead of popping in one frame
+/// late. Deliberately not symmetric with the forward reach: the viewport is below the top, so it is
+/// the forward reach that has to cover it.
+const FLAT_PREVIEW_WINDOW_BACK: usize = 4;
+
+/// How far below the flat list's scroll top the warm preview window reaches.
+///
+/// The list virtualizes but exposes no "last visible index", so this stands in for the viewport plus
+/// GPUI's overdraw. Generous for the tallest sidebar at the two-line row height (a 1080 px viewport
+/// holds ~20 rows) and small enough that a wheel cannot ask for a whole vault.
+const FLAT_PREVIEW_WINDOW_AHEAD: usize = 64;
+
+/// Upper bound on the preview cache, in rows.
+///
+/// The cache is keyed by relative path and only grows as the reader scrolls a vault, so without a
+/// bound a very large vault would hold one small string per file for the life of the window. Past
+/// this many entries the cache is pruned back to the rows the list currently holds.
+const FLAT_PREVIEW_CACHE_MAX: usize = 4096;
+
+/// Height of each of a two-line flat row's two text lines.
+const FLAT_TWO_LINE_LINE_HEIGHT: f32 = 20.0;
+
+/// The preview line's text is a touch smaller than the name above it, as the sidebar's search-result
+/// row is: the name is what the row is *for*, and the preview is what it is next to.
+const FLAT_TWO_LINE_PREVIEW_SCALE: f32 = 0.85;
+
 const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
 const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
 /// Vertical padding the inline title reserves under its single text line. Kept as a constant so the
@@ -1466,6 +1504,63 @@ fn flat_node_display_name(
                 .to_owned(),
             _ => node.name.clone(),
         })
+}
+
+/// One file's cached text preview for the two-line flat list.
+///
+/// The `modified` stamp is the whole invalidation policy: it is the stamp of the tree node the read
+/// was *requested* for, and a row only accepts an entry whose stamp equals its own node's. A file
+/// edited under the reader therefore shows its old preview for exactly as long as the tree still
+/// describes the old file, and is re-read the moment the reconcile publishes a new stamp. Nothing
+/// else — no timer, no watcher hook, no generation counter — has to be kept in step.
+struct FlatPreviewEntry {
+    modified: Option<SystemTime>,
+    /// The single-line preview, or `None` when the file could not be read at all. A failure is cached
+    /// like a success, so an unreadable file is asked for once per stamp rather than once per frame.
+    preview: Option<SharedString>,
+}
+
+/// The single-line text preview a two-line flat row shows for a note body.
+///
+/// Line breaks become single spaces — the sidebar's own [`single_line_snippet`] rule, reused rather
+/// than re-implemented — and the result is capped at [`FLAT_ROW_PREVIEW_MAX_CHARS`] *characters*
+/// (not bytes: the cap must not split a UTF-8 sequence, and the reader's own notes are not ASCII).
+/// A cut appends `…`, so a preview that ends without one is a preview of the whole file.
+///
+/// This does not clip to a pixel width; that is the row's job, because the width is a layout fact the
+/// row owns. The cap here is only the safety ceiling described on the constant.
+#[must_use]
+fn flat_row_preview(body: &str) -> String {
+    let single_line = single_line_snippet(body);
+    let mut preview = String::new();
+    let mut chars = single_line.chars();
+    for _ in 0..FLAT_ROW_PREVIEW_MAX_CHARS {
+        let Some(ch) = chars.next() else {
+            return preview;
+        };
+        preview.push(ch);
+    }
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
+}
+
+/// The row indices whose previews the two-line flat list keeps warm.
+///
+/// Anchored to the list's own `logical_scroll_top`, which is the only position the list publishes, and
+/// extended forward by a fixed allowance because the list exposes no "last visible index" (see
+/// [`FLAT_PREVIEW_WINDOW_AHEAD`]). Clamped to the row count at both ends, so the caller can index the
+/// rows with the result unconditionally.
+#[must_use]
+fn flat_preview_window(top_index: usize, row_count: usize) -> Range<usize> {
+    let start = top_index
+        .saturating_sub(FLAT_PREVIEW_WINDOW_BACK)
+        .min(row_count);
+    let end = top_index
+        .saturating_add(FLAT_PREVIEW_WINDOW_AHEAD)
+        .min(row_count);
+    start..end.max(start)
 }
 
 fn rebase_source_ranges_after_edit(
@@ -4225,6 +4320,11 @@ impl SettingsWindow {
                 } else {
                     "Hidden"
                 };
+                let two_line = if self.settings.flat_list_two_line {
+                    "On"
+                } else {
+                    "Off"
+                };
                 card = card
                     .child(
                         Self::setting_row(
@@ -4300,6 +4400,24 @@ impl SettingsWindow {
                             tabs,
                             cx.listener(|this, _, _, cx| {
                                 this.settings.show_tabs = !this.settings.show_tabs;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Two-line file list",
+                            "Draw the flat file list as two lines per file: the name, then a one-line preview of the note's text. Off keeps the ordinary single-line list.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-flat-two-line",
+                            two_line,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.flat_list_two_line = !this.settings.flat_list_two_line;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
@@ -6447,6 +6565,20 @@ pub struct WorkspaceWindow {
     flat_manual_epoch: u64,
     flat_list: ListState,
     flat_list_ids: Vec<FileId>,
+    /// Cached one-line text previews for the two-line flat list, keyed by relative path.
+    ///
+    /// An `Rc<RefCell<..>>` because the list's row closures read it while they are painted, one phase
+    /// after the render that built them, while the pump writes it — the same seam `rename_lane_bounds`
+    /// uses for the rename lane's measured width. Every read is a short `borrow()` that is dropped
+    /// before the row is returned, so a row can never hold the cell across another read.
+    flat_preview_cache: Rc<RefCell<HashMap<VaultRelativePath, FlatPreviewEntry>>>,
+    /// The paths whose preview read is currently in flight.
+    ///
+    /// The pump asks for the window on every tick (32 ms), so without this a file whose read has not
+    /// landed yet would be queued again on each of those ticks and the same file would be read many
+    /// times over. A path leaves the set when its batch lands, successfully or not — a failed read is
+    /// cached as a failure, so "in flight" and "cached" together cover every path exactly once.
+    flat_preview_in_flight: HashSet<VaultRelativePath>,
     /// Virtual list backing the sidebar search results. A 500-hit search must not materialize 500
     /// rows per frame, so the results use the same `list()`/`ListState` virtualization the file
     /// tree and flat list already use.
@@ -6935,6 +7067,8 @@ impl WorkspaceWindow {
             flat_manual_epoch: 0,
             flat_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             flat_list_ids: Vec::new(),
+            flat_preview_cache: Rc::new(RefCell::new(HashMap::new())),
+            flat_preview_in_flight: HashSet::new(),
             search_results_list: ListState::new(0, ListAlignment::Top, px(SEARCH_RESULT_HEIGHT)),
             search_results_revealed: None,
             pending_sidebar_reveal: None,
@@ -7117,6 +7251,10 @@ impl WorkspaceWindow {
         // building. One pump of latency (at most `EVENT_PUMP`) is invisible, and the viewport has
         // deliberately not moved in the meantime.
         changed |= self.start_pending_editor_scroll_tween(cx);
+        // The two-line flat list reads note bodies, and reading is not a render-phase act. This is
+        // deliberately *not* folded into `changed`: the read notifies when its batch lands, so asking
+        // here does not need a frame of its own.
+        self.request_flat_previews(cx);
         // A page turn's landing position is only known once the list has laid out at it: near the end
         // of a document the list rewrites a request past the end to the last full screenful. Settling
         // here is what keeps the remembered page positions equal to the ones the reader was shown.
@@ -22924,17 +23062,119 @@ impl WorkspaceWindow {
         };
         if let Some(index) = rows.iter().position(|row| row.id == file_id) {
             if self.pending_sidebar_reveal_center {
-                center_fixed_row_list_item(
-                    &self.flat_list,
-                    index,
-                    TREE_ROW_HEIGHT * self.app.settings.ui_zoom,
-                );
+                center_fixed_row_list_item(&self.flat_list, index, self.flat_row_height());
             } else {
                 self.flat_list.scroll_to_reveal_item(index);
             }
             self.pending_sidebar_reveal = None;
             self.pending_sidebar_reveal_center = false;
         }
+    }
+
+    /// The painted height of one flat-list row in the mode the settings currently select.
+    ///
+    /// Centring a revealed row needs the row's own height, and the flat list has two of them now, so
+    /// the two places that reason about a flat row's pixels read one function instead of one constant.
+    /// The `ui_zoom` factor is applied here because the callers work in painted pixels; the renderer
+    /// works in `rem`, which the window has already scaled.
+    fn flat_row_height(&self) -> f32 {
+        let base = if self.app.settings.flat_list_two_line {
+            FLAT_TWO_LINE_ROW_HEIGHT
+        } else {
+            TREE_ROW_HEIGHT
+        };
+        base * self.app.settings.ui_zoom
+    }
+
+    /// Keep the two-line flat list's preview cache warm for the rows on and near the screen.
+    ///
+    /// Called from the pump, never from the render path: a render phase must not spawn a task that
+    /// invalidates the view it is building (see the note in [`Self::tick`]). One pump of latency is
+    /// invisible here — a preview that lands a frame late is a preview that fades in, which is what a
+    /// list of lazily-read snippets looks like anyway.
+    ///
+    /// The window is derived from the list's own `logical_scroll_top` and from the ids the last render
+    /// spliced in, so this asks the list no layout question and reads no row. The reads themselves are
+    /// one background task for the whole window, so a scroll step costs one task and one repaint
+    /// rather than one of each per row.
+    fn request_flat_previews(&mut self, cx: &mut Context<Self>) {
+        if !self.app.settings.flat_list_two_line
+            || !matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles)
+        {
+            return;
+        }
+        let row_count = self.flat_list_ids.len();
+        if row_count == 0 {
+            return;
+        }
+        let window = flat_preview_window(self.flat_list.logical_scroll_top().item_ix, row_count);
+        let mut missing: Vec<(VaultRelativePath, Option<SystemTime>)> = Vec::new();
+        {
+            let cache = self.flat_preview_cache.borrow();
+            for id in &self.flat_list_ids[window] {
+                let Some(node) = self.vault.tree.node(*id) else {
+                    continue;
+                };
+                if cache
+                    .get(&node.relative_path)
+                    .is_some_and(|entry| entry.modified == node.modified)
+                {
+                    continue;
+                }
+                if self.flat_preview_in_flight.contains(&node.relative_path) {
+                    continue;
+                }
+                missing.push((node.relative_path.clone(), node.modified));
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        for (path, _) in &missing {
+            self.flat_preview_in_flight.insert(path.clone());
+        }
+        // A vault the reader has scrolled a long way through would otherwise keep one entry per file
+        // for the life of the window. Pruning back to the rows the list actually holds is the cheapest
+        // bound that cannot evict a row that is about to be asked for again.
+        if self.flat_preview_cache.borrow().len() > FLAT_PREVIEW_CACHE_MAX {
+            let live = self
+                .flat_list_ids
+                .iter()
+                .filter_map(|id| self.vault.tree.node(*id))
+                .map(|node| node.relative_path.clone())
+                .collect::<HashSet<_>>();
+            self.flat_preview_cache
+                .borrow_mut()
+                .retain(|path, _| live.contains(path));
+        }
+        let root = self.vault.root.clone();
+        let read = cx.background_spawn(async move {
+            missing
+                .into_iter()
+                .map(|(path, modified)| {
+                    let preview = std::fs::read_to_string(root.resolve(&path))
+                        .ok()
+                        .map(|body| SharedString::from(flat_row_preview(&body)));
+                    (path, modified, preview)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let batch = read.await;
+            let _ = this.update(cx, |workspace, cx| {
+                for (path, modified, preview) in batch {
+                    workspace.flat_preview_in_flight.remove(&path);
+                    workspace
+                        .flat_preview_cache
+                        .borrow_mut()
+                        .insert(path, FlatPreviewEntry { modified, preview });
+                }
+                // One repaint for the batch. The rows that asked for these previews are already on
+                // screen and read the cache during paint, so nothing else has to be told.
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn restore_pending_tree_scroll(&mut self, rows: &[VisibleTreeRow]) {
@@ -23895,6 +24135,22 @@ impl WorkspaceWindow {
         // As in the tree: the same field that produced the rows marks them, so the highlight cannot
         // point at text the filter did not look at.
         let flat_filter = self.sidebar_filter.clone();
+        // The two-line mode is read once, here, and not per row: every row of one frame must agree
+        // about it, or a toggle could paint half the list at one height and half at the other.
+        let two_line = self.app.settings.flat_list_two_line;
+        let row_height = if two_line {
+            FLAT_TWO_LINE_ROW_HEIGHT
+        } else {
+            TREE_ROW_HEIGHT
+        };
+        // The preview's budget is the sidebar minus the row's own `px_3`, the same arithmetic the
+        // sidebar's search-result rows use for their two lines. It is an estimate, not the painted
+        // lane: the row is built during render, and the only measured width the row could offer is
+        // captured one frame late. An estimate that is a few pixels out only shortens a preview.
+        let preview_max_width = (sidebar_width - 24.0).max(48.0);
+        let preview_text_size = rems((tree_font_size * FLAT_TWO_LINE_PREVIEW_SCALE) / 16.0);
+        let preview_shape_size = tree_font_size * tree_ui_zoom * FLAT_TWO_LINE_PREVIEW_SCALE;
+        let previews = self.flat_preview_cache.clone();
         let files = list(self.flat_list.clone(), move |index, window, _app| {
             let _telemetry = render_telemetry::scope(Stage::SidebarFlatRowMaterialize);
             render_telemetry::increment(Counter::SidebarFlatRowsMaterialized);
@@ -24083,6 +24339,15 @@ impl WorkspaceWindow {
                     .child(lane_capture);
             } else {
                 let highlights = filter_match_highlights(&flat_filter, &display_name);
+                // Bold is set on the element, not as a highlight: a whole-name highlight would
+                // overlap the filter's match highlight, and `StyledText` computes its runs by
+                // splitting on every range in turn, so overlapping ranges underflow rather than
+                // merge. A highlight with no weight of its own leaves the element's weight alone, so
+                // the filter's mark and the mode's bold coexist. The rename lane is deliberately not
+                // bolded: it is an editor showing what the reader is typing, not the row's label.
+                if two_line {
+                    name = name.font_weight(FontWeight::BOLD);
+                }
                 name = name.child(StyledText::new(display_name).with_highlights(highlights));
             }
             let hover_group = SharedString::from(format!("flat-file-row-hover-{}", id.0));
@@ -24134,11 +24399,19 @@ impl WorkspaceWindow {
                 .id(SharedString::from(format!("flat-file-{}", id.0)))
                 .group(hover_group)
                 .w_full()
-                .h(rems(TREE_ROW_HEIGHT / 16.0))
+                .h(rems(row_height / 16.0))
                 .px_3()
                 .flex()
-                .items_center()
-                .gap_2()
+                .when(two_line, |row| row.flex_col().justify_center())
+                .when(!two_line, |row| row.items_center().gap_2())
+                // Between items, and only in the two-line mode. A bottom border on the last row would
+                // draw a line against the list's own padding -- a separator from nothing -- and the
+                // single-line mode has to stay exactly what it was, so the border is not there at all
+                // when the mode is off. `BORDER` is the editor's own `---` colour, so the two read as
+                // the same line.
+                .when(two_line && index > 0, |row| {
+                    row.border_t_1().border_color(BORDER)
+                })
                 .font_family(tree_font_family.clone())
                 .text_size(rems(tree_font_size / 16.0))
                 .text_color(TEXT_CHROME)
@@ -24166,44 +24439,90 @@ impl WorkspaceWindow {
                             this.end_file_tooltip(&tooltip_key_hover, cx);
                         }
                     });
+                });
+            // The name lane and the trailing control cluster are one row's worth of content, and
+            // which *line* they belong to is the mode's decision: in one line they are the row's two
+            // children, side by side; in two lines they share the first line, which is what puts the
+            // status mark or the `…` at the level of the name instead of vertically centred between
+            // the name and the preview.
+            let name_lane = div()
+                .min_w(rems(0.0 / 16.0))
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(name)
+                .when_some(folder_display, |label, folder| {
+                    label.child(
+                        div()
+                            .max_w(px(folder_max_width))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(rems((tree_font_size * 0.88) / 16.0))
+                            .text_color(TEXT_MUTED.with_alpha(0.72))
+                            .child(folder),
+                    )
+                });
+            let actions = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .when_some(tree_label, |actions, color| {
+                    actions.child(
+                        div()
+                            .size(rems(9.0 / 16.0))
+                            .rounded_full()
+                            .bg(tree_label_color(color)),
+                    )
                 })
-                .child(
-                    div()
-                        .min_w(rems(0.0 / 16.0))
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(name)
-                        .when_some(folder_display, |label, folder| {
-                            label.child(
-                                div()
-                                    .max_w(px(folder_max_width))
-                                    .flex_none()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(rems((tree_font_size * 0.88) / 16.0))
-                                    .text_color(TEXT_MUTED.with_alpha(0.72))
-                                    .child(folder),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .when_some(tree_label, |actions, color| {
-                            actions.child(
-                                div()
-                                    .size(rems(9.0 / 16.0))
-                                    .rounded_full()
-                                    .bg(tree_label_color(color)),
-                            )
-                        })
-                        .child(row_action),
+                .child(row_action);
+            row = if two_line {
+                // A row whose read has not landed yet still draws its second line -- empty. A line
+                // that appeared only when the text arrived would change the row's height under the
+                // reader and move everything below it; a fixed-height row with a blank second line
+                // does not. An unreadable file is the same state forever, which is honest.
+                let preview_body = previews
+                    .borrow()
+                    .get(&node.relative_path)
+                    .filter(|entry| entry.modified == node.modified)
+                    .and_then(|entry| entry.preview.clone());
+                // `SharedString` is an `ArcCow`, not a `str`, so the borrow that the clipping helper
+                // wants is spelled out rather than reached through `as_deref`.
+                let preview_source: &str = match preview_body.as_ref() {
+                    Some(body) => body,
+                    None => "",
+                };
+                let preview_text = trailing_ellipsis_to_width(
+                    window,
+                    preview_source,
+                    preview_max_width,
+                    &tree_font_family,
+                    preview_shape_size,
                 );
+                let first_line = div()
+                    .w_full()
+                    .h(rems(FLAT_TWO_LINE_LINE_HEIGHT / 16.0))
+                    .min_w(rems(0.0 / 16.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(name_lane)
+                    .child(actions);
+                let second_line = div()
+                    .w_full()
+                    .h(rems(FLAT_TWO_LINE_LINE_HEIGHT / 16.0))
+                    .min_w(rems(0.0 / 16.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(preview_text_size)
+                    .text_color(TEXT_MUTED)
+                    .child(preview_text);
+                row.child(first_line).child(second_line)
+            } else {
+                row.child(name_lane).child(actions)
+            };
             // See the tree row: the flat list also keeps its fixed background for the active tab's
             // file only, so a press cannot pin a highlight to an unrelated row.
             if active {
@@ -32232,6 +32551,7 @@ impl WorkspaceWindow {
                 let ui_size_label = format!("{:.0} px", self.app.settings.ui_font_size);
                 let tree_size_label = format!("{:.1} px", self.app.settings.tree_font_size);
                 let tabs_on = self.app.settings.show_tabs;
+                let flat_two_line_on = self.app.settings.flat_list_two_line;
                 let ui_font_button = self.settings_font_button(FontSettingTarget::Interface, cx);
                 let tree_font_button = self.settings_font_button(FontSettingTarget::Tree, cx);
                 content = content.child(
@@ -32362,6 +32682,25 @@ impl WorkspaceWindow {
                                 "settings-tabs-visible",
                                 cx.listener(|this, _, _, cx| {
                                     this.app.settings.show_tabs = !this.app.settings.show_tabs;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Two-line file list",
+                                "Draw the flat file list as two lines per file: the name in bold, then a one-line preview of the note's text. The preview is read in the background, so a large vault never stalls the list.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                if flat_two_line_on { "On" } else { "Off" },
+                                "settings-flat-two-line",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.flat_list_two_line =
+                                        !this.app.settings.flat_list_two_line;
                                     this.persist_app_settings();
                                     cx.notify();
                                 }),
@@ -41543,5 +41882,66 @@ mod iteration27_rename_tests {
             0,
             0
         ));
+    }
+
+    /// The two-line flat row's preview is one line: line breaks become single spaces, and a run of
+    /// blank lines is one space rather than one per break.
+    #[test]
+    fn a_flat_preview_collapses_line_breaks_to_single_spaces() {
+        assert_eq!(flat_row_preview("first\nsecond"), "first second");
+        assert_eq!(flat_row_preview("first\r\nsecond"), "first second");
+        assert_eq!(flat_row_preview("first\n\n\nsecond"), "first second");
+        assert_eq!(flat_row_preview("  spaced   out  "), "spaced out");
+        // A tab is whitespace too, and it must not survive as a literal tab in a single-line field.
+        assert_eq!(flat_row_preview("a\tb"), "a b");
+        assert!(!flat_row_preview("a\nb").contains('\n'));
+    }
+
+    /// The preview is capped by *characters*, and a cut always shows as a trailing ellipsis.
+    #[test]
+    fn a_flat_preview_is_capped_at_128_characters_and_marks_the_cut() {
+        let short = "x".repeat(FLAT_ROW_PREVIEW_MAX_CHARS);
+        assert_eq!(flat_row_preview(&short), short);
+        assert!(
+            !flat_row_preview(&short).ends_with('…'),
+            "a preview of exactly the cap is not a cut"
+        );
+
+        let long = "y".repeat(FLAT_ROW_PREVIEW_MAX_CHARS + 40);
+        let preview = flat_row_preview(&long);
+        assert_eq!(preview.chars().count(), FLAT_ROW_PREVIEW_MAX_CHARS + 1);
+        assert!(preview.ends_with('…'));
+
+        // The cap counts characters, not bytes: a multi-byte body must not be sliced mid-sequence,
+        // and 128 Cyrillic characters are 256 bytes.
+        let cyrillic = "ж".repeat(FLAT_ROW_PREVIEW_MAX_CHARS + 1);
+        let preview = flat_row_preview(&cyrillic);
+        assert_eq!(preview.chars().count(), FLAT_ROW_PREVIEW_MAX_CHARS + 1);
+        assert!(preview.ends_with('…'));
+        assert_eq!(
+            preview.chars().filter(|ch| *ch == 'ж').count(),
+            FLAT_ROW_PREVIEW_MAX_CHARS
+        );
+    }
+
+    /// The warm preview window is anchored on the scroll top and clamped to the row count at both
+    /// ends, so a caller can index the rows with it unconditionally.
+    #[test]
+    fn a_flat_preview_window_is_clamped_to_the_rows_it_has() {
+        // Mid-list: the back reach and the forward reach are both honoured.
+        assert_eq!(
+            flat_preview_window(100, 500),
+            100 - FLAT_PREVIEW_WINDOW_BACK..100 + FLAT_PREVIEW_WINDOW_AHEAD
+        );
+        // At the top there is nothing behind it.
+        assert_eq!(flat_preview_window(0, 500), 0..FLAT_PREVIEW_WINDOW_AHEAD);
+        // Near the end the window stops at the last row instead of running past it.
+        assert_eq!(flat_preview_window(498, 500), 494..500);
+        // A scroll top the list has not clamped yet cannot produce an inverted range.
+        let window = flat_preview_window(900, 500);
+        assert_eq!(window, 500..500);
+        assert!(window.start <= window.end);
+        // An empty list yields an empty window rather than a panic.
+        assert_eq!(flat_preview_window(0, 0), 0..0);
     }
 }

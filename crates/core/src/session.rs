@@ -348,6 +348,14 @@ pub struct AppSettings {
     pub show_markdown_source: bool,
     /// Show the navigation-flow tab strip below the workspace command bar.
     pub show_tabs: bool,
+    /// Draw the flat file list as two-line rows: the file name on the first line and a one-line text
+    /// preview under it. Off is the ordinary single-line list, and it is the default — the two-line
+    /// list is taller per row and asks the app to read every visible note, so it is opted into rather
+    /// than imposed.
+    ///
+    /// A plain `bool` with a serde default, so no schema migration is needed: an older settings file
+    /// simply deserializes this as `false`.
+    pub flat_list_two_line: bool,
     /// Show the right-hand pane. Its width is independent of the left sidebar's.
     pub right_pane_visible: bool,
     pub right_pane_width: f32,
@@ -390,6 +398,7 @@ impl Default for AppSettings {
             limit_editor_width: true,
             show_markdown_source: true,
             show_tabs: false,
+            flat_list_two_line: false,
             right_pane_visible: false,
             right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
             right_pane_mode: RightPaneMode::Outline,

@@ -7415,6 +7415,122 @@ check "Iteration 66 decision record, worklog and report are bundled" bash -c '
   test -f docs/iteration_reports/inkvault-iteration-66-report.md
 '
 
+# Iteration 67 (ADR-0088): the flat file list gains a two-line mode -- the name in bold, a one-line
+# preview of the note's text under it, the row's trailing control moved up to the name's line, and a
+# separator between items. The mode is one persisted setting, off by default, so a reader who never
+# asks for it sees exactly the list they had.
+check "Iteration 67 the two-line flat list is one persisted setting, off by default" bash -c '
+  gq -Fq "pub flat_list_two_line: bool," crates/core/src/session.rs &&
+  gq -Fq "flat_list_two_line: false," crates/core/src/session.rs &&
+  gq -Fq "settings-window-flat-two-line" crates/app/src/ui/window.rs &&
+  gq -Fq "settings-flat-two-line" crates/app/src/ui/window.rs &&
+  gq -Fq "this.settings.flat_list_two_line = !this.settings.flat_list_two_line;" crates/app/src/ui/window.rs &&
+  gq -Fq "this.app.settings.flat_list_two_line =" crates/app/src/ui/window.rs
+'
+# The preview is one line, capped by characters rather than bytes, and a cut always shows. The cap is
+# a safety ceiling, not the layout bound -- the row clips to its own width -- so it must count what a
+# reader counts and must not be able to slice a multi-byte character in half.
+check "Iteration 67 a flat preview is one line, capped at 128 characters, and marks its cut" bash -c '
+  gq -Fq "fn flat_row_preview(body: &str) -> String" crates/app/src/ui/window.rs &&
+  gq -Fq "const FLAT_ROW_PREVIEW_MAX_CHARS: usize = 128;" crates/app/src/ui/window.rs &&
+  gq -Fq "fn a_flat_preview_collapses_line_breaks_to_single_spaces()" crates/app/src/ui/window.rs &&
+  gq -Fq "fn a_flat_preview_is_capped_at_128_characters_and_marks_the_cut()" crates/app/src/ui/window.rs &&
+  gq -Fq "fn a_flat_preview_window_is_clamped_to_the_rows_it_has()" crates/app/src/ui/window.rs &&
+  python3 - <<"PY67A"
+from pathlib import Path
+text = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = text.index("fn flat_row_preview(body: &str) -> String")
+body = text[start : text.index("\n}\n", start)]
+assert "single_line_snippet(body)" in body, "the preview no longer reuses the sidebar single-line rule"
+assert "let mut chars = single_line.chars();" in body, "the cap no longer walks characters"
+assert "for _ in 0..FLAT_ROW_PREVIEW_MAX_CHARS {" in body, "the 128-character cap is gone"
+assert "if chars.next().is_some() {" in body, "the ellipsis is no longer conditional on a character left over"
+assert "preview.push(" + chr(39) + "…" + chr(39) + ");" in body, "a cut no longer marks itself"
+PY67A
+'
+# The read is a render-phase act that must not happen in a render phase, is bounded to a window rather
+# than the vault, and is trusted only for the revision it was requested for. Every one of those is a
+# property of the request path, so they are asserted on that function and on the pump that calls it.
+check "Iteration 67 the preview reads happen on the pump, in one bounded batch, against the tree stamp" bash -c '
+  python3 - <<"PY67B"
+from pathlib import Path
+text = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+tick = body("tick")
+assert "self.request_flat_previews(cx);" in tick, "the pump no longer asks for previews"
+render = body("render_flat_files")
+assert "request_flat_previews" not in render, "the render path spawns the read it must not spawn"
+request = body("request_flat_previews")
+assert "flat_preview_window(self.flat_list.logical_scroll_top().item_ix, row_count)" in request, "the window no longer hangs off the list scroll top"
+assert "self.flat_preview_in_flight.contains(&node.relative_path)" in request, "the in-flight guard is gone"
+assert "self.flat_preview_in_flight.insert(path.clone());" in request, "a requested path is no longer marked in flight"
+assert ".is_some_and(|entry| entry.modified == node.modified)" in request, "the cache no longer validates against the node stamp"
+assert "cx.background_spawn(async move {" in request, "the read left the background thread"
+assert "let batch = read.await;" in request, "the batch is no longer awaited as one"
+assert "FLAT_PREVIEW_CACHE_MAX" in request, "the cache lost its bound"
+assert "if !self.app.settings.flat_list_two_line" in request, "the read is no longer gated on the mode"
+assert "cx.notify();" in request, "the batch no longer repaints when it lands"
+PY67B
+'
+# The row itself: the mode picks the layout, the name is bold, the trailing control rides the first
+# line, and the separator is between items only -- and only in the mode.
+check "Iteration 67 the two-line row bolds the name, puts the control on the first line and separates items" bash -c '
+  python3 - <<"PY67C"
+from pathlib import Path
+text = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+start = text.index("    fn render_flat_files(")
+flat = text[start : text.index("\n    fn ", start + 1)]
+assert ".h(rems(row_height / 16.0))" in flat, "the row no longer sizes itself from the mode"
+assert "let row_height = if two_line {" in flat, "the mode no longer selects a height"
+assert "name = name.font_weight(FontWeight::BOLD);" in flat, "the name is no longer bold in two-line mode"
+assert ".when(two_line, |row| row.flex_col().justify_center())" in flat, "the two-line stack is gone"
+assert "two_line && index > 0" in flat, "the separator is no longer between items only"
+assert "row.border_t_1().border_color(BORDER)" in flat, "the separator no longer uses the editor rule colour"
+assert "let first_line = div()" in flat and "let second_line = div()" in flat, "the two lines are gone"
+assert "row.child(first_line).child(second_line)" in flat, "the two lines are no longer the two-line row"
+assert "row.child(name_lane).child(actions)" in flat, "the single-line row is no longer the name lane plus the actions"
+assert ".filter(|entry| entry.modified == node.modified)" in flat, "the row accepts a preview for another revision"
+assert "preview_shape_size" in flat and "preview_max_width" in flat, "the preview is no longer shaped to a width"
+assert "trailing_ellipsis_to_width(" in flat, "the preview is no longer clipped to the row"
+assert "flat-file-status-" in flat and "flat-file-more-" in flat, "the row lost one of its two trailing controls"
+PY67C
+'
+# Two places reason about a flat row height, and the mode gives the list two of them. If either one
+# keeps the old constant the reveal centres against the wrong row.
+check "Iteration 67 the flat row height follows the mode in both places that reason about it" bash -c '
+  gq -Fq "fn flat_row_height(&self) -> f32" crates/app/src/ui/window.rs &&
+  gq -Fq "pub const FLAT_TWO_LINE_ROW_HEIGHT: f32 = 54.0;" crates/app/src/ui/sidebar.rs &&
+  gq -Fq "fn the_two_line_flat_row_matches_the_search_result_row()" crates/app/src/ui/sidebar.rs &&
+  python3 - <<"PY67D"
+from pathlib import Path
+text = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
+
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+reveal = body("reveal_pending_flat_file")
+assert "center_fixed_row_list_item(&self.flat_list, index, self.flat_row_height())" in reveal, "the reveal centres against a stale row height"
+assert "TREE_ROW_HEIGHT * self.app.settings.ui_zoom" not in reveal, "the reveal still hard-codes the single-line height"
+helper = body("flat_row_height")
+assert "self.app.settings.flat_list_two_line" in helper, "the helper ignores the setting"
+assert "FLAT_TWO_LINE_ROW_HEIGHT" in helper and "TREE_ROW_HEIGHT" in helper, "the helper no longer switches on the mode"
+assert "base * self.app.settings.ui_zoom" in helper, "the helper no longer folds in the UI zoom"
+PY67D
+'
+
+check "Iteration 67 decision record, worklog and report are bundled" bash -c '
+  test -f docs/adr/0088-iteration-67-the-flat-file-list-gains-a-two-line-mode-with-a-bold-name-a-background-preview-and-a-row-separator.md &&
+  grep -q "ADR-0088" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0088-iteration-67-the-flat-file-list-gains-a-two-line-mode-with-a-bold-name-a-background-preview-and-a-row-separator.md &&
+  test -f docs/working/inkvault-iteration-67-worklog.md &&
+  test -f docs/iteration_reports/inkvault-iteration-67-report.md
+'
+
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))
 total_ms=$((audit_end_ms - audit_start_ms))
