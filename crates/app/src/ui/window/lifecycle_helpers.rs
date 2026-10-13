@@ -1,0 +1,237 @@
+//! Pure helpers moved out of `window.rs` in iteration 68 (plan phase 2).
+//!
+//! Moved verbatim; `pub(super)` and the `use lifecycle_helpers::*;` in `mod.rs` keep every call site
+//! unchanged.
+
+use super::*;
+
+pub(super) fn start_watcher_service(
+    root: inkvault_core::VaultRoot,
+    mut tree: inkvault_core::vault::VaultTreeSnapshot,
+    reconcile_immediately: bool,
+    tx: Sender<AppEvent>,
+) {
+    thread::Builder::new()
+        .name("inkvault-reconcile".into())
+        .spawn(move || {
+            let watcher = match VaultWatcher::start(&root.native) {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    let _ = tx.send_blocking(AppEvent::WatcherFailed {
+                        message: error.to_string(),
+                    });
+                    return;
+                }
+            };
+            if watcher.using_polling {
+                let _ = tx.try_send(AppEvent::WatcherUsingPolling);
+            }
+            if reconcile_immediately {
+                match full_reconcile(&root, &tree) {
+                    Ok((next, deltas)) => {
+                        tree = next.clone();
+                        let _ = tx.send_blocking(AppEvent::VaultReconciled { tree: next, deltas });
+                    }
+                    Err(error) => {
+                        let _ = tx.try_send(AppEvent::OperationFailed {
+                            message: format!("Warm vault reconcile failed: {error}"),
+                        });
+                    }
+                }
+            }
+            while let Ok(hint) = watcher.hints.recv_blocking() {
+                let revalidate_loaded = hint.rescan || watcher.take_full_reconcile_required();
+                let hinted_paths = hint
+                    .paths
+                    .iter()
+                    .filter_map(|path| root.relative_utf8(path).ok())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                match full_reconcile(&root, &tree) {
+                    Ok((next, deltas)) => {
+                        tree = next.clone();
+                        let _ = tx.send_blocking(AppEvent::VaultWatcherReconciled {
+                            tree: next,
+                            deltas,
+                            hinted_paths,
+                            revalidate_loaded,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.try_send(AppEvent::OperationFailed {
+                            message: format!("Vault reconcile failed: {error}"),
+                        });
+                    }
+                }
+            }
+        })
+        .expect("failed to start reconcile thread");
+}
+
+pub(super) fn start_initial_index(
+    root: inkvault_core::VaultRoot,
+    tree: inkvault_core::vault::VaultTreeSnapshot,
+    external_display_names: Option<HashMap<VaultRelativePath, String>>,
+    index_writer: IndexWriter,
+    tx: Sender<AppEvent>,
+    diagnostics: bool,
+) {
+    thread::Builder::new().name("inkvault-initial-index".into()).spawn(move || {
+        let notes = tree
+            .nodes
+            .iter()
+            .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
+            .filter(|node| {
+                external_display_names
+                    .as_ref()
+                    .is_none_or(|names| names.contains_key(&node.relative_path))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let total = notes.len();
+        let mut indexed = 0usize;
+        let mut failed = 0usize;
+        if diagnostics {
+            tracing::debug!(
+                target: "inkvault::search",
+                total,
+                root = %root.native.display(),
+                "initial search indexing started"
+            );
+            eprintln!(
+                "[search-telemetry] initial-index start root={} total_files={}",
+                root.native.display(),
+                total
+            );
+        }
+        for (position, node) in notes.into_iter().enumerate() {
+            let path = root.resolve(&node.relative_path);
+            let loaded = match load_note_file(&path) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(path = %path.display(), %error, "initial search indexing skipped unreadable note");
+                    let processed = position + 1;
+                    if processed % 32 == 0 || processed == total {
+                        let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
+                    }
+                    continue;
+                }
+            };
+            let file_name = match external_display_names.as_ref() {
+                Some(names) => {
+                    let Some(name) = names.get(&node.relative_path) else {
+                        continue;
+                    };
+                    name.clone()
+                }
+                None => node.name.clone(),
+            };
+            let title = title_from_source(&loaded.decoded.text, &file_name);
+            let mtime_ns = loaded.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+            let document = IndexDocument {
+                relative_path: node.relative_path.0.to_string(),
+                file_name,
+                title: Some(title),
+                body: loaded.decoded.text,
+                mtime_ns,
+                size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
+                content_hash: Some(loaded.fingerprint.blake3.to_vec()),
+            };
+            match index_writer.upsert_latest(document) {
+                Ok(()) => indexed += 1,
+                Err(error) => {
+                    failed += 1;
+                    tracing::warn!(
+                        target: "inkvault::search",
+                        path = %node.relative_path.0,
+                        %error,
+                        "could not queue initial search index upsert"
+                    );
+                }
+            }
+            let processed = position + 1;
+            if processed % 32 == 0 || processed == total {
+                let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
+            }
+        }
+        // IndexFinished must mean "visible to a reader", not merely "commands queued". Without
+        // this barrier the tail of a large startup index can be absent from a query issued after
+        // the UI announces completion, and no later query invalidation is guaranteed.
+        match index_writer.flush() {
+            Ok(()) => {
+                if diagnostics {
+                    tracing::debug!(
+                        target: "inkvault::search",
+                        indexed,
+                        total,
+                        failed,
+                        "initial search indexing committed"
+                    );
+                    eprintln!(
+                        "[search-telemetry] initial-index committed indexed={} total={} failed={}",
+                        indexed, total, failed
+                    );
+                }
+                let _ = tx.send_blocking(AppEvent::IndexChanged);
+            }
+            Err(error) => {
+                tracing::error!(
+                    target: "inkvault::search",
+                    %error,
+                    "initial search index flush failed"
+                );
+                let _ = tx.try_send(AppEvent::OperationFailed {
+                    message: format!("Search index flush failed: {error}"),
+                });
+            }
+        }
+        let _ = tx.send_blocking(AppEvent::IndexFinished { indexed, total, failed });
+    }).expect("failed to start initial index thread");
+}
+
+pub(super) fn index_document(
+    document: &Document,
+    fingerprint: ContentFingerprint,
+    file_name_override: Option<&str>,
+) -> IndexDocument {
+    let body = document.editor.source();
+    let file_name = file_name_override
+        .unwrap_or_else(|| document.relative_path.file_name())
+        .to_owned();
+    let title = title_from_source(&body, &file_name);
+    IndexDocument {
+        relative_path: document.relative_path.0.to_string(),
+        file_name,
+        title: Some(title),
+        body,
+        mtime_ns: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .min(i64::MAX as u128) as i64,
+        size_bytes: fingerprint.len.min(i64::MAX as u64) as i64,
+        content_hash: Some(fingerprint.blake3.to_vec()),
+    }
+}
+
+/// Pure form of the editor-fullscreen panel memory, so the transition table is testable without a
+/// live window. Returns `(panel_open, remembered_visibility)`.
+///
+/// Entering focus mode always hides the palette and remembers whether it was visible; leaving
+/// restores it only when it was. Because `remembered` is returned unchanged while focus mode is
+/// active, a repeated entry cannot overwrite the memory with the already-minimised state.
+pub(super) fn focus_mode_panel_transition(
+    panel_open: bool,
+    remembered: bool,
+    focus_active: bool,
+) -> (bool, bool) {
+    if focus_active {
+        (false, remembered || panel_open)
+    } else if remembered {
+        (true, false)
+    } else {
+        (panel_open, false)
+    }
+}

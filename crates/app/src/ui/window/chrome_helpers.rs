@@ -1,0 +1,255 @@
+//! Pure helpers moved out of `window.rs` in iteration 68 (plan phase 2).
+//!
+//! Moved verbatim; `pub(super)` and the `use chrome_helpers::*;` in `mod.rs` keep every call site
+//! unchanged.
+
+use super::*;
+
+/// Split the plugin mode entries into the ones the rail shows inline and the ones behind the
+/// overflow control.
+///
+/// Returns `(inline, overflow)`. `overflow` is empty when the whole set fits, which is what the rail
+/// reads to decide whether to emit the overflow control at all — an overflow arrow over an empty
+/// popup is a control that does nothing.
+#[must_use]
+pub(super) fn split_activity_rail_plugins(
+    commands: Vec<ActivityRailPluginEntry>,
+) -> (Vec<ActivityRailPluginEntry>, Vec<ActivityRailPluginEntry>) {
+    let mut commands = commands;
+    commands.truncate(MAX_ACTIVITY_RAIL_PLUGIN_MODES);
+    if commands.len() <= ACTIVITY_RAIL_INLINE_PLUGIN_MODES {
+        return (commands, Vec::new());
+    }
+    let overflow = commands.split_off(ACTIVITY_RAIL_INLINE_PLUGIN_MODES);
+    (commands, overflow)
+}
+
+/// The vertical rule that separates one run of rail controls from the next.
+///
+/// Two callers, one shape: the rule the rail draws before its plugin modes, and the rule the bottom bar
+/// draws between the sidebar toggle and the rail itself. Both say the same thing ("the icons either side
+/// of this line are different kinds of control"), so a hand-written second copy would drift from the
+/// first the moment either is tuned.
+#[must_use]
+pub(super) fn rail_section_divider() -> gpui::Div {
+    div()
+        .w(px(RAIL_SECTION_DIVIDER_WIDTH))
+        .h(px(RAIL_SECTION_DIVIDER_HEIGHT))
+        .flex_none()
+        .mx_1()
+        .bg(BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA))
+}
+
+/// The busy glyph to draw right now.
+///
+/// The glyph is a pure function of the wall clock, so any redraw for any reason produces the same
+/// answer everywhere. All a busy surface has to do is keep frames coming: the Read Aloud launch
+/// panel asks for an animation frame while synthesis is pending, and the sidebar search field is
+/// kept turning by the event pump while a content query is outstanding.
+#[must_use]
+pub(super) fn loading_spinner_glyph() -> &'static str {
+    const GLYPHS: [&str; 4] = ["◐", "◓", "◑", "◒"];
+    let step = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            (elapsed.as_millis() / SPINNER_GLYPH_STEP.as_millis()) as usize
+        });
+    GLYPHS[step % GLYPHS.len()]
+}
+
+pub(super) fn activity_rail_plugin_key(plugin_id: &str, command_id: &str) -> String {
+    format!("{plugin_id}::{command_id}")
+}
+
+pub(super) fn ordered_visible_activity_rail_keys(
+    visible: Vec<String>,
+    preferred: &[String],
+) -> Vec<String> {
+    let mut ordered = Vec::with_capacity(visible.len());
+    for key in preferred {
+        if visible.contains(key) && !ordered.contains(key) {
+            ordered.push(key.clone());
+        }
+    }
+    for key in visible {
+        if !ordered.contains(&key) {
+            ordered.push(key);
+        }
+    }
+    ordered
+}
+
+pub(super) fn reordered_activity_rail_preference(
+    visible: Vec<String>,
+    preferred: &[String],
+    source: &str,
+    target: &str,
+) -> Vec<String> {
+    let visible_order = ordered_visible_activity_rail_keys(visible.clone(), preferred);
+    let Some(source_index) = visible_order.iter().position(|key| key == source) else {
+        return preferred.to_vec();
+    };
+    let Some(target_index) = visible_order.iter().position(|key| key == target) else {
+        return preferred.to_vec();
+    };
+    if source_index == target_index {
+        return preferred.to_vec();
+    }
+    let moving_down = source_index < target_index;
+
+    // Reorder inside the complete persisted sequence, not a visible-only copy. Disabled plugin
+    // contributions therefore retain their relative slot and reappear where the user left them
+    // instead of being silently pushed to the end when another visible item is moved.
+    let mut complete = Vec::with_capacity(preferred.len().saturating_add(visible.len()));
+    for key in preferred {
+        if !complete.contains(key) {
+            complete.push(key.clone());
+        }
+    }
+    for key in visible {
+        if !complete.contains(&key) {
+            complete.push(key);
+        }
+    }
+
+    let Some(source_full_index) = complete.iter().position(|key| key == source) else {
+        return preferred.to_vec();
+    };
+    let value = complete.remove(source_full_index);
+    let Some(target_full_index) = complete.iter().position(|key| key == target) else {
+        return preferred.to_vec();
+    };
+    let insert_index = if moving_down {
+        target_full_index.saturating_add(1)
+    } else {
+        target_full_index
+    };
+    complete.insert(insert_index.min(complete.len()), value);
+    complete
+}
+
+pub(super) fn minimap_wheel_scroll_distance(delta_y: f32) -> f32 {
+    -delta_y * MINIMAP_WHEEL_SCROLL_MULTIPLIER
+}
+
+pub(super) fn tree_label_color(color: TreeLabelColor) -> Rgba {
+    match color {
+        TreeLabelColor::Red => gpui::rgba(0xff5f57ff),
+        TreeLabelColor::Orange => gpui::rgba(0xff9f0aff),
+        TreeLabelColor::Yellow => gpui::rgba(0xffd60aff),
+        TreeLabelColor::Green => gpui::rgba(0x30d158ff),
+        TreeLabelColor::Blue => gpui::rgba(0x0a84ffff),
+        TreeLabelColor::Purple => gpui::rgba(0xbf5af2ff),
+        TreeLabelColor::Gray => gpui::rgba(0x8e8e93ff),
+    }
+}
+
+/// The ground of one tab: the theme's own active or inactive surface, tinted by the tab's colour
+/// label when it has one.
+///
+/// One blend over a surface the tab would have painted anyway, so a labelled strip costs one
+/// `Rgba::blend` per tab per frame over a handful of tabs. Nothing is cached, nothing is measured
+/// and nothing on the row-shaping path is touched — the performance the report flagged as critical
+/// is the editor's, and it does not see this.
+///
+/// A tab with no label returns the theme's surface **unchanged**, so an unlabelled strip is
+/// byte-identical to what it was before labels existed.
+pub(super) fn tab_ground(active: bool, color: Option<TreeLabelColor>) -> Rgba {
+    let base = if active {
+        BG_TAB_ACTIVE.rgba()
+    } else {
+        BG_TAB_INACTIVE.rgba()
+    };
+    let Some(color) = color else {
+        return base;
+    };
+    let mut tint = tree_label_color(color);
+    tint.a = if active {
+        TAB_LABEL_TINT_ALPHA_ACTIVE
+    } else {
+        TAB_LABEL_TINT_ALPHA
+    };
+    base.blend(tint)
+}
+
+/// The name a notice gives one label colour, so the confirmation says which swatch landed.
+pub(super) fn tab_label_color_name(color: TreeLabelColor) -> &'static str {
+    match color {
+        TreeLabelColor::Red => "red",
+        TreeLabelColor::Orange => "orange",
+        TreeLabelColor::Yellow => "yellow",
+        TreeLabelColor::Green => "green",
+        TreeLabelColor::Blue => "blue",
+        TreeLabelColor::Purple => "purple",
+        TreeLabelColor::Gray => "gray",
+    }
+}
+
+/// Where a single-line field's selection highlight falls when its text is split at the caret.
+///
+/// A **forward** selection ends on the caret, so the whole span lies in the text before it; a
+/// **reversed** one begins on the caret, so it lies in the text after it. The two halves are
+/// therefore never both marked, and each returned range is relative to its own half's bytes.
+///
+/// The two equalities the split relies on are asserted rather than assumed: a caller that hands over a
+/// selection which does not touch the caret would otherwise get a highlight in the wrong half with no
+/// symptom, which is the kind of silent wrong that survives a screenshot.
+pub(super) fn selection_highlight_halves(
+    caret_byte: usize,
+    selection_start_byte: usize,
+    selection_end_byte: usize,
+    reversed: bool,
+) -> (Option<Range<usize>>, Option<Range<usize>>) {
+    if selection_start_byte >= selection_end_byte {
+        return (None, None);
+    }
+    if reversed {
+        debug_assert_eq!(
+            selection_start_byte, caret_byte,
+            "a reversed selection begins on the caret"
+        );
+        (
+            None,
+            Some(0..selection_end_byte.saturating_sub(selection_start_byte)),
+        )
+    } else {
+        debug_assert_eq!(
+            selection_end_byte, caret_byte,
+            "a forward selection ends on the caret"
+        );
+        (Some(selection_start_byte..selection_end_byte), None)
+    }
+}
+
+pub(super) fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(i64::MAX as u128) as i64
+        })
+}
+
+pub(super) fn next_git_auto_commit_interval(minutes: u32) -> u32 {
+    match minutes {
+        0 => 15,
+        1..=15 => 30,
+        16..=30 => 60,
+        31..=60 => 120,
+        61..=120 => 360,
+        _ => 0,
+    }
+}
+
+pub(super) fn git_history_date_label(value: &str) -> String {
+    let date = value.get(0..10).unwrap_or(value);
+    let time = value.get(11..16).unwrap_or("");
+    if time.is_empty() {
+        date.to_owned()
+    } else {
+        format!("{date} {time}")
+    }
+}
+
+pub(super) fn git_history_day_label(value: &str) -> String {
+    value.get(0..10).unwrap_or(value).to_owned()
+}

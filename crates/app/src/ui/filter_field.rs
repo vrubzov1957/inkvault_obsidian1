@@ -12,7 +12,7 @@
 
 use std::ops::Range;
 
-use crate::ui::window::{utf8_offset_for_utf16_in_str, word_range_utf16};
+use crate::ui::window::text_utf16::{utf8_offset_for_utf16_in_str, word_range_utf16};
 
 /// Which filter field a pointer event, a key or a command is addressed to.
 ///
