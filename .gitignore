@@ -1,7 +1,3 @@
-/target/
-/dist/
-/fixtures/benchmark-vault/*
-!/fixtures/benchmark-vault/.gitkeep
 .DS_Store
 *.log
 __pycache__/
@@ -9,6 +5,15 @@ __pycache__/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+/target/
+tools/rust-file-map/target/
+
+/dist/
+
+/fixtures/benchmark-vault/*
+!/fixtures/benchmark-vault/.gitkeep
+
 THIRD_PARTY_NOTICES.html
 
 .current_iteration_assets/

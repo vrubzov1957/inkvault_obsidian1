@@ -1,0 +1,19 @@
+[package]
+name = "rust-file-map"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Build a navigable item map, statistics and refactoring hints for large Rust source files."
+
+[[bin]]
+name = "rust-file-map"
+path = "src/main.rs"
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits", "visit"] }
+
+# Standalone: this is a developer tool, not a workspace member, so it never
+# affects the main build's dependency graph or its `Cargo.lock`.
+[workspace]
