@@ -1,0 +1,1738 @@
+use super::*;
+
+/// The find counter reads as a sentence, and it never names a hit the match set does not have.
+#[test]
+fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index() {
+    assert_eq!(find_count_label(0, 72), "1 of 72 matches");
+    assert_eq!(find_count_label(71, 72), "72 of 72 matches");
+    // One hit is still "1 of 1 match": the noun follows the total, not the position.
+    assert_eq!(find_count_label(0, 1), "1 of 1 match");
+    // Nothing found is a statement, not a zeroed fraction.
+    assert_eq!(find_count_label(0, 0), "No matches");
+    // An index left over from a larger match set clamps instead of naming a hit that is gone.
+    assert_eq!(find_count_label(9, 3), "3 of 3 matches");
+    // And the slash form is the defect this asserts against.
+    assert!(!find_count_label(3, 20).contains('/'));
+}
+
+/// A page turn is one viewport less the overlap, and the overlap is the same distance on every
+/// page — which is what keeps the last lines of the previous screen in view.
+#[test]
+fn a_page_step_is_one_viewport_less_the_overlap() {
+    let viewport_height = 800.0;
+    let overlap = PAGE_SCROLL_OVERLAP_LINES * 29.0;
+    let viewport_bottom = 120.0 + viewport_height;
+    let target = editor_page_target_y(viewport_bottom, viewport_height, overlap).unwrap();
+    // Exactly `overlap` pixels of the previous screen stay on screen, whatever the viewport is.
+    assert!((viewport_bottom - target - overlap).abs() < 0.001);
+    // The step is a distance, so it is the same on every page: the arithmetic does not consult
+    // the content at all.
+    let step = viewport_height - overlap;
+    let mut previous = target;
+    for page in 1..6 {
+        let bottom = viewport_bottom + step * page as f32;
+        let target = editor_page_target_y(bottom, viewport_height, overlap).unwrap();
+        assert!((bottom - target - overlap).abs() < 0.001);
+        assert!((target - previous - step).abs() < 0.001);
+        previous = target;
+    }
+    // A viewport the overlap would swallow has no step at all, rather than a negative one.
+    assert_eq!(editor_page_target_y(100.0, 10.0, 29.0), None);
+    assert_eq!(editor_page_target_y(100.0, 29.0, 29.0), None);
+}
+
+/// A stand-in for the virtual list: fixed-height blocks, and the item boxes the list would paint
+/// at a given scroll position.
+///
+/// The geometry mirrors `List::prepaint_items`: the item at the scroll top is painted with its top
+/// at `viewport_top - offset_in_item`, every following item sits immediately below it, and the
+/// paint runs on until the viewport plus its overdraw is covered. A block's own vertical padding
+/// is inside its item box, so the boxes here are the whole items.
+struct PageSim {
+    heights: Vec<f32>,
+    viewport_top: f32,
+    viewport_height: f32,
+    overlap: f32,
+}
+
+impl PageSim {
+    fn top_of(&self, index: usize) -> f32 {
+        self.heights[..index.min(self.heights.len())].iter().sum()
+    }
+
+    /// The absolute content offset a `ListOffset` names — the only quantity that can be compared
+    /// across turns, because an item index alone says nothing about how far the viewport moved.
+    fn content(&self, offset: ListOffset) -> f32 {
+        self.top_of(offset.item_ix) + f32::from(offset.offset_in_item)
+    }
+
+    /// The inverse of [`Self::content`]: the `ListOffset` that puts content offset `content` at
+    /// the scroll top. Used to name a position the list has scrolled away from, which is what a
+    /// frame captured before the last scroll is.
+    fn offset_at(&self, content: f32) -> ListOffset {
+        let content = content.max(0.0);
+        let mut top = 0.0;
+        for (index, height) in self.heights.iter().enumerate() {
+            if top + height > content {
+                return ListOffset {
+                    item_ix: index,
+                    offset_in_item: px(content - top),
+                };
+            }
+            top += height;
+        }
+        ListOffset {
+            item_ix: self.heights.len().saturating_sub(1),
+            offset_in_item: px(0.0),
+        }
+    }
+
+    fn rows(&self, snapshot: ListOffset) -> Vec<EditorPointerRowLayout> {
+        let mut rows = Vec::new();
+        let mut y = self.viewport_top - f32::from(snapshot.offset_in_item);
+        let mut index = snapshot.item_ix;
+        let paint_until = self.viewport_top + self.viewport_height + EDITOR_LIST_OVERDRAW_PX;
+        while index < self.heights.len() && y < paint_until {
+            rows.push(pointer_row(row_bounds(y, self.heights[index]), index));
+            y += self.heights[index];
+            index += 1;
+        }
+        rows
+    }
+
+    /// One page down, through the real functions, with `snapshot` the frame they are given.
+    fn page_down(&self, current: ListOffset, snapshot: ListOffset) -> Option<ListOffset> {
+        let viewport_bottom = self.viewport_top + self.viewport_height;
+        let target_y = editor_page_target_y(viewport_bottom, self.viewport_height, self.overlap)?;
+        editor_page_offset_for_y(
+            &self.rows(snapshot),
+            self.heights.len(),
+            self.viewport_top,
+            viewport_bottom,
+            target_y,
+            current,
+        )
+    }
+}
+
+fn page_sim() -> PageSim {
+    // Seven different block heights, so a page essentially never lands on a block boundary — the
+    // case where a boundary-snapping implementation would look correct.
+    PageSim {
+        heights: (0..400).map(|i| 18.0 + (i % 7) as f32 * 6.0).collect(),
+        viewport_top: 100.0,
+        viewport_height: 800.0,
+        overlap: 58.0,
+    }
+}
+
+/// How far behind the reader the frame a turn measures against can be, in pixels.
+///
+/// The rows cover the viewport plus the list's overdraw, so a frame captured up to that far above
+/// the reader still holds the row for the block they are scrolled to, and the turn still names the
+/// right place. The two non-zero entries are the ones the app actually produces: an animated page
+/// turn covers about 30 % of a page in its first frame (the ease-out curve spends most of the
+/// distance early), and a frame a whole turn old is what a skipped render would leave behind.
+fn page_frame_lags(sim: &PageSim) -> [f32; 3] {
+    let step = sim.viewport_height - sim.overlap;
+    [0.0, 0.3 * step, step]
+}
+
+/// Five page downs move the viewport by exactly five steps, and five page ups return to the
+/// origin — however old the frame each turn was measured against.
+///
+/// This is the assertion the reported drift fails, and it has to hold on two counts at once: each
+/// turn moves the reader by the *same* distance, and the recorded chain is evenly spaced, so
+/// walking the history back is the exact inverse of walking it forward.
+///
+/// The whole walk is repeated once per frame lag because a frame older than the reader's position
+/// is the normal case, not an edge case. A step that is only correct while the frame happens to be
+/// current is a step that drifts in the app — which is exactly the report.
+#[test]
+fn five_pages_down_and_five_pages_back_return_to_the_origin() {
+    let sim = page_sim();
+    let step = sim.viewport_height - sim.overlap;
+    for missed in page_frame_lags(&sim) {
+        let origin = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+        let mut current = origin;
+        // The page history: one entry per position the reader has been shown, oldest first.
+        let mut history = vec![origin];
+        for turn in 1..=5 {
+            // The frame names where the content sat `missed` pixels above the reader.
+            let frame = sim.offset_at(sim.content(current) - missed);
+            let next = sim
+                .page_down(current, frame)
+                .unwrap_or_else(|| panic!("missed {missed} turn {turn} found no move"));
+            let moved = sim.content(next) - sim.content(current);
+            assert!(
+                (moved - step).abs() < 0.001,
+                "missed {missed} turn {turn} moved {moved}, expected {step}"
+            );
+            history.push(next);
+            current = next;
+        }
+        for pair in history.windows(2) {
+            let spacing = sim.content(pair[1]) - sim.content(pair[0]);
+            assert!(
+                (spacing - step).abs() < 0.001,
+                "missed {missed}: remembered positions {spacing} apart, expected {step}"
+            );
+        }
+        // Five page ups are five pops, and the last one is where the walk started.
+        while history.len() > 1 {
+            history.pop();
+        }
+        let landed = history[0];
+        assert_eq!(landed.item_ix, origin.item_ix, "missed {missed}");
+        assert!(
+            (sim.content(landed) - sim.content(origin)).abs() < 0.001,
+            "missed {missed}: five pages down and back did not return to the origin"
+        );
+    }
+}
+
+/// The overlap is a real distance on every page: the previous screen's bottom always ends up
+/// exactly `overlap` pixels below the new screen's top, so the reader keeps the same two lines
+/// every time instead of "one line, then none". Checked at every frame lag for the same reason as
+/// the walk above — the overlap is a promise about the screen, not about the frame that measured
+/// it.
+#[test]
+fn every_page_keeps_the_same_overlap() {
+    let sim = page_sim();
+    for missed in page_frame_lags(&sim) {
+        let mut current = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+        for turn in 1..=5 {
+            let frame = sim.offset_at(sim.content(current) - missed);
+            let next = sim
+                .page_down(current, frame)
+                .unwrap_or_else(|| panic!("missed {missed} turn {turn} found no move"));
+            let previous_bottom = sim.content(current) + sim.viewport_height;
+            let kept = previous_bottom - sim.content(next);
+            assert!(
+                (kept - sim.overlap).abs() < 0.001,
+                "missed {missed} turn {turn} kept {kept}, expected {}",
+                sim.overlap
+            );
+            current = next;
+        }
+    }
+}
+
+/// A page step names the same content position however old the frame it was measured against.
+///
+/// This is the contract the content-space arithmetic exists for, and it earns a test of its own
+/// because it is the only thing standing between a page step and a compounding error. Comparing
+/// the target y against the rows' window positions directly makes the anchor cancel out of the
+/// arithmetic, leaving `content(frame) + step` — a page measured from wherever the frame was
+/// captured rather than from where the reader is. A frame one animated frame behind then asks for
+/// a position short of a page, and a frame a whole turn behind asks for the position the reader is
+/// already at, which is no move at all; that turn falls through to the block-boundary line metric
+/// instead, and the switch is what reads as the view drifting further with every press.
+#[test]
+fn a_page_step_is_the_same_distance_however_old_the_frame_is() {
+    let sim = page_sim();
+    let step = sim.viewport_height - sim.overlap;
+    let mut current = ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.0),
+    };
+    for _ in 0..4 {
+        current = sim.page_down(current, current).expect("a page down");
+    }
+    let expected = sim.content(current) + step;
+    for missed in page_frame_lags(&sim) {
+        let frame = sim.offset_at(sim.content(current) - missed);
+        let target = sim
+            .page_down(current, frame)
+            .unwrap_or_else(|| panic!("a frame {missed} px behind found no move"));
+        assert!(
+            (sim.content(target) - expected).abs() < 0.001,
+            "a frame {missed} px behind named {}, expected {expected}",
+            sim.content(target)
+        );
+    }
+    // Once the frame is old enough that it no longer holds the row for the block the reader is
+    // scrolled to, there is nothing left to measure from. The turn is refused rather than
+    // answered from a frame that never showed the reader's position — a page short by an unknown
+    // amount is the drift this whole function exists to avoid.
+    let beyond = sim
+        .offset_at(sim.content(current) - (sim.viewport_height + EDITOR_LIST_OVERDRAW_PX + step));
+    assert!(
+        sim.page_down(current, beyond).is_none(),
+        "a frame that no longer covers the reader's block still named a target"
+    );
+}
+
+/// The page target is named as the painted block that *contains* the target y plus the pixel
+/// offset into that block — the only address the list accepts, and the one that lets a page land
+/// in the middle of a block instead of on a boundary.
+#[test]
+fn a_page_target_lands_inside_the_block_that_contains_it() {
+    let rows = [
+        pointer_row(row_bounds(0.0, 58.0), 0),
+        pointer_row(row_bounds(58.0, 29.0), 1),
+        pointer_row(row_bounds(87.0, 116.0), 2),
+    ];
+    let start = ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.0),
+    };
+    // 187 is 100 px into the third block, which starts at 87. The offset is measured from the
+    // block's own top, not from the viewport's, because that is what `offset_in_item` means.
+    let target = editor_page_offset_for_y(&rows, 3, 0.0, 800.0, 187.0, start).unwrap();
+    assert_eq!(target.item_ix, 2);
+    assert!((f32::from(target.offset_in_item) - 100.0).abs() < 0.001);
+    // A target inside the first row belongs to the first row, at its own offset.
+    let target = editor_page_offset_for_y(&rows, 3, 0.0, 800.0, 10.0, start).unwrap();
+    assert_eq!(target.item_ix, 0);
+    assert!((f32::from(target.offset_in_item) - 10.0).abs() < 0.001);
+    // A target below the viewport means the frame is not the screen the reader is on, and the
+    // turn must be refused rather than guessed.
+    assert!(editor_page_offset_for_y(&rows, 3, 0.0, 800.0, 900.0, start).is_none());
+    assert!(editor_page_offset_for_y(&rows, 3, 0.0, 800.0, -4.0, start).is_none());
+    // A row naming a block the list no longer has is not an address; the last row that is still
+    // a real block wins, so a stale frame degrades to a shorter page rather than a panic.
+    let target = editor_page_offset_for_y(&rows, 2, 0.0, 800.0, 187.0, start).unwrap();
+    assert_eq!(target.item_ix, 1);
+    assert!((f32::from(target.offset_in_item) - 129.0).abs() < 0.001);
+    assert!(editor_page_offset_for_y(&[], 3, 0.0, 800.0, 187.0, start).is_none());
+    // With no row for the block the reader is scrolled to, the frame cannot say where they are —
+    // the page is measured *from* the reader, so there is nothing to measure from. Refusing is
+    // the honest answer; the alternative is naming a place the frame never showed.
+    let elsewhere = ListOffset {
+        item_ix: 9,
+        offset_in_item: px(0.0),
+    };
+    assert!(editor_page_offset_for_y(&rows, 3, 0.0, 800.0, 187.0, elsewhere).is_none());
+}
+
+/// Two offsets name the same position only within the sub-pixel slack a layout round trip can
+/// introduce, and never across blocks.
+#[test]
+fn two_page_offsets_are_the_same_only_within_a_sub_pixel() {
+    let at = |item_ix, offset: f32| ListOffset {
+        item_ix,
+        offset_in_item: px(offset),
+    };
+    assert!(editor_list_offsets_match(at(3, 100.0), at(3, 100.4)));
+    assert!(!editor_list_offsets_match(at(3, 100.0), at(3, 100.5)));
+    // The same pixel offset in a different block is a different position.
+    assert!(!editor_list_offsets_match(at(3, 100.0), at(4, 100.0)));
+}
+
+/// The content positions one animated turn passes through, ending on the landing.
+///
+/// Mirrors the tween's frame loop: every frame but the last is a point on the path, and the last
+/// is the landing itself — which, for a turn that has a path, is the point the curve was already
+/// heading for rather than a correction of it.
+fn animated_page_turn(
+    sim: &PageSim,
+    path: EditorPagePath,
+    landing: ListOffset,
+    frames: u8,
+) -> Vec<f32> {
+    (1..=frames)
+        .map(|step| {
+            let offset = if step == frames {
+                landing
+            } else {
+                path.at(editor_scroll_eased(step, frames))
+            };
+            sim.content(offset)
+        })
+        .collect()
+}
+
+/// The distance each frame of a turn moved, the first measured from the reader's own position.
+fn page_frame_steps(start: f32, positions: &[f32]) -> Vec<f32> {
+    let mut previous = start;
+    let mut steps = Vec::with_capacity(positions.len());
+    for &position in positions {
+        steps.push((position - previous).abs());
+        previous = position;
+    }
+    steps
+}
+
+/// Assert the three things a page turn has to be, from one place so both directions are held to
+/// the same standard: it begins where the reader is, it ends exactly on the landing, and it
+/// decelerates the whole way there.
+///
+/// The deceleration is the assertion the report fails, and it is worth saying why it is the right
+/// shape of assertion. A cubic ease-out is concave, so its frame-to-frame distances are
+/// *non-increasing* — that is what "decelerates" means numerically, and it is the only property
+/// that catches a turn whose last frame is a correction: a correction arrives after frames that
+/// had slowed to nearly nothing, so the distances go down and then suddenly up again.
+fn assert_page_turn_is_one_motion(
+    sim: &PageSim,
+    path: EditorPagePath,
+    landing: ListOffset,
+    start: ListOffset,
+    positions: &[f32],
+    direction: &str,
+) {
+    let start_content = sim.content(start);
+    let landing_content = sim.content(landing);
+    let last = positions.last().copied().unwrap_or(f32::NAN);
+    assert!(
+        (last - landing_content).abs() < 0.001,
+        "{direction}: the turn ended at {last}, the landing is {landing_content}"
+    );
+    // Frame zero is the reader's own position. A turn whose first frame is anywhere else jumps
+    // before it starts moving, which is the other half of the same defect.
+    let begins = sim.content(path.at(0.0));
+    assert!(
+        (begins - start_content).abs() < 0.001,
+        "{direction}: the turn began at {begins}, the reader is at {start_content}"
+    );
+    // No frame leaves the span between the reader and the landing, in either direction.
+    let span = landing_content - start_content;
+    let sign = span.signum();
+    for (index, &position) in positions.iter().enumerate() {
+        let travelled = (position - start_content) * sign;
+        assert!(
+            travelled >= -0.001 && travelled <= span.abs() + 0.001,
+            "{direction}: frame {} at {position} is outside the turn",
+            index + 1
+        );
+    }
+    let steps = page_frame_steps(start_content, positions);
+    for (index, pair) in steps.windows(2).enumerate() {
+        assert!(
+            pair[1] <= pair[0] + 0.001,
+            "{direction}: frame {} moved {} after {}, so the turn is not decelerating",
+            index + 2,
+            pair[1],
+            pair[0]
+        );
+    }
+}
+
+/// A page turn animates as one motion: it starts on the reader, ends on the landing, and slows
+/// down into it — in both directions, at every frame lag.
+///
+/// This is the test for "the animation runs and *then* it slips back a couple of lines". The old
+/// mechanism interpolated the travel through source lines, which puts every frame but the last on
+/// a block boundary, and then applied the real pixel landing: a jump of up to a whole block,
+/// arriving after frames that had already slowed to under a pixel. The reader sees the page settle
+/// and then move again, which is worse than no animation — the arrival is the one frame that has
+/// to be right, and it arrives late.
+///
+/// Both directions are checked because both were wrong for the same reason and are fixed by the
+/// same thing: a turn's travel is a pixel span, and a source line cannot express one. A page up
+/// has the extra problem that its destination is above the viewport, so no frame has painted it —
+/// which is why its path is built from the remembered position rather than measured.
+#[test]
+fn a_page_turn_animates_as_one_decelerating_motion_in_both_directions() {
+    let sim = page_sim();
+    let step = sim.viewport_height - sim.overlap;
+    let frames = EDITOR_SCROLL_TWEEN_FRAMES;
+    for missed in page_frame_lags(&sim) {
+        let mut current = ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+        // A few turns in, so the reader is deep enough that a block boundary is visibly not
+        // where they are.
+        for _ in 0..3 {
+            current = sim.page_down(current, current).expect("a page down");
+        }
+
+        // Down: the reader travels one page below themselves.
+        let frame = sim.offset_at(sim.content(current) - missed);
+        let landing = sim.page_down(current, frame).expect("a page down");
+        let path = editor_page_down_path(current, step);
+        let positions = animated_page_turn(&sim, path, landing, frames);
+        assert_page_turn_is_one_motion(&sim, path, landing, current, &positions, "down");
+
+        // Up: the reader travels back onto the position one page above them. Its path is built
+        // from the destination, so the animation can begin on the reader even though no frame
+        // holds the destination.
+        let above = sim.offset_at(sim.content(current) - step);
+        let path = editor_page_up_path(above, step);
+        let positions = animated_page_turn(&sim, path, above, frames);
+        assert_page_turn_is_one_motion(&sim, path, above, current, &positions, "up");
+    }
+}
+
+/// The mechanism this replaced, kept as a test that fails if the fix is undone.
+///
+/// Interpolating the travel through source lines put every frame but the last on a block
+/// boundary; the last frame then had to move from that boundary to the real landing. The
+/// distances therefore decelerate to nearly nothing and then spike, which is exactly the "it
+/// animates and then slips back" the report describes — and it is asserted *here* as well as
+/// denied in the test above, so the two together pin the behaviour from both sides instead of one
+/// of them quietly passing while the other is deleted.
+#[test]
+fn the_old_line_interpolation_slips_after_the_animation_ends() {
+    let sim = page_sim();
+    let frames = EDITOR_SCROLL_TWEEN_FRAMES;
+    let mut current = ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.0),
+    };
+    for _ in 0..3 {
+        current = sim.page_down(current, current).expect("a page down");
+    }
+    let landing = sim.page_down(current, current).expect("a page down");
+    // Every interpolated frame scrolls a *block* to the top, so each one sits exactly
+    // `offset_in_item` above where the turn asked to go.
+    let positions: Vec<f32> = (1..=frames)
+        .map(|step| {
+            if step == frames {
+                sim.content(landing)
+            } else {
+                let eased = editor_scroll_eased(step, frames);
+                let item = current.item_ix
+                    + ((landing.item_ix - current.item_ix) as f32 * eased).round() as usize;
+                sim.top_of(item.min(sim.heights.len() - 1))
+            }
+        })
+        .collect();
+    let steps = page_frame_steps(sim.content(current), &positions);
+    let last = *steps.last().expect("frames");
+    let before = steps[steps.len() - 2];
+    assert!(
+        last > before + 1.0,
+        "the old mechanism was expected to slip on its last frame: it moved {last} after {before}"
+    );
+}
+
+/// A page down and the page up that undoes it are inverses, animation included.
+///
+/// The landing-level walk is already covered above; this checks the *frames*. Each page up starts
+/// its animation on the reader — one page below the position it is returning to — and ends on
+/// that position exactly, so walking down and back up is a round trip that leaves nothing behind.
+/// A span that disagreed with the turn that was actually travelled would show up here as a first
+/// frame somewhere other than where the reader is, which is the small version of the same drift.
+#[test]
+fn a_page_up_animates_from_the_reader_onto_the_remembered_position() {
+    let sim = page_sim();
+    let step = sim.viewport_height - sim.overlap;
+    let frames = EDITOR_SCROLL_TWEEN_FRAMES;
+    let origin = ListOffset {
+        item_ix: 0,
+        offset_in_item: px(0.0),
+    };
+    for missed in page_frame_lags(&sim) {
+        let mut history = vec![origin];
+        let mut current = origin;
+        for _ in 0..4 {
+            let frame = sim.offset_at(sim.content(current) - missed);
+            let target = sim.page_down(current, frame).expect("a page down");
+            history.push(target);
+            current = target;
+        }
+        // Walking back: each page up animates from where the reader is onto the position the
+        // history recorded, and that position becomes the reader's.
+        for index in (0..history.len() - 1).rev() {
+            let destination = history[index];
+            let path = editor_page_up_path(destination, step);
+            let positions = animated_page_turn(&sim, path, destination, frames);
+            assert_page_turn_is_one_motion(&sim, path, destination, current, &positions, "page up");
+            current = destination;
+        }
+        assert!(
+            (sim.content(current) - sim.content(origin)).abs() < 0.001,
+            "missed {missed}: four pages down and back did not return to the origin"
+        );
+    }
+}
+
+/// The find bar's two rows walk one column template, so the field -- the only flexible column --
+/// resolves to the same width on both and `replace ↓` sits under `↓`.
+///
+/// "One template" is not enough on its own, and that is what this test is for. The rows do *not*
+/// have the same number of children: the query row ends with two steppers, the replace-mode
+/// toggle and the close button, while the replace row ends with two steppers and `All`, which
+/// spans the query row's last two columns. So the template only lines the rows up if the replace
+/// row's shorter trailing run is made up for -- one child *and* one gap fewer, hence `All` being
+/// one gap wider than the two columns it covers. The test resolves each row's field width from
+/// its own child list, which is the only way to catch a change that keeps the template valid and
+/// still drifts a column.
+#[test]
+fn find_bar_columns_leave_a_usable_field_width_on_both_rows() {
+    assert_eq!(
+        FIND_BAR_COLUMNS[FIND_BAR_FIELD_COLUMN], 0.0,
+        "the field is the one flexible column"
+    );
+    // The bar is `padding | width strip | gap | rows | padding`, so what the two rows divide
+    // between them is the bar's width less both paddings, the strip, and the bar's own gap.
+    let rows_width =
+        FIND_BAR_STANDARD_WIDTH - 2.0 * FIND_BAR_GAP - FIND_BAR_WIDEN_STRIP_WIDTH - FIND_BAR_GAP;
+    // The fixed columns each row carries, in render order. One term per *child*, so the number of
+    // gaps follows from the child count; `All` is one child that happens to span two columns and
+    // therefore carries the gap between them inside itself.
+    let query_fixed: f32 = FIND_BAR_COLUMNS[0]
+        + FIND_BAR_COLUMNS[2]
+        + FIND_BAR_COLUMNS[3]
+        + FIND_BAR_COLUMNS[4]
+        + FIND_BAR_COLUMNS[5]
+        + FIND_BAR_COLUMNS[6];
+    let replace_fixed: f32 = FIND_BAR_COLUMNS[0]
+        + FIND_BAR_COLUMNS[2]
+        + FIND_BAR_COLUMNS[3]
+        + FIND_BAR_COLUMNS[4]
+        + FIND_BAR_ALL_WIDTH;
+    let query_field = rows_width - 6.0 * FIND_BAR_GAP - query_fixed;
+    let replace_field = rows_width - 5.0 * FIND_BAR_GAP - replace_fixed;
+    assert_eq!(
+        query_field, replace_field,
+        "the two rows must resolve their field to the same width, or `replace ↓` drifts off `↓`"
+    );
+    assert!(
+        query_field >= 160.0,
+        "the standard width leaves the field only {query_field}px"
+    );
+    // The trailing square controls are one size on both rows; a change to any one of them would
+    // shift a column on one row only.
+    for index in [3, 4, 5, 6] {
+        assert_eq!(
+            FIND_BAR_COLUMNS[index], FIND_BAR_CONTROL_SIZE,
+            "column {index} must stay a square control"
+        );
+    }
+    assert_eq!(FIND_BAR_COLUMNS[2], FIND_BAR_ACTION_WIDTH);
+    assert_eq!(FIND_BAR_COLUMNS[0], FIND_BAR_OPTIONS_WIDTH);
+    // A `const` block, not a bare `assert!`: both operands are constants, so clippy is right that
+    // this is a compile-time claim about the two widths rather than a runtime check.
+    const {
+        assert!(
+            FIND_BAR_MIN_WIDTH < FIND_BAR_STANDARD_WIDTH,
+            "the standard width must satisfy the full width's floor"
+        );
+    }
+}
+
+/// A match that soft-wraps is one outline per visual row, and the row split follows the same
+/// "a boundary byte opens the row below" rule the paint does.
+///
+/// The case that matters is the range *ending* on a boundary: it must not open the row below,
+/// because the last byte it covers is on the row above. Asking about `end` instead of `end - 1`
+/// produces an extra, empty segment -- an outline drawn around nothing.
+#[test]
+fn a_match_is_split_into_one_segment_per_visual_row() {
+    // Two wrap boundaries: the line is three rows, `0..10`, `10..20`, `20..30`.
+    let boundaries = [10, 20];
+    assert_eq!(match_row_segments(&boundaries, 30, 2..5), vec![(0, 2, 5)]);
+    // Entirely inside one row.
+    assert_eq!(
+        match_row_segments(&boundaries, 30, 12..18),
+        vec![(1, 12, 18)]
+    );
+    // Across a boundary: two segments, each clipped to its own row.
+    assert_eq!(
+        match_row_segments(&boundaries, 30, 8..13),
+        vec![(0, 8, 10), (1, 10, 13)]
+    );
+    // Ending exactly on a boundary stays on the row above.
+    assert_eq!(match_row_segments(&boundaries, 30, 8..10), vec![(0, 8, 10)]);
+    // Starting exactly on a boundary opens the row below.
+    assert_eq!(
+        match_row_segments(&boundaries, 30, 10..13),
+        vec![(1, 10, 13)]
+    );
+    // Across both boundaries: three segments.
+    assert_eq!(
+        match_row_segments(&boundaries, 30, 5..25),
+        vec![(0, 5, 10), (1, 10, 20), (2, 20, 25)]
+    );
+    // The line's end clamps, and an empty or inverted range produces nothing rather than a
+    // zero-width outline.
+    assert_eq!(
+        match_row_segments(&boundaries, 30, 25..99),
+        vec![(2, 25, 30)]
+    );
+    assert!(match_row_segments(&boundaries, 30, 4..4).is_empty());
+    assert!(match_row_segments(&boundaries, 30, 9..9).is_empty());
+    // No boundaries at all: the whole line is one row.
+    assert_eq!(match_row_segments(&[], 30, 3..7), vec![(0, 3, 7)]);
+}
+
+/// The pattern's syntax is shaded one character at a time, and an escape protects what follows.
+#[test]
+fn find_regex_shaded_ranges_cover_the_metacharacters_and_honour_an_escape() {
+    assert!(find_regex_shaded_ranges("vault").is_empty());
+    assert_eq!(find_regex_shaded_ranges("(a)"), vec![0..1, 2..3]);
+    // `[0-9]{2}` is `[` at 0, `]` at 4, `{` at 5, `}` at 7 -- the digits and the dash between
+    // them are not syntax.
+    assert_eq!(
+        find_regex_shaded_ranges("[0-9]{2}"),
+        vec![0..1, 4..5, 5..6, 7..8]
+    );
+    // Every anchor and quantifier is syntax too, not just the brackets.
+    assert_eq!(
+        find_regex_shaded_ranges("^a.*b$"),
+        vec![0..1, 2..3, 3..4, 5..6]
+    );
+    assert_eq!(find_regex_shaded_ranges("a|b?+"), vec![1..2, 3..4, 4..5]);
+    // A backslash is syntax and the character it protects is not: `\.` searches for a full stop,
+    // so the `.` has to read as text while the `\` reads as the escape it is.
+    assert_eq!(
+        find_regex_shaded_ranges(r"a\.b"),
+        vec![1..2],
+        "the escape is shaded and the full stop it protects is not"
+    );
+    assert_eq!(find_regex_shaded_ranges(r"\\."), vec![0..1, 2..3]);
+    // A trailing backslash escapes nothing yet and is still drawn as syntax: the next character
+    // the writer types is the one it will apply to.
+    assert_eq!(find_regex_shaded_ranges(r"a\"), vec![1..2]);
+    // Multi-byte characters must not shift the offsets off a `char` boundary.
+    let text = "хранилище[a]";
+    for range in find_regex_shaded_ranges(text) {
+        assert!(text.is_char_boundary(range.start));
+        assert!(text.is_char_boundary(range.end));
+    }
+    assert_eq!(&text[find_regex_shaded_ranges(text)[0].clone()], "[");
+}
+
+/// A row's visible text never contains a line ending, which is what lets `range_row_rects` treat
+/// its range as already being in the layout's byte space.
+///
+/// This is the premise the find outline rests on, and it is asserted rather than assumed because
+/// the shape of the code used to assume the opposite: a rebase on "the line the layout handed
+/// back" implies a row whose visible text spans several source lines, and there is none. Editing
+/// mode projects one block per source line and `SourceLine::raw` excludes the terminator; Reading
+/// mode joins a soft-broken paragraph with a `" "` *replacement*, not with the newline it stands
+/// for. A projection that ever changed that would have to reintroduce a rebase, and this is the
+/// test that would fail first.
+#[test]
+fn a_rows_visible_text_never_contains_a_line_ending() {
+    let source = "# Heading\n\n- item one\n  continued on an indented row\n\n```rust\nfn main() {}\n```\n\nparagraph with a soft\nbreak inside it\n";
+    let maps = [
+        inkvault_core::display_map::build_display_map(source, Revision(1), 0),
+        inkvault_core::display_map::build_reading_display_map(source, Revision(1)),
+        inkvault_core::display_map::build_plain_display_map(source, Revision(1)),
+    ];
+    for map in &maps {
+        for block in &map.blocks {
+            let visible = block.visible_text();
+            assert!(
+                !visible.contains('\n') && !visible.contains('\r'),
+                "a row's visible text must be one line, got {visible:?}"
+            );
+        }
+    }
+    // A revealed heading marker is a text run too, and it is the case that puts `#` at byte
+    // zero -- the marker the outline must not land on.
+    let revealed = inkvault_core::display_map::build_display_map(source, Revision(1), 0);
+    assert!(
+        revealed.blocks[0].visible_text().starts_with('#'),
+        "the caret's own line reveals its marker"
+    );
+}
+
+/// The strip reports a replacement in characters, on both sides of the edit, and only a batch
+/// carries a match count.
+#[test]
+fn a_replacement_is_summarised_in_characters() {
+    let source = "name: Ada";
+    let longer = vec![SourceTextEdit {
+        range: SourceOffset(6)..SourceOffset(9),
+        replacement: "Grace Hopper".to_owned(),
+    }];
+    assert_eq!(
+        replacement_summary(source, &longer),
+        "Replaced 3 characters with 12 characters"
+    );
+    let shorter = vec![SourceTextEdit {
+        range: SourceOffset(6)..SourceOffset(9),
+        replacement: "Bo".to_owned(),
+    }];
+    assert_eq!(
+        replacement_summary(source, &shorter),
+        "Replaced 3 characters with 2 characters"
+    );
+    let one = vec![SourceTextEdit {
+        range: SourceOffset(6)..SourceOffset(7),
+        replacement: "E".to_owned(),
+    }];
+    assert_eq!(
+        replacement_summary(source, &one),
+        "Replaced 1 character with 1 character",
+        "a count of one is a word, not a digit"
+    );
+    let batch = vec![
+        SourceTextEdit {
+            range: SourceOffset(0)..SourceOffset(1),
+            replacement: "N".to_owned(),
+        },
+        SourceTextEdit {
+            range: SourceOffset(6)..SourceOffset(7),
+            replacement: "E".to_owned(),
+        },
+    ];
+    assert_eq!(
+        replacement_summary(source, &batch),
+        "Replaced 2 characters with 2 characters · 2 matches"
+    );
+    // A range the source does not cover contributes nothing rather than panicking.
+    let out_of_range = vec![SourceTextEdit {
+        range: SourceOffset(90)..SourceOffset(99),
+        replacement: String::new(),
+    }];
+    assert_eq!(
+        replacement_summary(source, &out_of_range),
+        "Replaced 0 characters with 0 characters"
+    );
+}
+
+fn rename_edit(value: &str, cursor: usize) -> RenameEdit {
+    RenameEdit {
+        file_id: FileId(1),
+        relative_path: VaultRelativePath("note.md".into()),
+        original_value: value.to_owned(),
+        value: value.to_owned(),
+        cursor,
+        selection_anchor: None,
+        surface: RenameSurface::Header,
+        focus_editor_after_commit: false,
+    }
+}
+
+#[test]
+fn plain_editor_paste_preserves_blank_lines_and_only_normalizes_line_endings() {
+    assert_eq!(normalize_editor_paste_text("a\nb"), "a\nb");
+    assert_eq!(normalize_editor_paste_text("a\n\nb\n"), "a\n\nb\n");
+    assert_eq!(normalize_editor_paste_text("\n  a  \n"), "\n  a  \n");
+    assert_eq!(normalize_editor_paste_text("a\r\nb\rc"), "a\nb\nc");
+}
+
+#[test]
+fn rename_normalization_trims_only_outer_unicode_whitespace() {
+    assert_eq!(normalize_rename_stem("  note  "), "note");
+    assert_eq!(normalize_rename_stem("\n\tnote name\u{2003}"), "note name");
+    assert_eq!(normalize_rename_stem("note  name"), "note  name");
+    assert_eq!(normalize_rename_stem(" \r\n\t"), "");
+}
+
+#[test]
+fn rename_selection_replacement_is_utf8_safe_and_collapses_to_new_caret() {
+    let value = "ab😀cd";
+    let mut edit = rename_edit(value, "ab😀".len());
+    edit.selection_anchor = Some("ab".len());
+    assert_eq!(
+        rename_selection_range(&edit),
+        Some("ab".len().."ab😀".len())
+    );
+
+    replace_rename_selection(&mut edit, "Z");
+
+    assert_eq!(edit.value, "abZcd");
+    assert_eq!(edit.cursor, "abZ".len());
+    assert_eq!(edit.selection_anchor, None);
+}
+
+#[test]
+fn spellcheck_rebase_shifts_unaffected_ranges_and_drops_edited_word() {
+    let mut editor = EditorAdapter::new("bad good typo");
+    let ranges: Arc<[Range<SourceOffset>]> = Arc::from([
+        SourceOffset(0)..SourceOffset(3),
+        SourceOffset(9)..SourceOffset(13),
+    ]);
+
+    editor
+        .set_cursor(SourceOffset(4), false)
+        .expect("cursor before insertion");
+    let inserted = editor.insert("very ").expect("insert");
+    let rebased = rebase_source_ranges_after_edit(&ranges, &inserted);
+    assert_eq!(
+        rebased.as_ref(),
+        &[
+            SourceOffset(0)..SourceOffset(3),
+            SourceOffset(14)..SourceOffset(18),
+        ]
+    );
+
+    editor
+        .set_cursor(SourceOffset(1), false)
+        .expect("cursor inside misspelling");
+    let inside = editor.insert("x").expect("insert inside");
+    let rebased = rebase_source_ranges_after_edit(&rebased, &inside);
+    assert_eq!(rebased.as_ref(), &[SourceOffset(15)..SourceOffset(19)]);
+}
+
+#[test]
+fn spellcheck_rebase_drops_ranges_crossed_by_deletion() {
+    let mut editor = EditorAdapter::new("one two three");
+    let ranges: Arc<[Range<SourceOffset>]> = Arc::from([
+        SourceOffset(0)..SourceOffset(3),
+        SourceOffset(4)..SourceOffset(7),
+        SourceOffset(8)..SourceOffset(13),
+    ]);
+    editor
+        .select(SourceOffset(2), SourceOffset(9))
+        .expect("selection");
+    let outcome = editor.backspace().expect("delete").expect("edit");
+    let rebased = rebase_source_ranges_after_edit(&ranges, &outcome);
+    assert_eq!(rebased.as_ref(), &[]);
+}
+
+#[test]
+fn external_save_suggestion_is_cross_platform_safe() {
+    assert_eq!(sanitize_save_suggestion("draft: one/two"), "draft_ one_two");
+    assert_eq!(sanitize_save_suggestion("..."), "Untitled");
+}
+
+#[test]
+fn rename_delete_selection_handles_reverse_selection() {
+    let mut edit = rename_edit("alpha", 1);
+    edit.selection_anchor = Some(4);
+    assert!(delete_rename_selection(&mut edit));
+    assert_eq!(edit.value, "aa");
+    assert_eq!(edit.cursor, 1);
+    assert_eq!(edit.selection_anchor, None);
+}
+
+#[test]
+fn platform_utf16_boundary_adapter_only_repairs_surrogate_split() {
+    let editor = EditorAdapter::new("a😀b");
+
+    assert_eq!(
+        editor_source_offset_from_utf16(&editor, 2, false),
+        Some(SourceOffset(1))
+    );
+    assert_eq!(
+        editor_source_offset_from_utf16(&editor, 2, true),
+        Some(SourceOffset(5))
+    );
+    assert_eq!(
+        editor_source_offset_from_utf16(&editor, 5, false),
+        None,
+        "out-of-document UTF-16 offsets must not be retargeted to EOF"
+    );
+    assert_eq!(editor_source_range_from_utf16(&editor, &(5..5)), None);
+}
+
+#[test]
+fn selected_character_count_is_utf8_safe_and_normalizes_reverse_selection() {
+    let source = "ab😀жz";
+    let start = "ab".len();
+    let end = "ab😀ж".len();
+    assert_eq!(
+        selected_character_count(source, Some((SourceOffset(start), SourceOffset(end)))),
+        Some(2)
+    );
+    assert_eq!(
+        selected_character_count(source, Some((SourceOffset(end), SourceOffset(start)))),
+        Some(2)
+    );
+    assert_eq!(
+        selected_character_count(source, Some((SourceOffset(start), SourceOffset(start)))),
+        None
+    );
+}
+
+#[test]
+fn activity_rail_order_keeps_sections_local_and_new_items_stable() {
+    let visible = vec![
+        "plugin-a::one".to_owned(),
+        "plugin-b::one".to_owned(),
+        "plugin-c::one".to_owned(),
+        "plugin-d::one".to_owned(),
+    ];
+    let reordered =
+        reordered_activity_rail_preference(visible.clone(), &[], "plugin-b::one", "plugin-c::one");
+    assert_eq!(
+        reordered,
+        vec![
+            "plugin-a::one",
+            "plugin-c::one",
+            "plugin-b::one",
+            "plugin-d::one",
+        ]
+    );
+    assert_eq!(
+        ordered_visible_activity_rail_keys(visible, &reordered),
+        reordered
+    );
+}
+
+#[test]
+fn activity_rail_order_retains_hidden_plugin_position_during_visible_reorder() {
+    let visible = vec!["plugin-a::one".to_owned(), "plugin-b::one".to_owned()];
+    let preferred = vec![
+        "disabled::command".to_owned(),
+        "plugin-b::one".to_owned(),
+        "plugin-a::one".to_owned(),
+    ];
+    let reordered =
+        reordered_activity_rail_preference(visible, &preferred, "plugin-b::one", "plugin-a::one");
+    assert_eq!(
+        reordered,
+        vec!["disabled::command", "plugin-a::one", "plugin-b::one",]
+    );
+    let reenabled = ordered_visible_activity_rail_keys(
+        vec![
+            "plugin-a::one".to_owned(),
+            "plugin-b::one".to_owned(),
+            "disabled::command".to_owned(),
+        ],
+        &reordered,
+    );
+    assert_eq!(reenabled, reordered);
+}
+
+#[test]
+fn minimap_wheel_accelerates_and_preserves_native_scroll_direction() {
+    assert_eq!(minimap_wheel_scroll_distance(-12.0), 48.0);
+    assert_eq!(minimap_wheel_scroll_distance(12.0), -48.0);
+    assert_eq!(minimap_wheel_scroll_distance(0.0), 0.0);
+}
+
+/// Iteration 47: answering "Keep Old Text" to the edit-continuity prompt used to stop the
+/// Read Aloud highlight for the rest of the session. The plan is deliberately immutable
+/// (ADR-0035), so the paint gate has to accept the explicitly accepted live revision as well as
+/// an exact plan/revision match — and it must still withhold the highlight after a *later*
+/// edit, which is what makes the prompt appear again.
+#[test]
+fn read_aloud_highlight_follows_the_plan_and_an_explicitly_accepted_stale_revision() {
+    let spoken = DocumentId(7);
+    let other = DocumentId(8);
+    let plan = Some((spoken, Revision(3)));
+
+    // Ordinary case: the live document is still the revision the plan was built from.
+    assert!(read_aloud_highlight_for_revision(
+        plan,
+        None,
+        spoken,
+        Revision(3)
+    ));
+    // Another note is on screen; the highlight belongs to the spoken document only.
+    assert!(!read_aloud_highlight_for_revision(
+        plan,
+        None,
+        other,
+        Revision(3)
+    ));
+    // The note was edited and the prompt has not been answered yet (or "Update & Continue"
+    // replaced the plan at the new revision, in which case the plan tuple itself changes).
+    assert!(!read_aloud_highlight_for_revision(
+        plan,
+        None,
+        spoken,
+        Revision(4)
+    ));
+    // "Keep Old Text": the immutable plan keeps playing, so the highlight keeps following it.
+    assert!(read_aloud_highlight_for_revision(
+        plan,
+        Some((spoken, Revision(4))),
+        spoken,
+        Revision(4)
+    ));
+    // A later edit asks again, and the previous acceptance must not keep painting a plan whose
+    // ranges no longer describe the visible text.
+    assert!(!read_aloud_highlight_for_revision(
+        plan,
+        Some((spoken, Revision(4))),
+        spoken,
+        Revision(5)
+    ));
+    // A stale acceptance for a different note never leaks onto this one.
+    assert!(!read_aloud_highlight_for_revision(
+        plan,
+        Some((other, Revision(4))),
+        spoken,
+        Revision(4)
+    ));
+    // No active plan means no highlight, whatever the acceptance state says.
+    assert!(!read_aloud_highlight_for_revision(
+        None,
+        Some((spoken, Revision(4))),
+        spoken,
+        Revision(4)
+    ));
+}
+
+#[test]
+fn live_temporary_edits_override_a_persisted_synced_status() {
+    assert_eq!(
+        effective_external_status(ExternalFileStatus::Synced, true),
+        ExternalFileStatus::Dirty
+    );
+    assert_eq!(
+        effective_external_status(ExternalFileStatus::Synced, false),
+        ExternalFileStatus::Synced
+    );
+    assert_eq!(
+        effective_external_status(ExternalFileStatus::Unsourced, true),
+        ExternalFileStatus::Unsourced
+    );
+}
+
+#[test]
+fn document_scrollbar_progress_uses_stable_whole_document_units() {
+    assert_eq!(scrollbar_progress_from_units(970.0, 1_000.0, 30.0), 1.0);
+    assert!((scrollbar_progress_from_units(485.0, 1_000.0, 30.0) - 0.5).abs() < 0.0001);
+    assert_eq!(scrollbar_progress_from_units(0.0, 1_000.0, 30.0), 0.0);
+    assert_eq!(scrollbar_progress_from_units(0.0, 12.0, 12.0), 0.0);
+}
+
+/// Iteration 65: the thumb's extent is measured in the source lines a viewport really shows, not
+/// in the rows it has.
+///
+/// A source line the editor wraps paints several rows, so `viewport_rows` alone overstates how
+/// many source lines are visible, `(total - visible)` is too small, and progress runs ahead. The
+/// factor is the document-wide visual/source ratio, so an unwrapped document is unchanged and a
+/// wrapped one is scaled down.
+#[test]
+fn the_visible_source_lines_account_for_wrapping() {
+    // Unwrapped: rows == source lines, so the row count is the answer.
+    assert!((wrap_aware_visible_units(1_000.0, 30.0, 1_000.0) - 30.0).abs() < 0.0001);
+    // Wrapped 4x: a 30-row viewport shows 7.5 source lines, not 30.
+    assert!((wrap_aware_visible_units(1_000.0, 30.0, 4_000.0) - 7.5).abs() < 0.0001);
+    // Never below one line, never above the document.
+    assert_eq!(wrap_aware_visible_units(10.0, 30.0, 1_000.0), 1.0);
+    assert_eq!(wrap_aware_visible_units(10.0, 3_000.0, 1_000.0), 10.0);
+}
+
+/// Iteration 63 correction: the thumb's progress and a drag's target are the two directions of
+/// one mapping, and the round trip must be the identity.
+///
+/// The defect this pins is not a rounding error. The inverse direction used to take the offset
+/// inside a block from GPUI's `bounds_for_item` — the **measured** height of that one row — which
+/// answers `None` for every row that has not been laid out, and then collapsed the offset to
+/// `px(0.0)`. During a drag the aimed-at block is routinely unrendered, so the position snapped to
+/// the top of each block in turn and the note advanced in steps one block tall. That is the jerk
+/// the reader reported.
+///
+/// Both directions now share `stable_block_height`, so for any row height, any block span and any
+/// point inside the block the two compose to the identity. A round trip that is the identity is
+/// what makes the mapping continuous, and a continuous mapping is what makes a drag track the
+/// pointer instead of stepping.
+///
+/// The identity is stated against the fraction the units **encode**, not against the nominal
+/// fraction they were built from. `block_start + fraction * span` is an `f32`, and at
+/// `block_start = 900` the spacing is already `2^-14` — so `900.001` is stored as
+/// `900.0009765625` and recovers as `0.0009765625`. That is the input's own resolution, not the
+/// mapping's error, and it is ~0.0015 px on a 24 px row. Do not loosen the tolerance below to
+/// absorb it; the second half of the test is where the input is exact.
+#[test]
+fn a_scrollbar_unit_survives_the_round_trip_through_a_block_offset() {
+    for estimated_row in [18.0_f32, 24.0, 29.0, 44.0] {
+        for span in [1_usize, 2, 7, 40] {
+            for block_start in [0_usize, 13, 900] {
+                for fraction in [0.0_f32, 0.001, 0.25, 0.5, 0.998] {
+                    let units = block_start as f32 + fraction * span as f32;
+                    let offset =
+                        stable_offset_within_block(units, block_start, estimated_row, span);
+                    // GPUI reads `offset_in_item` as a distance *into* the block and clamps it at
+                    // zero (`list.rs:707`), subtracting it from the item's origin (`list.rs:813`).
+                    // A negative value would push the block down instead of scrolling past it.
+                    assert!(
+                        offset >= px(0.0),
+                        "row {estimated_row} span {span} start {block_start}: \
+                         the in-block offset must be a non-negative distance, got {offset:?}"
+                    );
+                    let back = stable_fraction_within_block(offset, estimated_row, span);
+                    let encoded = ((units - block_start as f32) / span as f32).clamp(0.0, 0.999);
+                    assert!(
+                        (back - encoded).abs() < 1e-6,
+                        "row {estimated_row} span {span} start {block_start}: \
+                         {encoded} came back as {back}"
+                    );
+                }
+            }
+        }
+    }
+
+    // With no cancellation the input is exactly representable, and the round trip returns it.
+    for estimated_row in [18.0_f32, 24.0, 29.0, 44.0] {
+        for span in [1_usize, 2, 7, 40] {
+            for fraction in [0.0_f32, 0.001, 0.25, 0.5, 0.998] {
+                let units = fraction * span as f32;
+                let offset = stable_offset_within_block(units, 0, estimated_row, span);
+                let back = stable_fraction_within_block(offset, estimated_row, span);
+                assert!(
+                    (back - fraction).abs() < 1e-6,
+                    "row {estimated_row} span {span}: {fraction} came back as {back}"
+                );
+            }
+        }
+    }
+}
+
+/// The block height is one definition, and it never collapses to zero — a zero height would divide
+/// by zero in the forward direction and make the offset meaningless in the inverse one.
+#[test]
+fn a_stable_block_height_is_at_least_one_row() {
+    assert_eq!(stable_block_height(24.0, 1), 24.0);
+    assert_eq!(stable_block_height(24.0, 3), 72.0);
+    // A block that spans no source line at all still has a row's worth of height.
+    assert_eq!(stable_block_height(24.0, 0), 24.0);
+    assert_eq!(stable_block_span(&(7..7)), 1);
+    assert_eq!(stable_block_span(&(7..12)), 5);
+}
+
+/// Iteration 47: a wheel gesture must never make the scrollbar thumb or the minimap marker
+/// alternate between the measured-row observation and the constant-metric estimate. GPUI applies
+/// the wheel during the paint phase, so the captured rows are stale on essentially every frame of
+/// a gesture; discarding the observation on exactly those frames made the position jump between
+/// two formulas. For a wheel the capture is one frame old at worst — one tick's worth of motion —
+/// so it wins, and this test pins that it still does.
+#[test]
+fn editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture() {
+    // A source-line estimate that drifts from the measured rows, as it does on any document
+    // whose rows are not all the same height (code fences, wrapped lines, images).
+    const STABLE_STEP: f32 = 6.0;
+    const MEASURED_STEP: f32 = 6.4;
+    let stable = |tick: u32| (1_000.0_f32, 30.0_f32, tick as f32 * STABLE_STEP);
+    // The measured capture trails the list by one wheel tick.
+    let observed = |tick: u32| {
+        Some((
+            (tick as f32 - 1.0) * MEASURED_STEP,
+            44.0_f32,
+            // The list moved since the capture on every one of these frames.
+            false,
+        ))
+    };
+
+    let mut previous: Option<f32> = None;
+    for tick in 1..=40 {
+        let (total, visible, top) = stable(tick);
+        let frame = editor_scrollbar_frame_units(
+            total,
+            visible,
+            top,
+            observed(tick),
+            EditorPositionAuthority::Measured,
+        );
+        // The extent keeps one authority for the whole gesture.
+        assert_eq!(frame.visible_units, visible);
+        // ... and so does the position: the observation, never the estimate.
+        let expected = (tick as f32 - 1.0) * MEASURED_STEP;
+        assert!(
+            (frame.top_units - expected).abs() < 0.001,
+            "tick {tick} used the estimate instead of the measured capture"
+        );
+        assert!(!frame.at_real_bottom);
+        if let Some(previous) = previous {
+            // One wheel tick's worth of motion, not a jump between two formulas.
+            assert!(
+                (frame.top_units - previous).abs() <= MEASURED_STEP + 0.001,
+                "tick {tick} jumped from {previous} to {}",
+                frame.top_units
+            );
+        }
+        previous = Some(frame.top_units);
+    }
+}
+
+/// Iteration 47: the measured capture supplies the position, but only a capture taken at the
+/// current scroll position may claim that the document end is on screen.
+#[test]
+fn editor_scrollbar_frame_units_withhold_a_stale_document_end_claim() {
+    // The capture is current and the tail of the document is visible.
+    let frame = editor_scrollbar_frame_units(
+        100.0,
+        30.0,
+        70.0,
+        Some((82.0, 44.0, true)),
+        EditorPositionAuthority::Measured,
+    );
+    assert!(frame.at_real_bottom);
+    assert!((frame.top_units - 82.0).abs() < 0.001);
+
+    // Same capture, but the list has moved since it was taken: the end claim is withheld while
+    // the position still comes from the measurement rather than the estimate.
+    let frame = editor_scrollbar_frame_units(
+        100.0,
+        30.0,
+        70.0,
+        Some((82.0, 44.0, false)),
+        EditorPositionAuthority::Measured,
+    );
+    assert!(!frame.at_real_bottom);
+    assert!((frame.top_units - 82.0).abs() < 0.001);
+
+    // No usable capture at all: the stable estimate is the whole frame, and it can never claim
+    // the document end.
+    let frame =
+        editor_scrollbar_frame_units(100.0, 30.0, 70.0, None, EditorPositionAuthority::Measured);
+    assert!(!frame.at_real_bottom);
+    assert!((frame.top_units - 70.0).abs() < 0.001);
+    assert!((frame.visible_units - 30.0).abs() < 0.001);
+
+    // The measured extent is never adopted, whichever branch resolved the position.
+    for observed in [Some((82.0, 44.0, false)), None] {
+        for position in [
+            EditorPositionAuthority::Measured,
+            EditorPositionAuthority::Stable,
+        ] {
+            let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, observed, position);
+            assert!((frame.visible_units - 30.0).abs() < 0.001);
+        }
+    }
+}
+
+/// Iteration 63 second correction: while a **hand** owns the editor's scroll, the position is the
+/// one the drag wrote, not the previous prepaint's measurement of a position the list has left.
+///
+/// A wheel and a drag are not the same gesture and must not share an authority. A wheel moves the
+/// list by a fixed small step, so a one-frame-old capture is a few pixels behind and is the more
+/// accurate answer besides. A drag maps the pointer's **absolute** position, so one frame can move
+/// the list a whole screenful: the capture then names where the viewport was, and the thumb and the
+/// minimap band are painted there and snap forward on the next frame — the "jerk-correction, then
+/// the other system catches up" the field reported. The stable units are the position the drag
+/// itself wrote, and `editor_scrollbar_target_offset` makes the round trip reproduce it exactly, so
+/// during a drag there is nothing to measure.
+///
+/// The **end-of-document claim is not subject to this**: only a measurement can know the tail is on
+/// screen, and dropping it while a hand drags would put the bottom of the track out of reach.
+#[test]
+fn a_hand_drag_names_its_own_position_and_keeps_the_end_claim() {
+    // The list has moved a long way since the capture: the measurement is a whole screenful behind.
+    let observed = Some((10.0_f32, 44.0_f32, false));
+    let dragged = editor_scrollbar_frame_units(
+        1_000.0,
+        30.0,
+        700.0,
+        observed,
+        EditorPositionAuthority::Stable,
+    );
+    assert!(
+        (dragged.top_units - 700.0).abs() < 0.001,
+        "a drag must be painted where it wrote, got {}",
+        dragged.top_units
+    );
+    // The same frame with the measurement in charge is the stale answer — the bug.
+    let wheeled = editor_scrollbar_frame_units(
+        1_000.0,
+        30.0,
+        700.0,
+        observed,
+        EditorPositionAuthority::Measured,
+    );
+    assert!((wheeled.top_units - 10.0).abs() < 0.001);
+
+    // A drag at the very bottom still learns that the end is on screen, so the thumb reaches the
+    // end of the track: the flag rides on the capture even though the position does not.
+    let at_end = editor_scrollbar_frame_units(
+        1_000.0,
+        30.0,
+        970.0,
+        Some((970.0, 44.0, true)),
+        EditorPositionAuthority::Stable,
+    );
+    assert!(at_end.at_real_bottom);
+    assert!((at_end.top_units - 970.0).abs() < 0.001);
+
+    // With no capture at all the two authorities agree, so the choice can never be the reason a
+    // frame is empty.
+    for position in [
+        EditorPositionAuthority::Measured,
+        EditorPositionAuthority::Stable,
+    ] {
+        let frame = editor_scrollbar_frame_units(1_000.0, 30.0, 700.0, None, position);
+        assert!((frame.top_units - 700.0).abs() < 0.001);
+        assert!(!frame.at_real_bottom);
+    }
+}
+
+/// Iteration 63 second correction: a block is as tall as its lines **paint**, so a block whose
+/// lines wrap is not sized as if each of them fitted on one row.
+///
+/// This is the quantity the drag's gain is made of. The inverse direction multiplies the fraction
+/// inside a block by the block's height, and the forward direction divides by the same number; if
+/// that height counts source lines instead of painted ones, a block of wrapped prose is short by
+/// the wrap factor and a drag moves the note at that fraction of the pointer's rate inside the
+/// block, then jumps at the block's end. Sizing it from the capture's own painted rows is what puts
+/// the wrap factor in — and it needs no wrap model, because the paint already applied one.
+#[test]
+fn a_block_is_as_tall_as_its_wrapped_lines_paint() {
+    let painted = |top: f32, height: f32, block_index: usize| {
+        pointer_row(
+            Bounds::new(
+                Point {
+                    x: px(0.0),
+                    y: px(top),
+                },
+                size(px(400.0), px(height)),
+            ),
+            block_index,
+        )
+    };
+    // Block 0 is prose that wraps three times per source line; block 1 is a single plain row.
+    let rows = vec![
+        painted(0.0, 87.0, 0),
+        painted(87.0, 87.0, 0),
+        painted(174.0, 29.0, 1),
+    ];
+    assert_eq!(measured_block_line_height(&rows, 0), Some(87.0));
+    assert_eq!(measured_block_line_height(&rows, 1), Some(29.0));
+    // A block no frame has painted has no measured height, and the caller must fall back.
+    assert_eq!(measured_block_line_height(&rows, 2), None);
+    // Rows that carry no usable height are ignored rather than dragging the mean to zero.
+    let degenerate = vec![painted(0.0, 0.0, 3), painted(0.0, 40.0, 3)];
+    assert_eq!(measured_block_line_height(&degenerate, 3), Some(40.0));
+
+    // The two directions of the mapping agree on the measured height, so the round trip still is
+    // the identity — and the block is three times the height the source-line estimate gave it.
+    let span = 2;
+    let metric = 29.0_f32;
+    let wrapped = stable_block_height(87.0, span);
+    assert!((wrapped - 3.0 * stable_block_height(metric, span)).abs() < 0.001);
+    let offset = stable_offset_within_block(1.0, 0, 87.0, span);
+    assert!((f32::from(offset) - 87.0).abs() < 0.001);
+    assert!((stable_fraction_within_block(offset, 87.0, span) - 0.5).abs() < 1e-6);
+}
+
+fn pointer_row(bounds: Bounds<Pixels>, block_index: usize) -> EditorPointerRowLayout {
+    EditorPointerRowLayout {
+        bounds,
+        block_index,
+        line_index: block_index,
+        layout: None,
+        visible_offset: 0,
+        cells: Rc::new(RefCell::new(Vec::new())),
+    }
+}
+
+/// One table cell as the pointer sees it. The layout is an empty one: which cell answers for a
+/// point depends only on where the cell was painted, never on what is written in it.
+fn pointer_cell(left: f32, width: f32, visible_offset: usize) -> EditorPointerCellLayout {
+    EditorPointerCellLayout {
+        bounds: Bounds::new(
+            Point {
+                x: px(left),
+                y: px(0.0),
+            },
+            size(px(width), px(20.0)),
+        ),
+        layout: EditorTextLayout::Rich(TextLayout::default()),
+        visible_offset,
+    }
+}
+
+fn row_bounds(top: f32, height: f32) -> Bounds<Pixels> {
+    Bounds::new(
+        Point {
+            x: px(0.0),
+            y: px(top),
+        },
+        size(px(120.0), px(height)),
+    )
+}
+
+/// Iteration 47: a drag-selection must keep resolving a row once the pointer is pulled past the
+/// painted band, otherwise the selection stops growing exactly when it should autoscroll.
+#[test]
+fn drag_selection_resolves_the_closest_row_outside_the_painted_band() {
+    let rows = [
+        pointer_row(row_bounds(100.0, 20.0), 0),
+        pointer_row(row_bounds(120.0, 20.0), 1),
+        pointer_row(row_bounds(140.0, 20.0), 2),
+    ];
+    let point = |y: f32| Point {
+        x: px(10.0),
+        y: px(y),
+    };
+
+    // Inside the band the plain hit test still wins.
+    let inside = editor_pointer_row_for_selection(&rows, point(125.0)).expect("row under pointer");
+    assert_eq!(inside.block_index, 1);
+    assert!(editor_pointer_row_for_point(&rows, point(125.0)).is_some());
+
+    // Below the band the closest row is the last painted one, so the selection reaches its end.
+    let below = editor_pointer_row_for_selection(&rows, point(400.0)).expect("closest row below");
+    assert_eq!(below.block_index, 2);
+    assert!(editor_pointer_row_for_point(&rows, point(400.0)).is_none());
+
+    // Above the band it is the first painted row, so the selection reaches its start.
+    let above = editor_pointer_row_for_selection(&rows, point(-40.0)).expect("closest row above");
+    assert_eq!(above.block_index, 0);
+
+    // An empty band has nothing to resolve against.
+    assert!(editor_pointer_row_for_selection(&[], point(0.0)).is_none());
+}
+
+/// Iteration 63: a rendered Markdown table row has no layout of its own — the table places the
+/// cells, so the second column's glyphs are not where a layout of the concatenated cells would
+/// put them. The cell under the pointer therefore has to answer for the row, and the reason this
+/// is a test rather than an assumption is that the two rules it encodes are both load-bearing:
+/// a point inside a cell must name *that* cell, and a point in the row's chrome — a column
+/// divider, the padding around the table — must name the **nearest** cell rather than nothing,
+/// which is what keeps a drag-selection alive as the pointer crosses a column boundary.
+#[test]
+fn a_table_row_answers_with_the_cell_under_the_pointer() {
+    // Three 100px columns with a 1px divider between them, as the renderer lays them out.
+    let cells = [
+        pointer_cell(0.0, 100.0, 0),
+        pointer_cell(101.0, 100.0, 5),
+        pointer_cell(202.0, 100.0, 10),
+    ];
+    let at = |x: f32| Point {
+        x: px(x),
+        y: px(10.0),
+    };
+    // Answer with the chosen cell's left edge, which is what distinguishes the three.
+    let chosen =
+        |x: f32| pointer_cell_for_point(&cells, at(x)).map(|cell| f32::from(cell.bounds.left()));
+
+    // Inside a cell, that cell answers — at its first byte and at its last.
+    assert_eq!(chosen(0.0), Some(0.0));
+    assert_eq!(chosen(99.9), Some(0.0));
+    assert_eq!(chosen(101.0), Some(101.0));
+    assert_eq!(chosen(150.0), Some(101.0));
+    assert_eq!(chosen(250.0), Some(202.0));
+    assert_eq!(chosen(302.0), Some(202.0));
+
+    // In the 1px divider, the nearer of the two neighbours answers. Neither is zero distance, so
+    // this is the nearest-cell rule and not the containment rule.
+    assert_eq!(chosen(100.2), Some(0.0));
+    assert_eq!(chosen(100.8), Some(101.0));
+
+    // Outside the table entirely the edge cell answers, so a drag that leaves the table keeps
+    // selecting instead of dying at its edge.
+    assert_eq!(chosen(-500.0), Some(0.0));
+    assert_eq!(chosen(5000.0), Some(202.0));
+
+    // No cells is no cell answer, so the caller falls back to the row's own layout instead of
+    // being handed a cell that does not exist.
+    assert!(pointer_cell_for_point(&[], at(10.0)).is_none());
+}
+
+/// Iteration 47: autoscroll has to ramp in from the band's inner edge, stay off in the middle of
+/// the viewport, and keep a usable direction on a viewport shorter than two bands.
+#[test]
+fn drag_selection_autoscroll_ramps_from_the_viewport_edges() {
+    // A 400px viewport at y = 100, so the bands are [100, 124] and [476, 500].
+    assert_eq!(editor_drag_autoscroll_step(300.0, 100.0, 400.0), None);
+    assert_eq!(editor_drag_autoscroll_step(124.0, 100.0, 400.0), None);
+    assert_eq!(editor_drag_autoscroll_step(476.0, 100.0, 400.0), None);
+
+    // Inside the bottom band the speed grows from the inner edge outward, and it saturates at the
+    // viewport edge instead of growing without bound as the pointer keeps moving away.
+    let grazing = editor_drag_autoscroll_step(480.0, 100.0, 400.0).expect("bottom band");
+    assert!(grazing > 0.0 && grazing < EDITOR_DRAG_AUTOSCROLL_MAX_STEP);
+    assert_eq!(
+        editor_drag_autoscroll_step(500.0, 100.0, 400.0),
+        Some(EDITOR_DRAG_AUTOSCROLL_MAX_STEP)
+    );
+    assert_eq!(
+        editor_drag_autoscroll_step(900.0, 100.0, 400.0),
+        Some(EDITOR_DRAG_AUTOSCROLL_MAX_STEP)
+    );
+
+    // The top band is the same ramp with the opposite sign.
+    let top_grazing = editor_drag_autoscroll_step(120.0, 100.0, 400.0).expect("top band");
+    assert!(top_grazing < 0.0 && top_grazing > -EDITOR_DRAG_AUTOSCROLL_MAX_STEP);
+    assert_eq!(
+        editor_drag_autoscroll_step(100.0, 100.0, 400.0),
+        Some(-EDITOR_DRAG_AUTOSCROLL_MAX_STEP)
+    );
+    assert_eq!(
+        editor_drag_autoscroll_step(-100.0, 100.0, 400.0),
+        Some(-EDITOR_DRAG_AUTOSCROLL_MAX_STEP)
+    );
+
+    // A viewport too short to hold two bands still autoscrolls instead of dead-locking: the bands
+    // are halved, so the midpoint is the only place that does not scroll.
+    assert!(editor_drag_autoscroll_step(0.0, 0.0, 20.0).is_some());
+    assert!(editor_drag_autoscroll_step(20.0, 0.0, 20.0).is_some());
+    assert_eq!(editor_drag_autoscroll_step(10.0, 0.0, 20.0), None);
+    // A viewport that has not been laid out yet never scrolls.
+    assert_eq!(editor_drag_autoscroll_step(0.0, 0.0, 0.0), None);
+}
+
+#[test]
+fn caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge() {
+    assert_eq!(caret_visibility_scroll_delta(20.0, 20.0, 0.0, 100.0), 0.0);
+    assert!(caret_visibility_scroll_delta(-2.0, 20.0, 0.0, 100.0) < 0.0);
+    assert!(caret_visibility_scroll_delta(88.0, 20.0, 0.0, 100.0) > 0.0);
+}
+
+#[test]
+fn edit_reveal_never_recenters_a_caret_that_is_already_visible() {
+    assert_eq!(caret_visibility_scroll_delta(70.0, 18.0, 0.0, 100.0), 0.0);
+    assert!(caret_visibility_scroll_delta(88.0, 18.0, 0.0, 100.0) > 0.0);
+}
+
+#[test]
+fn platform_text_input_prefers_nonempty_editor_selection_over_collapsed_native_range() {
+    let mut editor = EditorAdapter::new("alpha beta");
+    editor
+        .select(SourceOffset(0), SourceOffset(5))
+        .expect("selection");
+    assert_eq!(
+        editor_platform_replacement_range(&editor, Some(&(5..5)), None),
+        0..5
+    );
+}
+
+#[test]
+fn list_prefix_source_positions_map_to_body_visual_column_zero() {
+    assert_eq!(editor_body_layout_local_byte(0, 6, 18), 0);
+    assert_eq!(editor_body_layout_local_byte(5, 6, 18), 0);
+    assert_eq!(editor_body_layout_local_byte(9, 6, 18), 3);
+    assert_eq!(editor_body_layout_local_byte(99, 6, 18), 18);
+}
+
+#[test]
+fn rename_double_click_word_range_is_utf8_safe_and_reaches_first_byte() {
+    assert_eq!(rename_word_range("alpha beta", 2), 0..5);
+    assert_eq!(rename_word_range("alpha beta", 7), 6..10);
+    assert_eq!(rename_word_range("тест file", 1), 0..8);
+    assert_eq!(rename_word_range("alpha", 0), 0..5);
+}
+
+#[test]
+fn word_range_utf16_matches_the_rename_segmenter_in_field_offsets() {
+    // "alpha beta" in UTF-16 offsets: the same word the rename field would pick, expressed in
+    // the units the one-line search fields actually address.
+    assert_eq!(word_range_utf16("alpha beta", 2), 0..5);
+    assert_eq!(word_range_utf16("alpha beta", 7), 6..10);
+    assert_eq!(word_range_utf16("alpha", 0), 0..5);
+    assert_eq!(word_range_utf16("", 0), 0..0);
+}
+
+#[test]
+fn word_range_utf16_counts_astral_characters_as_surrogate_pairs() {
+    // "😀" is two UTF-16 units, so the offsets of everything after it shift by one relative to
+    // its character index -- exactly the conversion the search field depends on.
+    let value = "😀 word";
+    assert_eq!(value.encode_utf16().count(), 7);
+    assert_eq!(word_range_utf16(value, 4), 3..7);
+    assert_eq!(word_range_utf16(value, 0), 0..2);
+}
+
+#[test]
+fn word_range_utf16_stays_inside_the_field_and_on_its_boundaries() {
+    for value in ["alpha beta", "тест file", "😀 word", "a", "  ", ""] {
+        let total = value.encode_utf16().count();
+        for caret in 0..=total {
+            let range = word_range_utf16(value, caret);
+            assert!(range.start <= range.end, "{value:?} @{caret} -> {range:?}");
+            assert!(range.end <= total, "{value:?} @{caret} -> {range:?}");
+            // Both ends must be splittable into UTF-16, which for a scalar value means they land
+            // on char boundaries of the original text.
+            let start = utf8_offset_for_utf16_in_str(value, range.start, false);
+            let end = utf8_offset_for_utf16_in_str(value, range.end, false);
+            assert!(value.is_char_boundary(start) && value.is_char_boundary(end));
+        }
+    }
+}
+
+#[test]
+fn code_block_header_controls_are_owned_only_by_opening_fence() {
+    let source = "```shell\ncommand\n```";
+    let map = inkvault_core::display_map::build_display_map(source, Revision(1), usize::MAX);
+
+    let range = code_block_copy_range(&map, source, 0).expect("opening fence owns copy");
+    assert_eq!(source.get(range), Some("command\n"));
+    assert_eq!(code_block_copy_range(&map, source, 1), None);
+    assert_eq!(code_block_copy_range(&map, source, 2), None);
+}
+
+#[test]
+fn code_block_copy_range_does_not_skip_source_without_opening_newline() {
+    let source = "```shell";
+    let map = inkvault_core::display_map::build_display_map(source, Revision(1), usize::MAX);
+
+    let range = code_block_copy_range(&map, source, 0).expect("opening fence owns copy");
+    assert_eq!(range, source.len()..source.len());
+}
+
+#[test]
+fn code_block_rounding_is_stable_when_fence_markers_toggle() {
+    let source = "```shell\ncommand\n```";
+    let inactive = inkvault_core::display_map::build_display_map(source, Revision(1), usize::MAX);
+    let focused = inkvault_core::display_map::build_display_map(source, Revision(1), 1);
+
+    let inactive_rounding = (0..inactive.blocks.len())
+        .map(|index| code_block_rounding(&inactive, index))
+        .collect::<Vec<_>>();
+    let focused_rounding = (0..focused.blocks.len())
+        .map(|index| code_block_rounding(&focused, index))
+        .collect::<Vec<_>>();
+
+    assert_eq!(inactive_rounding, focused_rounding);
+    assert_eq!(
+        inactive_rounding,
+        vec![(true, false), (false, false), (false, true)]
+    );
+}
+
+#[test]
+fn match_centred_window_keeps_the_match_and_spends_the_slack_before_it() {
+    // A 400-char value whose 10-char match sits in the middle, measured at 10 px per char, in a
+    // 300 px line: the budget is 30 chars, so the window is 30 chars wide and the 20 chars of
+    // slack are spent a third before the match.
+    let window = match_centred_char_window(400, 200, 10, 4000.0, 300.0).expect("window");
+    assert_eq!(window.end - window.start, 30);
+    assert!(
+        window.start <= 200 && window.end >= 210,
+        "the match must stay inside the excerpt: {window:?}"
+    );
+    assert_eq!(window.start, 200 - (30 - 10) / 3);
+}
+
+#[test]
+fn match_centred_window_places_the_match_left_of_centre() {
+    // Placing the match left of centre is what lets the caller clip the tail without losing it.
+    let window = match_centred_char_window(400, 200, 4, 4000.0, 300.0).expect("window");
+    let before = 200 - window.start;
+    let after = window.end - 204;
+    assert!(
+        before < after,
+        "expected more context after the match than before it: {before} vs {after}"
+    );
+}
+
+#[test]
+fn match_centred_window_never_clips_the_front_of_a_long_match() {
+    // A match longer than the whole line keeps its head rather than its middle: the reader needs
+    // the beginning of the occurrence, and the caller's tail clip must not eat into it.
+    let window = match_centred_char_window(400, 100, 80, 4000.0, 100.0).expect("window");
+    assert_eq!(window.start, 100);
+    assert_eq!(window.end, 110);
+}
+
+#[test]
+fn match_centred_window_clamps_at_the_end_of_the_value() {
+    let window = match_centred_char_window(20, 18, 2, 400.0, 300.0).expect("window");
+    assert_eq!(window.end, 20);
+    assert!(window.start < 18);
+}
+
+#[test]
+fn match_centred_window_refuses_degenerate_inputs() {
+    // Nothing to centre on: an empty value, an empty match, a match past the end, a degenerate
+    // measurement and a line with no room all fall back to the caller's head-anchored cut.
+    assert_eq!(match_centred_char_window(0, 0, 0, 0.0, 300.0), None);
+    assert_eq!(match_centred_char_window(10, 2, 0, 100.0, 300.0), None);
+    assert_eq!(match_centred_char_window(10, 10, 1, 100.0, 300.0), None);
+    assert_eq!(match_centred_char_window(10, 2, 1, 0.0, 300.0), None);
+    assert_eq!(match_centred_char_window(10, 2, 1, 100.0, 0.0), None);
+}
+
+#[test]
+fn match_centred_window_is_a_strict_subrange_of_the_value() {
+    for char_count in [1usize, 2, 7, 40, 400] {
+        for focus_start in 0..char_count {
+            for focus_chars in [1usize, 3, char_count] {
+                let Some(window) = match_centred_char_window(
+                    char_count,
+                    focus_start,
+                    focus_chars,
+                    10.0 * char_count as f32,
+                    300.0,
+                ) else {
+                    continue;
+                };
+                assert!(window.start < window.end, "{window:?}");
+                assert!(window.end <= char_count, "{window:?} exceeds {char_count}");
+                assert!(
+                    window.start <= focus_start,
+                    "the window must not start after the match: {window:?} focus={focus_start}"
+                );
+            }
+        }
+    }
+}

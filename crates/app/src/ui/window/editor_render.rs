@@ -1,0 +1,1368 @@
+//! Pure helpers moved out of `window.rs` in iteration 68 (plan phase 2).
+//!
+//! Moved verbatim; `pub(super)` and the `use editor_render::*;` in `mod.rs` keep every call site
+//! unchanged.
+
+use super::*;
+
+pub(super) fn editor_shaped_number_canvas(
+    line: Arc<ShapedLine>,
+    line_height: Pixels,
+    right_padding: Pixels,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let origin = Point::new(
+                px(
+                    (f32::from(bounds.right()) - f32::from(right_padding) - f32::from(line.width))
+                        .max(f32::from(bounds.left())),
+                ),
+                bounds.origin.y,
+            );
+            let _ = line.paint_background(origin, line_height, window, cx);
+            let _ = line.paint(origin, line_height, window, cx);
+        },
+    )
+    .size_full()
+}
+
+pub(super) fn editor_shaped_line_canvas(
+    line: Arc<ShapedLine>,
+    line_height: Pixels,
+) -> (impl IntoElement, EditorTextLayout) {
+    let bounds = Rc::new(RefCell::new(None));
+    let prepaint_bounds = bounds.clone();
+    let paint_line = line.clone();
+    let layout = EditorTextLayout::Shaped(EditorShapedLineLayout {
+        line,
+        bounds,
+        line_height,
+    });
+    let element = canvas(
+        move |canvas_bounds, _, _| {
+            *prepaint_bounds.borrow_mut() = Some(canvas_bounds);
+        },
+        move |canvas_bounds, _, window, cx| {
+            let _ = paint_line.paint_background(canvas_bounds.origin, line_height, window, cx);
+            let _ = paint_line.paint(canvas_bounds.origin, line_height, window, cx);
+        },
+    )
+    .w_full()
+    .h(line_height);
+    (element, layout)
+}
+
+pub(super) fn render_editor_surface_scrollbar(
+    workspace: &WorkspaceWindow,
+    weak: WeakEntity<WorkspaceWindow>,
+) -> gpui::Stateful<gpui::Div> {
+    let Some((_origin_y, viewport_height, visible_fraction, progress)) =
+        workspace.scrollbar_metrics(ScrollbarKind::Editor)
+    else {
+        return div().id("editor-scrollbar-thumb");
+    };
+    let Some((thumb_top, thumb_height)) = vertical_scrollbar_geometry(
+        viewport_height,
+        visible_fraction,
+        progress,
+        SCROLLBAR_MIN_THUMB * workspace.app.settings.ui_zoom,
+    ) else {
+        return div().id("editor-scrollbar-thumb");
+    };
+    let zoom = workspace.app.settings.ui_zoom;
+    let inset = SCROLLBAR_INSET * zoom;
+    let width = SCROLLBAR_WIDTH * zoom;
+    let track_weak = weak.clone();
+    let thumb = div()
+        .id("editor-scrollbar-thumb")
+        .absolute()
+        .top(px(thumb_top + inset))
+        .right(px(inset))
+        .w(px(width))
+        .h(px((thumb_height - inset * 2.0).max(width)))
+        .rounded_full()
+        .bg(SCROLLBAR_THUMB)
+        .hover(|style| style.bg(TEXT_MUTED))
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+            app.stop_propagation();
+            let pointer_y = f32::from(event.position.y);
+            let _ = weak.update(app, |workspace, cx| {
+                workspace.begin_scrollbar_drag(ScrollbarKind::Editor, pointer_y, cx);
+            });
+        });
+    // The empty track is a target too: a press above or below the thumb jumps to the clicked position,
+    // animated through the scrollbar progress and identical to a minimap click (ADR-0071 fifth-correction
+    // note). The thumb is the track's child, so its own press wins (see `render_scrollbar`).
+    div()
+        .id("editor-scrollbar-track")
+        .absolute()
+        .top(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .w(px(width + inset * 2.0))
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+            app.stop_propagation();
+            let pointer_y = f32::from(event.position.y);
+            let _ = track_weak.update(app, |workspace, cx| {
+                workspace.jump_scrollbar_from_pointer(ScrollbarKind::Editor, pointer_y, cx);
+            });
+        })
+        .child(thumb)
+}
+
+pub(super) fn inline_title_styled_text(
+    value: String,
+    selection: Option<Range<usize>>,
+) -> StyledText {
+    let len = value.len();
+    let mut highlights = Vec::new();
+    let bold = HighlightStyle {
+        font_weight: Some(FontWeight::BOLD),
+        ..Default::default()
+    };
+    if let Some(selection) = selection.filter(|range| range.start < range.end && range.end <= len) {
+        if selection.start > 0 {
+            highlights.push((0..selection.start, bold));
+        }
+        highlights.push((
+            selection.clone(),
+            HighlightStyle {
+                color: Some(Hsla::from(TEXT)),
+                background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
+                font_weight: Some(FontWeight::BOLD),
+                ..Default::default()
+            },
+        ));
+        if selection.end < len {
+            highlights.push((selection.end..len, bold));
+        }
+    } else if len > 0 {
+        highlights.push((0..len, bold));
+    }
+    StyledText::new(value).with_highlights(highlights)
+}
+
+pub(super) fn render_inline_title_block(
+    workspace: &WorkspaceWindow,
+    weak: gpui::WeakEntity<WorkspaceWindow>,
+    window: &mut Window,
+) -> gpui::Stateful<gpui::Div> {
+    let Some(file_id) = workspace.vault.active_file() else {
+        return div().id("editor-inline-title");
+    };
+    let Some(path) = workspace.vault.path_for_file(file_id) else {
+        return div().id("editor-inline-title");
+    };
+    let external_entry = workspace
+        .external_workspace
+        .as_ref()
+        .and_then(|session| session.entry_for_cache(&path));
+    let filename = external_entry
+        .map(|entry| entry.display_name.clone())
+        .unwrap_or_else(|| {
+            path.0
+                .file_stem()
+                .unwrap_or_else(|| path.file_name())
+                .to_owned()
+        });
+    // A rename in flight draws the stem the user typed: the document path still points at the old
+    // snapshot path until the operation's reconcile lands, and without this the title would snap
+    // back to the old name for the frames in between.
+    let filename = workspace
+        .pending_rename_preview
+        .as_ref()
+        .filter(|preview| preview.file_id == file_id)
+        .map_or(filename, |preview| preview.stem.clone());
+    let zoom = workspace.app.settings.ui_zoom;
+    let font_size = workspace.app.settings.font_size * INLINE_TITLE_FONT_SCALE * zoom;
+    let mut title = div()
+        .id("editor-inline-title")
+        .relative()
+        .w_full()
+        .h(px(INLINE_TITLE_ROW_HEIGHT * zoom))
+        .flex_none()
+        .pb(px(INLINE_TITLE_BOTTOM_PADDING * zoom))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(px(font_size))
+        .line_height(px(
+            (INLINE_TITLE_ROW_HEIGHT - INLINE_TITLE_BOTTOM_PADDING) * zoom
+        ))
+        .text_color(TEXT)
+        .font_family(workspace.app.settings.editor_font_family.clone());
+
+    // Painted bounds of this row. The editing branch needs the real width to keep the caret inside
+    // a clipped single-line field, and the row is resizable/zoom-scaled/minimap-dependent, so there
+    // is no persisted number to read instead. Same seam as `minimap_interaction_bounds`.
+    let title_bounds = workspace.inline_title_bounds.clone();
+    let bounds_capture = canvas(
+        |_, _, _| (),
+        move |bounds, _, _, _| {
+            *title_bounds.borrow_mut() = Some(bounds);
+        },
+    )
+    .absolute()
+    .top(rems(0.0 / 16.0))
+    .right(rems(0.0 / 16.0))
+    .bottom(rems(0.0 / 16.0))
+    .left(rems(0.0 / 16.0));
+
+    if workspace.editor_is_historical_preview() || external_entry.is_some() {
+        return title
+            .child(inline_title_styled_text(filename, None))
+            .child(bounds_capture);
+    }
+
+    if let Some(edit) = workspace
+        .rename_edit
+        .as_ref()
+        .filter(|edit| edit.file_id == file_id && edit.surface == RenameSurface::Header)
+    {
+        let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+        let text = inline_title_styled_text(edit.value.clone(), rename_selection_range(edit));
+        let layout = text.layout().clone();
+        // The virtual filename is a clipped single-line field, so without a horizontal offset a long
+        // name hides both its tail and the caret that is editing it. Reuse the file-tree rename
+        // geometry verbatim (same shaped width, same 8 px right guard) against this row's painted
+        // width, so both rename surfaces scroll identically.
+        //
+        // The line is shaped here rather than measured through `TextLayout`: `position_for_index`
+        // and `bounds` only answer after the element has been prepainted, and the offset has to be
+        // known while the element is being *built*. Shaping is also what the tree rename does, and
+        // the run is bold because the virtual filename is bold in every state.
+        let shape_font = font(workspace.app.settings.editor_font_family.clone()).bold();
+        let shape_runs = [TextRun {
+            len: edit.value.len(),
+            font: shape_font,
+            color: Hsla::from(TEXT),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        let shaped = window.text_system().shape_line(
+            edit.value.clone().into(),
+            px(font_size),
+            &shape_runs,
+            None,
+        );
+        let text_width = f32::from(shaped.width);
+        let caret_x = f32::from(shaped.x_for_index(cursor));
+        // Until the row has been measured (only the first frame of a rename that started before any
+        // paint) the offset stays 0 and the box keeps its natural width, so the name still starts at
+        // the left edge. Every later frame has the real width.
+        let (rename_scroll, rename_inner_width) = workspace
+            .inline_title_bounds
+            .borrow()
+            .as_ref()
+            .map(|bounds| {
+                let viewport_width = f32::from(bounds.size.width);
+                (
+                    rename_scroll_offset(caret_x, text_width, viewport_width),
+                    text_width.max(viewport_width) + 2.0,
+                )
+            })
+            .unwrap_or((0.0, text_width + 2.0));
+        let caret_layout = layout.clone();
+        let click_layout = layout.clone();
+        let drag_layout = layout;
+        let rename_weak = weak.clone();
+        let drag_weak = weak.clone();
+        let release_weak = weak.clone();
+        let release_out_weak = weak.clone();
+        let outside_weak = weak;
+        let caret = workspace.caret_visible.then(|| {
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    if let Some(position) = caret_layout.position_for_index(cursor) {
+                        window.paint_quad(fill(
+                            Bounds::new(position, size(px(1.0), caret_layout.line_height())),
+                            TEXT.rgba(),
+                        ));
+                    }
+                },
+            )
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+        });
+        title = title
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, app| {
+                    app.stop_propagation();
+                    let cursor = rename_cursor_for_position(&click_layout, event.position);
+                    let _ = rename_weak.update(app, |this, cx| {
+                        if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                            edit.file_id == file_id && edit.surface == RenameSurface::Header
+                        }) {
+                            apply_rename_pointer_press(edit, cursor, event);
+                            this.reset_caret_blink();
+                        }
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    });
+                },
+            )
+            .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let cursor = rename_cursor_for_position(&drag_layout, event.position);
+                let _ = drag_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        edit.cursor = clamp_char_boundary(&edit.value, cursor);
+                        this.reset_caret_blink();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                let _ = release_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        rename_finish_pointer_selection(edit);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                let _ = release_out_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        rename_finish_pointer_selection(edit);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_down_out(move |_, _, app| {
+                let _ = outside_weak.update(app, |this, cx| {
+                    let _ = this.commit_rename();
+                    cx.notify();
+                });
+            })
+            .child(
+                // The caret canvas is a child of this shifted box, so it travels with the text and
+                // keeps painting at the same index. This mirrors the file-tree rename exactly.
+                div()
+                    .relative()
+                    .left(px(-rename_scroll))
+                    .w(px(rename_inner_width))
+                    .flex_none()
+                    .child(text)
+                    .when_some(caret, |content, caret| content.child(caret)),
+            );
+    } else {
+        let click_text = inline_title_styled_text(filename.clone(), None);
+        let click_layout = click_text.layout().clone();
+        let drag_layout = click_layout.clone();
+        let click_weak = weak.clone();
+        let drag_weak = weak.clone();
+        let release_weak = weak.clone();
+        let release_out_weak = weak;
+        title = title
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, app| {
+                    app.stop_propagation();
+                    let cursor = rename_cursor_for_position(&click_layout, event.position);
+                    let _ = click_weak.update(app, |this, cx| {
+                        this.begin_rename_on(file_id, RenameSurface::Header);
+                        if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                            edit.file_id == file_id && edit.surface == RenameSurface::Header
+                        }) {
+                            apply_rename_pointer_press(edit, cursor, event);
+                        }
+                        this.reset_caret_blink();
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    });
+                },
+            )
+            .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let cursor = rename_cursor_for_position(&drag_layout, event.position);
+                let _ = drag_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        edit.cursor = clamp_char_boundary(&edit.value, cursor);
+                        this.reset_caret_blink();
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, app| {
+                let _ = release_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        rename_finish_pointer_selection(edit);
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, app| {
+                let _ = release_out_weak.update(app, |this, cx| {
+                    if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
+                        edit.file_id == file_id && edit.surface == RenameSurface::Header
+                    }) {
+                        rename_finish_pointer_selection(edit);
+                        cx.notify();
+                    }
+                });
+            })
+            .child(click_text);
+    }
+
+    title.child(bounds_capture)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_editor_block(
+    block: &VisualBlock,
+    source: &str,
+    index: usize,
+    block_count: usize,
+    prepared: Arc<editor_block::PreparedBlock>,
+    round_top: bool,
+    round_bottom: bool,
+    copy_range: Option<Range<usize>>,
+    code_copy_confirmed: bool,
+    source_owner: &Arc<str>,
+    editor_font_size: f32,
+    editor_font_family: &str,
+    code_font_family: &str,
+    reading_mode: bool,
+    show_line_numbers: bool,
+    line_number_gutter_width: f32,
+    outer_number_line: Option<Arc<ShapedLine>>,
+    code_number_line: Option<Arc<ShapedLine>>,
+    row_horizontal_padding: f32,
+    shaped_line: Option<Arc<ShapedLine>>,
+    fast_path_width: f32,
+    ui_zoom: f32,
+    indent_space_advance: f32,
+    readable_width: f32,
+    table_metrics: &Rc<RefCell<EditorTableMetricsCache>>,
+    typography_generation: u64,
+    inline_title: Option<gpui::Stateful<gpui::Div>>,
+    document_id: DocumentId,
+    revision: Revision,
+    inline_image_requests: &Sender<InlineImageRequest>,
+    inline_image_cache: &Rc<RefCell<InlineImageCache>>,
+    viewport_scene: &crate::ui::editor_viewport_paint::ViewportScene,
+    weak: &gpui::WeakEntity<WorkspaceWindow>,
+    window: &mut Window,
+) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
+    let prepared = prepared.as_ref();
+    let style = prepared.primary_style;
+    let is_code = prepared.is_code;
+    let text_font_family = if prepared.use_code_font {
+        code_font_family
+    } else {
+        editor_font_family
+    };
+    let code_local_gutter = if show_line_numbers && block.code_block.is_some() {
+        28.0
+    } else {
+        0.0
+    };
+    let is_rule = prepared.is_rule;
+    let is_blank = prepared.is_blank;
+    let is_hidden_only = prepared.is_hidden_only;
+    let caret_byte = prepared.caret_byte;
+    let hanging_prefix_byte = prepared.hanging_prefix_byte;
+    let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
+    let mut text_layout = None;
+    let standalone_image = prepared.image.clone();
+    let inline_preview = standalone_image.as_ref().and_then(|image| {
+        let target = source.get(image.target.start.0..image.target.end.0)?;
+        if !supported_data_image_target(target) {
+            return None;
+        }
+        let key = image.content_key?;
+        let owner = InlineImageOwner {
+            document_id,
+            revision,
+            line_index: block.line_index,
+        };
+        if let Some(state) = inline_image_cache.borrow_mut().get(key, owner) {
+            return Some(state);
+        }
+        let request = InlineImageRequest {
+            key,
+            target: target.to_owned(),
+        };
+        if inline_image_requests.try_send(request).is_ok() {
+            inline_image_cache.borrow_mut().mark_pending(key, owner);
+        }
+        Some(InlineImageState::Pending)
+    });
+
+    // Indentation guides represent source indentation, not presentation wrapping. Derive the
+    // levels from the Markdown source line so hidden markers/replacements cannot invent guides.
+    // The guide itself is clipped to the first shaped row below, so a soft-wrapped continuation
+    // does not look like another source-level indent (matching Obsidian's source hierarchy cue).
+    let source_line = source
+        .get(block.source.start.0..block.source.end.0)
+        .unwrap_or("");
+    let indent_guides = if is_code {
+        0
+    } else {
+        editor_block::indent_guide_count(source_line)
+    };
+    let inner = if let Some(table) = block.table_row.as_ref() {
+        if table.kind == MarkdownTableRowKind::Separator {
+            // The Markdown delimiter row is structural syntax. Keep it represented by a compact
+            // rule so source-line mapping remains stable without displaying raw `---` markers.
+            div()
+                .w_full()
+                .h(px(1.0 * ui_zoom))
+                .bg(BORDER)
+                .cursor(CursorStyle::IBeam)
+        } else {
+            let is_header = table.kind == MarkdownTableRowKind::Header;
+            let mut row = div()
+                .w_full()
+                .min_w(rems(0.0 / 16.0))
+                .min_h(px(editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale))
+                .flex()
+                .border_l_1()
+                .border_r_1()
+                .border_b_1()
+                .border_color(BORDER)
+                .font_family(text_font_family.to_owned())
+                .text_size(px(editor_block::font_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale))
+                .text_color(TEXT)
+                .cursor(CursorStyle::IBeam);
+            if is_header {
+                row = row.border_t_1().bg(BG_SELECTED.with_alpha(0.35));
+            }
+            // Column widths belong to the whole table, not to this row: the projection measured the
+            // widest cell and the longest unbreakable word of every column, and every row of a table
+            // carries the same shared metrics, so a table scrolled to its body still lines up with
+            // the same table rendered with its header on screen.
+            let metrics = table_column_metrics_px(
+                &table.columns,
+                table_metrics,
+                typography_generation,
+                text_font_family,
+                editor_block::font_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale,
+                window,
+            );
+            let cell_padding = TABLE_CELL_PADDING_X * ui_zoom;
+            // Only what is left of the row after its own edge and every cell's chrome can hold text.
+            let box_widths =
+                table_cell_box_widths(&metrics.min, &metrics.max, readable_width, cell_padding);
+            // One geometry per cell, filled in by the cell itself at prepaint. The row carries them
+            // rather than a layout of its own, because the table places the cells and there is no
+            // single layout whose x-coordinates describe the row.
+            let cell_geometries = Rc::new(RefCell::new(Vec::new()));
+            for (cell_index, cell) in table.cells.iter().enumerate() {
+                // Text now wraps instead of being clipped, so alignment has to be expressed on the
+                // text itself: `justify_*` can only place the whole text block, which would leave
+                // every wrapped line left-aligned. A column stack with `justify_center` centres the
+                // text vertically (the row stretches every cell to its full height, so the cell
+                // borders still meet), and its default `align-items: stretch` gives the text the
+                // cell's full width, which is what `text_align` needs to align individual lines.
+                let mut cell_view = div()
+                    .w(px(box_widths.get(cell_index).copied().unwrap_or(0.0)))
+                    .flex_shrink_0()
+                    .px(px(cell_padding))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .text_align(match cell.alignment {
+                        MarkdownTableAlignment::Center => TextAlign::Center,
+                        MarkdownTableAlignment::Right => TextAlign::Right,
+                        MarkdownTableAlignment::Default | MarkdownTableAlignment::Left => {
+                            TextAlign::Left
+                        }
+                    });
+                if cell_index > 0 {
+                    cell_view = cell_view.border_l_1().border_color(BORDER);
+                }
+                // The cell draws the row's own prepared text, sliced to the bytes this cell owns.
+                // The row's visible text is exactly the cells concatenated -- the projection hides
+                // the pipes between them -- so the slice *is* the cell's text, and, unlike a string
+                // rebuilt from the cell here, it carries the row's highlights: the writer's
+                // selection, the search matches and the spoken chunk all address visible bytes of
+                // the row, so the slice is the whole of what stands between a table and a
+                // selection that paints.
+                let slice = prepared.text.get(cell.visible.clone()).unwrap_or("");
+                let mut highlights = clip_highlights(&prepared.highlights, cell.visible.clone());
+                if is_header {
+                    // The header is bold. The weight is written onto the highlights the row already
+                    // carries rather than added as a range of its own: those highlights partition
+                    // the cell's bytes, and a second entry over the same byte would be a competing
+                    // answer for it.
+                    for (_, style) in highlights.iter_mut() {
+                        style.font_weight = Some(FontWeight::BOLD);
+                    }
+                }
+                let content = StyledText::new(slice.to_owned()).with_highlights(highlights);
+                let layout = EditorTextLayout::Rich(content.layout().clone());
+                let visible_offset = cell.visible.start;
+                let cell_capture = cell_geometries.clone();
+                cell_view = cell_view.child(content).child(
+                    canvas(
+                        move |bounds, _, _| {
+                            cell_capture.borrow_mut().push(EditorPointerCellLayout {
+                                bounds,
+                                layout: layout.clone(),
+                                visible_offset,
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+                row = row.child(cell_view);
+            }
+            text_layout = Some(PendingEditorBlockLayout {
+                layout: None,
+                visible_offset: 0,
+                cells: cell_geometries,
+            });
+            row
+        }
+    } else if is_code {
+        let line_height =
+            px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
+        let code_available_width =
+            (fast_path_width - (36.0 + code_local_gutter) * ui_zoom).max(1.0);
+        let cached_line = shaped_line
+            .as_ref()
+            .filter(|line| f32::from(line.width) <= code_available_width)
+            .cloned();
+        let mut row = div()
+            .relative()
+            .w_full()
+            .min_w(rems(0.0 / 16.0))
+            .min_h(px(if reading_mode {
+                31.0 * ui_zoom
+            } else {
+                editor_block::line_height_px_for_mode(style, false) * font_scale
+            }))
+            .bg(BG_CODE)
+            .pl(px((18.0 + code_local_gutter) * ui_zoom))
+            .pr(rems(18.0 / 16.0))
+            .pt(px(if reading_mode {
+                (if round_top { 10.0 } else { 3.0 }) * ui_zoom
+            } else {
+                0.0
+            }))
+            .pb(px(if reading_mode {
+                (if round_bottom { 10.0 } else { 3.0 }) * ui_zoom
+            } else {
+                0.0
+            }))
+            .font_family(code_font_family.to_owned())
+            .text_size(px(
+                editor_block::font_px_for_mode(style, reading_mode) * font_scale
+            ))
+            .line_height(line_height)
+            .text_color(CODE)
+            .whitespace_normal()
+            .cursor(CursorStyle::IBeam);
+        if let Some(line) = cached_line {
+            let (text, layout) = editor_shaped_line_canvas(line, line_height);
+            text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
+            row = row.child(text);
+        } else {
+            let text =
+                StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights.clone());
+            let layout = text.layout().clone();
+            text_layout = Some(PendingEditorBlockLayout::text(
+                EditorTextLayout::Rich(layout),
+                0,
+            ));
+            row = row.child(text);
+        }
+        if let Some(number_line) = code_number_line {
+            row = row.child(
+                div()
+                    .absolute()
+                    .left(px(8.0 * ui_zoom))
+                    .top(px(if reading_mode {
+                        (if round_top { 10.0 } else { 3.0 }) * ui_zoom
+                    } else {
+                        0.0
+                    }))
+                    .w(px(code_local_gutter * ui_zoom))
+                    .h(line_height)
+                    .overflow_hidden()
+                    .child(editor_shaped_number_canvas(
+                        number_line,
+                        line_height,
+                        px(6.0 * ui_zoom),
+                    )),
+            );
+        }
+        if round_top {
+            row = row.rounded_t_md();
+        }
+        if round_bottom {
+            row = row.rounded_b_md();
+        }
+        if let Some(caret_byte) = caret_byte {
+            if prepared.text.is_empty() {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .left(px((18.0 + code_local_gutter) * ui_zoom))
+                        .top(px((if round_top { 11.0 } else { 4.0 }) * ui_zoom))
+                        .w(rems(1.0 / 16.0))
+                        .h(rems(20.0 / 16.0))
+                        .bg(TEXT),
+                );
+            } else if let Some(caret_layout) = text_layout
+                .as_ref()
+                .and_then(|pending| pending.layout.clone())
+            {
+                row = row.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            if let Some(position) =
+                                caret_layout.caret_position_for_index(caret_byte)
+                            {
+                                window.paint_quad(fill(
+                                    gpui::Bounds::new(
+                                        position,
+                                        size(px(1.0), caret_layout.line_height()),
+                                    ),
+                                    TEXT.rgba(),
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+            }
+        }
+        if let Some(copy_range) = copy_range {
+            let language = crate::ui::syntax::normalize_language(block.code_language.as_deref())
+                .map(str::to_ascii_uppercase);
+            let copy_source = Arc::clone(source_owner);
+            let copy_weak = (*weak).clone();
+            // Bound before the closure so the handler can name the note this block belongs to: the
+            // confirmation is addressed by (document, block), because every note has a block 3.
+            let copy_document = document_id;
+            let copy_label = if code_copy_confirmed {
+                "COPIED"
+            } else {
+                "COPY"
+            };
+            let copy_label_color = if code_copy_confirmed {
+                ACCENT
+            } else {
+                TEXT_MUTED
+            };
+            row = row.child(
+                div()
+                    .absolute()
+                    .top(rems(7.0 / 16.0))
+                    .right(rems(10.0 / 16.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when_some(language, |controls, language| {
+                        controls.child(
+                            div()
+                                .h(rems(22.0 / 16.0))
+                                .px_2()
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .text_size(rems(9.5 / 16.0))
+                                .text_color(TEXT_MUTED)
+                                .child(language),
+                        )
+                    })
+                    .child(
+                        // The control is drawn at its own size and **hit** at a larger one. The
+                        // word COPY is only as wide as its glyphs, which is a target a reader has
+                        // to aim at; the report asked for a bigger reacting area without a bigger
+                        // drawn one. So the label becomes a pure visual (it carries no handlers and
+                        // no id of its own) and an invisible cover laid over it — and a few pixels
+                        // past it on every side — takes the press. The hover feedback stays on the
+                        // label through a group, so the highlight is still exactly the size of the
+                        // control. The cover's left inset is smaller than the row's gap so it can
+                        // never reach the language chip beside it.
+                        div()
+                            .relative()
+                            .flex_none()
+                            .group(SharedString::from(format!("code-copy-group-{index}")))
+                            .child(
+                                div()
+                                    .h(rems(22.0 / 16.0))
+                                    .min_w(rems(CODE_COPY_CONTROL_MIN_WIDTH / 16.0))
+                                    .px_2()
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(rems(10.0 / 16.0))
+                                    .text_color(copy_label_color)
+                                    .group_hover(
+                                        SharedString::from(format!("code-copy-group-{index}")),
+                                        |style| style.bg(BG_HOVER).text_color(TEXT),
+                                    )
+                                    .child(copy_label),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("code-copy-{index}")))
+                                    .absolute()
+                                    .top(px(-4.0))
+                                    .bottom(px(-4.0))
+                                    .right(px(-6.0))
+                                    .left(px(-3.0))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, app| {
+                                        app.stop_propagation();
+                                        let copy_text = copy_source
+                                            .get(copy_range.clone())
+                                            .map(|body| body.strip_suffix('\n').unwrap_or(body))
+                                            .unwrap_or("")
+                                            .to_owned();
+                                        app.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text,
+                                        ));
+                                        let _ = copy_weak.update(app, |this, cx| {
+                                            this.show_notice("Code copied");
+                                            this.confirm_code_copy(copy_document, index, cx);
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    ),
+            );
+        }
+        row
+    } else if let (Some(image_meta), Some(preview)) = (standalone_image.as_ref(), inline_preview) {
+        let indent = editor_block::indent_guide_step(indent_space_advance) * indent_guides as f32;
+        match preview {
+            InlineImageState::Ready {
+                image,
+                width,
+                height,
+            } => {
+                let natural_width = width.max(1) as f32;
+                let natural_height = height.max(1) as f32;
+                let max_width = (readable_width - indent).max(32.0);
+                let max_height = 420.0 * ui_zoom;
+                let image_scale = (max_width / natural_width)
+                    .min(max_height / natural_height)
+                    .min(1.0)
+                    .clamp(0.01, 1.0);
+                let display_width = (natural_width * image_scale).max(1.0);
+                let display_height = (natural_height * image_scale).max(1.0);
+                let render_image = image.clone();
+                div()
+                    .relative()
+                    .w_full()
+                    .min_h(px(display_height))
+                    .pl(px(indent))
+                    .cursor(CursorStyle::IBeam)
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let _ = window.paint_image(
+                                    bounds,
+                                    Default::default(),
+                                    render_image.clone(),
+                                    0,
+                                    false,
+                                );
+                            },
+                        )
+                        .w(px(display_width))
+                        .h(px(display_height)),
+                    )
+            }
+            InlineImageState::Pending => div()
+                .w_full()
+                .pl(px(indent))
+                .font_family(text_font_family.to_owned())
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    style,
+                    reading_mode,
+                ) * font_scale))
+                .text_color(TEXT_MUTED)
+                .cursor(CursorStyle::IBeam)
+                .child(image_meta.label.clone()),
+            InlineImageState::Failed => div()
+                .w_full()
+                .pl(px(indent))
+                .font_family(text_font_family.to_owned())
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    style,
+                    reading_mode,
+                ) * font_scale))
+                .text_color(TEXT_MUTED)
+                .cursor(CursorStyle::IBeam)
+                .child("IMAGE · preview unavailable"),
+        }
+    } else if is_hidden_only {
+        div().w_full().h(px(if reading_mode {
+            EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom
+        } else {
+            editor_block::line_height_px_for_mode(
+                inkvault_core::display_map::TextStyleId::Body,
+                false,
+            ) * font_scale
+        }))
+    } else if is_rule {
+        div()
+            .w_full()
+            .h(px(if reading_mode {
+                38.0 * ui_zoom
+            } else {
+                editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    false,
+                ) * font_scale
+            }))
+            .flex()
+            .items_center()
+            .child(div().w_full().border_t_1().border_color(BORDER))
+    } else if is_blank {
+        let mut blank = div()
+            .relative()
+            .w_full()
+            .h(px(if reading_mode {
+                EDITOR_BLANK_LINE_HEIGHT * ui_zoom
+            } else {
+                editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    false,
+                ) * font_scale
+            }))
+            .cursor(CursorStyle::IBeam);
+        if caret_byte == Some(0) {
+            blank = blank.child(
+                div()
+                    .absolute()
+                    .left(rems(0.0 / 16.0))
+                    .top(rems(4.0 / 16.0))
+                    .w(rems(1.0 / 16.0))
+                    .h(rems(20.0 / 16.0))
+                    .bg(TEXT),
+            );
+        }
+        blank
+    } else {
+        let split_prefix = hanging_prefix_byte
+            .map(|prefix| clamp_char_boundary(&prepared.text, prefix))
+            .filter(|prefix| *prefix > 0 && *prefix < prepared.text.len());
+
+        if let Some(prefix_byte) = split_prefix {
+            let prefix = StyledText::new(prepared.text[..prefix_byte].to_owned())
+                .with_highlights(clip_highlights(&prepared.highlights, 0..prefix_byte));
+            let prefix_layout = EditorTextLayout::Rich(prefix.layout().clone());
+            let body_text =
+                StyledText::new(prepared.text[prefix_byte..].to_owned()).with_highlights(
+                    clip_highlights(&prepared.highlights, prefix_byte..prepared.text.len()),
+                );
+            let layout = EditorTextLayout::Rich(body_text.layout().clone());
+            text_layout = Some(PendingEditorBlockLayout::text(layout.clone(), prefix_byte));
+            // Both halves of the row are outlined from the *same* range set. The ranges are
+            // row-relative and each overlay clamps to its own half, so the split never has to be
+            // applied to them -- it only has to be named. That is the difference between a marker
+            // row whose match is drawn over the body it is actually in and one whose match is drawn
+            // over the marker, or, as it was, not drawn at all: the overlay used to be built only on
+            // the unsplit path, so every list item and every indented row lost its highlight.
+            let find_ranges = prepared.find_match_ranges.as_slice();
+            let active_find = prepared.active_find_match.as_ref();
+            let prefix_outlines =
+                find_match_outline_overlay(prefix_layout.clone(), 0, find_ranges, active_find);
+            let body_outlines =
+                find_match_outline_overlay(layout.clone(), prefix_byte, find_ranges, active_find);
+            let mut row = div()
+                .relative()
+                .w_full()
+                .min_w(rems(0.0 / 16.0))
+                .flex()
+                .items_start()
+                .font_family(text_font_family.to_owned())
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    style,
+                    reading_mode,
+                ) * font_scale))
+                .text_color(editor_block::color(style))
+                .cursor(CursorStyle::IBeam)
+                .child(div().flex_none().whitespace_nowrap().child(prefix))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(rems(0.0 / 16.0))
+                        .whitespace_normal()
+                        .child(body_text),
+                );
+            if let Some(outlines) = prefix_outlines {
+                row = row.child(outlines);
+            }
+            if let Some(outlines) = body_outlines {
+                row = row.child(outlines);
+            }
+            if let Some(caret_byte) = caret_byte {
+                let (caret_layout, caret_index) = if caret_byte < prefix_byte {
+                    (prefix_layout, caret_byte)
+                } else {
+                    (layout, caret_byte.saturating_sub(prefix_byte))
+                };
+                row = row.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            if let Some(position) =
+                                caret_layout.caret_position_for_index(caret_index)
+                            {
+                                window.paint_quad(fill(
+                                    gpui::Bounds::new(
+                                        position,
+                                        size(px(1.0), caret_layout.line_height()),
+                                    ),
+                                    TEXT.rgba(),
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+            }
+            row
+        } else {
+            let line_height =
+                px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
+            let cached_line = shaped_line
+                .as_ref()
+                .filter(|line| f32::from(line.width) <= fast_path_width)
+                .cloned();
+            let mut row = div()
+                .relative()
+                .w_full()
+                .min_w(rems(0.0 / 16.0))
+                .font_family(text_font_family.to_owned())
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(line_height)
+                .text_color(editor_block::color(style))
+                .cursor(CursorStyle::IBeam)
+                .whitespace_normal();
+            if let Some(line) = cached_line {
+                let (text, bounds) = crate::ui::editor_viewport_paint::line_placeholder(
+                    line.clone(),
+                    line_height,
+                    (*viewport_scene).clone(),
+                );
+                text_layout = Some(PendingEditorBlockLayout::text(
+                    EditorTextLayout::Shaped(EditorShapedLineLayout {
+                        line,
+                        bounds,
+                        line_height,
+                    }),
+                    0,
+                ));
+                row = row.child(text);
+            } else {
+                let text = StyledText::new(prepared.text.clone())
+                    .with_highlights(prepared.highlights.clone());
+                let layout = text.layout().clone();
+                // The "line being spoken" band is one *visual row*, so it cannot be an entry in
+                // `prepared.highlights`: those are byte ranges over the row's text, and the wrap
+                // points that would split a long source line into rows only exist once the layout
+                // has shaped it. It is painted here instead, from the shaped layout.
+                let band = prepared.read_aloud_byte.map(|byte| {
+                    let band_layout = EditorTextLayout::Rich(layout.clone());
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            // No extent means no band. Falling back to the container width would
+                            // paint a stripe across the whole column -- a wrong answer rather than a
+                            // degraded one, and exactly the defect this replaced.
+                            let Some((top, width)) = band_layout.spoken_row_extent(byte) else {
+                                return;
+                            };
+                            // The row begins at the layout's left edge -- gpui paints every wrapped
+                            // row from `origin.x` -- so the band needs the row's top and width and
+                            // nothing else. The top comes from the same row index as the width, so
+                            // the two can never disagree by a row.
+                            window.paint_quad(fill(
+                                gpui::Bounds::new(
+                                    gpui::Point::new(band_layout.bounds().left(), top),
+                                    size(width, band_layout.line_height()),
+                                ),
+                                READ_ALOUD_LINE_BG.rgba(),
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0))
+                    .size_full()
+                });
+                // Every find-bar match is *outlined* rather than filled, so the matched text keeps its
+                // own background and the only filled match is the one the steppers are on. The
+                // outline cannot be an entry in `prepared.highlights`: `HighlightStyle` has no border
+                // field, so it has to be a quad painted over the text -- and a quad needs a
+                // rectangle, which for a soft-wrapped match is one rectangle per visual row. The
+                // row's whole visible text is one layout on this path, so it starts at byte zero.
+                let match_outlines = find_match_outline_overlay(
+                    EditorTextLayout::Rich(layout.clone()),
+                    0,
+                    &prepared.find_match_ranges,
+                    prepared.active_find_match.as_ref(),
+                );
+                text_layout = Some(PendingEditorBlockLayout::text(
+                    EditorTextLayout::Rich(layout),
+                    0,
+                ));
+                row = row.child(text);
+                // The band is added *after* the text child, not before it. The spoken chunk is
+                // already painted as an opaque `search_match` background by the text element
+                // itself, so a sibling placed before it is covered completely — which is exactly
+                // why the band was invisible over the chunk. Painting it on top makes it composite
+                // over the chunk colour and therefore visible in both themes; the cost is the faint
+                // tint it leaves on the glyphs of that one row.
+                if let Some(band) = band {
+                    row = row.child(band);
+                }
+                // The outline goes last: it is a stroke *over* the glyphs, so anything painted after
+                // it would cut the box apart.
+                if let Some(outlines) = match_outlines {
+                    row = row.child(outlines);
+                }
+            }
+            if let Some(caret_byte) = caret_byte
+                && let Some(caret_layout) = text_layout
+                    .as_ref()
+                    .and_then(|pending| pending.layout.clone())
+            {
+                row = row.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            if let Some(position) =
+                                caret_layout.caret_position_for_index(caret_byte)
+                            {
+                                window.paint_quad(fill(
+                                    gpui::Bounds::new(
+                                        position,
+                                        size(px(1.0), caret_layout.line_height()),
+                                    ),
+                                    TEXT.rgba(),
+                                ));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+            }
+            if style == inkvault_core::display_map::TextStyleId::Quote {
+                row = row
+                    .border_l_2()
+                    .border_color(BORDER)
+                    .pl_3()
+                    .text_color(TEXT_MUTED);
+            }
+            row
+        }
+    };
+
+    let heading_top = if reading_mode {
+        match style {
+            inkvault_core::display_map::TextStyleId::Heading1 => 18.0 * ui_zoom,
+            inkvault_core::display_map::TextStyleId::Heading2 => 14.0 * ui_zoom,
+            inkvault_core::display_map::TextStyleId::Heading3
+            | inkvault_core::display_map::TextStyleId::Heading => 10.0 * ui_zoom,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let heading_bottom = if reading_mode {
+        match style {
+            inkvault_core::display_map::TextStyleId::Heading1 => 8.0 * ui_zoom,
+            inkvault_core::display_map::TextStyleId::Heading2 => 6.0 * ui_zoom,
+            inkvault_core::display_map::TextStyleId::Heading3
+            | inkvault_core::display_map::TextStyleId::Heading => 4.0 * ui_zoom,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+
+    // Indent markers are source-column geometry: one level is exactly four literal source spaces.
+    // Use GPUI's measured advance for the space glyph from the editor font. `ch` is the advance of
+    // `0`, which is materially wider in proportional fonts and was the actual 2x offset bug.
+    let inline_title_height = if inline_title.is_some() {
+        INLINE_TITLE_ROW_HEIGHT * ui_zoom
+    } else {
+        0.0
+    };
+    let mut content = div().relative().w_full();
+    if indent_guides > 0 {
+        let guide_step = editor_block::indent_guide_step(indent_space_advance);
+        let mut guide_layer = div()
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0));
+        for level in 0..indent_guides {
+            guide_layer = guide_layer.child(
+                div()
+                    .absolute()
+                    .left(px(guide_step * (level + 1) as f32 - 1.0))
+                    .top(px(inline_title_height + 2.0 * ui_zoom))
+                    .h(px((editor_block::line_height_px_for_mode(
+                        style,
+                        reading_mode,
+                    ) * font_scale
+                        - 4.0)
+                        .max(1.0)))
+                    .w(px(1.0))
+                    .bg(BORDER),
+            );
+        }
+        content = content.child(guide_layer);
+    }
+    if let Some(title) = inline_title {
+        content = content.child(title);
+    }
+    let mut content = content.child(inner);
+    if reading_mode && is_code && round_top {
+        content = content.mt_1();
+    }
+    if reading_mode && is_code && round_bottom {
+        content = content.mb_1();
+    }
+    let top_padding = if index == 0 {
+        EDITOR_TOP_PADDING * ui_zoom
+    } else if is_code {
+        0.0
+    } else {
+        heading_top
+    };
+    if top_padding > 0.0 {
+        content = content.pt(px(top_padding));
+    }
+    let bottom_padding = if index + 1 == block_count {
+        EDITOR_BOTTOM_PADDING * ui_zoom
+    } else if is_code {
+        0.0
+    } else {
+        heading_bottom
+    };
+    if bottom_padding > 0.0 {
+        content = content.pb(px(bottom_padding));
+    }
+
+    let content = content.max_w(px(readable_width)).mx_auto();
+    let mut row = div()
+        .relative()
+        .id(("editor-block", block.line_index))
+        .w_full()
+        .px(px(row_horizontal_padding * ui_zoom))
+        .child(content);
+    if let Some(number_line) = outer_number_line {
+        let number_top = top_padding
+            + if index == 0 {
+                INLINE_TITLE_ROW_HEIGHT * ui_zoom
+            } else {
+                0.0
+            }
+            + if reading_mode && is_code {
+                (if round_top { 10.0 } else { 3.0 }) * ui_zoom
+            } else {
+                0.0
+            };
+        let number_line_height =
+            px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
+        // This gutter is anchored to the editor viewport itself, not to the centered readable
+        // column. With the tree visible it sits directly beside the tree; in editor-focus mode it
+        // reaches the window's visible left edge. The thin bottom border separates source rows.
+        row = row.child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(number_top))
+                .w(px(line_number_gutter_width.max(1.0)))
+                .h(number_line_height)
+                .pr(px(8.0 * ui_zoom))
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(if is_code {
+                    editor_shaped_number_canvas(number_line, number_line_height, px(0.0))
+                        .into_any_element()
+                } else {
+                    crate::ui::editor_viewport_paint::number_placeholder(
+                        number_line,
+                        number_line_height,
+                        px(0.0),
+                        (*viewport_scene).clone(),
+                    )
+                    .into_any_element()
+                }),
+        );
+    }
+
+    (row, text_layout)
+}

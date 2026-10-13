@@ -1,0 +1,2404 @@
+//! The settings window — its own OS window, its own navigation and its own sections.
+//!
+//! Split out of `window.rs` in iteration 68. The code is moved verbatim; `use super::*` reaches the
+//! helpers it already used when it lived in the parent module, including the shared
+//! `SettingsSection` / `FontSettingTarget` enums, which the workspace's own settings overlay still
+//! uses and which therefore stay in `mod.rs`.
+
+use super::*;
+
+/// Standalone settings root. Settings keep their own presentation state, while every mutation is
+/// mirrored back to the originating workspace on that window's GPUI context. This keeps Settings
+/// a real independent OS window instead of a modal layer over the editor.
+pub struct SettingsWindow {
+    settings: AppSettings,
+    section: SettingsSection,
+    tree_sort: TreeSortMode,
+    available_fonts: Vec<String>,
+    font_picker: Option<FontSettingTarget>,
+    font_picker_list: ListState,
+    font_catalog_loading: bool,
+    target_workspace: AnyWindowHandle,
+    plugin_store: PluginStore,
+    plugin_catalog: PluginCatalog,
+    plugin_operation_in_flight: bool,
+    plugin_status: Option<String>,
+    theme_preview_original: Option<ThemeSelection>,
+    theme_operation_in_flight: bool,
+    theme_status: Option<String>,
+    _theme_appearance_subscription: gpui::Subscription,
+}
+
+fn validate_tts_manifest_exports(
+    manifest: &crate::plugins::manifest::PluginManifest,
+    exports: &[inkvault_plugin_runtime::TtsProviderInfo],
+) -> Result<(), String> {
+    if exports.len() != manifest.tts_providers.len() {
+        return Err(format!(
+            "manifest declares {} TTS provider(s) but component exports {}",
+            manifest.tts_providers.len(),
+            exports.len()
+        ));
+    }
+    for declared in &manifest.tts_providers {
+        let exported = exports
+            .iter()
+            .find(|provider| provider.id == declared.id)
+            .ok_or_else(|| format!("component does not export TTS provider `{}`", declared.id))?;
+        let exported_voices = exported
+            .voices
+            .iter()
+            .map(|voice| voice.id.as_str())
+            .collect::<Vec<_>>();
+        let declared_voices = declared
+            .voices
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let exported_models = exported
+            .models
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let declared_models = declared
+            .models
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if exported.name != declared.name
+            || exported.default_voice_id != declared.default_voice
+            || exported.default_model != declared.default_model
+            || exported.requires_network != declared.requires_network
+            || exported.supports_language != declared.supports_language
+            || exported.supports_speed != declared.supports_speed
+            || exported.supports_style != declared.supports_style
+            || exported_voices != declared_voices
+            || exported_models != declared_models
+        {
+            return Err(format!(
+                "component metadata for TTS provider `{}` does not match plugin.toml",
+                declared.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl SettingsWindow {
+    #[must_use]
+    pub fn new(
+        settings: AppSettings,
+        tree_sort: TreeSortMode,
+        mut available_fonts: Vec<String>,
+        target_workspace: AnyWindowHandle,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
+            theme::on_system_appearance(window.appearance(), cx);
+        });
+        available_fonts.extend([
+            settings.ui_font_family.clone(),
+            settings.tree_font_family.clone(),
+            settings.editor_font_family.clone(),
+            settings.code_font_family.clone(),
+        ]);
+        available_fonts = with_recommended_fonts(available_fonts);
+        let font_catalog = FontCatalogWorker::spawn(available_fonts.clone());
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = font_catalog.results.recv().await else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.font_catalog_loading = false;
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = this.update(cx, move |settings, cx| {
+                settings.font_catalog_loading = false;
+                match result {
+                    Ok(fonts) => {
+                        settings.available_fonts = with_recommended_fonts(fonts);
+                        settings
+                            .font_picker_list
+                            .reset(settings.available_fonts.len());
+                    }
+                    Err(message) => {
+                        tracing::warn!(%message, "installed font catalog failed in Settings");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        let plugin_store = PluginStore::system();
+        let plugin_catalog = plugin_store.discover();
+        let section = SettingsSection::from_preference(settings.last_settings_section);
+        Self {
+            settings,
+            section,
+            tree_sort,
+            font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(48.0)),
+            available_fonts,
+            font_picker: None,
+            font_catalog_loading: true,
+            target_workspace,
+            plugin_store,
+            plugin_catalog,
+            plugin_operation_in_flight: false,
+            plugin_status: None,
+            theme_preview_original: None,
+            theme_operation_in_flight: false,
+            theme_status: None,
+            _theme_appearance_subscription: theme_appearance_subscription,
+        }
+    }
+
+    fn apply_to_workspace(&mut self, cx: &mut Context<Self>) {
+        self.settings.normalize();
+        let settings = self.settings.clone();
+        let tree_sort = self.tree_sort;
+        let target_workspace = self.target_workspace;
+        let Some(target) = target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let _ = target.update(cx, move |workspace, window, cx| {
+                let reading_changed = workspace.app.settings.reading_mode != settings.reading_mode;
+                let zoom_changed =
+                    (workspace.app.settings.ui_zoom - settings.ui_zoom).abs() >= f32::EPSILON;
+                let top_line = workspace.editor_list.logical_scroll_top().item_ix;
+                let top_source_line = workspace.editor.source_line_for_block_index(top_line);
+                workspace.app.settings = settings.clone();
+                workspace.git.next_auto_commit_due = None;
+                workspace.read_aloud.follow = settings.read_aloud.follow;
+                workspace.read_aloud_backend = workspace
+                    .read_aloud_backend_from_settings()
+                    .unwrap_or(SpeechBackend::System);
+                workspace.search.loose_search = settings.loose_search;
+                workspace.app.sidebar_visible = settings.sidebar_visible;
+                workspace.vault.tree_sort = tree_sort;
+                workspace.sidebar_resize_active = false;
+                if zoom_changed {
+                    window.set_rem_size(px(BASE_REM_SIZE * settings.ui_zoom));
+                }
+                workspace.editor.invalidate_projection();
+                workspace.editor_list_document = None;
+                workspace.editor_list_revision = None;
+                if reading_changed {
+                    workspace.editor.pending_scroll_source_line = Some(top_source_line);
+                    workspace.editor.pending_scroll_line = None;
+                } else {
+                    // The list is rebuilt below (`editor_list_document = None`), which drops its scroll
+                    // offset, so *every* non-reading-mode setting change has to re-arm the top block
+                    // or the editor snaps to the top of the note. This used to be `else if
+                    // zoom_changed`, which left the spell-check toggle (and show-source, editor width,
+                    // line numbers, minimap, tree sort, ...) with no anchor at all -- turning system
+                    // spell checking off scrolled the reader to the start of the file.
+                    workspace.editor.pending_scroll_line = Some(top_line);
+                    workspace.editor.pending_scroll_source_line = None;
+                }
+                workspace.reset_minimap_for_navigation();
+                workspace.mark_session_dirty();
+                workspace.persist_app_settings();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn begin_theme_preview(&mut self) {
+        if self.theme_preview_original.is_none() {
+            self.theme_preview_original = Some(self.settings.theme.clone());
+        }
+    }
+
+    fn preview_theme_mode(&mut self, mode: ThemeModePreference, cx: &mut Context<Self>) {
+        self.begin_theme_preview();
+        self.settings.theme.mode = mode;
+        theme::preview_selection(cx, self.settings.theme.clone());
+        self.theme_status = Some(format!(
+            "Previewing {} mode — Apply keeps this selection.",
+            match mode {
+                ThemeModePreference::System => "System",
+                ThemeModePreference::Light => "Light",
+                ThemeModePreference::Dark => "Dark",
+            }
+        ));
+        cx.notify();
+    }
+
+    fn preview_theme_variant(
+        &mut self,
+        appearance: theme::ThemeAppearance,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_theme_preview();
+        match appearance {
+            theme::ThemeAppearance::Light => self.settings.theme.light = name.clone(),
+            theme::ThemeAppearance::Dark => self.settings.theme.dark = name.clone(),
+        }
+        theme::preview_selection(cx, self.settings.theme.clone());
+        self.theme_status = Some(format!(
+            "Preview selection changed to {name}. The currently active appearance updates immediately."
+        ));
+        cx.notify();
+    }
+
+    fn preview_default_theme(&mut self, cx: &mut Context<Self>) {
+        self.begin_theme_preview();
+        self.settings.theme = ThemeSelection::default();
+        theme::preview_selection(cx, self.settings.theme.clone());
+        self.theme_status = Some("Previewing InkVault default theme selection.".into());
+        cx.notify();
+    }
+
+    fn commit_theme_preview(&mut self, cx: &mut Context<Self>) {
+        if self.theme_preview_original.is_none() {
+            return;
+        }
+        self.settings.normalize();
+        let selection = self.settings.theme.clone();
+        self.theme_preview_original = None;
+        theme::commit_selection(cx, selection.clone());
+        self.theme_status = Some("Theme selection saved.".into());
+        if let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() {
+            cx.spawn(async move |_, cx| {
+                let _ = target.update(cx, move |workspace, _, cx| {
+                    workspace.app.settings.theme = selection;
+                    // A color-only change is paint state: do not invalidate Markdown projection,
+                    // editor list identity, source maps, or the search/index path.
+                    workspace.persist_app_settings();
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else if let Err(error) = save_settings(&self.settings) {
+            self.theme_status = Some(format!("Theme settings could not be saved: {error}"));
+        }
+        cx.notify();
+    }
+
+    pub fn cancel_theme_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(original) = self.theme_preview_original.take() else {
+            return;
+        };
+        self.settings.theme = original;
+        theme::cancel_preview(cx);
+        self.theme_status = Some("Theme preview cancelled.".into());
+        cx.notify();
+    }
+
+    fn reload_themes(&mut self, cx: &mut Context<Self>) {
+        if self.theme_operation_in_flight {
+            return;
+        }
+        self.theme_operation_in_flight = true;
+        self.theme_status = Some("Reloading local theme files…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task = gpui::background_executor().spawn(async { theme::loader::load_registry() });
+            let bundle = task.await;
+            let diagnostic_count = bundle.diagnostics.len();
+            let _ = this.update(cx, move |settings, cx| {
+                theme::replace_registry(cx, bundle);
+                settings.theme_operation_in_flight = false;
+                settings.theme_status = Some(if diagnostic_count == 0 {
+                    "Themes reloaded.".into()
+                } else {
+                    format!("Themes reloaded with {diagnostic_count} diagnostic(s).")
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_local_theme(&mut self, cx: &mut Context<Self>) {
+        if self.theme_operation_in_flight {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(theme_prompt_options());
+        self.theme_operation_in_flight = true;
+        self.theme_status = Some("Choose an InkVault theme-family JSON file…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.theme_operation_in_flight = false;
+                    settings.theme_status = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let Some(selected) = paths.into_iter().next() else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.theme_operation_in_flight = false;
+                    settings.theme_status = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let task = gpui::background_executor()
+                .spawn(async move { theme::loader::install_theme_file(&selected) });
+            let result = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.theme_operation_in_flight = false;
+                match result {
+                    Ok((destination, bundle)) => {
+                        let diagnostic_count = bundle.diagnostics.len();
+                        theme::replace_registry(cx, bundle);
+                        settings.theme_status = Some(if diagnostic_count == 0 {
+                            format!("Installed {}.", destination.display())
+                        } else {
+                            format!(
+                                "Installed {} with {diagnostic_count} load diagnostic(s).",
+                                destination.display()
+                            )
+                        });
+                    }
+                    Err(error) => {
+                        settings.theme_status = Some(format!("Theme install failed: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn publish_plugin_catalog(
+        target_workspace: AnyWindowHandle,
+        catalog: PluginCatalog,
+        cx: &mut App,
+    ) {
+        let Some(target) = target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        let _ = target.update(cx, move |workspace, _, cx| {
+            workspace.reload_plugin_catalog(catalog, cx);
+        });
+    }
+
+    fn run_plugin_command_from_settings(
+        &self,
+        plugin_id: String,
+        command_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let _ = target.update(cx, move |workspace, _, cx| {
+                workspace.run_plugin_command(plugin_id, command_id, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn configure_read_aloud_from_settings(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let Some(plugin) = self
+            .plugin_catalog
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id)
+        else {
+            self.plugin_status = Some(format!("Plugin `{plugin_id}` is no longer installed."));
+            cx.notify();
+            return;
+        };
+        if !plugin.enabled {
+            self.plugin_status =
+                Some("Enable the TTS plugin before configuring Read Aloud.".into());
+            cx.notify();
+            return;
+        }
+        let Some(provider) = plugin.manifest.tts_providers.first() else {
+            self.plugin_status = Some("This plugin does not declare a TTS provider.".into());
+            cx.notify();
+            return;
+        };
+        self.settings.read_aloud.plugin_id = plugin_id.clone();
+        self.settings.read_aloud.provider = provider.id.clone();
+        self.settings.read_aloud.voice = provider.default_voice.clone();
+        self.settings.read_aloud.model = provider.default_model.clone();
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            self.plugin_status =
+                Some("Workspace is unavailable; Read Aloud was not configured.".into());
+            cx.notify();
+            return;
+        };
+        self.plugin_status = Some(format!("Read Aloud source: {}.", provider.name));
+        cx.spawn(async move |_, cx| {
+            let _ = target.update(cx, move |workspace, _, cx| {
+                workspace.configure_read_aloud_plugin(&plugin_id, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_read_aloud_consent_for_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let prefix = format!("{plugin_id}|");
+        self.settings
+            .read_aloud
+            .approved_origins
+            .retain(|key| !key.starts_with(&prefix));
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            self.plugin_status = Some("Workspace is unavailable; consent was not changed.".into());
+            cx.notify();
+            return;
+        };
+        self.plugin_status = Some("Read Aloud network consent cleared for this plugin.".into());
+        cx.spawn(async move |_, cx| {
+            let _ = target.update(cx, move |workspace, _, cx| {
+                workspace
+                    .app
+                    .settings
+                    .read_aloud
+                    .approved_origins
+                    .retain(|key| !key.starts_with(&prefix));
+                workspace.persist_app_settings();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn set_plugin_secret_from_clipboard(
+        &mut self,
+        plugin_id: String,
+        slot: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        let Some(secret) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.plugin_status = Some(format!("Clipboard does not contain text for {label}."));
+            cx.notify();
+            return;
+        };
+        let secret = secret.trim_end_matches(['\r', '\n']).to_owned();
+        if secret.is_empty() {
+            self.plugin_status = Some(format!("Clipboard value for {label} is empty."));
+            cx.notify();
+            return;
+        }
+        self.plugin_operation_in_flight = true;
+        self.plugin_status = Some(format!("Storing {label} in the OS credential store…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task = gpui::background_executor().spawn(async move {
+                tts_host::store_secret(&plugin_id, &slot, &secret)
+                    .map_err(|error| error.to_string())
+            });
+            let result = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_status = Some(match result {
+                    Ok(()) => format!("Stored {label} in the OS credential store."),
+                    Err(error) => format!("Could not store {label}: {error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_plugin_secret(
+        &mut self,
+        plugin_id: String,
+        slot: String,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        self.plugin_operation_in_flight = true;
+        self.plugin_status = Some(format!("Clearing {label}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let task = gpui::background_executor().spawn(async move {
+                tts_host::delete_secret(&plugin_id, &slot).map_err(|error| error.to_string())
+            });
+            let result = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_status = Some(match result {
+                    Ok(()) => format!("Cleared {label}."),
+                    Err(error) => format!("Could not clear {label}: {error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_local_plugin(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(plugin_prompt_options());
+        let store = self.plugin_store.clone();
+        let target_workspace = self.target_workspace;
+        self.plugin_operation_in_flight = true;
+        self.plugin_status =
+            Some("Choose a compiled plugin component or package directory…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.plugin_operation_in_flight = false;
+                    settings.plugin_status = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let Some(selected) = paths.into_iter().next() else {
+                let _ = this.update(cx, |settings, cx| {
+                    settings.plugin_operation_in_flight = false;
+                    settings.plugin_status = None;
+                    cx.notify();
+                });
+                return;
+            };
+            let background_store = store.clone();
+            let task = gpui::background_executor().spawn(async move {
+                let result = background_store.install(&selected);
+                let catalog = background_store.discover();
+                (result, catalog)
+            });
+            let (result, catalog) = task.await;
+            let workspace_catalog = catalog.clone();
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_catalog = catalog;
+                settings.plugin_status = Some(match result {
+                    Ok(plugin) => format!(
+                        "Installed {} {}. Enable it to expose its contributions.",
+                        plugin.manifest.name, plugin.manifest.version
+                    ),
+                    Err(error) => format!("Plugin install failed: {error}"),
+                });
+                cx.notify();
+            });
+            let _ = cx
+                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
+        })
+        .detach();
+    }
+
+    fn set_plugin_enabled(&mut self, plugin_id: String, enabled: bool, cx: &mut Context<Self>) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        self.plugin_operation_in_flight = true;
+        let store = self.plugin_store.clone();
+        let target_workspace = self.target_workspace;
+        cx.spawn(async move |this, cx| {
+            let background_store = store.clone();
+            let id_for_task = plugin_id.clone();
+            let task = gpui::background_executor().spawn(async move {
+                let result: Result<(), String> = if enabled {
+                    let catalog = background_store.discover();
+                    let component = catalog
+                        .plugins
+                        .iter()
+                        .find(|plugin| plugin.manifest.id == id_for_task)
+                        .map(|plugin| (plugin.component_path.clone(), plugin.manifest.clone()))
+                        .ok_or_else(|| format!("plugin `{id_for_task}` is not installed"));
+                    component
+                        .and_then(|(component_path, manifest)| {
+                            let mut runtime = inkvault_plugin_runtime::PluginRuntime::new(
+                                inkvault_plugin_runtime::RuntimeEngine::Pulley,
+                            )
+                            .map_err(|error| format!("component validation failed: {error}"))?;
+                            if manifest.api == inkvault_plugin_runtime::TTS_PROVIDER_API {
+                                let exports =
+                                    runtime.tts_providers(&component_path).map_err(|error| {
+                                        format!("component validation failed: {error}")
+                                    })?;
+                                validate_tts_manifest_exports(&manifest, &exports).map_err(
+                                    |error| format!("component validation failed: {error}"),
+                                )
+                            } else {
+                                runtime
+                                    .validate_component_for_api(&component_path, &manifest.api)
+                                    .map_err(|error| {
+                                        format!("component validation failed: {error}")
+                                    })
+                            }
+                        })
+                        .and_then(|()| {
+                            background_store
+                                .set_enabled(&id_for_task, true)
+                                .map_err(|error| error.to_string())
+                        })
+                } else {
+                    background_store
+                        .set_enabled(&id_for_task, false)
+                        .map_err(|error| error.to_string())
+                };
+                let catalog = background_store.discover();
+                (result, catalog)
+            });
+            let (result, catalog) = task.await;
+            let workspace_catalog = catalog.clone();
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_catalog = catalog;
+                settings.plugin_status = Some(match result {
+                    Ok(()) if enabled => format!("Enabled {plugin_id}"),
+                    Ok(()) => format!("Disabled {plugin_id}"),
+                    Err(error) => format!("Could not change {plugin_id}: {error}"),
+                });
+                cx.notify();
+            });
+            let _ = cx
+                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
+        })
+        .detach();
+    }
+
+    fn uninstall_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        if self.plugin_operation_in_flight {
+            return;
+        }
+        self.plugin_operation_in_flight = true;
+        let store = self.plugin_store.clone();
+        let target_workspace = self.target_workspace;
+        cx.spawn(async move |this, cx| {
+            let background_store = store.clone();
+            let id_for_task = plugin_id.clone();
+            let task = gpui::background_executor().spawn(async move {
+                let result = background_store.uninstall(&id_for_task);
+                let catalog = background_store.discover();
+                (result, catalog)
+            });
+            let (result, catalog) = task.await;
+            let workspace_catalog = catalog.clone();
+            let _ = this.update(cx, move |settings, cx| {
+                settings.plugin_operation_in_flight = false;
+                settings.plugin_catalog = catalog;
+                settings.plugin_status = Some(match result {
+                    Ok(()) => format!("Uninstalled {plugin_id}"),
+                    Err(error) => format!("Could not uninstall {plugin_id}: {error}"),
+                });
+                cx.notify();
+            });
+            let _ = cx
+                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
+        })
+        .detach();
+    }
+
+    fn cycle_font(&mut self, target: FontSettingTarget, forward: bool, cx: &mut Context<Self>) {
+        if self.available_fonts.is_empty() {
+            return;
+        }
+        let current = match target {
+            FontSettingTarget::Interface => &self.settings.ui_font_family,
+            FontSettingTarget::Tree => &self.settings.tree_font_family,
+            FontSettingTarget::Editor => &self.settings.editor_font_family,
+            FontSettingTarget::Code => &self.settings.code_font_family,
+        };
+        let current_index = self
+            .available_fonts
+            .iter()
+            .position(|font| font == current)
+            .unwrap_or(0);
+        let next = if forward {
+            (current_index + 1) % self.available_fonts.len()
+        } else {
+            current_index
+                .checked_sub(1)
+                .unwrap_or(self.available_fonts.len() - 1)
+        };
+        let family = self.available_fonts[next].clone();
+        match target {
+            FontSettingTarget::Interface => self.settings.ui_font_family = family,
+            FontSettingTarget::Tree => self.settings.tree_font_family = family,
+            FontSettingTarget::Editor => self.settings.editor_font_family = family,
+            FontSettingTarget::Code => self.settings.code_font_family = family,
+        }
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn adjust_font(&mut self, target: FontSettingTarget, delta: f32, cx: &mut Context<Self>) {
+        match target {
+            FontSettingTarget::Interface => {
+                self.settings.ui_font_size = (self.settings.ui_font_size + delta).clamp(10.0, 22.0)
+            }
+            FontSettingTarget::Tree => {
+                self.settings.tree_font_size =
+                    (self.settings.tree_font_size + delta).clamp(10.0, 22.0)
+            }
+            FontSettingTarget::Editor => {
+                self.settings.font_size = (self.settings.font_size + delta).clamp(12.0, 28.0)
+            }
+            FontSettingTarget::Code => {}
+        }
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn font_family_for_target(&self, target: FontSettingTarget) -> &str {
+        match target {
+            FontSettingTarget::Interface => &self.settings.ui_font_family,
+            FontSettingTarget::Tree => &self.settings.tree_font_family,
+            FontSettingTarget::Editor => &self.settings.editor_font_family,
+            FontSettingTarget::Code => &self.settings.code_font_family,
+        }
+    }
+
+    fn set_font_family(
+        &mut self,
+        target: FontSettingTarget,
+        family: String,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            FontSettingTarget::Interface => self.settings.ui_font_family = family,
+            FontSettingTarget::Tree => self.settings.tree_font_family = family,
+            FontSettingTarget::Editor => self.settings.editor_font_family = family,
+            FontSettingTarget::Code => self.settings.code_font_family = family,
+        }
+        self.font_picker = None;
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    const fn default_font_family(target: FontSettingTarget) -> &'static str {
+        match target {
+            FontSettingTarget::Interface => DEFAULT_UI_FONT_FAMILY,
+            FontSettingTarget::Tree => DEFAULT_TREE_FONT_FAMILY,
+            FontSettingTarget::Editor => DEFAULT_EDITOR_FONT_FAMILY,
+            FontSettingTarget::Code => DEFAULT_CODE_FONT_FAMILY,
+        }
+    }
+
+    fn reset_font_family(&mut self, target: FontSettingTarget, cx: &mut Context<Self>) {
+        self.set_font_family(target, Self::default_font_family(target).to_owned(), cx);
+    }
+
+    fn reset_font_size(&mut self, target: FontSettingTarget, cx: &mut Context<Self>) {
+        match target {
+            FontSettingTarget::Interface => self.settings.ui_font_size = DEFAULT_UI_FONT_SIZE,
+            FontSettingTarget::Tree => self.settings.tree_font_size = DEFAULT_TREE_FONT_SIZE,
+            FontSettingTarget::Editor => self.settings.font_size = DEFAULT_EDITOR_FONT_SIZE,
+            FontSettingTarget::Code => return,
+        }
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn apply_editor_font_preset(&mut self, code_like: bool, cx: &mut Context<Self>) {
+        self.settings.editor_font_family = if code_like {
+            "PT Mono".into()
+        } else {
+            "PT Sans".into()
+        };
+        self.settings.code_font_family = "PT Mono".into();
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn remember_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.section = section;
+        self.font_picker = None;
+        self.settings.last_settings_section = section.preference();
+        let preference = self.settings.last_settings_section;
+        if let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() {
+            cx.spawn(async move |_, cx| {
+                let _ = target.update(cx, move |workspace, _, cx| {
+                    workspace.app.settings.last_settings_section = preference;
+                    workspace.settings_section = SettingsSection::from_preference(preference);
+                    workspace.persist_app_settings();
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else if let Err(error) = save_settings(&self.settings) {
+            tracing::warn!(%error, "could not persist last Settings section");
+        }
+        cx.notify();
+    }
+
+    fn render_standalone_font_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(target) = self.font_picker else {
+            return div().id("settings-window-font-picker-empty");
+        };
+        let selected = self.font_family_for_target(target).to_owned();
+        if self.font_picker_list.item_count() != self.available_fonts.len() {
+            self.font_picker_list.reset(self.available_fonts.len());
+        }
+        let fonts = Arc::new(self.available_fonts.clone());
+        let weak = cx.weak_entity();
+        let row_text_size = ui_text_px(&self.settings, 12.0);
+        let rows = list(
+            self.font_picker_list.clone(),
+            move |index, _window, _app| {
+                let family = fonts[index].clone();
+                let active = family == selected;
+                let choice = family.clone();
+                let row_weak = weak.clone();
+                let mut row = div()
+                    .id(SharedString::from(format!(
+                        "settings-window-font-choice-{index}"
+                    )))
+                    .h(rems(36.0 / 16.0))
+                    .mx_1()
+                    .px_3()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(move |_, _, app| {
+                        let _ = row_weak.update(app, |this, cx| {
+                            this.set_font_family(target, choice.clone(), cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .w(rems(18.0 / 16.0))
+                            .flex_none()
+                            .text_size(row_text_size)
+                            .text_color(TEXT_MUTED)
+                            .child(if active { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(rems(0.0 / 16.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            // Catalog rows deliberately inherit the already loaded UI family.
+                            // Only the selected setting control previews the candidate font.
+                            .text_size(row_text_size)
+                            .text_color(TEXT_CHROME)
+                            .child(family),
+                    );
+                if active {
+                    row = row.bg(BG_SELECTED);
+                }
+                row.into_any_element()
+            },
+        )
+        .h(rems(440.0 / 16.0))
+        .w_full();
+
+        div()
+            .id("settings-window-font-picker")
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .left_0()
+            .bg(gpui::rgba(0x00000066))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(rems(430.0 / 16.0))
+                    .max_h(rems(540.0 / 16.0))
+                    .rounded_xl()
+                    .overflow_hidden()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(rems(48.0 / 16.0))
+                            .flex_none()
+                            .px_4()
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.settings, 13.0))
+                                    .text_color(TEXT)
+                                    .child(target.title()),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-window-font-picker-close")
+                                    .size(rems(28.0 / 16.0))
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.font_picker = None;
+                                        cx.notify();
+                                    }))
+                                    .child(icons::icon(icons::CLOSE, 14.0, ICON_MUTED)),
+                            ),
+                    )
+                    .child(rows)
+                    .when(self.font_catalog_loading, |panel| {
+                        panel.child(
+                            div()
+                                .h(rems(32.0 / 16.0))
+                                .flex_none()
+                                .px_3()
+                                .border_t_1()
+                                .border_color(BORDER)
+                                .flex()
+                                .items_center()
+                                .text_size(ui_text_px(&self.settings, 11.0))
+                                .text_color(TEXT_MUTED)
+                                .child("Loading installed fonts in the background…"),
+                        )
+                    }),
+            )
+    }
+
+    fn control_button(
+        settings: &AppSettings,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id: SharedString = id.into();
+        let label: SharedString = label.into();
+        div()
+            .id(id)
+            .h(rems(34.0 / 16.0))
+            .px_3()
+            .rounded_md()
+            .bg(BG_SELECTED)
+            .border_1()
+            .border_color(BORDER)
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(ui_text_px(settings, 11.5))
+            .text_color(TEXT)
+            .on_click(listener)
+            .child(label)
+    }
+
+    fn setting_row(
+        settings: &AppSettings,
+        label: &'static str,
+        description: &'static str,
+    ) -> gpui::Div {
+        div()
+            .min_h(rems(74.0 / 16.0))
+            .py_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_5()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(settings, 12.5))
+                            .text_color(TEXT)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(settings, 10.5))
+                            .line_height(rems(1.0))
+                            .text_color(TEXT_MUTED)
+                            .child(description),
+                    ),
+            )
+    }
+
+    fn nav_item(
+        &self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = self.section == section;
+        let mut row = div()
+            .id(SharedString::from(format!(
+                "standalone-settings-nav-{section:?}"
+            )))
+            .h(rems(34.0 / 16.0))
+            .px_3()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .text_size(ui_text_px(&self.settings, 12.0))
+            .text_color(if active { TEXT } else { TEXT_CHROME })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.remember_section(section, cx);
+            }));
+        if active {
+            row = row.bg(BG_SELECTED);
+        }
+        row.child(section.title())
+    }
+
+    fn font_control(&self, target: FontSettingTarget, cx: &mut Context<Self>) -> gpui::Div {
+        let family = self.font_family_for_target(target).to_owned();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-font-prev-{target:?}")),
+                "‹",
+                cx.listener(move |this, _, _, cx| this.cycle_font(target, false, cx)),
+            ))
+            .child(
+                div()
+                    .id(SharedString::from(format!("settings-font-open-{target:?}")))
+                    .h(rems(34.0 / 16.0))
+                    .w(rems(180.0 / 16.0))
+                    .min_w(rems(0.0 / 16.0))
+                    .px_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(BORDER)
+                    .bg(BG_SELECTED)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_center()
+                    .font_family(family.clone())
+                    .text_size(ui_text_px(&self.settings, 11.0))
+                    .text_color(TEXT_CHROME)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.font_picker = Some(target);
+                        cx.notify();
+                    }))
+                    .child(family),
+            )
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-font-next-{target:?}")),
+                "›",
+                cx.listener(move |this, _, _, cx| this.cycle_font(target, true, cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-font-reset-{target:?}")),
+                "↺",
+                cx.listener(move |this, _, _, cx| this.reset_font_family(target, cx)),
+            ))
+    }
+
+    fn font_size_control(
+        &self,
+        target: FontSettingTarget,
+        value: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-size-down-{target:?}")),
+                "−",
+                cx.listener(move |this, _, _, cx| this.adjust_font(target, -1.0, cx)),
+            ))
+            .child(
+                div()
+                    .w(rems(48.0 / 16.0))
+                    .text_center()
+                    .text_size(ui_text_px(&self.settings, 11.0))
+                    .text_color(TEXT_MUTED)
+                    .child(value),
+            )
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-size-up-{target:?}")),
+                "+",
+                cx.listener(move |this, _, _, cx| this.adjust_font(target, 1.0, cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                SharedString::from(format!("settings-size-reset-{target:?}")),
+                "↺",
+                cx.listener(move |this, _, _, cx| this.reset_font_size(target, cx)),
+            ))
+    }
+
+    fn theme_mode_button(
+        &self,
+        mode: ThemeModePreference,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = self.settings.theme.mode == mode;
+        let mut button = div()
+            .id(SharedString::from(format!("settings-theme-mode-{mode:?}")))
+            .h(rems(32.0 / 16.0))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(if active { ACCENT } else { BORDER })
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .text_size(ui_text_px(&self.settings, 10.5))
+            .text_color(if active { ACCENT } else { TEXT_CHROME })
+            .on_click(cx.listener(move |this, _, _, cx| this.preview_theme_mode(mode, cx)));
+        if active {
+            button = button.bg(BG_SELECTED);
+        }
+        button.child(label)
+    }
+
+    fn theme_variant_card(
+        &self,
+        meta: theme::ThemeMeta,
+        active_name: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let selected = match meta.appearance {
+            theme::ThemeAppearance::Light => self.settings.theme.light == meta.name,
+            theme::ThemeAppearance::Dark => self.settings.theme.dark == meta.name,
+        };
+        let active = active_name == meta.name;
+        let source_label = match &meta.source {
+            theme::ThemeSource::User(path) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or_else(|| "Local".to_owned(), |name| format!("Local · {name}")),
+            theme::ThemeSource::BuiltIn | theme::ThemeSource::Fallback => "Built-in".to_owned(),
+        };
+        let detail = match meta.author.as_deref() {
+            Some(author) => format!("{} · {author} · {source_label}", meta.family),
+            None => format!("{} · {source_label}", meta.family),
+        };
+        let name = meta.name.clone();
+        let appearance = meta.appearance;
+        let background = meta.background;
+        let accent = meta.accent;
+        let foreground = meta.foreground;
+        let mut card = div()
+            .id(SharedString::from(format!("settings-theme-{}", meta.name)))
+            .w_full()
+            .min_h(rems(54.0 / 16.0))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if selected { ACCENT } else { BORDER })
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .gap_3()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.preview_theme_variant(appearance, name.clone(), cx)
+            }));
+        if selected {
+            card = card.bg(BG_SELECTED);
+        }
+        card.child(
+            div()
+                .w(rems(50.0 / 16.0))
+                .h(rems(30.0 / 16.0))
+                .flex_none()
+                .rounded_sm()
+                .border_1()
+                .border_color(BORDER)
+                .overflow_hidden()
+                .flex()
+                .child(div().flex_1().h_full().bg(background))
+                .child(div().w(rems(10.0 / 16.0)).h_full().bg(accent))
+                .child(div().w(rems(10.0 / 16.0)).h_full().bg(foreground)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(rems(0.0 / 16.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(ui_text_px(&self.settings, 11.5))
+                        .text_color(if active { ACCENT } else { TEXT })
+                        .child(if active {
+                            format!("{} · active", meta.name)
+                        } else {
+                            meta.name
+                        }),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(ui_text_px(&self.settings, 9.5))
+                        .text_color(TEXT_MUTED)
+                        .child(detail),
+                ),
+        )
+    }
+
+    fn theme_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let themes = theme::available_themes(cx);
+        let active_name = theme::active_name_for_selection(cx, &self.settings.theme);
+        let diagnostics = theme::diagnostics(cx);
+        let theme_dir = theme::loader::theme_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "application config directory unavailable".into());
+
+        let mut light_list = div().w_full().flex().flex_col().gap_2();
+        let mut dark_list = div().w_full().flex().flex_col().gap_2();
+        for meta in themes {
+            let appearance = meta.appearance;
+            let card = self.theme_variant_card(meta, &active_name, cx);
+            match appearance {
+                theme::ThemeAppearance::Light => light_list = light_list.child(card),
+                theme::ThemeAppearance::Dark => dark_list = dark_list.child(card),
+            }
+        }
+
+        let mut actions = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Self::control_button(
+                &self.settings,
+                "settings-theme-install",
+                if self.theme_operation_in_flight {
+                    "Working…"
+                } else {
+                    "Install JSON…"
+                },
+                cx.listener(|this, _, _, cx| this.install_local_theme(cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                "settings-theme-reload",
+                "Reload themes",
+                cx.listener(|this, _, _, cx| this.reload_themes(cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                "settings-theme-reset",
+                "Reset defaults",
+                cx.listener(|this, _, _, cx| this.preview_default_theme(cx)),
+            ));
+        if self.theme_preview_original.is_some() {
+            actions = actions
+                .child(Self::control_button(
+                    &self.settings,
+                    "settings-theme-apply",
+                    "Apply",
+                    cx.listener(|this, _, _, cx| this.commit_theme_preview(cx)),
+                ))
+                .child(Self::control_button(
+                    &self.settings,
+                    "settings-theme-cancel",
+                    "Cancel",
+                    cx.listener(|this, _, _, cx| this.cancel_theme_preview(cx)),
+                ));
+        }
+
+        let mut content = div()
+            .w_full()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.settings, 12.5))
+                                    .text_color(TEXT)
+                                    .child("Color scheme"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.settings, 10.5))
+                                    .text_color(TEXT_MUTED)
+                                    .child(format!("Active now: {active_name}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(self.theme_mode_button(
+                                ThemeModePreference::System,
+                                "System",
+                                cx,
+                            ))
+                            .child(self.theme_mode_button(ThemeModePreference::Light, "Light", cx))
+                            .child(self.theme_mode_button(ThemeModePreference::Dark, "Dark", cx)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("Light theme"),
+            )
+            .child(light_list)
+            .child(
+                div()
+                    .pt_1()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("Dark theme"),
+            )
+            .child(dark_list)
+            .child(actions)
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 9.5))
+                    .text_color(TEXT_MUTED)
+                    .child(format!("Local themes: {theme_dir}")),
+            );
+        if let Some(status) = &self.theme_status {
+            content = content.child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_CHROME)
+                    .child(status.clone()),
+            );
+        }
+        if !diagnostics.is_empty() {
+            let first = diagnostics.first().cloned().unwrap_or_default();
+            content = content.child(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(WARNING)
+                    .px_3()
+                    .py_2()
+                    .text_size(ui_text_px(&self.settings, 9.5))
+                    .text_color(WARNING)
+                    .child(format!(
+                        "{} theme diagnostic(s). First: {first}",
+                        diagnostics.len()
+                    )),
+            );
+        }
+        content
+    }
+
+    fn section_content(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut card = div()
+            .w_full()
+            .rounded_lg()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .px_5();
+        match self.section {
+            SettingsSection::General => {
+                let label = if self.settings.show_status_bar {
+                    "On"
+                } else {
+                    "Off"
+                };
+                let loose_label = if self.settings.loose_search {
+                    "On"
+                } else {
+                    "Off"
+                };
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Status bar",
+                            "Show save/indexing state and document statistics at the bottom of the workspace.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-status-bar",
+                            label,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.show_status_bar = !this.settings.show_status_bar;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Smart Match",
+                            "Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-loose-search",
+                            loose_label,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.loose_search = !this.settings.loose_search;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    );
+            }
+            SettingsSection::Appearance => {
+                let zoom = format!("{}%", (self.settings.ui_zoom * 100.0).round() as u32);
+                card = card
+                    .child(self.theme_controls(cx))
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Interface zoom",
+                            "Scale shell and editor metrics together while preserving the current scroll anchor.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-zoom-out",
+                                    "−",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.ui_zoom =
+                                            (this.settings.ui_zoom - UI_ZOOM_STEP).clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .w(rems(58.0 / 16.0))
+                                        .text_center()
+                                        .text_size(ui_text_px(&self.settings, 11.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child(zoom),
+                                )
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-zoom-in",
+                                    "+",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.ui_zoom =
+                                            (this.settings.ui_zoom + UI_ZOOM_STEP).clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                    );
+            }
+            SettingsSection::Interface => {
+                let ui_size = format!("{:.0}", self.settings.ui_font_size);
+                let tree_size = format!("{:.0}", self.settings.tree_font_size);
+                let sidebar = if self.settings.sidebar_visible {
+                    "Shown"
+                } else {
+                    "Hidden"
+                };
+                let sidebar_width = format!("{:.0}px", self.settings.sidebar_width);
+                let tabs = if self.settings.show_tabs {
+                    "Shown"
+                } else {
+                    "Hidden"
+                };
+                let two_line = if self.settings.flat_list_two_line {
+                    "On"
+                } else {
+                    "Off"
+                };
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Interface font",
+                            "Use the arrows for quick changes, or click the font name to choose from the catalog.",
+                        )
+                        .child(self.font_control(FontSettingTarget::Interface, cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Interface font size",
+                            "Toolbar, tab, status and settings chrome size.",
+                        )
+                        .child(self.font_size_control(
+                            FontSettingTarget::Interface,
+                            ui_size,
+                            cx,
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "File tree font",
+                            "Use the arrows for quick changes, or click the font name to choose from the catalog.",
+                        )
+                        .child(self.font_control(FontSettingTarget::Tree, cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "File tree font size",
+                            "Adjust file/folder row text without changing editor text.",
+                        )
+                        .child(self.font_size_control(
+                            FontSettingTarget::Tree,
+                            tree_size,
+                            cx,
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Sidebar",
+                            "Show or hide the vault navigation pane.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-sidebar-visible",
+                            sidebar,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.sidebar_visible = !this.settings.sidebar_visible;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Tabs",
+                            "Show the navigation-flow tab strip below the top command bar.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-tabs-visible",
+                            tabs,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.show_tabs = !this.settings.show_tabs;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Two-line file list",
+                            "Draw the flat file list as two lines per file: the name, then a one-line preview of the note's text. Off keeps the ordinary single-line list.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-flat-two-line",
+                            two_line,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.flat_list_two_line = !this.settings.flat_list_two_line;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Sidebar width",
+                            "Set the persisted width used when the sidebar is visible.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-sidebar-narrower",
+                                    "−",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.sidebar_width = (this.settings.sidebar_width
+                                            - 16.0)
+                                            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .w(rems(62.0 / 16.0))
+                                        .text_center()
+                                        .text_size(ui_text_px(&self.settings, 11.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child(sidebar_width),
+                                )
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-sidebar-wider",
+                                    "+",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.settings.sidebar_width = (this.settings.sidebar_width
+                                            + 16.0)
+                                            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                    );
+            }
+            SettingsSection::Editor => {
+                let editor_size = format!("{:.0}", self.settings.font_size);
+                let reading = if self.settings.reading_mode {
+                    "On"
+                } else {
+                    "Off"
+                };
+                let spellcheck = if self.settings.spellcheck {
+                    "On"
+                } else {
+                    "Off"
+                };
+                let minimap = self.settings.minimap_mode.label();
+                let minimap_width = format!("{:.0}px", self.settings.minimap_width);
+                let source = if self.settings.show_markdown_source {
+                    "On"
+                } else {
+                    "Off"
+                };
+                let width_mode = if self.settings.limit_editor_width {
+                    "83 columns"
+                } else {
+                    "Full width"
+                };
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Font presets",
+                            "Default uses PT Sans for notes and PT Mono for code. Code-like uses PT Mono for both.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-font-preset-default",
+                                    "Default",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_editor_font_preset(false, cx);
+                                    }),
+                                ))
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-font-preset-code-like",
+                                    "Code-like",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.apply_editor_font_preset(true, cx);
+                                    }),
+                                )),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Editor font", "Use the arrows for quick changes, or click the font name to choose from the catalog.")
+                            .child(self.font_control(FontSettingTarget::Editor, cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Code font", "Use the arrows or click the name; this family is used by fenced blocks and whole-document code languages.")
+                            .child(self.font_control(FontSettingTarget::Code, cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Editor font size", "Adjust document text while retaining the selected UI scale.")
+                            .child(self.font_size_control(
+                                FontSettingTarget::Editor,
+                                editor_size,
+                                cx,
+                            )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Reading mode", "Read-only rendered mode shared with the book control in the workspace toolbar.")
+                            .child(Self::control_button(&self.settings, "settings-window-reading", reading, cx.listener(|this, _, _, cx| {
+                                this.settings.reading_mode = !this.settings.reading_mode;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "System spell checking",
+                            "Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-spellcheck",
+                            spellcheck,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.spellcheck = !this.settings.spellcheck;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Editor width", "Keep the readable 83-column cap or use all editor viewport width after gutters and minimap.")
+                            .child(Self::control_button(&self.settings, "settings-window-editor-width", width_mode, cx.listener(|this, _, _, cx| {
+                                this.settings.limit_editor_width = !this.settings.limit_editor_width;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Show source", "Always show Markdown syntax markers instead of revealing them only near the caret.")
+                            .child(Self::control_button(&self.settings, "settings-window-show-source", source, cx.listener(|this, _, _, cx| {
+                                this.settings.show_markdown_source = !this.settings.show_markdown_source;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Line numbers", "Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface.")
+                            .child(Self::control_button(&self.settings, "settings-window-line-numbers", if self.settings.show_line_numbers { "On" } else { "Off" }, cx.listener(|this, _, _, cx| {
+                                this.settings.show_line_numbers = !this.settings.show_line_numbers;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Minimap", "Cycle Off, Auto and Always modes for the asynchronous document overview.")
+                            .child(Self::control_button(&self.settings, "settings-window-minimap", minimap, cx.listener(|this, _, _, cx| {
+                                this.settings.minimap_mode = this.settings.minimap_mode.next();
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(&self.settings, "Minimap width", "Adjust the right-hand overview strip width.")
+                            .child(
+                                div().flex().items_center().gap_2()
+                                    .child(Self::control_button(&self.settings, "settings-window-minimap-narrower", "−", cx.listener(|this, _, _, cx| {
+                                        this.settings.minimap_width = (this.settings.minimap_width - MINIMAP_WIDTH_STEP).clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    })))
+                                    .child(div().w(rems(62.0 / 16.0)).text_center().text_size(ui_text_px(&self.settings, 11.0)).text_color(TEXT_MUTED).child(minimap_width))
+                                    .child(Self::control_button(&self.settings, "settings-window-minimap-wider", "+", cx.listener(|this, _, _, cx| {
+                                        this.settings.minimap_width = (this.settings.minimap_width + MINIMAP_WIDTH_STEP).clamp(MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_MAX);
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }))),
+                            ),
+                    );
+            }
+            SettingsSection::FilesAndLinks => {
+                let auto_commit =
+                    git_auto_commit_interval_label(self.settings.git_auto_commit_interval_minutes);
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "File tree sort",
+                            "The sidebar sort button exposes the full sort menu; this setting cycles the default tree order.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-tree-sort",
+                            self.tree_sort.label(),
+                            cx.listener(|this, _, _, cx| {
+                                this.tree_sort = this.tree_sort.next();
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Automatic Git commits",
+                            "Off by default. When enabled, commit only paths reported by Git as changed.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-git-auto-commit",
+                            auto_commit,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.git_auto_commit_interval_minutes =
+                                    next_git_auto_commit_interval(
+                                        this.settings.git_auto_commit_interval_minutes,
+                                    );
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    );
+            }
+            SettingsSection::Hotkeys => {
+                card = card.child(
+                    div()
+                        .py_5()
+                        .text_size(ui_text_px(&self.settings, 11.5))
+                        .line_height(rems(18.0 / 16.0))
+                        .text_color(TEXT_MUTED)
+                        .child("Hotkey customization remains outside this iteration."),
+                );
+            }
+            SettingsSection::CorePlugins => {
+                card = card
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Document Transform host",
+                            "InkVault owns document identity, revision checks, preview, Undo and persistence. Plugins receive only an immutable UTF-8 snapshot and return bounded source edits.",
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(BG_SELECTED)
+                                .text_size(ui_text_px(&self.settings, 10.5))
+                                .text_color(TEXT_MUTED)
+                                .child("Experimental v0.1"),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "WASM runtime",
+                            "Components execute off the GPUI foreground thread through a narrow Wasmtime Component Model boundary. No vault filesystem, network, process, GPUI or core object handles are granted by this profile.",
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(BG_SELECTED)
+                                .text_size(ui_text_px(&self.settings, 10.5))
+                                .text_color(TEXT_MUTED)
+                                .child("Pulley first"),
+                        ),
+                    );
+            }
+            SettingsSection::CommunityPlugins => {
+                let install_label = if self.plugin_operation_in_flight {
+                    "Working…"
+                } else {
+                    "Install local plugin"
+                };
+                card = card.child(
+                    div()
+                        .py_4()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rems(0.0 / 16.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(ui_text_px(&self.settings, 12.5))
+                                        .text_color(TEXT)
+                                        .child("Local plugins"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(ui_text_px(&self.settings, 10.5))
+                                        .line_height(rems(1.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child("Select a compiled .wasm component or its package directory. InkVault validates and copies known package files into its own plugin store before execution."),
+                                ),
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-plugin-install",
+                            install_label,
+                            cx.listener(|this, _, _, cx| this.install_local_plugin(cx)),
+                        )),
+                );
+                if let Some(status) = self.plugin_status.clone() {
+                    card = card.child(div().h(px(1.0)).bg(BORDER)).child(
+                        div()
+                            .py_3()
+                            .text_size(ui_text_px(&self.settings, 10.5))
+                            .text_color(TEXT_MUTED)
+                            .child(status),
+                    );
+                }
+                for warning in self.plugin_catalog.warnings.iter().take(4) {
+                    card = card.child(
+                        div()
+                            .py_2()
+                            .text_size(ui_text_px(&self.settings, 10.0))
+                            .text_color(WARNING)
+                            .child(format!("Plugin package ignored: {warning}")),
+                    );
+                }
+                if self.plugin_catalog.plugins.is_empty() {
+                    card = card.child(div().h(px(1.0)).bg(BORDER)).child(
+                        div()
+                            .py_5()
+                            .text_size(ui_text_px(&self.settings, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child("No local plugins installed. Build the sample in plugins/markdown-cleanup, then use Install local plugin."),
+                    );
+                } else {
+                    for plugin in self.plugin_catalog.plugins.clone() {
+                        let plugin_id_toggle = plugin.manifest.id.clone();
+                        let plugin_id_remove = plugin.manifest.id.clone();
+                        let enabled = plugin.enabled;
+                        let command_titles = plugin
+                            .manifest
+                            .commands
+                            .iter()
+                            .map(|command| command.title.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let provider_titles = plugin
+                            .manifest
+                            .tts_providers
+                            .iter()
+                            .map(|provider| provider.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let surface_summary = if !command_titles.is_empty() {
+                            command_titles
+                        } else if !provider_titles.is_empty() {
+                            format!("TTS: {provider_titles}")
+                        } else {
+                            plugin.manifest.api.clone()
+                        };
+                        let toggle = if enabled { "Disable" } else { "Enable" };
+                        let visual_color = plugin_manifest_color(plugin.manifest.color.as_deref());
+                        let visual_icon = if plugin.manifest.icon.is_some() {
+                            icons::plugin_icon(&plugin.manifest.id, 22.0, visual_color)
+                        } else {
+                            icons::icon(icons::PLAY, 22.0, visual_color)
+                        };
+                        let mut plugin_card = div().py_4().flex().flex_col().gap_3();
+                        plugin_card = plugin_card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .size(rems(34.0 / 16.0))
+                                        .rounded_md()
+                                        .bg(BG_SELECTED)
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(visual_icon),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(rems(0.0 / 16.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_text_px(&self.settings, 12.5))
+                                                        .text_color(TEXT)
+                                                        .child(plugin.manifest.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(ui_text_px(&self.settings, 9.5))
+                                                        .text_color(if enabled {
+                                                            ACCENT
+                                                        } else {
+                                                            TEXT_MUTED
+                                                        })
+                                                        .child(if enabled {
+                                                            "ENABLED"
+                                                        } else {
+                                                            "DISABLED"
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(ui_text_px(&self.settings, 10.0))
+                                                .text_color(TEXT_MUTED)
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    plugin.manifest.id, plugin.manifest.version
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(ui_text_px(&self.settings, 10.0))
+                                                .text_color(TEXT_MUTED)
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .child(surface_summary),
+                                        ),
+                                )
+                                .child({
+                                    let mut controls = div().flex().items_center().gap_2();
+                                    if enabled {
+                                        for command in plugin.manifest.commands.iter().take(3) {
+                                            let plugin_id_run = plugin.manifest.id.clone();
+                                            let command_id_run = command.id.clone();
+                                            controls = controls.child(Self::control_button(
+                                                &self.settings,
+                                                SharedString::from(format!(
+                                                    "settings-plugin-run-{}-{}",
+                                                    plugin.manifest.id, command.id
+                                                )),
+                                                command.title.clone(),
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.run_plugin_command_from_settings(
+                                                        plugin_id_run.clone(),
+                                                        command_id_run.clone(),
+                                                        cx,
+                                                    )
+                                                }),
+                                            ));
+                                        }
+                                        if !plugin.manifest.tts_providers.is_empty() {
+                                            let plugin_id_configure = plugin.manifest.id.clone();
+                                            controls = controls.child(Self::control_button(
+                                                &self.settings,
+                                                SharedString::from(format!(
+                                                    "settings-plugin-configure-tts-{}",
+                                                    plugin.manifest.id
+                                                )),
+                                                "Configure Read Aloud",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.configure_read_aloud_from_settings(
+                                                        plugin_id_configure.clone(),
+                                                        cx,
+                                                    )
+                                                }),
+                                            ));
+                                            let plugin_id_consent = plugin.manifest.id.clone();
+                                            controls = controls.child(Self::control_button(
+                                                &self.settings,
+                                                SharedString::from(format!(
+                                                    "settings-plugin-clear-tts-consent-{}",
+                                                    plugin.manifest.id
+                                                )),
+                                                "Forget TTS consent",
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.clear_read_aloud_consent_for_plugin(
+                                                        plugin_id_consent.clone(),
+                                                        cx,
+                                                    )
+                                                }),
+                                            ));
+                                        }
+                                    }
+                                    controls
+                                        .child(Self::control_button(
+                                            &self.settings,
+                                            SharedString::from(format!(
+                                                "settings-plugin-toggle-{}",
+                                                plugin.manifest.id
+                                            )),
+                                            toggle,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_plugin_enabled(
+                                                    plugin_id_toggle.clone(),
+                                                    !enabled,
+                                                    cx,
+                                                )
+                                            }),
+                                        ))
+                                        .child(Self::control_button(
+                                            &self.settings,
+                                            SharedString::from(format!(
+                                                "settings-plugin-remove-{}",
+                                                plugin.manifest.id
+                                            )),
+                                            "Remove",
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.uninstall_plugin(plugin_id_remove.clone(), cx)
+                                            }),
+                                        ))
+                                }),
+                        );
+
+                        if !plugin.manifest.tts_providers.is_empty() {
+                            let origins = plugin
+                                .manifest
+                                .network_origins
+                                .iter()
+                                .map(|origin| origin.origin.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            plugin_card = plugin_card.child(
+                                div()
+                                    .rounded_md()
+                                    .bg(BG_SELECTED)
+                                    .px_3()
+                                    .py_2()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .text_size(ui_text_px(&self.settings, 10.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(if origins.is_empty() {
+                                        "Offline TTS provider — note text is not sent to a network origin."
+                                            .to_owned()
+                                    } else {
+                                        format!("Declared TTS network origin(s): {origins}")
+                                    })
+                                    .child(if enabled {
+                                        "Credentials are stored by the host in the OS credential store; plugin guests do not receive a credential-store handle."
+                                    } else {
+                                        "Enable the plugin before configuring Read Aloud or credentials."
+                                    }),
+                            );
+                            if enabled {
+                                for secret in &plugin.manifest.secrets {
+                                    let plugin_id_store = plugin.manifest.id.clone();
+                                    let slot_store = secret.id.clone();
+                                    let label_store = secret.label.clone();
+                                    let plugin_id_clear = plugin.manifest.id.clone();
+                                    let slot_clear = secret.id.clone();
+                                    let label_clear = secret.label.clone();
+                                    plugin_card = plugin_card.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(ui_text_px(&self.settings, 10.5))
+                                                    .text_color(TEXT)
+                                                    .child(format!(
+                                                        "{}{}",
+                                                        secret.label,
+                                                        if secret.optional {
+                                                            " (optional)"
+                                                        } else {
+                                                            ""
+                                                        }
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(Self::control_button(
+                                                        &self.settings,
+                                                        SharedString::from(format!(
+                                                            "settings-plugin-secret-set-{}-{}",
+                                                            plugin.manifest.id, secret.id
+                                                        )),
+                                                        "Set from clipboard",
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.set_plugin_secret_from_clipboard(
+                                                                plugin_id_store.clone(),
+                                                                slot_store.clone(),
+                                                                label_store.clone(),
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    ))
+                                                    .child(Self::control_button(
+                                                        &self.settings,
+                                                        SharedString::from(format!(
+                                                            "settings-plugin-secret-clear-{}-{}",
+                                                            plugin.manifest.id, secret.id
+                                                        )),
+                                                        "Clear",
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.clear_plugin_secret(
+                                                                plugin_id_clear.clone(),
+                                                                slot_clear.clone(),
+                                                                label_clear.clone(),
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    )),
+                                            ),
+                                    );
+                                }
+                            }
+                        }
+                        card = card.child(div().h(px(1.0)).bg(BORDER)).child(plugin_card);
+                    }
+                }
+            }
+        }
+        card
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::sync_selection_color_tokens(cx, &self.settings.theme);
+        window.set_rem_size(px(BASE_REM_SIZE * self.settings.ui_zoom));
+        window.set_window_title("InkVault Settings");
+        let nav = div()
+            .w(rems(270.0 / 16.0))
+            .h_full()
+            .flex_none()
+            .bg(BG_SIDEBAR)
+            .border_r_1()
+            .border_color(BORDER)
+            .px_3()
+            .pt(rems(58.0 / 16.0))
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .px_2()
+                    .pb_2()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("SETTINGS"),
+            )
+            .child(self.nav_item(SettingsSection::General, cx))
+            .child(self.nav_item(SettingsSection::Appearance, cx))
+            .child(self.nav_item(SettingsSection::Interface, cx))
+            .child(self.nav_item(SettingsSection::Editor, cx))
+            .child(self.nav_item(SettingsSection::FilesAndLinks, cx))
+            .child(self.nav_item(SettingsSection::Hotkeys, cx))
+            .child(
+                div()
+                    .px_2()
+                    .pt_4()
+                    .pb_1()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("PLUGINS"),
+            )
+            .child(self.nav_item(SettingsSection::CorePlugins, cx))
+            .child(self.nav_item(SettingsSection::CommunityPlugins, cx));
+        let content = self.section_content(cx);
+        let font_picker = self.render_standalone_font_picker(cx);
+        div()
+            .relative()
+            .size_full()
+            .bg(BG_ROOT)
+            .font_family(self.settings.ui_font_family.clone())
+            .flex()
+            .child(nav)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(rems(46.0 / 16.0))
+                            .flex_none()
+                            .px_5()
+                            .bg(BG_TAB)
+                            .border_b_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .text_size(ui_text_px(&self.settings, 13.0))
+                            .text_color(TEXT_CHROME)
+                            .child(format!("Settings — {}", self.section.title())),
+                    )
+                    .child(
+                        div()
+                            .id("settings-window-content-scroll")
+                            .flex_1()
+                            .min_h(rems(0.0 / 16.0))
+                            .overflow_y_scroll()
+                            .px(rems(42.0 / 16.0))
+                            .py(rems(34.0 / 16.0))
+                            .child(content),
+                    ),
+            )
+            .child(font_picker)
+            .when_some(floating_windows_caption(window), |root, caption| {
+                root.child(caption)
+            })
+    }
+}
