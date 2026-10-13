@@ -6,7 +6,7 @@ pub mod search_state;
 pub mod vault_model;
 
 pub use app_model::{AppModel, WorkspaceBlockTarget};
-pub use editor_view_state::EditorViewState;
+pub use editor_view_state::{EditScrollAnchor, EditorViewState};
 pub use find_state::{
     FindBarWidth, FindEvent, FindField, FindOptions, FindRevealAnchor, FindState,
 };

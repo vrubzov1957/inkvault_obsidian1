@@ -293,6 +293,13 @@ pub struct SearchState {
     pub display_epoch: u64,
     pub selected: usize,
     pub generation: QueryGeneration,
+    /// The generation [`Self::stats`] was computed for.
+    ///
+    /// The stats strip is a reading of one query's answer, and a reading of a query the field is no
+    /// longer showing is a statement about a question nobody asked. The strip therefore paints only
+    /// while this matches [`Self::generation`] — the same pairing the find bar's counter makes with
+    /// `result_query`, in the unit the sidebar has for it.
+    pub stats_generation: QueryGeneration,
     pub changed_at: Option<Instant>,
     pub last_dispatched_query: String,
     pub last_dispatched_scope: Option<SearchScope>,
@@ -636,6 +643,7 @@ impl Default for SearchState {
             display_epoch: 0,
             selected: 0,
             generation: QueryGeneration(0),
+            stats_generation: QueryGeneration(0),
             changed_at: None,
             last_dispatched_query: String::new(),
             last_dispatched_scope: None,

@@ -14,8 +14,8 @@ use crate::{
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
-        ActiveGitFileStatus, AppModel, EditorViewState, FindBarWidth, FindField, FindOptions,
-        FindRevealAnchor, FindState, GitUiState, HistoricalPreview, PendingGitCommit,
+        ActiveGitFileStatus, AppModel, EditScrollAnchor, EditorViewState, FindBarWidth, FindField,
+        FindOptions, FindRevealAnchor, FindState, GitUiState, HistoricalPreview, PendingGitCommit,
         PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode, SearchResultRow,
         SearchResultRowKind, SearchState, TabId, VaultModel, WorkspaceBlockTarget,
         spotlight_results_surface_height,
@@ -671,6 +671,13 @@ const FIND_REGEX_METACHARACTERS: &[char] = &[
 /// that no longer wraps.
 const FIND_END_OF_MATCHES_NOTICE: &str = "No more matches below";
 const FIND_START_OF_MATCHES_NOTICE: &str = "No more matches above";
+/// The counter's reading while the match set does not belong to the note's current revision.
+///
+/// Not "No matches": that is a claim about the note, and at this moment nobody knows it. The worker
+/// is re-asking the question the edit invalidated, so the bar says that instead. It is the ellipsis
+/// rather than a spinner because the bar has no room for a turning glyph and the answer arrives in
+/// one worker turn.
+const FIND_COUNT_PENDING_LABEL: &str = "Searching…";
 /// The same edge, appended to a replacement that did happen. Lower case, because it is the second
 /// half of a sentence rather than a sentence of its own.
 const FIND_NO_MORE_BELOW: &str = "no more matches below";
@@ -6416,6 +6423,12 @@ pub struct WorkspaceWindow {
     /// A request rather than a scroll performed at the click: the list's item count is spliced
     /// during render, so a `scroll_to` issued before that clamps against the previous count.
     pending_outline_center: bool,
+    /// The outline row the pane painted as active on the last frame, so "the active heading changed"
+    /// is a question about a transition rather than about the current value.
+    ///
+    /// Without it the follow rule cannot tell "the caret moved into a new heading" from "the pane
+    /// repainted", and a pane that re-centred on every repaint would fight the reader's own scroll.
+    outline_last_active_row: Option<usize>,
     /// The code block whose copy control is showing `COPIED`, if any.
     ///
     /// One slot rather than a set: copying a second block replaces the first, which is what a reader
@@ -6821,6 +6834,7 @@ impl WorkspaceWindow {
             filter_bounds: Rc::new(RefCell::new([None, None])),
             filter_mouse_selection_anchor_utf16: [None, None],
             pending_outline_center: false,
+            outline_last_active_row: None,
             code_copied: None,
             code_copy_token: 0,
             find_input_bounds: Rc::new(RefCell::new([None, None])),
@@ -11624,6 +11638,12 @@ impl WorkspaceWindow {
         self.vertical_caret_x = None;
         self.editor.dirty_since.insert(document_id, Instant::now());
         self.app.status_message = None;
+        // Read the viewport's anchor *before* the projection is thrown away: the source line under
+        // the top edge is a fact about the map the rows on screen were built from, and after
+        // `invalidate_projection` there is no map to ask. This is the whole of "an edit must not move
+        // the view": the reader's place is named by the content it was over, not by the row index the
+        // edit is about to renumber.
+        self.capture_edit_scroll_anchor(document_id, outcome.revision);
         self.editor.invalidate_projection();
         self.sync_reveal_to_active_cursor();
         // Platform text input can change soft-wrap geometry without creating a new source line.
@@ -11631,6 +11651,25 @@ impl WorkspaceWindow {
         // viewport bottom never disappears below the editor.
         self.queue_active_caret_reveal_after_layout();
         cx.notify();
+    }
+
+    /// Remember the content the viewport's top edge is over, so the next frame can put it back.
+    ///
+    /// Only meaningful once the virtual list already describes this document: on the very first
+    /// layout there is no reader-visible place to preserve, and an anchor built from a list that has
+    /// never been laid out would be a claim about a frame that never happened.
+    fn capture_edit_scroll_anchor(&mut self, document_id: DocumentId, revision: Revision) {
+        if self.editor_list_document != Some(document_id) {
+            return;
+        }
+        let top = self.editor_list.logical_scroll_top();
+        let top_source_line = self.editor.source_line_for_block_index(top.item_ix);
+        self.editor.pending_edit_scroll_anchor = Some(EditScrollAnchor {
+            document_id,
+            revision,
+            top_source_line,
+            offset_in_item: f32::from(top.offset_in_item),
+        });
     }
 
     fn sync_reveal_to_active_cursor(&mut self) {
@@ -11844,12 +11883,19 @@ impl WorkspaceWindow {
             Some(delta) if delta.abs() > 0.5 => self.editor_list.scroll_by(px(delta)),
             Some(_) => {}
             None => {
+                // The caret's row, or nothing. A source line is not a row: substituting the line for
+                // an unresolvable block index would scroll to whatever row happens to wear that
+                // number, which is how a reveal can land somewhere the caret is not. An unresolved
+                // row is a row the projection has not produced yet, and the honest answer is to leave
+                // the viewport alone this frame -- the shaped pass below has a frame budget for
+                // exactly this, and it will answer with the real geometry.
                 let item_ix = self
                     .editor
                     .current_projection()
-                    .and_then(|map| map.block_index_for_source_line(line))
-                    .unwrap_or(line);
-                if item_ix < self.editor_list.item_count() {
+                    .and_then(|map| map.block_index_for_source_line(line));
+                if let Some(item_ix) = item_ix
+                    && item_ix < self.editor_list.item_count()
+                {
                     let row_bounds = self
                         .editor_pointer_rows
                         .borrow()
@@ -12325,7 +12371,6 @@ impl WorkspaceWindow {
                 path: from.0.to_string(),
             };
             if self.git_worker.requests.try_send(request).is_err() {
-                self.app.status_message = Some("Git worker is busy; rename was not started".into());
                 self.show_notice("Git history check is busy; rename was not started");
                 return false;
             }
@@ -12341,7 +12386,6 @@ impl WorkspaceWindow {
                 checking: true,
                 focus_editor_after_commit: edit.focus_editor_after_commit,
             });
-            self.app.status_message = Some("Checking Git history before rename…".into());
             self.show_notice("Checking Git history before rename…");
             return true;
         }
@@ -12614,7 +12658,6 @@ impl WorkspaceWindow {
             to: to.0.to_string(),
         };
         if self.git_worker.requests.try_send(request).is_err() {
-            self.app.status_message = Some("Git worker is busy; rename was not started".into());
             self.show_notice("Git worker is busy; rename was not started");
             return;
         }
@@ -12632,7 +12675,6 @@ impl WorkspaceWindow {
             to,
             baseline: self.vault.tree.clone(),
         });
-        self.app.status_message = Some("Renaming file with Git…".into());
         self.show_notice("Renaming and committing to Git…");
     }
 
@@ -14645,6 +14687,10 @@ impl WorkspaceWindow {
                 }
                 self.search.interpretation = Some(interpretation);
                 self.search.stats = stats;
+                // The stats and the generation they answer for are written together, so the strip
+                // can tell "this is the count for the query in the field" from "this is the count
+                // for the query that was in the field a keystroke ago".
+                self.search.stats_generation = generation;
                 match self.search.mode {
                     SearchMode::Global => {
                         let selected_path = if self.search.selected < self.search.global_paths.len()
@@ -15375,7 +15421,13 @@ impl WorkspaceWindow {
     /// thing the writer cannot see for themselves: the matched text is gone, so "5 characters became
     /// 3" is the only remaining evidence of what was there.
     fn replace_active_find_match(&mut self, cx: &mut Context<Self>) {
-        let Some(range) = self.find.ranges.get(self.find.active_index).cloned() else {
+        // The live set: a range from a superseded revision points at text that has since moved, and
+        // replacing there would overwrite the writer's edit with the replacement text.
+        let Some(range) = self
+            .live_find_matches()
+            .get(self.find.active_index)
+            .cloned()
+        else {
             self.show_find_event("Nothing to replace", false);
             cx.notify();
             return;
@@ -15397,12 +15449,16 @@ impl WorkspaceWindow {
     /// would resolve to "no match at or after" and fall back to the first match, which is the wrap
     /// this path exists to avoid.
     fn replace_active_find_match_and_navigate(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(range) = self.find.ranges.get(self.find.active_index).cloned() else {
+        let Some(range) = self
+            .live_find_matches()
+            .get(self.find.active_index)
+            .cloned()
+        else {
             self.show_find_event("Nothing to replace", false);
             cx.notify();
             return;
         };
-        let len = self.find.ranges.len();
+        let len = self.live_find_matches().len();
         let at_edge = if forward {
             self.find.active_index + 1 >= len
         } else {
@@ -15452,8 +15508,13 @@ impl WorkspaceWindow {
     }
 
     /// Replace every match in the current match set, as one undoable step.
+    ///
+    /// "Current" is the *live* set: replace-all applies one transaction built from the ranges, and a
+    /// range from a superseded revision would rewrite whatever text has since moved into those
+    /// bytes. An edit that invalidated the set therefore makes replace-all say there is nothing to
+    /// replace rather than replace the wrong occurrences.
     fn replace_all_find_matches(&mut self, cx: &mut Context<Self>) {
-        let ranges = self.find.ranges.iter().cloned().collect::<Vec<_>>();
+        let ranges = self.live_find_matches().to_vec();
         if ranges.is_empty() {
             self.show_find_event("Nothing to replace", false);
             cx.notify();
@@ -15529,7 +15590,11 @@ impl WorkspaceWindow {
             .documents
             .get(&document_id)
             .map(|document| document.editor.revision())?;
-        if self.find.document != Some(document_id) || self.find.revision != Some(revision) {
+        // The same predicate the counter and the stepper ask. It is deliberately the whole of it --
+        // document, revision, query and options -- rather than the document/revision pair alone: a
+        // query typed after the result arrived has already invalidated the offsets, and replacing
+        // against them would rewrite the wrong text.
+        if !self.find_match_set_is_live_for(document_id, revision) {
             self.show_find_event("Find results are stale; nothing replaced", true);
             cx.notify();
             return None;
@@ -15599,6 +15664,55 @@ impl WorkspaceWindow {
     #[must_use]
     fn find_accepts_platform_input(&self) -> bool {
         self.find.open && self.find.input_focused
+    }
+
+    /// Whether the find bar's match set is still a statement about the note on screen.
+    ///
+    /// `find.ranges` is a snapshot: it is a list of **source byte offsets**, and an offset only means
+    /// anything inside the revision it was measured in. `apply_find_result` guarantees the snapshot
+    /// was honest when it landed; nothing guarantees it afterwards, and the document's revision
+    /// advances on every keystroke, every paste and every plugin edit.
+    ///
+    /// A superseded set is not a *smaller* set or a *stale* set — it is a set of positions in a text
+    /// that no longer exists. Walking it scrolls to bytes that hold something else, and painting it
+    /// outlines nothing at all. So every consumer of the set asks this one question first, and the
+    /// answer decides whether the bar may name a count, move to a match or replace one. The
+    /// highlight has always been gated this way; the counter and the stepper had not been, which is
+    /// how the bar came to announce matches it could not show.
+    #[must_use]
+    fn find_match_set_is_live_for(&self, document_id: DocumentId, revision: Revision) -> bool {
+        self.find.open
+            && self.find.document == Some(document_id)
+            && self.find.revision == Some(revision)
+            && self.find.result_query == self.find.query
+            && self.find.result_options == self.find.options
+    }
+
+    /// [`Self::find_match_set_is_live_for`] against the live document and revision.
+    #[must_use]
+    fn find_match_set_is_live(&self) -> bool {
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        self.find_match_set_is_live_for(document_id, document.editor.revision())
+    }
+
+    /// The find bar's match set, but only while it is still a statement about the note on screen.
+    ///
+    /// An empty slice rather than `None`: every caller already has to handle "the query found
+    /// nothing", and a superseded set and an empty one call for exactly the same behaviour —
+    /// nothing is named, nothing is walked, nothing is replaced. Returning `None` would make the two
+    /// states distinguishable and invite a caller to treat one of them as data.
+    #[must_use]
+    fn live_find_matches(&self) -> &[Range<SourceOffset>] {
+        if self.find_match_set_is_live() {
+            &self.find.ranges
+        } else {
+            &[]
+        }
     }
 
     /// Paste into whichever find field has focus.
@@ -15848,7 +15962,9 @@ impl WorkspaceWindow {
     /// counter can name a match the writer has never seen, and a stepper that skipped it would make
     /// the counter and the stepper disagree.
     fn navigate_find_match(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let len = self.find.ranges.len();
+        // The live set, not the stored one: a stepper that walked a superseded match set would move
+        // the note to positions the note no longer has, which is exactly "paging to empty places".
+        let len = self.live_find_matches().len();
         if len == 0 {
             return;
         }
@@ -15897,7 +16013,7 @@ impl WorkspaceWindow {
     /// moment the old one stops matching, and pressing `Find` lands on that next one. The advance is
     /// the re-anchor's, not this control's — which is why nothing here has to detect a stale match.
     fn reveal_find_match(&mut self, cx: &mut Context<Self>) {
-        if self.find.ranges.is_empty() {
+        if self.live_find_matches().is_empty() {
             return;
         }
         self.find.revealed = true;
@@ -15921,7 +16037,14 @@ impl WorkspaceWindow {
     /// A hit that does need a scroll is centred rather than pinned to the top edge: a match placed at
     /// the top has nothing above it, which is half of the context a writer checking a phrase wants.
     fn scroll_to_active_find_match(&mut self) {
-        let Some(range) = self.find.ranges.get(self.find.active_index) else {
+        // A byte offset into a superseded revision names the wrong text, so the live set is the only
+        // one worth scrolling to. Cloned out because the borrow has to end before the scroll fields
+        // are written.
+        let Some(range) = self
+            .live_find_matches()
+            .get(self.find.active_index)
+            .cloned()
+        else {
             return;
         };
         let Some(document_id) = self.vault.active_document else {
@@ -17765,10 +17888,10 @@ impl WorkspaceWindow {
         {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
-            self.app.status_message = Some(if staged {
-                "Staging Git change…".into()
+            self.show_notice(if staged {
+                "Staging Git change…"
             } else {
-                "Unstaging Git change…".into()
+                "Unstaging Git change…"
             });
         }
         cx.notify();
@@ -17790,7 +17913,7 @@ impl WorkspaceWindow {
         {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
-            self.app.status_message = Some("Committing staged Git changes…".into());
+            self.show_notice("Committing staged Git changes…");
         }
         cx.notify();
     }
@@ -17811,7 +17934,7 @@ impl WorkspaceWindow {
         {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
-            self.app.status_message = Some("Committing Git changes…".into());
+            self.show_notice("Committing Git changes…");
         }
         cx.notify();
     }
@@ -17839,7 +17962,7 @@ impl WorkspaceWindow {
         {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
-            self.app.status_message = Some("Committing Git file…".into());
+            self.show_notice("Committing Git file…");
         }
         cx.notify();
     }
@@ -17953,7 +18076,7 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.app.status_message = Some(format!("Git status: {message}"));
+                        self.show_notice(format!("Git status: {message}"));
                     }
                 }
             }
@@ -17999,8 +18122,7 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.app.status_message = Some(format!("Git commit failed: {message}"));
-                        self.show_notice("Git commit failed");
+                        self.show_notice(format!("Git commit failed: {message}"));
                     }
                 }
             }
@@ -18039,7 +18161,7 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.app.status_message = Some(format!("Git changes: {message}"));
+                        self.show_notice(format!("Git changes: {message}"));
                         self.git.changes_refresh_due =
                             Some(Instant::now() + GIT_CHANGES_REFRESH_INTERVAL);
                     }
@@ -18075,7 +18197,7 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.app.status_message = Some(format!("Git history: {message}"));
+                        self.show_notice(format!("Git history: {message}"));
                     }
                 }
             }
@@ -18127,7 +18249,7 @@ impl WorkspaceWindow {
                     Err(message) => {
                         self.git.restore_after_preview = None;
                         self.git.error = Some(message.clone());
-                        self.app.status_message = Some(format!("Git preview: {message}"));
+                        self.show_notice(format!("Git preview: {message}"));
                     }
                 }
             }
@@ -18148,8 +18270,7 @@ impl WorkspaceWindow {
                             pending.checking = false;
                         }
                         self.git.error = None;
-                        self.app.status_message =
-                            Some("Git history found; choose how to rename the file".into());
+                        self.show_notice("Git history found; choose how to rename the file");
                     }
                     Ok(false) => {
                         let pending = self
@@ -18173,11 +18294,9 @@ impl WorkspaceWindow {
                             .expect("Git rename preflight matched pending state");
                         self.restore_git_rename_edit(pending);
                         self.git.error = Some(message.clone());
-                        self.app.status_message =
-                            Some(format!("Git history check failed: {message}"));
-                        self.show_notice(
-                            "Git history could not be checked; rename was not started",
-                        );
+                        self.show_notice(format!(
+                            "Git history check failed; rename was not started ({message})"
+                        ));
                     }
                 }
             }
@@ -18245,8 +18364,9 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.app.status_message = Some(format!("Git rename failed: {message}"));
-                        self.show_notice("Git rename failed; reconciling the vault state");
+                        self.show_notice(format!(
+                            "Git rename failed; reconciling the vault state ({message})"
+                        ));
 
                         // The Git command attempts to roll `git mv` back if its commit fails.
                         // Reconcile after that serialized command settles, while keeping the
@@ -18294,7 +18414,7 @@ impl WorkspaceWindow {
         {
             self.git.operation_in_flight = false;
             self.git.repo_state = GitRepoState::NotRepository;
-            self.app.status_message = Some("Git worker is busy; try again".into());
+            self.show_notice("Git worker is busy; try again");
         }
         cx.notify();
     }
@@ -18335,10 +18455,10 @@ impl WorkspaceWindow {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
             self.git.pending_commit = None;
-            self.app.status_message = Some("Committing active note…".into());
+            self.show_notice("Committing active note…");
         } else {
             self.git.pending_commit = None;
-            self.app.status_message = Some("Git worker is busy; try commit again".into());
+            self.show_notice("Git worker is busy; try commit again");
         }
         cx.notify();
     }
@@ -18387,12 +18507,12 @@ impl WorkspaceWindow {
             return;
         }
         self.git.pending_commit = Some(pending);
-        self.app.status_message = Some("Saving the active note before Git commit…".into());
+        self.show_notice("Saving the active note before Git commit…");
         if !self.editor.save_in_flight.contains_key(&document_id)
             && !self.queue_save(document_id, SaveIntent::Explicit, None)
         {
             self.git.pending_commit = None;
-            self.app.status_message = Some("Could not queue the note save before commit".into());
+            self.show_notice("Could not queue the note save before commit");
         }
         cx.notify();
     }
@@ -18459,8 +18579,7 @@ impl WorkspaceWindow {
             }
         } else {
             self.git.history_loading = false;
-            self.app.status_message =
-                Some("Git worker is busy; history will not refresh yet".into());
+            self.show_notice("Git worker is busy; history will not refresh yet");
         }
         cx.notify();
     }
@@ -18522,8 +18641,7 @@ impl WorkspaceWindow {
             self.git.preview_loading_oid = Some(commit_oid.clone());
             self.git.restore_after_preview = restore_after_load.then_some(commit_oid);
         } else {
-            self.app.status_message =
-                Some("Git worker is busy; preview could not be loaded".into());
+            self.show_notice("Git worker is busy; preview could not be loaded");
         }
         cx.notify();
     }
@@ -18581,7 +18699,7 @@ impl WorkspaceWindow {
             }
             Err(error) => {
                 self.git.preview = Some(preview);
-                self.app.status_message = Some(format!("Could not restore Git revision: {error}"));
+                self.show_notice(format!("Could not restore Git revision: {error}"));
             }
         }
         cx.notify();
@@ -20119,6 +20237,22 @@ impl WorkspaceWindow {
             self.right_pane_resize_active = false;
             self.right_pane_resize_hovered = false;
             self.right_pane_resize_origin = None;
+        }
+        self.persist_app_settings();
+        cx.notify();
+    }
+
+    /// Turn the outline's caret-following on or off.
+    ///
+    /// Turning it *on* also recentres once, immediately: the reader has just asked "keep the heading
+    /// I am in visible", and a mode that is on but has not yet acted on the heading they are looking
+    /// at would look like it did nothing. Turning it off changes nothing on screen — the list simply
+    /// stops moving on its own from here.
+    fn toggle_outline_follow(&mut self, cx: &mut Context<Self>) {
+        let enabled = !self.app.settings.outline_follow_caret;
+        self.app.settings.outline_follow_caret = enabled;
+        if enabled {
+            self.request_outline_center();
         }
         self.persist_app_settings();
         cx.notify();
@@ -25040,7 +25174,32 @@ impl WorkspaceWindow {
             if let Some(active) = active {
                 self.centre_outline_row(active);
             }
+        } else if self.app.settings.outline_follow_caret {
+            // Following the caret is a *transition* rule, not a position rule: it fires when the
+            // active heading changes and the new row is not among the rows on screen. A pane that
+            // re-centred on every repaint would fight the reader's own scroll, and one that
+            // re-centred on every caret line would move the list while they are reading it -- the
+            // heading only has to be *visible*, and it usually already is.
+            //
+            // The visibility test reads the geometry of the frame that is on screen, the same way
+            // `editor_source_line_is_on_screen` does: `bounds_for_item` answers `None` for a row the
+            // list has not measured, which is by definition a row outside the painted window.
+            let changed = self.outline_last_active_row != active;
+            let off_screen = active.is_some_and(|active| {
+                let Some(bounds) = self.outline_list.bounds_for_item(active) else {
+                    return true;
+                };
+                let viewport = self.outline_list.viewport_bounds();
+                bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom()
+            });
+            if changed
+                && off_screen
+                && let Some(active) = active
+            {
+                self.centre_outline_row(active);
+            }
         }
+        self.outline_last_active_row = active;
         let rows = headings.clone();
         let weak = cx.weak_entity();
         let font_family = self.app.settings.tree_font_family.clone();
@@ -25133,6 +25292,9 @@ impl WorkspaceWindow {
         if self.outline_list_offsets.is_empty() {
             self.outline_list.reset(next_ids.len());
             self.outline_list_offsets = next_ids;
+            // A reset list is a different list. The remembered active row belonged to the previous
+            // one, so "the active heading changed" must be answered afresh rather than inherited.
+            self.outline_last_active_row = None;
             return;
         }
 
@@ -25214,11 +25376,62 @@ impl WorkspaceWindow {
             .justify_center()
             .gap_1()
             .border_t_1()
-            .border_color(BORDER);
+            .border_color(BORDER)
+            // A spacer the width of the follow control, so adding it cannot move the mode group off
+            // the strip's centre. The strip is the pane's only chrome, and a group of icons that
+            // shifts sideways when a control appears beside it reads as the pane having resized.
+            .child(
+                div()
+                    .w(rems(right_pane::RIGHT_PANE_SWITCH_SIZE / 16.0))
+                    .flex_none(),
+            );
         for mode in RightPaneMode::ALL {
             strip = strip.child(self.right_pane_mode_button(*mode, *mode == active_mode, cx));
         }
+        // The active mode's own control, when it has one. Following is a property of the *outline*,
+        // not of the pane: the pane hosts whatever content a mode contributes, so the control that
+        // changes how that content tracks the caret belongs beside the mode it changes.
+        if active_mode == RightPaneMode::Outline {
+            strip = strip.child(self.outline_follow_button(cx));
+        }
         strip
+    }
+
+    /// The outline's "follow the caret" toggle.
+    ///
+    /// The sidebar's follow control in a different pane: same size, same icon, same accent-when-on
+    /// language, because it is the same idea applied to a different list. It is a *toggle* rather
+    /// than a one-shot because following is a mode the reader is in, and the control's whole job is
+    /// to say whether it is on.
+    fn outline_follow_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let enabled = self.app.settings.outline_follow_caret;
+        let tooltip = if enabled {
+            "Stop following the caret"
+        } else {
+            "Follow the caret in the outline"
+        };
+        div()
+            .id(right_pane::OUTLINE_FOLLOW_BUTTON_ID)
+            .size(rems(right_pane::RIGHT_PANE_SWITCH_SIZE / 16.0))
+            .flex_none()
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tooltip),
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_outline_follow(cx)))
+            .child(icons::icon(
+                icons::FOCUS_EXPAND,
+                right_pane::RIGHT_PANE_SWITCH_ICON,
+                if enabled { ACCENT } else { ICON_MUTED },
+            ))
     }
 
     fn right_pane_mode_button(
@@ -26309,6 +26522,13 @@ impl WorkspaceWindow {
 
     fn render_search_stats_strip(&self) -> Option<gpui::Div> {
         let stats = self.search.stats;
+        // The count belongs to the query it was computed for. While the field holds a newer query
+        // the worker has not answered yet, the honest reading is nothing at all: a count for the
+        // previous keystroke, painted under the current one, is a number the reader will attribute
+        // to what they typed.
+        if self.search.stats_generation != self.search.generation {
+            return None;
+        }
         if self.search.query.trim().is_empty()
             || (stats.candidate_files == 0 && stats.matched_files == 0 && !stats.truncated)
         {
@@ -28077,9 +28297,11 @@ impl WorkspaceWindow {
         &mut self,
         document_id: DocumentId,
         revision: Revision,
-        block_count: usize,
+        map: &Arc<DisplayMap>,
         reveal_spans: &[Range<SourceOffset>],
+        edit_anchor: Option<EditScrollAnchor>,
     ) {
+        let block_count = map.blocks.len();
         let old_count = self.editor_list.item_count();
         let document_changed = self.editor_list_document != Some(document_id);
         let preserve_scroll = !document_changed
@@ -28155,11 +28377,33 @@ impl WorkspaceWindow {
             }
         }
 
-        if let Some(mut anchor) = anchor
-            && block_count > 0
-        {
-            anchor.item_ix = anchor.item_ix.min(block_count - 1);
-            self.editor_list.scroll_to(anchor);
+        // An edit restores the viewport by **content**: the source line the reader's top row started
+        // on is re-resolved against the map that was just built, so a paragraph inserted above the
+        // viewport carries the view down with it and an insertion below the viewport cannot move the
+        // view at all. The row-index restore below is what a *scroll* frame uses -- the reader has not
+        // edited anything, so the row under the top edge is still the same row.
+        //
+        // The two are one `scroll_to` because a frame can carry only one: an edit that also asked to
+        // go somewhere (a find hit, a link, a restored viewport) has already cleared `preserve_scroll`,
+        // and this arm is only reachable when it did not.
+        let restore = if block_count == 0 {
+            None
+        } else if let Some(edit_anchor) = edit_anchor {
+            Some(ListOffset {
+                item_ix: map
+                    .block_index_for_source_line(edit_anchor.top_source_line)
+                    .unwrap_or(0)
+                    .min(block_count - 1),
+                offset_in_item: px(edit_anchor.offset_in_item),
+            })
+        } else {
+            anchor.map(|mut anchor| {
+                anchor.item_ix = anchor.item_ix.min(block_count - 1);
+                anchor
+            })
+        };
+        if let Some(restore) = restore {
+            self.editor_list.scroll_to(restore);
         }
         self.editor_list_document = Some(document_id);
         self.editor_list_revision = Some(revision);
@@ -28346,7 +28590,15 @@ impl WorkspaceWindow {
         // animate out of -- see the pending-scroll block below.
         let list_was_current = self.editor_list_document == Some(document_id)
             && self.editor_list_revision == Some(revision);
-        self.sync_editor_list(document_id, revision, map.blocks.len(), &reveal_spans);
+        // An edit armed this frame's anchor in the revision it produced. Taking it here is what makes
+        // it a *one-shot*: an anchor that named a revision the editor has already moved past would
+        // restore a place from two edits ago.
+        let edit_anchor = self
+            .editor
+            .pending_edit_scroll_anchor
+            .take()
+            .filter(|anchor| anchor.document_id == document_id && anchor.revision == revision);
+        self.sync_editor_list(document_id, revision, &map, &reveal_spans, edit_anchor);
         if self.editor.pending_caret_reveal_source_line.is_some()
             && !(self.editor.pending_caret_reveal_document == Some(document_id)
                 && self.editor.pending_caret_reveal_revision == Some(revision)
@@ -28814,7 +29066,16 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let zoom = self.app.settings.ui_zoom;
-        let total = self.find.ranges.len();
+        // The counter reads the *live* set, so it can never name matches the note does not have.
+        // `self.find.ranges` is a snapshot of one revision; the moment the note is edited the
+        // snapshot describes a text that no longer exists, and a bar that kept announcing its count
+        // while painting nothing is the report this rule answers.
+        let matches_live = self.find_match_set_is_live();
+        let total = if matches_live {
+            self.find.ranges.len()
+        } else {
+            0
+        };
         let replace_visible = self.find.replace_visible;
         let full_width = matches!(self.find.width, FindBarWidth::Full);
         // The counter reads as a sentence -- "3 of 20 matches" -- rather than as `3/20`.
@@ -28827,7 +29088,18 @@ impl WorkspaceWindow {
         // With no matches it says so and goes fainter still: a block that kept showing `0/0` at the
         // same weight as `3/20` made "no matches" and "the third of twenty" read as the same kind of
         // statement.
-        let count_label = find_count_label(self.find.active_index, total);
+        //
+        // A set that is not live is a *third* state, and it must not borrow the empty one's words.
+        // "No matches" is a claim about the note; while the worker is catching up with an edit the
+        // honest statement is that the question is still being asked. So the bar says so, and only
+        // says "No matches" once the live set has actually answered with nothing.
+        let count_label = if matches_live {
+            find_count_label(self.find.active_index, total)
+        } else if self.find.query.is_empty() {
+            find_count_label(0, 0)
+        } else {
+            FIND_COUNT_PENDING_LABEL.to_owned()
+        };
 
         let query_field = self.render_find_field(FindField::Query, "Find", cx);
         let replace_field =
@@ -30303,22 +30575,27 @@ impl WorkspaceWindow {
                     // statistic about the file.
                     .when_some(read_aloud_button, |bar, button| bar.child(button))
                     .when(readouts, |bar| {
-                        bar.child(
-                            self.app
-                                .status_message
-                                .clone()
-                                .unwrap_or_else(|| save.to_owned()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_4()
-                                .child(document_stats)
-                                .when_some(selection_stats, |stats, selection| {
-                                    stats.child(selection)
-                                }),
-                        )
+                        bar.child(save.to_owned())
+                            // A status message sits immediately left of the character counter, at the
+                            // right of the bar, and it no longer *replaces* the save readout: the two
+                            // answer different questions ("what is happening" and "is my note on
+                            // disk"), and a message that hid the save state made the bar say less the
+                            // more it had to report. Nothing that a *Git* operation writes reaches
+                            // this slot any more — Git progress and outcomes are announcements, and
+                            // they go through the notice channel, which floats and retires itself.
+                            .when_some(self.app.status_message.clone(), |bar, message| {
+                                bar.child(message)
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(document_stats)
+                                    .when_some(selection_stats, |stats, selection| {
+                                        stats.child(selection)
+                                    }),
+                            )
                     }),
             )
             // The pane toggle closes the bar, outside the readout gate: it is chrome like the rail,
@@ -33190,9 +33467,9 @@ impl WorkspaceWindow {
             ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
             ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
             // Label picker, separator, Close / Close Others / Close to the Right, separator, Lock,
-            // separator, Move Left / Move Right: a 32px swatch row, seven 30px rows, three 9px
-            // separators and the panel's 8px padding.
-            ContextMenuTarget::Tab(_) => 277.0 * zoom,
+            // separator, Move Left / Move Right, separator, Reveal in File Manager: a 32px swatch
+            // row, eight 30px rows, four 9px separators and the panel's 8px padding.
+            ContextMenuTarget::Tab(_) => 316.0 * zoom,
         };
         let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
             f32::from(menu.position.x) - menu_width + 30.0 * zoom
@@ -33512,6 +33789,34 @@ impl WorkspaceWindow {
                                 if can_move_right {
                                     this.move_tab_by(tab_id, 1, cx);
                                 }
+                            })),
+                    );
+                // The tab's file in the system file manager. A tab is a *view* of a file, so the one
+                // verb that belongs to the file rather than to the tab belongs here too -- and it is
+                // the same verb, through the same helper, as the file list's row and the vault
+                // manager's row, so a managed mirror reveals its original path from all three.
+                //
+                // The row stays visible and dims when the tab shows no file, exactly as the two Move
+                // rows above do: a menu that grows and shrinks its rows makes the reader re-read the
+                // whole menu to find the one they wanted.
+                let tab_file = self
+                    .vault
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| tab.current_file);
+                panel = panel
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-tab-reveal")
+                            .child("Reveal in File Manager")
+                            .when(tab_file.is_none(), |row| row.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(file_id) = tab_file {
+                                    this.reveal_in_file_manager(file_id, cx);
+                                }
+                                this.context_menu = None;
+                                cx.notify();
                             })),
                     );
             }
@@ -35099,12 +35404,9 @@ impl Render for EditorSurface {
             workspace.caret_visible && caret.is_some() && workspace.rename_edit.is_none();
         // Whether the painted match set *is* the find bar's set. The match highlight and the
         // active-match highlight both read from this one answer, so they cannot disagree about which
-        // surface owns the ranges.
-        let find_ranges_live = workspace.find.open
-            && workspace.find.document == Some(document_id)
-            && workspace.find.revision == Some(revision)
-            && workspace.find.result_query == workspace.find.query
-            && workspace.find.result_options == workspace.find.options;
+        // surface owns the ranges. The predicate is the bar's own, asked with the revision this
+        // frame's projection was built from, so the paint and the readouts cannot disagree either.
+        let find_ranges_live = workspace.find_match_set_is_live_for(document_id, revision);
         // The find bar's own set, drawn as an outline with a transparent background. Kept apart from
         // `search_matches` below because the two are drawn differently: the find bar's matches are
         // outlined so the note stays readable under a dense result set, while the sidebar search

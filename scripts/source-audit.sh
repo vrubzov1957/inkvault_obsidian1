@@ -974,7 +974,12 @@ check "Git research records the command-line safety spike" grep_q 'Iteration 6 c
 
 
 # Iteration 7: editor viewport stability, interaction polish, async search/font work, and Git MVP.
-check "newline edits preserve the editor logical top anchor" bash -c 'gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "logical_scroll_top" && gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "scroll_to(anchor)"'
+# Re-pinned by iteration 66 (ADR-0085): the rule is unchanged -- a newline edit must not move the
+# view, and the reader's top row is preserved across it -- but *what names that row* changed from a
+# list index to the source line under the top edge, re-resolved through the new map. The restore is
+# now `scroll_to(restore)`, where `restore` is built from `block_index_for_source_line`. The window
+# grew past the old `-A90`, so the read is widened to reach the restore.
+check "newline edits preserve the editor logical top anchor" bash -c 'gq -A130 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "logical_scroll_top" && gq -A130 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "scroll_to(restore)"'
 check "small line-count changes splice instead of resetting the whole virtual list" bash -c 'gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q "abs_diff(block_count) > 8" && gq -A90 "fn sync_editor_list" crates/app/src/ui/window.rs | grep -q -e "editor_list.*splice" -e "\.splice"'
 check "editor scrollbar avoids measure_all and uses the stable source-unit path that supersedes measured visible-row bounds" bash -c '! gq -Fq ".measure_all(" crates/app/src/ui/window.rs && gq -A45 "fn editor_scrollbar_units" crates/app/src/ui/window.rs | grep -q "logical_scroll_top" && ! gq -A45 "fn editor_scrollbar_units" crates/app/src/ui/window.rs | grep -q "bounds_for_item"'
 check "double click selects words and triple click selects logical lines" bash -c 'gq -q "click_count >= 3" crates/app/src/ui/window.rs && gq -q "select_word_at" crates/core/src/document/editor_adapter.rs && gq -q "select_line_at" crates/core/src/document/editor_adapter.rs'
@@ -4394,7 +4399,7 @@ assert "if request.centred {" in tween and "request.centre_offset," in tween
 request = body("request_editor_scroll_tween")
 assert "centre_offset," in request, "the byte and the line are one request, not two fields that can disagree"
 PY55T'
-check "Iteration 55 the find counter is a narrow right-aligned block hung off the bar and reads as a sentence" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window.rs && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window.rs && gq -q "let count_label = find_count_label(self.find.active_index, total);" crates/app/src/ui/window.rs && python3 - <<"PY55U"
+check "Iteration 55 the find counter is a narrow right-aligned block hung off the bar and reads as a sentence" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window.rs && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window.rs && gq -q "let count_label = if matches_live {" crates/app/src/ui/window.rs && gq -q "find_count_label(self.find.active_index, total)" crates/app/src/ui/window.rs && python3 - <<"PY55U"
 from pathlib import Path
 source = Path("crates/app/src/ui/window.rs").read_text(encoding="utf-8")
 label = source[source.index("fn find_count_label("):]
@@ -6975,6 +6980,240 @@ check "Iteration 65 decision record and report are bundled" bash -c '
   grep -q "ADR-0084" docs/adr/README.md &&
   grep -q "Supersedes:" docs/adr/0084-iteration-65-the-popup-hangs-from-its-icon-the-scrollbar-extent-is-wrap-aware-and-the-temporary-workspace-is-a-flat-name-list.md &&
   test -f docs/iteration_reports/inkvault-iteration-65-report.md
+'
+
+# Iteration 66 (ADR-0085): the find bar's match set has one live authority; an edit anchors the
+# viewport to the source line under its top edge; a tab's context menu reveals its file; and the
+# outline follows the caret, on by default, moving only a row that is off screen.
+check "Iteration 66 the in-file find match set has one live authority" bash -c '
+  python3 - <<"PY66A"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+assert "fn find_match_set_is_live_for(&self, document_id: DocumentId, revision: Revision) -> bool {" in s
+predicate = s[s.index("fn find_match_set_is_live_for("):s.index("fn find_match_set_is_live(", s.index("fn find_match_set_is_live_for("))]
+for clause in (
+    "self.find.open",
+    "&& self.find.document == Some(document_id)",
+    "&& self.find.revision == Some(revision)",
+    "&& self.find.result_query == self.find.query",
+    "&& self.find.result_options == self.find.options",
+):
+    assert clause in predicate, clause
+assert "fn find_match_set_is_live(&self) -> bool {" in s
+assert "self.find_match_set_is_live_for(document_id, document.editor.revision())" in s, (
+    "the live predicate is resolved against the document on screen"
+)
+assert (
+    "        if self.find_match_set_is_live() {\n            &self.find.ranges\n        } else {\n            &[]\n        }"
+    in s
+), "an empty slice, not `None`: a superseded set is not data"
+assert "let find_ranges_live = workspace.find_match_set_is_live_for(document_id, revision);" in s, (
+    "the render asks the one predicate rather than keeping a second copy of it"
+)
+PY66A'
+
+check "Iteration 66 the find counter names only a live set and says it is searching otherwise" bash -c '
+  gq -Fq "const FIND_COUNT_PENDING_LABEL: &str = \"Searching…\";" crates/app/src/ui/window.rs &&
+  python3 - <<"PY66B"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+render = s[s.index("fn render_find_in_file("):]
+render = render[: render.index("\n    fn ", 1)]
+assert "let matches_live = self.find_match_set_is_live();" in render
+assert "let total = if matches_live {" in render, "the count is read only from a live set"
+assert "self.find.ranges.len()" in render, "and the live set is the stored one"
+assert "FIND_COUNT_PENDING_LABEL.to_owned()" in render, "a set that is not live is announced as pending"
+PY66B'
+
+check "Iteration 66 the find stepper and both replace paths walk only the live set" bash -c '
+  python3 - <<"PY66C"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+def body(name):
+    start = s.index("fn " + name + "(")
+    rest = s[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = s[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+for name in (
+    "navigate_find_match",
+    "reveal_find_match",
+    "scroll_to_active_find_match",
+    "replace_active_find_match",
+    "replace_active_find_match_and_navigate",
+    "replace_all_find_matches",
+):
+    b = body(name)
+    assert "live_find_matches()" in b, name + " must read the live set"
+    assert "self.find.ranges" not in b, name + " must not read the stored set directly"
+guard = body("apply_find_replacement")
+assert "!self.find_match_set_is_live_for(document_id, revision)" in guard, (
+    "the replacement is gated on the live predicate, not on the document and revision alone"
+)
+PY66C'
+
+check "Iteration 66 an edit anchors the viewport to the content under its top edge" bash -c '
+  python3 - <<"PY66D"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+assert "fn capture_edit_scroll_anchor(&mut self, document_id: DocumentId, revision: Revision) {" in s
+cap = s[s.index("fn capture_edit_scroll_anchor("):]
+cap = cap[: cap.index("\n    fn ", 1)]
+assert "let top = self.editor_list.logical_scroll_top();" in cap
+assert "let top_source_line = self.editor.source_line_for_block_index(top.item_ix);" in cap, (
+    "the top row is named by the content, not the row index"
+)
+assert "self.editor.pending_edit_scroll_anchor = Some(EditScrollAnchor {" in cap
+assert "offset_in_item: f32::from(top.offset_in_item)," in cap
+apply = s[s.index("fn platform_edit_applied("):]
+apply = apply[: apply.index("\n    fn ", 1)]
+assert "self.capture_edit_scroll_anchor(document_id, outcome.revision);" in apply
+assert apply.index("self.capture_edit_scroll_anchor(document_id, outcome.revision);") < apply.index(
+    "self.editor.invalidate_projection();"
+), "the anchor is read from the projection that is still on screen"
+assert "edit_anchor: Option<EditScrollAnchor>," in s, "the list sync takes the anchor"
+assert ".filter(|anchor| anchor.document_id == document_id && anchor.revision == revision);" in s, (
+    "the anchor is one-shot for the revision it produced"
+)
+assert ".block_index_for_source_line(edit_anchor.top_source_line)" in s, (
+    "the top source line is re-resolved against the new map"
+)
+assert "offset_in_item: px(edit_anchor.offset_in_item)," in s
+assert "self.editor_list.scroll_to(restore);" in s
+PY66D'
+
+check "Iteration 66 the caret reveal never substitutes a source line for a row" bash -c '
+  python3 - <<"PY66E"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+reveal = s[s.index("fn reveal_active_caret("):]
+reveal = reveal[: reveal.index("\n    fn ", 1)]
+assert "unwrap_or(line)" not in reveal, "a source line is not a block index"
+assert "if let Some(item_ix) = item_ix" in reveal
+assert "&& item_ix < self.editor_list.item_count()" in reveal, (
+    "an unresolvable or out-of-range row leaves the viewport alone"
+)
+PY66E'
+
+check "Iteration 66 a tab context menu reveals its file in the file manager" bash -c '
+  python3 - <<"PY66F"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+start = s.index("ContextMenuTarget::Tab(tab_id) => {")
+end = s.index("ContextMenuTarget::SidebarSort(view) =>", start)
+arm = s[start:end]
+assert "item_base(\"context-tab-reveal\")" in arm
+assert "\"Reveal in File Manager\"" in arm, "one reveal verb, one label"
+assert "this.reveal_in_file_manager(file_id, cx);" in arm, "the same helper the file list uses"
+assert "tab_file.is_none()" in arm, "the row stays visible and dims when there is no file"
+assert "ContextMenuTarget::Tab(_) => 316.0 * zoom," in s, "the menu grew by one row"
+PY66F'
+
+check "Iteration 66 the outline follows the caret on by default and moves only an off-screen row" bash -c '
+  python3 - <<"PY66G"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+assert "outline_last_active_row: Option<usize>," in s
+assert "outline_last_active_row: None," in s
+render = s[s.index("fn render_outline_pane("):]
+render = render[: render.index("\n    fn ", 1)]
+assert "} else if self.app.settings.outline_follow_caret {" in render
+assert "let changed = self.outline_last_active_row != active;" in render
+assert "self.outline_list.bounds_for_item(active)" in render, "an unmeasured row is off screen"
+assert "let viewport = self.outline_list.viewport_bounds();" in render
+assert "bounds.top() < viewport.top() || bounds.bottom() > viewport.bottom()" in render
+assert "if changed\n                && off_screen" in render, "it moves on a change that is off screen"
+assert "self.outline_last_active_row = active;" in render
+reset = s[s.index("fn sync_outline_list_rows("):]
+reset = reset[: reset.index("\n    fn ", 1)]
+assert "self.outline_last_active_row = None;" in reset, "a reset list answers the change afresh"
+assert "fn outline_follow_button(" in s
+assert "right_pane::OUTLINE_FOLLOW_BUTTON_ID" in s
+assert "fn toggle_outline_follow(&mut self, cx: &mut Context<Self>) {" in s
+assert "if active_mode == RightPaneMode::Outline {" in s, "the toggle sits with the mode it changes"
+settings = Path("crates/core/src/session.rs").read_text()
+assert "pub outline_follow_caret: bool," in settings
+assert "outline_follow_caret: true," in settings, "following is on by default"
+assert "assert!(\n            parsed.outline_follow_caret," in settings, (
+    "a settings file that predates the key takes the default"
+)
+PY66G'
+
+check "Iteration 66 the sidebar search count belongs to the query it answered" bash -c '
+  gq -q "pub stats_generation: QueryGeneration," crates/app/src/models/search_state.rs &&
+  gq -q "stats_generation: QueryGeneration(0)," crates/app/src/models/search_state.rs &&
+  gq -q "self.search.stats_generation = generation;" crates/app/src/ui/window.rs &&
+  gq -q "if self.search.stats_generation != self.search.generation {" crates/app/src/ui/window.rs
+'
+
+check "Iteration 66 a Git operation announces itself through the notice channel" bash -c '
+  python3 - <<"PY66H"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+# Positive: every Git progress message is an announcement on the notice channel.
+for call in (
+    "show_notice(\"Committing active note…\")",
+    "show_notice(\"Committing staged Git changes…\")",
+    "show_notice(\"Committing Git changes…\")",
+    "show_notice(\"Committing Git file…\")",
+    "show_notice(\"Renaming and committing to Git…\")",
+    "show_notice(\"Checking Git history before rename…\")",
+    "show_notice(if staged {",
+):
+    assert call in s, call
+for call in (
+    "show_notice(format!(\"Git status: {message}\"))",
+    "show_notice(format!(\"Git commit failed: {message}\"))",
+    "show_notice(format!(\"Git changes: {message}\"))",
+    "show_notice(format!(\"Git history: {message}\"))",
+    "show_notice(format!(\"Git preview: {message}\"))",
+):
+    assert call in s, call
+# Negative: no statement that writes the status bar may mention Git. A Git operation parked there
+# had no owner to clear it, which is exactly the "hangs forever" report.
+lines = s.splitlines()
+for i, line in enumerate(lines):
+    if "status_message" in line and "=" in line and "==" not in line:
+        chunk = []
+        j = i
+        while j < len(lines):
+            chunk.append(lines[j])
+            if ";" in lines[j]:
+                break
+            j += 1
+        text = "\n".join(chunk)
+        assert "Git" not in text, "a Git message is parked in the status bar:\n" + text
+PY66H'
+
+check "Iteration 66 a status-bar message sits immediately left of the character counter" bash -c '
+  python3 - <<"PY66I"
+from pathlib import Path
+s = Path("crates/app/src/ui/window.rs").read_text()
+render = s[s.index("fn render_status("):]
+render = render[: render.index("\n    fn ", 1)]
+assert "bar.child(save.to_owned())" in render, "the save readout stays on the bar"
+assert ".when_some(self.app.status_message.clone(), |bar, message| {" in render
+assert "bar.child(message)" in render
+assert ".child(document_stats)" in render, "the character counter is the stats block"
+save_ix = render.index("bar.child(save.to_owned())")
+msg_ix = render.index("bar.child(message)")
+stats_ix = render.index(".child(document_stats)")
+assert save_ix < msg_ix < stats_ix, "the message sits immediately left of the character counter"
+assert "unwrap_or_else(|| save.to_owned())" not in render, (
+    "the message must not replace the save readout"
+)
+PY66I'
+
+check "Iteration 66 decision record, worklog and report are bundled" bash -c '
+  test -f docs/adr/0085-iteration-66-the-find-set-has-one-live-authority-an-edit-anchors-the-view-to-content-a-tab-reveals-its-file-and-the-outline-follows-the-caret.md &&
+  grep -q "ADR-0085" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0085-iteration-66-the-find-set-has-one-live-authority-an-edit-anchors-the-view-to-content-a-tab-reveals-its-file-and-the-outline-follows-the-caret.md &&
+  test -f docs/working/inkvault-iteration-66-worklog.md &&
+  test -f docs/iteration_reports/inkvault-iteration-66-report.md
 '
 
 audit_end_ms=$(date +%s)

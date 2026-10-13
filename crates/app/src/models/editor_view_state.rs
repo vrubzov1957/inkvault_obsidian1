@@ -42,6 +42,27 @@ struct ProjectionCache {
     map: Arc<DisplayMap>,
 }
 
+/// Where the viewport's top edge sat when an edit landed, named by the **content** under it.
+///
+/// The reader's place in a note is a place in the *text*, not a row number: inserting a paragraph
+/// above the viewport renumbers every row below it, so a viewport restored by row index ends up over
+/// different text than the reader was reading. A source line is stable across an insertion that does
+/// not touch it, which is what makes it the right name for this. (This is the scroll anchor every
+/// editor implements; it is one field here rather than a subsystem because this editor's geometry is
+/// per-frame and there is nothing to retain.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditScrollAnchor {
+    pub document_id: DocumentId,
+    /// The revision the edit *produced*. The anchor is consumed by the first frame that renders this
+    /// revision; an anchor left over from a superseded edit is dropped rather than applied late.
+    pub revision: Revision,
+    /// The source line the top row of the viewport started on, in the projection that was on screen
+    /// when the edit landed.
+    pub top_source_line: usize,
+    /// How far into that row the viewport's top edge sat, in logical pixels.
+    pub offset_in_item: f32,
+}
+
 #[derive(Default)]
 pub struct EditorViewState {
     pub reveal_line: usize,
@@ -51,6 +72,13 @@ pub struct EditorViewState {
     /// Physical source-line anchor used when switching between editing and Reading mode, where
     /// several source lines can collapse into one visual paragraph block.
     pub pending_scroll_source_line: Option<usize>,
+    /// The content the viewport's top edge was over when the last edit landed.
+    ///
+    /// Armed by `platform_edit_applied` from the projection that is still on screen, and consumed by
+    /// the next frame that lays the *new* revision out. It is what keeps an edit from moving the
+    /// view: the reader's place is re-resolved against the new map instead of being carried across as
+    /// a row index, which the edit has renumbered.
+    pub pending_edit_scroll_anchor: Option<EditScrollAnchor>,
     /// Source byte that belongs in the *middle* of the viewport rather than against its top
     /// edge, and only when it is off screen at all.
     ///

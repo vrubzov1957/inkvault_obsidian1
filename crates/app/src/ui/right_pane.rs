@@ -108,6 +108,12 @@ pub fn mode_button_id(mode: RightPaneMode) -> &'static str {
     }
 }
 
+/// Element id of the outline's caret-following toggle.
+///
+/// It lives here rather than in the window because it is chrome of the *pane*: the follow control
+/// sits in the switcher strip, which this module owns, and the window only supplies its behaviour.
+pub const OUTLINE_FOLLOW_BUTTON_ID: &str = "right-pane-outline-follow";
+
 /// Why the pane has nothing to show for `mode`.
 #[must_use]
 pub fn empty_message(mode: RightPaneMode) -> &'static str {
