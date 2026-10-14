@@ -63,7 +63,7 @@ macOS and Windows. Everything else is recorded, not half-built.
 | `crates/app/Cargo.toml`, `crates/core/Cargo.toml`, `crates/search-index/Cargo.toml`, `Cargo.toml` | `spellbook`, the `spelling-ru`/`spelling-en` features, `default-features = false` on the `core` edges |
 
 **Docs**: ADR-0089 (new, appended to `docs/adr/README.md`; ADR-0043 marked "Amended by"),
-`docs/legal/spelling/STATUS.md`, `docs/working/spelling-calibration-2026-10-14.md`,
+`docs/legal/spelling/STATUS.md`, `docs/experiments/spelling-calibration-2026-10-14.md`,
 `docs/working/inkvault-iteration-72-worklog.md`, `fixtures/spelling-eval/`,
 `benches/baselines/macos-m2-spelling.json`, four `just` recipes.
 

@@ -145,7 +145,7 @@ popup, and `apply_ranged_edits_as_transaction` has exactly one caller in the who
   properties over arbitrary text and tokens, with a from-the-definition Damerau–Levenshtein reference
   so the generator's claim is checked against something that does not call it.
 * `cargo run -p inkvault-core --example spelling_eval -- --sweep` — the calibration sweep, written up
-  in `docs/working/spelling-calibration-2026-10-14.md`.
+  in `docs/experiments/spelling-calibration-2026-10-14.md`.
 * `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`.
 * `cargo deny check` is **not run**: the tool is not installed in this environment, so it is reported
   as not-run rather than as passing.

@@ -48,7 +48,7 @@ engine cannot be expected to flag a word that is spelled correctly.
 
 ## Reading the numbers
 
-`docs/working/spelling-calibration-2026-10-14.md` holds the sweep and the choice of threshold, and —
+`docs/experiments/spelling-calibration-2026-10-14.md` holds the sweep and the choice of threshold, and —
 importantly — what this fixture does **not** establish. In short: the `clean` class never fires at any
 threshold, so G1 passes for free, and the double-annotation rule of handbook §16.1 was not honoured.
 Both are open items, not satisfied ones.

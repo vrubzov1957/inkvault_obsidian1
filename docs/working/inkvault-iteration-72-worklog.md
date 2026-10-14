@@ -28,7 +28,7 @@ acceptance criteria. Each item below names the artefact that proves it.
 | 4 | **SP3** vault frequencies | `crates/search-index/src/term_frequency.rs::TermFrequencyReader`; `app::spelling::vocab::VocabFrequency` newtype; tests for missing table, `ё`→`е`, reopen. |
 | 5 | **SP4** app integration | `crates/app/src/spelling/{mod,worker,popup_state,vocab}.rs`; `models/spelling_state.rs`; `ui/spelling_popup.rs` with pure `place_popup`; `keymap.rs` context + 2 bindings; `session.rs` `spelling_autocorrect_popup`; Settings → Editor row + "Ignored words"; window wiring ≤ 40 lines (S20); app-model and placement tests. |
 | 6 | **SP5** Linux highlight | `app/src/spelling/linux_scan.rs` behind `cfg(target_os = "linux")`; `spellcheck.rs` routes Linux to it and threads the `TokenCache`; UTF-16 conversion test. |
-| 7 | **SP6** calibration + measurement | `just spelling-eval` / `spelling-calibrate` / `spelling-data-check` / `spelling-bench`; `docs/working/spelling-calibration-2026-10-14.md`; `benches/baselines/macos-m2-spelling.json`. |
+| 7 | **SP6** calibration + measurement | `just spelling-eval` / `spelling-calibrate` / `spelling-data-check` / `spelling-bench`; `docs/experiments/spelling-calibration-2026-10-14.md`; `benches/baselines/macos-m2-spelling.json`. |
 | 8 | **SP7** release compliance | `docs/legal/spelling/STATUS.md`; Cargo features `spelling-ru`/`spelling-en`; `just licenses` + `release-macos.yml` append the NOTICE; `CHANGELOG.md`; `macos-release-checklist.md` items. |
 | 9 | **Docs + guards** | ADR for the engine choice; `scripts/source-audit.sh` gains S1–S5; iteration report `docs/iteration_reports/inkvault-iteration-72-report.md`. |
 
@@ -92,7 +92,7 @@ no telemetry, no Linux *public* release.
 | SP3 | done | `TermFrequencyReader` + 5 tests green; `classify_token`/layout moved to `core` and re-exported; `search-index` tests unchanged and green |
 | SP4 | done | `spelling/{mod,worker,popup_state,vocab}.rs`; `models/spelling_state.rs`; `ui/spelling_popup.rs`; `ui/window/spelling.rs`; 2 keymap bindings scoped to the `SpellingPopup` context; Settings row + "Ignored words"; 453 app tests green |
 | SP5 | **deferred** | Linux highlight. See §7 below — declared-but-missing `mod linux_scan` was removed so a Linux build is not broken by a declaration with no file. |
-| SP6 | done | `just spelling-eval` / `spelling-calibrate` / `spelling-data-check` / `spelling-bench`; `docs/working/spelling-calibration-2026-10-14.md`; `benches/baselines/macos-m2-spelling.json` |
+| SP6 | done | `just spelling-eval` / `spelling-calibrate` / `spelling-data-check` / `spelling-bench`; `docs/experiments/spelling-calibration-2026-10-14.md`; `benches/baselines/macos-m2-spelling.json` |
 | SP7 | **partly deferred** | `docs/legal/spelling/STATUS.md`, the `spelling-ru`/`spelling-en` features and the ADR are done. `just licenses`/`release-macos.yml` NOTICE append, G9 binary size and the release-checklist smoke items are deferred (§7). |
 | Gates | done | G1–G4 + G6 + G10 green; G5/G7/G8/G9 deliberately not measured (§7) |
 | Build-time investigation | done | §8 — the 5–7 minute runs were a one-time cold codegen build of `app`'s dependency tree, not a regression |

@@ -76,7 +76,7 @@ fn main() {
         }
         println!();
         println!(
-            "the shipped threshold is {} — see docs/working/spelling-calibration-2026-10-14.md \
+            "the shipped threshold is {} — see docs/experiments/spelling-calibration-2026-10-14.md \
              for why the sweep does not move it",
             policy::AUTOCORRECT_CONFIDENCE_MIN_PERMILLE
         );
