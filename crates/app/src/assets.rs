@@ -107,6 +107,7 @@ impl AssetSource for Assets {
             "icons/more.svg" => Some(include_bytes!("../assets/icons/more.svg")),
             "icons/check.svg" => Some(include_bytes!("../assets/icons/check.svg")),
             "icons/lock.svg" => Some(include_bytes!("../assets/icons/lock.svg")),
+            "icons/revert.svg" => Some(include_bytes!("../assets/icons/revert.svg")),
             "icons/x.svg" => Some(include_bytes!("../assets/icons/x.svg")),
             "icons/window-minimize.svg" => {
                 Some(include_bytes!("../assets/icons/window-minimize.svg"))

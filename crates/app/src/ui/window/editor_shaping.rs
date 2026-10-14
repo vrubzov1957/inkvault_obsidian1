@@ -17,13 +17,24 @@ pub(super) fn editor_block_layout_for_line(
         .find(|layout| layout.line_index == line_index)
 }
 
+/// The range sets a painted row can be decorated by, as one value.
+///
+/// Grouped for the same reason `editor_block::HighlightOverlays` is: four parallel slice arguments
+/// are four arguments a caller can transpose without the compiler noticing, and the arity is what
+/// pushed this function past the argument-count lint in the first place.
+pub(super) struct DynamicDecorationRanges<'a> {
+    pub(super) search_matches: &'a [Range<SourceOffset>],
+    pub(super) find_matches: &'a [Range<SourceOffset>],
+    pub(super) misspellings: &'a [Range<SourceOffset>],
+    /// The words an autocorrection just replaced (ADR-0090).
+    pub(super) corrections: &'a [Range<SourceOffset>],
+}
+
 pub(super) fn editor_block_has_dynamic_decorations(
     block: &VisualBlock,
     caret: Option<SourceOffset>,
     selection: Option<&Range<SourceOffset>>,
-    search_matches: &[Range<SourceOffset>],
-    find_matches: &[Range<SourceOffset>],
-    misspellings: &[Range<SourceOffset>],
+    ranges: DynamicDecorationRanges<'_>,
     read_aloud_offset: Option<SourceOffset>,
 ) -> bool {
     let block_start = block.source.start.0;
@@ -35,13 +46,18 @@ pub(super) fn editor_block_has_dynamic_decorations(
     };
     caret.is_some_and(|caret| caret.0 >= block_start && caret.0 <= block_end)
         || selection.is_some_and(|range| range.start.0 < block_end && range.end.0 > block_start)
-        || overlaps(search_matches)
+        || overlaps(ranges.search_matches)
         // The find bar's matches are outlined rather than highlighted, so they do not appear in
         // `prepared.highlights` at all -- which is exactly why they have to be asked about
         // separately. Without this the block would take the cached static path and every match
         // outline on it would vanish.
-        || overlaps(find_matches)
-        || overlaps(misspellings)
+        || overlaps(ranges.find_matches)
+        || overlaps(ranges.misspellings)
+        // The correction underline is a `HighlightStyle`, so it would survive the static path only if
+        // the cached block had been prepared with it -- and the cache key is the revision, not the
+        // applied record. A block holding a correction therefore has to be asked about by name, the
+        // same way the find outlines are.
+        || overlaps(ranges.corrections)
         // The spoken-row band is painted from the shaped layout, so the row that carries it must
         // stay on the rich path where a `TextLayout` exists.
         || read_aloud_offset.is_some_and(|offset| offset.0 >= block_start && offset.0 <= block_end)

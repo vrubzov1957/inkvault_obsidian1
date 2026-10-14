@@ -65,6 +65,9 @@ pub const CHECK: &str = "icons/check.svg";
 /// The padlock painted inside a locked tab. A locked tab refuses to close and refuses to change
 /// the file it shows, so the glyph has to be visible without hovering or opening a menu.
 pub const LOCK: &str = "icons/lock.svg";
+/// Discard a file's changes: a counter-clockwise arrow returning to its own tail — the shape every
+/// editor uses for "revert to the last saved state" (iteration 73, item 9).
+pub const REVERT: &str = "icons/revert.svg";
 
 // The find bar's own glyphs. A chevron is the wrong shape for the replace-mode toggle -- a bare
 // downward chevron reads as "expand this row", which is what it does, but it is also the shape the
@@ -138,6 +141,7 @@ pub const ALL: &[&str] = &[
     MORE,
     CHECK,
     LOCK,
+    REVERT,
     FIND_WIDEN,
     FIND_NARROW,
     FIND_REPLACE_TOGGLE,

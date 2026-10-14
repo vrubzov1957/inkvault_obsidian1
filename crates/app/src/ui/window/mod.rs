@@ -37,10 +37,7 @@ use crate::{
     render_telemetry::{self, Counter, Stage},
     rich_clipboard,
     search_highlight::{SearchHighlightRequest, SearchHighlightResult, SearchHighlightWorker},
-    spellcheck::{
-        SpellSuggestionRequest, SpellSuggestionResult, SpellcheckRequest, SpellcheckResult,
-        SpellcheckWorker,
-    },
+    spellcheck::{SpellSuggestionRequest, SpellcheckRequest, SpellcheckResult, SpellcheckWorker},
     spelling::SpellingWorker,
     spotlight::{
         commands::{SpotlightCommandAction, SpotlightCommandMatch},
@@ -203,6 +200,13 @@ const SIDEBAR_RESIZE_GRAB_GROUP: &str = "sidebar-resize-grab";
 /// the two rows that meet above the sidebar, and a filter row even a few pixels shorter leaves a
 /// seam: the sidebar's top edge steps in under the tab strip instead of continuing it.
 const SIDEBAR_FILTER_HEIGHT: f32 = TABBAR_HEIGHT;
+
+/// The height of one git change row, in points before the interface zoom (iteration 73, item 9).
+///
+/// **Every** row of the git changes list is this tall — a section header and a file row alike — which
+/// is what lets the list's scrollbar use the tree's fixed-pitch arithmetic instead of the editor's
+/// wrap-aware units. It is also the height the row's own `min_h` uses, so the two cannot drift.
+const GIT_CHANGE_ROW_HEIGHT: f32 = 34.0;
 const SIDEBAR_FILTER_INPUT_HEIGHT: f32 = 26.0;
 /// The clear control's box, and the room the field keeps for it.
 ///
@@ -259,6 +263,12 @@ const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
 const INLINE_TITLE_BOTTOM_PADDING: f32 = 4.0;
 const TREE_DRAG_THRESHOLD_PX: f32 = 5.0;
 const ACTIVITY_RAIL_DRAG_THRESHOLD_PX: f32 = 5.0;
+/// How far the pointer must travel along the tab strip before a press becomes a reorder drag.
+///
+/// The same 5 px as the rail: below it a press is a click, above it the insertion line appears. A
+/// separate constant rather than a shared one because the two gestures are independent — retuning
+/// the rail must not silently change how the tab strip feels.
+const TAB_DRAG_THRESHOLD_PX: f32 = 5.0;
 const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER: [&str; 5] = [
     "files-tree",
     "files-flat",
@@ -644,7 +654,12 @@ const TREE_LABEL_OPTIONS: [TreeLabelColor; 7] = [
 /// label colour is composited over the theme's own tab surface at a low alpha, and an active tab
 /// takes a little more of it than an inactive one — the same relationship the two surfaces already
 /// have between themselves.
-const TAB_LABEL_TINT_ALPHA: f32 = 0.20;
+///
+/// Iteration 73 lowered the inactive alpha from `0.20` to `0.14`: on an inactive tab a label was
+/// still reading as a saturated block, and the reader asked for the inactive ground to be less
+/// saturated. The active alpha is unchanged, so the *relative* order (active label stronger than an
+/// inactive one) is preserved.
+const TAB_LABEL_TINT_ALPHA: f32 = 0.14;
 const TAB_LABEL_TINT_ALPHA_ACTIVE: f32 = 0.30;
 
 mod fmt;
@@ -744,23 +759,6 @@ struct GitRenameInFlight {
 
 mod overlays;
 use overlays::*;
-
-#[derive(Clone, Debug)]
-struct PendingSpellSuggestion {
-    request: SpellSuggestionRequest,
-    anchor: Point<Pixels>,
-}
-
-#[derive(Clone, Debug)]
-struct SpellSuggestionMenu {
-    document_id: DocumentId,
-    revision: Revision,
-    source_range: Range<SourceOffset>,
-    word: String,
-    suggestions: Arc<[String]>,
-    selected_index: usize,
-    anchor: Point<Pixels>,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavigationDisposition {
@@ -867,6 +865,10 @@ enum ScrollbarKind {
     /// The right pane's outline list. A separate kind rather than a reuse of `Tree` because the two
     /// lists have different row heights and different `ListState`s.
     RightPane,
+    /// The git source-control panel's changed-files list (iteration 73, item 9). Every one of its
+    /// rows is [`GIT_CHANGE_ROW_HEIGHT`] tall — headers included — so the tree's fixed-pitch
+    /// arithmetic applies unchanged.
+    GitChanges,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -922,6 +924,22 @@ struct ActivityRailDragState {
     item: ActivityRailItem,
     origin: Point<Pixels>,
     dragging: bool,
+}
+
+/// A pointer gesture on the tab strip: which tab it started on, where, and whether it has moved far
+/// enough to be a drag rather than a click (iteration 73, item 8).
+///
+/// The same shape as [`ActivityRailDragState`]. A candidate is recorded on mouse-down, promoted to a
+/// drag once the pointer has travelled [`TAB_DRAG_THRESHOLD_PX`], and consumed on release. Nothing
+/// moves during the drag — only the insertion line is painted — which is what makes the gesture cheap
+/// and the drop unambiguous: the line names the gap, and the release moves the tab into it.
+#[derive(Clone, Copy, Debug)]
+struct TabDragState {
+    tab_id: TabId,
+    origin: Point<Pixels>,
+    dragging: bool,
+    /// The tab the pointer is over while dragging, which is the one gap the insertion line names.
+    hover: Option<TabId>,
 }
 
 /// The sidebar's name filter and the right pane's heading filter.
@@ -1974,10 +1992,9 @@ pub struct WorkspaceWindow {
     /// its own.
     spellcheck_suggestions: HashMap<String, Arc<[String]>>,
     spellcheck_last_error: Option<String>,
-    spell_suggestion_pending: Option<PendingSpellSuggestion>,
-    spell_suggestion_menu: Option<SpellSuggestionMenu>,
-    /// Foreground state of the correction popup: what is shown, what is in flight, and what the
-    /// reader has dismissed (handbook §8.4). The decisions over it live in `spelling/popup_state.rs`.
+    /// Foreground state of the correction popup: what is applied, what is in flight, and what the
+    /// reader has dismissed (handbook §8.4, ADR-0090). The decisions over it live in
+    /// `spelling/popup_state.rs`.
     spelling: SpellingState,
     /// The `inkvault-spelling` thread. One per window, created once (handbook §9.7).
     spelling_worker: SpellingWorker,
@@ -2127,6 +2144,17 @@ pub struct WorkspaceWindow {
     index_health_due: Option<Instant>,
     tree_drag: Option<TreeDragState>,
     activity_rail_drag: Option<ActivityRailDragState>,
+    /// The tab strip's own reorder gesture (iteration 73, item 8).
+    tab_drag: Option<TabDragState>,
+    /// Which Git changes row the pointer is over (iteration 73, item 9). The row's `+`, `−` and
+    /// revert controls are drawn only while it is hovered, so the panel reads as a list of files
+    /// rather than as a wall of buttons.
+    ///
+    /// An index rather than a path because both kinds of row need it — a section header has no path
+    /// — and because the index is what the virtual list hands the row closure. A stale index is
+    /// harmless: the worst it can do is reveal one row's controls on a row that has moved into its
+    /// slot, and the next hover clears it.
+    git_hovered_row: Option<usize>,
     editor_surface: Entity<EditorSurface>,
     editor_list: ListState,
     editor_list_document: Option<DocumentId>,
@@ -2187,6 +2215,9 @@ pub struct WorkspaceWindow {
     /// lists, and one query narrowing both would make the outline and the file tree agree about a
     /// string neither of them owns.
     outline_filter: SidebarFilterState,
+    /// The git source-control panel's changed-files filter (iteration 73, item 9). The same field as
+    /// the two above, in the panel's own header row.
+    git_changes_filter: SidebarFilterState,
     /// Where each filter's text was painted, for point-to-offset mapping, indexed by
     /// [`FilterTarget`].
     ///
@@ -2194,10 +2225,10 @@ pub struct WorkspaceWindow {
     /// the paint callback, and the value has to be readable from the next pointer event. One cell
     /// per target, because only the field that was painted can answer for a point — a shared cell
     /// would describe whichever one painted last.
-    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 2]>>,
+    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
     /// The UTF-16 offset a filter's drag-selection is anchored at, while the button is held,
     /// indexed by [`FilterTarget`].
-    filter_mouse_selection_anchor_utf16: [Option<usize>; 2],
+    filter_mouse_selection_anchor_utf16: [Option<usize>; 3],
     /// Set when the outline should centre itself on the heading the caret is in, consumed by
     /// `render_outline_pane` on the next frame that has the rows.
     ///
@@ -2257,6 +2288,13 @@ pub struct WorkspaceWindow {
     /// for, lets the delay attach it instead of racing it. A stale entry can never be picked up:
     /// generations only increase, and both `begin_file_tooltip` and `end_file_tooltip` bump one.
     file_tooltip_pending_preview: Option<(u64, FileTooltipPreview)>,
+    /// Extra detail lines for a tooltip whose hover delay has not elapsed yet.
+    ///
+    /// The same parking rule as [`Self::file_tooltip_pending_preview`], for the same reason: the
+    /// git-row tooltip reads the file off the UI thread to count lines and characters, and that read
+    /// can beat the 450 ms delay. Tagged with the generation so a hover that has ended cannot
+    /// contribute to the next card (iteration 73, item 5).
+    file_tooltip_pending_details: Option<(u64, Vec<SharedString>)>,
     file_tooltip_overlay: Option<FileTooltipOverlay>,
     vault_switcher_open: bool,
     vault_switcher_query: String,
@@ -2530,8 +2568,6 @@ impl WorkspaceWindow {
             spellcheck_ranges: Arc::from([]),
             spellcheck_suggestions: HashMap::new(),
             spellcheck_last_error: None,
-            spell_suggestion_pending: None,
-            spell_suggestion_menu: None,
             spelling: SpellingState::new(),
             spelling_worker: SpellingWorker::spawn(init.index_path),
             spelling_exclusions: None,
@@ -2621,6 +2657,8 @@ impl WorkspaceWindow {
             index_health_due: Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY),
             tree_drag: None,
             activity_rail_drag: None,
+            tab_drag: None,
+            git_hovered_row: None,
             editor_surface,
             editor_list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
             editor_list_document: None,
@@ -2643,8 +2681,9 @@ impl WorkspaceWindow {
             search_mouse_selection_anchor_utf16: None,
             sidebar_filter: SidebarFilterState::default(),
             outline_filter: SidebarFilterState::default(),
-            filter_bounds: Rc::new(RefCell::new([None, None])),
-            filter_mouse_selection_anchor_utf16: [None, None],
+            git_changes_filter: SidebarFilterState::default(),
+            filter_bounds: Rc::new(RefCell::new([None, None, None])),
+            filter_mouse_selection_anchor_utf16: [None, None, None],
             pending_outline_center: false,
             outline_last_active_row: None,
             code_copied: None,
@@ -2669,6 +2708,7 @@ impl WorkspaceWindow {
             file_tooltip_generation: 0,
             file_tooltip_pending_key: None,
             file_tooltip_pending_preview: None,
+            file_tooltip_pending_details: None,
             file_tooltip_overlay: None,
             vault_switcher_open: false,
             vault_switcher_query: String::new(),
@@ -2830,9 +2870,6 @@ impl WorkspaceWindow {
         }
         while let Ok(result) = self.spellcheck_worker.results.try_recv() {
             changed |= self.apply_spellcheck_result(result);
-        }
-        while let Ok(result) = self.spellcheck_worker.suggestion_results.try_recv() {
-            changed |= self.apply_spell_suggestion_result(result);
         }
         changed |= self.apply_spelling_events();
         changed |= self.spelling_follow_caret();
@@ -5262,11 +5299,6 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
-        if self.spell_suggestion_menu.is_some() && self.handle_spell_suggestion_key(event, cx) {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
         if self.pending_git_rename.is_some() {
             if event.keystroke.key == "escape" {
                 self.pending_git_rename = None;
@@ -5383,13 +5415,24 @@ impl WorkspaceWindow {
             return;
         }
 
+        // `Option+Enter` never inserts a line break (iteration 73, item 2). It used to fall through
+        // to the editor's own newline whenever there was no misspelled word under the caret, so the
+        // reader got a stray blank line from a chord that is advertised as a correction gesture.
+        //
+        // The keystroke is consumed unconditionally, and what it means now is *apply the plan now*
+        // (ADR-0090, second revision): the plan is on screen while the reader types the word, and
+        // this lands it without waiting for the boundary. The caret-anchored suggestion list that
+        // used to hang off this chord is gone; suggestions are the editor's right-click menu, which
+        // is anchored to the pointer and can therefore fix a word anywhere in the painted text
+        // rather than only at the caret.
         if key == "enter"
             && event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.platform
             && !event.keystroke.modifiers.control
-            && self.request_spell_suggestions(cx)
         {
+            self.apply_active_plan(cx);
             cx.stop_propagation();
+            cx.notify();
             return;
         }
 
@@ -5589,6 +5632,7 @@ impl WorkspaceWindow {
             && !(self.find.open && self.find.input_focused)
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
+            && !self.git_changes_filter.focused
             && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
     }
@@ -5625,9 +5669,10 @@ impl WorkspaceWindow {
         // Defer reveal until the post-edit TextLayout is available so a wrapped caret at the
         // viewport bottom never disappears below the editor.
         self.queue_active_caret_reveal_after_layout();
-        // The correction popup closes on an edit that touched its window and is re-asked about on a
-        // boundary character — both are facts about the edit that just landed (handbook §8.5, §8.7).
-        self.after_spelling_edit(outcome);
+        // The correction popup closes on an edit that touched its window, and a boundary keystroke
+        // is where a plan on screen becomes the correction — both are facts about the edit that just
+        // landed (handbook §8.5, §8.7, ADR-0090).
+        self.after_spelling_edit(outcome, cx);
         cx.notify();
     }
 
@@ -7156,6 +7201,7 @@ impl WorkspaceWindow {
         match target {
             FilterTarget::Sidebar => &self.sidebar_filter,
             FilterTarget::Outline => &self.outline_filter,
+            FilterTarget::GitChanges => &self.git_changes_filter,
         }
     }
 
@@ -7163,6 +7209,7 @@ impl WorkspaceWindow {
         match target {
             FilterTarget::Sidebar => &mut self.sidebar_filter,
             FilterTarget::Outline => &mut self.outline_filter,
+            FilterTarget::GitChanges => &mut self.git_changes_filter,
         }
     }
 
@@ -9019,7 +9066,6 @@ impl WorkspaceWindow {
     #[must_use]
     fn zoom_shortcut_targets_editor(&self) -> bool {
         self.font_picker.is_none()
-            && self.spell_suggestion_menu.is_none()
             && self.pending_git_rename.is_none()
             && self.plugin_command_picker.is_none()
             && self.pending_transform_preview.is_none()
@@ -9031,6 +9077,7 @@ impl WorkspaceWindow {
             && !(self.find.open && self.find.input_focused)
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
+            && !self.git_changes_filter.focused
             && !self.search_captures_keyboard()
     }
 
@@ -9320,13 +9367,34 @@ impl WorkspaceWindow {
             // minimap regardless, and it is untouched by the pane.
             MinimapMode::Auto => {
                 !self.right_pane_visible()
-                    && (self.editor.current_projection().is_some_and(|map| {
-                        map.source_line_count as u32 > MINIMAP_AUTO_LINE_THRESHOLD
-                    }) || self.minimap_snapshot.as_ref().is_some_and(|snapshot| {
-                        snapshot.source_line_count > MINIMAP_AUTO_LINE_THRESHOLD
-                    }))
+                    && self.editor_auto_minimap_line_count() > MINIMAP_AUTO_LINE_THRESHOLD
             }
         }
+    }
+
+    /// The active document's source line count, decided **synchronously** (iteration 73).
+    ///
+    /// The `Auto` minimap reservation must be a pure function of the document. It used to be
+    /// `projection.is_some_and(long) || snapshot.is_some_and(long)`, and the second disjunct is the
+    /// delayed width correction the reader reported: the snapshot arrives from the minimap worker
+    /// roughly `MINIMAP_UPDATE_DELAY` (400 ms) after a document is opened, and when it *adds* the
+    /// reservation the panel appears, the editor narrows and the text re-wraps — a second, later
+    /// width change after the one the sidebar toggle already caused. The projection is the
+    /// synchronous source whenever it is available; when it is not (the single frame after an
+    /// invalidation) the document's own text is counted, which is O(n) but never *late* — the
+    /// answer cannot differ between the frame that draws the width and the frame after it.
+    fn editor_auto_minimap_line_count(&self) -> u32 {
+        if let Some(map) = self.editor.current_projection() {
+            return map.source_line_count as u32;
+        }
+        self.vault
+            .active_document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+            .map_or(0, |document| {
+                let source = document.editor.source();
+                let lines = source.matches('\n').count().saturating_add(1);
+                u32::try_from(lines).unwrap_or(u32::MAX)
+            })
     }
 
     /// The minimap band's rows: `(the row the viewport starts at, how many rows the viewport shows)`.
@@ -12218,6 +12286,32 @@ impl WorkspaceWindow {
                     (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
                 ))
             }
+            ScrollbarKind::GitChanges => {
+                let bounds = self.git_changes_list.viewport_bounds();
+                let origin_y = f32::from(bounds.origin.y);
+                let viewport_height = f32::from(bounds.size.height);
+                let item_count = self.git_changes_list.item_count();
+                if viewport_height <= 0.5 || item_count == 0 {
+                    return None;
+                }
+                let row_height = (GIT_CHANGE_ROW_HEIGHT * self.app.settings.ui_zoom).max(1.0);
+                let total_units = item_count as f32;
+                let visible_units = (viewport_height / row_height).max(1.0).min(total_units);
+                if visible_units >= total_units {
+                    return None;
+                }
+                let top = self.git_changes_list.logical_scroll_top();
+                let item_ix = top.item_ix.min(item_count.saturating_sub(1));
+                let within = (f32::from(top.offset_in_item).abs() / row_height).clamp(0.0, 0.999);
+                let top_units = item_ix as f32 + within;
+                let max_top_units = total_units - visible_units;
+                Some((
+                    origin_y,
+                    viewport_height,
+                    (visible_units / total_units).clamp(0.0, 1.0),
+                    (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
+                ))
+            }
             ScrollbarKind::RightPane => {
                 let bounds = self.outline_list.viewport_bounds();
                 let origin_y = f32::from(bounds.origin.y);
@@ -12329,6 +12423,7 @@ impl WorkspaceWindow {
             }
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_started(),
             ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_started(),
+            ScrollbarKind::GitChanges => self.git_changes_list.scrollbar_drag_started(),
         }
         self.scrollbar_drag = Some(ScrollbarDrag {
             kind,
@@ -12404,6 +12499,22 @@ impl WorkspaceWindow {
                     let item_ix = ((max_top_units * target_progress).round() as usize)
                         .min(item_count.saturating_sub(1));
                     self.outline_list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.0),
+                    });
+                }
+            }
+            ScrollbarKind::GitChanges => {
+                let item_count = self.git_changes_list.item_count();
+                if item_count > 0 {
+                    let row_height = (GIT_CHANGE_ROW_HEIGHT * self.app.settings.ui_zoom).max(1.0);
+                    let visible_units = (viewport_height / row_height)
+                        .max(1.0)
+                        .min(item_count as f32);
+                    let max_top_units = (item_count as f32 - visible_units).max(0.0);
+                    let item_ix = ((max_top_units * target_progress).round() as usize)
+                        .min(item_count.saturating_sub(1));
+                    self.git_changes_list.scroll_to(ListOffset {
                         item_ix,
                         offset_in_item: px(0.0),
                     });
@@ -12512,6 +12623,7 @@ impl WorkspaceWindow {
             ScrollbarKind::Editor => self.editor_list.scrollbar_drag_ended(),
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_ended(),
             ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_ended(),
+            ScrollbarKind::GitChanges => self.git_changes_list.scrollbar_drag_ended(),
         }
         cx.notify();
     }
@@ -12529,6 +12641,9 @@ impl WorkspaceWindow {
             }
             ScrollbarKind::RightPane => {
                 ("right-pane-scrollbar-thumb", "right-pane-scrollbar-track")
+            }
+            ScrollbarKind::GitChanges => {
+                ("git-changes-scrollbar-thumb", "git-changes-scrollbar-track")
             }
         };
         let Some((_origin_y, viewport_height, visible_fraction, progress)) =
@@ -12768,6 +12883,7 @@ impl WorkspaceWindow {
             && !self.settings_open
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
+            && !self.git_changes_filter.focused
             && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
             && !self.editor_is_read_only()
@@ -13419,26 +13535,9 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    /// Move one tab one slot left (`delta < 0`) or right.
-    ///
-    /// A locked tab may be reordered: the lock is about closing and about which file the tab shows,
-    /// neither of which a position change touches.
-    fn move_tab_by(&mut self, tab_id: TabId, delta: isize, cx: &mut Context<Self>) {
-        let Some(index) = self.vault.tab_index(tab_id) else {
-            return;
-        };
-        let target = if delta < 0 {
-            index.saturating_sub(1)
-        } else {
-            index.saturating_add(1)
-        };
-        if !self.vault.move_tab(tab_id, target) {
-            return;
-        }
-        self.mark_session_dirty();
-        cx.notify();
-    }
-
+    // `move_tab_by` (Move Left / Move Right) was retired in iteration 73: reordering is now a drag on
+    // the tab strip ([`Self::finish_tab_drag`]), and the two context-menu rows that were this
+    // method's only callers are gone.
     fn request_close_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
         // The lock is checked here rather than only in the model so the user is told *why* nothing
         // happened; the model's own refusal stays as the backstop for callers that forget.
@@ -15637,10 +15736,18 @@ impl WorkspaceWindow {
                 // that appeared only when the text arrived would change the row's height under the
                 // reader and move everything below it; a fixed-height row with a blank second line
                 // does not. An unreadable file is the same state forever, which is honest.
+                //
+                // The entry is read **regardless of its mtime stamp** (iteration 73). It used to be
+                // filtered on `entry.modified == node.modified`, and that filter was the flicker the
+                // reader reported: saving a note (or an autosave on an ordinary edit) makes the
+                // watcher publish a new snapshot whose `modified` no longer matches the cached
+                // entry, so the row blanked for the one-to-few frames until the background re-read
+                // landed and re-notified -- the preview "blinked" on every save. A preview is a
+                // cosmetic snippet, so a momentarily stale one is strictly better than an empty
+                // line; the reader below still refreshes it the moment the new bytes arrive.
                 let preview_body = previews
                     .borrow()
                     .get(&node.relative_path)
-                    .filter(|entry| entry.modified == node.modified)
                     .and_then(|entry| entry.preview.clone());
                 // `SharedString` is an `ArcCow`, not a `str`, so the borrow that the clipping helper
                 // wants is spelled out rather than reached through `as_deref`.
@@ -15858,6 +15965,101 @@ impl WorkspaceWindow {
                 self.app.settings.activity_rail_plugin_order = reordered;
             }
         }
+    }
+
+    /// Record a tab-strip press as a drag candidate (iteration 73, item 8).
+    fn begin_tab_drag_candidate(&mut self, tab_id: TabId, origin: Point<Pixels>) {
+        self.tab_drag = Some(TabDragState {
+            tab_id,
+            origin,
+            dragging: false,
+            hover: None,
+        });
+    }
+
+    /// Promote the candidate to a real drag once the pointer has travelled far enough.
+    fn update_tab_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(drag) = self.tab_drag.as_mut() else {
+            return;
+        };
+        if drag.dragging {
+            return;
+        }
+        let dx = f32::from(event.position.x) - f32::from(drag.origin.x);
+        let dy = f32::from(event.position.y) - f32::from(drag.origin.y);
+        if dx.mul_add(dx, dy * dy).sqrt() >= TAB_DRAG_THRESHOLD_PX {
+            drag.dragging = true;
+            cx.notify();
+        }
+    }
+
+    /// Whether the insertion line is painted against `tab_id`'s leading edge.
+    ///
+    /// The line means "the dragged tab lands immediately before this one", and the drop below is
+    /// computed with exactly that meaning, so the two cannot disagree. Exactly **one** tab carries it
+    /// — the one the pointer is over — because a line at every gap is not a promise of anything; it
+    /// is a ruler. The dragged tab itself never carries a line.
+    fn tab_insertion_before(&self, tab_id: TabId) -> bool {
+        self.tab_drag
+            .as_ref()
+            .is_some_and(|drag| drag.dragging && drag.hover == Some(tab_id))
+    }
+
+    /// Remember which tab the pointer is over, so the insertion line has one place to be.
+    ///
+    /// Only tracked while a drag is in progress: an ordinary hover has no line to draw, and leaving
+    /// the field set would make the next drag open with a line already painted at a gap the pointer
+    /// has not been near. Returns whether the line has to move, so a plain hover costs no repaint.
+    /// The tab the drag pointer is over. A leave only clears the tab it belongs to: hover events
+    /// arrive in no guaranteed order across a row boundary, and an unconditional clear would race
+    /// the next tab's enter -- the insertion line would vanish for a frame instead of moving.
+    pub(super) fn set_tab_drag_hover(&mut self, tab_id: TabId, hovered: bool) -> bool {
+        let Some(drag) = self.tab_drag.as_mut() else {
+            return false;
+        };
+        if !drag.dragging {
+            return false;
+        }
+        let next = if hovered {
+            Some(tab_id)
+        } else {
+            drag.hover.filter(|current| *current == tab_id)
+        };
+        if drag.hover == next {
+            return false;
+        }
+        drag.hover = next;
+        true
+    }
+
+    /// Finish a tab-strip gesture over `target`. Returns true only when a reorder was performed, so
+    /// the caller can swallow the release and keep the click from also activating the target tab.
+    fn finish_tab_drag(&mut self, target: TabId, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.tab_drag.take() else {
+            return false;
+        };
+        if !drag.dragging || drag.tab_id == target {
+            return false;
+        }
+        let (Some(from), Some(to)) = (
+            self.vault.tab_index(drag.tab_id),
+            self.vault.tab_index(target),
+        ) else {
+            return false;
+        };
+        // `move_tab` removes the source first, so a source to the *left* of the target has to aim one
+        // slot lower to land immediately before it — which is what the insertion line promised.
+        let to_index = if from < to { to - 1 } else { to };
+        let moved = self.vault.move_tab(drag.tab_id, to_index);
+        if moved {
+            // A reorder is a session change like any other: the strip's order is remembered.
+            self.mark_session_dirty();
+            cx.notify();
+        }
+        true
     }
 
     /// The sidebar: the panel only.
@@ -18389,6 +18591,32 @@ impl WorkspaceWindow {
                         .items_center()
                         .border_r_1()
                         .border_color(BORDER)
+                        // The reorder insertion line (iteration 73, item 8): a 1 px accent bar drawn
+                        // inside the tab's leading edge, as an absolute child rather than a border —
+                        // gpui 0.2.2's `Styled` has no per-side border *colour*, so a `border_l_1`
+                        // would repaint the tab's own right border accent too. An absolute child also
+                        // costs no layout, so the strip does not shuffle while the pointer moves.
+                        .relative()
+                        .when(self.tab_insertion_before(tab_id), |row| {
+                            row.child(
+                                div()
+                                    .absolute()
+                                    .left(px(0.0))
+                                    .top(px(0.0))
+                                    .bottom(px(0.0))
+                                    .w(px(1.0))
+                                    .bg(ACCENT),
+                            )
+                        })
+                        // Which gap the line is on. Hover rather than a computed index: the strip's
+                        // tabs are flex-sized, so their x ranges are only known after layout, and the
+                        // drop below already keys off the tab under the pointer — the line and the
+                        // drop therefore cannot disagree about where the tab goes.
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if this.set_tab_drag_hover(tab_id, *hovered) {
+                                cx.notify();
+                            }
+                        }))
                         .text_size(ui_text_px(&self.app.settings, 12.5))
                         .text_color(if active { TEXT } else { TEXT_MUTED })
                         // The tab's ground is the theme's own active/inactive surface, plus the
@@ -18428,6 +18656,20 @@ impl WorkspaceWindow {
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 if event.click_count >= 2 {
                                     this.toggle_tab_lock(tab_id, cx);
+                                }
+                                // Record the press as a reorder candidate; `update_tab_drag` promotes
+                                // it once the pointer has moved far enough, so a plain click is never
+                                // mistaken for a drag (iteration 73, item 8).
+                                this.begin_tab_drag_candidate(tab_id, event.position);
+                            }),
+                        )
+                        // The drop. A completed reorder swallows the release so the label's own click
+                        // cannot also activate the tab the drag happened to end on.
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.finish_tab_drag(tab_id, cx) {
+                                    cx.stop_propagation();
                                 }
                             }),
                         )
@@ -22354,6 +22596,10 @@ impl Render for EditorSurface {
         } else {
             Arc::from([])
         };
+        // The applied correction's underline (ADR-0090). Sampled once per frame and validated against
+        // the document's own text, so a record left over from before an edit cannot paint a mark over
+        // whatever moved into its range.
+        let corrections = workspace.applied_correction_ranges();
         // The spoken-line band is revision-bound like every other decoration: an estimate derived
         // from a superseded revision would paint a band the live document does not have.
         let read_aloud_offset = workspace
@@ -22462,9 +22708,12 @@ impl Render for EditorSurface {
                 block,
                 caret,
                 selection.as_ref(),
-                search_matches.as_ref(),
-                find_matches.as_ref(),
-                misspellings.as_ref(),
+                editor_shaping::DynamicDecorationRanges {
+                    search_matches: search_matches.as_ref(),
+                    find_matches: find_matches.as_ref(),
+                    misspellings: misspellings.as_ref(),
+                    corrections: corrections.as_ref(),
+                },
                 read_aloud_offset,
             );
             let (prepared, prepared_key) = if dynamic_decorations {
@@ -22477,6 +22726,7 @@ impl Render for EditorSurface {
                     find_matches: find_matches.clone(),
                     active_search_match: active_search_match.clone(),
                     misspellings: misspellings.clone(),
+                    corrections: corrections.clone(),
                     read_aloud_offset,
                 };
                 let prepared = {
@@ -23039,7 +23289,6 @@ impl Render for WorkspaceWindow {
             let file_tooltip_overlay = self.render_file_tooltip_overlay(window);
             let context_menu = self.render_context_menu(window, cx);
             let git_history_popup = self.render_git_history_popup(cx);
-            let spell_suggestion_menu = self.render_spell_suggestion_menu(window, cx);
             let spelling_popup = self.render_spelling_popup(window, cx);
             let settings_overlay = self.render_settings_overlay(cx);
             let external_close_prompt = self.render_external_close_prompt(cx);
@@ -23100,7 +23349,6 @@ impl Render for WorkspaceWindow {
                     .child(git_history_popup)
                     .child(file_tooltip_overlay)
                     .child(context_menu)
-                    .child(spell_suggestion_menu)
                     .child(spelling_popup)
                     .child(settings_overlay)
                     .child(external_close_prompt)
@@ -23137,6 +23385,7 @@ impl Render for WorkspaceWindow {
                 this.update_minimap_drag(event, cx);
                 this.update_tree_drag(event, cx);
                 this.update_activity_rail_drag(event, cx);
+                this.update_tab_drag(event, cx);
                 this.update_search_input_drag(event, window, cx);
                 for target in FilterTarget::ALL {
                     this.update_filter_drag(target, event, window, cx);

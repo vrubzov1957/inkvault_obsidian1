@@ -17,6 +17,7 @@ pub use search_state::{
     SearchState, spotlight_results_surface_height,
 };
 pub use spelling_state::{
-    AcceptOutcome, AcceptRefusal, PendingRequest, ShownProposal, SpellingState,
+    AcceptOutcome, AcceptRefusal, PendingRequest, RevertOutcome, ShownProposal, SpellingState,
+    SystemPlan,
 };
 pub use vault_model::{TabId, VaultModel};

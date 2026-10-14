@@ -990,7 +990,7 @@ check "editor click releases global-search typing focus without destroying searc
 check "global search input can explicitly reclaim typing focus" grep_q 'global-search-input' crates/app/src/ui/window
 check "Markdown Enter routes through smart list continuation" grep_q 'insert_markdown_newline' crates/app/src/ui/window crates/core/src/document/editor_adapter.rs
 check "smart list continuation has bullet task and ordered-list regressions" bash -c 'gq -q "markdown_enter_continues_non_empty_bullets_and_clears_empty_bullets" crates/core/tests/editor_properties.rs && gq -q "markdown_enter_continues_tasks_and_ordered_lists" crates/core/tests/editor_properties.rs'
-check "inactive unordered list markers project as typographic bullets" grep_q 'label: "• ".to_owned()' crates/core/src/display_map/builder.rs
+check "inactive unordered list markers project as typographic bullets" bash -c 'gq -q "label: super::LIST_BULLET_LABEL.to_owned()" crates/core/src/display_map/builder.rs && gq -q "pub const LIST_BULLET_LABEL: &str = \"• \"" crates/core/src/display_map/model.rs'
 check "typographic list bullet remains source-addressable" grep_q 'inactive_unordered_list_marker_is_typographic_bullet_but_source_addressable' crates/core/tests/display_map_golden.rs
 check "Markdown formatting commands are centralized as actions" bash -c 'gq -q "ToggleBold" crates/app/src/commands.rs && gq -q "ToggleItalic" crates/app/src/commands.rs && gq -q "ToggleHeading3" crates/app/src/commands.rs'
 check "bold and italic shortcuts are cross-platform" bash -c 'gq -q "KeyBinding::new(\"cmd-b\", ToggleBold" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-b\", ToggleBold" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"cmd-i\", ToggleItalic" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-i\", ToggleItalic" crates/app/src/keymap.rs'
@@ -1742,7 +1742,7 @@ check "Iteration 25 report is bundled" test -f docs/iteration_reports/inkvault-i
 
 # Iteration 26: pre-reserved minimap geometry, stable scrollbar, empty-surface double-clicks,
 # transactional Temporary close, opt-in multi-window vaults and non-blocking mirror switching.
-check "Iteration 26 minimap reserves its width before async raster publication" bash -c 'gq -A28 "fn minimap_should_reserve" crates/app/src/ui/window | grep -q "current_projection" && gq -A28 "fn minimap_should_reserve" crates/app/src/ui/window | grep -q "source_line_count" && gq -A28 "fn minimap_should_reserve" crates/app/src/ui/window | grep -q "MINIMAP_AUTO_LINE_THRESHOLD"'
+check "Iteration 26 minimap reserves its width before async raster publication" bash -c 'gq -q "fn minimap_should_reserve" crates/app/src/ui/window && gq -q "fn editor_auto_minimap_line_count" crates/app/src/ui/window && gq -A12 "fn editor_auto_minimap_line_count" crates/app/src/ui/window | grep -q "current_projection" && gq -A12 "fn editor_auto_minimap_line_count" crates/app/src/ui/window | grep -q "source_line_count" && gq -A20 "fn minimap_should_reserve" crates/app/src/ui/window | grep -q "MINIMAP_AUTO_LINE_THRESHOLD" && gq -A20 "fn minimap_should_reserve" crates/app/src/ui/window | grep -q "editor_auto_minimap_line_count()"'
 check "Iteration 26 editor scrollbar thumb geometry is independent from materialized row bounds" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
@@ -2052,7 +2052,7 @@ check "Iteration 33 table layout arithmetic is pinned by tests" bash -c '
 # active TTS boundary polling and deeper render telemetry.
 check "Iteration 34 flat Files projection owns independent sort/manual state" bash -c 'gq -q "pub flat_file_sort: TreeSortMode" crates/core/src/session.rs && gq -q "pub sidebar_follow_active_file: bool" crates/core/src/session.rs && gq -q "pub manual_flat_file_order" crates/core/src/vault/metadata.rs && gq -q "fn render_flat_files" crates/app/src/ui/window && gq -q "ordered_flat_file_paths" crates/app/src/ui/file_tree.rs'
 check "Iteration 34 file metadata exposes creation time and explicit sort menu/follow toggle" bash -c 'gq -q "pub created: Option<SystemTime>" crates/core/src/vault/model.rs && gq -q "CreatedNewest" crates/core/src/session.rs && gq -q "ContextMenuTarget::SidebarSort" crates/app/src/ui/window && gq -q "sidebar_follow_active_file" crates/app/src/ui/window && gq -q "FileTooltipOverlay" crates/app/src/ui/window && gq -q "utc_timestamp_label(node.created)" crates/app/src/ui/window'
-check "Iteration 34 Git Source Control is status-derived and auto commit is opt-in" bash -c 'gq -q "pub fn status_all" crates/app/src/git/command.rs && gq -q "pub fn set_staged" crates/app/src/git/command.rs && gq -q "pub fn commit_change" crates/app/src/git/command.rs && gq -q "GitRequest::CommitAll" crates/app/src/git/worker.rs && gq -q "git_auto_commit_interval_minutes: 0" crates/core/src/session.rs && gq -q "fn render_git_changes_sidebar" crates/app/src/ui/window'
+check "Iteration 34 Git Source Control is status-derived and auto commit is opt-in" bash -c 'gq -q "pub fn status_all" crates/app/src/git/command.rs && gq -q "pub fn set_staged" crates/app/src/git/command.rs && gq -q "pub fn set_all_staged" crates/app/src/git/command.rs && gq -q "pub fn revert_change" crates/app/src/git/command.rs && gq -q "GitRequest::CommitAll" crates/app/src/git/worker.rs && gq -q "git_auto_commit_interval_minutes: 0" crates/core/src/session.rs && gq -q "fn render_git_changes_sidebar" crates/app/src/ui/window'
 check "Iteration 34 Read Aloud removes the fixed active 20ms seam" bash -c 'gq -q "PLAYBACK_POLL_INTERVAL: Duration = Duration::from_millis(2)" crates/app/src/plugins/read_aloud.rs && gq -q "SYNTHESIS_POLL_INTERVAL: Duration = Duration::from_millis(5)" crates/app/src/plugins/read_aloud.rs && gq -q "IDLE_WORKER_WAIT: Duration = Duration::from_millis(20)" crates/app/src/plugins/read_aloud.rs && gq -q "worker_wait_timeout(&state)" crates/app/src/plugins/read_aloud.rs'
 check "Iteration 34 render telemetry distinguishes file/search surfaces and interval gauges" bash -c 'gq -q "SidebarFlatRowMaterialize" crates/app/src/render_telemetry.rs && gq -q "GlobalSearchRowMaterialize" crates/app/src/render_telemetry.rs && gq -q "SpotlightRowMaterialize" crates/app/src/render_telemetry.rs && gq -q "pub fn set(counter: Counter, value: u64)" crates/app/src/render_telemetry.rs && gq -q "GlobalSearchScrollDistancePx" crates/app/src/render_telemetry.rs && gq -q "if printed >= 16" crates/app/src/render_telemetry.rs'
 
@@ -2165,7 +2165,8 @@ check "Iteration 40 architecture decision and report are bundled" bash -c 'test 
 # watcher-hint content verification and state-preserving sidebar/Git/TTS transitions.
 check "Iteration 41 search modes use bounded occurrence results and repaired Unicode fixtures" bash -c 'for f in search-regex search-match-case search-whole-word search-smart-match; do test -f "crates/app/assets/icons/$f.svg" || exit 1; gq -q "icons/$f.svg" crates/app/src/assets.rs || exit 1; gq -q "SEARCH_$(printf "%s" "${f#search-}" | tr "[:lower:]-" "[:upper:]_")" crates/app/src/ui/icons.rs || exit 1; done && gq -q "pub struct SearchOptions" crates/search-index/src/model.rs && gq -q "SEARCH_OCCURRENCE_LIMIT: usize = 500" crates/search-index/src/lib.rs && test -f "fixtures/search-eval/corpus/русский/порт.md" && ! find fixtures/search-eval/corpus -name "#U*" -print -quit | grep -q .'
 check "Iteration 41 minimap and spelling edits preserve completed-frame and revision coherence" bash -c 'gq -q "fn minimap_viewport_rows" crates/app/src/ui/window && gq -q "editor_scrollbar_observed_units" crates/app/src/ui/window && ! gq -q "fn minimap_interaction_height" crates/app/src/ui/window && gq -q "fn rebase_source_ranges_after_edit" crates/app/src/ui/window'
-check "Iteration 41 caret and input features include downstream wrap affinity and on-demand spelling suggestions" bash -c 'gq -q "fn caret_position_for_index" crates/app/src/ui/window && gq -q "animate_far_offscreen_enter_to_caret" crates/app/src/ui/window && gq -q "fn request_spell_suggestions" crates/app/src/ui/window && gq -q "SuggestWord" crates/app/src/platform/windows.rs && gq -q "guessesForWordRange" crates/app/src/platform/macos.rs && gq -q "focus_editor_body_start" crates/app/src/ui/window && gq -q "apply_markdown_wrap(\"*\"" crates/app/src/ui/window'
+check "Iteration 41 caret and input features include downstream wrap affinity" bash -c 'gq -q "fn caret_position_for_index" crates/app/src/ui/window && gq -q "animate_far_offscreen_enter_to_caret" crates/app/src/ui/window && gq -q "guessesForWordRange" crates/app/src/platform/macos.rs && gq -q "focus_editor_body_start" crates/app/src/ui/window && gq -q "apply_markdown_wrap(\"*\"" crates/app/src/ui/window'
+check "Iteration 73 the caret-anchored suggestion popup is gone and only the pointer menu remains" bash -c '! gq -q "fn request_spell_suggestions" crates/app/src/ui/window && ! gq -q "suggestion_requests" crates/app/src/spellcheck.rs && ! gq -q "SuggestWord" crates/app/src/platform/windows.rs && ! gq -q "INKVAULT_SPELLCHECK_WORD" crates/app/src/platform/macos.rs && gq -q "fn request_context_menu_spelling" crates/app/src/ui/window && gq -q "INKVAULT_SPELLCHECK_PATH" crates/app/src/platform/macos.rs'
 check "Iteration 41 architecture decision and handbook amendments are bundled" bash -c 'test -f docs/adr/0032-iteration-41-search-editor-geometry-and-runtime-coherence.md && gq -q "ADR-0032" docs/adr/README.md && gq -q "35.19. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -q "35.20. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
 check "Iteration 41 plain paste, trim and Flat rename preserve input/view ownership" bash -c 'gq -q "fn normalize_editor_paste_text" crates/app/src/ui/window && gq -A35 "fn paste_editor_clipboard" crates/app/src/ui/window | grep -q "normalize_editor_paste_text" && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "RenameSurface::Flat" crates/app/src/ui/window && gq -q "folder_max_width = (sidebar_width / 3.0)" crates/app/src/ui/window'
 check "Iteration 41 watcher hints survive reconcile for loaded-document verification and reindex" bash -c 'gq -q "VaultWatcherReconciled" crates/app/src/app_events.rs && gq -q "revalidate_loaded_documents_from_hints" crates/app/src/ui/window && gq -A80 "fn start_watcher_service" crates/app/src/ui/window | grep -q "hinted_paths" && gq -q "fn reindex_vault_deltas" crates/app/src/ui/window'
@@ -2341,8 +2342,8 @@ check "Iteration 47 TTS text preparation decision, handbook amendment and report
 # macOS spell-check bridge selects between the whole-document ranges mode and the on-demand
 # suggestions mode through exactly that lookup; testing it by truthiness silently answers every
 # document request with a `suggestions` reply and the editor loses all misspelling underlines.
-check "macOS system spellcheck selects its bridge mode through a null-safe environment lookup" bash -c 'gq -q "function environmentString" crates/app/src/platform/macos.rs && gq -q "const word = environmentString" crates/app/src/platform/macos.rs && gq -q "const path = environmentString" crates/app/src/platform/macos.rs && gq -q "missing spell-check input" crates/app/src/platform/macos.rs && ! gq -q "rawWord" crates/app/src/platform/macos.rs'
-check "macOS system spellcheck covers both bridge modes with runtime regression tests" bash -c 'gq -q "system_spellcheck_answers_a_whole_document_request_with_ranges" crates/app/src/platform/macos.rs && gq -q "system_spellcheck_answers_a_word_request_with_suggestions" crates/app/src/platform/macos.rs && gq -q "fn reply_keys" crates/app/src/platform/macos.rs'
+check "macOS system spellcheck selects its bridge mode through a null-safe environment lookup" bash -c 'gq -q "function environmentString" crates/app/src/platform/macos.rs && gq -q "const path = environmentString" crates/app/src/platform/macos.rs && gq -q "missing spell-check input" crates/app/src/platform/macos.rs && ! gq -q "rawWord" crates/app/src/platform/macos.rs'
+check "macOS system spellcheck answers a whole-document request with ranges and corrections" bash -c 'gq -q "system_spellcheck_answers_a_whole_document_request_with_ranges" crates/app/src/platform/macos.rs && gq -q "fn reply_keys" crates/app/src/platform/macos.rs'
 
 # A BRE alternation (`\|`) is GNU- and BSD-grep syntax, but a POSIX-only engine -- the BusyBox or
 # toybox `grep` that a sandbox may put first on PATH -- reads the backslash-pipe as a literal pipe.
@@ -2602,7 +2603,7 @@ def body(name):
     seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
-assert "rows.get(index)" in body("render_git_changes_sidebar"), "the change list must degrade on a stale index"
+assert "rows_for_list.get(index)" in body("render_git_changes_sidebar"), "the change list must degrade on a stale index"
 assert "entries.get(index).cloned()" in body("render_git_history_popup"), "the history list must degrade too"
 PY49G'
 check "Iteration 49 the standard editing chords follow the focused search field" bash -c 'gq -q "fn on_select_all" crates/app/src/ui/window && gq -q "fn select_all_search_input" crates/app/src/ui/window && gq -q "fn select_all_find" crates/app/src/ui/window && gq -q "fn copy_find_selection" crates/app/src/ui/window && gq -q "fn cut_find_selection" crates/app/src/ui/window && gq -q "fn paste_find_clipboard" crates/app/src/ui/window && gq -q "fn search_captures_keyboard" crates/app/src/ui/window && python3 - <<"PY49H"
@@ -2709,7 +2710,10 @@ assert "pub fn tabs_for_close_others" in source
 assert "pub fn tabs_for_close_to_the_right" in source
 assert "fn closable_tab_ids" in source, "both bulk scopes share one definition"
 PY50C'
-check "Iteration 50 the tab menu closes, locks and moves without bypassing the save path" bash -c 'gq -q "Tab(TabId)," crates/app/src/ui/window && gq -q "context-tab-close\"" crates/app/src/ui/window && gq -q "context-tab-close-others\"" crates/app/src/ui/window && gq -q "context-tab-close-right\"" crates/app/src/ui/window && gq -q "context-tab-lock\"" crates/app/src/ui/window && gq -q "context-tab-move-left\"" crates/app/src/ui/window && gq -q "context-tab-move-right\"" crates/app/src/ui/window && python3 - <<"PY50D"
+# Iteration 73 removed the two Move rows from the menu in favour of dragging the tab, so the move
+# rows are asserted *absent* rather than present: the invariant is that the menu has no reorder
+# entry point, because reordering is the drag's job now.
+check "Iteration 50 the tab menu closes and locks without bypassing the save path" bash -c 'gq -q "Tab(TabId)," crates/app/src/ui/window && gq -q "context-tab-close\"" crates/app/src/ui/window && gq -q "context-tab-close-others\"" crates/app/src/ui/window && gq -q "context-tab-close-right\"" crates/app/src/ui/window && gq -q "context-tab-lock\"" crates/app/src/ui/window && ! gq -q "context-tab-move-left\"" crates/app/src/ui/window && ! gq -q "context-tab-move-right\"" crates/app/src/ui/window && python3 - <<"PY50D"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2774,16 +2778,21 @@ assert (
     "                            workspace.request_context_menu_spelling(offset, cx);"
 ) in source, "the offset comes from the painted rows, not from the caret"
 assert "cursor_offset" not in body("request_context_menu_spelling"), "the caret is not consulted"
-# One answer, one surface: opening either spelling surface retires the other.
-assert "spell_suggestion_pending = None" in body("request_context_menu_spelling")
-assert "context_menu = None" in body("request_spell_suggestions")
-# Both entry points share the request builder and the replacement guard.
-assert "spell_suggestion_request_at" in body("request_spell_suggestions")
-assert "replace_spelling" in body("apply_selected_spell_suggestion")
+# Iteration 73 (ADR-0090): the caret-anchored Alt+Enter popup is gone, so this menu is the only
+# spelling-suggestion surface left. There is no second one to retire, and the two symbols that used
+# to describe it must not come back -- a second surface would reintroduce "which one is showing".
+assert "spell_suggestion_pending" not in source, "the caret-anchored popup is gone"
+assert "request_spell_suggestions" not in source, "and so is the request that fed it"
+# The remaining entry point shares the request builder and the replacement guard.
+assert "spell_suggestion_request_at" in body("request_context_menu_spelling")
 assert "replace_spelling" in body("apply_context_menu_spelling")
 guard = body("replace_spelling")
 assert "revision() != revision" in guard, "a stale revision must be refused"
 assert "!= Some(word)" in guard, "a range that no longer holds its word must be refused"
+# ...and the read-only lock, because this is now the only choke point a spelling rewrite goes
+# through. It used to live in the popup's own answer handler, which no longer exists.
+assert "self.editor_is_read_only()" in guard, "a locked editor must refuse a spelling rewrite"
+assert "self.show_read_only_edit_notice();" in guard, "and say why"
 PY50E'
 check "Iteration 50 the tab strip shows the lock and offers both reorder entry points" bash -c 'gq -q "pub const LOCK: &str = \"icons/lock.svg\";" crates/app/src/ui/icons.rs && gq -q "icons/lock.svg" crates/app/src/assets.rs && test -f crates/app/assets/icons/lock.svg && gq -q "LOCK," crates/app/src/ui/icons.rs && gq -q "icons::LOCK" crates/app/src/ui/window && gq -q "NextTab," crates/app/src/commands.rs && gq -q "PreviousTab," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"ctrl-tab\", NextTab" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-shift-tab\", PreviousTab" crates/app/src/keymap.rs && gq -q "on_action(cx.listener(Self::on_next_tab))" crates/app/src/ui/window && gq -q "fn cycle_tab" crates/app/src/ui/window && gq -Fq "fn cycling_wraps_in_both_directions(" crates/app/src/models/vault_model.rs && gq -Fq "fn cycling_has_nowhere_to_go_in_a_strip_shorter_than_two(" crates/app/src/models/vault_model.rs && python3 - <<"PY50F"
 from pathlib import Path

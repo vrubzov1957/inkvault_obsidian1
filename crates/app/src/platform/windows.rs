@@ -242,22 +242,6 @@ namespace InkVaultSpellcheck {
             return suggestions;
         }
 
-        public static string SuggestWord(string word) {
-            if (String.IsNullOrWhiteSpace(word)) return String.Empty;
-            Type factoryType = Type.GetTypeFromCLSID(new Guid("7AB36653-1796-484B-BDFA-E74F1DB7C1DC"), true);
-            object rawFactory = Activator.CreateInstance(factoryType);
-            var factory = (ISpellCheckerFactory)rawFactory;
-            var checkers = new Dictionary<string, ISpellChecker>(StringComparer.OrdinalIgnoreCase);
-            try {
-                List<string> preferred = UserPreferredLanguages();
-                List<string> supported = SupportedLanguages(factory);
-                return String.Join("\n", SuggestionsForWord(factory, checkers, preferred, supported, word).ToArray());
-            } finally {
-                foreach (ISpellChecker checker in checkers.Values) Marshal.FinalReleaseComObject(checker);
-                if (rawFactory != null) Marshal.FinalReleaseComObject(rawFactory);
-            }
-        }
-
         public static string CheckFile(string path) {
             string text = System.IO.File.ReadAllText(path, System.Text.Encoding.UTF8);
             if (text.Length == 0) return String.Empty;
@@ -325,46 +309,8 @@ namespace InkVaultSpellcheck {
     }
 }
 '@
-if ($env:INKVAULT_SPELLCHECK_WORD) {
-    [InkVaultSpellcheck.Bridge]::SuggestWord($env:INKVAULT_SPELLCHECK_WORD)
-} else {
-    [InkVaultSpellcheck.Bridge]::CheckFile($env:INKVAULT_SPELLCHECK_PATH)
-}
+[InkVaultSpellcheck.Bridge]::CheckFile($env:INKVAULT_SPELLCHECK_PATH)
 "##;
-
-/// Ask Windows' system Spell Checking API for the corrections of one word. The API is available from
-/// Windows 8 onward; the bridge hosts the COM surface in PowerShell so the Rust workspace stays free
-/// of unsafe FFI.
-pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
-    if word.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let output = spellcheck_command()
-        .env("INKVAULT_SPELLCHECK_WORD", word)
-        .output()
-        .map_err(|error| format!("could not launch Windows spell checker suggestions: {error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!(
-                "Windows spell checker suggestions exited with {}",
-                output.status
-            )
-        } else {
-            format!("Windows spell checker suggestions failed: {stderr}")
-        });
-    }
-    let stdout = String::from_utf8(output.stdout).map_err(|error| {
-        format!("Windows spell checker suggestions returned non-UTF-8 output: {error}")
-    })?;
-    Ok(stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(10)
-        .map(str::to_owned)
-        .collect())
-}
 
 /// Ask Windows' system Spell Checking API for one whole-document pass: the misspelled ranges and the
 /// corrections for the distinct words behind them.

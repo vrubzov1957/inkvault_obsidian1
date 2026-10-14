@@ -2,6 +2,13 @@ use crate::{Revision, SourceOffset};
 use std::ops::Range;
 use std::sync::Arc;
 
+/// The label the projection substitutes for a collapsed unordered-list marker (`- `, `* `, `+ `).
+///
+/// One spelling shared by the projection that produces it and the app that styles it: the app keys
+/// the accent [`TextStyleId::ListMarker`] off this exact label, so a second literal on either side
+/// would let the bullet silently lose its colour.
+pub const LIST_BULLET_LABEL: &str = "• ";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextStyleId {
     Body,
@@ -16,6 +23,11 @@ pub enum TextStyleId {
     Link,
     Quote,
     Dim,
+    /// A Markdown list bullet: the literal `*`/`-`/`+` while the line is active, and the `•` the
+    /// projection substitutes for it when the line is collapsed. Its own id (rather than `Dim`) so
+    /// the reader can see the bullet in the theme's accent, the way Sublime Text marks a list
+    /// marker, without dragging the quote/marker grey along with it (iteration 73).
+    ListMarker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

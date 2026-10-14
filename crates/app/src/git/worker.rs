@@ -93,17 +93,23 @@ pub enum GitRequest {
         path: String,
         staged: bool,
     },
+    /// Stage or unstage every path at once, for the two section headers (iteration 73, item 9).
+    SetAllStaged {
+        generation: u64,
+        paths: Vec<String>,
+        staged: bool,
+    },
+    /// Discard one file's changes, back to the last committed snapshot (iteration 73, item 9).
+    RevertChange {
+        generation: u64,
+        path: String,
+    },
     CommitStaged {
         generation: u64,
         message: String,
     },
     CommitAll {
         generation: u64,
-        message: String,
-    },
-    CommitChange {
-        generation: u64,
-        path: String,
         message: String,
     },
     Shutdown,
@@ -307,6 +313,32 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
                 }),
             }
         }
+        GitRequest::SetAllStaged {
+            generation,
+            paths,
+            staged,
+        } => {
+            let result = command::set_all_staged(root, &paths, staged)
+                .and_then(|()| command::status_all(root));
+            GitResult::Changes {
+                generation,
+                result,
+                notice: Some(if staged {
+                    format!("Staged {} file(s)", paths.len())
+                } else {
+                    format!("Unstaged {} file(s)", paths.len())
+                }),
+            }
+        }
+        GitRequest::RevertChange { generation, path } => {
+            let result =
+                command::revert_change(root, &path).and_then(|()| command::status_all(root));
+            GitResult::Changes {
+                generation,
+                result,
+                notice: Some(format!("Reverted {path}")),
+            }
+        }
         GitRequest::CommitStaged {
             generation,
             message,
@@ -334,19 +366,6 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
                 generation,
                 result,
                 notice,
-            }
-        }
-        GitRequest::CommitChange {
-            generation,
-            path,
-            message,
-        } => {
-            let result = command::commit_change(root, &path, &message)
-                .and_then(|()| command::status_all(root));
-            GitResult::Changes {
-                generation,
-                result,
-                notice: Some(format!("Committed {path}")),
             }
         }
         GitRequest::Shutdown => return,

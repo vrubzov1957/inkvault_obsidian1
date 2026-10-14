@@ -41,6 +41,16 @@ pub const EDIT_POINTS_OTHER: u32 = 600;
 /// Users do not set it (decision D25); a Settings slider is a phase-2 idea.
 pub const AUTOCORRECT_CONFIDENCE_MIN_PERMILLE: u16 = 750;
 
+/// The score a **case-only** correction carries (iteration 73, item 1).
+///
+/// A case fix is not a guess: the dictionary already accepts the word and only its shape is wrong, or
+/// the token is a known brand. So it does not go through the confidence formula at all — there is no
+/// ambiguity to resolve and no vault evidence to weigh — and it is scored at this fixed value so the
+/// diagnostics overlay and `SpellingProposal::best_score` can still report it. It is above
+/// [`AUTOCORRECT_CONFIDENCE_MIN_PERMILLE`] by construction, which is what makes a case fix shown
+/// wherever the typo path would be.
+pub const CASE_FIX_SCORE_PERMILLE: u16 = 950;
+
 /// Upper bound on the per-thread token cache.
 pub const TOKEN_CACHE_ENTRIES: usize = 8192;
 

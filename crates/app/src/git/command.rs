@@ -286,6 +286,66 @@ pub fn set_staged(root: &Path, path: &str, staged: bool) -> Result<(), String> {
     Err(stderr_message(&output))
 }
 
+/// Stage or unstage every path in one git call (iteration 73, item 9).
+///
+/// The bulk form of [`set_staged`], used by the "stage all"/"unstage all" controls on the two
+/// section headers. One process for the whole list rather than one per file: the git worker is
+/// single-threaded, and a hundred `git add` launches would be a hundred process spawns on the panel's
+/// own thread. The `!staged` fallback mirrors [`set_staged`]'s — a repository with no HEAD yet cannot
+/// `reset`, so the paths are dropped from the index directly.
+pub fn set_all_staged(root: &Path, paths: &[String], staged: bool) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut command = git_command(root);
+    if staged {
+        command.args(["add", "-A", "--"]);
+    } else {
+        command.args(["reset", "--"]);
+    }
+    command.args(paths);
+    let output = run(command)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    if !staged {
+        let mut fallback = git_command(root);
+        fallback.args(["rm", "--cached", "--ignore-unmatch", "--"]);
+        fallback.args(paths);
+        let fallback_output = run(fallback)?;
+        if fallback_output.status.success() {
+            return Ok(());
+        }
+    }
+    Err(stderr_message(&output))
+}
+
+/// Discard a file's changes, returning it to the last committed snapshot (iteration 73, item 9).
+///
+/// `git checkout HEAD -- <path>` is the "last known snapshot" the reader asked for: it resets both
+/// the index and the working tree for that one path, so a file that was both staged and edited comes
+/// back to its committed state in one step.
+///
+/// A path no commit holds yet — a file created (and possibly staged) before its first commit, or a
+/// brand-new untracked file — cannot be checked out. The reader's rule for that case is an **empty
+/// file**, so the path is dropped from the index if it is there and then truncated. That is
+/// deliberately not a deletion: the vault still lists the file, which is what "or an empty file if
+/// there was no commit for it" asks for.
+pub fn revert_change(root: &Path, path: &str) -> Result<(), String> {
+    let mut command = git_command(root);
+    command.args(["checkout", "HEAD", "--"]);
+    command.arg(path);
+    let output = run(command)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let mut unstage = git_command(root);
+    unstage.args(["rm", "--cached", "--ignore-unmatch", "--"]);
+    unstage.arg(path);
+    let _ = run(unstage)?;
+    std::fs::write(root.join(path), b"").map_err(|error| error.to_string())
+}
+
 fn ensure_staged_changes(root: &Path) -> Result<(), String> {
     let mut command = git_command(root);
     command.args(["diff", "--cached", "--quiet", "--exit-code"]);
@@ -352,10 +412,23 @@ pub fn commit_file(root: &Path, path: &str, message: &str) -> Result<FileStatus,
         intent_to_add = true;
     }
 
+    // A detected rename is one destination row plus its source path (porcelain-v2 reports it that
+    // way), and a path-limited commit that names only the destination splits the rename into an
+    // addition plus a deletion. Naming both paths keeps it atomic. This was `commit_change`'s rule
+    // until iteration 73 removed the per-row Commit control that was its only caller; folding it into
+    // `commit_file` keeps the property on the path that still exists — the "commit active note"
+    // command (`GitRequest::CommitFile`).
+    let original = status_all(root)?
+        .into_iter()
+        .find(|change| change.path == path)
+        .and_then(|change| change.renamed_from);
     let mut commit = git_command(root);
     commit.args(["commit", "--only", "-m"]);
     commit.arg(message);
     commit.arg("--");
+    if let Some(original) = original.as_deref() {
+        commit.arg(original);
+    }
     commit.arg(path);
     let output = run(commit)?;
     if !output.status.success() {
@@ -377,32 +450,6 @@ pub fn commit_file(root: &Path, path: &str, message: &str) -> Result<FileStatus,
         return Err(message);
     }
     status_file(root, path)
-}
-
-/// Commit one row from the workspace change list without absorbing unrelated staged work.
-/// Porcelain-v2 reports a detected rename as one destination row plus its source path, so both
-/// pathspecs must participate in the path-limited commit or Git would split the rename into an
-/// addition/deletion pair across separate commits.
-pub fn commit_change(root: &Path, path: &str, message: &str) -> Result<(), String> {
-    let change = status_all(root)?
-        .into_iter()
-        .find(|change| change.path == path);
-    let Some(original) = change.and_then(|change| change.renamed_from) else {
-        return commit_file(root, path, message).map(|_| ());
-    };
-
-    let mut commit = git_command(root);
-    commit.args(["commit", "--only", "-m"]);
-    commit.arg(message);
-    commit.arg("--");
-    commit.arg(&original);
-    commit.arg(path);
-    let output = run(commit)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(stderr_message(&output))
-    }
 }
 
 pub fn has_history(root: &Path, path: &str) -> Result<bool, String> {
@@ -666,7 +713,7 @@ mod tests {
         fs::write(root.join("unrelated.md"), "staged unrelated\n").expect("change unrelated");
         assert_git_ok(&root, &["add", "--", "unrelated.md"]);
 
-        commit_change(&root, "new.md", "rename only").expect("commit detected rename");
+        commit_file(&root, "new.md", "rename only").expect("commit detected rename");
         let committed = String::from_utf8_lossy(
             &assert_git_ok(
                 &root,

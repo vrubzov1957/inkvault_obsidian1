@@ -5,11 +5,12 @@
 //! as precomputed absolute ranges, so `core` never has to know what Markdown is.
 
 use super::cache::{Candidate, EditKind, TokenCache};
+use super::case;
 use super::dictionaries::Dictionaries;
 use super::oov::is_token_shape_eligible;
 use super::policy::{
-    AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, MAX_SUGGESTIONS, SCAN_SUGGESTION_WORDS,
-    SOURCE_VAULT_DF_EXCLUDE,
+    AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE, MAX_SUGGESTIONS,
+    SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE,
 };
 use super::score::{Ambiguity, score_permille};
 use super::token::{extract_window, scan_tokens};
@@ -203,6 +204,24 @@ pub fn propose_with_threshold(
             continue;
         }
         let facts = cache.get_or_compute(text, token.script, dicts);
+        // A case-only fix comes first (iteration 73, item 1): a brand's canonical spelling, or the
+        // capital a sentence-initial word needs. It applies to words the dictionary *accepts* as well
+        // as to unknown ones — which is why it is checked before the `oov_by_dictionary` gate below,
+        // which would otherwise skip every known word before this rule was ever asked.
+        if let Some(fixed) = case::case_correction(
+            text,
+            &input.context[..token.range.start],
+            !facts.oov_by_dictionary,
+        ) {
+            changes.push(TokenChange {
+                range: SourceOffset(start)..SourceOffset(end),
+                from: text.to_owned(),
+                to: fixed,
+                score_permille: CASE_FIX_SCORE_PERMILLE,
+                edit: EditKind::Other,
+            });
+            continue;
+        }
         if !facts.oov_by_dictionary {
             continue;
         }

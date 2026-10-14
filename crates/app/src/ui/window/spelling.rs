@@ -6,24 +6,19 @@
 //! `models/spelling_state.rs`, calling `ui/spelling_popup.rs`, or delegating a key to
 //! `spelling/popup_state.rs`. There is no decision table here and no geometry — both live in files
 //! that can be tested without a window.
+//!
+//! **Where the plan comes from (ADR-0090, second revision).** The plan the reader sees while typing
+//! is the *system spell checker's* own correction for the flagged word under the caret — the same
+//! answer Simplenote inherits from `NSTextView`. The whole-document pass that paints the red wave
+//! already asks the platform for those corrections per revision
+//! ([`Self::active_system_plan`]), so the plan costs no new platform call. The bundled engine is
+//! the fallback for a word the system pass has no answer for, and `⌥↩` applies whichever plan is on
+//! screen before its boundary arrives.
 
 use super::*;
-use crate::models::{AcceptOutcome, AcceptRefusal};
+use crate::models::{AcceptOutcome, AcceptRefusal, RevertOutcome, SystemPlan};
 use crate::spelling::{self, ProposalDisposition, ProposedAnswer, SpellingCommand, popup_state};
 use crate::ui::spelling_popup::{self, PopupInputs};
-
-/// The keystroke the popup advertises for accepting.
-///
-/// macOS spells Option as `⌥` and Return as `↩`, and a hint that said `Alt+Enter` on a Mac would be
-/// naming a key the keyboard does not have. The binding itself is the same either way: GPUI reports
-/// both as `enter` with `alt`.
-const fn accept_hint() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌥↩"
-    } else {
-        "Alt+Enter"
-    }
-}
 
 impl WorkspaceWindow {
     /// Whether the reader has the correction popup switched on (handbook §5.4).
@@ -94,8 +89,7 @@ impl WorkspaceWindow {
             self.vault.documents.get(&document_id).and_then(|document| {
                 let revision = document.editor.revision();
                 let caret = document.editor.cursor_offset();
-                let (context, context_base) =
-                    popup_state::boundary_context(&document.editor, caret)?;
+                let (context, context_base) = popup_state::typing_context(&document.editor, caret)?;
                 Some((revision, context, context_base))
             })
         else {
@@ -157,13 +151,46 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Whether the edit that just landed is a **word boundary**: a pure insertion of one space, one
+    /// newline or one tab (ADR-0090, second revision).
+    ///
+    /// These are the three keys that close a word, and they are the three keys the correction
+    /// applies on — the reader asked for exactly this set. A paste of `" "` is not a boundary: it is
+    /// not a pure single-character insertion, and a paste must never trigger a correction.
+    #[must_use]
+    fn boundary_inserted(&self, outcome: &EditOutcome) -> bool {
+        if outcome.old_range.start != outcome.old_range.end {
+            return false;
+        }
+        let inserted = self
+            .vault
+            .active_document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+            .and_then(|document| {
+                document
+                    .editor
+                    .slice(outcome.new_range.start.0..outcome.new_range.end.0)
+            });
+        matches!(inserted.as_deref(), Some(" ") | Some("\n") | Some("\t"))
+    }
+
     /// Handbook §8.5: an edit landed. Close a popup the edit invalidated, then look at the new
     /// boundary.
-    pub(super) fn after_spelling_edit(&mut self, outcome: &EditOutcome) -> bool {
+    ///
+    /// A boundary keystroke is where a plan on screen becomes the correction — automatically, with
+    /// no approval step, and as its own undo entry so `cmd+z` takes the replacement and leaves the
+    /// reader's space (ADR-0090, second revision).
+    pub(super) fn after_spelling_edit(
+        &mut self,
+        outcome: &EditOutcome,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut changed = popup_state::on_edit(&mut self.spelling, &outcome.old_range);
         let policy = self.spelling_request_policy(outcome);
         if policy.hides_popup() {
             changed |= popup_state::reset(&mut self.spelling);
+        } else if self.boundary_inserted(outcome) {
+            changed |= self.apply_active_plan(cx);
         } else if policy.may_request() {
             changed |= self.maybe_request_spelling_proposal();
         }
@@ -208,11 +235,16 @@ impl WorkspaceWindow {
         changed
     }
 
-    /// Route one proposal through the state machine (handbook §9.4).
+    /// Route one proposal through the state machine and *show* it (handbook §9.4, ADR-0090).
     ///
     /// The window reads the proposal's own window range and nothing else: the guard is "does this
-    /// text still spell what the engine read", and answering it by copying the whole note would put
-    /// a document-sized allocation on the keystroke path for a 256-byte question.
+    /// text still spell what the engine read", and answering it by copying the whole note would put a
+    /// document-sized allocation on the keystroke path for a 256-byte question.
+    ///
+    /// The proposal is the **plan**, not the correction: it is drawn live while the reader types the
+    /// word, and it lands when they type the boundary — or `⌥↩` before it. The system checker's plan
+    /// takes priority when it has an answer for the same word; this engine plan is what a reader
+    /// without a system pass (or with the wave switched off) still gets.
     fn apply_spelling_answer(&mut self, answer: ProposedAnswer) -> bool {
         let current_window = self
             .vault
@@ -241,8 +273,157 @@ impl WorkspaceWindow {
                 ?disposition,
                 "spelling proposal dropped"
             );
+            return false;
         }
-        disposition == ProposalDisposition::Shown
+        true
+    }
+
+    /// The plan that is on screen right now, if there is one (ADR-0090, second revision).
+    ///
+    /// The **system checker's** answer comes first: it is the pass that already scanned this exact
+    /// revision, its top correction is the one the platform's own autocorrect would apply, and its
+    /// "no corrections" is an answer rather than a miss — an entry with an empty list means the
+    /// system looked and found nothing, which silences the engine plan for that word too. Only when
+    /// the system pass has not spoken for this word does the bundled engine's shown proposal stand
+    /// in.
+    ///
+    /// The word is the flagged range the caret sits in or has just closed — `caret <= end + 1`
+    /// covers both the typing state and the boundary keystroke that lands the correction. The word
+    /// is read back from the document and matched against the pass's own key, so a pass that is a
+    /// revision behind names a range the reader has already overwritten and produces nothing.
+    #[must_use]
+    fn active_system_plan(&self) -> Option<SystemPlan> {
+        if !self.spelling_popup_enabled() {
+            return None;
+        }
+        if self.app.settings.reading_mode || self.editor_is_historical_preview() {
+            return None;
+        }
+        let document_id = self.vault.active_document?;
+        if self.spellcheck_document != Some(document_id) {
+            return None;
+        }
+        let document = self.vault.documents.get(&document_id)?;
+        if self
+            .document_language_for_path(&document.relative_path)
+            .is_code()
+        {
+            return None;
+        }
+        let caret = document.editor.cursor_offset();
+        let source = document.editor.source();
+        let range = self
+            .spellcheck_ranges
+            .iter()
+            .find(|range| caret.0 > range.start.0 && caret.0 <= range.end.0.saturating_add(1))
+            .cloned()?;
+        let word = source.get(range.start.0..range.end.0)?.to_owned();
+        if word.is_empty() || word.chars().all(char::is_whitespace) {
+            return None;
+        }
+        let key = word.to_lowercase();
+        if self.spelling.is_suppressed(document_id, &key) {
+            return None;
+        }
+        // Present-but-empty is the system's "no corrections"; `?` on the list treats it as an
+        // answer rather than a miss, and the engine plan is silenced by the same fact in
+        // [`Self::active_plan`].
+        let suggestion = self.spellcheck_suggestions.get(&key)?.first()?.clone();
+        Some(SystemPlan {
+            document_id,
+            range,
+            word,
+            suggestion,
+        })
+    }
+
+    /// Whether the system pass has spoken for `word` — including "no corrections" (ADR-0090).
+    #[must_use]
+    fn system_pass_answered(&self, document_id: DocumentId, word: &str) -> bool {
+        self.spellcheck_document == Some(document_id)
+            && self
+                .spellcheck_suggestions
+                .contains_key(&word.to_lowercase())
+    }
+
+    /// The plan the popup draws: the system's, or the engine's where the system is silent.
+    #[must_use]
+    fn active_plan(&self) -> Option<ActivePlan> {
+        if let Some(plan) = self.active_system_plan() {
+            return Some(ActivePlan::System(plan));
+        }
+        let shown = self.spelling.shown.as_ref()?;
+        if self.system_pass_answered(shown.document_id, &shown.proposal.original) {
+            return None;
+        }
+        Some(ActivePlan::Engine(shown.clone()))
+    }
+
+    /// Apply the plan that is on screen (ADR-0090, second revision).
+    ///
+    /// Three callers, one act: the boundary keystroke, `⌥↩`, and nothing else. The system plan is
+    /// applied first; only where it has nothing does the engine's shown proposal land.
+    pub(super) fn apply_active_plan(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.apply_system_plan(cx) {
+            return true;
+        }
+        self.accept_spelling_proposal(cx)
+    }
+
+    /// Land the system checker's correction for the flagged word (ADR-0090, second revision).
+    ///
+    /// The refusals are *silent* here, and that is deliberate: this runs on the keystroke path,
+    /// where a stale plan is a normal event (the pass is a revision behind) and a status message for
+    /// it would be noise on almost every space. The reader-visible gestures — `⌥↩` and the popup's
+    /// own clicks — go through the same guards and report there.
+    fn apply_system_plan(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(plan) = self.active_system_plan() else {
+            return false;
+        };
+        let editable = self.spelling_editable();
+        let document_id = plan.document_id;
+        let outcome = {
+            let Some(document) = self.vault.documents.get_mut(&document_id) else {
+                return false;
+            };
+            self.spelling
+                .accept_system(Some(document_id), editable, &mut document.editor, plan)
+        };
+        match outcome {
+            AcceptOutcome::Accepted {
+                document_id,
+                outcome,
+                applied,
+                ..
+            } => {
+                if let Some(document) = self.vault.documents.get_mut(&document_id) {
+                    document.mark_edited();
+                }
+                tracing::debug!(
+                    target: "inkvault::spelling",
+                    "system correction applied on the boundary"
+                );
+                self.platform_edit_applied(document_id, &outcome, cx);
+                // Recorded *after* the pipeline, for the same reason the engine's accept hands the
+                // record back: the pipeline runs `on_edit`, which drops an applied record whose
+                // range the edit touched — and this edit is the one that created it.
+                self.spelling.applied = Some(applied);
+                // The engine plan for the same word, if one was on screen, is now a plan for a word
+                // that no longer exists — and its own window guard would not fire until the reader
+                // typed again. It goes now, so the popup cannot outlive the correction it named.
+                self.spelling.shown = None;
+                true
+            }
+            AcceptOutcome::Refused(refusal) => {
+                tracing::trace!(
+                    target: "inkvault::spelling",
+                    ?refusal,
+                    "system correction not applied"
+                );
+                true
+            }
+            AcceptOutcome::NoOp => false,
+        }
     }
 
     /// Re-open the frequency reader after the index was rebuilt (handbook §8.3).
@@ -266,12 +447,26 @@ impl WorkspaceWindow {
             ))
     }
 
-    /// `Escape` while the popup is open (handbook §5.2.3).
-    pub(super) fn dismiss_spelling_proposal(&mut self) -> bool {
-        popup_state::dismiss(&mut self.spelling)
+    /// `Escape` (or the popup's close button) while a plan or a correction is on screen (handbook
+    /// §5.2.3, ADR-0090).
+    ///
+    /// `Escape` now means *not that word*, in both states the subsystem can be in. Over a **plan**
+    /// the words it named are suppressed and nothing else happens — nothing was applied, so there is
+    /// nothing to take back. Over an **applied correction** the words are suppressed and the
+    /// correction is taken back out: the same single gesture, because a reader who waves a
+    /// correction away has said what they wanted.
+    pub(super) fn dismiss_spelling_proposal(&mut self, cx: &mut Context<Self>) -> bool {
+        match popup_state::dismiss(&mut self.spelling) {
+            Some(popup_state::Dismissal::Revert) => self.revert_spelling_proposal(cx),
+            Some(popup_state::Dismissal::Suppressed) => true,
+            None => false,
+        }
     }
 
-    /// Apply the shown correction as one undoable transaction (handbook §8.6).
+    /// Apply the shown correction as one undoable transaction (handbook §8.6, ADR-0090).
+    ///
+    /// Called when the reader presses `⌥↩` over an engine plan, or from the boundary apply where the
+    /// system plan had nothing.
     pub(super) fn accept_spelling_proposal(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(document_id) = self.vault.active_document else {
             return false;
@@ -289,6 +484,7 @@ impl WorkspaceWindow {
                 document_id,
                 outcome,
                 changes,
+                applied,
             } => {
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     document.mark_edited();
@@ -299,6 +495,11 @@ impl WorkspaceWindow {
                     "spelling correction applied"
                 );
                 self.platform_edit_applied(document_id, &outcome, cx);
+                // Recorded *after* the pipeline, and that order is the whole reason `accept` hands
+                // the record back instead of storing it: the pipeline runs `on_edit`, which drops an
+                // applied record whose range the edit touched — and this edit is the one that
+                // created it. Storing it inside `accept` would have the correction erase itself.
+                self.spelling.applied = Some(applied);
                 true
             }
             AcceptOutcome::Refused(refusal) => {
@@ -306,6 +507,45 @@ impl WorkspaceWindow {
                 true
             }
             AcceptOutcome::NoOp => false,
+        }
+    }
+
+    /// Take the applied correction back out (ADR-0090).
+    ///
+    /// The mirror of [`Self::accept_spelling_proposal`], and the reason the applied record exists. A
+    /// refusal is reported through the same table as an accept's, because they are the same refusals.
+    pub(super) fn revert_spelling_proposal(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        let editable = self.spelling_editable();
+        let outcome = {
+            let Some(document) = self.vault.documents.get_mut(&document_id) else {
+                return false;
+            };
+            self.spelling
+                .revert(Some(document_id), editable, &mut document.editor)
+        };
+        match outcome {
+            RevertOutcome::Reverted {
+                document_id,
+                outcome,
+            } => {
+                if let Some(document) = self.vault.documents.get_mut(&document_id) {
+                    document.mark_edited();
+                }
+                tracing::debug!(
+                    target: "inkvault::spelling",
+                    "spelling correction reverted"
+                );
+                self.platform_edit_applied(document_id, &outcome, cx);
+                true
+            }
+            RevertOutcome::Refused(refusal) => {
+                self.report_spelling_refusal(refusal);
+                true
+            }
+            RevertOutcome::NoOp => false,
         }
     }
 
@@ -338,43 +578,117 @@ impl WorkspaceWindow {
         }
     }
 
-    /// The rectangle of the visual line the window sits on, in window coordinates (handbook §11.2).
+    /// The rectangle of the word the plan is about, in window coordinates (handbook §11.2).
     ///
-    /// Taken from the rows captured during prepaint — the same geometry
-    /// [`Self::editor_offset_for_pointer`] hit-tests against — rather than from a layout computed
-    /// here, because only the painted rows know where the line actually is. `reveal_line` is the
-    /// line of the caret, and the window never leaves that line: the engine reads at most 256 bytes
-    /// ending at the caret and stops at a hard break.
+    /// The **word**, not the line: the plan names a correction for one word, and the reader asked
+    /// for the popup to be centred on it. The painted block layouts already carry everything this
+    /// needs — the block's run structure maps the source range into the layout's own byte space, and
+    /// [`EditorTextLayout::range_row_rects`] turns that into per-row rectangles with the same
+    /// wrap-boundary arithmetic the find bar's outlines are drawn from. A second layout pass here
+    /// would be a second source of truth for the same geometry.
+    ///
+    /// For a word a soft wrap splits in two, the rectangle of the row the word **ends** on is the
+    /// anchor: while the reader is typing, the caret — and the eye — is at the word's tail.
     #[must_use]
-    pub(super) fn spelling_popup_anchor(&self) -> Option<Bounds<Pixels>> {
-        let line = self.editor.reveal_line;
-        let block_index = {
-            let layouts = self.editor_block_layouts.borrow();
-            editor_block_layout_for_line(&layouts, line)?.block_index
+    pub(super) fn spelling_popup_anchor(
+        &self,
+        range: &Range<SourceOffset>,
+    ) -> Option<Bounds<Pixels>> {
+        let layouts = self.editor_block_layouts.borrow();
+        let mut last = None;
+        for layout in layouts.iter() {
+            let Some(start) = source_byte_to_visible(layout.block(), range.start.0) else {
+                continue;
+            };
+            let Some(end) = source_byte_to_visible(layout.block(), range.end.0) else {
+                continue;
+            };
+            let local_start = start.saturating_sub(layout.visible_offset);
+            let local_end = end.saturating_sub(layout.visible_offset);
+            if local_end == 0 || local_end > layout.layout.len() {
+                continue;
+            }
+            let rects = layout.layout.range_row_rects(local_start..local_end);
+            if let Some(rect) = rects.last() {
+                last = Some(*rect);
+            }
+        }
+        last
+    }
+
+    /// The range of the applied correction, as a decoration range — or nothing (ADR-0090).
+    ///
+    /// Fail-closed, and that is the whole design: the record is kept as an offset pair, and an offset
+    /// pair is only meaningful against the document it was measured in. Rather than track it through
+    /// every edit — which is the "frame is usually one turn stale" trap the project already paid for
+    /// once — the text under the range is read back and the mark is drawn only when it still spells
+    /// exactly what the correction put there. A reader who edits above the correction therefore loses
+    /// the underline instead of getting one drawn over the wrong words.
+    ///
+    /// What comes back is the record's **marks** — the changed words and nothing else — because the
+    /// underline names what changed, and the window's unchanged words are part of the revert but
+    /// never part of the mark.
+    #[must_use]
+    pub(super) fn applied_correction_ranges(&self) -> Arc<[Range<SourceOffset>]> {
+        let Some(applied) = self.spelling.applied.as_ref() else {
+            return Arc::from([]);
         };
-        let rows = self.editor_pointer_rows.borrow();
-        rows.iter()
-            .find(|row| row.block_index == block_index && row.line_index == line)
-            .map(|row| row.bounds)
+        if self.vault.active_document != Some(applied.document_id) {
+            return Arc::from([]);
+        }
+        let matches = self
+            .vault
+            .documents
+            .get(&applied.document_id)
+            .and_then(|document| {
+                document
+                    .editor
+                    .slice(applied.range.start.0..applied.range.end.0)
+            })
+            .is_some_and(|text| text == applied.corrected);
+        if matches {
+            applied.marks.as_slice().into()
+        } else {
+            Arc::from([])
+        }
     }
 
     /// The popup element, or an empty placeholder when there is nothing to show.
     pub(super) fn render_spelling_popup(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let Some(shown) = self.spelling.shown.as_ref() else {
+        let Some((replacement, anchor)) = (match self.active_plan() {
+            Some(ActivePlan::System(plan)) => self
+                .spelling_popup_anchor(&plan.range)
+                .map(|anchor| (plan.suggestion.clone(), anchor)),
+            Some(ActivePlan::Engine(shown)) => {
+                let proposal = &shown.proposal;
+                let range = proposal
+                    .changes
+                    .first()
+                    .map(|first| {
+                        SourceOffset(first.range.start.0)
+                            ..SourceOffset(
+                                proposal
+                                    .changes
+                                    .last()
+                                    .map(|last| last.range.end.0)
+                                    .unwrap_or(first.range.end.0),
+                            )
+                    })
+                    .unwrap_or_else(|| proposal.window.clone());
+                let replacement = crate::models::spelling_state::replacement_label(proposal);
+                self.spelling_popup_anchor(&range)
+                    .map(|anchor| (replacement, anchor))
+            }
+            None => None,
+        }) else {
             return div().id("spelling-popup-idle");
         };
-        let Some(anchor) = self.spelling_popup_anchor() else {
-            // The line has scrolled out of the painted band, so there is no rectangle to hang the
-            // popup from. Hiding it is the documented behaviour (handbook §11.4); the state is left
-            // alone, because the line may come back.
-            return div().id("spelling-popup-offscreen");
-        };
         let inputs = PopupInputs {
-            proposal: &shown.proposal,
+            replacement: &replacement,
             anchor,
             viewport: Bounds {
                 origin: Point {
@@ -385,25 +699,50 @@ impl WorkspaceWindow {
             },
             zoom: self.app.settings.ui_zoom,
             editor_font_size: self.app.settings.font_size,
-            accept_hint: accept_hint(),
         };
+        // The one line the popup draws has no room for a keystroke hint, and the handbook's
+        // accessibility label (§11.5) has no element role to attach to in GPUI 0.2.2. A tooltip is
+        // the surface that is actually available: it says the same sentence, it costs no height, and
+        // it is the only place the reader can find out that ⌥↩ applies the plan now rather than
+        // waiting for the boundary.
+        let label: SharedString = inputs.accessibility_label().into();
         spelling_popup::render_popup(
             inputs,
+            // A click on the correction itself: apply the plan now, without waiting for the
+            // boundary — the old checkmark's meaning, back where it belongs.
             cx.listener(|this, _, _, cx| {
-                if this.accept_spelling_proposal(cx) {
+                if this.apply_active_plan(cx) {
+                    cx.notify();
+                }
+            }),
+            // The close button: not that word. Suppress it, and take back out whatever the plan
+            // already changed.
+            cx.listener(|this, _, _, cx| {
+                if this.dismiss_spelling_proposal(cx) {
                     cx.notify();
                 }
             }),
         )
+        .tooltip(move |_, app| {
+            app.new(|_| ControlTooltip {
+                text: label.clone(),
+            })
+            .into()
+        })
     }
 
+    /// `⌥↩` (ADR-0090, second revision): apply the plan that is on screen now.
+    ///
+    /// The chord never inserts a line break (iteration 73, item 2). What it means is "yes, that is
+    /// the word I meant" — the same thing the boundary keystroke means, available before the reader
+    /// has to type it.
     pub(super) fn on_spelling_accept(
         &mut self,
         _: &SpellingAccept,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.accept_spelling_proposal(cx) {
+        if self.apply_active_plan(cx) {
             cx.stop_propagation();
             cx.notify();
         }
@@ -415,9 +754,71 @@ impl WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dismiss_spelling_proposal() {
+        if self.dismiss_spelling_proposal(cx) {
             cx.stop_propagation();
             cx.notify();
         }
     }
+}
+
+/// The plan the popup is currently drawing (ADR-0090, second revision).
+#[derive(Clone, Debug)]
+enum ActivePlan {
+    /// The system spell checker's top correction for the flagged word under the caret.
+    System(SystemPlan),
+    /// The bundled engine's proposal, shown where the system pass has no answer.
+    Engine(crate::models::ShownProposal),
+}
+
+/// The visible-text byte a source byte is painted at inside `block`, when it is prose (ADR-0090).
+///
+/// The inverse of the core's `visible_byte_to_source`, and deliberately the mirror of it: walk the
+/// block's runs accumulating the visible length, and a byte inside a `Text` run is
+/// `run visible start + (source byte - run source start)`. Bytes inside hidden runs (Markdown
+/// markers) and replacement labels have no glyph of their own and answer `None` — a plan is only
+/// ever about a prose word, so there is nothing to anchor for them.
+#[must_use]
+fn source_byte_to_visible(block: &VisualBlock, source_byte: usize) -> Option<usize> {
+    let mut visual = 0usize;
+    for run in &block.runs {
+        match run {
+            inkvault_core::display_map::VisualRun::Text { source, text, .. } => {
+                if source_byte < source.start.0 {
+                    return None;
+                }
+                if source_byte <= source.end.0 {
+                    return Some(visual + (source_byte - source.start.0).min(text.len()));
+                }
+                visual += text.len();
+            }
+            inkvault_core::display_map::VisualRun::Hidden { source }
+            | inkvault_core::display_map::VisualRun::HiddenHighlight { source } => {
+                if source_byte < source.start.0 {
+                    return None;
+                }
+                if source_byte <= source.end.0 {
+                    return None;
+                }
+            }
+            inkvault_core::display_map::VisualRun::Replacement { source, label } => {
+                if source_byte < source.start.0 {
+                    return None;
+                }
+                if source_byte <= source.end.0 {
+                    return Some(visual);
+                }
+                visual += label.len();
+            }
+            inkvault_core::display_map::VisualRun::Image { source, label, .. } => {
+                if source_byte < source.start.0 {
+                    return None;
+                }
+                if source_byte <= source.end.0 {
+                    return Some(visual);
+                }
+                visual += label.len();
+            }
+        }
+    }
+    None
 }

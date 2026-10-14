@@ -1,6 +1,6 @@
 use crate::ui::{
     shell::{
-        ACTIVE_SEARCH_MATCH_BG, BG_CODE, EDITOR_SELECTION_BG, EDITOR_TEXT, ERROR,
+        ACCENT, ACTIVE_SEARCH_MATCH_BG, BG_CODE, EDITOR_SELECTION_BG, EDITOR_TEXT, ERROR, LINK,
         MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS, MARKDOWN_HEADING, MARKDOWN_HIGHLIGHT_BG,
         MARKDOWN_LINK, MARKDOWN_STRONG, SEARCH_MATCH_BG,
     },
@@ -38,6 +38,15 @@ pub struct BlockDecorations {
     /// match is.
     pub active_search_match: Option<Range<SourceOffset>>,
     pub misspellings: Arc<[Range<SourceOffset>]>,
+    /// The text an autocorrection just replaced, drawn with a straight accent underline (ADR-0090).
+    ///
+    /// Separate from [`Self::misspellings`] even though the two are both "a range with a mark under
+    /// it", because they say opposite things: a misspelling is a word the engine could not accept, and
+    /// this is a word the engine *did* change on the reader's behalf. They are drawn in different
+    /// colours, with different line styles, and — the reason a flag would not do — they can never be
+    /// on the same word, so a shared field would only ever hold one of them and would silently drop
+    /// the other.
+    pub corrections: Arc<[Range<SourceOffset>]>,
     /// The source offset Read Aloud most likely is speaking right now, derived from the elapsed
     /// fraction of the current chunk's audio. It is a hint, not an authority: the whole spoken chunk
     /// is already highlighted, and this names the one *visual row* inside it that the reader is on.
@@ -102,6 +111,10 @@ pub fn color(style: TextStyleId) -> Rgba {
         | TextStyleId::Heading3
         | TextStyleId::Heading => MARKDOWN_HEADING.into(),
         TextStyleId::Dim | TextStyleId::Quote => MARKDOWN_BLOCKQUOTE.into(),
+        // The list bullet is a marker, not body text and not a quote: it takes the theme's accent so
+        // `*`/`-` and the `•` the projection substitutes for them read as one accented glyph
+        // (iteration 73).
+        TextStyleId::ListMarker => ACCENT.into(),
         TextStyleId::Strong | TextStyleId::Strike => MARKDOWN_STRONG.into(),
         TextStyleId::Emphasis => MARKDOWN_EMPHASIS.into(),
         TextStyleId::Body => EDITOR_TEXT.into(),
@@ -206,7 +219,16 @@ pub fn prepare_with_document_language(
             } => (text.as_str(), *style, Some(source.clone()), false),
             VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => continue,
             VisualRun::Replacement { source, label } => {
-                (label.as_str(), TextStyleId::Dim, Some(source.clone()), true)
+                // The collapsed list bullet takes the accent (iteration 73); every other
+                // replacement — an image label, a hidden delimiter's stand-in — stays muted. The
+                // label is the shared `LIST_BULLET_LABEL`, so the projection and this mapping
+                // cannot drift apart.
+                let style = if label.as_str() == inkvault_core::display_map::LIST_BULLET_LABEL {
+                    TextStyleId::ListMarker
+                } else {
+                    TextStyleId::Dim
+                };
+                (label.as_str(), style, Some(source.clone()), true)
             }
             VisualRun::Image { source, label, .. } => {
                 (label.as_str(), TextStyleId::Dim, Some(source.clone()), true)
@@ -372,6 +394,35 @@ pub fn prepare_with_document_language(
                     .collect::<Vec<_>>()
             })
         };
+        // The applied correction's own underline (ADR-0090), mapped exactly like the misspelling wave
+        // and excluded under exactly the same conditions. The two are deliberately the same mapping
+        // rather than two similar ones: a corrected word sits in the same prose the wave sits in, and
+        // a second copy of "which bytes of this run are real" is a second place for it to be wrong.
+        let visible_corrections = if replacement
+            || style == TextStyleId::Code
+            || style == TextStyleId::Link
+            || document_code_like
+        {
+            Vec::new()
+        } else {
+            source_range.as_ref().map_or_else(Vec::new, |source_range| {
+                decorations
+                    .corrections
+                    .iter()
+                    .filter_map(|correction| {
+                        let match_start = correction.start.0.max(source_range.start.0);
+                        let match_end = correction.end.0.min(source_range.end.0);
+                        if match_start >= match_end
+                            || source_range.end.0.saturating_sub(source_range.start.0)
+                                != value.len()
+                        {
+                            return None;
+                        }
+                        Some(match_start - source_range.start.0..match_end - source_range.start.0)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
 
         let mut base = base_highlight(style, all_visible_text_is_code);
         if markdown_highlight_active {
@@ -387,6 +438,7 @@ pub fn prepare_with_document_language(
                 search_matches: &visible_search_matches,
                 active_match: visible_active_match.as_ref(),
                 misspellings: &visible_misspellings,
+                corrections: &visible_corrections,
                 selection: visible_selection.as_ref(),
             },
         );
@@ -593,6 +645,8 @@ struct HighlightOverlays<'a> {
     /// The one match the find bar is on, if this block holds it.
     active_match: Option<&'a Range<usize>>,
     misspellings: &'a [Range<usize>],
+    /// The words an autocorrection just replaced (ADR-0090).
+    corrections: &'a [Range<usize>],
     selection: Option<&'a Range<usize>>,
 }
 
@@ -608,6 +662,7 @@ fn push_composed_highlights(
         search_matches,
         active_match,
         misspellings,
+        corrections,
         selection,
     } = overlays;
     let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
@@ -617,6 +672,7 @@ fn push_composed_highlights(
             + search_matches.len() * 2
             + active_boundary_count
             + misspellings.len() * 2
+            + corrections.len() * 2
             + selection_boundary_count,
     );
     boundaries.push(0);
@@ -636,6 +692,10 @@ fn push_composed_highlights(
     for misspelling in misspellings {
         boundaries.push(misspelling.start.min(len));
         boundaries.push(misspelling.end.min(len));
+    }
+    for correction in corrections {
+        boundaries.push(correction.start.min(len));
+        boundaries.push(correction.end.min(len));
     }
     if let Some(selection) = selection {
         boundaries.push(selection.start.min(len));
@@ -676,6 +736,23 @@ fn push_composed_highlights(
                 thickness: px(1.0),
                 color: Some(Hsla::from(ERROR)),
                 wavy: true,
+            });
+        }
+        // The correction's underline, in the theme's **link blue** and straight (ADR-0090). Straight
+        // because the wave is already spoken for: a wavy red line means "the engine rejects this
+        // word", and a word the engine just fixed is the opposite statement. The link colour is the
+        // blue the reader already knows from links -- the temporary mark the brief asked for -- and
+        // it stays a theme role rather than a hardcoded blue for the same reason every other colour
+        // here does: a hardcoded value would be wrong in the light theme and in every theme that is
+        // not the default one.
+        if corrections
+            .iter()
+            .any(|correction| correction.start <= start && end <= correction.end)
+        {
+            highlight.underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(Hsla::from(LINK)),
+                wavy: false,
             });
         }
         if selection.is_some_and(|selection| selection.start <= start && end <= selection.end) {
@@ -827,6 +904,7 @@ mod tests {
             active_search_match: None,
             find_matches: Arc::from([]),
             misspellings: Arc::from([]),
+            corrections: Arc::from([]),
             read_aloud_offset: None,
         };
         let prepared = prepare(&block, &decorations);
@@ -922,6 +1000,7 @@ mod tests {
                 active_search_match: None,
                 find_matches: Arc::from([]),
                 misspellings: Arc::from([]),
+                corrections: Arc::from([]),
                 read_aloud_offset: None,
             },
         );
@@ -962,6 +1041,7 @@ mod tests {
                 active_search_match: None,
                 find_matches: Arc::from([]),
                 misspellings: Arc::from([]),
+                corrections: Arc::from([]),
                 read_aloud_offset: None,
             },
         );
@@ -1016,6 +1096,7 @@ mod tests {
                     active_search_match: None,
                     find_matches: Arc::from(matches),
                     misspellings: Arc::from([]),
+                    corrections: Arc::from([]),
                     read_aloud_offset: None,
                 },
             )
@@ -1073,6 +1154,7 @@ mod tests {
                 active_search_match: None,
                 find_matches: Arc::from([]),
                 misspellings: Arc::from([SourceOffset(6)..SourceOffset(11)]),
+                corrections: Arc::from([]),
                 read_aloud_offset: None,
             },
         );
@@ -1081,6 +1163,101 @@ mod tests {
                 && style.underline.is_some_and(|underline| underline.wavy)
                 && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
         }));
+    }
+
+    /// ADR-0090: the applied correction's underline is **straight** and takes the theme accent.
+    ///
+    /// The straightness is the point, not the colour. A wavy line already means "the engine rejects
+    /// this word", and a word the engine just fixed is the opposite statement; drawing the two the
+    /// same way would make an autocorrection look like a complaint.
+    #[test]
+    fn an_applied_correction_is_underlined_straight_in_the_accent() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(13),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(13),
+                text: "hello through".into(),
+                style: TextStyleId::Body,
+            }],
+        };
+        let prepared = prepare(
+            &block,
+            &BlockDecorations {
+                selection: None,
+                caret: None,
+                caret_visible: false,
+                search_matches: Arc::from([]),
+                active_search_match: None,
+                find_matches: Arc::from([]),
+                misspellings: Arc::from([]),
+                corrections: Arc::from([SourceOffset(6)..SourceOffset(13)]),
+                read_aloud_offset: None,
+            },
+        );
+        assert!(
+            prepared.highlights.iter().any(|(range, style)| {
+                range == &(6..13)
+                    && style.underline.is_some_and(|underline| {
+                        !underline.wavy && underline.color == Some(Hsla::from(LINK))
+                    })
+            }),
+            "{:?}",
+            prepared.highlights
+        );
+    }
+
+    /// The correction is drawn over the word it changed and nothing else: a mark that spilled onto
+    /// the neighbouring text would be a mark over text the reader never had changed.
+    #[test]
+    fn the_correction_underline_stops_at_the_word_it_changed() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(13),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(13),
+                text: "hello through".into(),
+                style: TextStyleId::Body,
+            }],
+        };
+        let prepared = prepare(
+            &block,
+            &BlockDecorations {
+                selection: None,
+                caret: None,
+                caret_visible: false,
+                search_matches: Arc::from([]),
+                active_search_match: None,
+                find_matches: Arc::from([]),
+                misspellings: Arc::from([]),
+                corrections: Arc::from([SourceOffset(6)..SourceOffset(13)]),
+                read_aloud_offset: None,
+            },
+        );
+        assert!(
+            prepared
+                .highlights
+                .iter()
+                .all(|(range, style)| style.underline.is_none() || range.start >= 6),
+            "{:?}",
+            prepared.highlights
+        );
     }
 
     /// A link is identified by its underline, so the misspelling overlay must not replace that
@@ -1117,6 +1294,7 @@ mod tests {
                 find_matches: Arc::from([]),
                 // `exmple` is flagged, exactly as the platform scan flags it inside the URL.
                 misspellings: Arc::from([SourceOffset(8)..SourceOffset(14)]),
+                corrections: Arc::from([]),
                 read_aloud_offset: None,
             },
         );
@@ -1177,6 +1355,7 @@ mod tests {
                 active_search_match: Some(SourceOffset(0)..SourceOffset(5)),
                 find_matches: Arc::from([]),
                 misspellings: Arc::from([]),
+                corrections: Arc::from([]),
                 read_aloud_offset: None,
             },
         );
@@ -1203,6 +1382,7 @@ mod tests {
                 active_search_match: Some(SourceOffset(12)..SourceOffset(17)),
                 find_matches: Arc::from([]),
                 misspellings: Arc::from([]),
+                corrections: Arc::from([]),
                 read_aloud_offset: None,
             },
         );

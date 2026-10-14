@@ -14,6 +14,7 @@
 
 pub mod cache;
 pub mod candidates;
+pub mod case;
 pub mod dictionaries;
 pub mod layout;
 pub mod oov;
@@ -25,16 +26,17 @@ pub mod user_dict;
 
 pub use cache::{Candidate, EditKind, TokenCache, TokenFacts};
 pub use candidates::capitalize;
+pub use case::{case_correction, starts_sentence};
 pub use dictionaries::{
     Dictionaries, DictionaryError, DictionaryStatus, dictionaries, fingerprint, status,
 };
 pub use layout::{QueryTokenClass, classify_token, keyboard_layout_token};
 pub use oov::is_oov;
 pub use policy::{
-    AMBIGUITY_LIMIT, AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, EDIT_POINTS_OTHER,
-    EDIT_POINTS_STRUCTURAL, MAX_SUGGESTIONS, SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE,
-    TOKEN_CACHE_ENTRIES, TOKEN_MAX_CHARS, TOKEN_MIN_CHARS, WEIGHT_EDIT, WEIGHT_FREQUENCY,
-    WEIGHT_UNIQUE, WINDOW_MAX_BYTES, WINDOW_MAX_TOKENS,
+    AMBIGUITY_LIMIT, AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE,
+    EDIT_POINTS_OTHER, EDIT_POINTS_STRUCTURAL, MAX_SUGGESTIONS, SCAN_SUGGESTION_WORDS,
+    SOURCE_VAULT_DF_EXCLUDE, TOKEN_CACHE_ENTRIES, TOKEN_MAX_CHARS, TOKEN_MIN_CHARS, WEIGHT_EDIT,
+    WEIGHT_FREQUENCY, WEIGHT_UNIQUE, WINDOW_MAX_BYTES, WINDOW_MAX_TOKENS,
 };
 pub use proposal::{
     NoVaultFrequency, ScanResult, SpellingInput, SpellingProposal, TableFrequency, TokenChange,

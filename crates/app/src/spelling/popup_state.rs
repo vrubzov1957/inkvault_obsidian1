@@ -35,17 +35,19 @@ pub enum ProposalDisposition {
 
 /// The ≤256-byte tail of the text ending at `caret`, and the absolute offset it starts at.
 ///
-/// Returns `None` unless the caret sits **just after a boundary** — the trigger handbook §8.7 names
-/// — which is read out of the engine's own window extraction rather than re-derived here: the window
-/// ends at the last letter, so a tail whose window reaches its own end is a caret in the middle of a
-/// word, and one whose window stops short has a separator (or a space) between the two.
+/// Returns `None` unless the caret sits **immediately after a letter** — the reader is in the middle
+/// of typing a word, which is when the plan popup must be live (ADR-0090, second revision). This is
+/// read out of the engine's own window extraction rather than re-derived here: the window ends at the
+/// last letter, so a tail whose window reaches its own end ends at the letter under the caret, and
+/// one whose window stops short has a separator between the two — a boundary, where nothing is asked
+/// because the boundary is where a shown plan is *applied*.
 ///
 /// Only the last [`WINDOW_MAX_BYTES`] bytes are ever read, so the cost is O(256) and not O(line) —
 /// and a hard break needs no special case, because `extract_window` treats `\n` as one and stops
 /// there on its own. The budget boundary may land inside a multi-byte character, which is why the
 /// start walks forward until the rope accepts the range; that is at most three steps.
 #[must_use]
-pub fn boundary_context(
+pub fn typing_context(
     editor: &EditorAdapter,
     caret: SourceOffset,
 ) -> Option<(String, SourceOffset)> {
@@ -57,8 +59,8 @@ pub fn boundary_context(
             continue;
         };
         let window = extract_window(&tail)?;
-        if window.range.end == tail.len() {
-            // The caret is immediately after a letter: the reader is still typing the word.
+        if window.range.end != tail.len() {
+            // The caret is after a separator: a boundary, not a word in progress.
             return None;
         }
         return Some((tail, SourceOffset(start)));
@@ -143,6 +145,10 @@ pub fn begin_request(
 ) -> u64 {
     // `shown` and `pending` are mutually exclusive, so opening a request closes the popup.
     state.shown = None;
+    // A new boundary supersedes the correction before it (ADR-0090). This is what makes the undo
+    // affordance *temporary*: the reader has moved on to the next word, and a mark they can no longer
+    // see under their caret is a mark they will not use.
+    state.applied = None;
     state.next_request_id = state.next_request_id.wrapping_add(1);
     let request_id = state.next_request_id;
     state.pending = Some(PendingRequest {
@@ -196,48 +202,94 @@ pub fn apply_proposal(
 ///
 /// Returns whether anything changed. An edit elsewhere in the document leaves the popup alone: its
 /// window still spells what it spelled, so the correction is still exactly as valid as it was.
+///
+/// The applied correction is judged the same way and against its **own** range — the one the text
+/// occupies now, not the window it came from. An edit that reaches into it means the reader has
+/// already overwritten what was corrected, so the undo affordance goes with it.
 pub fn on_edit(state: &mut SpellingState, old_range: &Range<SourceOffset>) -> bool {
-    let Some(shown) = state.shown.as_ref() else {
-        return false;
-    };
-    if !overlaps(old_range, &shown.proposal.window) {
-        return false;
+    let mut changed = false;
+    if let Some(shown) = state.shown.as_ref()
+        && overlaps(old_range, &shown.proposal.window)
+    {
+        state.shown = None;
+        changed = true;
     }
-    state.shown = None;
-    true
+    if let Some(applied) = state.applied.as_ref()
+        && overlaps(old_range, &applied.range)
+    {
+        state.applied = None;
+        changed = true;
+    }
+    changed
 }
 
 /// The caret moved. Closes the popup once the caret has left the window (handbook §8.5).
+///
+/// The applied correction is judged the same way and against its **own** range — the one the text
+/// occupies now (ADR-0090, second revision). The correction is dropped once the caret has left it:
+/// the mark the reader can still see under their caret is the one they can still take back, and a
+/// mark three words behind them is a surface with no reader — `cmd+z` remains the way back from
+/// anywhere.
 pub fn on_caret(state: &mut SpellingState, caret: SourceOffset) -> bool {
-    let Some(shown) = state.shown.as_ref() else {
-        return false;
-    };
-    let window = &shown.proposal.window;
-    let low = window.start.0;
-    let high = window.end.0.saturating_add(CARET_SLACK_BYTES);
-    if caret.0 >= low && caret.0 <= high {
-        return false;
+    let mut changed = false;
+    if let Some(shown) = state.shown.as_ref() {
+        let window = &shown.proposal.window;
+        let low = window.start.0;
+        let high = window.end.0.saturating_add(CARET_SLACK_BYTES);
+        if caret.0 < low || caret.0 > high {
+            state.shown = None;
+            changed = true;
+        }
     }
-    state.shown = None;
-    true
+    if let Some(applied) = state.applied.as_ref() {
+        let low = applied.range.start.0;
+        let high = applied.range.end.0.saturating_add(CARET_SLACK_BYTES);
+        if caret.0 < low || caret.0 > high {
+            state.applied = None;
+            changed = true;
+        }
+    }
+    changed
 }
 
-/// `Escape` while the popup is open: remember the dismissal and close (handbook §5.2.3).
+/// What waving the plan away means (handbook §5.2.3, ADR-0090).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dismissal {
+    /// There was a **plan** on screen and nothing had been applied: the words it named are
+    /// suppressed for this session, and there is nothing to take back out.
+    Suppressed,
+    /// There was an **applied correction** waiting: its words are suppressed too, and the caller
+    /// still has to take the correction back out — the revert needs the editor, which this file
+    /// does not have.
+    Revert,
+}
+
+/// `Escape` (or the close button) while a plan or a correction is on screen (handbook §5.2.3,
+/// ADR-0090).
 ///
 /// The keys are the *source* words, lowercased, which is the form the state is keyed by. Only the
-/// changes still in the proposal are suppressed — a word the reader dismissed once and then retyped
-/// into the same sentence has been dismissed, and the next proposal for that window will not offer
-/// it again this session.
-pub fn dismiss(state: &mut SpellingState) -> bool {
-    let Some(shown) = state.shown.take() else {
-        return false;
-    };
-    for change in &shown.proposal.changes {
-        state
-            .suppressed
-            .insert((shown.document_id, change.from.to_lowercase()));
+/// words of what is on screen are suppressed — a word the reader dismissed once and then retyped
+/// into the same sentence has been dismissed, and the next plan for it will not be offered again
+/// this session.
+///
+/// Returns what the caller owes: nothing, a suppression, or a revert. The applied record is
+/// deliberately left in place in the [`Dismissal::Revert`] case: the revert itself belongs to the
+/// caller, because it needs the editor, and a `dismiss` that dropped the record would leave the
+/// caller with nothing to revert.
+pub fn dismiss(state: &mut SpellingState) -> Option<Dismissal> {
+    if let Some(shown) = state.shown.take() {
+        for change in &shown.proposal.changes {
+            state
+                .suppressed
+                .insert((shown.document_id, change.from.to_lowercase()));
+        }
+        return Some(Dismissal::Suppressed);
     }
-    true
+    let applied = state.applied.as_ref()?;
+    for word in &applied.suppressed_words {
+        state.suppressed.insert((applied.document_id, word.clone()));
+    }
+    Some(Dismissal::Revert)
 }
 
 /// The document changed, an IME composition started, or a mode changed. Closes everything.
@@ -246,7 +298,7 @@ pub fn dismiss(state: &mut SpellingState) -> bool {
 /// longer be shown, because [`apply_proposal`] requires an outstanding request id and this drops
 /// the only record of it. That is the cheapest correct cancellation available.
 pub fn reset(state: &mut SpellingState) -> bool {
-    state.shown.take().is_some() || state.pending.take().is_some()
+    state.shown.take().is_some() || state.pending.take().is_some() || state.applied.take().is_some()
 }
 
 /// The worker stopped. Nothing may be requested again this session (handbook §8.5, last row).
@@ -267,6 +319,7 @@ fn overlaps(left: &Range<SourceOffset>, right: &Range<SourceOffset>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::spelling_state::AppliedCorrection;
     use inkvault_core::spelling::{EditKind, TokenChange};
 
     fn proposal(window: Range<SourceOffset>, original: &str, corrected: &str) -> SpellingProposal {
@@ -281,6 +334,23 @@ mod tests {
                 score_permille: 900,
                 edit: EditKind::Other,
             }],
+        }
+    }
+
+    /// A correction that has landed and can still be taken back, over `range`.
+    ///
+    /// `words` are the source words the popup would suppress if the reader waved it away; they are
+    /// lowercased here the way `accept` lowercases them, so a test that asserts on the suppression
+    /// set is asserting on the real key.
+    fn applied(range: Range<SourceOffset>, words: &[&str]) -> AppliedCorrection {
+        AppliedCorrection {
+            document_id: DocumentId(1),
+            range: range.clone(),
+            marks: vec![range],
+            original: "тчерез".to_owned(),
+            corrected: "через".to_owned(),
+            replacement: "через".to_owned(),
+            suppressed_words: words.iter().map(|word| word.to_lowercase()).collect(),
         }
     }
 
@@ -457,13 +527,43 @@ mod tests {
     #[test]
     fn escape_suppresses_every_change_in_the_window() {
         let mut state = SpellingState::new();
+        state.applied = Some(applied(SourceOffset(0)..SourceOffset(6), &["Тчерез"]));
+        assert_eq!(dismiss(&mut state), Some(Dismissal::Revert));
+        assert!(state.is_suppressed(DocumentId(1), "тчерез"));
+        assert!(
+            state.applied.is_some(),
+            "the record has to survive the dismissal: the caller still has to revert it"
+        );
+        assert_eq!(
+            dismiss(&mut state),
+            Some(Dismissal::Revert),
+            "and it keeps asking for the revert until the record is gone"
+        );
+    }
+
+    /// A plan that has not been applied yet is waved away with a suppression only: there is nothing
+    /// to take back out.
+    #[test]
+    fn escape_over_a_plan_suppresses_it_without_asking_for_a_revert() {
+        let mut state = SpellingState::new();
         state.shown = Some(ShownProposal {
             document_id: DocumentId(1),
-            proposal: proposal(SourceOffset(0)..SourceOffset(6), "Тчерез", "через"),
+            proposal: proposal(SourceOffset(0)..SourceOffset(6), "тчерез", "через"),
         });
-        assert!(dismiss(&mut state));
+        assert_eq!(dismiss(&mut state), Some(Dismissal::Suppressed));
         assert!(state.is_suppressed(DocumentId(1), "тчерез"));
-        assert!(!dismiss(&mut state), "dismissing nothing changes nothing");
+        assert!(state.shown.is_none());
+        assert_eq!(
+            dismiss(&mut state),
+            None,
+            "and a second Escape does nothing"
+        );
+    }
+
+    #[test]
+    fn escape_with_nothing_applied_asks_for_nothing() {
+        let mut state = SpellingState::new();
+        assert_eq!(dismiss(&mut state), None);
     }
 
     #[test]
@@ -562,6 +662,57 @@ mod tests {
         assert!(!reset(&mut state));
     }
 
+    /// ADR-0090: a new boundary supersedes the correction before it. This is what makes the undo
+    /// affordance temporary — the reader has moved on to the next word.
+    #[test]
+    fn a_new_boundary_supersedes_the_applied_correction() {
+        let mut state = SpellingState::new();
+        state.applied = Some(applied(SourceOffset(0)..SourceOffset(6), &["тчерез"]));
+        begin_request(
+            &mut state,
+            DocumentId(1),
+            SourceOffset(10)..SourceOffset(16),
+        );
+        assert!(state.applied.is_none());
+        assert!(state.pending.is_some());
+    }
+
+    /// An edit that reaches into the corrected text means the reader has overwritten it, so the undo
+    /// affordance goes with it. An edit elsewhere leaves it alone.
+    #[test]
+    fn an_edit_inside_the_applied_range_drops_it_and_one_outside_does_not() {
+        let mut state = SpellingState::new();
+        state.applied = Some(applied(SourceOffset(10)..SourceOffset(16), &["тчерез"]));
+        assert!(!on_edit(&mut state, &(SourceOffset(0)..SourceOffset(4))));
+        assert!(state.applied.is_some());
+        assert!(on_edit(&mut state, &(SourceOffset(12)..SourceOffset(14))));
+        assert!(state.applied.is_none());
+    }
+
+    /// The mark's lifetime, stated as a test: the caret leaving the correction drops it, because a
+    /// mark three words behind the reader is a surface with no reader — `cmd+z` is the way back from
+    /// anywhere (ADR-0090, second revision).
+    #[test]
+    fn the_caret_leaving_the_correction_drops_it_and_a_caret_at_its_edge_does_not() {
+        let mut state = SpellingState::new();
+        state.applied = Some(applied(SourceOffset(10)..SourceOffset(16), &["тчерез"]));
+        assert!(
+            !on_caret(&mut state, SourceOffset(20)),
+            "still within slack"
+        );
+        assert!(state.applied.is_some());
+        assert!(on_caret(&mut state, SourceOffset(21)));
+        assert!(state.applied.is_none());
+    }
+
+    #[test]
+    fn a_reset_drops_the_applied_correction_too() {
+        let mut state = SpellingState::new();
+        state.applied = Some(applied(SourceOffset(0)..SourceOffset(6), &["тчерез"]));
+        assert!(reset(&mut state));
+        assert!(state.applied.is_none());
+    }
+
     #[test]
     fn a_stopped_worker_leaves_the_subsystem_failed_and_silent() {
         let mut state = SpellingState::new();
@@ -579,39 +730,43 @@ mod tests {
 
     #[test]
     fn the_context_ends_at_the_caret_and_never_reads_past_the_budget() {
-        let source = "Я использую json тчерез ";
+        let source = "Я использую json тчерез";
         let editor = EditorAdapter::new(source);
         let (context, base) =
-            boundary_context(&editor, SourceOffset(source.len())).expect("a window");
+            typing_context(&editor, SourceOffset(source.len())).expect("a window");
         assert_eq!(context, source);
         assert_eq!(base, SourceOffset(0));
         assert_eq!(base.0 + context.len(), source.len());
     }
 
     #[test]
-    fn a_caret_in_the_middle_of_a_word_is_not_a_boundary() {
+    fn a_caret_in_the_middle_of_a_word_is_the_typing_context() {
         let editor = EditorAdapter::new("тчерез");
-        assert!(boundary_context(&editor, SourceOffset(3)).is_none());
+        // Byte 4 is after «тч» — two Cyrillic letters are four bytes.
+        let (context, base) =
+            typing_context(&editor, SourceOffset(4)).expect("the reader is mid-word");
+        assert_eq!(context, "тч");
+        assert_eq!(base, SourceOffset(0));
     }
 
-    /// A caret right after a letter has no window to offer even when a boundary is typed later —
-    /// the tail's window reaches its own end, which is how the trigger is recognised.
+    /// A caret right after a separator is a boundary, not a word in progress — the boundary is
+    /// where a shown plan is applied, so nothing is asked there.
     #[test]
-    fn a_caret_immediately_after_a_letter_is_not_a_boundary_even_after_one_was_typed() {
-        let editor = EditorAdapter::new("тчерез");
-        assert!(boundary_context(&editor, SourceOffset(12)).is_none());
+    fn a_caret_after_a_separator_is_not_a_typing_context() {
         let editor = EditorAdapter::new("тчерез ");
-        assert!(boundary_context(&editor, SourceOffset(13)).is_some());
+        assert!(typing_context(&editor, SourceOffset(13)).is_none());
+        let editor = EditorAdapter::new("тчерез");
+        assert!(typing_context(&editor, SourceOffset(12)).is_some());
     }
 
     #[test]
     fn a_context_longer_than_the_budget_is_trimmed_from_the_front_only() {
-        let source = format!("{}тчерез ", "x".repeat(400));
+        let source = format!("{}тчерез", "x".repeat(400));
         let editor = EditorAdapter::new(&source);
         let (context, base) =
-            boundary_context(&editor, SourceOffset(source.len())).expect("a window");
+            typing_context(&editor, SourceOffset(source.len())).expect("a window");
         assert!(context.len() <= WINDOW_MAX_BYTES);
-        assert!(context.ends_with("тчерез "), "{context}");
+        assert!(context.ends_with("тчерез"), "{context}");
         assert_eq!(base.0 + context.len(), source.len());
         assert!(
             source.is_char_boundary(base.0),
@@ -624,19 +779,19 @@ mod tests {
     #[test]
     fn a_budget_boundary_inside_a_character_moves_to_the_next_one() {
         // 255 Cyrillic letters is 510 bytes, so the 256-byte budget lands mid-character.
-        let source = format!("{} тчерез ", "я".repeat(255));
+        let source = format!("{}тчерез", "я".repeat(255));
         let editor = EditorAdapter::new(&source);
         let (context, base) =
-            boundary_context(&editor, SourceOffset(source.len())).expect("a window");
+            typing_context(&editor, SourceOffset(source.len())).expect("a window");
         assert!(source.is_char_boundary(base.0));
         assert!(context.len() <= WINDOW_MAX_BYTES);
-        assert!(context.ends_with("тчерез "), "{context}");
+        assert!(context.ends_with("тчерез"), "{context}");
     }
 
     #[test]
     fn a_hard_break_leaves_nothing_to_ask_about() {
         let editor = EditorAdapter::new("тчерез\n");
-        assert!(boundary_context(&editor, SourceOffset(13)).is_none());
+        assert!(typing_context(&editor, SourceOffset(13)).is_none());
     }
 
     #[test]

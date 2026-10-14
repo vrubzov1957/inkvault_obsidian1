@@ -137,8 +137,7 @@ function documentSuggestions(checker, text, ranges) {
 // JXA bridges a missing `NSDictionary` entry as an ObjC `nil` placeholder that is truthy in
 // JavaScript (`typeof value === 'function'`, `String(value) === '[id nil]'`). A plain truthiness
 // test on `objectForKey` therefore cannot tell "the host set this variable" from "the key is
-// absent", and the suggestions branch would swallow every whole-document request. Unwrap first and
-// accept only a non-empty string.
+// absent".
 function environmentString(env, name) {
     const value = ObjC.unwrap(env.objectForKey(name));
     if (value === null || value === undefined) return null;
@@ -148,10 +147,6 @@ function environmentString(env, name) {
 
 function run() {
     const env = $.NSProcessInfo.processInfo.environment;
-    const word = environmentString(env, 'INKVAULT_SPELLCHECK_WORD');
-    if (word !== null) {
-        return JSON.stringify({ suggestions: suggestionsForWord($.NSSpellChecker.sharedSpellChecker, word) });
-    }
     const path = environmentString(env, 'INKVAULT_SPELLCHECK_PATH');
     if (path === null) throw new Error('missing spell-check input');
     const nativeText = $.NSString.stringWithContentsOfFileEncodingError($(path), $.NSUTF8StringEncoding, null);
@@ -198,55 +193,8 @@ function run() {
 }
 "#;
 
-/// Ask AppKit's `NSSpellChecker` for all misspelled ranges and the corrections for their words.
-/// AppKit reports `NSRange` locations in UTF-16 units; conversion to InkVault source offsets happens
-/// in the background spellcheck worker. The Objective-C bridge is hosted by macOS' JXA process so the
-/// Rust workspace can keep its `unsafe_code = "forbid"` invariant and avoid adding a native FFI
-/// dependency for one platform hook.
-pub fn spell_suggestions(word: &str) -> Result<Vec<String>, String> {
-    if word.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let output = Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", SPELLCHECK_SCRIPT])
-        .env("INKVAULT_SPELLCHECK_WORD", word)
-        .output()
-        .map_err(|error| format!("could not launch macOS spell checker suggestions: {error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!(
-                "macOS spell checker suggestions exited with {}",
-                output.status
-            )
-        } else {
-            format!("macOS spell checker suggestions failed: {stderr}")
-        });
-    }
-    let stdout = String::from_utf8(output.stdout).map_err(|error| {
-        format!("macOS spell checker suggestions returned non-UTF-8 output: {error}")
-    })?;
-    let encoded = serde_json::from_str::<serde_json::Value>(stdout.trim())
-        .map_err(|error| format!("could not decode macOS spell suggestions: {error}"))?;
-    let suggestions = encoded
-        .get("suggestions")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            format!(
-                "macOS spell checker returned no suggestions array (reply keys: {})",
-                reply_keys(&encoded)
-            )
-        })?;
-    Ok(suggestions
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .take(10)
-        .collect())
-}
-
 /// Reply keys of a spell-check reply, used to make a mode mismatch diagnosable in logs instead of
-/// silently degrading to "no suggestions" or "no ranges".
+/// silently degrading to "no ranges".
 fn reply_keys(value: &serde_json::Value) -> String {
     value.as_object().map_or_else(
         || "<not an object>".to_owned(),
@@ -408,17 +356,6 @@ mod tests {
             corrected.contains(&"sentnce"),
             "expected a correction entry for the second misspelling in {corrected:?}"
         );
-    }
-
-    #[test]
-    fn system_spellcheck_answers_a_word_request_with_suggestions() {
-        let suggestions = spell_suggestions("helo")
-            .expect("a word request must be answered with a suggestions array");
-        assert!(
-            !suggestions.is_empty(),
-            "the system dictionary should suggest corrections for 'helo'"
-        );
-        assert!(suggestions.iter().all(|value| !value.trim().is_empty()));
     }
 
     #[test]

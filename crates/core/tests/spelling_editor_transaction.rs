@@ -239,6 +239,53 @@ fn a_multi_change_transaction_is_still_one_undo_entry() {
     assert!(!editor.undo());
 }
 
+/// Iteration 73: the reader typed a space, the engine corrected on it, and `Cmd+Z` has to take the
+/// **correction** back and leave the space where the reader put it.
+///
+/// This is the layer the reader reported as broken ("cmd+z removes the space"). It is worth a test
+/// rather than an argument because the two edits are one keystroke apart and the undo stack is the
+/// only thing that can tell them apart. Simplenote's own rule is the same in spirit:
+/// `NSTextView.registerUndoCheckpointAndPerform` wraps an automatic transformation in its own undo
+/// group instead of folding it into the typing that triggered it, so undoing takes the
+/// transformation back without taking the reader's keystroke with it.
+#[test]
+fn undoing_a_correction_leaves_the_space_the_reader_typed() {
+    let mut editor = EditorAdapter::new("тчерез");
+    // The trigger keystroke, as the platform input handler lands it: its own edit, its own undo.
+    editor.replace(12..12, " ").expect("the space");
+    editor
+        .set_cursor(SourceOffset(13), false)
+        .expect("in range");
+    assert_eq!(editor.source(), "тчерез ");
+
+    editor
+        .apply_ranged_edits_as_transaction(&[GuardedEdit {
+            range: SourceOffset(0)..SourceOffset(12),
+            expected: "тчерез".to_owned(),
+            replacement: "через".to_owned(),
+        }])
+        .expect("applied")
+        .expect("changed");
+    assert_eq!(editor.source(), "через ");
+
+    // One Cmd+Z: the correction, and only the correction.
+    assert!(editor.undo());
+    assert_eq!(
+        editor.source(),
+        "тчерез ",
+        "cmd+z must take the correction back, not the space the reader typed"
+    );
+    assert_eq!(
+        editor.cursor_offset(),
+        SourceOffset(13),
+        "and it must not move the caret"
+    );
+    // A second Cmd+Z is the reader's own keystroke, which is theirs to undo.
+    assert!(editor.undo());
+    assert_eq!(editor.source(), "тчерез");
+    assert!(!editor.undo());
+}
+
 #[test]
 fn a_transaction_that_changes_nothing_is_not_an_edit() {
     let mut editor = EditorAdapter::new(SOURCE);

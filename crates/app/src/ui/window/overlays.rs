@@ -25,12 +25,14 @@ pub(super) struct ContextMenuState {
     pub(super) spelling: Option<ContextMenuSpelling>,
 }
 
-/// A spelling request raised by the editor's right-click menu rather than by `Alt+Enter`.
+/// A spelling request raised by the editor's right-click menu.
 ///
-/// Deliberately a second slot instead of a reuse of [`PendingSpellSuggestion`] /
-/// [`SpellSuggestionMenu`]: those two describe the caret-anchored popup, and one shared slot would
-/// let whichever entry point fired last steal the other's answer. The context menu also needs a
-/// different lifetime — it is anchored to the pointer and outlives the click that opened it.
+/// The menu needs a lifetime of its own: it is anchored to the pointer and outlives the click that
+/// opened it, so the request cannot live in the caret's own slot even if there were one.
+///
+/// Since iteration 73 this is the *only* spelling-suggestion surface. The caret-anchored `Alt+Enter`
+/// popup is gone, and its slot with it: a list anchored to the caret can only ever fix the word the
+/// reader is already on, while the pointer can reach any word the editor has painted.
 #[derive(Clone, Debug)]
 pub(super) struct ContextMenuSpelling {
     request: SpellSuggestionRequest,
@@ -44,8 +46,9 @@ pub(super) struct ContextMenuSpelling {
 
 /// How many corrections the editor's right-click menu offers above Cut/Copy/Paste.
 ///
-/// The worker computes up to `MAX_SUGGESTIONS`; a context menu is a quick-fix surface, and the
-/// user asked for the top one to three, so the tail is left to the `Alt+Enter` popup.
+/// The backend computes up to `MAX_SUGGESTIONS`; a context menu is a quick-fix surface, and the top
+/// one to three is what it shows. The tail is deliberately not shown anywhere: since iteration 73
+/// there is no second surface to hand it to.
 pub(super) const CONTEXT_MENU_SPELLING_ROWS: usize = 3;
 
 /// Stable element ids for the suggestion rows, indexed by row.
@@ -190,10 +193,6 @@ impl WorkspaceWindow {
             .get(&request.word.to_lowercase())
             .cloned()
             .unwrap_or_default();
-        // A pending `Alt+Enter` popup and this menu are two answers to the same question. Opening the
-        // menu retires the popup so an answer cannot be painted into a surface the user has left.
-        self.spell_suggestion_pending = None;
-        self.spell_suggestion_menu = None;
         if let Some(menu) = self.context_menu.as_mut() {
             menu.spelling = Some(ContextMenuSpelling {
                 request,
@@ -248,6 +247,13 @@ impl WorkspaceWindow {
             .take()
             .filter(|(requested, _)| *requested == generation)
             .map(|(_, preview)| preview);
+        // Detail lines read off the UI thread follow the same rule (iteration 73, item 5).
+        let mut details = details;
+        if let Some((requested, extra)) = self.file_tooltip_pending_details.take()
+            && requested == generation
+        {
+            details.extend(extra);
+        }
         let tooltip = FileTooltipOverlay {
             key,
             headline,
@@ -295,6 +301,29 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Attach extra detail lines to the tooltip `generation` belongs to.
+    ///
+    /// The counterpart of [`Self::attach_file_tooltip_preview`] for plain text: the git-row tooltip
+    /// counts a file's lines and characters off the UI thread, and the answer may arrive before the
+    /// hover delay has elapsed or after the card is already on screen. Either way the generation
+    /// check is the whole safety property (iteration 73, item 5).
+    pub(super) fn attach_file_tooltip_details(
+        &mut self,
+        generation: u64,
+        details: Vec<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_tooltip_generation != generation || details.is_empty() {
+            return;
+        }
+        let Some(overlay) = self.file_tooltip_overlay.as_mut() else {
+            self.file_tooltip_pending_details = Some((generation, details));
+            return;
+        };
+        overlay.details.extend(details);
+        cx.notify();
+    }
+
     pub(super) fn end_file_tooltip(&mut self, key: &str, cx: &mut Context<Self>) {
         let owns_pending = self.file_tooltip_pending_key.as_deref() == Some(key);
         let owns_visible = self
@@ -307,6 +336,7 @@ impl WorkspaceWindow {
         self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);
         self.file_tooltip_pending_key = None;
         self.file_tooltip_pending_preview = None;
+        self.file_tooltip_pending_details = None;
         if self.file_tooltip_overlay.take().is_some() {
             cx.notify();
         }
@@ -576,10 +606,11 @@ impl WorkspaceWindow {
             ContextMenuTarget::Document => 178.0 * zoom,
             ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
             ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
-            // Label picker, separator, Close / Close Others / Close to the Right, separator, Lock,
-            // separator, Move Left / Move Right, separator, Reveal in File Manager: a 32px swatch
-            // row, eight 30px rows, four 9px separators and the panel's 8px padding.
-            ContextMenuTarget::Tab(_) => 316.0 * zoom,
+            // Label picker, separator, Reveal, separator, Lock, separator, Close / Close to the
+            // Right / Close Others: a 32px swatch row, five 30px rows, three 9px separators and the
+            // panel's 8px padding. The two Move rows are gone (iteration 73, item 8 — reordering is a
+            // drag now), which is what took this from 316 to 220.
+            ContextMenuTarget::Tab(_) => 220.0 * zoom,
         };
         let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
             f32::from(menu.position.x) - menu_width + 30.0 * zoom
@@ -617,6 +648,26 @@ impl WorkspaceWindow {
                         }),
                 )
                 .child(label)
+        };
+        // The same row with its check on the *trailing* edge (iteration 73, item 8). The tab menu's
+        // Lock row uses this so the label keeps the panel's left margin whether or not the row is
+        // checked — with a leading slot the tick is a fixed-width box that pushes every other label
+        // right, which the reader asked us to stop doing.
+        let checked_row_trailing = |id: &'static str, label: &'static str, checked: bool| {
+            item_base(id)
+                .gap_2()
+                .child(div().flex_1().min_w(rems(0.0 / 16.0)).child(label))
+                .child(
+                    div()
+                        .w(rems(1.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked, |slot| {
+                            slot.child(icons::icon(icons::CHECK, 14.0, TEXT_CHROME))
+                        }),
+                )
         };
 
         match menu.target {
@@ -832,40 +883,38 @@ impl WorkspaceWindow {
                 panel = panel
                     .child(label_picker)
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
-                // Both reorder rows stay visible when they cannot fire, greyed out rather than
-                // removed, so the menu keeps a stable shape and the tab's position is legible from
-                // which of the two is dimmed.
-                let index = self.vault.tab_index(tab_id);
-                let can_move_left = index.is_some_and(|index| index > 0);
-                let can_move_right = index.is_some_and(|index| index + 1 < self.vault.tabs.len());
+                // The tab's file in the system file manager. A tab is a *view* of a file, so the one
+                // verb that belongs to the file rather than to the tab belongs here too -- and it is
+                // the same verb, through the same helper, as the file list's row and the vault
+                // manager's row, so a managed mirror reveals its original path from all three.
+                //
+                // Iteration 73, item 8, fixed the order to labels → Reveal → Lock → Close, and
+                // dropped the two Move rows entirely: reordering is now a drag on the strip, so a
+                // pair of menu rows that nudged a tab one slot at a time was a second, worse way to
+                // do the same thing. The row stays visible and dims when the tab shows no file, so
+                // the menu keeps a stable shape.
+                let tab_file = self
+                    .vault
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == tab_id)
+                    .and_then(|tab| tab.current_file);
                 panel = panel
                     .child(
-                        item_base("context-tab-close")
-                            .child("Close")
+                        item_base("context-tab-reveal")
+                            .child("Reveal in File Manager")
+                            .when(tab_file.is_none(), |row| row.opacity(0.4))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(file_id) = tab_file {
+                                    this.reveal_in_file_manager(file_id, cx);
+                                }
                                 this.context_menu = None;
-                                this.request_close_tab(tab_id, cx);
-                            })),
-                    )
-                    .child(
-                        item_base("context-tab-close-others")
-                            .child("Close Others")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.request_close_other_tabs(tab_id, cx);
-                            })),
-                    )
-                    .child(
-                        item_base("context-tab-close-right")
-                            .child("Close to the Right")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.request_close_tabs_to_the_right(tab_id, cx);
+                                cx.notify();
                             })),
                     )
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
-                        checked_row(
+                        checked_row_trailing(
                             "context-tab-lock",
                             // The row carries a checkmark, so the label names the *state* the tab is
                             // in rather than the action a click would take. "Unlock"/"Lock" read as
@@ -880,53 +929,27 @@ impl WorkspaceWindow {
                     )
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
-                        item_base("context-tab-move-left")
-                            .child("Move Left")
-                            .when(!can_move_left, |row| row.opacity(0.4))
+                        item_base("context-tab-close")
+                            .child("Close")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
-                                if can_move_left {
-                                    this.move_tab_by(tab_id, -1, cx);
-                                }
+                                this.request_close_tab(tab_id, cx);
                             })),
                     )
                     .child(
-                        item_base("context-tab-move-right")
-                            .child("Move Right")
-                            .when(!can_move_right, |row| row.opacity(0.4))
+                        item_base("context-tab-close-right")
+                            .child("Close to the Right")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
-                                if can_move_right {
-                                    this.move_tab_by(tab_id, 1, cx);
-                                }
+                                this.request_close_tabs_to_the_right(tab_id, cx);
                             })),
-                    );
-                // The tab's file in the system file manager. A tab is a *view* of a file, so the one
-                // verb that belongs to the file rather than to the tab belongs here too -- and it is
-                // the same verb, through the same helper, as the file list's row and the vault
-                // manager's row, so a managed mirror reveals its original path from all three.
-                //
-                // The row stays visible and dims when the tab shows no file, exactly as the two Move
-                // rows above do: a menu that grows and shrinks its rows makes the reader re-read the
-                // whole menu to find the one they wanted.
-                let tab_file = self
-                    .vault
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.id == tab_id)
-                    .and_then(|tab| tab.current_file);
-                panel = panel
-                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    )
                     .child(
-                        item_base("context-tab-reveal")
-                            .child("Reveal in File Manager")
-                            .when(tab_file.is_none(), |row| row.opacity(0.4))
+                        item_base("context-tab-close-others")
+                            .child("Close Others")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(file_id) = tab_file {
-                                    this.reveal_in_file_manager(file_id, cx);
-                                }
                                 this.context_menu = None;
-                                cx.notify();
+                                this.request_close_other_tabs(tab_id, cx);
                             })),
                     );
             }

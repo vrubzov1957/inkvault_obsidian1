@@ -46,6 +46,13 @@ pub struct SpellcheckResult {
     pub error: Option<String>,
 }
 
+/// Which word the editor's right-click menu is asking about, and which revision it saw it in.
+///
+/// A plain value, not a command: since iteration 73 the only consumer is
+/// [`crate::ui::window::WorkspaceWindow::request_context_menu_spelling`], which resolves the word out
+/// of the pass's own cache rather than round-tripping the question through a worker. It is the key
+/// the menu and [`Self::word`] are validated against when a correction is chosen, so it stays a type
+/// rather than being flattened into four arguments.
 #[derive(Clone, Debug)]
 pub struct SpellSuggestionRequest {
     pub document_id: DocumentId,
@@ -54,21 +61,9 @@ pub struct SpellSuggestionRequest {
     pub word: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct SpellSuggestionResult {
-    pub document_id: DocumentId,
-    pub revision: Revision,
-    pub range: Range<SourceOffset>,
-    pub word: String,
-    pub suggestions: Arc<[String]>,
-    pub error: Option<String>,
-}
-
 pub struct SpellcheckWorker {
     pub requests: Sender<SpellcheckRequest>,
     pub results: Receiver<SpellcheckResult>,
-    pub suggestion_requests: Sender<SpellSuggestionRequest>,
-    pub suggestion_results: Receiver<SpellSuggestionResult>,
 }
 
 impl SpellcheckWorker {
@@ -80,17 +75,9 @@ impl SpellcheckWorker {
             .name("inkvault-spellcheck".into())
             .spawn(move || worker_loop(request_rx, result_tx))
             .expect("failed to start spellcheck worker");
-        let (suggestion_request_tx, suggestion_request_rx) = async_channel::bounded(2);
-        let (suggestion_result_tx, suggestion_result_rx) = async_channel::bounded(4);
-        thread::Builder::new()
-            .name("inkvault-spell-suggestions".into())
-            .spawn(move || suggestion_worker_loop(suggestion_request_rx, suggestion_result_tx))
-            .expect("failed to start spell suggestion worker");
         Self {
             requests: request_tx,
             results: result_rx,
-            suggestion_requests: suggestion_request_tx,
-            suggestion_results: suggestion_result_rx,
         }
     }
 }
@@ -131,33 +118,11 @@ fn worker_loop(rx: Receiver<SpellcheckRequest>, tx: Sender<SpellcheckResult>) {
     }
 }
 
-fn suggestion_worker_loop(rx: Receiver<SpellSuggestionRequest>, tx: Sender<SpellSuggestionResult>) {
-    while let Ok(mut request) = rx.recv_blocking() {
-        // Suggestions are explicit/on-demand. Collapse repeated Alt+Enter presses to the newest
-        // request, but do not impose the normal typing debounce.
-        while let Ok(newer) = rx.try_recv() {
-            request = newer;
-        }
-        let (suggestions, error) = match platform_spell_suggestions(&request.word) {
-            Ok(values) => (dedupe_suggestions(&request.word, values), None),
-            Err(error) => (Arc::<[String]>::from([]), Some(error)),
-        };
-        let _ = tx.send_blocking(SpellSuggestionResult {
-            document_id: request.document_id,
-            revision: request.revision,
-            range: request.range,
-            word: request.word,
-            suggestions,
-            error,
-        });
-    }
-}
-
 /// The corrections worth offering for `word`, from whatever list the platform handed back.
 ///
-/// Shared by the on-demand request and the whole-document pass, so a word's list cannot depend on
-/// which of the two produced it: blank entries are dropped, the word is never offered as its own
-/// correction, duplicates collapse, and the list stops at [`MAX_SUGGESTIONS`].
+/// The word is never offered as its own correction, blank entries are dropped, duplicates collapse,
+/// and the list stops at [`MAX_SUGGESTIONS`]. Every correction list the app shows goes through here,
+/// so a word's list cannot depend on which surface asked for it.
 fn dedupe_suggestions(word: &str, values: Vec<String>) -> Arc<[String]> {
     let mut unique = Vec::<String>::new();
     for value in values {
@@ -188,21 +153,6 @@ fn normalize_suggestions(entries: Vec<(String, Vec<String>)>) -> Vec<(String, Ar
         out.push((key, dedupe_suggestions(&word, values)));
     }
     out
-}
-
-#[cfg(target_os = "macos")]
-fn platform_spell_suggestions(word: &str) -> Result<Vec<String>, String> {
-    crate::platform::macos::spell_suggestions(word)
-}
-
-#[cfg(target_os = "windows")]
-fn platform_spell_suggestions(word: &str) -> Result<Vec<String>, String> {
-    crate::platform::windows::spell_suggestions(word)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn platform_spell_suggestions(_word: &str) -> Result<Vec<String>, String> {
-    Err("system spelling suggestions are available on macOS and Windows".into())
 }
 
 #[cfg(target_os = "macos")]

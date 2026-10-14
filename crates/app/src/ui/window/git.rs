@@ -4,6 +4,7 @@
 //! `mod.rs` is still callable from here; only what the parent calls back carries `pub(super)`.
 
 use super::*;
+use crate::git::GitChange;
 
 impl WorkspaceWindow {
     pub(super) fn dispatch_git_rename_operation(
@@ -242,53 +243,74 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn commit_git_all(&mut self, cx: &mut Context<Self>) {
-        if self.git.operation_in_flight || !matches!(self.git.repo_state, GitRepoState::Ready) {
+    /// Stage or unstage a whole section at once (iteration 73, item 9).
+    ///
+    /// The bulk form of [`Self::set_git_change_staged`], for the "−" on the Staged Changes header
+    /// and the "+" on the Changes header. One worker request for the whole list, so the panel does
+    /// not run one git process per file.
+    fn set_all_git_changes_staged(
+        &mut self,
+        paths: Vec<String>,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty()
+            || self.git.operation_in_flight
+            || !matches!(self.git.repo_state, GitRepoState::Ready)
+        {
             return;
         }
         let generation = self.git.next_generation();
         if self
             .git_worker
             .requests
-            .try_send(GitRequest::CommitAll {
+            .try_send(GitRequest::SetAllStaged {
                 generation,
-                message: "InkVault changes".into(),
+                paths,
+                staged,
             })
             .is_ok()
         {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
-            self.show_notice("Committing Git changes…");
+            self.show_notice(if staged {
+                "Staging all Git changes…"
+            } else {
+                "Unstaging all Git changes…"
+            });
         }
         cx.notify();
     }
 
-    fn commit_git_change(&mut self, path: String, cx: &mut Context<Self>) {
+    /// Discard one file's changes, back to the last committed snapshot (iteration 73, item 9).
+    fn revert_git_change(&mut self, path: String, cx: &mut Context<Self>) {
         if self.git.operation_in_flight || !matches!(self.git.repo_state, GitRepoState::Ready) {
             return;
         }
         let generation = self.git.next_generation();
-        let message = path
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .unwrap_or("InkVault change")
-            .to_owned();
         if self
             .git_worker
             .requests
-            .try_send(GitRequest::CommitChange {
-                generation,
-                path,
-                message,
-            })
+            .try_send(GitRequest::RevertChange { generation, path })
             .is_ok()
         {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
-            self.show_notice("Committing Git file…");
+            self.show_notice("Reverting Git change…");
         }
         cx.notify();
+    }
+
+    /// The active document's path as the git change list spells it, when there is one.
+    ///
+    /// The git list carries paths as strings, so the "is this row the file the reader is in" test
+    /// needs the same string. `None` for a tab with no file, a historical preview, or no active
+    /// document at all.
+    #[must_use]
+    fn active_relative_path_string(&self) -> Option<String> {
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
+        Some(document.relative_path.0.as_str().to_owned())
     }
 
     pub(super) fn maybe_dispatch_git_status(&mut self) -> bool {
@@ -1044,164 +1066,407 @@ impl WorkspaceWindow {
         self.set_sidebar_visible(true, cx);
     }
 
+    /// The hover card for a git change row (iteration 73, item 5).
+    ///
+    /// The card opens with the file's path and then grows by the file's own measurements — source
+    /// lines, characters and the size on disk. They are counted off the UI thread: a hover must not
+    /// read a file synchronously, and a note large enough to matter would otherwise hitch the frame
+    /// that paints the card. The counts are derived from the file's UTF-8 text, so a file that is not
+    /// valid UTF-8 contributes its byte size alone rather than a wrong line count.
+    pub(super) fn begin_git_change_tooltip(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("git-change-tooltip:{path}");
+        self.begin_file_tooltip(
+            key,
+            SharedString::from(path.clone()),
+            Vec::new(),
+            FileTooltipPlacement::Sidebar,
+            window,
+            cx,
+        );
+        let generation = self.file_tooltip_generation;
+        let root = self.vault.root.clone();
+        let relative = VaultRelativePath(path.clone().into());
+        let read = cx.background_spawn(async move {
+            let resolved = root.resolve(&relative);
+            let bytes = std::fs::metadata(&resolved).map(|meta| meta.len()).ok()?;
+            let body = std::fs::read_to_string(&resolved).ok();
+            Some((bytes, body))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some((bytes, body)) = read.await else {
+                return;
+            };
+            let mut details = Vec::new();
+            if let Some(body) = body.as_deref() {
+                details.push(SharedString::from(format!(
+                    "{} lines",
+                    body.lines().count()
+                )));
+                details.push(SharedString::from(format!(
+                    "{} characters",
+                    body.chars().count()
+                )));
+            }
+            details.push(SharedString::from(file_size_label(bytes)));
+            let _ = this.update(cx, move |workspace, cx| {
+                workspace.attach_file_tooltip_details(generation, details, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The Source Control panel (iteration 73, item 9).
+    ///
+    /// Three things changed here from the iteration-72 panel, all of them the reader's asks:
+    ///
+    /// * the header row is the changed-files **filter** rather than a "Source Control" title, and the
+    ///   changed/staged counts are gone — the two sections below say the same thing structurally;
+    /// * the list is a **virtual two-section list** (Staged Changes / Changes) whose rows are a pure
+    ///   function of the changes and the filter ([`git_change_rows`]), each section headed by a bulk
+    ///   stage/unstage control and each file carrying its own `+`/`−` and, under Changes, a revert;
+    /// * the panel has its own **scrollbar**, the active file's row is highlighted, and the list
+    ///   follows the active file when the sidebar's follow mode is on.
+    ///
+    /// Remember which Git changes row the pointer is over, so its controls have somewhere to be.
+    ///
+    /// Returns whether the state moved, so a hover that repeats (or a drag across the panel) does not
+    /// ask for a repaint on every pointer event.
+    pub(super) fn set_git_row_hovered(
+        &mut self,
+        row: usize,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // A leave only clears the row it belongs to. Hover events arrive in no guaranteed order when
+        // the pointer crosses a row boundary -- the new row's enter can land before the old row's
+        // leave -- so an unconditional clear would race the enter and the controls would flicker:
+        // shown, gone, shown again, exactly what the reader reported.
+        let next = if hovered {
+            Some(row)
+        } else {
+            self.git_hovered_row.filter(|current| *current == row)
+        };
+        if self.git_hovered_row == next {
+            return;
+        }
+        self.git_hovered_row = next;
+        cx.notify();
+    }
+
     pub(super) fn render_git_changes_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let changes = self.git.changes.clone();
-        if self.git_changes_list.item_count() != changes.len() {
-            self.git_changes_list.reset(changes.len());
+        let filter = self.git_changes_filter.folded();
+        let rows = git_change_rows(&changes, &filter);
+        if self.git_changes_list.item_count() != rows.len() {
+            self.git_changes_list.reset(rows.len());
         }
-        let staged_count = changes.iter().filter(|change| change.staged).count();
+        let active_path = self.active_relative_path_string();
+        // Follow the active file: reveal its row when it is outside the visible window. The rows are
+        // a pure function of the changes and the filter, so the index is known before the list paints
+        // and nothing here reads a laid-out row.
+        if self.vault.session.sidebar_follow_active_file
+            && let Some(path) = active_path.as_deref()
+            && let Some(index) = rows.iter().position(|row| match row {
+                GitChangeRow::File { index, .. } => changes
+                    .get(*index)
+                    .is_some_and(|change| change.path == path),
+                GitChangeRow::Header(_) => false,
+            })
+        {
+            let top = self.git_changes_list.logical_scroll_top().item_ix;
+            let row_px = (GIT_CHANGE_ROW_HEIGHT * self.app.settings.ui_zoom).max(1.0);
+            let visible = (f32::from(self.git_changes_list.viewport_bounds().size.height) / row_px)
+                .floor()
+                .max(1.0) as usize;
+            if index < top || index >= top.saturating_add(visible) {
+                self.git_changes_list.scroll_to_reveal_item(index);
+            }
+        }
+
+        let staged_paths = changes
+            .iter()
+            .filter(|change| change.staged)
+            .map(|change| change.path.clone())
+            .collect::<Vec<_>>();
+        let unstaged_paths = changes
+            .iter()
+            .filter(|change| !change.staged || change.unstaged)
+            .map(|change| change.path.clone())
+            .collect::<Vec<_>>();
         let operation_in_flight = self.git.operation_in_flight;
+        // One Commit, across the whole sidebar, inverted: the ground is the theme's text colour and
+        // the label is the panel's own ground. It commits the *staged* set, so it is enabled exactly
+        // when something is staged. Computed here, before the list closure captures the path lists.
+        let commit_enabled = !operation_in_flight && !staged_paths.is_empty();
         let row_text_size = ui_text_px(&self.app.settings, 10.5);
+        let header_text_size = ui_text_px(&self.app.settings, 10.0);
         let weak = cx.weak_entity();
-        let rows = changes.clone();
-        let list_view = list(
-            self.git_changes_list.clone(),
-            move |index, _window, _app| {
-                // The list's item count is spliced from `self.git.changes` and this closure reads a
-                // clone of it. A commit replaces `git.changes` from the worker result, so the count
-                // and this snapshot can disagree for exactly one frame -- and a raw index is a panic
-                // inside paint when they do, which is the crash reported after a commit. Degrade to
-                // an empty row of the right height instead, the same rule the editor, search and
-                // transform-preview lists already follow.
-                let Some(change) = rows.get(index) else {
-                    return div().h(rems(34.0 / 16.0)).w_full().into_any_element();
-                };
-                let path = change.path.clone();
-                let status = if change.untracked {
-                    "U".to_owned()
-                } else if change.staged && change.unstaged {
-                    "S+M".to_owned()
-                } else if change.staged {
-                    "S".to_owned()
-                } else {
-                    "M".to_owned()
-                };
-                let stage_path = path.clone();
-                let commit_path = path.clone();
-                let open_path = path.clone();
-                let stage_weak = weak.clone();
-                let commit_weak = weak.clone();
-                let open_weak = weak.clone();
-                let staged = change.staged;
-                div()
-                    .id(("git-change-row", index))
+        let rows_for_list = rows.clone();
+        let changes_for_list = changes.clone();
+        let active_for_list = active_path.clone();
+        let staged_paths_for_list = staged_paths.clone();
+        let unstaged_paths_for_list = unstaged_paths.clone();
+        let list_view = list(self.git_changes_list.clone(), move |index, _window, app| {
+            // Read the hovered row *through the app the list hands the closure*, not from a value
+            // captured before it: the closure is re-invoked per visible row per frame, and a
+            // captured boolean would freeze at whatever the hover was when the list was built.
+            let hovered = weak
+                .upgrade()
+                .is_some_and(|entity| entity.read(app).git_hovered_row == Some(index));
+            let Some(row) = rows_for_list.get(index).copied() else {
+                // The item count is spliced from `rows` and this closure reads a clone of it. A
+                // commit replaces `git.changes` from the worker result, so the count and this
+                // snapshot can disagree for exactly one frame — and a raw index is a panic inside
+                // paint when they do. Degrade to an empty row of the right height instead.
+                return div()
+                    .h(rems(GIT_CHANGE_ROW_HEIGHT / 16.0))
                     .w_full()
-                    .min_h(rems(34.0 / 16.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_size(row_text_size)
-                    .hover(|style| style.bg(BG_HOVER))
-                    .child(
+                    .into_any_element();
+            };
+            match row {
+                GitChangeRow::Header(section) => {
+                    let (title, paths, staged) = match section {
+                        GitSection::Staged => {
+                            ("Staged Changes", staged_paths_for_list.clone(), false)
+                        }
+                        GitSection::Changes => ("Changes", unstaged_paths_for_list.clone(), true),
+                    };
+                    let bulk_weak = weak.clone();
+                    let hover_weak = weak.clone();
+                    div()
+                        .id(("git-section-header", index))
+                        .h(rems(GIT_CHANGE_ROW_HEIGHT / 16.0))
+                        .w_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .text_size(header_text_size)
+                        .text_color(TEXT_MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        // The header's own bulk button is hover-only too, for the same reason the
+                        // file controls are: a section title is not a button.
+                        .on_hover(move |hovered, _window, app| {
+                            let _ = hover_weak.update(app, |this, cx| {
+                                this.set_git_row_hovered(index, *hovered, cx);
+                            });
+                        })
+                        .child(title)
+                        .when(hovered, |header| {
+                            header.child(
+                                div()
+                                    .id(("git-section-bulk", index))
+                                    .size(rems(20.0 / 16.0))
+                                    .flex_none()
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .hover(|style| style.bg(BG_SELECTED).text_color(TEXT))
+                                    .when(!operation_in_flight, |button| {
+                                        button.on_click(move |_, _, app| {
+                                            let _ = bulk_weak.update(app, |this, cx| {
+                                                this.set_all_git_changes_staged(
+                                                    paths.clone(),
+                                                    staged,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                    })
+                                    .child(if staged { "+" } else { "−" }),
+                            )
+                        })
+                        .into_any_element()
+                }
+                GitChangeRow::File {
+                    index: change_index,
+                    section,
+                } => {
+                    let Some(change) = changes_for_list.get(change_index) else {
+                        return div()
+                            .h(rems(GIT_CHANGE_ROW_HEIGHT / 16.0))
+                            .w_full()
+                            .into_any_element();
+                    };
+                    let path = change.path.clone();
+                    let staged_row = section == GitSection::Staged;
+                    // M is a modification (amber), U an untracked file (green), and both are bold
+                    // so the letter reads at a glance rather than as a grey annotation.
+                    let (status, status_color) = if change.untracked {
+                        ("U", SUCCESS)
+                    } else {
+                        ("M", WARNING)
+                    };
+                    let is_active = active_for_list.as_deref() == Some(path.as_str());
+                    let mut controls = div().flex_none().flex().items_center().gap_1();
+                    if !staged_row {
+                        // The revert control sits to the left of the `+`, as the reader asked:
+                        // discard this file's changes, back to the last committed snapshot.
+                        let revert_path = path.clone();
+                        let revert_weak = weak.clone();
+                        controls = controls.child(
+                            div()
+                                .id(("git-change-revert", index))
+                                .size(rems(20.0 / 16.0))
+                                .flex_none()
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_SELECTED))
+                                .when(!operation_in_flight, |button| {
+                                    button.on_click(move |_, _, app| {
+                                        let _ = revert_weak.update(app, |this, cx| {
+                                            this.revert_git_change(revert_path.clone(), cx);
+                                        });
+                                    })
+                                })
+                                .child(icons::icon(icons::REVERT, 13.0, ICON_MUTED)),
+                        );
+                    }
+                    let stage_path = path.clone();
+                    let stage_weak = weak.clone();
+                    controls = controls.child(
                         div()
-                            .w(rems(28.0 / 16.0))
+                            .id(("git-change-stage", index))
+                            .size(rems(20.0 / 16.0))
                             .flex_none()
-                            .text_color(if staged { SUCCESS } else { TEXT_MUTED })
-                            .child(status),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-change-open-{index}")))
-                            .min_w(rems(0.0 / 16.0))
-                            .flex_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .text_color(TEXT_CHROME)
-                            .on_click(move |_, window, app| {
-                                let _ = open_weak.update(app, |this, cx| {
-                                    let relative = VaultRelativePath(open_path.clone().into());
-                                    if let Some(file_id) =
-                                        this.vault.tree.by_path(&relative).map(|node| node.id)
-                                    {
-                                        this.on_tree_click(file_id, window, cx);
-                                    }
-                                });
-                            })
-                            .child(path.clone()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-change-stage-{index}")))
-                            .size(rems(24.0 / 16.0))
                             .rounded_sm()
-                            .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .text_size(px(12.0))
                             .text_color(TEXT_MUTED)
                             .hover(|style| style.bg(BG_SELECTED).text_color(TEXT))
                             .when(!operation_in_flight, |button| {
                                 button.on_click(move |_, _, app| {
                                     let _ = stage_weak.update(app, |this, cx| {
-                                        this.set_git_change_staged(stage_path.clone(), !staged, cx);
+                                        this.set_git_change_staged(
+                                            stage_path.clone(),
+                                            !staged_row,
+                                            cx,
+                                        );
                                     });
                                 })
                             })
-                            .child(if staged { "−" } else { "+" }),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-change-commit-{index}")))
-                            .h(rems(24.0 / 16.0))
-                            .px_2()
-                            .rounded_sm()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_size(px(9.5))
-                            .text_color(TEXT_MUTED)
-                            .hover(|style| style.bg(BG_SELECTED).text_color(TEXT))
-                            .when(!operation_in_flight, |button| {
-                                button.on_click(move |_, _, app| {
-                                    let _ = commit_weak.update(app, |this, cx| {
-                                        this.commit_git_change(commit_path.clone(), cx);
+                            .child(if staged_row { "−" } else { "+" }),
+                    );
+                    let open_path = path.clone();
+                    let open_weak = weak.clone();
+                    let tooltip_weak = weak.clone();
+                    let tooltip_key_hover = format!("git-change-tooltip:{path}");
+                    let tooltip_path = path.clone();
+                    div()
+                        .id(("git-change-row", index))
+                        .h(rems(GIT_CHANGE_ROW_HEIGHT / 16.0))
+                        .w_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_size(row_text_size)
+                        .when(is_active, |row| row.bg(BG_SELECTED))
+                        .hover(|style| style.bg(BG_HOVER))
+                        .on_hover(move |hovered, window, app| {
+                            let _ = tooltip_weak.update(app, |this, cx| {
+                                if *hovered {
+                                    this.begin_git_change_tooltip(tooltip_path.clone(), window, cx);
+                                } else {
+                                    this.end_file_tooltip(&tooltip_key_hover, cx);
+                                }
+                                // Same gesture, second reader: the row's controls. One hover
+                                // callback rather than two, so the tooltip and the buttons can
+                                // never disagree about which row the pointer is over.
+                                this.set_git_row_hovered(index, *hovered, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .w(rems(20.0 / 16.0))
+                                .flex_none()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(status_color)
+                                .child(status),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("git-change-open-{index}")))
+                                .min_w(rems(0.0 / 16.0))
+                                .flex_1()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .cursor_pointer()
+                                .text_color(TEXT_CHROME)
+                                .on_click(move |_, window, app| {
+                                    let _ = open_weak.update(app, |this, cx| {
+                                        let relative = VaultRelativePath(open_path.clone().into());
+                                        if let Some(file_id) =
+                                            this.vault.tree.by_path(&relative).map(|node| node.id)
+                                        {
+                                            this.on_tree_click(file_id, window, cx);
+                                        }
                                     });
                                 })
-                            })
-                            .child("Commit"),
-                    )
-                    .into_any_element()
-            },
-        )
+                                .child(path.clone()),
+                        )
+                        // Hover-only, as the reader asked: the row is a file name, and the `+`,
+                        // `−` and revert controls appear when the pointer is on it. Drawn
+                        // conditionally rather than faded with opacity, because an invisible
+                        // element still answers clicks -- and a control the reader cannot see is
+                        // not one they should be able to hit.
+                        .when(hovered, |row| row.child(controls))
+                        .into_any_element()
+                }
+            }
+        })
         .w_full()
         .h_full();
 
-        let summary = if changes.is_empty() {
-            if self.git.changes_loading {
-                "Refreshing changes…".to_owned()
+        // The commit button: `commit_enabled` was computed before the list closure captured the path
+        // lists, so nothing here reads a moved value.
+        let mut commit_button = div()
+            .id("git-commit-staged")
+            .h(rems(30.0 / 16.0))
+            .w_full()
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(ui_text_px(&self.app.settings, 11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            // Inverted: the ground is the theme's text colour and the label is the panel's own
+            // ground, which is the reader's own instruction. Both have to be named explicitly — the
+            // label has to be a child of the button (not merely a colour on it), and the colour has
+            // to be set on the button so the child inherits it rather than the panel's own text.
+            .bg(if commit_enabled { TEXT } else { BORDER })
+            .text_color(if commit_enabled {
+                BG_SIDEBAR
             } else {
-                "Working tree clean".to_owned()
-            }
-        } else {
-            format!("{} changed · {} staged", changes.len(), staged_count)
-        };
-        let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .h(rems(28.0 / 16.0))
-                .px_3()
-                .rounded_md()
-                .border_1()
-                .border_color(BORDER)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(ui_text_px(&self.app.settings, 10.5))
-                .text_color(if operation_in_flight {
-                    TEXT_MUTED
-                } else {
-                    TEXT
-                })
-                .when(!operation_in_flight, |control| {
-                    control.cursor_pointer().hover(|style| style.bg(BG_HOVER))
-                })
-                .child(label)
-        };
+                TEXT_MUTED
+            })
+            .child("Commit")
+            .when(commit_enabled, |button| {
+                button.cursor_pointer().hover(|style| style.opacity(0.88))
+            });
+        if commit_enabled {
+            commit_button =
+                commit_button.on_click(cx.listener(|this, _, _, cx| this.commit_git_staged(cx)));
+        }
+
+        let filter_field =
+            self.render_filter_field(FilterTarget::GitChanges, GIT_CHANGE_ROW_HEIGHT, cx);
+        let scrollbar = self.render_scrollbar(ScrollbarKind::GitChanges, cx);
 
         div()
             .size_full()
@@ -1210,76 +1475,20 @@ impl WorkspaceWindow {
             .flex_col()
             .child(
                 div()
-                    .h(rems(SIDEBAR_TOOLBAR_HEIGHT / 16.0))
                     .flex_none()
-                    .px_3()
                     .border_b_1()
                     .border_color(BORDER)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(ui_text_px(&self.app.settings, 12.5))
-                            .text_color(TEXT)
-                            .child("Source Control"),
-                    )
-                    .child(
-                        div()
-                            .id("git-changes-refresh")
-                            .size(rems(26.0 / 16.0))
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(BG_HOVER))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.git.changes_refresh_due = Some(Instant::now());
-                                cx.notify();
-                            }))
-                            .child("↻"),
-                    ),
+                    .child(filter_field),
             )
+            .child(div().flex_none().px_2().py_2().child(commit_button))
             .child(
                 div()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(ui_text_px(&self.app.settings, 10.5))
-                            .text_color(TEXT_MUTED)
-                            .child(summary),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(button("git-commit-staged", "Commit staged").when(
-                                staged_count > 0 && !operation_in_flight,
-                                |control| {
-                                    control.on_click(
-                                        cx.listener(|this, _, _, cx| this.commit_git_staged(cx)),
-                                    )
-                                },
-                            ))
-                            .child(button("git-commit-all", "Commit all").when(
-                                !changes.is_empty() && !operation_in_flight,
-                                |control| {
-                                    control.on_click(
-                                        cx.listener(|this, _, _, cx| this.commit_git_all(cx)),
-                                    )
-                                },
-                            )),
-                    ),
+                    .relative()
+                    .flex_1()
+                    .min_h(rems(0.0 / 16.0))
+                    .child(list_view)
+                    .child(scrollbar),
             )
-            .child(div().flex_1().min_h(rems(0.0 / 16.0)).child(list_view))
             .when_some(self.git.error.clone(), |panel, error| {
                 panel.child(
                     div()
@@ -1743,6 +1952,24 @@ impl WorkspaceWindow {
                 .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED)),
         );
 
+        // The selected snapshot's own details (iteration 73, item 5): the preview already carries the
+        // file's content at that commit, so the counts are arithmetic over what is in memory and cost
+        // no read. This is the fact the reader asked for when they opened the popup — "what is in the
+        // note at this snapshot" — stated in the same units the change list's hover card uses.
+        let snapshot_details = self.git.preview.as_ref().map(|preview| {
+            let lines = preview.source.lines().count();
+            let characters = preview.source.chars().count();
+            let when = preview
+                .committed_at
+                .as_deref()
+                .map(git_history_date_label)
+                .unwrap_or_else(|| "snapshot".to_owned());
+            format!(
+                "{when} · {lines} lines · {characters} characters · {}",
+                file_size_label(preview.source.len() as u64)
+            )
+        });
+
         div()
             .id("git-history-popup")
             .absolute()
@@ -1807,9 +2034,16 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .flex()
                     .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .text_size(ui_text_px(&self.app.settings, 9.0))
                     .text_color(TEXT_MUTED)
-                    .child("↑/↓ previews revisions · ▶ restores locally"),
+                    // The selected snapshot's details when there is one; the navigation hints
+                    // otherwise. The hints are discoverable on the first visit, and the reader who
+                    // is stepping through history is reading the snapshot, not the help line.
+                    .child(snapshot_details.unwrap_or_else(|| {
+                        "↑/↓ previews revisions · ▶ restores locally".to_owned()
+                    })),
             )
     }
 
@@ -1963,5 +2197,163 @@ impl WorkspaceWindow {
                             ),
                     ),
             )
+    }
+}
+
+/// A file size in the unit a reader thinks in.
+///
+/// Bytes below one KiB (a nearly empty note, or a `.gitkeep`) and KiB with one decimal above. Not a
+/// general-purpose size formatter: the git tooltip is the only caller, and a size that is exact in
+/// bytes for small files is what makes "0 B" and "42 B" honest rather than rounding both to "0.0 KB".
+fn file_size_label(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    }
+}
+
+/// Which of the panel's two virtual sections a git row belongs to (iteration 73, item 9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitSection {
+    Staged,
+    Changes,
+}
+
+/// One row of the Source Control list: a section separator or a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitChangeRow {
+    /// The "Staged Changes" / "Changes" header, which carries the section's bulk stage control.
+    Header(GitSection),
+    /// A file, addressed by its index into the unfiltered `git.changes`.
+    File { index: usize, section: GitSection },
+}
+
+/// The rows the panel shows for `changes` under `filter` (iteration 73, item 9).
+///
+/// Pure, so the projection can be tested without a window. The two sections are VS Code's: a change
+/// with staged content appears under Staged, and a change with unstaged content — including one that
+/// is *also* staged — appears under Changes, so a file that is both staged and further edited is
+/// visible in both places with the control each one needs.
+///
+/// Both headers are emitted whenever at least one file survives the filter, so the bulk
+/// "stage all"/"unstage all" controls never disappear and the panel keeps a stable shape. A filter
+/// that matches nothing yields no rows at all — an empty list, not two empty sections.
+#[must_use]
+fn git_change_rows(changes: &[GitChange], filter: &str) -> Vec<GitChangeRow> {
+    let needle = filter.trim().to_lowercase();
+    let matches = |path: &str| needle.is_empty() || path.to_lowercase().contains(&needle);
+    let staged = changes
+        .iter()
+        .enumerate()
+        .filter(|(_, change)| change.staged && matches(&change.path))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let changed = changes
+        .iter()
+        .enumerate()
+        .filter(|(_, change)| (!change.staged || change.unstaged) && matches(&change.path))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    if staged.is_empty() && changed.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(staged.len() + changed.len() + 2);
+    rows.push(GitChangeRow::Header(GitSection::Staged));
+    rows.extend(staged.into_iter().map(|index| GitChangeRow::File {
+        index,
+        section: GitSection::Staged,
+    }));
+    rows.push(GitChangeRow::Header(GitSection::Changes));
+    rows.extend(changed.into_iter().map(|index| GitChangeRow::File {
+        index,
+        section: GitSection::Changes,
+    }));
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::GitChange;
+
+    fn change(path: &str, staged: bool, unstaged: bool, untracked: bool) -> GitChange {
+        GitChange {
+            path: path.to_owned(),
+            staged,
+            unstaged,
+            untracked,
+            renamed_from: None,
+        }
+    }
+
+    fn paths_of(changes: &[GitChange], rows: &[GitChangeRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                GitChangeRow::Header(GitSection::Staged) => "== Staged".to_owned(),
+                GitChangeRow::Header(GitSection::Changes) => "== Changes".to_owned(),
+                GitChangeRow::File { index, .. } => changes[*index].path.clone(),
+            })
+            .collect()
+    }
+
+    /// The two sections, in order, each headed by its separator: a staged-only file lands under
+    /// Staged, an unstaged one under Changes.
+    #[test]
+    fn the_two_sections_are_emitted_in_order_with_their_files() {
+        let changes = vec![
+            change("staged.md", true, false, false),
+            change("unstaged.md", false, true, false),
+        ];
+        let rows = git_change_rows(&changes, "");
+        assert_eq!(
+            paths_of(&changes, &rows),
+            vec!["== Staged", "staged.md", "== Changes", "unstaged.md"]
+        );
+    }
+
+    /// A file that is both staged and further edited appears in **both** sections — the staged half
+    /// under Staged, the pending half under Changes — which is what the per-section controls need.
+    #[test]
+    fn a_file_both_staged_and_edited_appears_in_both_sections() {
+        let changes = vec![change("both.md", true, true, false)];
+        let rows = git_change_rows(&changes, "");
+        assert_eq!(
+            paths_of(&changes, &rows),
+            vec!["== Staged", "both.md", "== Changes", "both.md"]
+        );
+    }
+
+    /// The headers survive an empty section, so the bulk controls stay reachable, but a filter that
+    /// matches nothing yields no rows at all.
+    #[test]
+    fn an_empty_section_keeps_its_header_and_a_miss_shows_nothing() {
+        let changes = vec![change("only.md", false, true, false)];
+        let rows = git_change_rows(&changes, "");
+        assert_eq!(
+            paths_of(&changes, &rows),
+            vec!["== Staged", "== Changes", "only.md"]
+        );
+        assert!(git_change_rows(&changes, "nope").is_empty());
+    }
+
+    /// The filter is a case-insensitive substring over the whole path, not the file name alone.
+    #[test]
+    fn the_filter_matches_a_path_case_insensitively() {
+        let changes = vec![
+            change("Notes/Idea.md", false, true, false),
+            change("other.md", false, true, false),
+        ];
+        let rows = git_change_rows(&changes, "idea");
+        assert_eq!(
+            paths_of(&changes, &rows),
+            vec!["== Staged", "== Changes", "Notes/Idea.md"]
+        );
+        // A folder prefix matches too.
+        let rows = git_change_rows(&changes, "notes/");
+        assert_eq!(
+            paths_of(&changes, &rows),
+            vec!["== Staged", "== Changes", "Notes/Idea.md"]
+        );
     }
 }

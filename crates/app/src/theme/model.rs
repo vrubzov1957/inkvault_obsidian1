@@ -223,7 +223,12 @@ impl ThemeColors {
             sidebar_background: rgba(0x181c20ff),
             tab_bar_background: rgba(0x282c34ff),
             tab_active_background: rgba(0x1c2127ff),
-            tab_inactive_background: rgba(0x282c34ff),
+            // Iteration 73: the inactive ground is a shade *paler and less saturated* than the bar
+            // it sits on. It used to be the bar colour exactly (`0x282c34`), which made an inactive
+            // tab indistinguishable from the strip behind it and made a colour label read as a
+            // saturated block. `0x2e3134` lifts the value and halves the blue cast (channel spread
+            // 12 → 6), so the tab separates from the bar without competing with the active one.
+            tab_inactive_background: rgba(0x2e3134ff),
             element_hover: rgba(0x252a31ff),
             element_selected: rgba(0x272b2fff),
             editor_code_block_background: rgba(0x282c34ff),
@@ -271,7 +276,9 @@ impl ThemeColors {
             sidebar_background: rgba(0xf4f5f7ff),
             tab_bar_background: rgba(0xeceff2ff),
             tab_active_background: rgba(0xfcfcfdff),
-            tab_inactive_background: rgba(0xeceff2ff),
+            // Iteration 73: paler and less saturated than the bar, the light-appearance counterpart
+            // of the dark change above (`0xeceff2` → `0xf1f3f4`).
+            tab_inactive_background: rgba(0xf1f3f4ff),
             element_hover: rgba(0xe9edf2ff),
             element_selected: rgba(0xe1e6ecff),
             editor_code_block_background: rgba(0xf1f3f5ff),

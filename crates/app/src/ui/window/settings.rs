@@ -1830,11 +1830,15 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Correction suggestions (Alt+Enter)",
-                            "Offer a one-keystroke correction above the line you are typing on. It uses the \
-                             bundled Russian and English dictionaries together with the words already in this \
-                             vault, so it works with system spell checking off and on platforms that have no \
-                             system spell checker.",
+                            "Correct as I type",
+                            "Fix a word as soon as you type the space after it, underlined in the accent \
+                             until you type the next one. Escape or the popup's close button puts the \
+                             original back and remembers the word; ⌥↩ keeps the correction; ⌘Z undoes \
+                             it like any other edit. It uses the bundled Russian and English \
+                             dictionaries together with the words already in this vault, so it works \
+                             with system spell checking off and on platforms that have no system \
+                             spell checker. Spelling suggestions for a word anywhere in the note are \
+                             on the editor's right-click menu.",
                         )
                         .child(Self::control_button(
                             &self.settings,

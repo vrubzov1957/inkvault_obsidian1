@@ -25,28 +25,32 @@ pub enum FilterTarget {
     Sidebar,
     /// The right pane's heading filter, in place of the pane's header strip.
     Outline,
+    /// The git source-control panel's changed-files filter, in the panel's own header row
+    /// (iteration 73, item 9).
+    GitChanges,
 }
 
 impl FilterTarget {
     /// Every target, in the order the platform input handler tests them.
-    pub const ALL: [Self; 2] = [Self::Sidebar, Self::Outline];
+    pub const ALL: [Self; 3] = [Self::Sidebar, Self::Outline, Self::GitChanges];
 
     /// This target's slot in the window's per-field cells — the painted bounds and the drag anchor.
     ///
-    /// The two fields are painted in the same frame, so one shared cell would only ever describe the
-    /// last one painted; the slot is what lets a press on either field resolve to the right text.
+    /// The fields are painted in the same frame, so one shared cell would only ever describe the
+    /// last one painted; the slot is what lets a press on any field resolve to the right text.
     #[must_use]
     pub fn index(self) -> usize {
         match self {
             Self::Sidebar => 0,
             Self::Outline => 1,
+            Self::GitChanges => 2,
         }
     }
 
     /// Element id of the field's row.
     ///
     /// Static strings rather than a formatted id: GPUI keys element state by id, and an id built per
-    /// frame from a format string is both an allocation and a chance for the two fields to collide.
+    /// frame from a format string is both an allocation and a chance for the fields to collide.
     /// Four accessors rather than one prefix plus a suffix, for the same reason — a `format!` at the
     /// call site is the thing that can collide.
     #[must_use]
@@ -54,6 +58,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "sidebar-filter",
             Self::Outline => "outline-filter",
+            Self::GitChanges => "git-changes-filter",
         }
     }
 
@@ -63,6 +68,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "sidebar-filter-input",
             Self::Outline => "outline-filter-input",
+            Self::GitChanges => "git-changes-filter-input",
         }
     }
 
@@ -72,6 +78,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "sidebar-filter-text",
             Self::Outline => "outline-filter-text",
+            Self::GitChanges => "git-changes-filter-text",
         }
     }
 
@@ -81,6 +88,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "sidebar-filter-clear",
             Self::Outline => "outline-filter-clear",
+            Self::GitChanges => "git-changes-filter-clear",
         }
     }
 
@@ -90,6 +98,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "Filter by name…",
             Self::Outline => "Filter headings…",
+            Self::GitChanges => "Filter changed files…",
         }
     }
 
@@ -102,6 +111,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "Clear the name filter",
             Self::Outline => "Clear the heading filter",
+            Self::GitChanges => "Clear the changed-files filter",
         }
     }
 
