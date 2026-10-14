@@ -322,6 +322,17 @@ pub struct AppSettings {
     /// Use the host operating system spelling dictionaries for editor typo decoration. Supported
     /// platform adapters are macOS AppKit and the Windows Spell Checking API.
     pub spellcheck: bool,
+    /// Offer a one-keystroke correction popup above the line being typed on (handbook §5.4).
+    ///
+    /// Independent of `spellcheck` on purpose. The popup is driven by the bundled dictionaries and
+    /// the vault's own vocabulary, so it works on every platform — including Linux, where the
+    /// system spell-checking API does not exist — and turning the system decoration off is a
+    /// statement about the underline, not about whether the reader wants the suggestion.
+    ///
+    /// A container-level `#[serde(default)]` gives a settings file written before this field existed
+    /// the value in `Default`, which is `true`: the feature is the point of the iteration, and a
+    /// reader who does not want it can turn it off in one click.
+    pub spelling_autocorrect_popup: bool,
     pub minimap_mode: MinimapMode,
     /// Enable typo and keyboard-layout correction in global/Spotlight search.
     /// When disabled, search remains strictly literal as typed.
@@ -388,6 +399,7 @@ impl Default for AppSettings {
             reading_mode: false,
             read_only_mode: false,
             spellcheck: cfg!(any(target_os = "macos", target_os = "windows")),
+            spelling_autocorrect_popup: true,
             minimap_mode: MinimapMode::Off,
             loose_search: true,
             read_aloud: ReadAloudSettings::default(),
@@ -1090,6 +1102,39 @@ mod tests {
         assert_eq!(decoded, selection);
         assert!(json.contains("Aurora Day"));
         assert!(json.contains("Aurora Night"));
+    }
+
+    /// The correction popup is on by default, on every platform, and a settings file written before
+    /// the field existed gets the same answer as a fresh one (handbook §5.4).
+    ///
+    /// The default is `true` rather than the `bool` default `false`, which is the trap this test
+    /// exists for: `#[serde(default)]` on the container takes a missing field from
+    /// `AppSettings::default()`, so the value in `Default` **is** the migration.
+    #[test]
+    fn the_correction_popup_defaults_on_everywhere_and_survives_a_round_trip() {
+        let mut settings = AppSettings::default();
+        assert!(
+            settings.spelling_autocorrect_popup,
+            "the popup is the feature; it starts on"
+        );
+        settings.spelling_autocorrect_popup = false;
+        let encoded = serde_json::to_string(&settings).expect("serialize settings");
+        let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize settings");
+        assert!(
+            !decoded.spelling_autocorrect_popup,
+            "turning it off survives a round trip"
+        );
+
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"schema":1}"#).expect("legacy settings parse");
+        assert!(
+            legacy.spelling_autocorrect_popup,
+            "an upgrade must not silently disable the feature"
+        );
+        assert!(
+            !legacy.read_only_mode,
+            "and must not lock a vault the writer was editing"
+        );
     }
 
     #[test]

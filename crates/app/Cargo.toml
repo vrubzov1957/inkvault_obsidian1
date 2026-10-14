@@ -10,7 +10,12 @@ name = "inkvault"
 path = "src/main.rs"
 
 [dependencies]
-inkvault-core = { path = "../core" }
+# `default-features = false` is load-bearing, not tidiness. `inkvault-core`'s default features are the
+# two spelling languages, and Cargo features are additive across the whole graph: leaving the default
+# on here would mean `--no-default-features` on this crate could not switch a language off, and the
+# release gate in `docs/legal/spelling/STATUS.md` would be a mechanism that does nothing. The
+# `[features]` block at the bottom is what turns them back on for an ordinary build.
+inkvault-core = { path = "../core", default-features = false }
 inkvault-plugin-runtime = { path = "../plugin-runtime" }
 inkvault-search-index = { path = "../search-index" }
 gpui.workspace = true
@@ -70,6 +75,14 @@ block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 # adds no second copy of anything to the lock.
 [build-dependencies]
 embed-resource = "=3.0.11"
+
+[features]
+# `docs/legal/spelling/STATUS.md` is the record that decides these. With both off the correction
+# popup offers nothing and the Linux highlight flags nothing; the system spell-checking path is
+# unaffected, because it does not use these dictionaries.
+default = ["spelling-ru", "spelling-en"]
+spelling-ru = ["inkvault-core/spelling-ru"]
+spelling-en = ["inkvault-core/spelling-en"]
 
 [lints]
 workspace = true

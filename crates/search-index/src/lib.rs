@@ -7,6 +7,7 @@ pub mod ranking;
 pub mod reader;
 pub mod rebuild;
 pub mod schema;
+pub mod term_frequency;
 pub mod vocab;
 pub mod writer;
 
@@ -19,6 +20,7 @@ pub use model::{
 pub use query_intelligence::{QueryTokenClass, keyboard_layout_alternative};
 pub use ranking::RankComponents;
 pub use reader::SearchWorker;
+pub use term_frequency::TermFrequencyReader;
 pub use writer::IndexWriter;
 
 use inkvault_core::QueryGeneration;

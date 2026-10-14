@@ -292,3 +292,11 @@ insertion.
 - **Three older guards caught this iteration's edits.** They were left intact and the code was moved
   to satisfy them. A guard that fails because code was inserted above its fixed line window is doing
   its job imperfectly; weakening it would remove the only thing watching that geometry.
+
+---
+
+**Amended by ADR-0089 (Iteration 72).** `Alt+Enter` asked the platform for spelling suggestions.
+While the correction popup is shown it now **accepts** the correction instead, and `Escape` dismisses
+it. Neither binding is global: both carry the `SpellingPopup` key context, which the editor element
+takes only while a proposal is on screen, so in every other state the chord means what this record
+says it means. The context menu's own spelling block is unchanged.

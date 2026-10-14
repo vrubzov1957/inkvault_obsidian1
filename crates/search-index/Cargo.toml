@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-inkvault-core = { path = "../core" }
+# `default-features = false` for the same reason as `inkvault-app`: Cargo features are additive across
+# the graph, so an edge that leaves `inkvault-core`'s defaults on would keep the spelling dictionaries
+# in every build, and the build-time language switch of handbook §18.3 would be decorative. This
+# crate does not use the dictionaries at all.
+inkvault-core = { path = "../core", default-features = false }
 rusqlite.workspace = true
 async-channel.workspace = true
 thiserror.workspace = true

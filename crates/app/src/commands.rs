@@ -46,6 +46,11 @@ actions!(
         ReadAloudNextParagraph,
         StopReadAloud,
         ToggleReadAloudFollow,
+        // The correction popup's two keys. They are declared here and bound in `keymap.rs` under the
+        // `SpellingPopup` context, which the editor only carries while a proposal is on screen —
+        // so in every other state these chords mean exactly what they meant before (handbook §11.3).
+        SpellingAccept,
+        SpellingDismiss,
         KeepMine,
         ReloadDisk,
         SaveCopy,

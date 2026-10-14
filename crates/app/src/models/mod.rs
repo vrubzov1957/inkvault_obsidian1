@@ -3,6 +3,7 @@ pub mod editor_view_state;
 mod find_state;
 pub mod git_state;
 pub mod search_state;
+pub mod spelling_state;
 pub mod vault_model;
 
 pub use app_model::{AppModel, WorkspaceBlockTarget};
@@ -14,5 +15,8 @@ pub use git_state::{ActiveGitFileStatus, GitUiState, HistoricalPreview, PendingG
 pub use search_state::{
     PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode, SearchResultRow, SearchResultRowKind,
     SearchState, spotlight_results_surface_height,
+};
+pub use spelling_state::{
+    AcceptOutcome, AcceptRefusal, PendingRequest, ShownProposal, SpellingState,
 };
 pub use vault_model::{TabId, VaultModel};

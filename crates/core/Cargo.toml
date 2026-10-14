@@ -24,6 +24,15 @@ fs2.workspace = true
 trash.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
+spellbook.workspace = true
+
+[features]
+default = ["spelling-ru", "spelling-en"]
+# Build-time language switches (handbook §18.3). A language whose legal review is not `approved`
+# (docs/legal/spelling/STATUS.md) is left out of the release build by turning its feature off; there
+# is deliberately no runtime flag for this.
+spelling-ru = []
+spelling-en = []
 
 [dev-dependencies]
 tempfile = "3"

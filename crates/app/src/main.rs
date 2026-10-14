@@ -30,6 +30,10 @@ mod render_telemetry;
 mod rich_clipboard;
 mod search_highlight;
 mod spellcheck;
+// The spelling & autocorrect subsystem: its worker thread, the popup's decision table, and the
+// vault-frequency adapter. The engine itself is `inkvault_core::spelling`; this module is only the
+// app's half (handbook §6).
+mod spelling;
 mod spotlight;
 mod theme;
 mod ui;

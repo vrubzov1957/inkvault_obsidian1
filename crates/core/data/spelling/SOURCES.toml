@@ -1,0 +1,59 @@
+# Upstream provenance and integrity record for the bundled spelling dictionaries.
+#
+# The files below are copied verbatim from `LibreOffice/dictionaries` at the commit named in
+# `commit`. They are never edited: the Russian dictionary's licence carries the condition
+# "Modified versions must be clearly marked as such" (see `licenses/ru_RU-README.txt`), so keeping
+# the bytes identical to upstream is what removes the obligation to mark a modification. Words the
+# user does not want flagged live in the user dictionary
+# (`<config_dir>/spelling-user-dictionary.json`), never in the `.dic`.
+#
+# `spelling_data` (crates/core/tests/spelling_data.rs) recomputes every `blake3` here and fails if a
+# file changes, so an accidental edit or a silent upstream refresh cannot reach a release unnoticed.
+# Changing a hash is a deliberate act: it needs a new entry here, a CHANGELOG line and, for a
+# licence text, a fresh legal review (`docs/legal/spelling/STATUS.md`).
+
+source = "https://github.com/LibreOffice/dictionaries"
+commit = "67032ee957631908098a72edf48dc81cac27e369"
+retrieved = "2026-10-14"
+
+[[file]]
+path = "ru_RU.aff"
+upstream = "ru_RU/ru_RU.aff"
+blake3 = "678217d4e75db72ddd2964e82977b0a5566c715ac982fe7fc1f5bf7f0734dd2f"
+bytes = 71236
+licence = "BSD-3-Clause-like (Alexander I. Lebedev, 1997-2008); see licenses/ru_RU-README.txt"
+
+[[file]]
+path = "ru_RU.dic"
+upstream = "ru_RU/ru_RU.dic"
+blake3 = "fc665054353ac60e20f0e6e463a118d729bd76ddae412a6f3d0390a2ccd981c5"
+bytes = 3473191
+licence = "BSD-3-Clause-like (Alexander I. Lebedev, 1997-2008); see licenses/ru_RU-README.txt"
+
+[[file]]
+path = "en_US.aff"
+upstream = "en/en_US.aff"
+blake3 = "77a6095abf5f7bb99a636ced5b759298fe5dbe491cfa416353dac81196ee1376"
+bytes = 3205
+licence = "SCOWL / WordNet / Ispell affix notices; see licenses/en_US-README.txt"
+
+[[file]]
+path = "en_US.dic"
+upstream = "en/en_US.dic"
+blake3 = "7ee7bf8fbfac076cd61c04a513ed3ab7f8e2617532423c9f75b6366b006ecdaf"
+bytes = 551762
+licence = "SCOWL / WordNet / Ispell notices; see licenses/en_US-README.txt"
+
+[[file]]
+path = "licenses/ru_RU-README.txt"
+upstream = "ru_RU/README_ru_RU.txt"
+blake3 = "d0cdcb4a71f1dab55d03ccf69945d930c003402285a3b69ebfa3544a15bc5f27"
+bytes = 1886
+licence = "upstream licence text, reproduced verbatim"
+
+[[file]]
+path = "licenses/en_US-README.txt"
+upstream = "en/README_en_US.txt"
+blake3 = "32301e87e42cfe8504e8fa4c4b19f1c60f312487f2cdc032a7f68aa4ede4ebf0"
+bytes = 15732
+licence = "upstream licence text, reproduced verbatim"

@@ -68,6 +68,31 @@ deny:
 licenses:
     cargo about generate about.hbs > THIRD_PARTY_NOTICES.html
 
+# The spelling subsystem's four recipes (handbook §14.1). All of them are dev-only: none of them is
+# part of `just check`, because `check` runs the *gates*, and the gates live in
+# `crates/core/tests/spelling_eval_gate.rs`, which `just test` already runs.
+
+# Print the eval metrics, and with `sweep` the threshold sweep of handbook §16.5.
+spelling-eval sweep="":
+    cargo run -p inkvault-core --locked --example spelling_eval -- {{ if sweep == "sweep" { "--sweep" } else { "" } }}
+
+# The calibration run: the sweep on both splits, which is what `docs/working/spelling-calibration-*.md`
+# is written from. It prints; it does not write the report, because the choice of threshold is a
+# decision and not an output.
+spelling-calibrate:
+    cargo run -p inkvault-core --release --locked --example spelling_eval -- --sweep
+
+# Prove the committed eval fixture is the one the generator produces, and that the dictionary hashes
+# still match `SOURCES.toml`.
+spelling-data-check:
+    python3 scripts/spelling/build_eval_fixture.py --check
+    cargo test -p inkvault-core --locked --test spelling_data
+
+# The three budgets of handbook §17. Run it in release: a debug build measures the absence of
+# optimisation. Dictionary RSS is measured externally — see the recipe's own output.
+spelling-bench:
+    cargo run -p inkvault-core --release --locked --example bench_spelling
+
 check:
     just audit-source
     just fmt-check

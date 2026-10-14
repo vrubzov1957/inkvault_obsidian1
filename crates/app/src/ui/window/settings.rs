@@ -26,6 +26,10 @@ pub struct SettingsWindow {
     theme_preview_original: Option<ThemeSelection>,
     theme_operation_in_flight: bool,
     theme_status: Option<String>,
+    /// The last thing that happened to the spelling user dictionary, or `None`. The list lives in a
+    /// file outside the vault, so a failure to write it is the one thing this row can get wrong and
+    /// the one thing the reader would otherwise never learn about.
+    spelling_status: Option<String>,
     _theme_appearance_subscription: gpui::Subscription,
 }
 
@@ -149,6 +153,7 @@ impl SettingsWindow {
             theme_preview_original: None,
             theme_operation_in_flight: false,
             theme_status: None,
+            spelling_status: None,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -175,6 +180,11 @@ impl SettingsWindow {
                     .read_aloud_backend_from_settings()
                     .unwrap_or(SpeechBackend::System);
                 workspace.search.loose_search = settings.loose_search;
+                // The ignored-word list is a file, not a settings field, so the workspace's worker
+                // is told to re-read it whenever settings are written. The command coalesces, and a
+                // few hundred bytes is cheap enough to re-read on every change rather than tracking
+                // whether this particular change touched it.
+                workspace.sync_spelling_user_dictionary();
                 workspace.app.sidebar_visible = settings.sidebar_visible;
                 workspace.vault.tree_sort = tree_sort;
                 workspace.sidebar_resize_active = false;
@@ -1714,6 +1724,20 @@ impl SettingsWindow {
                 } else {
                     "Off"
                 };
+                let autocorrect = if self.settings.spelling_autocorrect_popup {
+                    "On"
+                } else {
+                    "Off"
+                };
+                let ignored_words = crate::spelling::user_dictionary_lines();
+                let ignored_count = ignored_words
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .count();
+                let ignored_summary: SharedString = match &self.spelling_status {
+                    Some(status) => status.clone().into(),
+                    None => format!("{ignored_count} word(s) ignored").into(),
+                };
                 let minimap = self.settings.minimap_mode.label();
                 let minimap_width = format!("{:.0}px", self.settings.minimap_width);
                 let source = if self.settings.show_markdown_source {
@@ -1801,6 +1825,75 @@ impl SettingsWindow {
                                 cx.notify();
                             }),
                         )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Correction suggestions (Alt+Enter)",
+                            "Offer a one-keystroke correction above the line you are typing on. It uses the \
+                             bundled Russian and English dictionaries together with the words already in this \
+                             vault, so it works with system spell checking off and on platforms that have no \
+                             system spell checker.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-spelling-popup",
+                            autocorrect,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.spelling_autocorrect_popup =
+                                    !this.settings.spelling_autocorrect_popup;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Ignored words",
+                            "Words listed here are never corrected. They live in \
+                             spelling-user-dictionary.json in the app's configuration folder, outside \
+                             any vault, so they are not synced with the notes.",
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(ui_text_px(&self.settings, 11.5))
+                                        .text_color(TEXT_CHROME)
+                                        .child(ignored_summary),
+                                )
+                                .child(Self::control_button(
+                                    &self.settings,
+                                    "settings-window-spelling-ignored-clear",
+                                    "Clear",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.spelling_status = Some(
+                                            match crate::spelling::save_user_dictionary(
+                                                &inkvault_core::spelling::UserDictionary::new(),
+                                            ) {
+                                                Ok(()) => "Ignored words cleared.".to_owned(),
+                                                Err(error) => {
+                                                    tracing::warn!(
+                                                        %error,
+                                                        "could not clear the spelling user dictionary"
+                                                    );
+                                                    format!(
+                                                        "Could not clear ignored words: {error}"
+                                                    )
+                                                }
+                                            },
+                                        );
+                                        this.apply_to_workspace(cx);
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(

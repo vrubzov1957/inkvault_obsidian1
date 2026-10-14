@@ -109,12 +109,80 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-shift-right", ReadAloudNextParagraph, None),
         KeyBinding::new("cmd-alt-backspace", StopReadAloud, None),
         KeyBinding::new("ctrl-alt-backspace", StopReadAloud, None),
+        // The correction popup's two chords, and the only keys the subsystem intercepts.
+        //
+        // Both are scoped to the `SpellingPopup` context, which the editor carries **only** while a
+        // proposal is on screen (handbook §11.3). That is what keeps `Alt+Enter` meaning "ask the
+        // system spell checker" in every other state — the branch in `on_key_down` that has always
+        // handled it is simply not shadowed, because a context binding cannot match without its
+        // context. `Escape` likewise keeps closing the find bar, the rename prompt and the dialogs.
+        //
+        // Pinned by `the_spelling_chords_are_scoped_to_the_popup_context`.
+        KeyBinding::new("alt-enter", SpellingAccept, Some("SpellingPopup")),
+        KeyBinding::new("escape", SpellingDismiss, Some("SpellingPopup")),
     ]);
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui::Keystroke;
+    use super::*;
+    use gpui::{KeyContext, Keymap, Keystroke};
+
+    /// The correction popup's chords are live **only** while the popup is on screen.
+    ///
+    /// This is the property the whole design of the feature rests on: `Alt+Enter` has always meant
+    /// "ask the system spell checker" and `Escape` has always closed the find bar, the rename
+    /// prompt and the dialogs. Both are now also the popup's accept and dismiss, and the only thing
+    /// that keeps the two meanings apart is that these bindings carry a context the editor does not
+    /// have while the popup is hidden.
+    ///
+    /// The test drives a real `Keymap` through `bindings_for_input` with two context stacks, so it
+    /// fails if the context is dropped, if it is renamed, or if a `None`-context binding is ever
+    /// added for either chord (a context-free binding matches at the deepest depth and would shadow
+    /// everything, which is exactly the mistake this pins shut).
+    #[test]
+    fn the_spelling_chords_are_scoped_to_the_popup_context() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("alt-enter", SpellingAccept, Some("SpellingPopup")),
+            KeyBinding::new("escape", SpellingDismiss, Some("SpellingPopup")),
+        ]);
+
+        let alt_enter = [Keystroke::parse("alt-enter").expect("parses")];
+        let escape = [Keystroke::parse("escape").expect("parses")];
+
+        let mut editor = KeyContext::default();
+        editor.add("Workspace");
+        let without_popup = [editor.clone()];
+
+        let mut with_popup = editor;
+        with_popup.add("SpellingPopup");
+        let with = [with_popup];
+
+        assert!(
+            keymap
+                .bindings_for_input(&alt_enter, &without_popup)
+                .0
+                .is_empty(),
+            "Alt+Enter must reach the existing system-suggestion path when no popup is shown"
+        );
+        assert!(
+            keymap
+                .bindings_for_input(&escape, &without_popup)
+                .0
+                .is_empty(),
+            "Escape must keep closing whatever else is open when no popup is shown"
+        );
+        assert_eq!(
+            keymap.bindings_for_input(&alt_enter, &with).0.len(),
+            1,
+            "the popup accepts on Alt+Enter"
+        );
+        assert_eq!(
+            keymap.bindings_for_input(&escape, &with).0.len(),
+            1,
+            "the popup dismisses on Escape"
+        );
+    }
 
     /// The code block's chord has to reach a key that the Command layout gives no character for.
     ///

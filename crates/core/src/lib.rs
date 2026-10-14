@@ -10,6 +10,7 @@ pub mod quick_open;
 pub mod save;
 pub mod session;
 pub mod speech;
+pub mod spelling;
 pub mod vault;
 
 pub use errors::{CoreError, CoreResult};

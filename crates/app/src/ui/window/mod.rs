@@ -17,7 +17,7 @@ use crate::{
         ActiveGitFileStatus, AppModel, EditScrollAnchor, EditorViewState, FindBarWidth, FindField,
         FindOptions, FindRevealAnchor, FindState, GitUiState, HistoricalPreview, PendingGitCommit,
         PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode, SearchResultRow,
-        SearchResultRowKind, SearchState, TabId, VaultModel, WorkspaceBlockTarget,
+        SearchResultRowKind, SearchState, SpellingState, TabId, VaultModel, WorkspaceBlockTarget,
         spotlight_results_surface_height,
     },
     platform::paths::{
@@ -41,6 +41,7 @@ use crate::{
         SpellSuggestionRequest, SpellSuggestionResult, SpellcheckRequest, SpellcheckResult,
         SpellcheckWorker,
     },
+    spelling::SpellingWorker,
     spotlight::{
         commands::{SpotlightCommandAction, SpotlightCommandMatch},
         frecency,
@@ -1935,6 +1936,10 @@ struct ReplaceUndoReveal {
     offset: SourceOffset,
 }
 
+/// The active document's non-prose ranges together with the document and revision they were read
+/// from, so a cache hit can only be served to the revision that produced it (handbook §7.9).
+type CachedExclusions = (DocumentId, Revision, Arc<[Range<SourceOffset>]>);
+
 pub struct WorkspaceWindow {
     app: AppModel,
     vault: VaultModel,
@@ -1971,6 +1976,17 @@ pub struct WorkspaceWindow {
     spellcheck_last_error: Option<String>,
     spell_suggestion_pending: Option<PendingSpellSuggestion>,
     spell_suggestion_menu: Option<SpellSuggestionMenu>,
+    /// Foreground state of the correction popup: what is shown, what is in flight, and what the
+    /// reader has dismissed (handbook §8.4). The decisions over it live in `spelling/popup_state.rs`.
+    spelling: SpellingState,
+    /// The `inkvault-spelling` thread. One per window, created once (handbook §9.7).
+    spelling_worker: SpellingWorker,
+    /// The active document's non-prose ranges, for the one revision they were computed from
+    /// (handbook §7.9, decision D-f). One entry, so it can only ever answer for that revision.
+    spelling_exclusions: Option<CachedExclusions>,
+    /// The search index this workspace's frequencies are read from. Kept because the spelling
+    /// worker re-opens its reader after every rebuild, and the path is what it re-opens.
+    index_path: PathBuf,
     save_worker: SaveWorker,
     git_worker: GitWorker,
     git: GitUiState,
@@ -2348,6 +2364,10 @@ mod read_aloud;
 
 mod spellcheck;
 
+// The spelling & autocorrect slice. Inherent methods resolve by type, not by module path, so the
+// subsystem's window-side methods are callable from anywhere in this module without being imported.
+mod spelling;
+
 mod find;
 
 impl WorkspaceWindow {
@@ -2500,6 +2520,7 @@ impl WorkspaceWindow {
             events_tx,
             events_rx,
             index_writer: init.index_writer,
+            index_path: init.index_path.clone(),
             search_worker: init.search_worker,
             search_highlight_worker: SearchHighlightWorker::spawn(8),
             spellcheck_worker: SpellcheckWorker::spawn(),
@@ -2511,6 +2532,9 @@ impl WorkspaceWindow {
             spellcheck_last_error: None,
             spell_suggestion_pending: None,
             spell_suggestion_menu: None,
+            spelling: SpellingState::new(),
+            spelling_worker: SpellingWorker::spawn(init.index_path),
+            spelling_exclusions: None,
             save_worker: SaveWorker::spawn(64),
             git_worker,
             git,
@@ -2810,6 +2834,8 @@ impl WorkspaceWindow {
         while let Ok(result) = self.spellcheck_worker.suggestion_results.try_recv() {
             changed |= self.apply_spell_suggestion_result(result);
         }
+        changed |= self.apply_spelling_events();
+        changed |= self.spelling_follow_caret();
         while let Ok(result) = self.find_worker.results.try_recv() {
             changed |= self.apply_find_result(result);
         }
@@ -3705,6 +3731,10 @@ impl WorkspaceWindow {
                 self.search.last_dispatched_query.clear();
                 self.search.last_dispatched_scope = None;
                 self.search.changed_at = (!self.search.query.trim().is_empty()).then(Instant::now);
+                // The index file was just rebuilt. The spelling worker's frequency connection still
+                // points at the old file, so it is told to re-open (handbook §8.3); until it does,
+                // it answers "no evidence", which is the documented rebuild behaviour.
+                self.reopen_spelling_vocabulary();
             }
             AppEvent::WatcherFailed { message } => {
                 self.app.status_message = Some(format!("File watching unavailable: {message}"))
@@ -5595,6 +5625,9 @@ impl WorkspaceWindow {
         // Defer reveal until the post-edit TextLayout is available so a wrapped caret at the
         // viewport bottom never disappears below the editor.
         self.queue_active_caret_reveal_after_layout();
+        // The correction popup closes on an edit that touched its window and is re-asked about on a
+        // boundary character — both are facts about the edit that just landed (handbook §8.5, §8.7).
+        self.after_spelling_edit(outcome);
         cx.notify();
     }
 
@@ -19161,7 +19194,13 @@ impl WorkspaceWindow {
             .flex_col()
             // The workspace's focus handle, on the surface that is actually typed into. See the
             // workspace root for why it cannot stay on a full-window element.
-            .track_focus(&self.focus_handle);
+            .track_focus(&self.focus_handle)
+            // The correction popup's key context exists only while it is on screen, which is what
+            // keeps `Alt+Enter` and `Escape` meaning what they have always meant everywhere else
+            // (handbook §11.3).
+            .when(self.spelling.is_shown(), |root| {
+                root.key_context("SpellingPopup")
+            });
         if conflict {
             root = root.child(self.render_conflict_banner(cx));
         }
@@ -23001,6 +23040,7 @@ impl Render for WorkspaceWindow {
             let context_menu = self.render_context_menu(window, cx);
             let git_history_popup = self.render_git_history_popup(cx);
             let spell_suggestion_menu = self.render_spell_suggestion_menu(window, cx);
+            let spelling_popup = self.render_spelling_popup(window, cx);
             let settings_overlay = self.render_settings_overlay(cx);
             let external_close_prompt = self.render_external_close_prompt(cx);
             let git_rename_prompt = self.render_git_rename_prompt(cx);
@@ -23061,6 +23101,7 @@ impl Render for WorkspaceWindow {
                     .child(file_tooltip_overlay)
                     .child(context_menu)
                     .child(spell_suggestion_menu)
+                    .child(spelling_popup)
                     .child(settings_overlay)
                     .child(external_close_prompt)
                     .child(git_rename_prompt),
@@ -23177,6 +23218,8 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_read_aloud_next_paragraph))
             .on_action(cx.listener(Self::on_stop_read_aloud))
             .on_action(cx.listener(Self::on_toggle_read_aloud_follow))
+            .on_action(cx.listener(Self::on_spelling_accept))
+            .on_action(cx.listener(Self::on_spelling_dismiss))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_paste))

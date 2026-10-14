@@ -4,14 +4,11 @@ use crate::{
     query,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueryTokenClass {
-    NaturalWord,
-    CodeLike,
-    PathLike,
-    MixedScript,
-    NumberLike,
-}
+// `QueryTokenClass` and `classify_token` moved to `core::spelling::layout` in iteration 72 (handbook
+// decision D21): the editor's spelling engine needs the same token classifier the search box has
+// always had, and `core` may not depend on `search-index`. They are re-exported here so this module's
+// API — and `plan` below — are unchanged.
+pub use inkvault_core::spelling::layout::{QueryTokenClass, classify_token};
 
 #[derive(Clone, Debug)]
 pub struct QueryPlan {
@@ -131,38 +128,12 @@ pub fn plan(raw_query: &str, forced_raw: bool, snapshot: Option<&CorrectionSnaps
     }
 }
 
-#[must_use]
-pub fn classify_token(token: &str) -> QueryTokenClass {
-    if token.chars().all(|ch| ch.is_ascii_digit()) {
-        return QueryTokenClass::NumberLike;
-    }
-    if token.contains('/') || token.contains('\\') {
-        return QueryTokenClass::PathLike;
-    }
-    let has_latin = token.chars().any(is_latin_letter);
-    let has_cyrillic = token.chars().any(is_cyrillic_letter);
-    if has_latin && has_cyrillic {
-        return QueryTokenClass::MixedScript;
-    }
-    let digit_count = token.chars().filter(|ch| ch.is_ascii_digit()).count();
-    let code_punctuation = token.contains('_')
-        || token.contains("::")
-        || token.contains('.')
-        || token.contains('-')
-        || token.contains('#')
-        || token.contains('@');
-    if code_punctuation || digit_count >= 2 {
-        return QueryTokenClass::CodeLike;
-    }
-    if has_latin || has_cyrillic {
-        QueryTokenClass::NaturalWord
-    } else if digit_count > 0 {
-        QueryTokenClass::NumberLike
-    } else {
-        QueryTokenClass::CodeLike
-    }
-}
-
+/// The keyboard-layout alternative for a whole **query** (handbook decision D21).
+///
+/// The physical key mapping itself now lives in `core::spelling::layout`; what stays here is the
+/// query-shaped part: a query is split into terms first, and every term has to look like a natural
+/// word before any of it is remapped. A query with a path, an identifier or a number in it is left
+/// exactly as typed.
 #[must_use]
 pub fn keyboard_layout_alternative(input: &str) -> Option<String> {
     let tokens = query::terms(input);
@@ -173,49 +144,7 @@ pub fn keyboard_layout_alternative(input: &str) -> Option<String> {
     {
         return None;
     }
-    let has_latin = input.chars().any(is_latin_letter);
-    let has_cyrillic = input.chars().any(is_cyrillic_letter);
-    if has_latin == has_cyrillic {
-        return None;
-    }
-    let mut changed = false;
-    let mapped = input
-        .chars()
-        .map(|ch| {
-            let next = if has_latin {
-                map_keyboard_char(ch, EN_KEYS, RU_KEYS)
-            } else {
-                map_keyboard_char(ch, RU_KEYS, EN_KEYS)
-            };
-            changed |= next != ch;
-            next
-        })
-        .collect::<String>();
-    changed.then_some(mapped)
-}
-
-const EN_KEYS: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
-const RU_KEYS: &str = "йцукенгшщзхъфывапролджэячсмитьбюё";
-
-fn map_keyboard_char(ch: char, from: &str, to: &str) -> char {
-    let lower = ch.to_lowercase().next().unwrap_or(ch);
-    let Some(position) = from.chars().position(|candidate| candidate == lower) else {
-        return ch;
-    };
-    let mapped = to.chars().nth(position).unwrap_or(ch);
-    if ch.is_uppercase() {
-        mapped.to_uppercase().next().unwrap_or(mapped)
-    } else {
-        mapped
-    }
-}
-
-fn is_latin_letter(ch: char) -> bool {
-    ch.is_ascii_alphabetic()
-}
-
-fn is_cyrillic_letter(ch: char) -> bool {
-    matches!(ch as u32, 0x0400..=0x052f)
+    inkvault_core::spelling::layout::map_keyboard_str(input)
 }
 
 #[cfg(test)]

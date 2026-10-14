@@ -18,6 +18,48 @@ pub struct EditOutcome {
     pub delta: RopeDelta,
 }
 
+/// One guarded replacement for [`EditorAdapter::apply_ranged_edits_as_transaction`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardedEdit {
+    pub range: Range<SourceOffset>,
+    /// Must equal `source[range]` or the whole transaction is refused.
+    pub expected: String,
+    pub replacement: String,
+}
+
+/// Why a guarded transaction was refused. Every variant leaves the document untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangedEditError {
+    /// An IME marked-text composition was open. Checked before anything else, and *not* committed.
+    CompositionActive,
+    /// `source[range] != expected` for the edit at `index`.
+    GuardMismatch { index: usize },
+    /// `range` is not a UTF-8 boundary pair inside the document, for the edit at `index`.
+    InvalidBoundary { index: usize },
+    /// The ranges do not strictly increase, or one starts before the previous one ended.
+    Unordered,
+    /// No edits were given.
+    Empty,
+}
+
+impl std::fmt::Display for RangedEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CompositionActive => write!(f, "an IME composition is open"),
+            Self::GuardMismatch { index } => {
+                write!(f, "edit {index} does not match the text it expected")
+            }
+            Self::InvalidBoundary { index } => {
+                write!(f, "edit {index} is not on a character boundary")
+            }
+            Self::Unordered => write!(f, "the edits are not sorted and disjoint"),
+            Self::Empty => write!(f, "no edits were given"),
+        }
+    }
+}
+
+impl std::error::Error for RangedEditError {}
+
 /// The only InkVault module allowed to import concrete Floem editor-core/xi-rope types.
 ///
 /// Bootstrap v1 deliberately keeps a tiny snapshot history around the upstream cursor+rope
@@ -107,6 +149,30 @@ impl EditorAdapter {
     #[must_use]
     pub fn source(&self) -> String {
         String::from(&self.rope)
+    }
+
+    /// The document's text over `range`, without materialising the whole buffer.
+    ///
+    /// [`Self::source`] answers every question by copying the note, which is the right shape for a
+    /// caller that wants all of it and the wrong shape for the one that does not. The spelling
+    /// guard asks "does this window still spell what it spelled" — at most 256 bytes — and it asks
+    /// it on every proposal that comes back from the worker, i.e. on the keystroke path. On a 5 MB
+    /// note that difference is 5 MB per boundary character.
+    ///
+    /// `None` when the range is inverted, past the end, or not on a pair of codepoint boundaries;
+    /// the rope answers with a `Cow`, so a range that happens to sit inside one leaf costs no
+    /// allocation at all.
+    #[must_use]
+    pub fn slice(&self, range: Range<usize>) -> Option<String> {
+        if range.start > range.end || range.end > self.rope.len() {
+            return None;
+        }
+        if !self.rope.is_codepoint_boundary(range.start)
+            || !self.rope.is_codepoint_boundary(range.end)
+        {
+            return None;
+        }
+        Some(self.rope.slice_to_cow(range).into_owned())
     }
 
     pub fn set_cursor(&mut self, offset: SourceOffset, modify: bool) -> CoreResult<()> {
@@ -820,6 +886,125 @@ impl EditorAdapter {
         } else {
             self.set_cursor(SourceOffset(map_offset(old_cursor)), false)
                 .map_err(|error| BatchEditError::Editor(error.to_string()))?;
+        }
+        Ok(Some(outcome))
+    }
+
+    /// True while an IME marked-text composition is open.
+    ///
+    /// A composition owns the buffer until it commits, so a caller that is about to edit has to ask
+    /// this *before* it changes anything: [`Self::apply_ranged_edits_as_transaction`] refuses with
+    /// [`RangedEditError::CompositionActive`] rather than silently committing the composition the way
+    /// [`Self::replace`] does.
+    #[must_use]
+    pub fn is_composing(&self) -> bool {
+        self.composition_undo.is_some()
+    }
+
+    /// Apply a set of guarded replacements as one undoable transaction over the **smallest span that
+    /// contains them all** (handbook §8.2, decision D12).
+    ///
+    /// Why this exists next to [`Self::apply_batch_as_transaction`]: that path replaces
+    /// `0..source.len()`, and `rebase_source_ranges_after_edit` drops every range that intersects the
+    /// replaced region — so a spelling correction routed through it would wipe the whole document's
+    /// highlight. Here the replaced region is `first.start..last.end`, so highlight outside it
+    /// survives untouched.
+    ///
+    /// The guard is the **exact text**, not a revision: a revision changes on every keystroke, while
+    /// "the text under this range is still what I computed the correction from" is precisely the
+    /// condition under which the correction is still valid.
+    ///
+    /// Checks run in a fixed order and none of them mutates: composition, empty list, ordering,
+    /// UTF-8 boundaries, then each guard. On any error the document is untouched.
+    pub fn apply_ranged_edits_as_transaction(
+        &mut self,
+        edits: &[GuardedEdit],
+    ) -> Result<Option<EditOutcome>, RangedEditError> {
+        // 1. Composition. Checked first and *not* committed: committing here would make a refused
+        //    correction silently finish the user's IME session.
+        if self.is_composing() {
+            return Err(RangedEditError::CompositionActive);
+        }
+        if edits.is_empty() {
+            return Err(RangedEditError::Empty);
+        }
+
+        let source = self.source();
+        let mut previous_end = 0usize;
+        for (index, edit) in edits.iter().enumerate() {
+            let start = edit.range.start.0;
+            let end = edit.range.end.0;
+            if start > end || start < previous_end {
+                return Err(RangedEditError::Unordered);
+            }
+            if end > source.len()
+                || !source.is_char_boundary(start)
+                || !source.is_char_boundary(end)
+            {
+                return Err(RangedEditError::InvalidBoundary { index });
+            }
+            previous_end = end;
+        }
+        for (index, edit) in edits.iter().enumerate() {
+            if source[edit.range.start.0..edit.range.end.0] != edit.expected {
+                return Err(RangedEditError::GuardMismatch { index });
+            }
+        }
+
+        let first = edits[0].range.start.0;
+        let last = edits[edits.len() - 1].range.end.0;
+        let mut replacement = String::with_capacity(last - first);
+        let mut at = first;
+        for edit in edits {
+            replacement.push_str(&source[at..edit.range.start.0]);
+            replacement.push_str(&edit.replacement);
+            at = edit.range.end.0;
+        }
+        replacement.push_str(&source[at..last]);
+
+        if replacement == source[first..last] {
+            // Every guard matched and nothing would move: not an error, and not an edit.
+            return Ok(None);
+        }
+
+        let new_span_len = replacement.len();
+        let old_cursor = self.cursor.offset();
+        let old_selection = self
+            .selection()
+            .filter(|(start, end)| start != end)
+            .map(|(start, end)| (start.0, end.0));
+        // A position before the span does not move; a position inside it goes to the end of the
+        // replacement; a position after it shifts by the size difference. `replace_impl` would do
+        // this through the rope delta, but it puts the caret at the end of the replacement
+        // unconditionally — and handbook §5.2.1 says a caret *outside* the window must not move.
+        let map_offset = |offset: usize| -> usize {
+            if offset <= first {
+                offset
+            } else if offset < last {
+                first + new_span_len
+            } else {
+                offset - (last - first) + new_span_len
+            }
+        };
+
+        let outcome = self
+            .replace_impl(first..last, &replacement, true)
+            .map_err(|_| RangedEditError::InvalidBoundary {
+                index: edits.len() - 1,
+            })?;
+        if let Some((start, end)) = old_selection {
+            self.select(
+                SourceOffset(map_offset(start)),
+                SourceOffset(map_offset(end)),
+            )
+            .map_err(|_| RangedEditError::InvalidBoundary {
+                index: edits.len() - 1,
+            })?;
+        } else {
+            self.set_cursor(SourceOffset(map_offset(old_cursor)), false)
+                .map_err(|_| RangedEditError::InvalidBoundary {
+                    index: edits.len() - 1,
+                })?;
         }
         Ok(Some(outcome))
     }

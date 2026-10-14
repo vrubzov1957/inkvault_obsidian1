@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "subsystem": "spelling & autocorrect",
+  "iteration": 72,
+  "host_class": "Apple Silicon M2-class / 16 GB",
+  "measured_on": "2026-10-14",
+  "engine": "spellbook 0.4.2",
+  "dictionaries": {
+    "source": "LibreOffice/dictionaries",
+    "commit": "67032ee957631908098a72edf48dc81cac27e369",
+    "fingerprint": "62fa0601061259cd",
+    "languages": ["ru_RU", "en_US"]
+  },
+  "profile": "release",
+  "command": "cargo run -p inkvault-core --release --example bench_spelling",
+  "measured": {
+    "dictionary_load_ms": 51.5,
+    "propose_p50_ms": 1.507,
+    "propose_p95_ms": 3.578,
+    "propose_p99_ms": 3.836,
+    "propose_samples": 2000,
+    "scan_5mb_ms": 99.1,
+    "scan_5mb_tokens": 472208
+  },
+  "targets_ms": {
+    "dictionary_load": 250,
+    "propose_p95_reference_mac": 5,
+    "propose_p95_one_vcpu": 20,
+    "scan_5mb": 100
+  },
+  "notes": [
+    "`propose` is measured with a cold TokenCache per sample, because a warm cache measures the cache; the handbook's budget is for the first look at a word.",
+    "The 5 MB scan is 99.1 ms against a 100 ms budget, i.e. inside it by 1%. The margin is one run wide and the number should be treated as borderline rather than comfortable; the scan's cost is linear in the document and it is the subsystem's largest per-pass cost.",
+    "The scan reported 0 misspellings because the synthetic document is built from real words. That is intentional: the measurement is of the pass's cost, and a document of gibberish would be all unique words and measure the cache's worst case instead.",
+    "Gate G8 (dictionary RSS <= 25 MB) is NOT measured here. Reading a process's resident set on macOS needs `task_info` and therefore `unsafe`, which this workspace denies. Measure it externally with `/usr/bin/time -l cargo run -p inkvault-core --release --example bench_spelling` and record the figure separately; it is deliberately absent from `measured` rather than approximated.",
+    "Gate G9 (binary size delta <= 6 MB) is measured in the release step, not here; see docs/release/macos-release-checklist.md."
+  ]
+}

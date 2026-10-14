@@ -11,6 +11,7 @@ pub mod right_pane;
 pub mod search_panel;
 pub mod shell;
 pub mod sidebar;
+pub mod spelling_popup;
 pub mod status_bar;
 pub mod syntax;
 pub mod tab_bar;

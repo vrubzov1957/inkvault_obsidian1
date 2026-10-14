@@ -260,6 +260,10 @@ pub struct WorkspaceInit {
     pub decorations: VaultDecorations,
     pub metadata: VaultMetadata,
     pub index_writer: IndexWriter,
+    /// The same file `index_writer` and `search_worker` were built over. Carried because the
+    /// spelling worker re-opens its read-only frequency connection after every rebuild, and it must
+    /// re-open the index the writer actually wrote rather than a path recomputed from the lock.
+    pub index_path: PathBuf,
     pub search_worker: SearchWorker,
     pub external_session: Option<ExternalWorkspaceSession>,
     pub initial_relative_path: Option<VaultRelativePath>,
@@ -611,7 +615,7 @@ fn prepare_workspace_from_locked_root(
     let decorations = load_vault_decorations(&root.native);
     let index_path = lock.cache_dir.join("index.sqlite");
     let index_writer = IndexWriter::spawn(index_path.clone(), 4096).map_err(|e| e.to_string())?;
-    let search_worker = SearchWorker::spawn(index_path, 32).map_err(|e| e.to_string())?;
+    let search_worker = SearchWorker::spawn(index_path.clone(), 32).map_err(|e| e.to_string())?;
     Ok(WorkspaceInit {
         root,
         tree,
@@ -620,6 +624,7 @@ fn prepare_workspace_from_locked_root(
         decorations,
         metadata,
         index_writer,
+        index_path,
         search_worker,
         external_session: None,
         initial_relative_path: None,
