@@ -139,3 +139,138 @@ messages. What each one turned out to be, and what was done:
 zsh rule: test 0 (845 passed / 26 suites), clippy 0, fmt 0; audit red by instruction; deny not-run.
 Open items recorded there: the audit (next task) and the tab-loss question (needs the reader's
 pre-update `session.json`).
+
+## Third reader round — the boundary apply was unreachable, and capitalization (ADR-0091)
+
+The reader confirmed the popup was more responsive but reported: it still sat at the left edge;
+space/tab/enter applied nothing at all; and sentence-start capitalization never happened.
+
+Four root causes, none of them in the ADR-0090 decision tables (those were correct and tested):
+
+1. **The rebase deleted the plan's word at the boundary.** `rebase_source_ranges_after_edit`
+   dropped a flagged range when the insertion landed *exactly at its end* — which is precisely
+   where the closing space lands. The apply reads the rebased ranges synchronously on the
+   keystroke, so the word was gone at the only moment it was needed. The popup still appeared
+   during typing only because a fresh pass re-flags ~180 ms later. Fix: `old_start > end` →
+   `old_start >= end` (D1).
+2. **Enter/Tab never reached the pipeline.** The editor-command path (`on_key_down`) rebased and
+   did its own reveal but never called `after_spelling_edit` — only the platform-input path
+   (space, printable keys) did. And Tab inserts the four-space indent unit, not `"\t"`. Fix: the
+   command path calls `after_spelling_edit`; `boundary_inserted` accepts the indent unit; the
+   plan's caret window widens to `+BOUNDARY_SLACK_BYTES` (4) with an all-separator tail guard so
+   it can never reach a different word (D2, D3).
+3. **Capitalization is not a misspelling.** No platform pass offers it. New pure rule
+   `capitalization_plan` in `models/spelling_state.rs`: the word the boundary closed gets its
+   first letter capitalized when it opens a sentence (`. ! ? …` behind closing quotes), a
+   paragraph (blank line), or the document; leading decoration («) is capitalized behind; digits,
+   list markers, headings, code, single hard-wrapped newlines and already-capitalized words are
+   left alone. Returned as a `SystemPlan` and landed through the same `accept_system` machinery
+   (one guarded edit, one undo entry, marks). Boundary order: system plan → capitalization →
+   engine (D4).
+4. **The popup's anchor dropped the row-start term.** `range_row_rects`' Rich arm returned
+   `bounds.left()` for every segment; gpui's `paint_line` and `WrappedLineLayout::
+   position_for_index` both prove a mid-row segment paints at `bounds.left() + (x0 − x_row_start)`.
+   Fixed — which also moves the find outlines on wrapped prose rows onto their matches (D5).
+
+Gates: test --workspace --locked OK (26 suites, 0 failures), clippy -D warnings OK, fmt --check
+OK; source audit left red by the reader's instruction, `cargo deny` not-run.
+
+ADR-0091 recorded; appended to `docs/adr/README.md`.
+
+## Fourth reader round — the late answer lands its own correction (ADR-0092)
+
+The reader confirmed the boundary apply works — "почти как надо" — except at fast typing speed:
+the space lands while the checker is still thinking, the hint arrives after the boundary, and
+nothing is corrected. Reader suggested an async queue/semaphore; asked what Simplenote does.
+
+Simplenote's desktop autocorrect is a static local dictionary applied synchronously — no queue can
+give us that for arbitrary misspellings, because the platform answer is inherently async. The
+property to take is "the correction always lands": the deferred boundary apply.
+
+- `popup_state::closed_word_range` (pure): the flagged range the caret sits just behind — one
+  boundary insertion of slack, separators-only tail, and (for the apply) at least one separator
+  **typed**. The caret exactly at the word's end stays the popup's moment, not the apply's.
+- `spelling.rs`: `active_system_plan` split into `system_plan_from(ranges, suggestions,
+  boundary_closed)` — shared by the on-screen plan, the synchronous boundary apply, and the
+  deferred path. A suggestion keeps the reader's case when the word was capitalized since the
+  pass ran (`with_initial_capital`, shared with ADR-0091's rule).
+- `apply_spellcheck_result(result, cx)`: a result one-or-more revisions behind is no longer
+  refused wholesale — the deferred apply is attempted from the result's own data (read-back guard
+  protects), and the stale ranges are NOT stored; an equal-revision result is stored and then the
+  deferred apply is attempted from the store. Either setting (wave or popup) now accepts results —
+  the wave-off + popup-on configuration never could produce a plan before.
+- Tests: `closed_word_range` (typed separator vs typing state, mid-word, tail with a letter,
+  slack edges), `with_initial_capital` (decoration, existing capital, digits).
+
+Gates: test --workspace --locked OK (26 suites, 0 failures), clippy -D warnings OK, fmt --check
+OK; audit left red by the reader's instruction; `cargo deny` not-run.
+
+ADR-0092 recorded; appended to `docs/adr/README.md`.
+
+## Fifth reader round — the reader's no is one mechanism (ADR-0093)
+
+Two complaints, one root. (1) `cmd+z` after a replacement undid it, then the deferred apply
+immediately re-applied: the undo runs through `edit_history`, outside the edit pipeline
+(`editor.undo()` answers a bool over rope snapshots, not an `EditOutcome`), so `on_edit` never
+heard of it and the applied record survived its own undo. (2) Escape only worked over what was on
+screen; a short or custom word the pass had not yet flagged could not be claimed by the reader.
+Simplenote (`SPTextView` = plain `NSTextView`) confirmed AppKit's semantics: a reverted
+substitution is a rejected one; Escape rejects.
+
+- `veto_taken_back_correction(document_id)` in `spelling.rs`: after every successful undo,
+  `edit_history` asks the applied record's own guard — does `slice(applied.range)` still spell
+  `applied.corrected`? If not, the record goes and its `suppressed_words` join the session
+  suppression set. Redo restores the text, so the record stands.
+- `popup_state::on_edit`: an edit that reaches into the applied range now **suppresses** its words
+  as it drops the record (the reader rewriting the corrected word by hand is the same veto).
+  A removal also clears the dismissed-word record.
+- `popup_state::word_run_at(source, caret)`: the run the caret is **at** — behind it mid-typing,
+  extended past the caret mid-word, the word a separator just closed (without the separator: a
+  suppression key that carried it would never match). `Escape` with nothing on screen falls to
+  `dismiss_word_under_caret`: current form suppressed at once, `DismissedWord { document_id,
+  word_start }` recorded.
+- The record guards the word while it grows: `system_plan_from` drops a plan starting at a
+  dismissed start; when the word's boundary lands, `dismiss_boundary` compares the boundary's own
+  run start to the record and, matching, suppresses the **completed** form. The record ends on its
+  boundary (either document's), the caret moving before its start, a removal, or `reset`.
+- Tests: ten new `popup_state` unit tests — `word_run_at`'s three shapes + the nothing cases, the
+  record's match-by-document-and-start, the boundary suppression / other-word spend / cross-
+  document spend, the pipeline veto's suppression, removal-clears vs insertion-keeps, caret
+  abandonment, reset. Fixture gotchas re-proven: «делаь» is ten bytes and byte 15 of
+  «делаь  по» sits inside «о».
+
+Gates: test --workspace --locked OK (26 suites, 0 failures; 497 in app), clippy -D warnings OK,
+fmt --check OK; audit left red by the reader's instruction; `cargo deny` not-run.
+
+ADR-0093 recorded; appended to `docs/adr/README.md`.
+
+## Sixth reader round — Escape never reached the dismissal (ADR-0093, second revision)
+
+The reader reported the Escape handler dead: over a shown hint nothing happened, and the
+nothing-shown word dismissal never fired either. Root cause, found by reading the dispatch: the
+`escape` -> `SpellingDismiss` binding is scoped to the `SpellingPopup` key context, and that
+context was carried only when `SpellingState::is_shown()` — the **engine** proposal in `shown` —
+was set. The popup the reader meets almost always is the **system plan** (ADR-0090/0092), derived
+at render time from the pass's ranges; it never sets `shown`, so the context did not exist exactly
+when a hint was on screen. And the nothing-shown state (D2) could never dispatch through the
+keymap in any state, by construction.
+
+The fix moves the gesture to where its sibling already lives: `option+enter` is consumed in
+`on_key_down` and that path works.
+
+- `on_key_down` gains an `Escape` branch **after** every other Escape consumer (rename prompt,
+  find bar, context menu, pickers, switchers — the topmost-surface rule by ordering alone), next
+  to the `option+enter` branch: `dismiss_spelling_proposal` and consume only on true.
+- `spelling_keys_armed()` — plan on screen, or applied correction under the caret, or subsystem
+  live (popup on, editable, not composing) with a word under the caret — is what the editor
+  carries `SpellingPopup` under now; the `option+enter` binding stops being dead over the system
+  plan too.
+- `dismiss_word_under_caret` gates gain read-only mode (`editor_is_read_only` replaces the
+  duplicated pair).
+- `SpellingState::is_shown` was dead after the retarget and is removed; three test files moved to
+  direct `shown` access.
+
+Gates: test --workspace --locked OK (866 passed / 0 failed), clippy -D warnings OK, fmt --check
+OK; audit left red by the reader's instruction; `cargo deny` not-run.
+
+ADR-0093 second revision (D5 key-down branch, D6 armed context) appended in place.

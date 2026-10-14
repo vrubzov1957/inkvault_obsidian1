@@ -100,15 +100,44 @@ impl WorkspaceWindow {
         }
     }
 
-    pub(super) fn apply_spellcheck_result(&mut self, result: SpellcheckResult) -> bool {
-        if !self.app.settings.spellcheck || self.vault.active_document != Some(result.document_id) {
+    pub(super) fn apply_spellcheck_result(
+        &mut self,
+        result: SpellcheckResult,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // The pass serves two surfaces — the red wave and the autocorrect plan (ADR-0090) — and
+        // either setting is reason enough to run it, so either setting accepts its answer. Each
+        // surface gates its own presentation: the wave by `settings.spellcheck` in the paint, the
+        // plan by [`Self::system_plan_from`]. (Refusing results here because the wave is off made
+        // wave-off + popup-on a configuration where no plan could ever exist.)
+        if !self.app.settings.spellcheck && !self.app.settings.spelling_autocorrect_popup
+            || self.vault.active_document != Some(result.document_id)
+        {
             return false;
         }
         let Some(document) = self.vault.documents.get(&result.document_id) else {
             return false;
         };
-        if document.editor.revision() != result.revision {
-            return false;
+        let current = document.editor.revision();
+        if current != result.revision {
+            // The pass answered for a revision the buffer has already left — the fast reader's
+            // normal event: the boundary keystroke lands while the checker is still thinking, and
+            // the hint arrives after the space (ADR-0092). The ranges are **not** stored — the
+            // next pass owns the document — but the word the caret has just closed is corrected
+            // from the result itself: the derivation reads the *current* caret, demands only
+            // separators between the flagged word and it, and the accept's read-back guard
+            // refuses anything that moved. A result newer than the buffer cannot happen.
+            if current.0 < result.revision.0 {
+                return false;
+            }
+            let suggestions = result
+                .suggestions
+                .iter()
+                .cloned()
+                .collect::<HashMap<String, Arc<[String]>>>();
+            return self
+                .system_plan_from(&result.ranges, &suggestions, true)
+                .is_some_and(|plan| self.land_system_plan(plan, cx));
         }
         if let Some(error) = result.error {
             if self.spellcheck_last_error.as_deref() != Some(error.as_str()) {
@@ -140,6 +169,14 @@ impl WorkspaceWindow {
             .iter()
             .map(|(word, suggestions)| (word.clone(), suggestions.clone()))
             .collect();
+        // ADR-0092: this answer may be for the boundary it missed — the reader typed the space
+        // while this pass was in flight. If the caret still sits just behind a flagged word,
+        // behind a typed separator, the plan lands now instead of never.
+        if let Some(plan) =
+            self.system_plan_from(&self.spellcheck_ranges, &self.spellcheck_suggestions, true)
+        {
+            self.land_system_plan(plan, cx);
+        }
         true
     }
 

@@ -1219,13 +1219,32 @@ impl EditorTextLayout {
             .map(|(row, start, end)| {
                 let x0 = line.x_for_index(start);
                 let x1 = line.x_for_index(end);
+                // Where the row's own painting begins in the unwrapped line. A boundary byte
+                // opens the row *below* it (the same convention `match_row_segments` uses), so
+                // the row's first byte is `boundaries[row - 1]`.
+                let row_start = if row == 0 {
+                    0
+                } else {
+                    boundaries.get(row - 1).copied().unwrap_or(0)
+                };
+                let row_x = line.x_for_index(row_start);
                 let top = self
                     .caret_position_for_index(start)
                     .map_or(bounds.top() + line_height * row as f32, |position| {
                         position.y
                     });
+                // A wrapped row paints from the layout's left edge (`WrappedLine::paint` resets
+                // the glyph origin there at each boundary), and *within* the row each glyph sits
+                // at its unwrapped x minus the row start's unwrapped x — that is exactly how
+                // `paint_line` advances glyphs (`position.x - prev_glyph_position.x`) and how
+                // gpui's own `WrappedLineLayout::position_for_index` answers. So a **segment**
+                // of the row — a find match, the word under a correction popup — paints at
+                // `bounds.left() + (x0 - row_x)`, and only a segment that *starts* the row (the
+                // read-aloud band's whole-row spans) sits at `bounds.left()` itself. Dropping
+                // the row-start term pinned every mid-row rectangle to the row's left edge,
+                // which is where the correction popup hung, and the find outlines with it.
                 Bounds::new(
-                    Point::new(bounds.left(), top),
+                    Point::new(bounds.left() + (x0 - row_x), top),
                     size((x1 - x0).max(px(0.0)), line_height),
                 )
             })
@@ -2869,7 +2888,7 @@ impl WorkspaceWindow {
             changed |= self.apply_search_highlight_result(result);
         }
         while let Ok(result) = self.spellcheck_worker.results.try_recv() {
-            changed |= self.apply_spellcheck_result(result);
+            changed |= self.apply_spellcheck_result(result, cx);
         }
         changed |= self.apply_spelling_events();
         changed |= self.spelling_follow_caret();
@@ -5415,6 +5434,21 @@ impl WorkspaceWindow {
             return;
         }
 
+        // The correction subsystem's `Escape` (ADR-0090, ADR-0093): "not this word" in every state
+        // it can be in. Over a plan it suppresses the plan's words and hides the popup; over an
+        // applied correction it takes the correction back out; over nothing at all it dismisses the
+        // word under the caret, so a word the pass has not flagged yet can be claimed before any
+        // recommendation exists. The branch sits *after* every other Escape consumer above — the
+        // rename prompt, the find bar, the context menu — because those are topmost surfaces and
+        // the key belongs to them first; what reaches here is the editor's own key. Like `⌥↩`
+        // below, the gesture rides the key-down path: a keymap context scoped to a visible popup
+        // cannot see the nothing-shown state, where the system plan never sets `shown` at all.
+        if key == "escape" && self.dismiss_spelling_proposal(cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // `Option+Enter` never inserts a line break (iteration 73, item 2). It used to fall through
         // to the editor's own newline whenever there was no misspelled word under the caret, so the
         // reader got a stray blank line from a chord that is advertised as a correction gesture.
@@ -5569,6 +5603,12 @@ impl WorkspaceWindow {
         let edited = edit_outcome.is_some();
         if let Some(outcome) = edit_outcome.as_ref() {
             self.rebase_spellcheck_cache_after_edit(document_id, outcome);
+            // The command path bypasses `platform_edit_applied` — its own reveal semantics above
+            // replace that pipeline's — so the spelling pipeline runs here instead: close a popup
+            // the edit invalidated, and land a plan when the keystroke is a word boundary.
+            // Without this, Enter and Tab never applied a correction at all (ADR-0091): only the
+            // platform-input path (space, printable keys) reached `after_spelling_edit`.
+            self.after_spelling_edit(outcome, cx);
         }
 
         self.vertical_caret_column = if matches!(key, "up" | "down") {
@@ -13422,6 +13462,12 @@ impl WorkspaceWindow {
                 self.reveal_editor_source_offset(offset);
             }
             self.sync_reveal_to_active_cursor();
+            // Undo runs outside the ordinary edit pipeline, so the spelling veto is checked here:
+            // an undo that took a correction back out is the reader saying *not that word*, and
+            // without this the next pass would re-apply it, forever (ADR-0093).
+            if undo {
+                self.veto_taken_back_correction(id);
+            }
         }
     }
     /// Close the tabs "Close Others" would close, keeping `anchor`.
@@ -19437,10 +19483,13 @@ impl WorkspaceWindow {
             // The workspace's focus handle, on the surface that is actually typed into. See the
             // workspace root for why it cannot stay on a full-window element.
             .track_focus(&self.focus_handle)
-            // The correction popup's key context exists only while it is on screen, which is what
-            // keeps `Alt+Enter` and `Escape` meaning what they have always meant everywhere else
-            // (handbook §11.3).
-            .when(self.spelling.is_shown(), |root| {
+            // The correction popup's key context exists while `Escape` has something to say to the
+            // subsystem — a plan on screen, an applied correction under the caret, or a word the
+            // reader can still claim (ADR-0093) — which is what keeps `Alt+Enter` and `Escape`
+            // meaning what they have always meant everywhere else (handbook §11.3). The gesture
+            // itself rides the key-down path below; the context is what keeps the *bindings* from
+            // matching in states the subsystem says nothing about.
+            .when(self.spelling_keys_armed(), |root| {
                 root.key_context("SpellingPopup")
             });
         if conflict {

@@ -874,6 +874,62 @@ fn spellcheck_rebase_drops_ranges_crossed_by_deletion() {
     assert_eq!(rebased.as_ref(), &[]);
 }
 
+/// ADR-0091: the space that closes a flagged word lands exactly at the range's end, and the
+/// boundary apply reads the rebased ranges synchronously — before any later pass can re-flag
+/// the word. An insertion at the end must therefore keep the range: the word's own bytes did
+/// not move. (`>` here is what made the boundary autocorrection silently dead.)
+#[test]
+fn spellcheck_rebase_keeps_a_range_when_the_boundary_lands_at_its_end() {
+    // «делаь» is ten bytes, «потом» ten more at 11..21.
+    let mut editor = EditorAdapter::new("делаь потом");
+    let ranges: Arc<[Range<SourceOffset>]> = Arc::from([
+        SourceOffset(0)..SourceOffset(10),
+        SourceOffset(11)..SourceOffset(21),
+    ]);
+
+    editor
+        .set_cursor(SourceOffset(10), false)
+        .expect("cursor behind «делаь»");
+    let spaced = editor.insert(" ").expect("the boundary keystroke");
+    assert_eq!(editor.source(), "делаь  потом");
+    let rebased = rebase_source_ranges_after_edit(&ranges, &spaced);
+    assert_eq!(
+        rebased.as_ref(),
+        &[
+            SourceOffset(0)..SourceOffset(10),
+            SourceOffset(12)..SourceOffset(22),
+        ],
+        "the closed word survives the separator behind it; the word ahead shifts"
+    );
+
+    // The same for the newline boundary: the word it closes keeps its range.
+    editor
+        .set_cursor(SourceOffset(22), false)
+        .expect("cursor at «потом»'s end");
+    let entered = editor.insert("\n").expect("newline boundary");
+    let rebased = rebase_source_ranges_after_edit(&rebased, &entered);
+    assert_eq!(
+        rebased.as_ref(),
+        &[
+            SourceOffset(0)..SourceOffset(10),
+            SourceOffset(12)..SourceOffset(22),
+        ]
+    );
+
+    // An insertion strictly *inside* a flagged word still drops it — only the range that
+    // changed goes, and the ranges behind it shift.
+    editor
+        .set_cursor(SourceOffset(2), false)
+        .expect("cursor inside «делаь»");
+    let inside = editor.insert("x").expect("insert inside the word");
+    let rebased = rebase_source_ranges_after_edit(&rebased, &inside);
+    assert_eq!(
+        rebased.as_ref(),
+        &[SourceOffset(13)..SourceOffset(23)],
+        "«делаь» is gone, «потом» moved one byte right"
+    );
+}
+
 #[test]
 fn external_save_suggestion_is_cross_platform_safe() {
     assert_eq!(sanitize_save_suggestion("draft: one/two"), "draft_ one_two");

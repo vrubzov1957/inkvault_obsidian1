@@ -7,7 +7,7 @@
 //! The invariant the table protects is stated once and checked in tests: **`shown` and `pending`
 //! are never both set**, and there is at most one pending request.
 
-use crate::models::{PendingRequest, ShownProposal, SpellingState};
+use crate::models::{DismissedWord, PendingRequest, ShownProposal, SpellingState};
 use inkvault_core::{
     DocumentId, SourceOffset,
     document::EditorAdapter,
@@ -21,6 +21,47 @@ use std::ops::Range;
 /// a little slack for a combining mark or a trailing punctuation run. Anything stricter would close
 /// the popup while the reader is still finishing the word's punctuation.
 pub const CARET_SLACK_BYTES: usize = 4;
+
+/// How far past a flagged word's end the caret may sit and still be closing **that** word
+/// (ADR-0091).
+///
+/// The widest boundary insertion is Tab's indent unit — four spaces, what
+/// `indent_selection_or_insert` inserts — against the space's and the newline's single byte. The
+/// plan derivation pairs this with a check that the bytes between the word and the caret are all
+/// separators, so the slack can never reach a different word typed after this one.
+pub const BOUNDARY_SLACK_BYTES: usize = 4;
+
+/// The flagged word the caret sits just past — the word a boundary closed (ADR-0092).
+///
+/// `ranges` are the pass's misspelled ranges in the **current** document's byte space, `source`
+/// the document's text as it stands now, `caret` where the reader is. The word is the range the
+/// caret has just left: the caret at or past the word's end, at most one boundary insertion of
+/// slack behind it, and **only whitespace** between the word and the caret — a tail with a letter
+/// in it is a different word, not this word's boundary.
+///
+/// `separator_required` is the deferred apply's stricter form. The caret exactly at the word's end
+/// is the *typing* state — the reader may still be writing the word, and that is the popup's
+/// moment, not the apply's — so a correction may land on its own only when at least one separator
+/// was actually typed.
+#[must_use]
+pub fn closed_word_range(
+    ranges: &[Range<SourceOffset>],
+    caret: SourceOffset,
+    source: &str,
+    separator_required: bool,
+) -> Option<Range<SourceOffset>> {
+    ranges
+        .iter()
+        .find(|range| {
+            caret.0 > range.start.0
+                && caret.0 <= range.end.0.saturating_add(BOUNDARY_SLACK_BYTES)
+                && source.get(range.end.0..caret.0).is_some_and(|tail| {
+                    tail.chars().all(char::is_whitespace)
+                        && (!separator_required || !tail.is_empty())
+                })
+        })
+        .cloned()
+}
 
 /// What the engine said, and what the popup did with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,7 +246,13 @@ pub fn apply_proposal(
 ///
 /// The applied correction is judged the same way and against its **own** range — the one the text
 /// occupies now, not the window it came from. An edit that reaches into it means the reader has
-/// already overwritten what was corrected, so the undo affordance goes with it.
+/// already overwritten what was corrected — and that is a **veto** (ADR-0093): `cmd+z` above all,
+/// but equally the reader rewriting the corrected word by hand. Its words join the suppression
+/// set, so no pass can re-apply what the reader took back out. (AppKit behaves the same: a
+/// reverted substitution is a rejected one.) The caret merely *leaving* the correction is not a
+/// veto — the reader moved on, and the correction stands.
+///
+/// A removal also clears the dismissed-word record (ADR-0093): a rewrite is a new word.
 pub fn on_edit(state: &mut SpellingState, old_range: &Range<SourceOffset>) -> bool {
     let mut changed = false;
     if let Some(shown) = state.shown.as_ref()
@@ -217,7 +264,13 @@ pub fn on_edit(state: &mut SpellingState, old_range: &Range<SourceOffset>) -> bo
     if let Some(applied) = state.applied.as_ref()
         && overlaps(old_range, &applied.range)
     {
+        for word in &applied.suppressed_words {
+            state.suppressed.insert((applied.document_id, word.clone()));
+        }
         state.applied = None;
+        changed = true;
+    }
+    if old_range.start != old_range.end && state.dismissed.take().is_some() {
         changed = true;
     }
     changed
@@ -249,7 +302,113 @@ pub fn on_caret(state: &mut SpellingState, caret: SourceOffset) -> bool {
             changed = true;
         }
     }
+    // The reader's caret moving *before* the dismissed word abandons it — the record is about the
+    // word being typed at the moment of the Escape, and the reader is no longer typing it.
+    // (Insertions at the word's tail keep the start stable, which is why only `before` clears.)
+    if let Some(dismissed) = state.dismissed.as_ref()
+        && caret.0 < dismissed.word_start.0
+    {
+        state.dismissed = None;
+        changed = true;
+    }
     changed
+}
+
+/// Remember the word the reader dismissed while typing it (ADR-0093).
+pub fn dismiss_word_at(state: &mut SpellingState, document_id: DocumentId, word_start: usize) {
+    state.dismissed = Some(DismissedWord {
+        document_id,
+        word_start: SourceOffset(word_start),
+    });
+}
+
+/// Whether a plan for the word starting at `word_start` was waved away mid-typing (ADR-0093).
+#[must_use]
+pub fn is_word_dismissed(
+    state: &SpellingState,
+    document_id: DocumentId,
+    word_start: usize,
+) -> bool {
+    state.dismissed.as_ref().is_some_and(|dismissed| {
+        dismissed.document_id == document_id && dismissed.word_start.0 == word_start
+    })
+}
+
+/// The word the reader dismissed has just closed on a boundary (ADR-0093).
+///
+/// When the boundary closes the very word the record remembers — its run starts where the record
+/// says — the **final** form takes the string suppression, so the completed word never gets a
+/// recommendation either. The record goes either way: it is about one word being typed, and a
+/// boundary means that word is over, dismissed at its own start or abandoned for another.
+pub fn dismiss_boundary(
+    state: &mut SpellingState,
+    document_id: DocumentId,
+    boundary: SourceOffset,
+    source: &str,
+) -> bool {
+    let Some(dismissed) = state.dismissed.take() else {
+        return false;
+    };
+    if dismissed.document_id != document_id {
+        return false;
+    }
+    let boundary = boundary.0.min(source.len());
+    let Some(word_start) = source[..boundary]
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| !character.is_whitespace())
+        .map(|(index, _)| index)
+        .last()
+    else {
+        return false;
+    };
+    if word_start != dismissed.word_start.0 {
+        return false;
+    }
+    state
+        .suppressed
+        .insert((document_id, source[word_start..boundary].to_lowercase()));
+    true
+}
+
+/// The run of word characters the caret is **at** — the word an `Escape` dismisses (ADR-0093).
+///
+/// Three shapes, one answer: the caret at a word's end mid-typing (the run behind it), the caret
+/// inside a word (the run extends *past* the caret too — mid-word is exactly the case the reader
+/// described), and the caret just after a separator (the word the separator closed). A caret on
+/// nothing — an empty document or pure whitespace behind it — has no word to dismiss.
+#[must_use]
+pub fn word_run_at(source: &str, caret: usize) -> Option<Range<SourceOffset>> {
+    let caret = caret.min(source.len());
+    let before = &source[..caret];
+    if before.ends_with(char::is_whitespace) || before.is_empty() {
+        // The caret sits just behind a separator (or at the very start): the word the separator
+        // closed, if there is one. The range ends where the word does — the separator itself is
+        // not part of the word, and a suppression key that carried it would never match.
+        let word_end = before.trim_end().len();
+        let word_start = before[..word_end]
+            .char_indices()
+            .rev()
+            .take_while(|(_, character)| !character.is_whitespace())
+            .map(|(index, _)| index)
+            .last()?;
+        return Some(SourceOffset(word_start)..SourceOffset(word_end));
+    }
+    // The caret is at the end of, or inside, a word: the run behind it, extended past the caret
+    // when the word continues there.
+    let word_start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| !character.is_whitespace())
+        .map(|(index, _)| index)
+        .last()?;
+    let grown = caret
+        + source[caret..]
+            .chars()
+            .take_while(|character| !character.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+    Some(SourceOffset(word_start)..SourceOffset(grown))
 }
 
 /// What waving the plan away means (handbook §5.2.3, ADR-0090).
@@ -298,7 +457,10 @@ pub fn dismiss(state: &mut SpellingState) -> Option<Dismissal> {
 /// longer be shown, because [`apply_proposal`] requires an outstanding request id and this drops
 /// the only record of it. That is the cheapest correct cancellation available.
 pub fn reset(state: &mut SpellingState) -> bool {
-    state.shown.take().is_some() || state.pending.take().is_some() || state.applied.take().is_some()
+    state.shown.take().is_some()
+        || state.pending.take().is_some()
+        || state.applied.take().is_some()
+        || state.dismissed.take().is_some()
 }
 
 /// The worker stopped. Nothing may be requested again this session (handbook §8.5, last row).
@@ -506,9 +668,9 @@ mod tests {
             proposal: proposal(SourceOffset(10)..SourceOffset(16), "тчерез", "через"),
         });
         assert!(!on_edit(&mut state, &(SourceOffset(0)..SourceOffset(4))));
-        assert!(state.is_shown());
+        assert!(state.shown.is_some());
         assert!(on_edit(&mut state, &(SourceOffset(12)..SourceOffset(14))));
-        assert!(!state.is_shown());
+        assert!(state.shown.is_none());
     }
 
     #[test]
@@ -521,7 +683,7 @@ mod tests {
         assert!(!on_caret(&mut state, SourceOffset(16)));
         assert!(!on_caret(&mut state, SourceOffset(20)), "end + slack");
         assert!(on_caret(&mut state, SourceOffset(21)));
-        assert!(!state.is_shown());
+        assert!(state.shown.is_none());
     }
 
     #[test]
@@ -725,7 +887,7 @@ mod tests {
         });
         worker_stopped(&mut state, "channel closed".into());
         assert!(!state.accepts_requests(true));
-        assert!(!state.is_shown());
+        assert!(state.shown.is_none());
     }
 
     #[test]
@@ -806,10 +968,244 @@ mod tests {
         assert_eq!(narrowed, vec![SourceOffset(40)..SourceOffset(60)]);
     }
 
+    /// ADR-0092: the word a boundary closed is the flagged range the caret sits just behind, with
+    /// only separators between them. «делаь» is ten bytes.
+    #[test]
+    fn the_word_behind_the_typed_separator_is_the_closed_word() {
+        let ranges = [SourceOffset(0)..SourceOffset(10)];
+        let source = "делаь ";
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(11), source, true),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "the space is the boundary; the word behind it applies"
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(11), source, false),
+            Some(SourceOffset(0)..SourceOffset(10))
+        );
+    }
+
+    /// The caret exactly at the word's end is the typing state: the popup's moment, not the
+    /// apply's — the deferred apply demands a typed separator.
+    #[test]
+    fn the_caret_at_the_words_end_is_the_typing_state_not_the_boundary() {
+        let ranges = [SourceOffset(0)..SourceOffset(10)];
+        let source = "делаь";
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(10), source, false),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "the popup derives from the word under the caret"
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(10), source, true),
+            None,
+            "no separator typed yet, so nothing may land on its own"
+        );
+    }
+
+    /// A caret inside the word, a tail with a letter in it, and a caret beyond the boundary slack
+    /// are all not the closed word.
+    #[test]
+    fn a_caret_inside_a_word_or_ahead_of_it_is_not_the_closed_word() {
+        let ranges = [SourceOffset(0)..SourceOffset(10)];
+        // Inside «делаь»: the tail slice would run backwards, so nothing matches.
+        assert_eq!(
+            closed_word_range(
+                &[SourceOffset(0)..SourceOffset(10)],
+                SourceOffset(6),
+                "делаь",
+                true
+            ),
+            None
+        );
+        // The reader has typed the next word's first letter — too late for this word.
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(13), "делаь по", true),
+            None,
+            "« по» is a new word, not this word's separator"
+        );
+        // Tab's indent unit is within the slack; past it the word is no longer "just closed".
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(13), "делаь   ", true),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "three separators are within the four-byte boundary slack"
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(15), "делаь     ", true),
+            None,
+            "five separators put the caret past the boundary slack"
+        );
+    }
+
     #[test]
     fn an_exclusion_that_merely_touches_the_context_is_not_sent() {
         // Half-open ranges: a block ending exactly where the context starts does not overlap it.
         let exclusions = [SourceOffset(0)..SourceOffset(40)];
         assert!(exclusions_in(&exclusions, SourceOffset(40)..SourceOffset(50)).is_empty());
+    }
+
+    // ---------------------------------------------------------------- ADR-0093: the reader's veto.
+
+    /// Three shapes, one word: the caret at a word's end mid-typing, the caret inside the word (the
+    /// run extends past it), and the caret just after a separator (the word that separator closed —
+    /// **without** the separator: a suppression key that carried it would never match).
+    /// «делаь» is ten bytes.
+    #[test]
+    fn the_word_run_at_the_caret_takes_all_three_shapes() {
+        assert_eq!(
+            word_run_at("делаь", 10),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "caret at the word's end mid-typing"
+        );
+        // Byte 4 is after «тч» — mid-word, and the run continues past the caret.
+        assert_eq!(
+            word_run_at("делаь", 4),
+            Some(SourceOffset(0)..SourceOffset(10))
+        );
+        assert_eq!(
+            word_run_at("делаь ", 11),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "the separator behind the caret is not part of the word"
+        );
+    }
+
+    /// A caret on nothing — an empty document, or pure whitespace behind it — has no word to
+    /// dismiss.
+    #[test]
+    fn a_caret_on_nothing_has_no_word_run() {
+        assert_eq!(word_run_at("", 0), None);
+        assert_eq!(word_run_at("   ", 3), None);
+        // Byte 11 is between the two separators — and the closed word is still behind the caret.
+        // (Byte 15 would sit inside «о», which is not a byte boundary.)
+        assert_eq!(
+            word_run_at("делаь  по", 11),
+            Some(SourceOffset(0)..SourceOffset(10))
+        );
+    }
+
+    /// The record guards the word **by its start**: the same word grown longer is still the
+    /// dismissed word; a different start, or another document, is not.
+    #[test]
+    fn the_dismissed_record_matches_by_document_and_start() {
+        let mut state = SpellingState::new();
+        assert!(!is_word_dismissed(&state, DocumentId(1), 0));
+        dismiss_word_at(&mut state, DocumentId(1), 0);
+        assert!(is_word_dismissed(&state, DocumentId(1), 0));
+        assert!(
+            !is_word_dismissed(&state, DocumentId(1), 6),
+            "a different start is a different word"
+        );
+        assert!(
+            !is_word_dismissed(&state, DocumentId(2), 0),
+            "and another document never inherited the dismissal"
+        );
+    }
+
+    /// The dismissed word closes on its boundary: the **completed** form takes the string
+    /// suppression, so the word the reader finished never gets a recommendation either.
+    #[test]
+    fn the_dismissed_word_at_its_own_boundary_suppresses_its_completed_form() {
+        let mut state = SpellingState::new();
+        dismiss_word_at(&mut state, DocumentId(1), 0);
+        assert!(dismiss_boundary(
+            &mut state,
+            DocumentId(1),
+            SourceOffset(10),
+            "делаь "
+        ));
+        assert!(state.is_suppressed(DocumentId(1), "делаь"));
+        assert!(
+            state.dismissed.is_none(),
+            "the record is about one word being typed, and the boundary ends it"
+        );
+    }
+
+    /// The boundary closed a *different* word — the reader moved on instead of finishing — so no
+    /// suppression lands, and the record is spent all the same.
+    #[test]
+    fn a_boundary_over_another_word_spends_the_record_without_suppressing() {
+        let mut state = SpellingState::new();
+        dismiss_word_at(&mut state, DocumentId(1), 0);
+        // «потом» starts at byte 6; the boundary at 11 closed it, not «делаь».
+        assert!(!dismiss_boundary(
+            &mut state,
+            DocumentId(1),
+            SourceOffset(11),
+            "делаь потом"
+        ));
+        assert!(!state.is_suppressed(DocumentId(1), "делаь"));
+        assert!(!state.is_suppressed(DocumentId(1), "потом"));
+        assert!(state.dismissed.is_none());
+    }
+
+    /// A boundary in *another* document is still the end of the typing session: the record is
+    /// spent (the take precedes the document check), no suppression lands anywhere.
+    #[test]
+    fn a_boundary_in_another_document_spends_the_record_without_suppressing() {
+        let mut state = SpellingState::new();
+        dismiss_word_at(&mut state, DocumentId(1), 0);
+        assert!(!dismiss_boundary(
+            &mut state,
+            DocumentId(2),
+            SourceOffset(10),
+            "делаь "
+        ));
+        assert!(state.dismissed.is_none(), "the typing session is over");
+        assert!(!state.is_suppressed(DocumentId(1), "делаь"));
+        assert!(!state.is_suppressed(DocumentId(2), "делаь"));
+    }
+
+    /// The veto over the ordinary pipeline (ADR-0093): an edit that reaches into the applied
+    /// correction suppresses its words as it drops the record — `cmd+z` routed through
+    /// `on_edit`, or the reader rewriting the corrected word by hand.
+    #[test]
+    fn an_edit_into_the_applied_correction_suppresses_its_words() {
+        let mut state = SpellingState::new();
+        state.applied = Some(applied(SourceOffset(10)..SourceOffset(16), &["Тчерез"]));
+        assert!(on_edit(&mut state, &(SourceOffset(12)..SourceOffset(14))));
+        assert!(state.applied.is_none());
+        assert!(state.is_suppressed(DocumentId(1), "тчерез"));
+        assert!(
+            !on_edit(&mut state, &(SourceOffset(100)..SourceOffset(104))),
+            "an edit elsewhere is no veto: the correction stands"
+        );
+    }
+
+    /// A removal rewrites the text — the dismissed word is gone, and a rewrite is a new word.
+    /// A pure insertion at the tail keeps the record: the word is only growing.
+    #[test]
+    fn a_removal_clears_the_dismissed_record_and_an_insertion_keeps_it() {
+        let mut state = SpellingState::new();
+        dismiss_word_at(&mut state, DocumentId(1), 0);
+        assert!(
+            !on_edit(&mut state, &(SourceOffset(2)..SourceOffset(2))),
+            "an insertion is not a rewrite"
+        );
+        assert!(state.dismissed.is_some());
+        assert!(on_edit(&mut state, &(SourceOffset(0)..SourceOffset(2))));
+        assert!(state.dismissed.is_none());
+    }
+
+    /// The record guards the word *being typed*; the caret moving back before its start abandons
+    /// it. A caret at or after the start keeps it — the word still grows from there.
+    #[test]
+    fn the_caret_moving_before_the_dismissed_word_abandons_it() {
+        let mut state = SpellingState::new();
+        dismiss_word_at(&mut state, DocumentId(1), 6);
+        assert!(!on_caret(&mut state, SourceOffset(6)));
+        assert!(state.dismissed.is_some());
+        assert!(!on_caret(&mut state, SourceOffset(10)));
+        assert!(state.dismissed.is_some());
+        assert!(on_caret(&mut state, SourceOffset(4)));
+        assert!(state.dismissed.is_none());
+    }
+
+    #[test]
+    fn a_reset_drops_the_dismissed_record_too() {
+        let mut state = SpellingState::new();
+        dismiss_word_at(&mut state, DocumentId(1), 0);
+        assert!(reset(&mut state));
+        assert!(state.dismissed.is_none());
+        assert!(!reset(&mut state));
     }
 }

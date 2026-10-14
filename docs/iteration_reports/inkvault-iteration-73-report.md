@@ -1,20 +1,24 @@
 # InkVault — Iteration 73 report
 
-**Status:** DONE for the nine brief items and both reader-feedback rounds. **The source audit is left
+**Status:** DONE for the nine brief items and five reader-feedback rounds. **The source audit is left
 red on the reader's explicit instruction** ("забей пока на аудит") — see §6 for exactly what is red
-and why. `cargo test --workspace --locked` **845 passed / 0 failed** across 26 suites (exit 0),
+and why. `cargo test --workspace --locked` **866 passed / 0 failed** across 26 suites (exit 0),
 `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` exit 0,
 `cargo fmt --all --check` exit 0, `cargo deny` not installed → `not-run`.
 
 **Task:** nine reader items — autocorrect (Simplenote-grade), `option+enter`, two-line list flicker,
 inactive tab colour, git hover details, the delayed wrap correction, accent bullet markers, tab
-drag-reorder, and the Git sidebar rework — followed by two rounds of reader testing that reported
-eleven concrete failures, all of which are addressed here.
+drag-reorder, and the Git sidebar rework — followed by five rounds of reader testing, addressed in
+§2–§4 and §8.
 
 **Baseline:** iteration 72 (the spelling engine, ADR-0089).
 
 **Design record:** ADR-0090 — autocorrect is the system checker's plan; a plan lands on the boundary
-as its own undo entry; the mark is the word and only the word.
+as its own undo entry; the mark is the word and only the word. ADR-0091 — the boundary apply can see
+its word, Tab and Enter reach the pipeline, capitalization is a local rule. ADR-0092 — a pass that
+answers after the boundary lands its own correction. ADR-0093 — the reader's no is one mechanism:
+an undo that takes a correction back out vetoes its words, and Escape dismisses the word under the
+caret.
 
 ---
 
@@ -134,3 +138,36 @@ Docs: **ADR-0090** (new) + `docs/adr/README.md`; worklog `docs/working/inkvault-
    removed saved data.
 3. **Engine calibration for the fallback plan** (D6, the ambiguity refusal) is unchanged and remains
    the evaluation harness's business, not a reader-facing knob.
+
+## 8. Reader rounds 3–5: the boundary apply finished, and the reader's no is one mechanism
+
+Three further rounds of reader testing against Simplenote, recorded in ADR-0091, ADR-0092 and
+ADR-0093; the worklog carries the details. In brief:
+
+**Round 3 (ADR-0091) — no autocorrection at all on space/tab/enter, and no sentence-start
+capitalization.** Three causes, all fixed: the rebase dropped a flagged range when the boundary
+insertion landed exactly at its end (`old_start > end` → `>=` — the boundary moment itself);
+Enter/Tab never reached the spelling pipeline (`after_spelling_edit` added to the editor-command
+path, Tab's four-space indent unit accepted as a boundary with a slack window); and the platform
+checker offers no capitalization, so a local pure rule (`capitalization_plan`) now competes for the
+boundary keystroke in order: system plan → capitalization → engine. The same round fixed the popup
+anchor on wrapped Rich rows (`range_row_rects` Rich arm adds the row-start x term, proven against
+gpui's `paint_line`).
+
+**Round 4 (ADR-0092) — at fast typing speed the correction never lands.** The space wins the race
+against the checker. Simplenote's stealable property is not a queue but "the correction always
+lands": when a pass result arrives and the caret still sits just behind the flagged word
+(separators-only tail, at least one separator **typed**), the plan lands immediately through the
+same guarded accept. A result one-or-more revisions behind is usable for exactly that; stale ranges
+are never stored; the wave-off + popup-on configuration accepts results for the first time.
+
+**Round 5 (ADR-0093) — `cmd+z` re-applied forever, and Escape only worked over what was on
+screen.** One mechanism, AppKit's own semantics (confirmed in `simplenote-macos`: a reverted
+substitution is a rejected one; Escape rejects): *taking a correction back out vetoes its words*.
+The undo path (`edit_history`) now reads the applied record's own guard — the text no longer
+spelling the correction means the reader vetoed it, and its words join the session suppression; an
+edit reaching into the corrected word by hand is the same veto. And Escape over **nothing** —
+a short or custom word the pass has not flagged — dismisses the word under the caret: the run the
+caret is at is suppressed now, a start-offset record guards it while it grows, and its completed
+form takes the suppression when its boundary lands. Ten new `popup_state` unit tests pin the
+shapes.

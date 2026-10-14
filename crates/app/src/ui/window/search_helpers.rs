@@ -78,12 +78,19 @@ pub(super) fn rebase_source_ranges_after_edit(
                 let shifted_start = (start as i64 + shift).max(0) as usize;
                 let shifted_end = (end as i64 + shift).max(0) as usize;
                 rebased.push(SourceOffset(shifted_start)..SourceOffset(shifted_end));
-            } else if old_start > end {
+            } else if old_start >= end {
+                // `>=`, not `>`: an insertion exactly at the range's end does not touch the
+                // word's own bytes — it is the boundary keystroke that *closes* it, which is
+                // the moment the autocorrect apply (ADR-0090) reads this very range. `>` made
+                // the correction unreachable on the boundary: the plan is derived from the
+                // rebased ranges synchronously, before the next pass can re-flag the word. The
+                // word stops being flagged when the next pass says so, not when a separator
+                // lands behind it.
                 rebased.push(range.clone());
             }
-            // Insertion inside or exactly on an underline boundary may change that lexical word;
-            // drop only that range until the bounded system worker publishes the authoritative
-            // replacement. This avoids a provisional underline that covers only the old suffix.
+            // Insertion strictly inside the range changes that lexical word; drop only that
+            // range until the bounded system worker publishes the authoritative replacement.
+            // This avoids a provisional underline that covers only the old suffix.
             continue;
         }
         if end <= old_start {

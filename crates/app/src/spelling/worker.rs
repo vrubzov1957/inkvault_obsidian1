@@ -442,7 +442,7 @@ mod tests {
             },
         );
         assert!(!changed);
-        assert!(!state.is_shown());
+        assert!(state.shown.is_none());
     }
 
     #[test]

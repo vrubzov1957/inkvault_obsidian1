@@ -153,6 +153,22 @@ pub enum AcceptRefusal {
     Internal(RangedEditError),
 }
 
+/// The word the reader waved away while it was still being typed (ADR-0093).
+///
+/// `Escape` over a plan suppresses the plan's own words; `Escape` with **nothing** on screen — a
+/// short or correct word the pass has not flagged, or one still mid-typing — must mean the same
+/// thing: this word is the reader's own, custom, and no recommendation is wanted for it. The word
+/// is not finished, though, so what is remembered is its **start**: the one fact that survives the
+/// word growing keystroke by keystroke. The record converts to an ordinary string suppression
+/// when the word's boundary lands and clears when the reader's caret leaves the word behind or an
+/// edit removes characters (a rewrite is a new word).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DismissedWord {
+    pub document_id: DocumentId,
+    /// Where the dismissed word begins, in the document's source bytes.
+    pub word_start: SourceOffset,
+}
+
 /// The subsystem's foreground state (handbook §8.4).
 pub struct SpellingState {
     /// A mirror of the engine's `OnceLock`, kept here because the UI must be able to read it
@@ -170,6 +186,10 @@ pub struct SpellingState {
     /// durable preference — a word added to the user dictionary is the durable form of the same
     /// wish.
     pub suppressed: HashSet<(DocumentId, String)>,
+    /// The word the reader dismissed while it was still being typed (ADR-0093) — at most one. The
+    /// record guards the growing word against plans that derive from its **start**, and converts
+    /// to a string suppression when the word's boundary lands.
+    pub dismissed: Option<DismissedWord>,
 }
 
 impl Default for SpellingState {
@@ -181,6 +201,7 @@ impl Default for SpellingState {
             shown: None,
             applied: None,
             suppressed: HashSet::new(),
+            dismissed: None,
         }
     }
 }
@@ -189,12 +210,6 @@ impl SpellingState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Whether a proposal is on screen.
-    #[must_use]
-    pub fn is_shown(&self) -> bool {
-        self.shown.is_some()
     }
 
     /// Whether a request may be sent at all: the dictionaries must be loaded and healthy, the
@@ -407,6 +422,131 @@ fn changed_token_ranges(proposal: &SpellingProposal) -> Vec<Range<SourceOffset>>
     marks
 }
 
+/// `word` with its first **letter** uppercased — leading decoration (`«`, `"`, `(`) rides along
+/// untouched, the rest of the word is unchanged (ADR-0091, ADR-0092).
+///
+/// Shared by the capitalization rule and the deferred boundary apply. The pass keys its
+/// suggestions by the *lowercased* word, but the reader — or the capitalization rule itself — may
+/// have capitalized the word since the pass ran, and a correction must keep their case.
+#[must_use]
+pub(crate) fn with_initial_capital(word: &str) -> String {
+    // The leading run of non-alphanumeric characters is decoration: everything before the first
+    // letter or digit.
+    let decor = word
+        .char_indices()
+        .take_while(|(_, character)| !character.is_alphanumeric())
+        .map(|(index, character)| index + character.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let mut capitalized = String::with_capacity(word.len() + 2);
+    capitalized.push_str(&word[..decor]);
+    let mut characters = word[decor..].chars();
+    if let Some(first) = characters.next() {
+        capitalized.extend(first.to_uppercase());
+    }
+    capitalized.push_str(characters.as_str());
+    capitalized
+}
+
+/// The word the boundary just closed, capitalized — when it opens a sentence or a paragraph
+/// (ADR-0091).
+///
+/// The platform checkers flag misspellings and rank corrections; **sentence capitalization is not a
+/// misspelling**, so no pass offers it and the boundary used to apply nothing for it. This rule is
+/// the local answer, and it is deliberately narrow:
+///
+/// - the word is the run of non-whitespace immediately before the boundary keystroke — empty when
+///   the boundary doubles a separator, which capitalizes nothing. Leading decoration (`«`, `"`,
+///   `(`) is part of the word: the plan replaces the whole run and capitalizes the first *letter*
+///   behind it, so «делать becomes «Делать in one edit;
+/// - that first letter must be lowercase: digits and punctuation are not a sentence, and a word
+///   that is already capitalized is a name or an acronym far more often than a mistake;
+/// - what precedes the word must open a sentence: nothing at all (document start), a blank line
+///   (a paragraph start — a single `\n` is a hard-wrapped line of the *same* paragraph, which
+///   stays as the reader wrote it), or sentence punctuation (`. ! ? …`) after a run of closing
+///   quotes and brackets — and the character before that punctuation must not be a digit, because
+///   `2.` is a list marker or a decimal, not a sentence end;
+/// - the word must not sit inside a non-prose range: code, link targets and their kin are never
+///   sentences.
+///
+/// Known narrownesses, accepted: an abbreviation with a spaced period («и т. д. потом»)
+/// capitalizes «потом» exactly as the platform autocorrect does. Both this and a reader who
+/// simply minds the rule have `cmd+z` and the popup's close button behind it.
+///
+/// The answer comes back in [`SystemPlan`] form so the boundary path can land it with the system
+/// checker's own machinery: one guarded edit, one undo entry, the capitalized word as the
+/// temporary mark.
+#[must_use]
+pub fn capitalization_plan(
+    document_id: DocumentId,
+    source: &str,
+    boundary: usize,
+    excluded: &[Range<SourceOffset>],
+) -> Option<SystemPlan> {
+    let boundary = boundary.min(source.len());
+    let before = source.get(..boundary)?;
+    // The word the separator closed: the run of non-whitespace immediately before it. `last` of
+    // the reversed, whitespace-terminated walk is the run's own start; nothing at all means the
+    // boundary doubled a separator and there is no word to capitalize.
+    let word_start = before
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| !character.is_whitespace())
+        .map(|(index, _)| index)
+        .last()?;
+    let word = source.get(word_start..boundary)?;
+    // Leading decoration is capitalized behind: everything up to the first letter or digit.
+    let decor = word
+        .char_indices()
+        .take_while(|(_, character)| !character.is_alphanumeric())
+        .map(|(index, character)| index + character.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let first = word[decor..].chars().next()?;
+    if !first.is_alphabetic() || !first.is_lowercase() {
+        return None;
+    }
+    if excluded
+        .iter()
+        .any(|range| range.start.0 < boundary && word_start < range.end.0)
+    {
+        return None;
+    }
+    // What the word follows: whitespace stripped, then a run of *closing* quotes and brackets
+    // stripped (an opening quote is word decoration now, not context). The whitespace that was
+    // stripped away is what tells a paragraph start: a blank line, not a hard-wrapped line.
+    let mut context = before[..word_start].trim_end();
+    while let Some(last) = context.chars().last() {
+        if !matches!(last, '»' | '"' | '\'' | ')' | ']' | '}' | '’' | '”') {
+            break;
+        }
+        context = &context[..context.len() - last.len_utf8()];
+    }
+    let paragraph_start = before[context.len()..word_start].contains("\n\n");
+    let opens_sentence = paragraph_start
+        || match context.chars().last() {
+            None => true,
+            Some('.') | Some('!') | Some('?') | Some('…') => {
+                // `2.` is a list marker or a decimal, not a sentence end.
+                !context
+                    .chars()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|character| character.is_ascii_digit())
+            }
+            _ => false,
+        };
+    if !opens_sentence {
+        return None;
+    }
+    Some(SystemPlan {
+        document_id,
+        range: SourceOffset(word_start)..SourceOffset(boundary),
+        word: word.to_owned(),
+        suggestion: with_initial_capital(word),
+    })
+}
+
 /// The one line the popup draws: the words the correction put there, and nothing else (ADR-0090).
 ///
 /// Only the changed tokens, joined by a single space. The reader asked for this surface to name what
@@ -523,7 +663,7 @@ mod tests {
             other => panic!("expected an accept, got {other:?}"),
         }
         assert_eq!(editor.source(), "Я использую json через ");
-        assert!(!state.is_shown(), "the popup is hidden by the accept");
+        assert!(state.shown.is_none(), "the popup is hidden by the accept");
     }
 
     #[test]
@@ -536,7 +676,7 @@ mod tests {
             AcceptOutcome::Refused(AcceptRefusal::Policy)
         ));
         assert_eq!(editor.source(), "Я использую json тчерез ");
-        assert!(!state.is_shown());
+        assert!(state.shown.is_none());
     }
 
     #[test]
@@ -834,5 +974,99 @@ mod tests {
         ));
         assert_eq!(editor.source(), "через ");
         assert!(state.applied.is_none());
+    }
+
+    /// ADR-0091: the word a boundary closed right after a sentence end gets capitalized, as one
+    /// guarded whole-word plan the boundary path can land with the system machinery.
+    #[test]
+    fn the_word_after_a_sentence_is_capitalized_on_its_boundary() {
+        // «стоп. » is 4 Cyrillic letters (8 bytes) + «.» (1) + « » (1) = 10 bytes; «делать» is
+        // 12 bytes at 10..22.
+        let plan = capitalization_plan(DocumentId(7), "стоп. делать", 22, &[])
+            .expect("a sentence-opening word");
+        assert_eq!(plan.range, SourceOffset(10)..SourceOffset(22));
+        assert_eq!(plan.word, "делать");
+        assert_eq!(plan.suggestion, "Делать");
+    }
+
+    #[test]
+    fn the_first_word_of_the_document_and_of_a_paragraph_is_capitalized() {
+        let plan = capitalization_plan(DocumentId(7), "заметка", 14, &[])
+            .expect("the document's first word");
+        assert_eq!(plan.suggestion, "Заметка");
+
+        // «первый абзац» is 23 bytes, \n\n ends at 25, «вторая» is 25..37.
+        let plan = capitalization_plan(DocumentId(7), "первый абзац\n\nвторая", 37, &[])
+            .expect("a paragraph-opening word");
+        assert_eq!(plan.suggestion, "Вторая");
+
+        // A single \n is a hard-wrapped line of the *same* paragraph — not a sentence start.
+        assert!(
+            capitalization_plan(DocumentId(7), "первая строка\nвторая", 38, &[]).is_none(),
+            "a hard-wrapped line keeps the reader's casing"
+        );
+    }
+
+    #[test]
+    fn a_word_mid_sentence_is_left_alone() {
+        // «как» closes after «мир », which ends in a letter.
+        assert!(
+            capitalization_plan(DocumentId(7), "привет мир как", 26, &[]).is_none(),
+            "a word that does not open a sentence is the reader's own casing"
+        );
+    }
+
+    #[test]
+    fn a_list_marker_a_digit_and_an_opening_quote_guard_the_rule() {
+        // A dash list marker is not sentence punctuation.
+        assert!(capitalization_plan(DocumentId(7), "- слово", 12, &[]).is_none());
+        // «2.» is a numbered-list marker (a digit before the period), not a sentence end.
+        assert!(capitalization_plan(DocumentId(7), "2. пункт", 13, &[]).is_none());
+        // An already-capitalized word, a digit word and a punctuation word are left alone.
+        assert!(capitalization_plan(DocumentId(7), "Стоп. Делать", 22, &[]).is_none());
+        assert!(capitalization_plan(DocumentId(7), "Стоп. 2024", 14, &[]).is_none());
+        // A doubled separator closed no word at all.
+        assert!(capitalization_plan(DocumentId(7), "стоп.  ", 11, &[]).is_none());
+    }
+
+    #[test]
+    fn a_word_behind_a_quote_run_after_a_sentence_is_capitalized() {
+        // «он сказал. » is 4 + 1 + 12 + 1 + 1 = 19 bytes, ««» at 19..21, «делать» at 21..33.
+        // The opening quote is word decoration: the plan replaces the whole run and capitalizes
+        // the letter behind it.
+        let plan = capitalization_plan(DocumentId(7), "он сказал. «делать", 33, &[])
+            .expect("the quote does not hide the sentence end");
+        assert_eq!(plan.range, SourceOffset(19)..SourceOffset(33));
+        assert_eq!(plan.word, "«делать");
+        assert_eq!(plan.suggestion, "«Делать");
+    }
+
+    #[test]
+    fn a_word_inside_a_non_prose_range_is_left_alone() {
+        // «делать» at 10..22, wholly inside the excluded range.
+        let excluded = [SourceOffset(5)..SourceOffset(30)];
+        assert!(
+            capitalization_plan(DocumentId(7), "стоп. делать", 22, &excluded).is_none(),
+            "code and its kin are never sentences"
+        );
+    }
+
+    /// ADR-0092: the deferred apply keeps the reader's case — the pass keys by the lowercased
+    /// word, but the word may have been capitalized since it ran. Decoration rides along.
+    #[test]
+    fn the_initial_capital_skips_decoration_and_keeps_an_existing_one() {
+        assert_eq!(with_initial_capital("делать"), "Делать");
+        assert_eq!(with_initial_capital("«делать"), "«Делать");
+        assert_eq!(
+            with_initial_capital("Делать"),
+            "Делать",
+            "already capitalized"
+        );
+        assert_eq!(
+            with_initial_capital("2024"),
+            "2024",
+            "nothing to capitalize"
+        );
+        assert_eq!(with_initial_capital(""), "");
     }
 }

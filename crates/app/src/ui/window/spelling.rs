@@ -16,6 +16,7 @@
 //! screen before its boundary arrives.
 
 use super::*;
+use crate::models::spelling_state::{capitalization_plan, with_initial_capital};
 use crate::models::{AcceptOutcome, AcceptRefusal, RevertOutcome, SystemPlan};
 use crate::spelling::{self, ProposalDisposition, ProposedAnswer, SpellingCommand, popup_state};
 use crate::ui::spelling_popup::{self, PopupInputs};
@@ -152,11 +153,14 @@ impl WorkspaceWindow {
     }
 
     /// Whether the edit that just landed is a **word boundary**: a pure insertion of one space, one
-    /// newline or one tab (ADR-0090, second revision).
+    /// newline, one tab, or Tab's indent unit (ADR-0090, second revision; ADR-0091 for the indent).
     ///
-    /// These are the three keys that close a word, and they are the three keys the correction
-    /// applies on — the reader asked for exactly this set. A paste of `" "` is not a boundary: it is
-    /// not a pure single-character insertion, and a paste must never trigger a correction.
+    /// These are the keys that close a word, and they are the keys the correction applies on — the
+    /// reader asked for exactly this set. Tab never inserts `"\t"` here: [`EditorAdapter::
+    /// indent_selection_or_insert`] inserts the four-space indent unit, so that literal is a
+    /// boundary too. A paste of `" "` is not a boundary: the platform input path reports a paste as
+    /// an insertion just like these, but a four-space paste is the one shape that now looks like a
+    /// Tab, and the plan's own guards make that misfire a no-op rather than a wrong correction.
     #[must_use]
     fn boundary_inserted(&self, outcome: &EditOutcome) -> bool {
         if outcome.old_range.start != outcome.old_range.end {
@@ -171,7 +175,70 @@ impl WorkspaceWindow {
                     .editor
                     .slice(outcome.new_range.start.0..outcome.new_range.end.0)
             });
-        matches!(inserted.as_deref(), Some(" ") | Some("\n") | Some("\t"))
+        matches!(
+            inserted.as_deref(),
+            Some(" ") | Some("\n") | Some("\t") | Some("    ")
+        )
+    }
+
+    /// The word the reader dismissed mid-typing has closed on a boundary (ADR-0093).
+    ///
+    /// Pure plumbing over [`popup_state::dismiss_boundary`]: the record is the word's start, and
+    /// the answer needs the document's text to compare the boundary's own word against it.
+    fn dismiss_word_at_boundary(&mut self, outcome: &EditOutcome) {
+        let Some(document_id) = self.vault.active_document else {
+            return;
+        };
+        if self.spelling.dismissed.as_ref().map(|d| d.document_id) != Some(document_id) {
+            return;
+        }
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return;
+        };
+        let source = document.editor.source();
+        popup_state::dismiss_boundary(
+            &mut self.spelling,
+            document_id,
+            outcome.new_range.start,
+            &source,
+        );
+    }
+
+    /// The edit that takes a correction back out is the reader's **veto** (ADR-0093).
+    ///
+    /// `edit_history` runs outside the ordinary edit pipeline — `editor.undo()` answers a bool,
+    /// not an outcome — so the veto cannot ride `on_edit` there. The applied record's own guard
+    /// answers instead: when the text under the record no longer spells the correction, the
+    /// correction is gone — `cmd+z` above all — and its words join the suppression set, so no
+    /// pass can re-apply what the reader took back out. This is AppKit's own semantic, which
+    /// Simplenote inherits: a reverted substitution is a rejected one. A redo that puts the
+    /// correction back leaves the text spelling it, and the record alone.
+    pub(super) fn veto_taken_back_correction(&mut self, document_id: DocumentId) -> bool {
+        let Some(applied) = self.spelling.applied.as_ref() else {
+            return false;
+        };
+        if applied.document_id != document_id {
+            return false;
+        }
+        let correction_stands = self
+            .vault
+            .documents
+            .get(&document_id)
+            .is_some_and(|document| {
+                document
+                    .editor
+                    .slice(applied.range.start.0..applied.range.end.0)
+                    .as_deref()
+                    == Some(applied.corrected.as_str())
+            });
+        if correction_stands {
+            return false;
+        }
+        let applied = self.spelling.applied.take().expect("checked above");
+        for word in applied.suppressed_words {
+            self.spelling.suppressed.insert((applied.document_id, word));
+        }
+        true
     }
 
     /// Handbook §8.5: an edit landed. Close a popup the edit invalidated, then look at the new
@@ -179,7 +246,9 @@ impl WorkspaceWindow {
     ///
     /// A boundary keystroke is where a plan on screen becomes the correction — automatically, with
     /// no approval step, and as its own undo entry so `cmd+z` takes the replacement and leaves the
-    /// reader's space (ADR-0090, second revision).
+    /// reader's space (ADR-0090, second revision). Three plans compete for that keystroke, in
+    /// order: the system checker's (a real misspelling), the local sentence-capitalization rule
+    /// (ADR-0091 — no platform pass offers capitalization), and the bundled engine's.
     pub(super) fn after_spelling_edit(
         &mut self,
         outcome: &EditOutcome,
@@ -190,7 +259,13 @@ impl WorkspaceWindow {
         if policy.hides_popup() {
             changed |= popup_state::reset(&mut self.spelling);
         } else if self.boundary_inserted(outcome) {
-            changed |= self.apply_active_plan(cx);
+            // The word the reader waved away mid-typing (ADR-0093) is now complete: its final form
+            // takes the suppression before anything may apply, and the record goes either way —
+            // a boundary means that word is over.
+            self.dismiss_word_at_boundary(outcome);
+            changed |= self.apply_system_plan(cx)
+                || self.apply_capitalization_plan(outcome, cx)
+                || self.accept_spelling_proposal(cx);
         } else if policy.may_request() {
             changed |= self.maybe_request_spelling_proposal();
         }
@@ -286,13 +361,35 @@ impl WorkspaceWindow {
     /// system looked and found nothing, which silences the engine plan for that word too. Only when
     /// the system pass has not spoken for this word does the bundled engine's shown proposal stand
     /// in.
-    ///
-    /// The word is the flagged range the caret sits in or has just closed — `caret <= end + 1`
-    /// covers both the typing state and the boundary keystroke that lands the correction. The word
-    /// is read back from the document and matched against the pass's own key, so a pass that is a
-    /// revision behind names a range the reader has already overwritten and produces nothing.
     #[must_use]
     fn active_system_plan(&self) -> Option<SystemPlan> {
+        if self.spellcheck_document != self.vault.active_document {
+            return None;
+        }
+        self.system_plan_from(&self.spellcheck_ranges, &self.spellcheck_suggestions, false)
+    }
+
+    /// Derive a [`SystemPlan`] from one pass answer — the stored one, or a result that has just
+    /// arrived (ADR-0092).
+    ///
+    /// The word is the flagged range the caret sits in or has just closed
+    /// ([`popup_state::closed_word_range`]); `boundary_closed` is the deferred apply's stricter
+    /// form, where a correction may land on its own only behind a **typed** separator — the caret
+    /// exactly at the word's end is the typing state, and that is the popup's moment, not the
+    /// apply's. The word is read back from the document and matched against the pass's own key, so
+    /// a pass that is a revision behind names a range the reader has already overwritten and
+    /// produces nothing — which is what makes deriving from a *stale* result safe.
+    ///
+    /// The pass keys its suggestions by the lowercased word; the reader — or the capitalization
+    /// rule — may have capitalized the word since the pass ran, and the correction keeps their
+    /// case.
+    #[must_use]
+    pub(super) fn system_plan_from(
+        &self,
+        ranges: &[Range<SourceOffset>],
+        suggestions: &HashMap<String, Arc<[String]>>,
+        boundary_closed: bool,
+    ) -> Option<SystemPlan> {
         if !self.spelling_popup_enabled() {
             return None;
         }
@@ -300,9 +397,6 @@ impl WorkspaceWindow {
             return None;
         }
         let document_id = self.vault.active_document?;
-        if self.spellcheck_document != Some(document_id) {
-            return None;
-        }
         let document = self.vault.documents.get(&document_id)?;
         if self
             .document_language_for_path(&document.relative_path)
@@ -312,11 +406,12 @@ impl WorkspaceWindow {
         }
         let caret = document.editor.cursor_offset();
         let source = document.editor.source();
-        let range = self
-            .spellcheck_ranges
-            .iter()
-            .find(|range| caret.0 > range.start.0 && caret.0 <= range.end.0.saturating_add(1))
-            .cloned()?;
+        let range = popup_state::closed_word_range(ranges, caret, &source, boundary_closed)?;
+        // The reader waved this word away mid-typing (ADR-0093): a plan for the word that starts
+        // where the dismissal does is dropped, however long the word has grown since.
+        if popup_state::is_word_dismissed(&self.spelling, document_id, range.start.0) {
+            return None;
+        }
         let word = source.get(range.start.0..range.end.0)?.to_owned();
         if word.is_empty() || word.chars().all(char::is_whitespace) {
             return None;
@@ -328,7 +423,10 @@ impl WorkspaceWindow {
         // Present-but-empty is the system's "no corrections"; `?` on the list treats it as an
         // answer rather than a miss, and the engine plan is silenced by the same fact in
         // [`Self::active_plan`].
-        let suggestion = self.spellcheck_suggestions.get(&key)?.first()?.clone();
+        let mut suggestion = suggestions.get(&key)?.first()?.clone();
+        if word.chars().next().is_some_and(char::is_uppercase) {
+            suggestion = with_initial_capital(&suggestion);
+        }
         Some(SystemPlan {
             document_id,
             range,
@@ -380,6 +478,17 @@ impl WorkspaceWindow {
         let Some(plan) = self.active_system_plan() else {
             return false;
         };
+        self.land_system_plan(plan, cx)
+    }
+
+    /// Land **any** [`SystemPlan`] — the system checker's or the local capitalization rule's
+    /// (ADR-0091) — as one guarded, undoable edit through [`SpellingState::accept_system`].
+    ///
+    /// The refusals are *silent* here, and that is deliberate: this runs on the keystroke path,
+    /// where a stale plan is a normal event (the pass is a revision behind) and a status message for
+    /// it would be noise on almost every space. The reader-visible gestures — `⌥↩` and the popup's
+    /// own clicks — go through the same guards and report there.
+    pub(super) fn land_system_plan(&mut self, plan: SystemPlan, cx: &mut Context<Self>) -> bool {
         let editable = self.spelling_editable();
         let document_id = plan.document_id;
         let outcome = {
@@ -426,6 +535,44 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The local sentence-capitalization rule (ADR-0091).
+    ///
+    /// The platform checkers flag misspellings and rank corrections; **capitalization is not a
+    /// misspelling**, so no pass offers it and the boundary used to apply nothing for it — that is
+    /// the reader's «автозамена с большой буквы». The rule itself lives in
+    /// [`crate::models::spelling_state::capitalization_plan`] as a pure function; what the window
+    /// adds is the facts only it can see: the gates (popup on, prose, active document), the
+    /// document's non-prose ranges, and the shared landing machinery.
+    fn apply_capitalization_plan(&mut self, outcome: &EditOutcome, cx: &mut Context<Self>) -> bool {
+        if !self.spelling_popup_enabled()
+            || self.app.settings.reading_mode
+            || self.editor_is_historical_preview()
+        {
+            return false;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        if self
+            .document_language_for_path(&document.relative_path)
+            .is_code()
+        {
+            return false;
+        }
+        let revision = document.editor.revision();
+        let source = document.editor.source();
+        let excluded = self.spelling_exclusions_for(document_id, revision);
+        let Some(plan) =
+            capitalization_plan(document_id, &source, outcome.new_range.start.0, &excluded)
+        else {
+            return false;
+        };
+        self.land_system_plan(plan, cx)
+    }
+
     /// Re-open the frequency reader after the index was rebuilt (handbook §8.3).
     pub(super) fn reopen_spelling_vocabulary(&mut self) -> bool {
         self.spelling_worker.try_send(SpellingCommand::ReopenVocab {
@@ -448,19 +595,98 @@ impl WorkspaceWindow {
     }
 
     /// `Escape` (or the popup's close button) while a plan or a correction is on screen (handbook
-    /// §5.2.3, ADR-0090).
+    /// §5.2.3, ADR-0090, ADR-0093).
     ///
-    /// `Escape` now means *not that word*, in both states the subsystem can be in. Over a **plan**
-    /// the words it named are suppressed and nothing else happens — nothing was applied, so there is
+    /// `Escape` means *not that word*, in every state the subsystem can be in. Over a **plan** the
+    /// words it named are suppressed and nothing else happens — nothing was applied, so there is
     /// nothing to take back. Over an **applied correction** the words are suppressed and the
-    /// correction is taken back out: the same single gesture, because a reader who waves a
-    /// correction away has said what they wanted.
+    /// correction is taken back out. Over **nothing at all** — the reader mid-word in a short or
+    /// custom word the pass has not flagged, with no hint showing — the word under the caret is
+    /// dismissed all the same: the reader has said "this one is mine", and no recommendation is
+    /// wanted for it, now that it is finished, or ever this session.
     pub(super) fn dismiss_spelling_proposal(&mut self, cx: &mut Context<Self>) -> bool {
         match popup_state::dismiss(&mut self.spelling) {
             Some(popup_state::Dismissal::Revert) => self.revert_spelling_proposal(cx),
             Some(popup_state::Dismissal::Suppressed) => true,
-            None => false,
+            None => self.dismiss_word_under_caret(),
         }
+    }
+
+    /// Whether `Escape` has something to say to the correction subsystem right now (ADR-0093).
+    ///
+    /// Three states, one key: a plan or a correction **on screen** — dismiss it, and take back out
+    /// whatever was applied; an applied correction under the caret; or a word under the caret in a
+    /// live, editable, not-composing document — the reader claiming a word nothing has flagged yet.
+    ///
+    /// This is the condition the editor carries the popup's key context under, and the gate the
+    /// key-down `Escape` branch consults. The dispatch has to sit on the key-down path, next to
+    /// `⌥↩`'s, because a keymap context scoped to a *visible* popup cannot see the nothing-shown
+    /// state the word dismissal lives in — and the system plan, the popup the reader meets almost
+    /// always, never sets `shown` at all: it is derived at render time from the pass's ranges. The
+    /// first build of ADR-0093 scoped the context to `is_shown()` and so delivered neither.
+    /// `dismiss_spelling_proposal` re-checks its own gates either way, so an armed-but-refused
+    /// state costs one call and changes nothing.
+    #[must_use]
+    pub(super) fn spelling_keys_armed(&self) -> bool {
+        if self.active_plan().is_some() {
+            return true;
+        }
+        if let Some(applied) = self.spelling.applied.as_ref()
+            && self.vault.active_document == Some(applied.document_id)
+        {
+            return true;
+        }
+        if !self.spelling_popup_enabled() || !self.spelling_editable() {
+            return false;
+        }
+        let Some(document) = self
+            .vault
+            .active_document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+        else {
+            return false;
+        };
+        if self.ime_marked_range.is_some() || document.editor.is_composing() {
+            return false;
+        }
+        let caret = document.editor.cursor_offset();
+        let source = document.editor.source();
+        popup_state::word_run_at(&source, caret.0).is_some()
+    }
+
+    /// `Escape` with nothing on screen: dismiss the word under the caret (ADR-0093).
+    ///
+    /// The word is the run the caret is at — behind it while it is being typed, past it when the
+    /// caret sits mid-word, before the caret when the separator has just landed. Its **current**
+    /// form is suppressed for the session at once, and the record of its start guards the word
+    /// while it still grows: a plan derived later for the same word — same start, longer form —
+    /// is dropped too, and when the word's boundary finally lands, the completed form joins the
+    /// suppression set.
+    fn dismiss_word_under_caret(&mut self) -> bool {
+        if !self.spelling_popup_enabled() || self.editor_is_read_only() {
+            return false;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        if self
+            .document_language_for_path(&document.relative_path)
+            .is_code()
+        {
+            return false;
+        }
+        let caret = document.editor.cursor_offset();
+        let source = document.editor.source();
+        let Some(range) = popup_state::word_run_at(&source, caret.0) else {
+            return false;
+        };
+        let word = source[range.start.0..range.end.0].to_lowercase();
+        self.spelling.suppressed.insert((document_id, word));
+        popup_state::dismiss_word_at(&mut self.spelling, document_id, range.start.0);
+        true
     }
 
     /// Apply the shown correction as one undoable transaction (handbook §8.6, ADR-0090).
