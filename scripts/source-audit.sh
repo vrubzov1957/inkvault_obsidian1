@@ -1842,7 +1842,29 @@ check "Iteration 30 PCM alignment uses Rust is_multiple_of lint idiom" bash -c '
 check "Iteration 30 target-specific audio extension is explicitly consumed off Linux" bash -c 'gq -A5 "fn spawn_audio_player" crates/app/src/plugins/tts_host.rs | grep -q "cfg(not(target_os = \"linux\"))" && gq -A5 "fn spawn_audio_player" crates/app/src/plugins/tts_host.rs | grep -q "let _ = extension"'
 check "Iteration 30 Read Aloud restart keeps private audible state and empty-plan failure transactional" bash -c 'gq -q "ReadAloudState::with_follow(read_aloud_follow)" crates/app/src/ui/window && gq -q "failed_start_does_not_leave_session_stuck_preparing" crates/app/src/plugins/read_aloud.rs && gq -q "caret_after_trailing_blank_lines_falls_back_to_last_readable_segment" crates/core/src/speech.rs'
 check "Iteration 30 Read Aloud keeps bounded concurrent synthesis and a following prefetch path" bash -c 'gq -q "MAX_SYNTHESIS_IN_FLIGHT: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "fn prefetch_read_aloud_following" crates/app/src/ui/window && gq -q "prefetch_read_aloud_following(self.read_aloud.generation)" crates/app/src/ui/window'
-check "Iteration 30 speech projection reuses Reading semantics and strips TTS formatting noise" bash -c 'gq -q "build_reading_display_map" crates/core/src/speech.rs && gq -q "list_content_start" crates/core/src/speech.rs && gq -q "normalized.ch = '''.'''" crates/core/src/speech.rs && gq -q "list_items_keep_structural_pauses_while_sharing_provider_chunks" crates/core/src/speech.rs'
+check "Iteration 30 speech projection reuses Reading semantics and strips TTS formatting noise" bash -c 'gq -q "build_reading_display_map" crates/core/src/speech.rs && gq -q "list_content_start" crates/core/src/speech.rs && gq -q "list_items_keep_structural_pauses_while_sharing_provider_chunks" crates/core/src/speech.rs && python3 - <<"PY30X"
+from pathlib import Path
+text = Path("crates/core/src/speech.rs").read_text()
+q = chr(39)
+quote_to_period = "normalized.ch = " + q + "." + q + ";"
+# Iteration 77 re-pinned this. The check used to read `gq -q "normalized.ch = ."`, written with the
+# quote characters spelled as bare apostrophes. Those apostrophes closed the enclosing single-quoted
+# shell string, so the pattern the guard actually ran was the regex `normalized.ch = .`, where the
+# final `.` matches the quote character -- a strictly weaker pattern than the one its message names.
+# Pinned now as the whole two-branch construct, one assertion per branch, so removing either mapping
+# fails: an occurrence-only assertion would stay green on the other branch.
+semicolon_branch = (
+    "if current.ch == " + q + chr(59) + q + " {\n"
+    "            " + quote_to_period + "\n"
+    "        } else if current.ch == " + q + chr(58) + q + " {\n"
+)
+assert semicolon_branch in text, "the semicolon-to-period branch is gone"
+colon_branch = (
+    "if !clock_separator && !uri_scheme {\n"
+    "                " + quote_to_period + "\n"
+)
+assert colon_branch in text, "the colon-to-period branch is gone"
+PY30X'
 check "Iteration 30 activity rail persists separate system and Community Plugin orders" bash -c 'gq -q "pub activity_rail_system_order" crates/core/src/session.rs && gq -q "pub activity_rail_plugin_order" crates/core/src/session.rs && gq -q "enum ActivityRailSection" crates/app/src/ui/window && gq -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window && gq -q "reordered_activity_rail_preference" crates/app/src/ui/window'
 check "Iteration 30 Community Plugin rail remains after a visible section separator" bash -c 'gq -q "const RAIL_SECTION_DIVIDER_ALPHA: f32 = 0.35;" crates/app/src/ui/window && gq -A50 "fn render_activity_rail" crates/app/src/ui/window | grep -q "rail_section_divider()" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window | grep -q "rail_plugin_button" && python3 - <<"PY55C"
 from pathlib import Path
@@ -2809,7 +2831,12 @@ guard = body("replace_spelling")
 assert "revision() != revision" in guard, "a stale revision must be refused"
 assert "!= Some(word)" in guard, "a range that no longer holds its word must be refused"
 # ...and the read-only lock, because this is now the only choke point a spelling rewrite goes
-# through. It used to live in the popup's own answer handler, which no longer exists.
+# through. It used to live in the answer handler of the caret popup, which no longer exists.
+# NOTE: this prose sits inside a single-quoted shell string (the body of the enclosing check), so a
+# literal apostrophe here closes that string early and turns the next line into a shell command.
+# That is what aborted this audit from iteration 74 until iteration 77 ("assert: command not found",
+# exit 127) and hid every guard below it. Keep these bodies free of apostrophes: write "the answer
+# handler of the caret popup" rather than the possessive form.
 assert "self.editor_is_read_only()" in guard, "a locked editor must refuse a spelling rewrite"
 assert "self.show_read_only_edit_notice();" in guard, "and say why"
 PY50E'
@@ -7566,7 +7593,18 @@ assert ".is_some_and(|entry| entry.modified == node.modified)" in request, "the 
 assert "cx.background_spawn(async move {" in request, "the read left the background thread"
 assert "let batch = read.await;" in request, "the batch is no longer awaited as one"
 assert "FLAT_PREVIEW_CACHE_MAX" in request, "the cache lost its bound"
-assert "if !self.app.settings.flat_list_two_line" in request, "the read is no longer gated on the mode"
+# Iteration 77: the gate asks the surface the sidebar *paints*, not the runtime panel. A profile
+# that pins the file surface paints the flat list while `sidebar_panel_mode` is still the tree, so
+# the runtime field rejected the read for a list that was on screen -- every second line stayed
+# empty until a mode switch moved the field. Pin the whole condition, and pin the runtime field out
+# of the function: a re-introduced `sidebar_panel_mode` is the bug coming back, and a substring pin
+# on the predicate alone would not notice it.
+assert (
+    "if !self.effective_flat_two_line() || !self.sidebar_paints_flat_files() {" in request
+), "the read is no longer gated on the mode and on the surface the sidebar paints"
+assert "sidebar_panel_mode" not in request, (
+    "the gate asks the runtime panel instead of the surface the sidebar paints"
+)
 assert "cx.notify();" in request, "the batch no longer repaints when it lands"
 PY67B
 '
@@ -7587,7 +7625,19 @@ assert "row.border_t_1().border_color(BORDER)" in flat, "the separator no longer
 assert "let first_line = div()" in flat and "let second_line = div()" in flat, "the two lines are gone"
 assert "row.child(first_line).child(second_line)" in flat, "the two lines are no longer the two-line row"
 assert "row.child(name_lane).child(actions)" in flat, "the single-line row is no longer the name lane plus the actions"
-assert ".filter(|entry| entry.modified == node.modified)" in flat, "the row accepts a preview for another revision"
+# Iteration 73 removed the stamp filter from the *row* on purpose: filtering there blanked the
+# preview for the one-to-few frames between a save and the re-read, which is the flicker the reader
+# reported. So the row must read whatever the cache holds for its path, and the stamp must not come
+# back here -- the pump is the only place a stamp is compared.
+assert (
+    "let preview_body = previews\n"
+    "                    .borrow()\n"
+    "                    .get(&node.relative_path)\n"
+    "                    .and_then(|entry| entry.preview.clone());" in flat
+), "the row no longer reads the cached preview by its own path"
+assert ".filter(|entry| entry.modified == node.modified)" not in flat, (
+    "the row filters its preview on the stamp again, which is the flicker iteration 73 removed"
+)
 assert "preview_shape_size" in flat and "preview_max_width" in flat, "the preview is no longer shaped to a width"
 assert "trailing_ellipsis_to_width(" in flat, "the preview is no longer clipped to the row"
 assert "flat-file-status-" in flat and "flat-file-more-" in flat, "the row lost one of its two trailing controls"
@@ -7611,7 +7661,7 @@ reveal = body("reveal_pending_flat_file")
 assert "center_fixed_row_list_item(&self.flat_list, index, self.flat_row_height())" in reveal, "the reveal centres against a stale row height"
 assert "TREE_ROW_HEIGHT * self.app.settings.ui_zoom" not in reveal, "the reveal still hard-codes the single-line height"
 helper = body("flat_row_height")
-assert "self.app.settings.flat_list_two_line" in helper, "the helper ignores the setting"
+assert "self.effective_flat_two_line()" in helper, "the helper no longer asks the composed shell"
 assert "FLAT_TWO_LINE_ROW_HEIGHT" in helper and "TREE_ROW_HEIGHT" in helper, "the helper no longer switches on the mode"
 assert "base * self.app.settings.ui_zoom" in helper, "the helper no longer folds in the UI zoom"
 PY67D
@@ -7623,6 +7673,62 @@ check "Iteration 67 decision record, worklog and report are bundled" bash -c '
   grep -q "Supersedes:" docs/adr/0088-iteration-67-the-flat-file-list-gains-a-two-line-mode-with-a-bold-name-a-background-preview-and-a-row-separator.md &&
   test -f docs/working/inkvault-iteration-67-worklog.md &&
   test -f docs/iteration_reports/inkvault-iteration-67-report.md
+'
+
+# Iteration 77 (ADR-0098): the preview read asks the surface the sidebar *paints*, not the runtime
+# panel the window is holding. `render_sidebar` paints `resolved_surface(shell_surface())`, and a
+# profile that pins the file surface (`Code`, `Notes`) paints the flat list while `sidebar_panel_mode`
+# is still the tree -- so the pump rejected the read for a list that was on screen and every second
+# line stayed empty until a mode switch moved the runtime field. One predicate now answers the
+# question for both the pump and the reveal.
+check "Iteration 77 the preview read asks the surface the sidebar paints, not the runtime panel" bash -c '
+  gq -Fq "pub(super) fn sidebar_paints_flat_files(&self) -> bool {" crates/app/src/ui/window &&
+  gq -Fq "self.shell().resolved_surface(self.shell_surface()) == SidebarSurface::FlatFiles" crates/app/src/ui/window &&
+  python3 - <<"PY77A"
+from pathlib import Path
+text = __import__("window_source").text()
+
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+# The pump. The whole condition is pinned, so a shortened or reordered gate is caught; the exact
+# defect expression is pinned *out*, so restoring the runtime-panel test is caught too. A substring
+# pin on the predicate alone would survive that restoration whenever the predicate is still named
+# somewhere in the function.
+request = body("request_flat_previews")
+assert (
+    "if !self.effective_flat_two_line() || !self.sidebar_paints_flat_files() {" in request
+), "the pump no longer gates on the mode and on the surface the sidebar paints"
+assert "matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles)" not in request, (
+    "the pump asks the runtime panel instead of the surface the sidebar paints"
+)
+# The mirror site: the reveal is called from the flat renderer, so the flat list *is* on screen and
+# the runtime field can only ever be wrong here.
+reveal = body("reveal_pending_flat_file")
+assert "if !self.sidebar_paints_flat_files() {" in reveal, (
+    "the reveal no longer gates on the surface the sidebar paints"
+)
+assert "matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles)" not in reveal, (
+    "the reveal asks the runtime panel instead of the surface the sidebar paints"
+)
+PY77A
+'
+# The harness itself. Every guard body is one single-quoted string handed to the shell, so a literal
+# apostrophe in it -- prose comments included -- closes that string early, turns the next line into a
+# shell command and aborts the audit under `set -e`. That is what happened at iteration 74 and hid 17
+# failing guards until iteration 77; the checker is what stops it coming back.
+check "Iteration 77 the audit harness cannot be closed early by an apostrophe" bash -c '
+  test -f scripts/audit-quote-check.py &&
+  python3 scripts/audit-quote-check.py scripts/source-audit.sh
+'
+
+check "Iteration 77 decision record, worklog and report are bundled" bash -c '
+  test -f docs/adr/0098-iteration-77-the-preview-read-asks-the-surface-the-sidebar-paints-and-the-audit-harness-cannot-be-closed-by-an-apostrophe.md &&
+  grep -q "ADR-0098" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0098-iteration-77-the-preview-read-asks-the-surface-the-sidebar-paints-and-the-audit-harness-cannot-be-closed-by-an-apostrophe.md &&
+  test -f docs/working/inkvault-iteration-77-worklog.md &&
+  test -f docs/iteration_reports/inkvault-iteration-77-report.md
 '
 
 audit_end_ms=$(date +%s)

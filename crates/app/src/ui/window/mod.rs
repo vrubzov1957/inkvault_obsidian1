@@ -14573,8 +14573,12 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The same painted-surface question as [`Self::request_flat_previews`], for the same reason: the
+    /// caller is `render_flat_files`, so the flat list *is* on screen, and asking the runtime panel
+    /// here dropped a queued reveal under a profile that pinned the file surface — leaving it armed to
+    /// fire on some later, unrelated mode switch.
     fn reveal_pending_flat_file(&mut self, rows: &[VaultNode]) {
-        if !matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles) {
+        if !self.sidebar_paints_flat_files() {
             return;
         }
         let Some(file_id) = self.pending_sidebar_reveal else {
@@ -14617,10 +14621,12 @@ impl WorkspaceWindow {
     /// spliced in, so this asks the list no layout question and reads no row. The reads themselves are
     /// one background task for the whole window, so a scroll step costs one task and one repaint
     /// rather than one of each per row.
+    ///
+    /// The gate is [`Self::sidebar_paints_flat_files`], not `sidebar_panel_mode`: a profile that pins
+    /// the file surface paints the flat list while the runtime panel is still the tree, and the
+    /// runtime field is what the *reader* last chose rather than what is on screen.
     fn request_flat_previews(&mut self, cx: &mut Context<Self>) {
-        if !self.effective_flat_two_line()
-            || !matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles)
-        {
+        if !self.effective_flat_two_line() || !self.sidebar_paints_flat_files() {
             return;
         }
         let row_count = self.flat_list_ids.len();

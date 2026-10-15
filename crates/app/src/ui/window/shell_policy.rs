@@ -93,6 +93,24 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Whether the sidebar is painting the flat file list.
+    ///
+    /// This is the **painted** surface, not the panel the window is holding: `render_sidebar` paints
+    /// `resolved_surface(shell_surface())`, and a profile that pins the file surface (`Code`, `Notes`)
+    /// paints the flat list while `sidebar_panel_mode` is still whatever the window started with or
+    /// last chose. A pump that has to know which list is on screen must ask *this* question — asking
+    /// `sidebar_panel_mode` instead leaves it working on a list nobody can see and never on the one
+    /// they can, which is the iteration-77 bug: with a pinned profile the preview reads were never
+    /// requested at all, so every second line stayed empty until a mode switch moved the runtime field.
+    ///
+    /// `self.shell()` is the same `Copy` value the last frame painted from (`refresh_effective_shell`
+    /// is the first statement of `render`, and the constructor seeds it with a real `resolve`), so the
+    /// answer cannot disagree with the pixels for longer than a frame — and for the startup case it is
+    /// already right on the very first pump.
+    pub(super) fn sidebar_paints_flat_files(&self) -> bool {
+        self.shell().resolved_surface(self.shell_surface()) == SidebarSurface::FlatFiles
+    }
+
     /// The vault's soft overrides, read out of the metadata the window owns.
     fn shell_soft_overrides(&self) -> ShellSoftOverrides {
         self.vault_metadata

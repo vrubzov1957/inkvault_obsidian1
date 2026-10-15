@@ -1,5 +1,38 @@
 # Changelog
 
+## Iteration 77 — the preview read asks the surface the sidebar paints, and the audit harness stops aborting on an apostrophe — 2026-10-16
+
+- Fixed the **empty text previews in the two-line flat file list** on the first frame after a restart.
+  The previews were never *late*, they were never **requested**: `request_flat_previews` is the only
+  writer of the preview cache and its gate asked the window's **runtime panel** field, while the
+  sidebar paints the **resolved** surface. A profile that pins the file surface (`Code`, `Notes`) paints
+  the flat list while the runtime panel is still the tree, so the gate rejected every read for a list
+  that was on screen and every second line stayed empty until a mode switch moved the runtime field —
+  exactly the round trip the reader described. One predicate now answers "what is painted"
+  (`sidebar_paints_flat_files`) and both the pump and the queued reveal ask it (ADR-0098).
+- No read, no cache invalidation and no per-frame work was added: the predicate is a `match` on an
+  already-computed `Copy` struct, and it is *more* accurate than the field it replaces, so the pump does
+  strictly less work when a temporary surface is open or the sidebar is hidden. The iteration-73
+  division of labour is untouched — the row still reads a cached preview regardless of its mtime stamp,
+  so an ordinary save no longer blinks, and the pump still re-reads only the file whose stamp changed.
+- Fixed a **queued reveal being silently dropped** under the same pinned profiles: `Cmd+N` armed the
+  reveal and `reveal_pending_flat_file` threw it away, leaving it armed to fire on some later, unrelated
+  mode switch. Same root cause, same predicate.
+- Fixed the **source audit's abort**, which had been hiding 17 failing guards since iteration 74. One
+  apostrophe in a prose comment (`popup's`) sat inside a single-quoted guard body, closed the shell
+  string early, and turned the next line into a shell command — `assert: command not found`, exit 127,
+  with `set -euo pipefail` killing the run before 142 later guards. The audit now reaches its own
+  `SUMMARY` line for the first time since iteration 74 (`PASS=847` where a truncated `PASS=705` was
+  recorded), and a new checker plus guard (`scripts/audit-quote-check.py`) fails if a guard body ever
+  grows a stray apostrophe again.
+- Re-pinned the **three iteration-67 flat-list guards** the split and iterations 73–74 had left red (the
+  preview gate, the row's stamp-free read, the row-height helper), and iteration 30's speech-projection
+  guard, which was green on the regex `normalized.ch = .` — a strictly weaker pattern than the one its
+  message named, because the quote characters had been spelled as bare apostrophes. The remaining 14
+  stale pins from iterations 52–66 are reported in the iteration report as debt rather than silently
+  re-pinned.
+- Added ADR-0098.
+
 ## Iteration 76 — the Edge Read Aloud token the service now requires, and a proxy every plugin network request can go through — 2026-10-15
 
 - Fixed **Edge Read Aloud**, which Microsoft's read-aloud endpoint had started refusing. Every build
