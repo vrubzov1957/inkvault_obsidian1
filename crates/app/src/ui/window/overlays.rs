@@ -72,6 +72,17 @@ pub(super) struct ContextMenuSpelling {
 /// there is no second surface to hand it to.
 pub(super) const CONTEXT_MENU_SPELLING_ROWS: usize = 3;
 
+/// The height of one context-menu row, in logical pixels.
+///
+/// Named so the menu's height estimate and the rows it draws cannot drift apart:
+/// [`spelling_block_height`] counts rows in this unit and `item_base` draws one row in it. Two
+/// literals that happened to agree is exactly how the Editor arm's base estimate and its rows would
+/// silently stop agreeing.
+pub(super) const CONTEXT_MENU_ROW_HEIGHT: f32 = 30.0;
+
+/// The separator the spelling block closes with: one pixel of rule plus `my_1()` on each side.
+pub(super) const CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = 9.0;
+
 /// Stable element ids for the suggestion rows, indexed by row.
 ///
 /// Element ids have to be `&'static str`, and a suggestion's own text is neither static nor
@@ -81,6 +92,13 @@ pub(super) const CONTEXT_MENU_SPELLING_ROW_IDS: [&str; CONTEXT_MENU_SPELLING_ROW
     "context-spelling-1",
     "context-spelling-2",
 ];
+
+/// The element id of the row that claims the word for the reader's own dictionary.
+///
+/// It is its own constant rather than a fourth entry in the row-id array because it is not one of
+/// the correction rows: it is always there, it is not indexed by a suggestion, and it does the one
+/// thing the corrections never do.
+pub(super) const CONTEXT_MENU_ADD_TO_DICTIONARY_ID: &str = "context-spelling-add-to-dictionary";
 
 #[derive(Clone, Debug)]
 pub(super) struct ExternalClosePrompt {
@@ -244,6 +262,24 @@ impl WorkspaceWindow {
             replacement,
             cx,
         )
+    }
+
+    /// Claim the word the editor menu was opened over for the reader's own dictionary.
+    ///
+    /// It reads the word out of the request the menu already validated rather than re-resolving the
+    /// offset: the range is the one the last pass flagged, and [`Self::apply_context_menu_spelling`]
+    /// re-checks that the document still spells it. Nothing here rewrites the document — the word
+    /// stays exactly as it was typed; what changes is that it is no longer reported as wrong.
+    fn add_context_menu_word_to_dictionary(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.clone() else {
+            return;
+        };
+        let Some(spelling) = menu.spelling.as_ref() else {
+            return;
+        };
+        let word = spelling.request.word.clone();
+        self.context_menu = None;
+        self.add_word_to_dictionary(&word, cx);
     }
 
     pub(super) fn begin_file_tooltip(
@@ -588,7 +624,7 @@ impl WorkspaceWindow {
         let item_base = |id: &'static str| {
             div()
                 .id(id)
-                .h(rems(30.0 / 16.0))
+                .h(rems(CONTEXT_MENU_ROW_HEIGHT / 16.0))
                 .w_full()
                 .px_3()
                 .rounded_sm()
@@ -699,12 +735,16 @@ impl WorkspaceWindow {
                 // the word is why the menu was opened, and burying it under Cut/Copy/Paste would
                 // make the shortest path the longest one.
                 //
-                // The list is already resolved when the menu opens, so the block is either exactly
-                // the rows below or nothing at all — there is no state in which the menu has to
-                // paint a row and then take it away.
-                if let Some(spelling) = menu.spelling.as_ref()
-                    && !spelling.suggestions.is_empty()
-                {
+                // The block hangs on "this word was flagged", not on "there is a correction for it".
+                // A word the platform flags but cannot correct is the one a reader most wants to
+                // claim, and it is the case the "Add to dictionary" row exists for; gating the
+                // block on a non-empty correction list is what used to leave that word with no
+                // menu entry at all.
+                //
+                // Both the corrections and the flagged-ness are resolved when the menu opens, so
+                // the block is exactly the rows below or nothing at all — there is no state in
+                // which the menu has to paint a row and then take it away.
+                if let Some(spelling) = menu.spelling.as_ref() {
                     for (slot, suggestion) in CONTEXT_MENU_SPELLING_ROW_IDS
                         .into_iter()
                         .zip(spelling.suggestions.iter())
@@ -717,7 +757,16 @@ impl WorkspaceWindow {
                             }),
                         ));
                     }
-                    panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                    panel = panel
+                        .child(
+                            item_base(CONTEXT_MENU_ADD_TO_DICTIONARY_ID)
+                                .child("Add to Dictionary")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_context_menu_word_to_dictionary(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 }
                 panel = panel
                     .child(item_base("context-cut").child("Cut").on_click(cx.listener(

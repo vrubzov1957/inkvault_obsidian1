@@ -20,10 +20,16 @@ pub(super) fn editor_pointer_row_for_point(
 
 /// The extra height the editor context menu needs for its spelling block.
 ///
-/// The block shows up to `CONTEXT_MENU_SPELLING_ROWS` corrections and nothing at all when there are
-/// none — and both numbers are known before the menu is painted, because the list was resolved when
-/// it opened. There is therefore no placeholder case to reserve room for, and the estimate is the
-/// height rather than a guess at it.
+/// The block is present whenever the menu was opened over a word the last pass **flagged**, and it is
+/// made of up to `CONTEXT_MENU_SPELLING_ROWS` corrections plus one "Add to dictionary" row. Both
+/// numbers are known before the menu is painted, because the corrections were resolved when it opened
+/// and the flagged-ness is what put the block there at all. There is therefore no placeholder case to
+/// reserve room for, and the estimate is the height rather than a guess at it.
+///
+/// The "Add to dictionary" row is counted **even when there is no correction to offer**. That is the
+/// whole point of it: a word the platform flags but cannot correct is exactly the word a reader wants
+/// to claim, and a menu that grew that row a frame after it opened would jump under the pointer. The
+/// reader asked for the height to be final on the first paint; it is.
 ///
 /// A free function rather than an inline `match` so the menu's geometry stays one screenful.
 pub(super) fn spelling_block_height(menu: &ContextMenuState) -> f32 {
@@ -31,10 +37,9 @@ pub(super) fn spelling_block_height(menu: &ContextMenuState) -> f32 {
         return 0.0;
     };
     let rows = spelling.suggestions.len().min(CONTEXT_MENU_SPELLING_ROWS);
-    if rows == 0 {
-        return 0.0;
-    }
-    rows as f32 * 30.0 + 9.0
+    // +1 is the "Add to dictionary" row, which the block carries whether or not it has a correction
+    // above it.
+    (rows as f32 + 1.0) * CONTEXT_MENU_ROW_HEIGHT + CONTEXT_MENU_SEPARATOR_HEIGHT
 }
 
 /// The source offset under `point`, resolved from the rows painted during prepaint.

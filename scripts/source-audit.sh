@@ -2761,12 +2761,31 @@ assert arm.index("CONTEXT_MENU_SPELLING_ROW_IDS") < arm.index("context-cut"), (
     "corrections sit above Cut/Copy/Paste, which is the whole point of the feature"
 )
 assert arm.index("context-cut") < arm.index("context-copy"), "the existing rows keep their order"
-# No placeholder row. The corrections are resolved before the menu is built, so the block is either
-# exactly the rows it will keep or nothing at all; a row that is painted and then taken away is the
-# jump the report describes. The cache lookup is the only source, and the block is guarded on the
-# list being non-empty rather than on an Option being present.
+# No placeholder row. The corrections are resolved before the menu is built, so nothing is ever
+# painted and then taken away. Iteration 75 widened the contract (worklog D2): the block exists
+# whenever the menu carries a spelling answer at all, and it ends with the "Add to Dictionary" row
+# and a separator **even when no correction is offered** -- a word the platform flags but cannot
+# correct is exactly the word a reader wants to claim, and growing the row a frame after the menu
+# opened is the jump the reader forbade. `spelling_block_height` counts that row from the first
+# paint, with the corrections.
 assert "Checking spelling" not in arm, "the menu never waits for an answer"
-assert "spelling.suggestions.is_empty()" in arm, "an empty answer draws no block"
+assert (
+    "if let Some(spelling) = menu.spelling.as_ref() {" in arm
+), "the block exists whenever the menu carries a spelling answer"
+assert (
+    "spelling.suggestions.is_empty()" not in arm
+), "a flagged word with no correction still draws its Add to Dictionary row"
+assert (
+    "item_base(CONTEXT_MENU_ADD_TO_DICTIONARY_ID)" in arm
+    and ".child(\"Add to Dictionary\")" in arm
+    and "add_context_menu_word_to_dictionary" in arm
+), "the add row belongs to the spelling block"
+assert (
+    arm.index("CONTEXT_MENU_ADD_TO_DICTIONARY_ID") < arm.index("context-cut")
+), "the add row sits with the corrections, above Cut/Copy/Paste"
+assert (
+    "(rows as f32 + 1.0) * CONTEXT_MENU_ROW_HEIGHT + CONTEXT_MENU_SEPARATOR_HEIGHT" in source
+), "the height counts the add row from the first paint"
 # Right-click must not move the caret, so the offset comes from the painted rows and is carried on
 # the menu rather than read back from the selection. `request_context_menu_spelling` only *has* the
 # parameter, so asserting on its body would be satisfied by the signature alone -- the call site is

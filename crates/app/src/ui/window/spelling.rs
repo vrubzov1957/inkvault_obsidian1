@@ -18,7 +18,9 @@
 use super::*;
 use crate::models::spelling_state::{capitalization_plan, with_initial_capital};
 use crate::models::{AcceptOutcome, AcceptRefusal, RevertOutcome, SystemPlan};
-use crate::spelling::{self, ProposalDisposition, ProposedAnswer, SpellingCommand, popup_state};
+use crate::spelling::{
+    self, DictionaryAdd, ProposalDisposition, ProposedAnswer, SpellingCommand, popup_state,
+};
 use crate::ui::spelling_popup::{self, PopupInputs};
 
 impl WorkspaceWindow {
@@ -152,15 +154,17 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Whether the edit that just landed is a **word boundary**: a pure insertion of one space, one
-    /// newline, one tab, or Tab's indent unit (ADR-0090, second revision; ADR-0091 for the indent).
+    /// Whether the edit that just landed is a **word boundary**: a pure insertion of exactly one
+    /// character that is not a letter or a digit — the space, the tab, the newline, and every
+    /// punctuation mark, bracket, quote and dash (ADR-0090, second revision; the set widened in
+    /// iteration 75, ADR-0095, superseding handbook §7.1's enumerated boundary list).
     ///
-    /// These are the keys that close a word, and they are the keys the correction applies on — the
-    /// reader asked for exactly this set. Tab never inserts `"\t"` here: [`EditorAdapter::
-    /// indent_selection_or_insert`] inserts the four-space indent unit, so that literal is a
-    /// boundary too. A paste of `" "` is not a boundary: the platform input path reports a paste as
-    /// an insertion just like these, but a four-space paste is the one shape that now looks like a
-    /// Tab, and the plan's own guards make that misfire a no-op rather than a wrong correction.
+    /// These are the keystrokes that close a word, and they are the keystrokes the correction
+    /// applies on. Tab never inserts `"\t"` here: [`EditorAdapter::indent_selection_or_insert`]
+    /// inserts the four-space indent unit, so that literal stays a boundary in its own right. A
+    /// paste is a boundary only in the two shapes indistinguishable from typing — one separator
+    /// character, or the indent unit — and the plan's own guards make either misfire a no-op
+    /// rather than a wrong correction.
     #[must_use]
     fn boundary_inserted(&self, outcome: &EditOutcome) -> bool {
         if outcome.old_range.start != outcome.old_range.end {
@@ -175,10 +179,19 @@ impl WorkspaceWindow {
                     .editor
                     .slice(outcome.new_range.start.0..outcome.new_range.end.0)
             });
-        matches!(
-            inserted.as_deref(),
-            Some(" ") | Some("\n") | Some("\t") | Some("    ")
-        )
+        match inserted.as_deref() {
+            // Tab's indent unit: four bytes, all of them separators.
+            Some("    ") => true,
+            // Exactly one character that is not a letter or a digit.
+            Some(text) => {
+                let mut characters = text.chars();
+                match (characters.next(), characters.next()) {
+                    (Some(single), None) => !single.is_alphanumeric(),
+                    _ => false,
+                }
+            }
+            None => false,
+        }
     }
 
     /// The word the reader dismissed mid-typing has closed on a boundary (ADR-0093).
@@ -213,12 +226,22 @@ impl WorkspaceWindow {
     /// pass can re-apply what the reader took back out. This is AppKit's own semantic, which
     /// Simplenote inherits: a reverted substitution is a rejected one. A redo that puts the
     /// correction back leaves the text spelling it, and the record alone.
-    pub(super) fn veto_taken_back_correction(&mut self, document_id: DocumentId) -> bool {
-        let Some(applied) = self.spelling.applied.as_ref() else {
-            return false;
-        };
+    ///
+    /// The answer, when the undo really did restore the record's `original` verbatim at the same
+    /// start, is **where the restored word sits** (iteration 75, ADR-0096): Simplenote's undo
+    /// leaves the restored word selected, so the reader sees exactly what came back and can type
+    /// over it, take the next undo step, or dismiss the selection with an arrow key or a click.
+    /// The word is [`popup_state::reverted_word_range`]'s — the first alphanumeric run matching a
+    /// suppressed word, else the whole restored window — rebased onto the window's own start.
+    /// `None` is every other outcome: no record, another document, a correction that still
+    /// stands, or an undo that left the window spelling something else entirely.
+    pub(super) fn veto_taken_back_correction(
+        &mut self,
+        document_id: DocumentId,
+    ) -> Option<Range<SourceOffset>> {
+        let applied = self.spelling.applied.as_ref()?;
         if applied.document_id != document_id {
-            return false;
+            return None;
         }
         let correction_stands = self
             .vault
@@ -232,13 +255,39 @@ impl WorkspaceWindow {
                     == Some(applied.corrected.as_str())
             });
         if correction_stands {
-            return false;
+            return None;
         }
         let applied = self.spelling.applied.take().expect("checked above");
-        for word in applied.suppressed_words {
-            self.spelling.suppressed.insert((applied.document_id, word));
+        // The restored window: the undo puts `original` back at the corrected window's own start,
+        // so its end is that start plus the original's length — the two lengths need not agree.
+        let restored = SourceOffset(applied.range.start.0)
+            ..SourceOffset(applied.range.start.0 + applied.original.len());
+        let within = popup_state::reverted_word_range(&applied.original, &applied.suppressed_words);
+        for word in &applied.suppressed_words {
+            self.spelling
+                .suppressed
+                .insert((applied.document_id, word.clone()));
         }
-        true
+        // Only an undo that restored the record's own text selects the word: anything else is an
+        // undo of some later keystroke, and yanking the selection then would be a theft.
+        let restored_spells = self
+            .vault
+            .documents
+            .get(&document_id)
+            .is_some_and(|document| {
+                document
+                    .editor
+                    .slice(restored.start.0..restored.end.0)
+                    .as_deref()
+                    == Some(applied.original.as_str())
+            });
+        if !restored_spells {
+            return None;
+        }
+        Some(
+            SourceOffset(restored.start.0 + within.start)
+                ..SourceOffset(restored.start.0 + within.end),
+        )
     }
 
     /// Handbook §8.5: an edit landed. Close a popup the edit invalidated, then look at the new
@@ -592,6 +641,39 @@ impl WorkspaceWindow {
                     &crate::spelling::user_dictionary_lines(),
                 ),
             ))
+    }
+
+    /// Claim `word` for the reader: put it in the user dictionary and make the editor answer again.
+    ///
+    /// The word is **not** pushed into the platform's own dictionary. macOS can be taught a word
+    /// (`NSSpellChecker`'s `learnWord`) but it cannot be made to forget one, so a reader who later
+    /// takes the word out of the list here would find the underline still gone and the removal
+    /// apparently broken. Subtracting the claimed words from the platform's answer instead keeps
+    /// "add" and "remove" symmetric, and it is the same gesture on every platform.
+    ///
+    /// The outcome is spoken aloud in the status bar in every branch, including the two that do
+    /// nothing: a word the dictionary cannot hold (shorter than three characters, a mixed alphabet,
+    /// digits — handbook §7.2) is not something the reader can be left to discover by watching an
+    /// underline that never goes away.
+    pub(super) fn add_word_to_dictionary(&mut self, word: &str, cx: &mut Context<Self>) {
+        let message = match crate::spelling::add_to_user_dictionary(word) {
+            Ok(DictionaryAdd::Added) => {
+                self.refresh_spelling_dictionary();
+                format!("“{word}” added to the dictionary")
+            }
+            Ok(DictionaryAdd::AlreadyKnown) => {
+                format!("“{word}” was already in the dictionary")
+            }
+            Ok(DictionaryAdd::NotAWord) => {
+                format!("“{word}” is not a word the dictionary can hold")
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not save the spelling user dictionary");
+                format!("Could not add “{word}”: {error}")
+            }
+        };
+        self.app.status_message = Some(message);
+        cx.notify();
     }
 
     /// `Escape` (or the popup's close button) while a plan or a correction is on screen (handbook

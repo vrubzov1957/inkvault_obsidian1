@@ -1,6 +1,6 @@
 use async_channel::{Receiver, Sender};
 use inkvault_core::{DocumentId, Revision, SourceOffset};
-use std::{ops::Range, sync::Arc, thread, time::Duration};
+use std::{collections::BTreeSet, ops::Range, sync::Arc, thread, time::Duration};
 
 const SPELLCHECK_DEBOUNCE: Duration = Duration::from_millis(180);
 const MAX_MISSPELLINGS: usize = 2_048;
@@ -11,6 +11,14 @@ pub struct SpellcheckRequest {
     pub document_id: DocumentId,
     pub revision: Revision,
     pub source: Arc<str>,
+    /// The words the reader has claimed — the contents of the user dictionary at the time the pass
+    /// was asked for.
+    ///
+    /// The platform's checker knows nothing about them, so the pass subtracts them itself. It does
+    /// that here rather than at each consumer because `SpellcheckResult::ranges` feeds three
+    /// surfaces — the red wave, the right-click menu and the autocorrect plan — and a word that is
+    /// clean for one and misspelled for another is the bug this avoids.
+    pub claimed: Arc<BTreeSet<String>>,
 }
 
 /// One whole-document spell-check pass, as a platform backend answers it.
@@ -97,6 +105,7 @@ fn worker_loop(rx: Receiver<SpellcheckRequest>, tx: Sender<SpellcheckResult>) {
                     .into_iter()
                     .take(MAX_MISSPELLINGS)
                     .filter_map(|range| utf16_range_to_source(&request.source, range))
+                    .filter(|range| !word_is_claimed(&request.source, range, &request.claimed))
                     .collect::<Vec<_>>()
                     .into(),
                 normalize_suggestions(scan.suggestions).into(),
@@ -170,6 +179,19 @@ fn platform_spellcheck(_source: &str) -> Result<SpellcheckScan, String> {
     Err("system spell checking is available on macOS and Windows".into())
 }
 
+/// Whether the word inside `range` is one the reader has claimed.
+///
+/// A range the source no longer covers is not claimed: it cannot be read, so it cannot be matched,
+/// and the honest answer is the one that leaves the pass's own judgement alone.
+fn word_is_claimed(source: &str, range: &Range<SourceOffset>, claimed: &BTreeSet<String>) -> bool {
+    if claimed.is_empty() {
+        return false;
+    }
+    source
+        .get(range.start.0..range.end.0)
+        .is_some_and(|word| claimed.contains(&word.to_lowercase()))
+}
+
 fn utf16_range_to_source(source: &str, range: Range<usize>) -> Option<Range<SourceOffset>> {
     let start = utf16_offset_to_byte(source, range.start)?;
     let end = utf16_offset_to_byte(source, range.end)?;
@@ -235,6 +257,59 @@ mod tests {
             .collect::<Vec<_>>();
         let capped = dedupe_suggestions("typo", values);
         assert_eq!(capped.len(), MAX_SUGGESTIONS);
+    }
+
+    fn claimed(words: &[&str]) -> BTreeSet<String> {
+        words.iter().map(|word| word.to_lowercase()).collect()
+    }
+
+    /// A word the reader has claimed is not misspelled any more, whatever the platform says.
+    #[test]
+    fn a_claimed_word_is_not_reported_as_a_misspelling() {
+        let source = "smaple sentnce";
+        let claimed = claimed(&["smaple"]);
+        assert!(word_is_claimed(
+            source,
+            &(SourceOffset(0)..SourceOffset(6)),
+            &claimed
+        ));
+        assert!(!word_is_claimed(
+            source,
+            &(SourceOffset(7)..SourceOffset(14)),
+            &claimed
+        ));
+    }
+
+    /// The lookup is case-insensitive, because the dictionary lowercases on the way in and the
+    /// document spells a word the way the reader typed it.
+    #[test]
+    fn claiming_is_matched_case_insensitively() {
+        let claimed = claimed(&["крейт"]);
+        assert!(word_is_claimed(
+            "Крейт",
+            &(SourceOffset(0)..SourceOffset(10)),
+            &claimed
+        ));
+    }
+
+    /// A range the source no longer covers is left alone rather than guessed at.
+    #[test]
+    fn a_range_outside_the_source_is_not_claimed() {
+        let claimed = claimed(&["smaple"]);
+        assert!(!word_is_claimed(
+            "ab",
+            &(SourceOffset(0)..SourceOffset(40)),
+            &claimed
+        ));
+    }
+
+    #[test]
+    fn an_empty_dictionary_claims_nothing() {
+        assert!(!word_is_claimed(
+            "smaple",
+            &(SourceOffset(0)..SourceOffset(6)),
+            &BTreeSet::new()
+        ));
     }
 
     #[test]

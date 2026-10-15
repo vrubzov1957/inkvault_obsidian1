@@ -1,5 +1,36 @@
 # Changelog
 
+## Iteration 75 — a quieter correction popup, Add to Dictionary, the reader's dictionary in Settings, a wider autocorrect boundary, and an undo that shows what it restored — 2026-10-15
+
+- Restyled the **plan popup**: rounder corners (`rounded_lg`), the correction in the ordinary text
+  colour at ordinary weight — the accent colour and semibold were written for the old three-line
+  popup and read as noise on the single-line one — and a barely-visible 1 px vertical divider
+  between the correction and the close button, the same token the status bar uses to separate
+  plugins from system items (ADR-0095).
+- Added **Add to Dictionary** to the editor's right-click context menu on a flagged word. The row
+  exists whenever the menu carries a spelling answer — including a flagged word with no correction
+  to offer — and the menu's height counts it from the first paint, so the menu never jumps. The
+  word is written to `spelling-user-dictionary.json` (atomically, capped, honest about words the
+  normaliser refuses), the spell-check worker then filters claimed words out of its answer — one
+  filtered answer for the red wave, the menu and the autocorrect plan — and macOS's `learnWord` is
+  attempted additionally, its failure logged, never surfaced, because it cannot be undone and the
+  reader asked for removable words.
+- Added **Settings → User Dictionary**: the claimed words listed with their count, a one-click ×
+  per row, an empty state, and the explanation that a removed word returns to the wave. The same
+  JSON both surfaces edit; each re-reads before it writes.
+- Widened the **autocorrect boundary** from space/tab/newline to **every character that is not a
+  letter or a digit** — a comma, a bracket, a dash, a quote close a word exactly the way the space
+  does. The typing path and the Escape-dismissal word runs are deliberately untouched, so
+  hyphenated words stay whole and dismissed words stay dismissed.
+- After `cmd+z` takes a correction back out, the **restored word is selected** — Simplenote's
+  gesture: the reader sees exactly what came back, typing replaces it, and an arrow key or a click
+  dismisses the selection like any other. The selection covers only the changed word (or the whole
+  restored window when the word carries decoration) and never the boundary character that closed
+  the correction; an undo of some later keystroke never yanks the selection (ADR-0096).
+- Added ADR-0095, which supersedes three handbook rules (the popup's §11.1 accent/semibold row,
+  §11.5's weight-based accessibility rule, §7.1's enumerated boundary list) and quotes them;
+  added ADR-0096, which extends ADR-0093's veto with the selection.
+
 ## Iteration 74 — three built-in shell profiles, a find reveal that lands on its hit, and a scrollbar with the default cursor — 2026-10-15
 
 - Added three built-in **shell profiles** — `Standard`, `Code` and `Notes` — selected per vault and

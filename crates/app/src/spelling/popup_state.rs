@@ -36,8 +36,11 @@ pub const BOUNDARY_SLACK_BYTES: usize = 4;
 /// `ranges` are the pass's misspelled ranges in the **current** document's byte space, `source`
 /// the document's text as it stands now, `caret` where the reader is. The word is the range the
 /// caret has just left: the caret at or past the word's end, at most one boundary insertion of
-/// slack behind it, and **only whitespace** between the word and the caret — a tail with a letter
-/// in it is a different word, not this word's boundary.
+/// slack behind it, and **only separators** between the word and the caret — a tail with a letter
+/// or a digit in it is a different word, not this word's boundary. A separator is any character
+/// that is not a letter or a digit ([`is_word_separator`], iteration 75): the space still
+/// qualifies, and so does the comma, the bracket, the dash — every keystroke that closes a word
+/// without being one.
 ///
 /// `separator_required` is the deferred apply's stricter form. The caret exactly at the word's end
 /// is the *typing* state — the reader may still be writing the word, and that is the popup's
@@ -56,11 +59,63 @@ pub fn closed_word_range(
             caret.0 > range.start.0
                 && caret.0 <= range.end.0.saturating_add(BOUNDARY_SLACK_BYTES)
                 && source.get(range.end.0..caret.0).is_some_and(|tail| {
-                    tail.chars().all(char::is_whitespace)
-                        && (!separator_required || !tail.is_empty())
+                    tail.chars().all(is_word_separator) && (!separator_required || !tail.is_empty())
                 })
         })
         .cloned()
+}
+
+/// A character that closes a word without being part of one (iteration 75, ADR-0095).
+///
+/// Everything that is not a letter or a digit: the space, the tab, the newline, and every
+/// punctuation mark, bracket, quote and dash. Handbook §7.1 enumerated a narrower boundary set;
+/// the reader asked for the wider one, and the wider one contains it — every character the old
+/// list named is still a separator here, so no behaviour is lost, only gained.
+#[must_use]
+fn is_word_separator(character: char) -> bool {
+    !character.is_alphanumeric()
+}
+
+/// The word inside the restored window that undo should select (iteration 75, ADR-0096).
+///
+/// The reader took a correction back out with `cmd+z`; the text is the record's `original` again,
+/// and the selection should land on the word that changed — not on the whole window, which in a
+/// multi-word proposal still holds the unchanged words, and not past it. The answer is the first
+/// alphanumeric run of `original` whose lowercase form is one of `suppressed_words` (the
+/// correction's own source words, lowercased — the same form the suppression set is keyed by), so
+/// case rides along and the changed word is found even when it is not the window's first.
+///
+/// When no run matches — a capitalization plan's word carries leading decoration («делать, whose
+/// letter run is «делать» but whose suppressed word is the whole ««делать»») — the whole window
+/// is the answer: selecting it is honest, and the reader asked for the restored word, which with
+/// its decoration *is* the window. Byte offsets into `original`, so the caller adds the window's
+/// own start.
+#[must_use]
+pub fn reverted_word_range(original: &str, suppressed_words: &[String]) -> Range<usize> {
+    let mut index = 0;
+    while let Some(character) = original[index..].chars().next() {
+        if !character.is_alphanumeric() {
+            index += character.len_utf8();
+            continue;
+        }
+        let start = index;
+        let mut end = index + character.len_utf8();
+        while let Some(next) = original[end..].chars().next() {
+            if !next.is_alphanumeric() {
+                break;
+            }
+            end += next.len_utf8();
+        }
+        let word = &original[start..end];
+        if suppressed_words
+            .iter()
+            .any(|known| *known == word.to_lowercase())
+        {
+            return start..end;
+        }
+        index = end;
+    }
+    0..original.len()
 }
 
 /// What the engine said, and what the popup did with it.
@@ -1034,6 +1089,90 @@ mod tests {
             closed_word_range(&ranges, SourceOffset(15), "делаь     ", true),
             None,
             "five separators put the caret past the boundary slack"
+        );
+    }
+
+    /// Iteration 75 (ADR-0095): punctuation closes a word exactly the way the space does. «делаь»
+    /// is ten bytes; «—» is three, so the dash is the slack's widest honest customer.
+    #[test]
+    fn a_punctuation_boundary_closes_the_word_the_way_the_space_does() {
+        let ranges = [SourceOffset(0)..SourceOffset(10)];
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(11), "делаь,", true),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "the comma is the boundary"
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(14), "делаь —", true),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "the em dash is three bytes, inside the four-byte slack"
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(12), "делаь, ", true),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "comma plus space is still only separators"
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(11), "делаь(", true),
+            Some(SourceOffset(0)..SourceOffset(10)),
+            "an opening bracket is a boundary too, not only a closing one"
+        );
+    }
+
+    /// Iteration 75 (ADR-0095): a letter or a digit in the tail is still a different word, not
+    /// this word's boundary — the widened rule is "everything except letters and digits".
+    #[test]
+    fn a_letter_or_a_digit_in_the_tail_is_still_not_the_boundary() {
+        let ranges = [SourceOffset(0)..SourceOffset(10)];
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(13), "делаь по", true),
+            None,
+            "a letter in the tail"
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(12), "делаь 2", true),
+            None,
+            "a digit in the tail"
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(11), "делаь2", true),
+            None,
+            "a digit glued straight onto the word"
+        );
+    }
+
+    /// ADR-0096: the word undo selects inside the restored window is the correction's own source
+    /// word — the first alphanumeric run matching a suppressed word, case-insensitively.
+    #[test]
+    fn the_reverted_word_is_the_suppressed_word_inside_the_window() {
+        // «через » is eleven bytes (five Cyrillic letters and a space), so «тчерез» sits at
+        // 11..23 in the restored window.
+        assert_eq!(
+            reverted_word_range("через тчерез", &["тчерез".to_owned()]),
+            11..23,
+            "the changed word, not the whole window"
+        );
+        assert_eq!(
+            reverted_word_range("Тчерез", &["тчерез".to_owned()]),
+            0..12,
+            "the match is case-insensitive, like the suppression set"
+        );
+    }
+
+    /// ADR-0096: when no letter run matches — a capitalization plan's word carries leading
+    /// decoration, whose suppressed word is the whole decorated form — the whole window is the
+    /// honest answer, and so is an empty suppression list.
+    #[test]
+    fn a_reverted_word_with_no_matching_run_falls_back_to_the_whole_window() {
+        assert_eq!(
+            reverted_word_range("«делать", &["«делать".to_owned()]),
+            0..14,
+            "the letter run «делать» does not equal the decorated suppressed word"
+        );
+        assert_eq!(
+            reverted_word_range("через тчерез", &[]),
+            0..23,
+            "nothing suppressed, nothing to narrow to"
         );
     }
 

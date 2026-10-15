@@ -35,6 +35,30 @@ impl WorkspaceWindow {
         self.spellcheck_suggestions.clear();
     }
 
+    /// Re-read the user dictionary and make every surface that depends on it answer again.
+    ///
+    /// Three things have to happen together, which is why they are one function:
+    ///
+    /// * the cached set is replaced, so the *next* pass skips the new word;
+    /// * `spellcheck_requested` is cleared, because [`Self::maybe_dispatch_spellcheck`] answers "no
+    ///   work to do" whenever it still holds the revision it already asked about — without this the
+    ///   pass never runs again and the underline the reader just dismissed stays on screen;
+    /// * the autocorrect worker is told, which is what [`Self::sync_spelling_user_dictionary`] has
+    ///   always done on its own.
+    ///
+    /// Returns whether the cached set actually changed, so a caller that wrote the file can tell a
+    /// real change from a no-op.
+    pub(super) fn refresh_spelling_dictionary(&mut self) -> bool {
+        let claimed = crate::spelling::claimed_words();
+        let changed = *self.spellcheck_claimed_words != claimed;
+        if changed {
+            self.spellcheck_claimed_words = Arc::new(claimed);
+            self.spellcheck_requested = None;
+        }
+        self.sync_spelling_user_dictionary();
+        changed
+    }
+
     pub(super) fn maybe_dispatch_spellcheck(&mut self) -> bool {
         // The pass serves two surfaces: the red wave, which paints only while its own setting is on,
         // and the autocorrect plan (ADR-0090), which the paint path gates separately. Either setting
@@ -82,6 +106,7 @@ impl WorkspaceWindow {
             document_id,
             revision,
             source: Arc::<str>::from(source),
+            claimed: self.spellcheck_claimed_words.clone(),
         };
         if self.spellcheck_worker.requests.try_send(request).is_ok() {
             if self.app.diagnostics {

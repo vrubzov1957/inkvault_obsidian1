@@ -82,6 +82,25 @@ impl UserDictionary {
         self.words.iter().map(String::as_str)
     }
 
+    /// Add `raw` to the dictionary.
+    ///
+    /// Returns `true` only when the dictionary actually gained a word — so `false` covers both "it
+    /// was already there" and "this is not a shape the dictionary stores" (handbook §7.2: too short,
+    /// a mixed alphabet, digits). Both leave the dictionary unchanged, and a caller that needs to
+    /// tell them apart asks [`Self::contains_lower`] afterwards.
+    ///
+    /// Refuses to grow past [`USER_DICTIONARY_MAX_WORDS`] rather than evicting: the cap is the
+    /// reader's own list staying bounded, and silent eviction would make a removal look like a bug.
+    pub fn insert(&mut self, raw: &str) -> bool {
+        let Some(word) = normalize(raw) else {
+            return false;
+        };
+        if !self.words.contains(&word) && self.words.len() >= USER_DICTIONARY_MAX_WORDS {
+            return false;
+        }
+        self.words.insert(word)
+    }
+
     /// Parse schema 1 (handbook §8.8).
     pub fn from_json(text: &str) -> Result<Self, UserDictError> {
         let raw: RawDictionary =
@@ -158,6 +177,51 @@ fn normalize(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserting_a_word_grows_the_dictionary_once() {
+        let mut dictionary = UserDictionary::new();
+        assert!(dictionary.insert(" Крейт "), "a new word is added");
+        assert_eq!(dictionary.words().collect::<Vec<_>>(), ["крейт"]);
+        assert!(
+            !dictionary.insert("крейт"),
+            "the same word again leaves it unchanged"
+        );
+        assert_eq!(dictionary.len(), 1);
+    }
+
+    #[test]
+    fn an_entry_that_is_not_a_token_is_not_inserted() {
+        let mut dictionary = UserDictionary::new();
+        assert!(!dictionary.insert("ab"), "too short");
+        assert!(!dictionary.insert("1234"), "digits");
+        assert!(!dictionary.insert("x_y"), "mixed");
+        assert!(dictionary.is_empty());
+        assert!(
+            !dictionary.contains_lower("ab"),
+            "a refused word is not silently held"
+        );
+    }
+
+    #[test]
+    fn a_full_dictionary_refuses_to_grow_rather_than_evicting() {
+        let mut dictionary = UserDictionary::from_lines(
+            &(0..USER_DICTIONARY_MAX_WORDS)
+                .map(|index| format!("word{}", to_letters(index)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        assert_eq!(dictionary.len(), USER_DICTIONARY_MAX_WORDS);
+        assert!(
+            !dictionary.insert("zzzz"),
+            "at the cap a new word is refused"
+        );
+        assert_eq!(
+            dictionary.len(),
+            USER_DICTIONARY_MAX_WORDS,
+            "nothing was evicted"
+        );
+    }
 
     #[test]
     fn a_saved_dictionary_round_trips() {

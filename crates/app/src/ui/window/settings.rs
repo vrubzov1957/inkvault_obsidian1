@@ -156,6 +156,63 @@ impl SettingsWindow {
         }
     }
 
+    /// One claimed word, with the × that forgets it.
+    ///
+    /// The × is a plain button with no confirmation: what it removes is a word the reader typed once
+    /// and can type again, and the row *is* the confirmation — the word sits next to it. A dialog
+    /// here would cost more attention than the mistake it could prevent.
+    fn dictionary_word_row(&self, word: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let owned = word.to_owned();
+        div()
+            .min_h(rems(38.0 / 16.0))
+            .py_1()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .text_size(ui_text_px(&self.settings, 12.5))
+                    .text_color(TEXT)
+                    .child(owned.clone()),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-dictionary-remove-{owned}"
+                    )))
+                    .size(rems(22.0 / 16.0))
+                    .flex_none()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.remove_dictionary_word(&owned, cx);
+                    }))
+                    .child(icons::icon(icons::CLOSE, 12.0, ICON_MUTED)),
+            )
+    }
+
+    /// Forget one claimed word, and let the editor answer again.
+    ///
+    /// The file is written here, but the *underline* is the workspace's business: it caches the same
+    /// list and has to re-run its pass, or the word stays clean until something unrelated happens to
+    /// invalidate the cache. [`Self::apply_to_workspace`] is what reaches it.
+    fn remove_dictionary_word(&mut self, word: &str, cx: &mut Context<Self>) {
+        self.spelling_status = match crate::spelling::remove_from_user_dictionary(word) {
+            Ok(true) => Some(format!("“{word}” removed.")),
+            Ok(false) => Some(format!("“{word}” was not in the dictionary.")),
+            Err(error) => Some(format!("Could not save the dictionary: {error}")),
+        };
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
     /// The profile selector row: the first row of the Interface section.
     ///
     /// It leads the section because it decides what the rows *under* it mean: a reader who wonders
@@ -364,11 +421,14 @@ impl SettingsWindow {
                     .read_aloud_backend_from_settings()
                     .unwrap_or(SpeechBackend::System);
                 workspace.search.loose_search = settings.loose_search;
-                // The ignored-word list is a file, not a settings field, so the workspace's worker
-                // is told to re-read it whenever settings are written. The command coalesces, and a
-                // few hundred bytes is cheap enough to re-read on every change rather than tracking
-                // whether this particular change touched it.
-                workspace.sync_spelling_user_dictionary();
+                // The ignored-word list is a file, not a settings field, so the workspace is told to
+                // re-read it whenever settings are written — and a re-read now also means "the
+                // pass's own answer is stale", so the cached list is replaced and the next pass is
+                // allowed to run again. That is what makes a word taken out of the list become an
+                // underlined word again instead of a silently clean one. The command coalesces, and
+                // a few hundred bytes is cheap enough to re-read on every change rather than
+                // tracking whether this particular change touched it.
+                workspace.refresh_spelling_dictionary();
                 workspace.app.sidebar_visible = settings.sidebar_visible;
                 workspace.vault.tree_sort = tree_sort;
                 workspace.sidebar_resize_active = false;
@@ -2173,6 +2233,49 @@ impl SettingsWindow {
                         )),
                     );
             }
+            SettingsSection::UserDictionary => {
+                // Read at paint time rather than cached: this is the one section whose whole content
+                // is a file the workspace also writes, and a cached copy would go stale the moment
+                // the reader claims a word from the editor's right-click menu.
+                let words = crate::spelling::claimed_words();
+                let count = words.len();
+                card = card.child(
+                    div()
+                        .py_4()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .text_size(ui_text_px(&self.settings, 11.5))
+                        .line_height(rems(18.0 / 16.0))
+                        .text_color(TEXT_MUTED)
+                        .child(format!(
+                            "{count} word{} the checker will not flag again.",
+                            if count == 1 { "" } else { "s" }
+                        ))
+                        .child(
+                            "Right-click a marked word and choose Add to Dictionary, or type them \
+                             into Editor → Ignored words. Removing one here marks it again.",
+                        ),
+                );
+                if words.is_empty() {
+                    card = card.child(
+                        div()
+                            .py_6()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(ui_text_px(&self.settings, 12.0))
+                            .text_color(TEXT_MUTED)
+                            .child("Nothing here yet."),
+                    );
+                } else {
+                    for word in words.iter() {
+                        card = card
+                            .child(div().h(px(1.0)).bg(BORDER))
+                            .child(self.dictionary_word_row(word, cx));
+                    }
+                }
+            }
             SettingsSection::Hotkeys => {
                 card = card.child(
                     div()
@@ -2616,6 +2719,7 @@ impl Render for SettingsWindow {
             .child(self.nav_item(SettingsSection::Interface, cx))
             .child(self.nav_item(SettingsSection::Editor, cx))
             .child(self.nav_item(SettingsSection::FilesAndLinks, cx))
+            .child(self.nav_item(SettingsSection::UserDictionary, cx))
             .child(self.nav_item(SettingsSection::Hotkeys, cx))
             .child(
                 div()

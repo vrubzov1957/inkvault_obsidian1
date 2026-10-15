@@ -16,16 +16,21 @@
 //! exists; handing the renderer the one line it needs is what keeps a stale range out of the tree.
 //!
 //! Colours come from the roles the editor's context menu already uses (ADR-0043): the popup is a
-//! menu surface, and inventing a parallel set of tokens for it would let the two drift. The one
-//! thing the popup needs that the menu does not is "these words changed", and that is expressed
-//! with the accent role **and** a heavier weight, so the change survives a monochrome screenshot
-//! and a colour-blind reader (handbook §11.5).
+//! menu surface, and inventing a parallel set of tokens for it would let the two drift.
+//!
+//! **The correction is drawn in the ordinary text colour and the ordinary weight** (ADR-0095). The
+//! handbook's §11.1/§11.5 rule — accent colour plus `semibold` — was written for a popup that carried
+//! a hint line and a paragraph of prose under the correction, and in that context weight and colour
+//! were the only thing telling the changed words apart from their surroundings. This popup is one line
+//! that contains *nothing but* the correction, so there is no longer anything inside the surface for
+//! it to be distinguished from, and what the accent and the weight were doing was decoration. The
+//! accessibility label is a separate string and is unaffected.
 
 use super::icons;
-use super::shell::{ACCENT, BG_HOVER, BG_TAB, BORDER, ICON_MUTED, TEXT};
+use super::shell::{BG_HOVER, BG_TAB, BORDER, ICON_MUTED, TEXT};
 use gpui::{
-    App, Bounds, Div, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Size,
-    Stateful, Window, div, prelude::*, px,
+    App, Bounds, Div, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Size, Stateful,
+    Window, div, prelude::*, px,
 };
 
 /// The widest the popup may be, in logical pixels (handbook §11.1).
@@ -40,8 +45,20 @@ const PAD_VERTICAL: f32 = 6.0;
 const PAD_HORIZONTAL: f32 = 10.0;
 /// The close button's box, square.
 const CLOSE_BUTTON: f32 = 18.0;
-/// The gap between the replacement and the close button.
+/// The gap between the replacement and the close button, and again between the replacement and the
+/// rule that separates them.
 const CLOSE_GAP: f32 = 6.0;
+/// The rule's width. One logical pixel, like the status bar's section divider.
+const DIVIDER_WIDTH: f32 = 1.0;
+/// The rule's opacity. Deliberately faint: it separates two things that belong to the same surface,
+/// and the same `BORDER.with_alpha` value is what the activity rail draws between its system modes
+/// and the commands a plugin contributes.
+const DIVIDER_ALPHA: f32 = 0.35;
+/// The rule's height, as a fraction of the popup's own content height.
+///
+/// A fraction rather than a pixel count so it tracks the editor's font size and the interface zoom
+/// without a second constant to keep in step with them.
+const DIVIDER_HEIGHT_FRACTION: f32 = 0.72;
 /// Line-height multiple for the correction. The text is one line by construction — it is at most a
 /// handful of words — so this is the whole of its height.
 const CORRECTION_LINE: f32 = 1.4;
@@ -83,11 +100,20 @@ impl PopupInputs<'_> {
     ///
     /// Estimated from the replacement's character count rather than measured — see
     /// [`CORRECTION_ADVANCE`] for why that is the whole answer and not a shortcut.
+    ///
+    /// The rule's own width and the gap on its left are reserved here as well, for the same reason
+    /// the close button's box is: a surface that reserves its controls up front cannot squeeze one
+    /// of them out at the narrow end of the range.
     #[must_use]
     pub fn width(&self) -> f32 {
         let advance = (self.editor_font_size - 1.0).max(1.0) * CORRECTION_ADVANCE;
         let characters = self.replacement.chars().count().max(1) as f32;
-        let wanted = PAD_HORIZONTAL * 2.0 + characters * advance + CLOSE_GAP + CLOSE_BUTTON;
+        let wanted = PAD_HORIZONTAL * 2.0
+            + characters * advance
+            + CLOSE_GAP
+            + DIVIDER_WIDTH
+            + CLOSE_GAP
+            + CLOSE_BUTTON;
         (wanted * self.zoom)
             .clamp(MIN_WIDTH, MAX_WIDTH)
             .min(f32::from(self.viewport.size.width))
@@ -200,6 +226,9 @@ where
     let replacement = inputs.replacement.to_owned();
     let text_size = inputs.correction_text_size();
     let zoom = inputs.zoom;
+    // The rule is as tall as a fraction of what sits between the popup's own padding, so it grows
+    // with the editor's font size and the zoom without a second constant to keep in step.
+    let content_height = f32::from(size.height) - PAD_VERTICAL * 2.0 * zoom;
 
     div()
         .id("spelling-popup")
@@ -209,7 +238,7 @@ where
         .w(size.width)
         .px(px(PAD_HORIZONTAL * zoom))
         .py(px(PAD_VERTICAL * zoom))
-        .rounded_md()
+        .rounded_lg()
         .bg(BG_TAB)
         .border_1()
         .border_color(BORDER)
@@ -218,18 +247,26 @@ where
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
         .gap(px(CLOSE_GAP * zoom))
         .text_size(text_size)
         .text_color(TEXT)
         .on_mouse_down(MouseButton::Left, on_keep)
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_color(ACCENT)
-                .font_weight(FontWeight::SEMIBOLD)
                 .child(SharedString::from(replacement)),
+        )
+        .child(
+            // The rule the reader asked for: the close button is a control over the sentence, not
+            // part of it, and a gap alone reads as spacing inside one run of content.
+            div()
+                .flex_none()
+                .w(px(DIVIDER_WIDTH * zoom))
+                .h(px((content_height * DIVIDER_HEIGHT_FRACTION).max(1.0)))
+                .bg(BORDER.with_alpha(DIVIDER_ALPHA)),
         )
         .child(
             div()
@@ -431,6 +468,29 @@ mod tests {
         assert!(narrowest.width() >= PAD_HORIZONTAL * 2.0 + CLOSE_GAP + CLOSE_BUTTON);
         let widest = inputs("aaaa", bounds(0.0, 100.0, 40.0, 20.0), viewport());
         assert!(widest.width() >= narrowest.width());
+    }
+
+    /// The rule that separates the correction from the close button has room of its own at the
+    /// narrow end of the range, so a one-letter correction cannot squeeze it (or the button past it)
+    /// out of the surface.
+    #[test]
+    fn the_divider_room_is_reserved_at_the_narrow_end_of_the_width_range() {
+        let narrowest = inputs("a", bounds(0.0, 100.0, 40.0, 20.0), viewport());
+        assert!(
+            narrowest.width()
+                >= PAD_HORIZONTAL * 2.0 + CLOSE_GAP + DIVIDER_WIDTH + CLOSE_GAP + CLOSE_BUTTON,
+            "the divider and its two gaps must fit inside {width}",
+            width = narrowest.width()
+        );
+    }
+
+    /// A wider correction is a wider popup, never a narrower one — the reserved room is a floor, so
+    /// adding the divider did not change what the width grows with.
+    #[test]
+    fn the_width_still_grows_with_the_correction() {
+        let short = inputs("ab", bounds(0.0, 100.0, 40.0, 20.0), viewport());
+        let long = inputs("abcdefgh", bounds(0.0, 100.0, 40.0, 20.0), viewport());
+        assert!(long.width() > short.width());
     }
 
     #[test]

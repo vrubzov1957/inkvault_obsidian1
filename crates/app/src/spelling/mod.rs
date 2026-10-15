@@ -28,7 +28,7 @@ pub use worker::{
 };
 
 use inkvault_core::spelling::UserDictionary;
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 /// Where the reader's own words are kept (handbook §8.8).
 ///
@@ -52,6 +52,75 @@ pub fn user_dictionary_lines() -> String {
     UserDictionary::from_json(&text)
         .map(|dictionary| dictionary.to_lines())
         .unwrap_or_default()
+}
+
+/// The dictionary as it stands on disk.
+#[must_use]
+pub fn user_dictionary() -> UserDictionary {
+    UserDictionary::from_lines(&user_dictionary_lines())
+}
+
+/// The words the reader has claimed, in the shape the spell-check pass needs to skip them.
+///
+/// Lowercased by [`UserDictionary`] on the way in, so the pass's own lowercasing meets it exactly.
+#[must_use]
+pub fn claimed_words() -> BTreeSet<String> {
+    user_dictionary().words().map(str::to_owned).collect()
+}
+
+/// What [`add_to_user_dictionary`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictionaryAdd {
+    /// The word is new, and it is on disk.
+    Added,
+    /// The word was already claimed. Nothing was written.
+    AlreadyKnown,
+    /// The word is not a shape this dictionary stores, so it cannot be claimed this way.
+    NotAWord,
+}
+
+/// Claim `word` for the reader: put it in the user dictionary and save.
+///
+/// The dictionary is read from disk and written back as a whole rather than appended to, because the
+/// file is the same one the Settings field edits and the two surfaces must not disagree about what
+/// is in it.
+///
+/// A word the dictionary refuses — shorter than three characters, a mixed alphabet, digits
+/// (handbook §7.2) — is reported as [`DictionaryAdd::NotAWord`] rather than reported as done, so the
+/// caller can say so instead of leaving the underline to disappear on its own.
+pub fn add_to_user_dictionary(word: &str) -> Result<DictionaryAdd, String> {
+    let mut dictionary = user_dictionary();
+    if dictionary.insert(word) {
+        save_user_dictionary(&dictionary)?;
+        return Ok(DictionaryAdd::Added);
+    }
+    Ok(if dictionary.contains_lower(&word.to_lowercase()) {
+        DictionaryAdd::AlreadyKnown
+    } else {
+        DictionaryAdd::NotAWord
+    })
+}
+
+/// Forget `word`, and save.
+///
+/// Returns `true` when the dictionary actually lost something, so the caller can tell "removed" from
+/// "was never there" without reading the file again.
+pub fn remove_from_user_dictionary(word: &str) -> Result<bool, String> {
+    let dictionary = user_dictionary();
+    let kept = dictionary
+        .words()
+        .filter(|existing| **existing != word.to_lowercase())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if kept.len() == dictionary.len() {
+        return Ok(false);
+    }
+    let mut rebuilt = UserDictionary::new();
+    for entry in kept {
+        rebuilt.insert(&entry);
+    }
+    save_user_dictionary(&rebuilt)?;
+    Ok(true)
 }
 
 #[cfg(test)]

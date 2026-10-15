@@ -143,7 +143,7 @@ use inkvault_search_index::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
     path::PathBuf,
     rc::Rc,
@@ -777,6 +777,7 @@ enum SettingsSection {
     Interface,
     Editor,
     FilesAndLinks,
+    UserDictionary,
     Hotkeys,
     CorePlugins,
     CommunityPlugins,
@@ -790,6 +791,7 @@ impl SettingsSection {
             Self::Interface => "Interface",
             Self::Editor => "Editor",
             Self::FilesAndLinks => "Files & Links",
+            Self::UserDictionary => "User Dictionary",
             Self::Hotkeys => "Hotkeys",
             Self::CorePlugins => "Core Plugins",
             Self::CommunityPlugins => "Community Plugins",
@@ -803,6 +805,7 @@ impl SettingsSection {
             Self::Interface => SettingsSectionPreference::Interface,
             Self::Editor => SettingsSectionPreference::Editor,
             Self::FilesAndLinks => SettingsSectionPreference::FilesAndLinks,
+            Self::UserDictionary => SettingsSectionPreference::UserDictionary,
             Self::Hotkeys => SettingsSectionPreference::Hotkeys,
             Self::CorePlugins => SettingsSectionPreference::CorePlugins,
             Self::CommunityPlugins => SettingsSectionPreference::CommunityPlugins,
@@ -816,6 +819,7 @@ impl SettingsSection {
             SettingsSectionPreference::Interface => Self::Interface,
             SettingsSectionPreference::Editor => Self::Editor,
             SettingsSectionPreference::FilesAndLinks => Self::FilesAndLinks,
+            SettingsSectionPreference::UserDictionary => Self::UserDictionary,
             SettingsSectionPreference::Hotkeys => Self::Hotkeys,
             SettingsSectionPreference::CorePlugins => Self::CorePlugins,
             SettingsSectionPreference::CommunityPlugins => Self::CommunityPlugins,
@@ -1999,6 +2003,13 @@ pub struct WorkspaceWindow {
     spellcheck_document: Option<DocumentId>,
     spellcheck_revision: Option<Revision>,
     spellcheck_ranges: Arc<[Range<SourceOffset>]>,
+    /// The words the reader has claimed — the user dictionary, held here so every pass can be asked
+    /// to skip them without reading the file again.
+    ///
+    /// The platform's checker has never heard of this list, so the pass subtracts it from the
+    /// platform's own answer. Held as an `Arc` because every request hands it to the worker and a
+    /// 5 000-word list copied per dispatch is a copy nobody asked for.
+    spellcheck_claimed_words: Arc<BTreeSet<String>>,
     /// The corrections for the words the last completed spell-check pass flagged, keyed by the word
     /// lowercased.
     ///
@@ -2617,6 +2628,9 @@ impl WorkspaceWindow {
             temporary_workspace: init.external_session.is_some(),
             focus_active: false,
         });
+        // Read once, here: the user dictionary is a file, and every later change goes through
+        // [`Self::refresh_spelling_dictionary`] rather than through a second read.
+        let spelling_claimed_words = crate::spelling::claimed_words();
         let mut workspace = Self {
             vault: VaultModel::new(
                 init.root,
@@ -2642,6 +2656,7 @@ impl WorkspaceWindow {
             spellcheck_document: None,
             spellcheck_revision: None,
             spellcheck_ranges: Arc::from([]),
+            spellcheck_claimed_words: Arc::new(spelling_claimed_words),
             spellcheck_suggestions: HashMap::new(),
             spellcheck_last_error: None,
             spelling: SpellingState::new(),
@@ -13546,9 +13561,16 @@ impl WorkspaceWindow {
             self.sync_reveal_to_active_cursor();
             // Undo runs outside the ordinary edit pipeline, so the spelling veto is checked here:
             // an undo that took a correction back out is the reader saying *not that word*, and
-            // without this the next pass would re-apply it, forever (ADR-0093).
-            if undo {
-                self.veto_taken_back_correction(id);
+            // without this the next pass would re-apply it, forever (ADR-0093). The veto also
+            // answers *where* the restored word sits, and Simplenote's own undo leaves it
+            // selected — the same ordinary selection an arrow key or a click dismisses
+            // (iteration 75, ADR-0096). The range was read out of this document's own text a
+            // moment ago, so `select` cannot refuse it.
+            if undo
+                && let Some(range) = self.veto_taken_back_correction(id)
+                && let Some(document) = self.vault.documents.get_mut(&id)
+            {
+                let _ = document.editor.select(range.start, range.end);
             }
         }
     }
@@ -21920,6 +21942,41 @@ impl WorkspaceWindow {
                             )),
                         ),
                 );
+            }
+            // The overlay shows this list but does not edit it. Removal is one click in the
+            // standalone Settings window, and a second, thinner copy of that row here would be a
+            // second thing to keep in step — and a second place for the "is it removed?" answer to
+            // disagree. The overlay says where it lives instead of pretending to be it.
+            SettingsSection::UserDictionary => {
+                let words = crate::spelling::claimed_words();
+                let count = words.len();
+                let mut summary = div()
+                    .w_full()
+                    .rounded_lg()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                    .line_height(rems(17.0 / 16.0))
+                    .text_color(TEXT_MUTED)
+                    .child(format!(
+                        "{count} word{} the checker will not flag again.",
+                        if count == 1 { "" } else { "s" }
+                    ));
+                if !words.is_empty() {
+                    summary = summary.child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 12.5))
+                            .text_color(TEXT)
+                            .child(words.into_iter().collect::<Vec<_>>().join(", ")),
+                    );
+                }
+                summary = summary.child("Removed in Settings → User Dictionary.");
+                content = content.child(summary);
             }
             SettingsSection::Hotkeys
             | SettingsSection::CorePlugins

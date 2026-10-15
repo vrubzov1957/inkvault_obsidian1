@@ -166,6 +166,7 @@ pub enum SettingsSectionPreference {
     Interface,
     Editor,
     FilesAndLinks,
+    UserDictionary,
     Hotkeys,
     CorePlugins,
     CommunityPlugins,
