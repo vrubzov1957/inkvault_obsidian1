@@ -1055,7 +1055,7 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn show_git_changes(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn show_git_changes(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.git.repo_state, GitRepoState::Ready) {
             return;
         }
@@ -1169,7 +1169,7 @@ impl WorkspaceWindow {
         // Follow the active file: reveal its row when it is outside the visible window. The rows are
         // a pure function of the changes and the filter, so the index is known before the list paints
         // and nothing here reads a laid-out row.
-        if self.vault.session.sidebar_follow_active_file
+        if self.effective_follow_active_file()
             && let Some(path) = active_path.as_deref()
             && let Some(index) = rows.iter().position(|row| match row {
                 GitChangeRow::File { index, .. } => changes
@@ -1584,7 +1584,16 @@ impl WorkspaceWindow {
             item,
             cx,
             |color| icons::icon(icons::GIT_BRANCH, RAIL_ICON_SIZE, color),
-            |this, _, cx| this.show_git_changes(cx),
+            |this, _, cx| {
+                // The panel choke point (ADR-0094). Git is the one temporary surface `Code` allows and
+                // `Notes` does not, so the decision belongs to the policy and not to this button.
+                if this
+                    .allow_temporary_surface(SidebarSurface::GitChanges, cx)
+                    .is_ok()
+                {
+                    this.show_git_changes(cx);
+                }
+            },
         )
     }
 

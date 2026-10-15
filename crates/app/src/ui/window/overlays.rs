@@ -6,6 +6,27 @@
 
 use super::*;
 
+/// The element id of one profile row in the document menu. Static per profile, so the id is a
+/// constant the tests and the guards can name rather than a formatted string.
+pub(super) fn profile_menu_row_id(profile: ShellProfile) -> &'static str {
+    match profile {
+        ShellProfile::Standard => "context-profile-standard",
+        ShellProfile::Code => "context-profile-code",
+        ShellProfile::Notes => "context-profile-notes",
+    }
+}
+
+/// The label of one profile row. Spelled out per profile rather than formatted from `label()`,
+/// because a row label has to be a `&'static str` and "Profile: …" is the sentence the reader
+/// needs: a bare "Notes" beside "Show source" would read as another toggle.
+pub(super) fn profile_menu_row_label(profile: ShellProfile) -> &'static str {
+    match profile {
+        ShellProfile::Standard => "Profile: Standard",
+        ShellProfile::Code => "Profile: Code",
+        ShellProfile::Notes => "Profile: Notes",
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum ContextMenuTarget {
     Editor,
@@ -600,10 +621,12 @@ impl WorkspaceWindow {
         let menu_width = 232.0 * zoom;
         let estimated_height = match &menu.target {
             ContextMenuTarget::Editor => (142.0 + spelling_block_height(&menu)) * zoom,
-            // Reading mode, Show source, Read-only, separator, Find, separator, Delete file: six 30px
-            // rows plus two 9px separators and the panel's 8px padding. The estimate only has to keep
-            // the menu inside the viewport, so it is the row count that matters, not the exact pixels.
-            ContextMenuTarget::Document => 178.0 * zoom,
+            // Reading mode, Show source, Read-only, separator, Find, separator, the three profile
+            // rows, separator, Settings, and — while a profile is active — Exit profile: eight 30px
+            // rows plus three 9px separators and the panel's 8px padding. The estimate only has to
+            // keep the menu inside the viewport, so it is the row count that matters, not the exact
+            // pixels.
+            ContextMenuTarget::Document => 340.0 * zoom,
             ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
             ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
             // Label picker, separator, Reveal, separator, Lock, separator, Close / Close to the
@@ -783,6 +806,52 @@ impl WorkspaceWindow {
                                 cx.notify();
                             })),
                     );
+                // The shell-profile section (ADR-0094).
+                //
+                // It lives in this menu rather than in a menu of its own because this is the menu a
+                // minimal shell *keeps*: with the vault selector and the sidebar action strip gone,
+                // the `⋯` is the only pointer route to Settings and the only pointer route out of a
+                // profile. That is why the control that opens this menu is enabled even with no
+                // document and an empty vault — the rows below are global, and the way out must not
+                // depend on having a file open.
+                panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                for profile in ShellProfile::ALL {
+                    panel = panel.child(
+                        checked_row(
+                            profile_menu_row_id(profile),
+                            profile_menu_row_label(profile),
+                            self.shell().profile == profile,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            let _ = this.select_profile(profile, cx);
+                        })),
+                    );
+                }
+                panel = panel
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .child(
+                        item_base("context-document-settings")
+                            .gap_2()
+                            .child(div().w(rems(1.0)).flex_none())
+                            .child("Settings…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.context_menu = None;
+                                this.open_settings(window, cx);
+                            })),
+                    );
+                if self.shell_is_profiled() {
+                    panel = panel.child(
+                        item_base("context-document-exit-profile")
+                            .gap_2()
+                            .child(div().w(rems(1.0)).flex_none())
+                            .child("Exit profile → Standard")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                let _ = this.exit_profile(cx);
+                            })),
+                    );
+                }
                 if let Some(file_id) = self.vault.active_file() {
                     panel = panel
                         .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
@@ -1102,7 +1171,7 @@ impl WorkspaceWindow {
                     .tree
                     .node(file_id)
                     .is_some_and(|node| matches!(&node.kind, VaultNodeKind::Markdown));
-                if is_markdown && self.app.settings.show_tabs {
+                if is_markdown && self.shell().tabs_visible {
                     panel = panel
                         .child(
                             item_base("context-open-new-tab")

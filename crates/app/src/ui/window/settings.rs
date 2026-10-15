@@ -30,7 +30,172 @@ pub struct SettingsWindow {
     /// file outside the vault, so a failure to write it is the one thing this row can get wrong and
     /// the one thing the reader would otherwise never learn about.
     spelling_status: Option<String>,
+    /// The target workspace's effective shell, as of the last refresh (ADR-0094).
+    ///
+    /// Cached because the Interface section is rebuilt on every keystroke and reading it needs the
+    /// target window; refreshed when this window is built, after a profile selection and after every
+    /// patch. The Interface rows render *this*, not the raw snapshot in `settings`: a locked row has
+    /// to show the value the profile actually produces, which is precisely the value the reader
+    /// cannot change from here.
+    target_shell: EffectiveShell,
     _theme_appearance_subscription: gpui::Subscription,
+}
+
+impl SettingsWindow {
+    /// Read the target workspace's composed shell.
+    ///
+    /// `None` when the target window is gone — an in-window vault switch replaces the GPUI root and
+    /// therefore the workspace entity, so a Settings window outliving its vault has no target at all.
+    fn read_target_shell(&self, cx: &App) -> Option<EffectiveShell> {
+        let target = self.target_workspace.downcast::<WorkspaceWindow>()?;
+        target.read(cx).ok().map(|workspace| workspace.shell())
+    }
+
+    /// Re-read the target's shell into the cache. Called after anything that could change it.
+    fn refresh_target_shell(&mut self, cx: &mut Context<Self>) {
+        if let Some(shell) = self.read_target_shell(cx) {
+            self.target_shell = shell;
+        }
+    }
+
+    /// Select a profile on the target workspace.
+    ///
+    /// Routed through the target's own `select_profile` rather than applied here: the profile is
+    /// per-vault state and the workspace owns the transition (focus cleanup, panel close, metadata
+    /// write). This window only asks and then re-reads the answer.
+    fn select_target_profile(&mut self, profile: ShellProfile, cx: &mut Context<Self>) {
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let _ = target.update(cx, move |workspace, _, cx| {
+                let _ = workspace.select_profile(profile, cx);
+            });
+            let _ = this.update(cx, |settings, cx| {
+                settings.refresh_target_shell(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Toggle one of the two *soft* spelling rows on the target workspace.
+    ///
+    /// A soft row is not a snapshot field: the profile proposes a default and the reader's explicit
+    /// choice is stored as a per-vault override, so the write has to go through the workspace's own
+    /// setter rather than through `apply_to_workspace`. Going through the setter is also what makes
+    /// the row honest when the profile owns it — the setter is the one place that refuses.
+    fn set_target_shell_soft(&mut self, key: ShellKey, value: bool, cx: &mut Context<Self>) {
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let _ = target.update(cx, move |workspace, _, cx| {
+                let _ = workspace.set_shell_pref(key, PrefValue::Bool(value), cx);
+            });
+            let _ = this.update(cx, |settings, cx| {
+                settings.refresh_target_shell(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// One Interface row whose value the active profile may own.
+    ///
+    /// A locked row shows the **effective** value and names the profile that fixed it, and it carries
+    /// **no click handler at all** — not a disabled one. A handler that is merely disabled still
+    /// exists, and the contract is that a hard-locked row cannot be written by any path; the honest
+    /// rendering of that is a row that is not a control. The escape sentence is printed under it
+    /// because a lock with no way out reads as a bug.
+    fn shell_setting_row(
+        &self,
+        key: ShellKey,
+        label: &'static str,
+        description: &'static str,
+        value: &'static str,
+        id: &'static str,
+        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Div {
+        let settings = &self.settings;
+        let shell = self.target_shell;
+        let locked = shell.is_locked(key);
+        let control = if locked {
+            div()
+                .id(SharedString::from(format!("{id}-locked")))
+                .h(rems(34.0 / 16.0))
+                .px_3()
+                .rounded_md()
+                .bg(BG_SELECTED)
+                .border_1()
+                .border_color(BORDER)
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(ui_text_px(settings, 11.5))
+                .text_color(TEXT_MUTED)
+                .child(icons::icon(icons::LOCK, 12.0, ICON_MUTED))
+                .child(value)
+        } else {
+            Self::control_button(settings, id, value, on_click)
+        };
+        let row = Self::setting_row(settings, label, description).child(control);
+        if locked {
+            row.child(
+                div()
+                    .flex_none()
+                    .text_size(ui_text_px(settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child(SharedString::from(format!(
+                        "Fixed by {}. Choose Standard to change it.",
+                        shell.profile.label()
+                    ))),
+            )
+        } else {
+            row
+        }
+    }
+
+    /// The profile selector row: the first row of the Interface section.
+    ///
+    /// It leads the section because it decides what the rows *under* it mean: a reader who wonders
+    /// why Tabs is not editable finds the answer above the question.
+    fn render_shell_profile_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let profile = self.target_shell.profile;
+        Self::setting_row(
+            &self.settings,
+            "Profile",
+            "Applies to this vault and is saved in vault.json. Code and Notes pin some shell rows; \
+             locked rows are restored by selecting Standard.",
+        )
+        .child(div().flex_none().flex().items_center().gap_2().children(
+            ShellProfile::ALL.into_iter().map(|candidate| {
+                let selected = candidate == profile;
+                div()
+                    .id(SharedString::from(format!(
+                        "settings-window-profile-{}",
+                        candidate.id()
+                    )))
+                    .h(rems(34.0 / 16.0))
+                    .px_3()
+                    .rounded_md()
+                    .bg(if selected { BG_SELECTED } else { BG_ROOT })
+                    .border_1()
+                    .border_color(if selected { ACCENT } else { BORDER })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(ui_text_px(&self.settings, 11.5))
+                    .text_color(if selected { TEXT } else { TEXT_CHROME })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_target_profile(candidate, cx);
+                    }))
+                    .child(candidate.label())
+            }),
+        ))
+    }
 }
 
 fn validate_tts_manifest_exports(
@@ -137,6 +302,24 @@ impl SettingsWindow {
         let plugin_store = PluginStore::system();
         let plugin_catalog = plugin_store.discover();
         let section = SettingsSection::from_preference(settings.last_settings_section);
+        // The target's composed shell, read once here and refreshed after anything that can change
+        // it. The fallback is a Standard composition, which is what the rows show when the target
+        // window is already gone — better than showing nothing at all in a window that is still up.
+        let target_shell = target_workspace
+            .downcast::<WorkspaceWindow>()
+            .and_then(|target| target.read(cx).ok().map(|workspace| workspace.shell()))
+            .unwrap_or_else(|| {
+                resolve(ShellInput {
+                    profile: &PersistedShellProfile::Missing,
+                    base: &settings,
+                    soft_overrides: ShellSoftOverrides::default(),
+                    session: &VaultSession::default(),
+                    runtime_surface: SidebarSurface::FilesTree,
+                    base_sidebar_visible: true,
+                    temporary_workspace: false,
+                    focus_active: false,
+                })
+            });
         Self {
             settings,
             section,
@@ -154,6 +337,7 @@ impl SettingsWindow {
             theme_operation_in_flight: false,
             theme_status: None,
             spelling_status: None,
+            target_shell,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -166,7 +350,7 @@ impl SettingsWindow {
         let Some(target) = target_workspace.downcast::<WorkspaceWindow>() else {
             return;
         };
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let _ = target.update(cx, move |workspace, window, cx| {
                 let reading_changed = workspace.app.settings.reading_mode != settings.reading_mode;
                 let zoom_changed =
@@ -210,6 +394,13 @@ impl SettingsWindow {
                 workspace.reset_minimap_for_navigation();
                 workspace.mark_session_dirty();
                 workspace.persist_app_settings();
+                cx.notify();
+            });
+            // The rows render the *composed* shell, so the cache has to follow the patch. Without
+            // this the label under a just-changed row would keep the previous value until the window
+            // was reopened.
+            let _ = this.update(cx, |settings, cx| {
+                settings.refresh_target_shell(cx);
                 cx.notify();
             });
         })
@@ -1452,7 +1643,7 @@ impl SettingsWindow {
             .px_5();
         match self.section {
             SettingsSection::General => {
-                let label = if self.settings.show_status_bar {
+                let label = if self.target_shell.status_readouts_visible {
                     "On"
                 } else {
                     "Off"
@@ -1464,21 +1655,18 @@ impl SettingsWindow {
                 };
                 card = card
                     .child(
-                        Self::setting_row(
-                            &self.settings,
+                        self.shell_setting_row(
+                            ShellKey::StatusReadouts,
                             "Status bar",
                             "Show save/indexing state and document statistics at the bottom of the workspace.",
-                        )
-                        .child(Self::control_button(
-                            &self.settings,
-                            "settings-window-status-bar",
                             label,
+                            "settings-window-status-bar",
                             cx.listener(|this, _, _, cx| {
                                 this.settings.show_status_bar = !this.settings.show_status_bar;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
-                        )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
@@ -1551,23 +1739,25 @@ impl SettingsWindow {
             SettingsSection::Interface => {
                 let ui_size = format!("{:.0}", self.settings.ui_font_size);
                 let tree_size = format!("{:.0}", self.settings.tree_font_size);
-                let sidebar = if self.settings.sidebar_visible {
+                let sidebar = if self.target_shell.sidebar_visible {
                     "Shown"
                 } else {
                     "Hidden"
                 };
                 let sidebar_width = format!("{:.0}px", self.settings.sidebar_width);
-                let tabs = if self.settings.show_tabs {
+                let tabs = if self.target_shell.tabs_visible {
                     "Shown"
                 } else {
                     "Hidden"
                 };
-                let two_line = if self.settings.flat_list_two_line {
+                let two_line = if self.target_shell.flat_two_line {
                     "On"
                 } else {
                     "Off"
                 };
                 card = card
+                    .child(self.render_shell_profile_row(cx))
+                    .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::setting_row(
                             &self.settings,
@@ -1613,57 +1803,48 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(
-                            &self.settings,
+                        self.shell_setting_row(
+                            ShellKey::SidebarVisible,
                             "Sidebar",
                             "Show or hide the vault navigation pane.",
-                        )
-                        .child(Self::control_button(
-                            &self.settings,
-                            "settings-window-sidebar-visible",
                             sidebar,
+                            "settings-window-sidebar-visible",
                             cx.listener(|this, _, _, cx| {
                                 this.settings.sidebar_visible = !this.settings.sidebar_visible;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
-                        )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(
-                            &self.settings,
+                        self.shell_setting_row(
+                            ShellKey::Tabs,
                             "Tabs",
                             "Show the navigation-flow tab strip below the top command bar.",
-                        )
-                        .child(Self::control_button(
-                            &self.settings,
-                            "settings-window-tabs-visible",
                             tabs,
+                            "settings-window-tabs-visible",
                             cx.listener(|this, _, _, cx| {
                                 this.settings.show_tabs = !this.settings.show_tabs;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
-                        )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(
-                            &self.settings,
+                        self.shell_setting_row(
+                            ShellKey::FlatTwoLine,
                             "Two-line file list",
                             "Draw the flat file list as two lines per file: the name, then a one-line preview of the note's text. Off keeps the ordinary single-line list.",
-                        )
-                        .child(Self::control_button(
-                            &self.settings,
-                            "settings-window-flat-two-line",
                             two_line,
+                            "settings-window-flat-two-line",
                             cx.listener(|this, _, _, cx| {
                                 this.settings.flat_list_two_line = !this.settings.flat_list_two_line;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
-                        )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
@@ -1719,12 +1900,12 @@ impl SettingsWindow {
                 } else {
                     "Off"
                 };
-                let spellcheck = if self.settings.spellcheck {
+                let spellcheck = if self.target_shell.spellcheck {
                     "On"
                 } else {
                     "Off"
                 };
-                let autocorrect = if self.settings.spelling_autocorrect_popup {
+                let autocorrect = if self.target_shell.correction_popup {
                     "On"
                 } else {
                     "Off"
@@ -1738,7 +1919,12 @@ impl SettingsWindow {
                     Some(status) => status.clone().into(),
                     None => format!("{ignored_count} word(s) ignored").into(),
                 };
-                let minimap = self.settings.minimap_mode.label();
+                let minimap = self.target_shell.minimap_mode.label();
+                let line_numbers = if self.target_shell.line_numbers_visible {
+                    "On"
+                } else {
+                    "Off"
+                };
                 let minimap_width = format!("{:.0}px", self.settings.minimap_width);
                 let source = if self.settings.show_markdown_source {
                     "On"
@@ -1810,26 +1996,22 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(
-                            &self.settings,
+                        self.shell_setting_row(
+                            ShellKey::Spellcheck,
                             "System spell checking",
-                            "Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline.",
-                        )
-                        .child(Self::control_button(
-                            &self.settings,
-                            "settings-window-spellcheck",
+                            "Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline. The active profile supplies a default; this choice is stored in the vault and wins over it.",
                             spellcheck,
+                            "settings-window-spellcheck",
                             cx.listener(|this, _, _, cx| {
-                                this.settings.spellcheck = !this.settings.spellcheck;
-                                this.apply_to_workspace(cx);
-                                cx.notify();
+                                let next = !this.target_shell.spellcheck;
+                                this.set_target_shell_soft(ShellKey::Spellcheck, next, cx);
                             }),
-                        )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(
-                            &self.settings,
+                        self.shell_setting_row(
+                            ShellKey::CorrectionPopup,
                             "Correct as I type",
                             "Fix a word as soon as you type the space after it, underlined in the accent \
                              until you type the next one. Escape or the popup's close button puts the \
@@ -1838,19 +2020,15 @@ impl SettingsWindow {
                              dictionaries together with the words already in this vault, so it works \
                              with system spell checking off and on platforms that have no system \
                              spell checker. Spelling suggestions for a word anywhere in the note are \
-                             on the editor's right-click menu.",
-                        )
-                        .child(Self::control_button(
-                            &self.settings,
-                            "settings-window-spelling-popup",
+                             on the editor's right-click menu. The active profile supplies a default; \
+                             this choice is stored in the vault and wins over it.",
                             autocorrect,
+                            "settings-window-spelling-popup",
                             cx.listener(|this, _, _, cx| {
-                                this.settings.spelling_autocorrect_popup =
-                                    !this.settings.spelling_autocorrect_popup;
-                                this.apply_to_workspace(cx);
-                                cx.notify();
+                                let next = !this.target_shell.correction_popup;
+                                this.set_target_shell_soft(ShellKey::CorrectionPopup, next, cx);
                             }),
-                        )),
+                        ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
@@ -1919,22 +2097,20 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Line numbers", "Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface.")
-                            .child(Self::control_button(&self.settings, "settings-window-line-numbers", if self.settings.show_line_numbers { "On" } else { "Off" }, cx.listener(|this, _, _, cx| {
+                        self.shell_setting_row(ShellKey::LineNumbers, "Line numbers", "Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface.", line_numbers, "settings-window-line-numbers", cx.listener(|this, _, _, cx| {
                                 this.settings.show_line_numbers = !this.settings.show_line_numbers;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
-                            }))),
-                    )
+                            })),
+                        )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Minimap", "Cycle Off, Auto and Always modes for the asynchronous document overview.")
-                            .child(Self::control_button(&self.settings, "settings-window-minimap", minimap, cx.listener(|this, _, _, cx| {
+                        self.shell_setting_row(ShellKey::Minimap, "Minimap", "Cycle Off, Auto and Always modes for the asynchronous document overview.", minimap, "settings-window-minimap", cx.listener(|this, _, _, cx| {
                                 this.settings.minimap_mode = this.settings.minimap_mode.next();
                                 this.apply_to_workspace(cx);
                                 cx.notify();
-                            }))),
-                    )
+                            })),
+                        )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::setting_row(&self.settings, "Minimap width", "Adjust the right-hand overview strip width.")

@@ -84,6 +84,13 @@ pub(super) fn render_editor_surface_scrollbar(
         .rounded_full()
         .bg(SCROLLBAR_THUMB)
         .hover(|style| style.bg(TEXT_MUTED))
+        // The arrow, not the inherited I-beam. The bar is painted *inside* the editor body, which
+        // sets `CursorStyle::IBeam` on itself, and gpui resolves a hovered cursor by walking the
+        // paint order from the deepest hitbox outwards — so a bar that names no cursor of its own
+        // shows the text caret, which is a statement about editing text that the bar cannot honour.
+        // `Arrow` is the default cursor, not a resize affordance, so this neither reintroduces the
+        // up/down glyph the bar used to show nor turns the bar into a splitter.
+        .cursor(CursorStyle::Arrow)
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
             app.stop_propagation();
             let pointer_y = f32::from(event.position.y);
@@ -101,6 +108,7 @@ pub(super) fn render_editor_surface_scrollbar(
         .right(px(0.0))
         .bottom(px(0.0))
         .w(px(width + inset * 2.0))
+        .cursor(CursorStyle::Arrow)
         .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
             app.stop_propagation();
             let pointer_y = f32::from(event.position.y);

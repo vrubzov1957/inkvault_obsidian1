@@ -1,5 +1,43 @@
 # Changelog
 
+## Iteration 74 — three built-in shell profiles, a find reveal that lands on its hit, and a scrollbar with the default cursor — 2026-10-15
+
+- Added three built-in **shell profiles** — `Standard`, `Code` and `Notes` — selected per vault and
+  stored in `.inkvault/vault.json`. A profile is a non-destructive overlay: it decides what the shell
+  composes and never rewrites a free preference, so leaving a profile restores the reader's own
+  settings. `Code` is the minimal editing shell (no vault selector, no document-control cluster, no
+  name filter, no sidebar action strip, no right pane, flat file list, minimap Auto, line numbers on,
+  Git reachable as a temporary panel); `Notes` is the note-list shell (flat two-line list, follow on,
+  name filter kept, tabs / right pane / minimap / gutter / status bar hidden, no temporary panel).
+- Added a **Profile** row at the top of Settings → Interface and a profile section in the `⋯` document
+  menu (`Profile: Standard / Code / Notes`, `Exit profile → Standard`, `Settings…`). The `⋯` control is
+  now reachable with no document and an empty vault, because it is the pointer route out of a minimal
+  shell. Hard-locked rows render the effective value with a lock glyph and the profile that fixed it,
+  and carry no click handler at all; the two spelling rows are *soft*, so their toggle is stored as a
+  per-vault override that beats the profile's default.
+- An unknown profile id is preserved verbatim through every unrelated metadata write and runs as
+  `Standard`, with one notice per vault open; a non-string value is a metadata error rather than a
+  silent reinterpretation.
+- Fixed: **the in-file find bar moved the note but did not show the hit.** The centred pull-up used
+  `ListState::scroll_by`, which resolves its distance through the list's measured-height summary — a
+  lower bound, because the editor list measures only what it paints — so the viewport landed *above*
+  the hit. The pull-up is now addressed by index through the editor's stable source-line unit space,
+  the same two steps the scrollbar's own mapping takes (one source→offset mapping in the app, not
+  two), and a tween the find bar started is cancelled when the bar stops naming a match.
+- Fixed: **the editor's scrollbar showed the text caret on hover.** The bar is painted inside the
+  editor body, which sets the I-beam, and gpui resolves a hovered cursor from the deepest hitbox
+  outwards; the bar now names the default cursor explicitly (editor, file tree, right pane and both
+  Git scrollbars). The up/down resize glyph the bar used to show is still gone.
+- Added ADR-0094, which supersedes ADR-0055 §14/§19's `scroll_by` pull-up rule and records the profile
+  model, the setter/reveal choke points and the three row kinds.
+- Fixed: **every converted Settings row drew its label and description twice**, the outer copy squeezed
+  to about one character per line. The conversion had nested the new composed row *inside* the row it
+  replaced, and `shell_setting_row` is already a whole row (it calls `setting_row` internally), so the
+  outer call contributed a control-less label/description column that `setting_row`'s
+  `justify_between` + `flex_1` + `min_w(0)` collapsed to zero width. The envelope is gone from all eight
+  converted rows. Two of those rows — line numbers and minimap — live in the **Editor** section, which is
+  why the symptom was reported outside Interface as well.
+
 ## Iteration 45 — OmniVoice as the loopback default, Auto Reading Style and reviewed voice anchors — 2026-09-17
 
 - Made `omnivoice` the default model of the `loopback-openai` provider while keeping `voxcpm2`

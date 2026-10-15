@@ -326,6 +326,84 @@ fn two_page_offsets_are_the_same_only_within_a_sub_pixel() {
     assert!(!editor_list_offsets_match(at(3, 100.0), at(4, 100.0)));
 }
 
+/// A centred find reveal lands the hit's row half a viewport below the top of the viewport, and it
+/// gets there **by index** rather than through the list's measured-height summary.
+///
+/// This is the defect the fix answers: `ListState::scroll_by` resolves its distance through a
+/// summary in which every block between the document start and a far hit is counted as zero height,
+/// so the pull-up lands short — above the hit — and the reader is shown a screen that does not
+/// contain the match. The landing computed here is `(item, pixels into item)`, which the list
+/// honours as written whatever it has measured.
+#[test]
+fn a_centred_reveal_names_its_landing_by_index() {
+    // One block per source line, so a source-line position is a block plus a fraction of a line.
+    let source = "l0\nl1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\n";
+    let map = inkvault_core::display_map::build_display_map(source, Revision(1), usize::MAX);
+    let item_count = map.blocks.len();
+    let metric = 29.0_f32;
+    let height = |_: usize| metric;
+
+    // A hit on line 10 of a 400 px viewport: half a viewport is 200 px, which is 200/29 lines, so
+    // the viewport top has to sit 200/29 lines above line 10 — i.e. just past line 3.
+    let half_viewport = 200.0_f32;
+    let target_units = 10.0 - half_viewport / metric;
+    let landing = editor_offset_for_units(&map, target_units, item_count, height);
+    assert_eq!(landing.item_ix, 3);
+    let expected = (target_units - 3.0) * metric;
+    assert!(
+        (f32::from(landing.offset_in_item) - expected).abs() < 0.01,
+        "offset {} should be {expected}",
+        f32::from(landing.offset_in_item)
+    );
+    // The landing is *above* the hit, so the hit's row sits a whole half-viewport below the
+    // viewport top: that is what "centred" means, and it is what `scroll_by` failed to deliver.
+    assert!(target_units < 10.0);
+
+    // A position inside a block is expressed as a fraction of that block, and the offset never
+    // leaves the block it names.
+    let inside = editor_offset_for_units(&map, 4.5, item_count, height);
+    assert_eq!(inside.item_ix, 4);
+    assert!((f32::from(inside.offset_in_item) - metric / 2.0).abs() < 0.01);
+
+    // A pull-up past the start of the document clamps onto the first block at its own top rather
+    // than producing a negative offset, which is the list's own "stop at the document start" rule.
+    let clamped = editor_offset_for_units(&map, -40.0, item_count, height);
+    assert_eq!(clamped.item_ix, 0);
+    assert_eq!(f32::from(clamped.offset_in_item), 0.0);
+
+    // A position past the last block clamps to the last block.
+    let past_end = editor_offset_for_units(&map, 1_000.0, item_count, height);
+    assert_eq!(past_end.item_ix, item_count - 1);
+
+    // No items is not a position; the empty list gets the only offset it has.
+    let empty = editor_offset_for_units(&map, 3.0, 0, height);
+    assert_eq!(empty.item_ix, 0);
+    assert_eq!(f32::from(empty.offset_in_item), 0.0);
+}
+
+/// The block height the caller supplies is the one that decides how tall a line is, so a wrapped
+/// block — one that paints several rows for one source line — moves the landing by its real height
+/// and not by the settings estimate.
+#[test]
+fn a_centred_reveal_uses_the_block_s_own_line_height() {
+    let source = "wrapped\nplain\n";
+    let map = inkvault_core::display_map::build_display_map(source, Revision(1), usize::MAX);
+    let item_count = map.blocks.len();
+    // Block 0 is three painted rows tall, block 1 is one.
+    let height = |block: usize| if block == 0 { 87.0 } else { 29.0 };
+
+    // Half a viewport above line 1 with a 174 px viewport is 87 px, which is exactly one block-0
+    // line: the viewport top lands on block 0's top.
+    let landing = editor_offset_for_units(&map, 1.0 - 87.0 / 87.0, item_count, height);
+    assert_eq!(landing.item_ix, 0);
+    assert!(f32::from(landing.offset_in_item).abs() < 0.01);
+
+    // A position half way through the wrapped block is half of *its* height, not half of 29.
+    let half = editor_offset_for_units(&map, 0.5, item_count, height);
+    assert_eq!(half.item_ix, 0);
+    assert!((f32::from(half.offset_in_item) - 43.5).abs() < 0.01);
+}
+
 /// The content positions one animated turn passes through, ending on the landing.
 ///
 /// Mirrors the tween's frame loop: every frame but the last is a point on the path, and the last

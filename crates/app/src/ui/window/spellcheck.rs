@@ -39,7 +39,7 @@ impl WorkspaceWindow {
         // The pass serves two surfaces: the red wave, which paints only while its own setting is on,
         // and the autocorrect plan (ADR-0090), which the paint path gates separately. Either setting
         // is reason enough to run the pass; turning both off is the only way to stop asking.
-        if !self.app.settings.spellcheck && !self.app.settings.spelling_autocorrect_popup
+        if !self.effective_spellcheck() && !self.app.settings.spelling_autocorrect_popup
             || self.app.settings.reading_mode
             || self.editor_is_historical_preview()
         {
@@ -110,7 +110,7 @@ impl WorkspaceWindow {
         // surface gates its own presentation: the wave by `settings.spellcheck` in the paint, the
         // plan by [`Self::system_plan_from`]. (Refusing results here because the wave is off made
         // wave-off + popup-on a configuration where no plan could ever exist.)
-        if !self.app.settings.spellcheck && !self.app.settings.spelling_autocorrect_popup
+        if !self.effective_spellcheck() && !self.app.settings.spelling_autocorrect_popup
             || self.vault.active_document != Some(result.document_id)
         {
             return false;
@@ -194,7 +194,7 @@ impl WorkspaceWindow {
         &self,
         offset: usize,
     ) -> Option<SpellSuggestionRequest> {
-        if !self.app.settings.spellcheck || self.editor_is_historical_preview() {
+        if !self.effective_spellcheck() || self.editor_is_historical_preview() {
             return None;
         }
         let document_id = self.vault.active_document?;

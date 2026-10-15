@@ -9,6 +9,7 @@ pub mod paths;
 pub mod quick_open;
 pub mod save;
 pub mod session;
+pub mod shell;
 pub mod speech;
 pub mod spelling;
 pub mod vault;

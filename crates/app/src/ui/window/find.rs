@@ -678,6 +678,15 @@ impl WorkspaceWindow {
         self.find.active_index = 0;
         self.find.revealed = false;
         self.find.pending_reveal = None;
+        if changed {
+            // A tween the bar started is a suggestion about where the viewport should be, and the
+            // suggestion is the *hit* it was travelling to. Once the bar no longer names a match
+            // there is no hit to travel to, so a tween still running would keep moving the note
+            // under a reader who has just watched the counter say "No matches" — the reported
+            // "nothing is found, yet the editor still slides". Cancelling only on a real change
+            // keeps the ordinary empty-query pump from touching a page turn.
+            self.cancel_editor_scroll_tween();
+        }
         changed
     }
 

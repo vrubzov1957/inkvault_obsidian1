@@ -6,6 +6,7 @@ use crate::{
         DEFAULT_EDITOR_FONT_SIZE, DEFAULT_TREE_FONT_FAMILY, DEFAULT_TREE_FONT_SIZE,
         DEFAULT_UI_FONT_FAMILY, DEFAULT_UI_FONT_SIZE, ThemeSelection,
     },
+    shell::{PersistedShellProfile, ShellKey, ShellProfile, ShellSoftOverrides},
 };
 use atomic_write_file::AtomicWriteFile;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,22 @@ pub struct VaultPresentationSettings {
     pub editor_font_size: f32,
     pub sidebar_visible: bool,
     pub editor_focus_path: Option<VaultRelativePath>,
+    /// The shell profile id exactly as it was stored.
+    ///
+    /// A raw string rather than the enum, and deliberately so: an unknown id must survive every
+    /// unrelated metadata write. `last_opened_with` alone means opening a vault writes the file, and
+    /// a build that met a profile id from a newer build and serialised it as a known variant would
+    /// silently destroy the reader's choice. See [`PersistedShellProfile`].
+    ///
+    /// Additive, so `VAULT_METADATA_SCHEMA` does not move: a file without the field reads as
+    /// `None`/Standard, and an older build ignores it.
+    ///
+    /// [`PersistedShellProfile`]: crate::shell::PersistedShellProfile
+    pub shell_profile: Option<String>,
+    /// The per-vault soft overrides for the two spelling rows. See [`ShellSoftOverrides`].
+    ///
+    /// [`ShellSoftOverrides`]: crate::shell::ShellSoftOverrides
+    pub shell_soft_overrides: ShellSoftOverrides,
 }
 
 impl Default for VaultPresentationSettings {
@@ -49,6 +66,8 @@ impl Default for VaultPresentationSettings {
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             sidebar_visible: true,
             editor_focus_path: None,
+            shell_profile: None,
+            shell_soft_overrides: ShellSoftOverrides::default(),
         }
     }
 }
@@ -67,7 +86,29 @@ impl VaultPresentationSettings {
             editor_font_size: settings.font_size,
             sidebar_visible,
             editor_focus_path: None,
+            shell_profile: None,
+            shell_soft_overrides: ShellSoftOverrides::default(),
         }
+    }
+
+    /// The persisted profile identity, parsed from the stored raw id.
+    #[must_use]
+    pub fn shell_profile(&self) -> PersistedShellProfile {
+        PersistedShellProfile::from_serialized(self.shell_profile.as_deref())
+    }
+
+    /// The **only** explicit profile mutation.
+    ///
+    /// Writes the raw id and nothing else. Selecting a profile must not copy the effective shell
+    /// back into the base presentation — the profile is an overlay, and a copy would make the
+    /// overlay survive its own exit.
+    pub fn set_shell_profile(&mut self, profile: ShellProfile) {
+        self.shell_profile = Some(profile.id().to_owned());
+    }
+
+    /// Store a soft override for one of the two spelling rows. Returns whether it changed.
+    pub fn set_shell_soft_override(&mut self, key: ShellKey, value: bool) -> bool {
+        self.shell_soft_overrides.set(key, value)
     }
 
     pub fn normalize(&mut self) {
@@ -346,5 +387,112 @@ mod tests {
         save_metadata(temp.path(), &metadata).unwrap();
         let loaded = ensure_metadata(temp.path(), "test").unwrap();
         assert_eq!(loaded, metadata);
+    }
+
+    /// A vault with no profile field opens as Standard and writes nothing about it.
+    #[test]
+    fn a_vault_without_a_profile_field_stays_standard_and_schema_three() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".inkvault")).unwrap();
+        fs::write(
+            temp.path().join(".inkvault/vault.json"),
+            r#"{"schema":3,"vault_id":"v","created_unix_ms":1,"last_opened_with":"old",
+                "presentation":{"theme":{"light":"light","dark":"dark"},
+                "ui_font_family":"Inter","tree_font_family":"Inter",
+                "editor_font_family":"Inter","code_font_family":"Mono",
+                "ui_font_size":13.0,"tree_font_size":13.0,"editor_font_size":15.0,
+                "sidebar_visible":true}}"#,
+        )
+        .unwrap();
+        let metadata = ensure_metadata(temp.path(), "test").unwrap();
+        assert_eq!(metadata.schema, VAULT_METADATA_SCHEMA);
+        let presentation = metadata.presentation.expect("presentation");
+        assert_eq!(presentation.shell_profile, None);
+        assert_eq!(presentation.shell_profile(), PersistedShellProfile::Missing);
+        assert_eq!(
+            presentation.shell_soft_overrides,
+            ShellSoftOverrides::default()
+        );
+    }
+
+    /// The raw id survives an unrelated write, including one that normalises the presentation.
+    ///
+    /// This is the behaviour the whole raw-string design exists for: opening a vault writes
+    /// `last_opened_with` and normalises the presentation, so an id this build does not know would
+    /// be destroyed on the very first open if it were held as an enum.
+    #[test]
+    fn an_unknown_profile_id_survives_an_unrelated_metadata_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut metadata = ensure_metadata(temp.path(), "test").unwrap();
+        metadata.presentation = Some(VaultPresentationSettings {
+            shell_profile: Some("zen-mode".to_owned()),
+            shell_soft_overrides: ShellSoftOverrides {
+                spellcheck: Some(false),
+                correction_popup: None,
+            },
+            ..VaultPresentationSettings::default()
+        });
+        save_metadata(temp.path(), &metadata).unwrap();
+
+        // An unrelated mutation: a per-note language entry, then a normalise-on-open pass.
+        let mirror = VaultRelativePath("mirrors/opaque.md".into());
+        let mut loaded = ensure_metadata(temp.path(), "test").unwrap();
+        assert!(loaded.set_document_language(mirror.clone(), DocumentLanguage::Code("lua".into())));
+        loaded.manual_tree_order = vec![VaultRelativePath("z.md".into())];
+        save_metadata(temp.path(), &loaded).unwrap();
+
+        let reloaded = ensure_metadata(temp.path(), "test").unwrap();
+        let presentation = reloaded.presentation.expect("presentation");
+        assert_eq!(presentation.shell_profile.as_deref(), Some("zen-mode"));
+        assert_eq!(
+            presentation.shell_profile(),
+            PersistedShellProfile::Unknown("zen-mode".to_owned())
+        );
+        assert_eq!(
+            presentation.shell_profile().effective(),
+            ShellProfile::Standard
+        );
+        assert_eq!(
+            presentation.shell_soft_overrides,
+            ShellSoftOverrides {
+                spellcheck: Some(false),
+                correction_popup: None,
+            }
+        );
+    }
+
+    /// Selecting a profile writes the raw id and leaves every other presentation field alone.
+    #[test]
+    fn set_shell_profile_writes_only_the_id() {
+        let mut presentation = VaultPresentationSettings {
+            editor_font_family: "PT Mono".into(),
+            sidebar_visible: false,
+            ..VaultPresentationSettings::default()
+        };
+        presentation.set_shell_profile(ShellProfile::Notes);
+        assert_eq!(presentation.shell_profile.as_deref(), Some("notes"));
+        assert_eq!(
+            presentation.shell_profile(),
+            PersistedShellProfile::Known(ShellProfile::Notes)
+        );
+        assert_eq!(presentation.editor_font_family, "PT Mono");
+        assert!(!presentation.sidebar_visible);
+        // And it is the way back to Standard, too.
+        presentation.set_shell_profile(ShellProfile::Standard);
+        assert_eq!(presentation.shell_profile.as_deref(), Some("standard"));
+    }
+
+    /// A malformed profile field is a load error rather than a silent Standard.
+    #[test]
+    fn a_non_string_profile_field_is_a_metadata_error() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".inkvault")).unwrap();
+        fs::write(
+            temp.path().join(".inkvault/vault.json"),
+            r#"{"schema":3,"vault_id":"v","created_unix_ms":1,"last_opened_with":"old",
+                "presentation":{"shell_profile":7}}"#,
+        )
+        .unwrap();
+        assert!(ensure_metadata(temp.path(), "test").is_err());
     }
 }

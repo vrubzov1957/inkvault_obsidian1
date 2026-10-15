@@ -25,7 +25,7 @@ impl WorkspaceWindow {
     /// Whether the reader has the correction popup switched on (handbook §5.4).
     #[must_use]
     pub(super) fn spelling_popup_enabled(&self) -> bool {
-        self.app.settings.spelling_autocorrect_popup
+        self.effective_correction_popup()
     }
 
     /// Handbook §8.6's `editable_kind`: every lock that makes a document uncorrectable.

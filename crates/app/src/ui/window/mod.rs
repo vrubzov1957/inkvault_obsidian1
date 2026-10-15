@@ -123,6 +123,10 @@ use inkvault_core::{
         TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, next_read_aloud_style,
         read_aloud_style_label, save_settings, save_vault_session,
     },
+    shell::{
+        EffectiveShell, PersistedShellProfile, PrefValue, ShellInput, ShellKey, ShellProfile,
+        ShellSoftOverrides, SidebarSurface, resolve,
+    },
     speech::{SpeechChunkPolicy, build_speech_plan_with_policy},
     vault::{
         TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNode, VaultNodeKind,
@@ -2395,6 +2399,28 @@ pub struct WorkspaceWindow {
     decorations_dirty_since: Option<Instant>,
     last_persisted_decorations: VaultDecorations,
     decorations_write_thread: Option<thread::JoinHandle<(VaultDecorations, Result<(), String>)>>,
+    /// The shell profile id exactly as the vault stored it (ADR-0094).
+    ///
+    /// Held as its own field rather than re-read from the metadata on every resolve, because the
+    /// resolver borrows it: the raw id is the *persisted* value and an unknown one has to survive
+    /// being carried through a frame, not merely through a file.
+    shell_profile: PersistedShellProfile,
+    /// The resolved composition for this frame. Derived — never persisted, never an input.
+    effective_shell: EffectiveShell,
+    /// A profile change whose metadata write failed. The change is live in memory and is retried by
+    /// the next explicit profile command rather than silently dropped.
+    shell_dirty: bool,
+    /// Whether the "unknown profile id" notice has been shown for this vault. One per open, not one
+    /// per frame.
+    shell_unknown_profile_noticed: bool,
+    /// Memo for shell notices, keyed by `(kind, profile, vault)`.
+    shell_notice_deduper: ShellNoticeDeduper,
+    /// Whether a manual sidebar scroll has suspended follow until the active file changes.
+    ///
+    /// A *runtime* suspension, separate from the session preference, because `Notes` composes follow
+    /// as "on": writing the preference off would be overridden by the resolver on the very next
+    /// frame, and the reader's hand would lose the scroll to the mode they had just taken it from.
+    follow_suspended_until_active_file: bool,
     _theme_appearance_subscription: gpui::Subscription,
     /// Re-checks the open document against disk whenever this window becomes active. The vault
     /// watcher is the primary authority for external changes, but it cannot see a change that
@@ -2426,6 +2452,11 @@ mod spellcheck;
 mod spelling;
 
 mod find;
+
+// The shell-profile policy adapter. Its inherent methods resolve by type, so nothing needs to be
+// imported; only the notice types are named outside it.
+mod shell_policy;
+use shell_policy::ShellNoticeDeduper;
 
 impl WorkspaceWindow {
     pub fn new(
@@ -2560,6 +2591,32 @@ impl WorkspaceWindow {
         let loose_search = app.settings.loose_search;
         let mut search = SearchState::default();
         search.loose_search = loose_search;
+        // The first composition, resolved from the *inputs* rather than from the built workspace: the
+        // fields it needs are moved into the literal below, so it is computed here and the struct
+        // starts from a real answer instead of a placeholder that the first frame would correct.
+        let initial_shell_profile = init
+            .metadata
+            .presentation
+            .as_ref()
+            .map_or(PersistedShellProfile::Missing, |presentation| {
+                presentation.shell_profile()
+            });
+        let initial_shell = resolve(ShellInput {
+            profile: &initial_shell_profile,
+            base: &app.settings,
+            soft_overrides: init
+                .metadata
+                .presentation
+                .as_ref()
+                .map_or_else(ShellSoftOverrides::default, |presentation| {
+                    presentation.shell_soft_overrides
+                }),
+            session: &init.session,
+            runtime_surface: SidebarSurface::FilesTree,
+            base_sidebar_visible: app.sidebar_visible,
+            temporary_workspace: init.external_session.is_some(),
+            focus_active: false,
+        });
         let mut workspace = Self {
             vault: VaultModel::new(
                 init.root,
@@ -2771,6 +2828,12 @@ impl WorkspaceWindow {
             decorations_dirty_since: None,
             last_persisted_decorations,
             decorations_write_thread: None,
+            shell_profile: initial_shell_profile,
+            effective_shell: initial_shell,
+            shell_dirty: false,
+            shell_unknown_profile_noticed: false,
+            shell_notice_deduper: ShellNoticeDeduper::default(),
+            follow_suspended_until_active_file: false,
             _theme_appearance_subscription: theme_appearance_subscription,
             _window_activation_subscription: window_activation_subscription,
         };
@@ -9277,12 +9340,12 @@ impl WorkspaceWindow {
         self.minimap_snapshot = None;
         self.minimap_pointer_gesture = None;
         self.minimap_dispatch_due =
-            (!matches!(self.app.settings.minimap_mode, MinimapMode::Off)).then(Instant::now);
+            (!matches!(self.effective_minimap_mode(), MinimapMode::Off)).then(Instant::now);
     }
 
     fn apply_minimap_result(&mut self, result: crate::minimap::MinimapResult) -> bool {
         if result.generation != self.minimap_generation
-            || matches!(self.app.settings.minimap_mode, MinimapMode::Off)
+            || matches!(self.effective_minimap_mode(), MinimapMode::Off)
             || self.editor_is_historical_preview()
         {
             return false;
@@ -9311,7 +9374,7 @@ impl WorkspaceWindow {
         if self.editor_focus_mode_active() {
             return false;
         }
-        if matches!(self.app.settings.minimap_mode, MinimapMode::Off)
+        if matches!(self.effective_minimap_mode(), MinimapMode::Off)
             || self.editor_is_historical_preview()
         {
             let changed = self.minimap_snapshot.take().is_some()
@@ -9397,7 +9460,7 @@ impl WorkspaceWindow {
         if self.editor_focus_mode_active() || self.editor_is_historical_preview() {
             return false;
         }
-        match self.app.settings.minimap_mode {
+        match self.effective_minimap_mode() {
             MinimapMode::Off => false,
             MinimapMode::Always => self.vault.active_document.is_some(),
             // Auto is the mode that yields. It shows the overview only while the editor has the width
@@ -9612,7 +9675,7 @@ impl WorkspaceWindow {
     ) {
         self.scroll_editor_to_source_line(source_line, cx);
         let row_offset = self.centred_scroll_row_offset(source_line, centre_offset);
-        self.centre_editor_list_on_top(row_offset);
+        self.centre_editor_list_on_top(source_line, row_offset);
         self.sync_editor_top_anchor();
         cx.notify();
     }
@@ -9650,14 +9713,40 @@ impl WorkspaceWindow {
     /// is what centres a *row* instead of a block: the block's top is what the list can address, and
     /// for a wrapped line the row the hit is on is somewhere inside it.
     ///
-    /// `scroll_by` clamps the offset at the document start, which is what keeps a hit near the top of
-    /// a note on screen instead of scrolling to a line that does not exist above it.
-    fn centre_editor_list_on_top(&self, row_offset: Pixels) {
+    /// The pull-up is addressed **by index**, through the editor's stable source-line units, and
+    /// never with `ListState::scroll_by`. `scroll_by` resolves its distance through the list's
+    /// measured-height summary, and this list measures only what it paints, so every block between
+    /// the document start and a far hit counts as zero height: the summary is a lower bound, and a
+    /// pull-up resolved against it lands *short* — above the hit, off screen. That is the report
+    /// this answers. [`editor_offset_for_units`] converts the same distance into an
+    /// `(item, pixels into item)` pair instead, which the list honours as written, and it is the
+    /// same two steps the scrollbar's own `progress -> offset` direction takes.
+    ///
+    /// The distance is converted from pixels to source lines with the block's own line metric, and
+    /// the landing clamps at the document start — which is what keeps a hit near the top of a note
+    /// on screen instead of scrolling to a line that does not exist above it.
+    fn centre_editor_list_on_top(&self, source_line: usize, row_offset: Pixels) {
         let half_viewport = f32::from(self.editor_list.viewport_bounds().size.height) / 2.0;
         let pull_up = half_viewport - f32::from(row_offset);
-        if pull_up > 0.0 {
-            self.editor_list.scroll_by(px(-pull_up));
+        if pull_up <= 0.0 {
+            return;
         }
+        let item_count = self.editor_list.item_count();
+        let Some(map) = self.editor.current_projection() else {
+            return;
+        };
+        // The hit's own line metric is the one that turns this pull-up into lines: `row_offset` was
+        // measured inside the hit's block, so the same metric has to convert it back.
+        let anchor_block = map
+            .block_index_for_source_line(source_line)
+            .unwrap_or(0)
+            .min(item_count.saturating_sub(1));
+        let metric = self.editor_block_line_metric(anchor_block).max(1.0);
+        let target_units = source_line as f32 - pull_up / metric;
+        let offset = editor_offset_for_units(map, target_units, item_count, |block| {
+            self.editor_block_line_metric(block)
+        });
+        self.editor_list.scroll_to(offset);
     }
 
     /// How far the visual row holding `offset` sits below the top of the block it is in, in pixels.
@@ -11829,11 +11918,12 @@ impl WorkspaceWindow {
     /// do not carry the pane (it is app chrome, not vault state), so a mirror would only be a second
     /// place for the two to disagree.
     fn right_pane_visible(&self) -> bool {
-        self.app.settings.right_pane_visible
+        self.effective_right_pane_visible()
     }
 
     fn toggle_right_pane(&mut self, cx: &mut Context<Self>) {
-        self.set_right_pane_visible(!self.app.settings.right_pane_visible, cx);
+        let target = !self.effective_right_pane_visible();
+        let _ = self.set_shell_pref(ShellKey::RightPane, PrefValue::Bool(target), cx);
     }
 
     fn set_right_pane_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -12160,10 +12250,6 @@ impl WorkspaceWindow {
             .current_projection()
             .filter(|map| map.blocks.len() == item_count)
         {
-            let item_ix = map
-                .block_index_for_source_line(target_units.floor() as usize)
-                .unwrap_or(0)
-                .min(item_count.saturating_sub(1));
             // The offset inside the block is named in the **stable** unit space — the same
             // `stable_block_height` the forward direction divides by — and that height is the block's
             // own painted one whenever a frame has painted it (`editor_block_line_metric`), so the two
@@ -12188,22 +12274,13 @@ impl WorkspaceWindow {
             //
             // Using the *same* height in both directions is what makes `progress -> offset -> progress`
             // the identity and keeps the mapping continuous as the pointer crosses a block boundary.
-            let offset_in_item = map
-                .source_line_range_for_block(item_ix)
-                .map(|range| {
-                    let span = stable_block_span(&range);
-                    stable_offset_within_block(
-                        target_units,
-                        range.start,
-                        self.editor_block_line_metric(item_ix),
-                        span,
-                    )
-                })
-                .unwrap_or(px(0.0));
-            return ListOffset {
-                item_ix,
-                offset_in_item,
-            };
+            //
+            // The two steps themselves live in [`editor_offset_for_units`], which the centred find
+            // reveal also calls: a source->offset mapping written twice is a mapping that disagrees
+            // with itself the first time one of the two is changed.
+            return editor_offset_for_units(map, target_units, item_count, |block| {
+                self.editor_block_line_metric(block)
+            });
         }
         ListOffset {
             item_ix: (target_units.round() as usize).min(item_count.saturating_sub(1)),
@@ -12714,6 +12791,7 @@ impl WorkspaceWindow {
             .rounded_full()
             .bg(SCROLLBAR_THUMB)
             .hover(|style| style.bg(TEXT_MUTED))
+            .cursor(CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
                 app.stop_propagation();
                 let pointer_y = f32::from(event.position.y);
@@ -12725,9 +12803,12 @@ impl WorkspaceWindow {
         // space above and below the thumb is a target rather than a hole: a press there **jumps to the
         // clicked position** (animated through the scrollbar progress), identical to a minimap click.
         // The thumb is its child, so gpui's deepest-first dispatch runs the thumb's own handler first and
-        // the `stop_propagation` above keeps a thumb press from also jumping. No cursor is set anywhere on
-        // the bar: the up/down arrow it used to show is not an affordance the reader asked for, and the bar
-        // is not a splitter.
+        // the `stop_propagation` above keeps a thumb press from also jumping. The cursor is named here
+        // and on the thumb rather than left to inheritance: a bar painted inside a surface that sets a
+        // text cursor (the editor body sets `IBeam`) would otherwise show the text caret, and gpui
+        // resolves a hovered cursor from the deepest hitbox outwards. `Arrow` is the default cursor, not
+        // the up/down resize glyph the bar used to show, so naming it keeps the bar from reading as a
+        // splitter while making it stop claiming to be editable text.
         div()
             .id(track_id)
             .absolute()
@@ -12735,6 +12816,7 @@ impl WorkspaceWindow {
             .right(px(0.0))
             .bottom(px(0.0))
             .w(px(width + inset * 2.0))
+            .cursor(CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
                 app.stop_propagation();
                 let pointer_y = f32::from(event.position.y);
@@ -14225,12 +14307,16 @@ impl WorkspaceWindow {
     }
 
     fn request_sidebar_reveal_for_active_file(&mut self) {
+        // A new active file ends a manual-scroll suspension: the reader moved on, and the reason they
+        // took the scroll back no longer applies. This runs before the follow check, because while
+        // the suspension is on that check answers `false` and the suspension would never lift.
+        self.follow_suspended_until_active_file = false;
         let Some(file_id) = self.vault.active_file() else {
             self.pending_sidebar_reveal = None;
             self.pending_sidebar_reveal_center = false;
             return;
         };
-        if !self.vault.session.sidebar_follow_active_file {
+        if !self.effective_follow_active_file() {
             return;
         }
         if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
@@ -14266,9 +14352,13 @@ impl WorkspaceWindow {
     /// writes and stay here, so the icon and the list agree on the same frame; only the capture moves
     /// to [`Self::tick`] via [`Self::deferred_session_dirty`].
     fn disable_sidebar_follow_for_manual_scroll(&mut self) {
-        if !self.vault.session.sidebar_follow_active_file {
+        if !self.effective_follow_active_file() {
             return;
         }
+        // Both halves: the session preference keeps the existing persisted behaviour for the profiles
+        // that read it, and the runtime suspension is what actually lifts the mode for a profile that
+        // composes it on.
+        self.follow_suspended_until_active_file = true;
         self.vault.session.sidebar_follow_active_file = false;
         self.pending_sidebar_reveal = None;
         self.pending_sidebar_reveal_center = false;
@@ -14343,7 +14433,7 @@ impl WorkspaceWindow {
     }
 
     fn toggle_sidebar_follow_active(&mut self, cx: &mut Context<Self>) {
-        let enabled = !self.vault.session.sidebar_follow_active_file;
+        let enabled = !self.effective_follow_active_file();
         self.vault.session.sidebar_follow_active_file = enabled;
         if enabled {
             if let Some(file_id) = self.vault.active_file() {
@@ -14412,7 +14502,7 @@ impl WorkspaceWindow {
     /// The `ui_zoom` factor is applied here because the callers work in painted pixels; the renderer
     /// works in `rem`, which the window has already scaled.
     fn flat_row_height(&self) -> f32 {
-        let base = if self.app.settings.flat_list_two_line {
+        let base = if self.effective_flat_two_line() {
             FLAT_TWO_LINE_ROW_HEIGHT
         } else {
             TREE_ROW_HEIGHT
@@ -14432,7 +14522,7 @@ impl WorkspaceWindow {
     /// one background task for the whole window, so a scroll step costs one task and one repaint
     /// rather than one of each per row.
     fn request_flat_previews(&mut self, cx: &mut Context<Self>) {
-        if !self.app.settings.flat_list_two_line
+        if !self.effective_flat_two_line()
             || !matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles)
         {
             return;
@@ -14545,7 +14635,7 @@ impl WorkspaceWindow {
         // remembered path is deliberately frozen instead, because it is the answer to "where was the
         // reader" and that question has no answer while a mode is driving the list. The next manual
         // scroll ends follow and the capture resumes from the position the reader's own hand set.
-        if self.vault.session.sidebar_follow_active_file {
+        if self.effective_follow_active_file() {
             return false;
         }
         let mut changed = false;
@@ -15436,7 +15526,7 @@ impl WorkspaceWindow {
         let flat_filter = self.sidebar_filter.clone();
         // The two-line mode is read once, here, and not per row: every row of one frame must agree
         // about it, or a toggle could paint half the list at one height and half at the other.
-        let two_line = self.app.settings.flat_list_two_line;
+        let two_line = self.effective_flat_two_line();
         let row_height = if two_line {
             FLAT_TWO_LINE_ROW_HEIGHT
         } else {
@@ -16314,7 +16404,10 @@ impl WorkspaceWindow {
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
-        let content = if !self.app.sidebar_visible {
+        // The composition, not the raw preference: a profile may force the sidebar on, and the
+        // `reveal_panel` choke point is what a profile-blocked request goes through.
+        let shell = self.shell();
+        let content = if !shell.sidebar_visible {
             div().w(rems(0.0 / 16.0)).h_full()
         } else {
             let width = self.app.settings.sidebar_width;
@@ -16329,6 +16422,9 @@ impl WorkspaceWindow {
                 // The panel's action strip. The settings gear sits here rather than in a footer of
                 // its own: the footer existed to hold the vault selector, and the selector has moved
                 // to the top command bar, which would have left a 36 px row holding one icon.
+                //
+                // The strip is a shell row of its own, so a profile may hide it without hiding the
+                // file list it sits under.
                 let toolbar = div()
                     .h(rems(SIDEBAR_TOOLBAR_HEIGHT / 16.0))
                     .flex_none()
@@ -16359,18 +16455,28 @@ impl WorkspaceWindow {
                             .child(self.sidebar_settings_button(cx)),
                     );
                 let git_callout = self.render_git_sidebar_callout(cx);
-                let file_surface = match self.sidebar_panel_mode {
-                    SidebarPanelMode::Tree => self.render_tree(cx).into_any_element(),
-                    SidebarPanelMode::FlatFiles => self.render_flat_files(cx).into_any_element(),
-                    SidebarPanelMode::GitChanges => div().into_any_element(),
+                // The surface is the *resolved* one: the runtime panel when the profile allows it,
+                // and the profile's own file list when it does not. Resolving here rather than at
+                // each branch is what keeps a pinned file surface from being a special case in the
+                // renderer.
+                let surface = shell.resolved_surface(self.shell_surface());
+                let file_surface = match surface {
+                    SidebarSurface::FilesTree => self.render_tree(cx).into_any_element(),
+                    SidebarSurface::FlatFiles => self.render_flat_files(cx).into_any_element(),
+                    // A temporary surface is painted by its own branch above; reaching here means the
+                    // policy sent us back to the file list.
+                    SidebarSurface::GitChanges
+                    | SidebarSurface::GlobalSearch
+                    | SidebarSurface::ReadAloud => div().into_any_element(),
                 };
                 // The filter belongs to the two file views only. The other sidebar surfaces are a
                 // search, a settings pane and a commit list; none of them is a list of names, so a
                 // name filter over them would be a control that silently does nothing.
-                let filter = matches!(
-                    self.sidebar_panel_mode,
-                    SidebarPanelMode::Tree | SidebarPanelMode::FlatFiles
-                )
+                let filter = (shell.sidebar_filter_visible
+                    && matches!(
+                        surface,
+                        SidebarSurface::FilesTree | SidebarSurface::FlatFiles
+                    ))
                 .then(|| self.render_sidebar_filter(cx));
                 div()
                     .size_full()
@@ -16380,7 +16486,9 @@ impl WorkspaceWindow {
                     .when_some(filter, |sidebar, filter| sidebar.child(filter))
                     .child(file_surface)
                     .when_some(git_callout, |sidebar, callout| sidebar.child(callout))
-                    .child(toolbar)
+                    .when(shell.sidebar_actions_visible, |sidebar| {
+                        sidebar.child(toolbar)
+                    })
             };
 
             div()
@@ -16982,7 +17090,7 @@ impl WorkspaceWindow {
     }
 
     fn sidebar_follow_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let enabled = self.vault.session.sidebar_follow_active_file;
+        let enabled = self.effective_follow_active_file();
         let tooltip = if enabled {
             "Stop following active file"
         } else {
@@ -18388,6 +18496,7 @@ impl WorkspaceWindow {
 
     fn render_topbar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let editor_focus_active = self.editor_focus_mode_active();
+        let shell = self.shell();
         // The read-only lock has no chrome signal of its own beyond the breadcrumb's 12 px glyph, so
         // the bar itself carries the tint: a purple cast over whatever surface the theme gives the
         // bar. It is a paint-only change -- nothing about the layout or the state moves -- which is
@@ -18428,9 +18537,15 @@ impl WorkspaceWindow {
             {
                 chrome = chrome.pl_2();
             }
-            chrome.child(self.top_vault_selector(cx))
+            // The vault selector is one of the rows a profile may own, so it is added rather than
+            // always present. The pad above stays either way: it is the native drag region the
+            // system's traffic lights sit in, and hiding a *control* must not take the window's own
+            // drag affordance with it.
+            if shell.vault_selector_visible {
+                chrome = chrome.child(self.top_vault_selector(cx));
+            }
+            chrome
         });
-
         let mut controls = div()
             .flex_1()
             .min_w(rems(0.0 / 16.0))
@@ -18453,32 +18568,43 @@ impl WorkspaceWindow {
             // and the control cluster and centres its content in it. The block itself carries the file
             // name, the shortened path and the modified time; a different arrangement only moves this
             // one child, which is what keeps the placement cheap to change.
-            .child(self.render_document_breadcrumbs(cx))
+            //
+            // It stays in every profile: it is how the reader knows which note is on screen, and a
+            // minimal shell that hid the file's own name would be minimal in the wrong place.
+            .child(self.render_document_breadcrumbs(cx));
+        if shell.document_controls_visible {
             // The page pair leads the cluster and the history stack closes it: the chevrons move the
             // *document* (the coarse gesture a reader reaches for while reading), the arrows move the
             // *flow* (the fine gesture for getting back to where you were). Putting the coarse pair
             // first means it sits at a stable distance from the bar's centre no matter how many
             // document controls come and go on the right.
-            .child(self.render_editor_page_controls(cx))
-            .child(self.history_button(
-                "editor-back",
-                icons::ARROW_LEFT,
-                self.vault.can_go_back(),
-                true,
-                cx,
-            ))
-            .child(self.history_button(
-                "editor-forward",
-                icons::ARROW_RIGHT,
-                self.vault.can_go_forward(),
-                false,
-                cx,
-            ))
-            .child(self.render_git_navigation_controls(cx))
-            .child(self.render_document_more_control(cx))
-            // The editor-fullscreen control is the rightmost thing in the strip, so it stays put as
-            // other controls come and go.
-            .child(self.render_editor_focus_control(cx));
+            controls = controls
+                .child(self.render_editor_page_controls(cx))
+                .child(self.history_button(
+                    "editor-back",
+                    icons::ARROW_LEFT,
+                    self.vault.can_go_back(),
+                    true,
+                    cx,
+                ))
+                .child(self.history_button(
+                    "editor-forward",
+                    icons::ARROW_RIGHT,
+                    self.vault.can_go_forward(),
+                    false,
+                    cx,
+                ))
+                .child(self.render_git_navigation_controls(cx));
+        }
+        // The `⋯` menu is the way to Settings and the way out of a profile, so it is composed in
+        // every profile that has one — which is what makes the minimal shells escapable by pointer
+        // and not only by shortcut. The focus control is the same kind of thing: it is a general
+        // editor affordance rather than a document control, and it is the only pointer route out of
+        // focus mode.
+        if shell.app_menu_visible {
+            controls = controls.child(self.render_document_more_control(cx));
+        }
+        controls = controls.child(self.render_editor_focus_control(cx));
 
         // The caption is a topbar child rather than more of `controls` so that it is painted last:
         // gpui resolves overlapping window-control hitboxes in paint order, and a drag region
@@ -18766,7 +18892,11 @@ impl WorkspaceWindow {
     }
 
     fn render_document_more_control(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let enabled = self.vault.active_file().is_some();
+        // Enabled with or without a document. The menu it opens carries the global toggles, the
+        // Settings entry and the profile section, and the profile section is the way *out* of a
+        // minimal shell — a route that must not depend on having a file open. A vault with no note
+        // in it still needs to reach Settings.
+        let enabled = true;
         div()
             .id("document-more-control")
             .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
@@ -19342,10 +19472,11 @@ impl WorkspaceWindow {
                 });
                 // The list is not current, so this frame *is* the arrival and no tween follows to
                 // refine it. The row is measured here for the same reason the tween measures it on
-                // its last frame; an unmeasured block answers zero, which is the plain half-viewport
-                // rule this has always been.
+                // its last frame; an unmeasured block answers zero, and `centre_editor_list_on_top`
+                // then pins the block to the top edge rather than resolving a pull-up against a
+                // height summary that does not describe the blocks between here and the hit.
                 let row_offset = self.centred_scroll_row_offset(source_line, Some(offset));
-                self.centre_editor_list_on_top(row_offset);
+                self.centre_editor_list_on_top(source_line, row_offset);
                 self.sync_editor_top_anchor();
             }
         } else if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
@@ -19598,7 +19729,7 @@ impl WorkspaceWindow {
         let read_aloud_button = self
             .read_aloud_session_active()
             .then(|| self.status_read_aloud_button(cx));
-        let readouts = self.app.settings.show_status_bar;
+        let readouts = self.shell().status_readouts_visible;
         let save = self
             .vault
             .active_document
@@ -21258,7 +21389,7 @@ impl WorkspaceWindow {
                 let ui_size_label = format!("{:.0} px", self.app.settings.ui_font_size);
                 let tree_size_label = format!("{:.1} px", self.app.settings.tree_font_size);
                 let tabs_on = self.app.settings.show_tabs;
-                let flat_two_line_on = self.app.settings.flat_list_two_line;
+                let flat_two_line_on = self.effective_flat_two_line();
                 let ui_font_button = self.settings_font_button(FontSettingTarget::Interface, cx);
                 let tree_font_button = self.settings_font_button(FontSettingTarget::Tree, cx);
                 content = content.child(
@@ -22637,7 +22768,7 @@ impl Render for EditorSurface {
             combined.extend(segment.source_ranges.iter().cloned());
             search_matches = Arc::from(combined);
         }
-        let misspellings = if workspace.app.settings.spellcheck
+        let misspellings = if workspace.effective_spellcheck()
             && workspace.spellcheck_document == Some(document_id)
             && workspace.spellcheck_revision == Some(revision)
         {
@@ -22664,7 +22795,7 @@ impl Render for EditorSurface {
         let editor_font_size = workspace.app.settings.font_size;
         let editor_font_family = workspace.app.settings.editor_font_family.clone();
         let code_font_family = workspace.app.settings.code_font_family.clone();
-        let show_line_numbers = workspace.app.settings.show_line_numbers;
+        let show_line_numbers = workspace.effective_line_numbers();
         let reading_mode = workspace.app.settings.reading_mode;
         let ui_zoom = workspace.app.settings.ui_zoom;
         let line_number_gutter_width = if show_line_numbers {
@@ -23295,6 +23426,14 @@ impl Render for WorkspaceWindow {
         let _telemetry_scope = render_telemetry::scope(Stage::WorkspaceBuild);
         render_telemetry::increment(Counter::WorkspaceFrames);
         theme::sync_selection_color_tokens(cx, &self.app.settings.theme);
+        // The shell composition is resolved once per frame, before anything reads it. Every input it
+        // depends on — the profile id, the ordinary preferences, the soft overrides, the session's
+        // follow flag, the runtime panel, the focus layer — can change from a path that has no idea a
+        // renderer is about to read the answer, so the answer is derived here rather than maintained
+        // at each of those sites. It is a handful of field reads and one `Copy` struct, and nothing
+        // above it reads the shell.
+        self.refresh_effective_shell();
+        self.notice_unknown_profile_if_needed();
         for image in self.inline_image_cache.borrow_mut().take_evicted_images() {
             let _ = window.drop_image(image);
         }
@@ -23314,19 +23453,26 @@ impl Render for WorkspaceWindow {
             None
         } else {
             let editor_focus_active = self.editor_focus_mode_active();
+            // The composition is read once for the whole assembly rather than re-asked per surface,
+            // so the topbar, the tab strip, the two side surfaces and the bar cannot disagree about
+            // which profile is in force this frame.
+            let shell = self.shell();
             let topbar = self.render_topbar(window, cx);
-            let tabbar = (!editor_focus_active && self.app.settings.show_tabs)
-                .then(|| self.render_tabbar(cx));
+            let tabbar =
+                (!editor_focus_active && shell.tabs_visible).then(|| self.render_tabbar(cx));
             let sidebar =
-                (!editor_focus_active && self.app.sidebar_visible).then(|| self.render_sidebar(cx));
+                (!editor_focus_active && shell.sidebar_visible).then(|| self.render_sidebar(cx));
             let editor = self.render_editor(cx);
             // Focus mode owns the whole width, the same way it hides the sidebar and the status bar.
             // The topbar toggle stays visible in focus mode (like the focus control itself, which has
             // to stay reachable to leave the mode); it flips the setting, and the pane appears when
             // focus exits.
-            let right_pane = (!editor_focus_active && self.right_pane_visible())
+            let right_pane = (!editor_focus_active && shell.right_pane_visible)
                 .then(|| self.render_right_pane(cx));
-            let status = (!editor_focus_active).then(|| self.render_status(cx));
+            // The bottom bar is a composition row of its own, not the readouts flag: Notes hides the
+            // whole bar while the readouts flag keeps meaning "the numbers inside it" everywhere else.
+            let status =
+                (!editor_focus_active && shell.status_bar_visible).then(|| self.render_status(cx));
             let quick_open = self.render_spotlight(window, cx);
             let notice = self.render_notice();
             let read_aloud_launch_panel = self.render_read_aloud_launch_panel(window, cx);

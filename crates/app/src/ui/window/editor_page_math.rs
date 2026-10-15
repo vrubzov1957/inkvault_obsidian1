@@ -145,6 +145,65 @@ pub(super) fn editor_page_offset_for_y(
     })
 }
 
+/// The list offset that puts `target_units` — a position in the editor's stable source-line unit
+/// space — at the top of the viewport.
+///
+/// This is the pull-up half of a centred reveal. The find bar's "show me the match" and the Undo
+/// that follows a single find-bar replacement both land a row in the middle of the viewport by
+/// putting the block that holds it at the top and then moving the viewport back up by half a screen.
+///
+/// The pull-up is resolved here, **by index**, and never with `ListState::scroll_by`. `scroll_by`
+/// adds its distance to `cursor.start().height` at the current item and then seeks the item that
+/// contains the result — i.e. it resolves the distance through the list's measured-height summary.
+/// The editor list is virtual and measures only what it paints, so every block between the document
+/// start and a far hit is counted as zero height: the summary is a lower bound on the document, and
+/// a pull-up resolved against it lands *short* — above the hit. That is the report this answers: a
+/// find step that moved the note but showed nothing, because the match was left below the viewport.
+/// The page-turn path already refuses `scroll_by` for the same reason and addresses its landing by
+/// index instead (see [`editor_page_offset_for_y`]); this is the same answer for the same defect.
+///
+/// The two steps are the two the scrollbar's own `progress -> offset` direction takes, and they are
+/// deliberately the same functions: the block that contains the position
+/// ([`DisplayMap::block_index_for_source_line`]), and the pixels from that block's top to the
+/// position ([`stable_offset_within_block`], the exact inverse of the fraction the forward direction
+/// divides by). One source->offset mapping in the app rather than two that can drift apart.
+///
+/// `block_line_height` is the height of one line **as that block lays it out**, which is what the
+/// caller's `editor_block_line_metric` answers: the block's own painted line height when a frame has
+/// reached it — which is where the wrap factor lives — and the settings estimate for a block no
+/// frame has reached. The *choice of block* is therefore approximate for a block never painted, but
+/// the offset inside the chosen block is exact for it, and the landing is anchored to a real block
+/// boundary rather than to a height sum that does not describe the document.
+#[must_use]
+pub(super) fn editor_offset_for_units(
+    map: &DisplayMap,
+    target_units: f32,
+    item_count: usize,
+    block_line_height: impl Fn(usize) -> f32,
+) -> ListOffset {
+    if item_count == 0 {
+        return ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+    }
+    let item_ix = map
+        .block_index_for_source_line(target_units.max(0.0).floor() as usize)
+        .unwrap_or(0)
+        .min(item_count.saturating_sub(1));
+    let offset_in_item = map
+        .source_line_range_for_block(item_ix)
+        .map(|range| {
+            let span = stable_block_span(&range);
+            stable_offset_within_block(target_units, range.start, block_line_height(item_ix), span)
+        })
+        .unwrap_or(px(0.0));
+    ListOffset {
+        item_ix,
+        offset_in_item,
+    }
+}
+
 /// The straight line a page turn travels, named as one scalar offset into one item.
 ///
 /// The list reads a `ListOffset` as the linear position `top_of(item) + offset_in_item`, so an
