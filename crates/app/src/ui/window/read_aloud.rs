@@ -20,12 +20,19 @@ impl WorkspaceWindow {
             .as_deref()
             .and_then(|id| plugin.manifest.secret(id))
             .cloned();
+        // The reader's proxy address is resolved here, once, into the thing the network edge
+        // dials. An empty or unusable address resolves to `None` — a direct connection — so no
+        // call site downstream has to know the difference between "no proxy" and "a bad proxy".
+        let proxy = crate::plugins::resolve_proxy(&self.app.settings.read_aloud.network_proxy)
+            .configured()
+            .cloned();
         Some(PluginTtsBackend {
             plugin_id: plugin.manifest.id.clone(),
             component_path: plugin.component_path.clone(),
             provider: provider.clone(),
             origin,
             secret,
+            proxy,
         })
     }
 
@@ -409,6 +416,7 @@ impl WorkspaceWindow {
         self.reset_read_aloud_clock();
         self.read_aloud_panel_open = false;
         self.read_aloud_settings_open = false;
+        self.release_read_aloud_proxy_field();
         cx.notify();
     }
 
@@ -417,6 +425,7 @@ impl WorkspaceWindow {
         // state keep running so the Activity Rail opener can restore the exact live session.
         self.read_aloud_panel_open = false;
         self.read_aloud_settings_open = false;
+        self.release_read_aloud_proxy_field();
         cx.notify();
     }
 
@@ -441,6 +450,9 @@ impl WorkspaceWindow {
 
     fn close_read_aloud_settings(&mut self, cx: &mut Context<Self>) {
         self.read_aloud_settings_open = false;
+        // The proxy row is the only text surface that just stopped being painted, so it is the only
+        // one that gives up the keyboard here.
+        self.release_read_aloud_proxy_field();
         cx.notify();
     }
 
@@ -1644,7 +1656,8 @@ impl WorkspaceWindow {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.cycle_read_aloud_request_mode(cx)
                     })),
-                );
+                )
+                .child(self.render_read_aloud_proxy_setting(cx));
         }
         if plugin_backend
             .as_ref()
@@ -1847,6 +1860,52 @@ impl WorkspaceWindow {
                     .min_h(rems(0.0 / 16.0))
                     .overflow_y_scroll()
                     .child(settings),
+            )
+    }
+
+    /// The proxy row: the shell's single-line field over `network_proxy`, and the line that says
+    /// what the host will actually do with the address.
+    ///
+    /// The hint is not decoration. A proxy that is not being used looks exactly like one that is
+    /// being used and slow, so the row names which of the three states it is in — nothing typed,
+    /// something unusable, or an address in force — and only the middle one is a warning. The
+    /// address is never repaired and never rejected: what the reader typed is what is stored, and a
+    /// value the host cannot use simply means a direct connection.
+    fn render_read_aloud_proxy_setting(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let state = crate::plugins::resolve_proxy(&self.app.settings.read_aloud.network_proxy);
+        let hint = state.hint();
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child("PROXY"),
+            )
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                    .line_height(rems(1.0))
+                    .text_color(TEXT_MUTED)
+                    .child(
+                        "Optional proxy for every network TTS request. Accepts socks5h://host:port, \
+                         socks5://host:port, http://host:port or a bare host:port.",
+                    ),
+            )
+            .child(self.render_filter_field(
+                FilterTarget::ReadAloudProxy,
+                SIDEBAR_FILTER_HEIGHT,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                    .line_height(rems(1.15))
+                    .text_color(if hint.warning { WARNING } else { TEXT_MUTED })
+                    .child(hint.text),
             )
     }
 

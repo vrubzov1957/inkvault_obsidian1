@@ -6,6 +6,7 @@ use inkvault_plugin_runtime::{
     TtsSynthesisInput, TtsSynthesisOutput, TtsTransportPlan, TtsTransportResponse,
     TtsWebsocketMessage, TtsWebsocketPlan, TtsWebsocketResponse,
 };
+use std::net::TcpStream;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -21,10 +22,9 @@ use std::{
 };
 use thiserror::Error;
 use tungstenite::{
-    Message,
-    client::{IntoClientRequest, connect_with_config},
-    http::{HeaderName, HeaderValue},
-    protocol::WebSocketConfig,
+    HandshakeError, Message, WebSocket, client::IntoClientRequest, client_tls_with_config,
+    handshake::client::Response, http::HeaderName, http::HeaderValue, http::Request,
+    protocol::WebSocketConfig, stream::MaybeTlsStream,
 };
 
 const MAX_SECRET_BYTES: usize = 16 * 1024;
@@ -38,6 +38,10 @@ const TTS_RETRY_AFTER_MAX_MS: u64 = 120_000;
 const HTTP_CANCEL_POLL_MS: u64 = 20;
 /// Granularity at which an exponential-backoff wait re-checks its cancellation token.
 const RETRY_BACKOFF_SLICE: Duration = Duration::from_millis(50);
+/// How long the WebSocket transport may spend getting a *socket*: the TCP connect, plus a proxy's
+/// handshake and the TLS handshake when one is configured. The whole request is bounded separately
+/// by the plan's own timeout, so this only has to be long enough for a slow SOCKS hop.
+const TTS_WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STALE_AUDIO_TEMP_MAX_AGE: Duration = Duration::from_secs(48 * 60 * 60);
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const CREDENTIAL_SERVICE: &str = "dev.inkvault.tts";
@@ -51,6 +55,13 @@ pub struct PluginTtsBackend {
     pub provider: PluginTtsProvider,
     pub origin: Option<PluginNetworkOrigin>,
     pub secret: Option<PluginSecret>,
+    /// How this backend reaches its origin, when the reader configured a proxy.
+    ///
+    /// Carried on the backend rather than passed to each call, because it is a property of *this
+    /// provider's* connection and the host has one network edge: every request the guest asks for
+    /// goes through the same tunnel, so there is no call site that could accidentally omit it.
+    /// `None` is a direct connection, which is also what an unusable address resolves to.
+    pub proxy: Option<super::proxy::Proxy>,
 }
 
 impl PluginTtsBackend {
@@ -337,7 +348,9 @@ fn execute_transport(
         TtsTransportPlan::Websocket(plan) => {
             let origin = checked_origin(backend, &plan.origin_id, "ws", "wss")?;
             Ok(TtsTransportResponse::Websocket(execute_websocket(
-                origin, plan,
+                origin,
+                backend.proxy.as_ref(),
+                plan,
             )?))
         }
     }
@@ -568,14 +581,19 @@ fn execute_http(
     let max_time = plan.timeout_ms.div_ceil(1000).max(1).to_string();
     let connect_time = plan.timeout_ms.min(5_000).div_ceil(1000).max(1).to_string();
     let max_size = plan.max_response_bytes.to_string();
+    // With a proxy the reader configured, `--proxy` is what routes the request and `--noproxy *`
+    // must go: the two are contradictory, and curl honours the exclusion. Without one, `--noproxy *`
+    // stays, because it is what keeps an ambient `http_proxy` in the environment from silently
+    // taking over a request the host is accountable for.
+    let proxy_args: Vec<String> = match &backend.proxy {
+        Some(proxy) => vec!["--proxy".into(), proxy.curl_url()],
+        None => vec!["--noproxy".into(), "*".into()],
+    };
     let mut child = Command::new("curl");
     child
+        .args(["--silent", "--show-error", "--no-buffer"])
+        .args(&proxy_args)
         .args([
-            "--silent",
-            "--show-error",
-            "--no-buffer",
-            "--noproxy",
-            "*",
             "--proto",
             proto,
             "--max-time",
@@ -706,17 +724,58 @@ fn header_value<'a>(headers: &'a [TtsHeader], name: &str) -> Option<&'a str> {
         .map(|header| header.value.as_str())
 }
 
+/// Connect a WebSocket, through `proxy` when the reader configured one.
+///
+/// `tungstenite::connect_with_config` opens its own TCP socket, so it has no seam for a proxy. The
+/// seam it does expose is `client_tls_with_config`, which takes any `Read + Write` stream and wraps
+/// it in TLS itself with the same default configuration the direct path builds (rustls over the
+/// native root store — checked against `tungstenite` 0.30's own `wrap_stream`). So the tunnel is
+/// opened here and the socket handed over: the HTTP upgrade, the TLS settings and the no-redirect
+/// policy all stay tungstenite's, exactly as they were before a proxy existed.
+fn connect_websocket(
+    request: Request<()>,
+    proxy: Option<&super::proxy::Proxy>,
+    config: WebSocketConfig,
+) -> Result<(WebSocket<MaybeTlsStream<TcpStream>>, Response), TtsHostError> {
+    let uri = request.uri();
+    let host = uri
+        .host()
+        .ok_or_else(|| TtsHostError::Network("the approved origin has no host".into()))?;
+    // The `http` crate keeps an IPv6 literal's brackets; a socket address does not want them.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
+    let stream = super::proxy::connect_through(proxy, host, port, TTS_WEBSOCKET_CONNECT_TIMEOUT)
+        .map_err(|error| TtsHostError::Network(error.to_string()))?;
+    client_tls_with_config(request, stream, Some(config), None).map_err(|error| match error {
+        HandshakeError::Failure(failure) => TtsHostError::Network(failure.to_string()),
+        HandshakeError::Interrupted(_) => {
+            TtsHostError::Network("WebSocket handshake was interrupted".into())
+        }
+    })
+}
+
 fn execute_websocket(
     origin: &PluginNetworkOrigin,
+    proxy: Option<&super::proxy::Proxy>,
     plan: TtsWebsocketPlan,
 ) -> Result<TtsWebsocketResponse, TtsHostError> {
     let timeout = Duration::from_millis(u64::from(plan.timeout_ms));
     let origin = origin.clone();
+    let proxy = proxy.cloned();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("inkvault-tts-websocket".into())
         .spawn(move || {
-            let _ = tx.send(execute_websocket_inner(&origin, plan));
+            let _ = tx.send(execute_websocket_inner(&origin, proxy.as_ref(), plan));
         })
         .map_err(|error| {
             TtsHostError::Network(format!("could not start WebSocket worker: {error}"))
@@ -734,6 +793,7 @@ fn execute_websocket(
 
 fn execute_websocket_inner(
     origin: &PluginNetworkOrigin,
+    proxy: Option<&super::proxy::Proxy>,
     plan: TtsWebsocketPlan,
 ) -> Result<TtsWebsocketResponse, TtsHostError> {
     validate_relative_path(&plan.path)?;
@@ -754,8 +814,7 @@ fn execute_websocket_inner(
         .max_message_size(Some(plan.max_response_bytes as usize))
         .max_frame_size(Some(plan.max_response_bytes as usize));
     // No redirects: the manifest-approved origin is the only authority the guest may contact.
-    let (mut socket, _response) = connect_with_config(request, Some(config), 0)
-        .map_err(|error| TtsHostError::Network(error.to_string()))?;
+    let (mut socket, _response) = connect_websocket(request, proxy, config)?;
     for message in plan.messages {
         let message = if message.binary {
             Message::Binary(message.data.into())

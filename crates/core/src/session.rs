@@ -275,6 +275,14 @@ pub struct ReadAloudSettings {
     pub follow: bool,
     /// Provider+origin consent keys. API credentials are stored separately in the OS credential store.
     pub approved_origins: Vec<String>,
+    /// The proxy every plugin TTS request goes through, as the reader typed it: `socks5h://host:port`,
+    /// `socks5://host:port`, `http://host:port`, or a bare `host:port`.
+    ///
+    /// Stored as the raw string rather than as a parsed address, so a half-typed value survives a
+    /// settings write and the reader can keep editing it. An empty value — and an unusable one —
+    /// both mean a direct connection; the resolution lives in `crate::plugins::proxy` on the app
+    /// side, and the settings row is where the difference is explained to the reader.
+    pub network_proxy: String,
 }
 
 impl Default for ReadAloudSettings {
@@ -290,6 +298,7 @@ impl Default for ReadAloudSettings {
             chunk_target_chars: crate::speech::TARGET_SPEECH_SEGMENT_CHARS,
             follow: true,
             approved_origins: Vec::new(),
+            network_proxy: String::new(),
         }
     }
 }
@@ -498,6 +507,11 @@ impl AppSettings {
         truncate_utf8(&mut self.read_aloud.voice, 256);
         truncate_utf8(&mut self.read_aloud.model, 256);
         truncate_utf8(&mut self.read_aloud.style, 2048);
+        // The proxy address is kept exactly as typed, only bounded. It is *not* repaired here: a
+        // value that is not a usable address must survive a settings write so the reader can see
+        // and fix what they typed, and the resolution that decides whether it is used happens on
+        // the app side, where the answer can be shown to them.
+        truncate_utf8(&mut self.read_aloud.network_proxy, 512);
         self.read_aloud
             .approved_origins
             .retain(|key| !key.trim().is_empty() && key.len() <= 1024);
@@ -1414,6 +1428,44 @@ mod tests {
                 .read_aloud
                 .style
                 .is_char_boundary(settings.read_aloud.style.len())
+        );
+    }
+
+    #[test]
+    fn the_proxy_address_is_kept_verbatim_and_only_bounded() {
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            settings.read_aloud.network_proxy, "",
+            "the default is no proxy at all"
+        );
+
+        // Whatever the reader typed survives normalization byte for byte — including a value the
+        // host cannot use. Normalization is not the place that decides whether an address is good;
+        // repairing it here would edit the reader's text under them, and clearing it would make a
+        // typo look like a deliberate "no proxy".
+        for typed in [
+            "socks5h://127.0.0.1:2080",
+            "socks5://proxy.local:1080",
+            "http://proxy.local:3128",
+            "127.0.0.1:2080",
+            "socks5://127.0.0.1",
+            "  socks5h://127.0.0.1:2080  ",
+        ] {
+            settings.read_aloud.network_proxy = typed.into();
+            settings.normalize();
+            assert_eq!(settings.read_aloud.network_proxy, typed);
+        }
+
+        // Only the length is bounded, and at a character boundary: the field is one line of text,
+        // and a truncated address is a *wrong* address rather than a corrupt one.
+        settings.read_aloud.network_proxy = "socks5h://хост🙂".repeat(128);
+        settings.normalize();
+        assert!(settings.read_aloud.network_proxy.len() <= 512);
+        assert!(
+            settings
+                .read_aloud
+                .network_proxy
+                .is_char_boundary(settings.read_aloud.network_proxy.len())
         );
     }
 

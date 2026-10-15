@@ -19,7 +19,15 @@ const LOCAL_TTS_TIMEOUT_MS: u32 = 180_000;
 
 pub struct Providers;
 const EDGE_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
+/// The browser version the endpoint is told we are, and the tail of `Sec-MS-GEC-Version`.
 const EDGE_VERSION: &str = "143.0.3650.75";
+/// The `Sec-MS-GEC` *token generation* the endpoint now requires.
+///
+/// Generation 1 — the bare SHA-256 this plugin sent until iteration 75 — is refused with 403 at the
+/// WebSocket handshake, which the reader saw as the connection being cut off. Generation 2 is the
+/// `<cs64>-<sha256>` pair [`edge_gec`] builds. The leading digit names the generation, not the
+/// browser: the version that follows it is [`EDGE_VERSION`].
+const EDGE_GEC_GENERATION: &str = "2";
 
 impl TtsProvider for Providers {
     fn providers() -> Vec<ProviderInfo> {
@@ -454,17 +462,16 @@ fn edge_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError>
         .take(2)
         .collect::<Vec<_>>()
         .join("-");
+    let inferred_fallback = if inferred_language.len() == 5 {
+        inferred_language.as_str()
+    } else {
+        "en-US"
+    };
     let language = input
         .language
         .as_deref()
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| {
-            if inferred_language.len() == 5 {
-                inferred_language.as_str()
-            } else {
-                "en-US"
-            }
-        });
+        .unwrap_or(inferred_fallback);
     let ssml = format!(
         "X-RequestId:{}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{timestamp}Z\r\nPath:ssml\r\n\r\n<speak version='1.0' xml:lang='{}'><voice name='{}'><prosody rate='{rate:+}%'>{}</prosody></voice></speak>",
         request_id(),
@@ -473,7 +480,7 @@ fn edge_prepare(input: SynthesisInput) -> Result<PreparedRequest, ProviderError>
         xml(&input.text)
     );
     let path = format!(
-        "/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken={EDGE_TOKEN}&Sec-MS-GEC={}&Sec-MS-GEC-Version=1-{EDGE_VERSION}&ConnectionId={}",
+        "/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken={EDGE_TOKEN}&Sec-MS-GEC={}&Sec-MS-GEC-Version={EDGE_GEC_GENERATION}-{EDGE_VERSION}&ConnectionId={}",
         edge_gec(),
         request_id()
     );
@@ -765,30 +772,364 @@ fn base64_decode(v: &str) -> Result<Vec<u8>, ProviderError> {
     Ok(out)
 }
 
+/// `Sec-MS-GEC` — the token the Edge read-aloud endpoint demands.
+///
+/// Every iteration up to 75 sent the *v1* token: the bare SHA-256 of `(ticks + TrustedClientToken)`
+/// under `Sec-MS-GEC-Version=1-…`. Microsoft then started answering **403** to that construction at
+/// the WebSocket handshake, which is what the reader saw as "the connection is cut off". The token
+/// below is the *v2* form `edge_tts` 7.3.1 sends, and both halves of that statement are measured
+/// against the live endpoint rather than inferred (see the iteration-76 worklog §2.1).
+///
+/// The format is `<16 hex>-<64 hex>`: a CS64 digest and a digest produced by a deliberately
+/// non-standard SHA-256, both keyed on the same ASCII salt.
 fn edge_gec() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |v| v.as_secs());
-    let ticks = ((secs + 11_644_473_600) / 300 * 300) * 10_000_000;
-    sha256(format!("{ticks}{EDGE_TOKEN}").as_bytes())
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect()
+    edge_gec_at(secs)
 }
 
-fn sha256(input: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
+/// The token for an explicit unix second, so a test can pin it.
+///
+/// The salt is rounded down to a five-minute boundary in Windows file time, exactly as the
+/// reference does: `(unix + 11644473600)` seconds, floored to 300, in 100-nanosecond ticks.
+fn edge_gec_at(unix_seconds: u64) -> String {
+    let ticks = ((unix_seconds + 11_644_473_600) / 300 * 300) * 10_000_000;
+    let salt = format!("{ticks}{EDGE_TOKEN}");
+    let digest = edge_token_digest(salt.as_bytes());
+    let (low, high) = cs64_digest(salt.as_bytes(), &digest);
+    let mut token = String::with_capacity(81);
+    // `struct.pack("<II", low, high).hex()`: each accumulator is written little-endian, then both
+    // halves are upper-cased as one 16-character string.
+    for byte in low.to_le_bytes().iter().chain(high.to_le_bytes().iter()) {
+        token.push_str(&format!("{byte:02X}"));
+    }
+    token.push('-');
+    for byte in digest {
+        token.push_str(&format!("{byte:02X}"));
+    }
+    token
+}
+
+/// The digest half of the v2 token: `edge_tts/drm.py::_sha256_digest`.
+///
+/// Two deviations from SHA-256, and both are load-bearing — this is a transcription, not an
+/// implementation to tidy up:
+///
+/// * the initial state comes from [`edge_seed_state`] over the salt's **first seven bytes**, and
+///   those seven bytes are then not hashed at all;
+/// * the padding carries a bit-length of `8 * (len + 57)` rather than `8 * len`.
+///
+/// The compression function between them is the ordinary one, so [`edge_compress`] is shared with
+/// [`sha256`].
+///
+/// The caller always passes a salt of at least seven bytes (`ticks` is 18 digits and the client
+/// token is 32 characters).
+fn edge_token_digest(salt: &[u8]) -> [u8; 32] {
+    let (seed, body) = salt.split_at(7);
+    let length = 57 + salt.len() as u64;
+    let mut message = body.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&(length * 8).to_be_bytes());
+
+    let mut state = edge_seed_state(seed);
+    for block in message.as_chunks::<64>().0 {
+        let mut words = [0u32; 64];
+        for (index, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            words[index] = u32::from_be_bytes(*word);
+        }
+        edge_expand_schedule(&mut words, 16);
+        let working = edge_compress(state, &words, 0, false);
+        // The feed-forward addition, as in SHA-256: the compression's output is *added* to the
+        // state that entered it, not written over it.
+        for (slot, value) in state.iter_mut().zip(working) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut digest = [0u8; 32];
+    let (chunks, _) = digest.as_chunks_mut::<4>();
+    for (chunk, word) in chunks.iter_mut().zip(state) {
+        *chunk = word.to_be_bytes();
+    }
+    digest
+}
+
+/// The bespoke initial state: `edge_tts/drm.py::_sha256_init`.
+///
+/// One compression over a 64-word block whose first fourteen words are *constants*
+/// ([`EDGE_SCHEDULE_CONSTANTS`]) and whose last two are the seven seed bytes, entered at **round
+/// 14** with round constant 14 replaced by [`EDGE_ROUND_ADJUSTMENT`] and the result added to the
+/// standard SHA-256 IV. Rounds 0..14 never run, which is why the block's low words are constants
+/// rather than message.
+fn edge_seed_state(seed: &[u8]) -> [u32; 8] {
+    let mut words = [0u32; 64];
+    words[14] = u32::from_be_bytes([0, seed[0], seed[1], seed[2]]);
+    words[15] = u32::from_be_bytes([seed[3], seed[4], seed[5], seed[6]]);
+    for index in 16..30 {
+        let mut value = EDGE_SCHEDULE_CONSTANTS[index - 16];
+        if index - 2 >= 14 {
+            let mut term = edge_sigma1(words[index - 2]);
+            if index == 16 {
+                term ^= EDGE_SIGMA1_ADJUSTMENT;
+            }
+            value = value.wrapping_add(term);
+        }
+        if index - 7 >= 14 {
+            value = value.wrapping_add(words[index - 7]);
+        }
+        if index - 15 >= 14 {
+            let mut term = edge_sigma0(words[index - 15]);
+            if index == 29 {
+                term ^= EDGE_SIGMA0_ADJUSTMENT;
+            }
+            value = value.wrapping_add(term);
+        }
+        words[index] = value;
+    }
+    words[30] = edge_sigma1(words[28])
+        .wrapping_add(words[23])
+        .wrapping_add(edge_sigma0(words[15]))
+        .wrapping_add(words[14])
+        .wrapping_add(EDGE_ROUND_ADJUSTMENT)
+        .wrapping_sub(SHA256_ROUND_CONSTANTS[14]);
+    edge_expand_schedule(&mut words, 31);
+
+    let working = edge_compress(EDGE_SEED_STATE, &words, 14, true);
+    let mut state = [0u32; 8];
+    for (index, value) in working.iter().enumerate() {
+        state[index] = EDGE_INITIAL_STATE[index].wrapping_add(*value);
+    }
+    state
+}
+
+/// `edge_tts/drm.py::_cs64_digest` — the 16-hex half of the v2 token.
+///
+/// A keyed 64-bit mixing of the salt's little-endian words against the first eight bytes of its
+/// digest. Every constant below is part of the answer; none of it can be simplified away.
+fn cs64_digest(salt: &[u8], digest: &[u8; 32]) -> (u32, u32) {
+    const FACTOR: u32 = 0x8289_3933;
+    const ADJUSTMENT0: u32 = 0xF2F9_0B1A;
+    const ADJUSTMENT1: u32 = 0x0B1A_0000;
+    const TERM_ODD: u32 = 0xEF05_69FB;
+    const TERM_EVEN: u32 = 0xC317_13DB;
+    const SWAP_A: u32 = 0x76F5_0F34;
+    const SWAP_B: u32 = 0xC3EF_EA97;
+    const SWAP_C: u32 = 0x1881_CE3C;
+    const SWAP_D: u32 = 0x35BD_1EC9;
+    const STATE_FIRST: u32 = 0xCF98_B111;
+    const STATE_MIDDLE: [u32; 3] = [0x8708_5B9F, 0x12CE_B96D, 0x257E_1D83];
+    const STATE_SECOND: [u32; 2] = [0xA274_16F5, 0xD383_96FF];
+    const STATE_TAIL: [u32; 2] = [0x7C93_2B89, 0xBFA4_9F69];
+    const COEFFICIENTS: [(u32, u32); 14] = [
+        (0xE82E_91B1, 0xB327_00D0),
+        (0x44DE_24C6, 0x88DF_F51D),
+        (0x3BEB_65BC, 0x2951_4038),
+        (0xC89C_5933, 0xB328_CBDF),
+        (0x8D1E_C211, 0xD405_B4D5),
+        (0x314E_F5D5, 0x26E5_5F3C),
+        (0xE924_91B1, 0x6078_01C6),
+        (0xF0A5_B9D5, 0x82B2_C1FB),
+        (0x0606_4CF3, 0xFA51_A3DA),
+        (0xDA79_FA60, 0x207C_C464),
+        (0xBED2_0560, 0x3C3C_74F3),
+        (0x89F9_C9F8, 0xD2D1_4B61),
+        (0x35FA_38C6, 0xBB04_A2C1),
+        (0xCB49_E3C6, 0xC562_6167),
     ];
+
+    let key_a = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) | 1;
+    let key_b = u32::from_le_bytes([digest[4], digest[5], digest[6], digest[7]]) | 1;
+    let factors = [key_a.wrapping_mul(FACTOR), key_b.wrapping_mul(FACTOR)];
+
+    let mut terms = COEFFICIENTS
+        .iter()
+        .enumerate()
+        .map(|(index, (coefficient, _))| coefficient.wrapping_mul(factors[index % 2]))
+        .collect::<Vec<_>>();
+    let mut offsets = COEFFICIENTS
+        .iter()
+        .map(|(_, offset)| *offset)
+        .collect::<Vec<_>>();
+
+    // The salt is prefixed with one zero byte and padded to a whole, even number of little-endian
+    // words — `_words_le4_even(b"\x00" + data)`.
+    let mut bytes = Vec::with_capacity(salt.len() + 1);
+    bytes.push(0u8);
+    bytes.extend_from_slice(salt);
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    let mut words = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+        .collect::<Vec<_>>();
+    if words.len() % 2 != 0 {
+        words.push(0);
+    }
+
+    for (index, word) in words.into_iter().enumerate() {
+        let mut term = word.wrapping_mul(if index % 2 == 0 { key_a } else { key_b });
+        let mut offset =
+            word.rotate_left(16)
+                .wrapping_mul(if index % 2 == 0 { TERM_ODD } else { TERM_EVEN });
+        if index == 0 {
+            term = term.wrapping_add(ADJUSTMENT0.wrapping_mul(factors[0]));
+            offset = offset.wrapping_add(ADJUSTMENT1);
+        }
+        terms.push(term);
+        offsets.push(offset);
+    }
+
+    let mut swap_acc = 0u32;
+    let mut swap_last = 0u32;
+    let mut state = 0u32;
+    let mut acc = 0u32;
+    for index in (0..terms.len()).step_by(2) {
+        let (x, y) = (terms[index], terms[index + 1]);
+        let mixed = (offsets[index].wrapping_add(x)).rotate_left(16);
+        let scaled = mixed.wrapping_mul(SWAP_A);
+        swap_acc = swap_acc.wrapping_add(
+            scaled
+                .rotate_left(16)
+                .wrapping_mul(SWAP_B)
+                .wrapping_add(scaled),
+        );
+        let mixed = (offsets[index + 1].wrapping_add(y)).rotate_left(16);
+        let scaled = mixed.wrapping_mul(SWAP_C);
+        swap_last = scaled
+            .rotate_left(16)
+            .wrapping_mul(SWAP_D)
+            .wrapping_add(scaled);
+        swap_acc = swap_acc.wrapping_add(swap_last);
+
+        state = state.wrapping_mul(key_a).wrapping_add(x);
+        state = state.rotate_left(16).wrapping_mul(STATE_FIRST);
+        for constant in STATE_MIDDLE {
+            state = state.rotate_left(16).wrapping_mul(constant);
+        }
+        acc = acc.wrapping_add(state);
+
+        let mut folded = state.wrapping_mul(key_b).wrapping_add(y);
+        for constant in STATE_SECOND {
+            folded = folded.rotate_left(16).wrapping_mul(constant);
+        }
+        state = folded
+            .rotate_left(16)
+            .wrapping_mul(STATE_TAIL[0])
+            .rotate_left(16)
+            .wrapping_mul(STATE_TAIL[1]);
+        acc = acc.wrapping_add(state);
+    }
+    (swap_last ^ state, swap_acc ^ acc)
+}
+
+/// `((value >> 7) ^ (value << 25) ^ (value >> 18) ^ (value << 14) ^ (value >> 3)) & MASK`.
+///
+/// The reference writes both rotations as raw shifts and masks once at the end; over 32 bits that
+/// is `ROTR7 ^ ROTR18 ^ SHR3`, which is what this says.
+fn edge_sigma0(value: u32) -> u32 {
+    value.rotate_right(7) ^ value.rotate_right(18) ^ (value >> 3)
+}
+
+/// `((value >> 17) ^ (value << 15) ^ (value >> 19) ^ (value << 13) ^ (value >> 10)) & MASK` —
+/// `ROTR17 ^ ROTR19 ^ SHR10`, for the reason in [`edge_sigma0`].
+fn edge_sigma1(value: u32) -> u32 {
+    value.rotate_right(17) ^ value.rotate_right(19) ^ (value >> 10)
+}
+
+/// The standard SHA-256 message schedule, from `start` to the end of the block.
+fn edge_expand_schedule(words: &mut [u32; 64], start: usize) {
+    for index in start..64 {
+        let low = edge_sigma0(words[index - 15]);
+        let high = edge_sigma1(words[index - 2]);
+        words[index] = words[index - 16]
+            .wrapping_add(low)
+            .wrapping_add(words[index - 7])
+            .wrapping_add(high);
+    }
+}
+
+/// The standard SHA-256 compression function, able to start at a round other than 0 and to use
+/// [`EDGE_ROUND_ADJUSTMENT`] in place of round constant 14.
+///
+/// Both are needed by [`edge_seed_state`], which enters the rounds at 14; the ordinary hash passes
+/// `first_round = 0` and `adjusted_constant = false`.
+fn edge_compress(
+    state: [u32; 8],
+    words: &[u32; 64],
+    first_round: usize,
+    adjusted_constant: bool,
+) -> [u32; 8] {
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+    for (index, word) in words.iter().enumerate().skip(first_round) {
+        let constant = if adjusted_constant && index == 14 {
+            EDGE_ROUND_ADJUSTMENT
+        } else {
+            SHA256_ROUND_CONSTANTS[index]
+        };
+        let big_sigma1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let t1 = h
+            .wrapping_add(big_sigma1)
+            .wrapping_add((e & f) ^ (!e & g))
+            .wrapping_add(constant)
+            .wrapping_add(*word);
+        let big_sigma0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let t2 = big_sigma0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    [a, b, c, d, e, f, g, h]
+}
+
+/// The standard SHA-256 round constants, shared by the ordinary hash and by the Edge token's
+/// bespoke entry point.
+const SHA256_ROUND_CONSTANTS: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// The standard SHA-256 initial state, added to the working registers at the end of
+/// [`edge_seed_state`].
+const EDGE_INITIAL_STATE: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// The register state [`edge_seed_state`] enters round 14 with.
+const EDGE_SEED_STATE: [u32; 8] = [
+    0xfd9fbea2, 0x91243ce7, 0xbe499094, 0xcd2e1e0a, 0x6c006f49, 0x04bd35ab, 0xfeb0a7e4, 0x03effbd2,
+];
+
+/// The constants that stand in for message words 0..=13 of the seed block.
+const EDGE_SCHEDULE_CONSTANTS: [u32; 14] = [
+    0xeb24bf9e, 0x1558691f, 0xa0c09ee2, 0x0cfa32ba, 0xa622ee8c, 0xd1dd9491, 0xc0dd25a0, 0xf9e70ab6,
+    0xf0c31573, 0x7058ce4e, 0x7188e606, 0x00e5ab33, 0xd258b060, 0x72766564,
+];
+
+/// Round constant 14 in the seed compression.
+const EDGE_ROUND_ADJUSTMENT: u32 = 0xc9dc06a7;
+/// The tweak applied to σ0 when the schedule word at index 29 is built.
+const EDGE_SIGMA0_ADJUSTMENT: u32 = 0x059c0b80;
+/// The tweak applied to σ1 when the schedule word at index 16 is built.
+const EDGE_SIGMA1_ADJUSTMENT: u32 = 0x000b92c0;
+
+fn sha256(input: &[u8]) -> [u8; 32] {
     let mut m = input.to_vec();
     let len = (m.len() as u64) * 8;
     m.push(128);
@@ -800,44 +1141,21 @@ fn sha256(input: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    for block in m.chunks_exact(64) {
+    for block in m.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, c) in block.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(c.try_into().unwrap());
+        for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*c);
         }
-        for i in 16..64 {
-            let a = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let b = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(a)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(b);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut z] = h;
-        for i in 0..64 {
-            let x = z
-                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
-                .wrapping_add((e & f) ^ (!e & g))
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let y = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
-                .wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            z = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(x);
-            d = c;
-            c = b;
-            b = a;
-            a = x.wrapping_add(y);
-        }
-        for (s, v) in h.iter_mut().zip([a, b, c, d, e, f, g, z]) {
+        edge_expand_schedule(&mut w, 16);
+        let working = edge_compress(h, &w, 0, false);
+        for (s, v) in h.iter_mut().zip(working) {
             *s = s.wrapping_add(v);
         }
     }
     let mut o = [0; 32];
-    for (c, v) in o.chunks_exact_mut(4).zip(h) {
-        c.copy_from_slice(&v.to_be_bytes());
+    let (chunks, _) = o.as_chunks_mut::<4>();
+    for (c, v) in chunks.iter_mut().zip(h) {
+        *c = v.to_be_bytes();
     }
     o
 }
@@ -1426,6 +1744,117 @@ mod tests {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// The v2 token for fixed seconds, produced by `edge_tts` 7.3.1's own
+    /// `drm.generate_sec_ms_gec_v2` — the implementation this plugin is a port of.
+    ///
+    /// These vectors are the whole safety net for the port. `edge_gec_at` is a transcription of a
+    /// deliberately non-standard digest (a bespoke seed state, two schedule tweaks, a replaced round
+    /// constant and a forged padding length), so "it looks like SHA-256" proves nothing; a single
+    /// wrong constant still produces 64 plausible-looking hex characters. The endpoint answers 403
+    /// to a wrong token, so the only honest way to know the port is right is to compare against the
+    /// library the endpoint is known to accept.
+    #[test]
+    fn edge_token_matches_the_reference_implementation() {
+        for (unix_seconds, expected) in [
+            (
+                0,
+                "52BC7A17B50DFEC9-28C4394775C8751CD2F6859C030C06DB1489ACAB3B3A7651831FC26895177ED6",
+            ),
+            (
+                1_000_000_000,
+                "5E9153719FADA922-14D2A75113EC5862E17303287DCDB197E3A671DF9FCC53C100D6B27928384B98",
+            ),
+            (
+                1_760_000_000,
+                "6D50DDDB91812C33-DD68EFB01898B0750C9797D51A5FF93471DFDAE6888A1039D532CBDCCE54545D",
+            ),
+            (
+                1_760_000_299,
+                "BAF4076F572BFE4E-2D6FBE5C0E24F56622EB94F37395F2D153C6C0C451DAAE2249A459BB3AFAD62C",
+            ),
+            (
+                1_760_000_300,
+                "BAF4076F572BFE4E-2D6FBE5C0E24F56622EB94F37395F2D153C6C0C451DAAE2249A459BB3AFAD62C",
+            ),
+            (
+                4_102_444_800,
+                "DD230DB44FEE2FD7-DA0D4FA797866E36C992FABB81DD2F9DB37EB74D675D63228277003DCD3F9F8C",
+            ),
+        ] {
+            assert_eq!(
+                edge_gec_at(unix_seconds),
+                expected,
+                "token at {unix_seconds}"
+            );
+        }
+    }
+
+    /// The salt is floored to a five-minute boundary, so the token is constant across a bucket and
+    /// different on either side of it.
+    ///
+    /// A test that pinned one instant would still pass with the floor deleted — the answer would be
+    /// a *different* wrong token. The three assertions together are what make the floor observable.
+    #[test]
+    fn edge_token_is_constant_inside_a_five_minute_bucket() {
+        // A bucket starts on a multiple of 300 unix seconds, because the Windows-epoch offset the
+        // ticks are measured from (11_644_473_600) is itself a multiple of 300.
+        let bucket = 1_760_000_400;
+        assert_eq!(bucket % 300, 0, "the test must start on a bucket boundary");
+        assert_eq!(edge_gec_at(bucket), edge_gec_at(bucket + 299));
+        assert_eq!(edge_gec_at(bucket + 300), edge_gec_at(bucket + 599));
+        assert_ne!(
+            edge_gec_at(bucket),
+            edge_gec_at(bucket + 300),
+            "the bucket edge must move the token"
+        );
+    }
+
+    /// The URL asks for token generation 2 with the version the endpoint expects, and carries a
+    /// well-formed `<16 hex>-<64 hex>` token.
+    ///
+    /// The `!contains("=1-")` line is the regression guard for the exact defect this iteration
+    /// exists to fix.
+    #[test]
+    fn edge_request_declares_the_v2_token_version() {
+        let prepared = edge_prepare(SynthesisInput {
+            text: "Привет".into(),
+            language: None,
+            voice_id: "ru-RU-SvetlanaNeural".into(),
+            model: "edge-read-aloud".into(),
+            speed: Some(1.0),
+            style: None,
+        })
+        .expect("prepare Edge request");
+        let TransportPlan::WebSocket(plan) = prepared.transport else {
+            panic!("expected websocket");
+        };
+        assert!(
+            plan.path.contains("Sec-MS-GEC-Version=2-143.0.3650.75"),
+            "path: {}",
+            plan.path
+        );
+        assert!(
+            !plan.path.contains("Sec-MS-GEC-Version=1-"),
+            "path: {}",
+            plan.path
+        );
+        let token = plan
+            .path
+            .split("Sec-MS-GEC=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .expect("the path carries a Sec-MS-GEC value");
+        let (cs64, digest) = token.split_once('-').expect("token carries both halves");
+        assert_eq!(cs64.len(), 16, "cs64 half of {token}");
+        assert_eq!(digest.len(), 64, "digest half of {token}");
+        assert!(
+            token
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'),
+            "token is not upper-case hex: {token}"
         );
     }
 }

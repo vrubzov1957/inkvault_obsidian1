@@ -2252,6 +2252,13 @@ pub struct WorkspaceWindow {
     /// The git source-control panel's changed-files filter (iteration 73, item 9). The same field as
     /// the two above, in the panel's own header row.
     git_changes_filter: SidebarFilterState,
+    /// The Read Aloud settings panel's proxy address (iteration 76). The same field again, for a row
+    /// that is not a filter; see [`FilterTarget::ReadAloudProxy`].
+    ///
+    /// Its text is the settings value while it is being edited, and every edit writes the settings
+    /// value back through [`Self::sync_read_aloud_proxy`]. The field is seeded from the settings
+    /// once, when the window is built, because that is the only other writer.
+    read_aloud_proxy: SidebarFilterState,
     /// Where each filter's text was painted, for point-to-offset mapping, indexed by
     /// [`FilterTarget`].
     ///
@@ -2259,10 +2266,10 @@ pub struct WorkspaceWindow {
     /// the paint callback, and the value has to be readable from the next pointer event. One cell
     /// per target, because only the field that was painted can answer for a point — a shared cell
     /// would describe whichever one painted last.
-    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 3]>>,
+    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 4]>>,
     /// The UTF-16 offset a filter's drag-selection is anchored at, while the button is held,
     /// indexed by [`FilterTarget`].
-    filter_mouse_selection_anchor_utf16: [Option<usize>; 3],
+    filter_mouse_selection_anchor_utf16: [Option<usize>; 4],
     /// Set when the outline should centre itself on the heading the caret is in, consumed by
     /// `render_outline_pane` on the next frame that has the rows.
     ///
@@ -2479,6 +2486,9 @@ impl WorkspaceWindow {
         let external_workspace = init.external_session.clone();
         let initial_relative_path = init.initial_relative_path.clone();
         let warm_tree_reconcile = init.warm_tree_reconcile;
+        // The proxy field's initial text. Read here rather than in the struct literal below, which
+        // is after `app` has been moved into the model.
+        let network_proxy = app.settings.read_aloud.network_proxy.clone();
         if external_workspace.is_none() {
             app.settings.remember_vault(init.root.native.clone());
         }
@@ -2773,8 +2783,15 @@ impl WorkspaceWindow {
             sidebar_filter: SidebarFilterState::default(),
             outline_filter: SidebarFilterState::default(),
             git_changes_filter: SidebarFilterState::default(),
-            filter_bounds: Rc::new(RefCell::new([None, None, None])),
-            filter_mouse_selection_anchor_utf16: [None, None, None],
+            // Seeded once, here, because this field is the only writer of the setting: a reader who
+            // edits it edits the settings value itself (see `sync_read_aloud_proxy`), so there is no
+            // second writer that could leave the field showing a stale address.
+            read_aloud_proxy: SidebarFilterState {
+                query: network_proxy,
+                ..SidebarFilterState::default()
+            },
+            filter_bounds: Rc::new(RefCell::new([None, None, None, None])),
+            filter_mouse_selection_anchor_utf16: [None, None, None, None],
             pending_outline_center: false,
             outline_last_active_row: None,
             code_copied: None,
@@ -7320,6 +7337,7 @@ impl WorkspaceWindow {
             FilterTarget::Sidebar => &self.sidebar_filter,
             FilterTarget::Outline => &self.outline_filter,
             FilterTarget::GitChanges => &self.git_changes_filter,
+            FilterTarget::ReadAloudProxy => &self.read_aloud_proxy,
         }
     }
 
@@ -7328,7 +7346,44 @@ impl WorkspaceWindow {
             FilterTarget::Sidebar => &mut self.sidebar_filter,
             FilterTarget::Outline => &mut self.outline_filter,
             FilterTarget::GitChanges => &mut self.git_changes_filter,
+            FilterTarget::ReadAloudProxy => &mut self.read_aloud_proxy,
         }
+    }
+
+    /// Copy the proxy field's text into the setting it edits.
+    ///
+    /// The field is the editor and the setting is the record; this is the one place the first is
+    /// written into the second, so there is exactly one direction of truth. It is deliberately not
+    /// a *validation*: what the reader typed is stored as typed, and whether it is usable is decided
+    /// when the address is resolved, which is also what the row's hint shows.
+    fn sync_read_aloud_proxy(&mut self) {
+        self.app.settings.read_aloud.network_proxy = self.read_aloud_proxy.query.clone();
+    }
+
+    /// Write the proxy setting to disk.
+    ///
+    /// Deferred to the moment the field is *done* rather than run per keystroke. The in-memory
+    /// setting is updated on every edit, so the row's hint and the next synthesis both see what was
+    /// typed immediately; only the file write waits. It has to wait: `persist_app_settings` also
+    /// rewrites the vault's presentation metadata, and one settings write plus one vault write per
+    /// character is not what a text field costs anywhere else in this shell. The field is done on
+    /// Escape, on the panel closing, and as soon as any other field takes the keyboard — and every
+    /// later settings write flushes this value along with the rest.
+    fn commit_read_aloud_proxy(&mut self) {
+        self.persist_app_settings();
+    }
+
+    /// Take the keyboard away from the proxy field and record what was typed.
+    ///
+    /// Only this field, not the whole set: closing the Read Aloud settings panel changes *this*
+    /// row's visibility and nothing else, and releasing the sidebar's filter as a side effect would
+    /// be a regression in a surface the reader was not touching.
+    fn release_read_aloud_proxy_field(&mut self) {
+        if !self.read_aloud_proxy.focused {
+            return;
+        }
+        self.read_aloud_proxy.focused = false;
+        self.commit_read_aloud_proxy();
     }
 
     /// Which filter owns the keyboard, if either.
@@ -7408,6 +7463,11 @@ impl WorkspaceWindow {
     /// makes "exactly one filter is focused" true by construction instead of by remembering to clear
     /// the other one.
     fn focus_filter(&mut self, target: FilterTarget, cx: &mut Context<Self>) {
+        // Another field taking the keyboard is the proxy row being done, so that is where its value
+        // reaches the settings file. A no-op when the row was not focused.
+        if target != FilterTarget::ReadAloudProxy {
+            self.release_read_aloud_proxy_field();
+        }
         for candidate in FilterTarget::ALL {
             self.filter_field_mut(candidate).focused = candidate == target;
         }
@@ -7517,6 +7577,9 @@ impl WorkspaceWindow {
         let changed =
             self.filter_field_mut(target)
                 .replace_text(requested, new_text, marked_selection);
+        if target == FilterTarget::ReadAloudProxy {
+            self.sync_read_aloud_proxy();
+        }
         self.reset_caret_blink();
         changed
     }
@@ -7524,6 +7587,9 @@ impl WorkspaceWindow {
     fn delete_filter_text(&mut self, target: FilterTarget, backward: bool) -> bool {
         let removed = self.filter_field_mut(target).delete_text(backward);
         if removed {
+            if target == FilterTarget::ReadAloudProxy {
+                self.sync_read_aloud_proxy();
+            }
             self.reset_caret_blink();
         }
         removed
@@ -7533,6 +7599,9 @@ impl WorkspaceWindow {
     fn clear_filter(&mut self, target: FilterTarget, cx: &mut Context<Self>) {
         if !self.filter_field_mut(target).clear() {
             return;
+        }
+        if target == FilterTarget::ReadAloudProxy {
+            self.sync_read_aloud_proxy();
         }
         self.reset_caret_blink();
         cx.notify();
@@ -7544,7 +7613,12 @@ impl WorkspaceWindow {
             // a *view* of the list, and the one key a user reaches for to stop typing must not also
             // undo what they typed; the cross on the field is what clears it.
             "escape" => {
-                self.filter_field_mut(target).focused = false;
+                if target == FilterTarget::ReadAloudProxy {
+                    // Escape is the proxy row being done, so it is also where the value is recorded.
+                    self.release_read_aloud_proxy_field();
+                } else {
+                    self.filter_field_mut(target).focused = false;
+                }
                 true
             }
             "backspace" => {

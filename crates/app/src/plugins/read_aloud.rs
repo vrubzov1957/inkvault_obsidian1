@@ -2023,6 +2023,7 @@ mod tests {
             },
             origin: None,
             secret: None,
+            proxy: None,
         }));
         request
     }

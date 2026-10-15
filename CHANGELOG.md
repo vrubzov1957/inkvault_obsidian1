@@ -1,5 +1,31 @@
 # Changelog
 
+## Iteration 76 — the Edge Read Aloud token the service now requires, and a proxy every plugin network request can go through — 2026-10-15
+
+- Fixed **Edge Read Aloud**, which Microsoft's read-aloud endpoint had started refusing. Every build
+  up to iteration 75 sent the v1 `Sec-MS-GEC` token — the bare SHA-256 of `ticks + client token` —
+  and the live endpoint now answers **403 at the WebSocket handshake** to it; the reader saw this as
+  the connection being cut off. The plugin now sends the generation-2 token
+  (`<16 hex>-<64 hex>`, `Sec-MS-GEC-Version=2-143.0.3650.75`), which the endpoint accepts and
+  synthesises audio for. The digest behind it is a deliberately non-standard SHA-256 (a bespoke seed
+  state, two schedule tweaks, a replaced round constant and a forged padding length), so it is a
+  transcription of `edge-tts` 7.3.1 pinned by **known-answer vectors** produced by that library —
+  a single wrong constant would still produce 64 plausible-looking hex characters (ADR-0097).
+- Added a **proxy setting for every plugin network request**, in Settings → Read Aloud: the address
+  is typed into the same single-line field the sidebar filter uses, and it accepts
+  `socks5h://host:port`, `socks5://host:port`, `http://host:port` or a bare `host:port` (read as
+  remote-DNS SOCKS5). Both transports honour it — `curl --proxy` for the HTTP providers, and a
+  host-opened SOCKS5/HTTP-CONNECT tunnel under `tungstenite` for the Edge WebSocket provider, so no
+  new dependency was added (ADR-0097).
+- An address that is **empty or malformed is not an error**: the request goes directly to the
+  provider either way, and the settings row says which of the three states it is in — nothing
+  configured, something unusable (in the warning colour, with the reason), or an address in force
+  (naming the address). The value is stored exactly as typed; a proxy changes only *how* the socket
+  is opened and never *who* may be contacted.
+- Fixed four pre-existing clippy errors in `plugins/read-aloud` (one `unnecessary_lazy_evaluations`,
+  three `chunks_exact_to_as_chunks`); the crate is green for the first time.
+- Added ADR-0097.
+
 ## Iteration 75 — a quieter correction popup, Add to Dictionary, the reader's dictionary in Settings, a wider autocorrect boundary, and an undo that shows what it restored — 2026-10-15
 
 - Restyled the **plan popup**: rounder corners (`rounded_lg`), the correction in the ordinary text

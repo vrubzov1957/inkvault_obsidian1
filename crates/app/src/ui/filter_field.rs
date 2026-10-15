@@ -9,14 +9,20 @@
 //!
 //! Nothing here knows what the field filters. A filter is a *view* of a list, so the field owns the
 //! query and the caller owns the projection.
+//!
+//! Iteration 76 added a fourth target that is not a filter at all: the Read Aloud settings panel's
+//! proxy address. The shell has exactly one single-line editor — the caret, the UTF-16 selection,
+//! the drag, the clipboard and the IME all live here — and a second editor built for one settings
+//! row would be a parallel mechanism for something that already works. What that target does *not*
+//! have is a list: [`FilterField::matches`] and [`FilterField::match_range`] are never asked of it.
 
 use std::ops::Range;
 
 use crate::ui::window::text_utf16::{utf8_offset_for_utf16_in_str, word_range_utf16};
 
-/// Which filter field a pointer event, a key or a command is addressed to.
+/// Which single-line field a pointer event, a key or a command is addressed to.
 ///
-/// The two fields share one implementation, so every dispatch point — pointer, caret motion, drag,
+/// The fields share one implementation, so every dispatch point — pointer, caret motion, drag,
 /// clipboard, select-all, platform input — has to say which one it means. A `bool` would compile and
 /// would be unreadable at the call site.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,11 +34,21 @@ pub enum FilterTarget {
     /// The git source-control panel's changed-files filter, in the panel's own header row
     /// (iteration 73, item 9).
     GitChanges,
+    /// The Read Aloud settings panel's proxy address (iteration 76).
+    ///
+    /// Not a filter. It is here because it is the same *control*, and it is the reason the enum is
+    /// named for what it addresses rather than for what the other three do with the text.
+    ReadAloudProxy,
 }
 
 impl FilterTarget {
     /// Every target, in the order the platform input handler tests them.
-    pub const ALL: [Self; 3] = [Self::Sidebar, Self::Outline, Self::GitChanges];
+    pub const ALL: [Self; 4] = [
+        Self::Sidebar,
+        Self::Outline,
+        Self::GitChanges,
+        Self::ReadAloudProxy,
+    ];
 
     /// This target's slot in the window's per-field cells — the painted bounds and the drag anchor.
     ///
@@ -44,6 +60,7 @@ impl FilterTarget {
             Self::Sidebar => 0,
             Self::Outline => 1,
             Self::GitChanges => 2,
+            Self::ReadAloudProxy => 3,
         }
     }
 
@@ -59,6 +76,7 @@ impl FilterTarget {
             Self::Sidebar => "sidebar-filter",
             Self::Outline => "outline-filter",
             Self::GitChanges => "git-changes-filter",
+            Self::ReadAloudProxy => "read-aloud-proxy",
         }
     }
 
@@ -69,6 +87,7 @@ impl FilterTarget {
             Self::Sidebar => "sidebar-filter-input",
             Self::Outline => "outline-filter-input",
             Self::GitChanges => "git-changes-filter-input",
+            Self::ReadAloudProxy => "read-aloud-proxy-input",
         }
     }
 
@@ -79,6 +98,7 @@ impl FilterTarget {
             Self::Sidebar => "sidebar-filter-text",
             Self::Outline => "outline-filter-text",
             Self::GitChanges => "git-changes-filter-text",
+            Self::ReadAloudProxy => "read-aloud-proxy-text",
         }
     }
 
@@ -89,6 +109,7 @@ impl FilterTarget {
             Self::Sidebar => "sidebar-filter-clear",
             Self::Outline => "outline-filter-clear",
             Self::GitChanges => "git-changes-filter-clear",
+            Self::ReadAloudProxy => "read-aloud-proxy-clear",
         }
     }
 
@@ -99,6 +120,9 @@ impl FilterTarget {
             Self::Sidebar => "Filter by name…",
             Self::Outline => "Filter headings…",
             Self::GitChanges => "Filter changed files…",
+            // An example rather than an instruction: the accepted forms are four and the hint under
+            // the row names the rest.
+            Self::ReadAloudProxy => "socks5h://127.0.0.1:2080",
         }
     }
 
@@ -112,6 +136,7 @@ impl FilterTarget {
             Self::Sidebar => "Clear the name filter",
             Self::Outline => "Clear the heading filter",
             Self::GitChanges => "Clear the changed-files filter",
+            Self::ReadAloudProxy => "Clear the proxy address",
         }
     }
 
