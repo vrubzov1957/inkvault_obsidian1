@@ -41,6 +41,54 @@ fn selection_and_revision_contracts_match_pinned_editor_core() {
     assert!(revisions.contains(&Revision(1)));
 }
 
+/// A paste is an insert. The clipboard text is non-empty by the time it reaches the editor, so the
+/// one thing that must never happen is the insert being *refused* -- a refused insert leaves the
+/// selection standing, and from the reader's side that is indistinguishable from "Cmd+V does
+/// nothing, only deleting works".
+#[test]
+fn insert_replaces_a_backwards_selection_instead_of_being_refused() {
+    let mut editor = EditorAdapter::new("alpha beta");
+    // Anchor first, head second: a drag from right to left, or `Shift+Left` from the caret.
+    editor
+        .select(SourceOffset(6), SourceOffset(1))
+        .expect("backwards selection");
+    editor
+        .insert("XY")
+        .expect("a backwards selection is replaced, not refused");
+    assert_eq!(editor.source(), "aXYbeta");
+    assert_eq!(editor.cursor_offset(), SourceOffset(3));
+    assert_eq!(
+        editor.selection(),
+        Some((SourceOffset(3), SourceOffset(3))),
+        "the selection collapses to a caret after the replacement"
+    );
+}
+
+#[test]
+fn insert_replaces_a_forwards_selection_at_the_same_offsets() {
+    let mut editor = EditorAdapter::new("alpha beta");
+    editor
+        .select(SourceOffset(1), SourceOffset(6))
+        .expect("forwards selection");
+    editor.insert("XY").expect("forwards selection is replaced");
+    assert_eq!(editor.source(), "aXYbeta");
+    assert_eq!(editor.cursor_offset(), SourceOffset(3));
+}
+
+/// Enter routes through [`EditorAdapter::insert`], so the same refusal used to swallow a newline
+/// typed over a backwards selection as well.
+#[test]
+fn markdown_enter_replaces_a_backwards_selection() {
+    let mut editor = EditorAdapter::new("alpha beta");
+    editor
+        .select(SourceOffset(6), SourceOffset(1))
+        .expect("backwards selection");
+    editor
+        .insert_markdown_newline()
+        .expect("Enter replaces a backwards selection");
+    assert_eq!(editor.source(), "a\nbeta");
+}
+
 #[test]
 fn markdown_enter_continues_non_empty_bullets_and_clears_empty_bullets() {
     let mut editor = EditorAdapter::new("- first");

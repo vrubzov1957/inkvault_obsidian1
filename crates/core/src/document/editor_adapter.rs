@@ -245,12 +245,28 @@ impl EditorAdapter {
         self.select(SourceOffset(line_start), SourceOffset(line_end))
     }
 
+    /// Insert `text` at the caret, or replace the selection with it.
+    ///
+    /// A selection is an **anchor and a head**, and the head is not necessarily the larger offset.
+    /// `floem_editor_core` keeps the pair in the order it was made -- `SelRegion` carries `min()`
+    /// and `max()` precisely because `SelRegion::new(42, 1)` is a legal region -- and
+    /// `Cursor::get_selection` hands that raw pair back. A drag from right to left, or an extension
+    /// with `Shift+Left`, therefore yields `start > end`, which is an inverted range that
+    /// [`Self::replace`] refuses. [`Self::backspace`], [`Self::delete_forward`] and
+    /// [`Self::insert_markdown_separator`] all normalize with `min`/`max` themselves; an insert
+    /// that did not was silently *refused* instead, so a paste or an Enter over a backwards
+    /// selection became a no-op behind the caller's `.ok()?` -- the reader could delete the
+    /// selection but never replace it. The normalization belongs here, on the one operation every
+    /// insertion goes through, so no call site can forget it.
     pub fn insert(&mut self, text: &str) -> CoreResult<EditOutcome> {
-        let (start, end) = self.selection().unwrap_or_else(|| {
-            let at = self.cursor_offset();
-            (at, at)
-        });
-        self.replace(start.0..end.0, text)
+        let (start, end) = self.selection().map_or_else(
+            || {
+                let at = self.cursor_offset().0;
+                (at, at)
+            },
+            |(anchor, head)| (anchor.0.min(head.0), anchor.0.max(head.0)),
+        );
+        self.replace(start..end, text)
     }
 
     pub fn backspace(&mut self) -> CoreResult<Option<EditOutcome>> {

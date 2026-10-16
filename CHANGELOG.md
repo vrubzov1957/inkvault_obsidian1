@@ -1,5 +1,26 @@
 # Changelog
 
+## Iteration 78 — Cmd+V replaces the selection instead of being refused — 2026-10-17
+
+- Fixed **paste over a selected region doing nothing**. A selection is an anchor and a head, and the
+  head is not always the larger offset: `floem_editor_core` keeps the pair in the order it was made
+  (`SelRegion` carries `min()`/`max()` because `SelRegion::new(42, 1)` is a legal region) and
+  `Cursor::get_selection` returns that raw pair. A drag from right to left, or an extension with
+  `Shift+Left`, therefore produced `start > end`, and `EditorAdapter::insert` fed that inverted range
+  straight to `replace`, which refuses it. The paste handler's `.ok()?` turned the refusal into a
+  silent no-op, so the reader could delete the selection (backspace and delete-forward normalize the
+  pair themselves) and could type over it (the platform range helper normalizes it too), but
+  `Cmd+V` and `Enter` did nothing at all. `insert` now normalizes the pair to `min..max`, which is
+  where the normalization belongs: it is the one operation every insertion goes through.
+- Same fix for **Enter over a backwards selection**, which routes through `insert_markdown_newline`
+  and was swallowed in exactly the same way.
+- Regression coverage in both crates: three tests in `crates/core/tests/editor_properties.rs`
+  (backwards insert, forwards insert at the same offsets, Enter over a backwards selection) and one
+  in `crates/app/src/ui/window/tests.rs` pinning the paste contract in both directions. All four
+  fail on the un-normalized implementation and pass on the fixed one.
+- One new audit guard (`editor insert normalizes the selection so a paste and an Enter replace a
+  backwards selection`), proven non-vacuous: it fails on the un-normalized implementation.
+
 ## Iteration 77 — the preview read asks the surface the sidebar paints, and the audit harness stops aborting on an apostrophe — 2026-10-16
 
 - Fixed the **empty text previews in the two-line flat file list** on the first frame after a restart.

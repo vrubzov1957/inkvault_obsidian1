@@ -882,6 +882,23 @@ fn plain_editor_paste_preserves_blank_lines_and_only_normalizes_line_endings() {
     assert_eq!(normalize_editor_paste_text("a\r\nb\rc"), "a\nb\nc");
 }
 
+/// A paste is an `EditorAdapter::insert` of the clipboard text. Whichever way the selection was
+/// made, the insert must land and the selection must be gone: a refused insert left the selection
+/// standing, which the reader sees as "Cmd+V does nothing, only deleting works".
+#[test]
+fn paste_over_a_selection_replaces_it_in_both_directions() {
+    for (anchor, head) in [(1usize, 6usize), (6, 1)] {
+        let mut editor = EditorAdapter::new("alpha beta");
+        editor
+            .select(SourceOffset(anchor), SourceOffset(head))
+            .expect("selection");
+        let outcome = editor.insert("XY").expect("the clipboard text lands");
+        assert_eq!(editor.source(), "aXYbeta");
+        assert_eq!(outcome.new_range, SourceOffset(1)..SourceOffset(3));
+        assert_eq!(editor.cursor_offset(), SourceOffset(3));
+    }
+}
+
 #[test]
 fn rename_normalization_trims_only_outer_unicode_whitespace() {
     assert_eq!(normalize_rename_stem("  note  "), "note");
