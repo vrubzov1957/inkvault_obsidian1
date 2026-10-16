@@ -245,3 +245,40 @@ each one needs its own probe.
   `dist/check-guards-77.sh` showing the same guards pass unmutated (**6/6**).
 * Re-pinned iteration-67 guards, each re-proven by its own mutation case.
 * `cargo deny` is not installed in this environment → **not run**.
+
+---
+
+## 6. Window maps regenerated (intermediate data, no refactor)
+
+The iteration-70/71 maps had gone stale: the module gained `shell_policy.rs` and `spelling.rs` since,
+`mod.rs` grew by 624 lines, and neither map carries the code that this iteration's own fix touched.
+Both were regenerated with `tools/rust-file-map`, reproducing the iteration-71 invocation exactly
+(the built binary directly, no flags, so the default `--max-rows 40` applies) so the two generations
+are **diffable against each other**:
+
+```sh
+tools/rust-file-map/target/debug/rust-file-map crates/app/src/ui/window/mod.rs \
+  -o docs/working/inkvault-iteration-77-window-mod-rs-map.md
+tools/rust-file-map/target/debug/rust-file-map crates/app/src/ui/window/*.rs \
+  -o docs/working/inkvault-iteration-77-window-module-map.md
+```
+
+Both record `Parsed from commit 808f8cf` / `Working tree clean`, and no file carries a `(dirty)`
+marker. Headline numbers, and the delta against the iteration-71 map:
+
+| | iteration-71 | iteration-77 | delta |
+|---|---:|---:|---:|
+| Files | 31 | 33 | +2 |
+| Lines | 42 300 | 45 572 | +3 272 |
+| Items | 1 467 | 1 615 | +148 |
+| Functions | 1 019 | 1 111 | +92 |
+| Tests | 87 | 95 | +8 |
+| `mod.rs` lines | 23 275 | 23 899 | +624 |
+
+`mod.rs` alone is 23 899 lines, **275 top-level items**, 542 functions and methods, and **82.6 % of it
+is a single `impl WorkspaceWindow`** (19 746 lines, 494 items). That impl is the refactor target when
+the split is picked up; the module map's per-file counts (functions and tests summed across all 33
+files) are the invariant a move must preserve.
+
+**No refactor was performed in this iteration** — the maps are reconnaissance, and this section exists
+so the iteration that does the split knows which map supersedes which.
