@@ -71,12 +71,10 @@ pub const REVERT: &str = "icons/revert.svg";
 
 // The find bar's own glyphs. A chevron is the wrong shape for the replace-mode toggle -- a bare
 // downward chevron reads as "expand this row", which is what it does, but it is also the shape the
-// match steppers use, and the two controls do unrelated things. These four are the bar's controls
-// only, so none of them can be confused with a navigation arrow elsewhere in the shell.
-/// Widen the bar to the editor's width: a shaft with the head on the left, the edge it grows to.
-pub const FIND_WIDEN: &str = "icons/find-widen.svg";
-/// Return the bar to its standard width: the same shaft with the head on the right.
-pub const FIND_NARROW: &str = "icons/find-narrow.svg";
+// match steppers use, and the two controls do unrelated things. These three are the bar's controls
+// only, so none of them can be confused with a navigation arrow elsewhere in the shell. (The bar's
+// two width glyphs retired with the bar itself: a bottom panel spans the window, so there is no
+// width left to toggle -- iteration 80, item 8.)
 /// Toggle the replace row: two opposed arrows, the shape every editor uses for "replace".
 pub const FIND_REPLACE_TOGGLE: &str = "icons/find-replace-toggle.svg";
 /// Replace the active match and step to the previous one: an up arrow carrying a text mark.
@@ -142,8 +140,6 @@ pub const ALL: &[&str] = &[
     CHECK,
     LOCK,
     REVERT,
-    FIND_WIDEN,
-    FIND_NARROW,
     FIND_REPLACE_TOGGLE,
     FIND_REPLACE_UP,
     FIND_REPLACE_DOWN,

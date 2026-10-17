@@ -32,12 +32,12 @@
         "scrollbar.thumb": "#00000026",
         "search.match_background": "#D6D6D6FF",
         "markdown.highlight_background": "#E4E4E4FF",
-        "read_aloud.line_background": "#EDEDEDFF",
+        "read_aloud.line_background": "#2E6DA42E",
         "read_only.topbar_tint": "#0000000F",
-        "warning": "#5F5F5FFF",
-        "error": "#1F1F1FFF",
-        "success": "#4F4F4FFF",
-        "info": "#6B6B6BFF",
+        "warning": "#A6631BFF",
+        "error": "#B03A2EFF",
+        "success": "#2F7A4FFF",
+        "info": "#2E6DA4FF",
         "syntax": {
           "markdown.heading": {
             "color": "#1A1A1AFF"
@@ -100,12 +100,12 @@
         "scrollbar.thumb": "#FFFFFF33",
         "search.match_background": "#4A4A4AFF",
         "markdown.highlight_background": "#404040FF",
-        "read_aloud.line_background": "#2A2A2AFF",
+        "read_aloud.line_background": "#61AFEF3D",
         "read_only.topbar_tint": "#FFFFFF14",
-        "warning": "#B0B0B0FF",
-        "error": "#F0F0F0FF",
-        "success": "#C4C4C4FF",
-        "info": "#B8B8B8FF",
+        "warning": "#E5C07BFF",
+        "error": "#E06C75FF",
+        "success": "#98C379FF",
+        "info": "#61AFEFFF",
         "syntax": {
           "markdown.heading": {
             "color": "#FFFFFFFF"

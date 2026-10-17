@@ -82,30 +82,6 @@ pub fn previous_char_boundary(text: &str, offset: usize) -> usize {
         .unwrap_or(0)
 }
 
-/// How wide the find bar lays itself out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FindBarWidth {
-    /// A fixed, content-independent width. The bar must not resize itself as matches come and go:
-    /// its controls are hit targets, and a bar that widens when the query stops matching moves the
-    /// button the pointer is heading for.
-    #[default]
-    Standard,
-    /// The bar spans the editor between the left inset and the right inset the editor already
-    /// reserves, so a long query and a long replacement are readable at once. Bounded below by
-    /// `FIND_BAR_MIN_WIDTH` so a narrow window cannot collapse it onto its own controls.
-    Full,
-}
-
-impl FindBarWidth {
-    #[must_use]
-    pub const fn toggled(self) -> Self {
-        match self {
-            Self::Standard => Self::Full,
-            Self::Full => Self::Standard,
-        }
-    }
-}
-
 /// Which match the next find result should make active, expressed as a *source offset* rather than
 /// as an index.
 ///
@@ -176,8 +152,6 @@ pub struct FindState {
     /// Independent of [`Self::anchor_on_result`] because both can be pending for the same result:
     /// typing a query and pressing `Find` before the worker answers must anchor *and* reveal.
     pub reveal_on_result: bool,
-    /// How wide the bar is laid out.
-    pub width: FindBarWidth,
     /// The last regex syntax error reported to the user, so an invalid pattern is announced once
     /// rather than on every keystroke that keeps it invalid.
     pub reported_error: Option<String>,
@@ -230,7 +204,6 @@ impl Default for FindState {
             replace_anchor: 0,
             anchor_on_result: false,
             reveal_on_result: false,
-            width: FindBarWidth::default(),
             reported_error: None,
             revealed: false,
             pending_reveal: None,
@@ -609,12 +582,5 @@ mod tests {
         state.reveal_on_result = true;
         assert!(state.anchor_on_result);
         assert!(state.reveal_on_result);
-    }
-
-    #[test]
-    fn the_bar_starts_at_its_standard_width_and_toggles_between_two() {
-        assert_eq!(FindState::default().width, FindBarWidth::Standard);
-        assert_eq!(FindBarWidth::Standard.toggled(), FindBarWidth::Full);
-        assert_eq!(FindBarWidth::Full.toggled(), FindBarWidth::Standard);
     }
 }

@@ -19,10 +19,26 @@ pub struct SettingsWindow {
     font_picker_list: ListState,
     /// The picker's filter query (iteration 79, item 5). Typed into a field above the list, so a
     /// catalog of a few hundred installed faces can be narrowed to the one the reader wants.
-    font_filter: String,
+    ///
+    /// The shared [`FilterField`] rather than a `String` (iteration 80, item 1): the field this
+    /// replaced was a label with a caret drawn after it, so the caret sat one placeholder-width to
+    /// the right of the text, never blinked, had no selection and could not be edited with the
+    /// platform clipboard. The control already existed; it was simply not being used here.
+    font_filter: FilterField,
+    /// Whether the filter's caret is in the visible half of its blink.
+    font_filter_caret_visible: bool,
+    /// Whether a blink loop is already running, so a second one cannot double the rate.
+    font_filter_blink_running: bool,
     /// The query the list was last built for. A repaint must not reset the list; a query change must.
     font_filter_list_query: String,
     font_filter_focus: gpui::FocusHandle,
+    /// Where the field's text run was painted, so a press can be turned into a caret offset.
+    ///
+    /// A cell rather than a field: the painter learns the bounds and the pointer handler reads them,
+    /// and both are the same `SettingsWindow`.
+    font_filter_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// The anchor a drag selection extends from, in UTF-16 units. `None` between gestures.
+    font_filter_drag_anchor: Option<usize>,
     font_catalog_loading: bool,
     target_workspace: AnyWindowHandle,
     plugin_store: PluginStore,
@@ -46,6 +62,21 @@ pub struct SettingsWindow {
     target_shell: EffectiveShell,
     _theme_appearance_subscription: gpui::Subscription,
 }
+
+/// The font picker's empty-state text (iteration 80, item 1).
+///
+/// The Settings window's own string, not a [`FilterTarget`] placeholder. That enum is the
+/// *workspace's* routing table — the workspace sizes its per-field slot arrays from it and matches
+/// on it to find the focused field — and this field belongs to a different window that the workspace
+/// never paints. Borrowing the enum for an id and a placeholder would have forced a variant the
+/// workspace cannot serve.
+const FONT_FILTER_PLACEHOLDER: &str = "Filter fonts…";
+
+/// The font filter's text size in points, before the interface zoom.
+///
+/// One number, read by the painter *and* by the point-to-offset arithmetic. A second literal in
+/// either place is a caret that lands in the wrong gap between two glyphs.
+const FONT_FILTER_TEXT_SIZE: f32 = 11.5;
 
 impl SettingsWindow {
     /// Read the target workspace's composed shell.
@@ -457,9 +488,13 @@ impl SettingsWindow {
             font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(48.0)),
             available_fonts,
             font_picker: None,
-            font_filter: String::new(),
+            font_filter: FilterField::default(),
+            font_filter_caret_visible: true,
+            font_filter_blink_running: false,
             font_filter_list_query: String::new(),
             font_filter_focus: cx.focus_handle(),
+            font_filter_bounds: Rc::new(RefCell::new(None)),
+            font_filter_drag_anchor: None,
             font_catalog_loading: true,
             target_workspace,
             plugin_store,
@@ -1106,9 +1141,21 @@ impl SettingsWindow {
             FontSettingTarget::Editor => self.settings.editor_font_family = family,
             FontSettingTarget::Code => self.settings.code_font_family = family,
         }
-        self.font_picker = None;
+        self.close_font_picker();
         self.apply_to_workspace(cx);
         cx.notify();
+    }
+
+    /// Close the picker and stand its filter field down.
+    ///
+    /// `font_picker` and `font_filter.focused` are two halves of one fact — *the picker is open and
+    /// the field has the keyboard* — and the blink loop reads both. Setting only the first leaves a
+    /// loop that can never retire, and a field that still paints its border as focused. Every path
+    /// that closes the picker goes through here.
+    fn close_font_picker(&mut self) {
+        self.font_picker = None;
+        self.font_filter.focused = false;
+        self.font_filter_drag_anchor = None;
     }
 
     const fn default_font_family(target: FontSettingTarget) -> &'static str {
@@ -1148,7 +1195,7 @@ impl SettingsWindow {
 
     fn remember_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.section = section;
-        self.font_picker = None;
+        self.close_font_picker();
         self.settings.last_settings_section = section.preference();
         let preference = self.settings.last_settings_section;
         if let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() {
@@ -1167,84 +1214,339 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// The picker's filter field (iteration 79, item 5).
+    /// The picker's filter field (iteration 79, item 5; rebuilt in iteration 80, item 1).
     ///
     /// A real field rather than a label: the picker is opened from a click on the font name, so the
     /// field takes focus on opening and the reader can start typing immediately. It is painted by
     /// hand for the same reason every other input in this application is — the caret, the selection
-    /// and the IME path are the app's own, and GPUI 0.2 has no text element to borrow.
+    /// and the pointer arithmetic are the app's own, and GPUI 0.2 has no text element to borrow.
+    ///
+    /// The geometry is the workspace's own filter field's geometry (`render_filter_field`), and it
+    /// is that way for a reason: the caret is a **zero-width** child between the two halves of the
+    /// text, so it is drawn where the next character will go instead of pushing the text one glyph
+    /// to the right, and there is no `gap` on the row, for the same reason. The old field painted
+    /// `placeholder-or-text` as one node and appended the caret after it, so with an empty query the
+    /// caret sat one whole placeholder-width to the right of the position typing actually started
+    /// at — the reported defect.
     fn render_font_filter_field(
         &self,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let focused = self.font_filter_focus.is_focused(window);
-        let has_query = !self.font_filter.is_empty();
-        let label = if has_query {
-            self.font_filter.clone()
-        } else {
-            "Filter fonts…".to_owned()
+        let query = self.font_filter.query.clone();
+        let caret_utf16 = self.font_filter.caret_utf16();
+        let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
+        // The selection is painted, exactly as the workspace's own filter paints it. Without this
+        // the field *has* a selection -- `select_all`, the arrows with Shift and the word jump all
+        // set one -- but draws nothing for it, so every selection gesture looks dead and the
+        // clipboard chords look broken.
+        let selection = self
+            .font_filter
+            .normalized_range(&self.font_filter.selection_utf16)
+            .unwrap_or(caret_utf16..caret_utf16);
+        let selection_start_byte = utf8_offset_for_utf16_in_str(&query, selection.start, false);
+        let selection_end_byte = utf8_offset_for_utf16_in_str(&query, selection.end, true);
+        let selection_style = HighlightStyle {
+            color: Some(Hsla::from(TEXT)),
+            background_color: Some(Hsla::from(EDITOR_SELECTION_BG)),
+            ..Default::default()
         };
+        let (before_selection, after_selection) = selection_highlight_halves(
+            caret_byte,
+            selection_start_byte,
+            selection_end_byte,
+            self.font_filter.selection_reversed,
+        );
+        let mut before_highlights = Vec::new();
+        if let Some(range) = before_selection {
+            before_highlights.push((range, selection_style));
+        }
+        let before =
+            StyledText::new(query[..caret_byte].to_owned()).with_highlights(before_highlights);
+        // The placeholder is the *after* half only when there is no text at all, so it can never be
+        // pushed to the right of the caret: an empty query has its caret at byte zero, which puts
+        // the whole placeholder after it.
+        let after_text = if query.is_empty() {
+            FONT_FILTER_PLACEHOLDER.to_owned()
+        } else {
+            query[caret_byte..].to_owned()
+        };
+        let mut after_highlights = Vec::new();
+        if let Some(range) = after_selection {
+            after_highlights.push((range, selection_style));
+        }
+        let after = StyledText::new(after_text).with_highlights(after_highlights);
+        let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
+        let caret = if focused && self.font_filter_caret_visible {
+            "▏"
+        } else {
+            ""
+        };
+        let bounds = self.font_filter_bounds.clone();
         div()
-            .id("settings-window-font-filter")
+            .id("settings-window-font-filter-row")
             .h(rems(30.0 / 16.0))
             .mx_3()
             .mb_2()
-            .px_2()
-            .rounded_sm()
-            .bg(BG_SIDEBAR)
-            .border_1()
-            .border_color(if focused { ACCENT } else { BORDER })
             .flex()
             .items_center()
-            .gap_1()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .cursor(CursorStyle::IBeam)
-            .text_size(ui_text_px(&self.settings, 11.5))
-            .track_focus(&self.font_filter_focus)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    window.focus(&this.font_filter_focus);
-                    cx.notify();
-                }),
-            )
-            .on_key_down(cx.listener(Self::handle_font_filter_key))
             .child(
                 div()
-                    .text_color(if has_query { TEXT } else { TEXT_MUTED })
-                    .child(label),
+                    .id("settings-window-font-filter")
+                    .relative()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .h_full()
+                    .px_2()
+                    .rounded_sm()
+                    .bg(BG_SIDEBAR)
+                    .border_1()
+                    .border_color(if focused { ACCENT } else { BORDER })
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .cursor(CursorStyle::IBeam)
+                    .text_size(ui_text_px(&self.settings, FONT_FILTER_TEXT_SIZE))
+                    .text_color(input_color)
+                    .track_focus(&self.font_filter_focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(Self::begin_font_filter_pointer),
+                    )
+                    .on_key_down(cx.listener(Self::handle_font_filter_key))
+                    // The run of text is its own box so it can end where the control begins, and
+                    // so the caret has a box of its own to be zero-width in.
+                    .child(
+                        div()
+                            .id("settings-window-font-filter-text")
+                            .flex_1()
+                            .min_w(rems(0.0 / 16.0))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(before)
+                            .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+                            .child(after),
+                    )
+                    // The control's slot, claimed only while there is something to clear: a control
+                    // painted over the text it clears hides the last characters of the query.
+                    .when(!query.is_empty(), |field| {
+                        field.child(
+                            div()
+                                .flex_none()
+                                .w(rems(SIDEBAR_FILTER_CLEAR_RESERVE / 16.0)),
+                        )
+                    })
+                    // The text run's own bounds, so a press can be turned into a caret offset.
+                    .child(
+                        canvas(
+                            move |element_bounds, _, _| {
+                                *bounds.borrow_mut() = Some(element_bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top(px(0.0))
+                        .right(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(0.0)),
+                    )
+                    // Painted last, so it is the control the pointer meets first, and only once the
+                    // field has something to clear.
+                    .when(!query.is_empty(), |field| {
+                        field.child(
+                            div()
+                                .id("settings-window-font-filter-clear")
+                                .absolute()
+                                .top(px(0.0))
+                                .bottom(px(0.0))
+                                .right(rems(SIDEBAR_FILTER_CLEAR_INSET / 16.0))
+                                .w(rems(SIDEBAR_FILTER_CLEAR_SIZE / 16.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_HOVER))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_font_filter(cx);
+                                }))
+                                .child(icons::icon(icons::CLOSE, 12.0, ICON_MUTED)),
+                        )
+                    }),
             )
-            .child(div().text_color(TEXT).child(if focused { "▏" } else { "" }))
     }
 
-    /// Typing into the picker's filter: Backspace edits, Escape clears (then closes), Enter takes the
-    /// first match, and everything else that produces a character appends it.
+    /// The caret offset a point in the field maps to.
+    ///
+    /// The same arithmetic as the workspace's filter fields, at the same size the painter shapes
+    /// the text at — `FONT_FILTER_TEXT_SIZE` through `ui_text_px`, not a second literal. The two
+    /// must agree or the caret lands in the wrong gap between two glyphs, which is the whole reason
+    /// the field is measured rather than approximated.
+    fn font_filter_utf16_for_point(&self, point: Point<Pixels>, window: &Window) -> usize {
+        let Some(bounds) = self.font_filter_bounds.borrow().as_ref().cloned() else {
+            return self.font_filter.caret_utf16();
+        };
+        let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
+        let ui_font = font(self.settings.ui_font_family.clone());
+        let font_id = window.text_system().resolve_font(&ui_font);
+        let font_size = ui_text_px(&self.settings, FONT_FILTER_TEXT_SIZE);
+        let mut width = 0.0_f32;
+        let mut utf16 = 0usize;
+        for ch in self.font_filter.query.chars() {
+            let advance = window
+                .text_system()
+                .advance(font_id, font_size, ch)
+                .map(|advance| f32::from(advance.width))
+                .unwrap_or(f32::from(font_size) * 0.5);
+            if x < width + advance * 0.5 {
+                return utf16;
+            }
+            width += advance;
+            utf16 = utf16.saturating_add(ch.len_utf16());
+        }
+        utf16
+    }
+
+    /// A press in the field: put the caret where the pointer is, and start a drag selection.
+    ///
+    /// Click count means what it means everywhere else in this application — two selects a word,
+    /// three selects the whole field, a plain press starts a drag from that offset, and Shift
+    /// extends the existing selection instead of replacing it.
+    fn begin_font_filter_pointer(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let caret = self.font_filter_utf16_for_point(event.position, window);
+        // Only a plain press starts a drag; the word and select-all gestures are complete here.
+        self.font_filter_drag_anchor = None;
+        if event.click_count >= 3 {
+            self.font_filter.select_all();
+        } else if event.click_count == 2 {
+            let word = self.font_filter.word_utf16(caret);
+            self.font_filter.set_selection(word.start, word.end);
+        } else {
+            let anchor = if event.modifiers.shift {
+                let range = self
+                    .font_filter
+                    .normalized_range(&self.font_filter.selection_utf16)
+                    .unwrap_or(caret..caret);
+                if self.font_filter.selection_reversed {
+                    range.end
+                } else {
+                    range.start
+                }
+            } else {
+                caret
+            };
+            self.font_filter.set_selection(anchor, caret);
+            self.font_filter_drag_anchor = Some(anchor);
+        }
+        self.font_filter.focused = true;
+        window.focus(&self.font_filter_focus);
+        self.restart_font_filter_blink(cx);
+    }
+
+    /// Extend the field's selection while the left button is held.
+    ///
+    /// Driven from the window's own `on_mouse_move` rather than the field's: a drag that leaves the
+    /// field — which is a 30 px strip — has to keep selecting, and a handler on the field would stop
+    /// receiving moves the moment the pointer crossed its border.
+    fn update_font_filter_drag(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(anchor) = self.font_filter_drag_anchor else {
+            return;
+        };
+        let caret = self.font_filter_utf16_for_point(event.position, window);
+        if caret != self.font_filter.caret_utf16() {
+            self.font_filter.set_selection(anchor, caret);
+            self.restart_font_filter_blink(cx);
+        }
+    }
+
+    fn end_font_filter_drag(&mut self, cx: &mut Context<Self>) {
+        if self.font_filter_drag_anchor.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The cross on the right of the field: empty it, keep the keyboard.
+    fn clear_font_filter(&mut self, cx: &mut Context<Self>) {
+        if self.font_filter.clear() {
+            self.restart_font_filter_blink(cx);
+        }
+    }
+
+    /// The picker's filter, edited as a real text field.
+    ///
+    /// Everything a single-line field owes the reader: the platform chords, the arrows with and
+    /// without Shift, Home/End, Backspace/Delete, Enter to take the first match, Escape to clear and
+    /// then close. The old handler matched only `escape`, `backspace` and `enter` and then **returned
+    /// early on any modifier**, which is exactly why Cmd+A/C/V/X did nothing (iteration 80, item 1).
     fn handle_font_filter_key(
         &mut self,
         event: &KeyDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event.keystroke.key.as_str() {
-            "escape" => {
-                if self.font_filter.is_empty() {
-                    self.font_picker = None;
-                } else {
-                    self.font_filter.clear();
+        let keystroke = &event.keystroke;
+        let extend = keystroke.modifiers.shift;
+        if keystroke.modifiers.platform || keystroke.modifiers.control {
+            match keystroke.key.as_str() {
+                "a" => {
+                    self.font_filter.select_all();
+                    self.restart_font_filter_blink(cx);
                 }
-                cx.notify();
-                return;
+                "c" => {
+                    if let Some(text) = self.font_filter.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+                "x" => {
+                    if let Some(text) = self.font_filter.selected_text() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.font_filter.replace_text(None, "", None);
+                        self.restart_font_filter_blink(cx);
+                    }
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.font_filter.replace_text(None, &text, None);
+                        self.restart_font_filter_blink(cx);
+                    }
+                }
+                _ => {}
             }
-            "backspace" => {
-                if self.font_filter.pop().is_some() {
+            return;
+        }
+        if keystroke.modifiers.alt {
+            return;
+        }
+        match keystroke.key.as_str() {
+            "escape" => {
+                if self.font_filter.query.is_empty() {
+                    self.close_font_picker();
+                } else if self.font_filter.clear() {
+                    self.restart_font_filter_blink(cx);
+                } else {
                     cx.notify();
                 }
                 return;
             }
             "enter" => {
-                let query = self.font_filter.trim().to_lowercase();
+                let query = self.font_filter.folded();
                 if !query.is_empty()
                     && let Some(target) = self.font_picker
                     && let Some(family) = self
@@ -1257,21 +1559,86 @@ impl SettingsWindow {
                 }
                 return;
             }
+            "backspace" => {
+                if self.font_filter.delete_text(true) {
+                    self.restart_font_filter_blink(cx);
+                }
+                return;
+            }
+            "delete" => {
+                if self.font_filter.delete_text(false) {
+                    self.restart_font_filter_blink(cx);
+                }
+                return;
+            }
+            "left" => {
+                self.font_filter.move_caret(false, extend);
+                self.restart_font_filter_blink(cx);
+                return;
+            }
+            "right" => {
+                self.font_filter.move_caret(true, extend);
+                self.restart_font_filter_blink(cx);
+                return;
+            }
+            "home" => {
+                self.font_filter.move_caret_to_edge(false, extend);
+                self.restart_font_filter_blink(cx);
+                return;
+            }
+            "end" => {
+                self.font_filter.move_caret_to_edge(true, extend);
+                self.restart_font_filter_blink(cx);
+                return;
+            }
+            // Not the field's to consume: a one-line field has no line above or below to move the
+            // caret to. Enter is how the catalog is taken (`set_font_family` on the first match).
+            "up" | "down" => return,
             _ => {}
         }
-        if event.keystroke.modifiers.platform
-            || event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-        {
-            return;
-        }
-        if let Some(text) = event.keystroke.key_char.as_deref()
+        if let Some(text) = keystroke.key_char.as_deref()
             && !text.is_empty()
             && !text.chars().any(char::is_control)
         {
-            self.font_filter.push_str(text);
-            cx.notify();
+            self.font_filter.replace_text(None, text, None);
+            self.restart_font_filter_blink(cx);
         }
+    }
+
+    /// Put the caret back in the visible half of its blink and make sure a blink is running.
+    ///
+    /// Every edit and every caret move calls this, so the caret is solid while the reader is typing
+    /// rather than disappearing mid-keystroke. One loop per Settings window, guarded by a flag: a
+    /// second loop would toggle against the first and the caret would flicker at twice the rate.
+    fn restart_font_filter_blink(&mut self, cx: &mut Context<Self>) {
+        self.font_filter_caret_visible = true;
+        cx.notify();
+        if self.font_filter_blink_running {
+            return;
+        }
+        self.font_filter_blink_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(Duration::from_millis(500)).await;
+                let keep_going = this
+                    .update(cx, |settings, cx| {
+                        if !settings.font_filter.focused || settings.font_picker.is_none() {
+                            settings.font_filter_caret_visible = true;
+                            settings.font_filter_blink_running = false;
+                            cx.notify();
+                            return false;
+                        }
+                        settings.font_filter_caret_visible = !settings.font_filter_caret_visible;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn render_standalone_font_picker(
@@ -1287,7 +1654,7 @@ impl SettingsWindow {
         // does. The list is reset when the *query* changes (a new result set has a new first row) and
         // whenever its count disagrees — which is also what keeps a catalog that lands mid-typing from
         // leaving the list longer than the rows the closure can index.
-        let query = self.font_filter.trim().to_lowercase();
+        let query = self.font_filter.folded();
         let visible: Vec<String> = self
             .available_fonts
             .iter()
@@ -1409,7 +1776,7 @@ impl SettingsWindow {
                                     .cursor_pointer()
                                     .hover(|style| style.bg(BG_HOVER))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.font_picker = None;
+                                        this.close_font_picker();
                                         cx.notify();
                                     }))
                                     .child(icons::icon(icons::CLOSE, 14.0, ICON_MUTED)),
@@ -1564,8 +1931,9 @@ impl SettingsWindow {
                         // Every opening starts from the whole catalog with the field ready to type.
                         this.font_filter.clear();
                         this.font_filter_list_query.clear();
+                        this.font_filter.focused = true;
                         window.focus(&this.font_filter_focus);
-                        cx.notify();
+                        this.restart_font_filter_blink(cx);
                     }))
                     .child(family),
             )
@@ -1950,8 +2318,8 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::StatusReadouts,
-                            "Status bar",
-                            "Show save/indexing state and document statistics at the bottom of the workspace.",
+                            "Status readouts",
+                            "Show the save/indexing state and the document statistics inside the bottom status bar. The bar itself — including the sidebar toggles that live in it — has its own row under Interface.",
                             label,
                             "settings-window-status-bar",
                             cx.listener(|this, _, _, cx| {
@@ -2067,6 +2435,33 @@ impl SettingsWindow {
                 } else {
                     "Off"
                 };
+                let name_filters = if self.shell_row_bool(
+                    ShellKey::SidebarFilter,
+                    self.target_shell.sidebar_filter_visible,
+                    self.settings.name_filters_visible,
+                ) {
+                    "Shown"
+                } else {
+                    "Hidden"
+                };
+                let panel_actions = if self.shell_row_bool(
+                    ShellKey::SidebarActions,
+                    self.target_shell.sidebar_actions_visible,
+                    self.settings.sidebar_actions_visible,
+                ) {
+                    "Shown"
+                } else {
+                    "Hidden"
+                };
+                let status_bar = if self.shell_row_bool(
+                    ShellKey::StatusBar,
+                    self.target_shell.status_bar_visible,
+                    self.settings.status_bar_visible,
+                ) {
+                    "Shown"
+                } else {
+                    "Hidden"
+                };
                 card = card
                     .child(self.render_shell_profile_row(cx))
                     .child(div().h(px(1.0)).bg(BORDER))
@@ -2153,6 +2548,54 @@ impl SettingsWindow {
                             "settings-window-flat-two-line",
                             cx.listener(|this, _, _, cx| {
                                 this.settings.flat_list_two_line = !this.settings.flat_list_two_line;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        self.shell_setting_row(
+                            ShellKey::SidebarFilter,
+                            "Name filter inputs",
+                            "Show the filter-by-name field above the file tree, above the flat file list and above the outline headings. One row for all three, because they are one feature. The font picker's filter is not covered — it is always visible, so a catalog of a few hundred faces can still be narrowed.",
+                            name_filters,
+                            "settings-window-name-filters",
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.name_filters_visible =
+                                    !this.settings.name_filters_visible;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        self.shell_setting_row(
+                            ShellKey::SidebarActions,
+                            "Panel action rows",
+                            "Show the small button strips at the panels' edges: create-file and sort under the sidebar's file list, and the mode switcher at the bottom of the right pane. Both functions stay reachable — the tree's context menu creates a file, Settings names the pane's mode.",
+                            panel_actions,
+                            "settings-window-panel-actions",
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.sidebar_actions_visible =
+                                    !this.settings.sidebar_actions_visible;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        self.shell_setting_row(
+                            ShellKey::StatusBar,
+                            "Bottom status bar",
+                            "Show the bar at the bottom of the workspace: the save and indexing state, the document statistics and the sidebar toggles. Hiding it hides those toggles with it — the keyboard shortcuts keep working, and the readouts' own row is separate.",
+                            status_bar,
+                            "settings-window-status-bar-visible",
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.status_bar_visible =
+                                    !this.settings.status_bar_visible;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
@@ -3059,6 +3502,24 @@ impl Render for SettingsWindow {
                     ),
             )
             .child(font_picker)
+            // The drag selection is driven from the window, not from the field: a drag that leaves
+            // the 30 px field must keep selecting, and a handler on the field stops receiving moves
+            // at its border. Both handlers no-op unless a drag is actually in progress.
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.update_font_filter_drag(event, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.end_font_filter_drag(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.end_font_filter_drag(cx);
+                }),
+            )
             .when_some(floating_windows_caption(window), |root, caption| {
                 root.child(caption)
             })
@@ -3067,9 +3528,10 @@ impl Render for SettingsWindow {
 
 /// The match highlight for a font-catalog row, or nothing when the query does not occur.
 ///
-/// The sidebar's [`filter_match_highlights`] is the same look, but it takes a `FilterField`; the
-/// picker's query is a plain string owned by the window, and building a `FilterField` per frame just
-/// to reuse the helper would be a second source of truth for a one-line match.
+/// The sidebar's [`filter_match_highlights`] is the same look, but it takes a `FilterField` and this
+/// one takes the already-folded query the list was built for: the picker reuses the folded string
+/// across every row, and folding a few hundred family names once per frame is work the field would
+/// repeat for nothing.
 ///
 /// The byte range is computed on the folded copy and returned only when folding did not change the
 /// length: `to_lowercase` can expand a character (`İ`), and a range from the folded string would then

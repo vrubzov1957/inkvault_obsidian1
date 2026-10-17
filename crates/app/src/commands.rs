@@ -40,6 +40,7 @@ actions!(
         ToggleHeading3,
         InsertSeparator,
         ToggleReadAloud,
+        ToggleReadAloudPanel,
         ReadAloudPrevious,
         ReadAloudNext,
         ReadAloudPreviousParagraph,

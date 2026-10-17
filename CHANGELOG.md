@@ -1,5 +1,44 @@
 # Changelog
 
+## Iteration 80 — nine reports: the find bar becomes a bottom panel, the font filter becomes a real field, and the chrome answers to the reader — 2026-10-17
+
+- Reworked the **in-file find/replace bar into a bottom panel** in the Sublime-Text style. The bar
+  was an overlay pinned over the editor's top edge, covering prose; it is now a composition row of
+  the window's column between the content row and the status bar, so opening it pushes the note
+  *and both sidebars* up and closing it gives the space back. With the collision gone the width
+  model retired whole — `FindBarWidth`, the widen/narrow toggle, both glyphs and the four width
+  constants. The rows, options, counter and column template keep their construction. ADR-0100
+  supersedes the width-model sentence of ADR-0050.
+- Fixed the **Settings font filter** by giving it the workspace filter field's construction: the
+  text is painted as two halves split at the caret, the caret is a zero-width child between them
+  (so it no longer sits after the placeholder or pushes the text aside), it blinks, carries a
+  selection, and answers Cmd+A/C/X/V, arrows with Shift, Home/End, click-to-place, double-click
+  word and triple-click all. The planned `FilterTarget::FontPicker` variant was withdrawn: it would
+  have given `index()` a slot past the workspace's per-field arrays.
+- **Enter at the end of a word inside a bullet now corrects that word.** The Enter edit arrives as
+  one insertion (newline plus indent); `inserted_text_closes_a_word` treated it as a continuation.
+  A leading line break now closes the word, exactly as a space does.
+- Added **three Settings switches**: the name-filter inputs (tree, flat list and outline headings —
+  the outline header falls back to a bare title), the panel action rows (sidebar toolbar and the
+  right pane's mode switcher), and the bottom status bar. The resolver's Standard arm reads the
+  three preferences instead of hard-coding `true` — the reason earlier switches would have been
+  inert. **The font-picker filter is never hideable**: it is not a shell key, so no profile, policy
+  or row reaches it. The status readouts stay their own row ("Status readouts", per ADR-0054 §3).
+- Fixed the **`.md` extension flashing in the file list during a rename**: the pending rename
+  preview labels Markdown rows with the stem in the tree and the flat list, the way the committed
+  row already did.
+- Made the **Read Aloud highlight themeable**. The painter read a hard-coded yellow constant while
+  `read_aloud.line_background` existed as a theme role nothing consumed; every built-in variant of
+  every family now states the band as a translucent colour in its own palette. The red and blue
+  diagnostic underlines stay apart: `error`/`info` are stated in every family and the loader test
+  asserts the hue separation per variant.
+- Added a **keyboard shortcut for the Read Aloud player**: Cmd+Alt+P (Ctrl+Alt+P elsewhere) is a
+  toggle — the same chord opens and puts the panel away.
+- Reduced the **bottom padding at the end of the document** from 140 px to 56 px. The padding is
+  content, so the scrollbar's thumb reached the end of its track while the last line was still a
+  sixth of a screen away, and the minimap derived the same lie. The top-padding-plus-one-row value
+  keeps the caret clear of the bottom edge, and the minimap still converts the one constant.
+
 ## Iteration 79 — fourteen reports: one newline is a new sentence, the flat list gets its scrollbar, and four new palettes — 2026-10-17
 
 - Fixed **autocorrect capitalization after a single newline and after a list marker**. The boundary

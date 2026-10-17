@@ -246,6 +246,18 @@ impl WorkspaceWindow {
                 self.app.settings.show_tabs = on;
                 self.persist_app_settings();
             }
+            (ShellKey::SidebarFilter, PrefValue::Bool(on)) => {
+                self.app.settings.name_filters_visible = on;
+                self.persist_app_settings();
+            }
+            (ShellKey::SidebarActions, PrefValue::Bool(on)) => {
+                self.app.settings.sidebar_actions_visible = on;
+                self.persist_app_settings();
+            }
+            (ShellKey::StatusBar, PrefValue::Bool(on)) => {
+                self.app.settings.status_bar_visible = on;
+                self.persist_app_settings();
+            }
             (ShellKey::StatusReadouts, PrefValue::Bool(on)) => {
                 self.app.settings.show_status_bar = on;
                 self.persist_app_settings();

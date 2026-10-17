@@ -14,8 +14,8 @@ use crate::{
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
-        ActiveGitFileStatus, AppModel, EditScrollAnchor, EditorViewState, FindBarWidth, FindField,
-        FindOptions, FindRevealAnchor, FindState, GitUiState, HistoricalPreview, PendingGitCommit,
+        ActiveGitFileStatus, AppModel, EditScrollAnchor, EditorViewState, FindField, FindOptions,
+        FindRevealAnchor, FindState, GitUiState, HistoricalPreview, PendingGitCommit,
         PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode, SearchResultRow,
         SearchResultRowKind, SearchState, SpellingState, TabId, VaultModel, WorkspaceBlockTarget,
         spotlight_results_surface_height,
@@ -501,28 +501,6 @@ const EDITOR_FONT_SIZE_MAX: f32 = 28.0;
 /// test so a click resolves to the glyph the user actually sees.
 const FIND_FIELD_FONT_BASE: f32 = 11.5;
 
-/// The find bar's width when it is not spanning the editor.
-///
-/// Fixed rather than content-sized on purpose. The bar is a set of hit targets; a bar that widened
-/// when the query stopped matching would move the button the pointer was travelling towards. It is
-/// also what lets the query row and the replace row share one column template, so `replace ↓` can
-/// sit under `↓`.
-const FIND_BAR_STANDARD_WIDTH: f32 = 560.0;
-/// The narrowest the bar may become. In full width it spans the editor, and on a narrow window the
-/// span would otherwise shrink below the width of its own controls; the bar stops here and overflows
-/// the editor instead, which is the honest failure -- a control that is off-screen is still
-/// reachable by keyboard, a control squeezed to zero is not.
-const FIND_BAR_MIN_WIDTH: f32 = 430.0;
-/// How far the full-width bar is inset from the editor's left edge.
-const FIND_BAR_EDGE_INSET: f32 = 12.0;
-/// The narrow vertical strip on the bar's left edge that switches its width.
-///
-/// Full height and narrow: the hit target is the whole block, but the affordance is a gutter, so the
-/// strip takes as little of the row as a 12 px chevron needs. A square button here competed with the
-/// mode toggles for the same edge of the bar. The chevron is centred in the strip rather than pinned
-/// to the top: a control whose hit target is the whole block reads as misaligned when its glyph sits
-/// at one end of it.
-const FIND_BAR_WIDEN_STRIP_WIDTH: f32 = 14.0;
 /// Size of a square control in the bar's trailing action cluster.
 ///
 /// Larger than an option toggle: the steppers and the close button are what the pointer travels to
@@ -760,10 +738,23 @@ struct PendingRenamePreview {
     file_id: FileId,
     /// The destination path; the preview retires once the tree carries this.
     to: VaultRelativePath,
-    /// The sidebar label. A file keeps its extension, a folder is the new name verbatim.
+    /// The whole new file name, extension included. Only a row that draws a whole name may use it.
     label: String,
-    /// The stem the editor's virtual title draws.
+    /// The stem: the new name without its extension.
     stem: String,
+}
+
+impl PendingRenamePreview {
+    /// The label a file row draws for this rename.
+    ///
+    /// A row draws a Markdown file by its **stem** and everything else by its whole name, so the
+    /// preview has to answer the row's question rather than its own: `label` carries the name the
+    /// reader typed, extension included, and using it for a Markdown row showed `note.md` for the
+    /// frames between the dispatch and the reconcile -- the same flicker the preview was added to
+    /// remove, one extension later (iteration 80, item 5).
+    fn row_label(&self, markdown: bool) -> &str {
+        if markdown { &self.stem } else { &self.label }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -15347,7 +15338,11 @@ impl WorkspaceWindow {
             let display_name = pending_rename
                 .as_ref()
                 .filter(|preview| preview.file_id == id)
-                .map_or(display_name, |preview| preview.label.clone());
+                .map_or(display_name, |preview| {
+                    preview
+                        .row_label(matches!(row.node.kind, VaultNodeKind::Markdown))
+                        .to_owned()
+                });
 
             let tooltip_headline = if is_folder {
                 let (files, folders) = folder_child_counts.get(&id).copied().unwrap_or_default();
@@ -15860,7 +15855,11 @@ impl WorkspaceWindow {
             let display_name = pending_rename
                 .as_ref()
                 .filter(|preview| preview.file_id == id)
-                .map_or(display_name, |preview| preview.label.clone());
+                .map_or(display_name, |preview| {
+                    preview
+                        .row_label(matches!(node.kind, VaultNodeKind::Markdown))
+                        .to_owned()
+                });
             let external_status = external_entries.get(&node.relative_path).map(|(s, _)| *s);
             let folder_path = node
                 .relative_path
@@ -16921,6 +16920,10 @@ impl WorkspaceWindow {
         let header = self.render_right_pane_header(mode, cx);
         let body = self.render_right_pane_body(mode, cx);
         let switcher = self.render_right_pane_switcher(cx);
+        // The switcher is the right pane's half of the "Panel action rows" shell row (iteration 80,
+        // item 4): the sidebar's create/sort toolbar is the other half, and the two come and go
+        // together. The mode itself is still reachable — Settings names it — so hiding the strip
+        // removes chrome, not function.
         div()
             .relative()
             .w(rems(width / 16.0))
@@ -16933,7 +16936,9 @@ impl WorkspaceWindow {
             .flex_col()
             .child(header)
             .child(body)
-            .child(switcher)
+            .when(self.shell().sidebar_actions_visible, |pane| {
+                pane.child(switcher)
+            })
             .child(
                 div()
                     .id("right-pane-resize-handle")
@@ -17015,12 +17020,25 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         match mode {
-            RightPaneMode::Outline => self
+            // The filter is a shell row (iteration 80, item 4): with the row off, the pane still
+            // needs its header strip — a bare title at the same height, so the pane's proportions
+            // do not change when the field is taken away.
+            RightPaneMode::Outline if self.shell().sidebar_filter_visible => self
                 .render_filter_field(
                     FilterTarget::Outline,
                     right_pane::RIGHT_PANE_HEADER_HEIGHT,
                     cx,
                 )
+                .into_any_element(),
+            RightPaneMode::Outline => div()
+                .h(rems(right_pane::RIGHT_PANE_HEADER_HEIGHT / 16.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .px_3()
+                .text_size(ui_text_px(&self.app.settings, 11.5))
+                .text_color(TEXT_MUTED)
+                .child(mode.label())
                 .into_any_element(),
         }
     }
@@ -19880,10 +19898,9 @@ impl WorkspaceWindow {
             .documents
             .get(&document_id)
             .is_some_and(|document| matches!(document.disk.save_state, SaveState::Conflict { .. }));
-        let minimap_visible = self.minimap_should_reserve();
         let editor_read_only = self.editor_is_read_only();
         let editor_surface = self.editor_surface.clone();
-        let mut body = div()
+        let body = div()
             .relative()
             .flex_1()
             .min_h(rems(0.0 / 16.0))
@@ -19916,15 +19933,6 @@ impl WorkspaceWindow {
                 }),
             )
             .child(editor_surface);
-        if self.find.open {
-            let base_right = if minimap_visible {
-                self.app.settings.minimap_width * self.app.settings.ui_zoom
-                    + (SCROLLBAR_WIDTH + SCROLLBAR_INSET + 12.0) * self.app.settings.ui_zoom
-            } else {
-                16.0 * self.app.settings.ui_zoom
-            };
-            body = body.child(self.render_find_in_file(base_right, cx));
-        }
         let mut root = div()
             .flex_1()
             .h_full()
@@ -21873,6 +21881,75 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
+                                "Name filter inputs",
+                                "Show the filter-by-name field above the file tree, the flat file list and the outline headings. The font picker's filter is always visible.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                if self.app.settings.name_filters_visible {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                },
+                                "settings-name-filters",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.name_filters_visible =
+                                        !this.app.settings.name_filters_visible;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Panel action rows",
+                                "Show the create-file and sort strip under the sidebar's file list, and the mode switcher at the bottom of the right pane.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                if self.app.settings.sidebar_actions_visible {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                },
+                                "settings-panel-actions",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.sidebar_actions_visible =
+                                        !this.app.settings.sidebar_actions_visible;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Bottom status bar",
+                                "Show the bar itself: the sidebar toggles it carries go with it. The readouts inside have their own row.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                if self.app.settings.status_bar_visible {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                },
+                                "settings-status-bar-visible",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.status_bar_visible =
+                                        !this.app.settings.status_bar_visible;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
                                 "Sidebar width",
                                 "Drag the divider in the workspace, or reset to the handbook default.",
                             )
@@ -21903,8 +21980,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Status bar",
-                                "Show save/index state and document statistics at the bottom of the editor.",
+                                "Status readouts",
+                                "Show the save/indexing state and the document statistics inside the bottom status bar. The bar itself has its own row under Interface.",
                             )
                             .child(Self::settings_button(
                                         &self.app.settings,
@@ -23833,6 +23910,10 @@ impl Render for WorkspaceWindow {
             // whole bar while the readouts flag keeps meaning "the numbers inside it" everywhere else.
             let status =
                 (!editor_focus_active && shell.status_bar_visible).then(|| self.render_status(cx));
+            // The find panel is a composition row of its own too (iteration 80, item 8): a child of
+            // the window's column between the content row and the status bar, which is what makes it
+            // push the note *and* the sidebars up instead of floating over them.
+            let find_panel = self.find.open.then(|| self.render_find_panel(cx));
             let quick_open = self.render_spotlight(window, cx);
             let notice = self.render_notice();
             let read_aloud_launch_panel = self.render_read_aloud_launch_panel(window, cx);
@@ -23893,6 +23974,7 @@ impl Render for WorkspaceWindow {
                             )
                             .when_some(right_pane, |body, pane| body.child(pane)),
                     )
+                    .when_some(find_panel, |root, panel| root.child(panel))
                     .when_some(status, |root, status| root.child(status))
                     .child(quick_open)
                     .child(notice)
@@ -24016,6 +24098,7 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_toggle_heading_3))
             .on_action(cx.listener(Self::on_insert_separator))
             .on_action(cx.listener(Self::on_toggle_read_aloud))
+            .on_action(cx.listener(Self::on_toggle_read_aloud_panel))
             .on_action(cx.listener(Self::on_read_aloud_previous))
             .on_action(cx.listener(Self::on_read_aloud_next))
             .on_action(cx.listener(Self::on_read_aloud_previous_paragraph))

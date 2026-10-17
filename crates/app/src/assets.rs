@@ -156,8 +156,6 @@ impl AssetSource for Assets {
             "icons/tts-follow.svg" => Some(include_bytes!("../assets/icons/tts-follow.svg")),
             "icons/tts-record.svg" => Some(include_bytes!("../assets/icons/tts-record.svg")),
             "icons/focus-expand.svg" => Some(include_bytes!("../assets/icons/focus-expand.svg")),
-            "icons/find-widen.svg" => Some(include_bytes!("../assets/icons/find-widen.svg")),
-            "icons/find-narrow.svg" => Some(include_bytes!("../assets/icons/find-narrow.svg")),
             "icons/find-replace-toggle.svg" => {
                 Some(include_bytes!("../assets/icons/find-replace-toggle.svg"))
             }

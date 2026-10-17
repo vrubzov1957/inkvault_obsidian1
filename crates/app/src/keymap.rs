@@ -99,6 +99,13 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-alt-h", InsertSeparator, None),
         KeyBinding::new("cmd-alt-space", ToggleReadAloud, None),
         KeyBinding::new("ctrl-alt-space", ToggleReadAloud, None),
+        // Show or hide the Read Aloud player itself, without starting or stopping speech. The
+        // space chord above starts reading, which is a different question: a reader who has a
+        // session paused (or wants to change the voice before starting) needs the panel, not
+        // playback. `P` is free in the `Cmd+Alt+` family that already holds the headings, the
+        // separator and the transport keys.
+        KeyBinding::new("cmd-alt-p", ToggleReadAloudPanel, None),
+        KeyBinding::new("ctrl-alt-p", ToggleReadAloudPanel, None),
         KeyBinding::new("cmd-alt-left", ReadAloudPrevious, None),
         KeyBinding::new("ctrl-alt-left", ReadAloudPrevious, None),
         KeyBinding::new("cmd-alt-right", ReadAloudNext, None),

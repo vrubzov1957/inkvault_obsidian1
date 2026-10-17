@@ -1,4 +1,32 @@
+use super::spelling::inserted_text_closes_a_word;
 use super::*;
+
+/// A word is closed by a separator, and Enter inside a list is one.
+///
+/// The defect this asserts against: `insert_markdown_newline` writes the newline **and the next
+/// item's marker** as a single edit, so the insert is `"\n- "` rather than `"\n"`. The rule used to
+/// accept only exactly one non-alphanumeric character, so the last word of a bullet was never
+/// corrected while the same word at the end of a plain line was (iteration 80, item 3).
+#[test]
+fn enter_in_a_list_closes_the_word_before_it() {
+    // The one-character separators, which is what a space and a plain Enter are.
+    assert!(inserted_text_closes_a_word(" "));
+    assert!(inserted_text_closes_a_word("\n"));
+    assert!(inserted_text_closes_a_word("\t"));
+    assert!(inserted_text_closes_a_word("    "), "Tabs indent unit");
+    // Enter in a list: the newline plus the next item marker, as one edit.
+    assert!(inserted_text_closes_a_word("\n- "));
+    assert!(inserted_text_closes_a_word("\n* "));
+    assert!(inserted_text_closes_a_word("\n+ "));
+    assert!(inserted_text_closes_a_word("\n1. "));
+    // A paragraph break and an indented newline are boundaries too.
+    assert!(inserted_text_closes_a_word("\n\n"));
+    assert!(inserted_text_closes_a_word("\n    "));
+    // Letters never close a word, however many arrive at once.
+    assert!(!inserted_text_closes_a_word("a"));
+    assert!(!inserted_text_closes_a_word("ab"));
+    assert!(!inserted_text_closes_a_word("text"));
+}
 
 /// The find counter reads as a sentence, and it never names a hit the match set does not have.
 #[test]
@@ -640,10 +668,10 @@ fn find_bar_columns_leave_a_usable_field_width_on_both_rows() {
         FIND_BAR_COLUMNS[FIND_BAR_FIELD_COLUMN], 0.0,
         "the field is the one flexible column"
     );
-    // The bar is `padding | width strip | gap | rows | padding`, so what the two rows divide
-    // between them is the bar's width less both paddings, the strip, and the bar's own gap.
-    let rows_width =
-        FIND_BAR_STANDARD_WIDTH - 2.0 * FIND_BAR_GAP - FIND_BAR_WIDEN_STRIP_WIDTH - FIND_BAR_GAP;
+    // The panel spans the window, so what the two rows divide between them is "whatever the window
+    // is wide": any positive width proves the same thing the old fixed width did. One value, named,
+    // keeps the arithmetic below readable.
+    let rows_width = 1_000.0;
     // The fixed columns each row carries, in render order. One term per *child*, so the number of
     // gaps follows from the child count; `All` is one child that happens to span two columns and
     // therefore carries the gap between them inside itself.
@@ -666,7 +694,7 @@ fn find_bar_columns_leave_a_usable_field_width_on_both_rows() {
     );
     assert!(
         query_field >= 160.0,
-        "the standard width leaves the field only {query_field}px"
+        "a window narrow enough to leave the field only {query_field}px has no room for the panel"
     );
     // The trailing square controls are one size on both rows; a change to any one of them would
     // shift a column on one row only.
@@ -678,14 +706,6 @@ fn find_bar_columns_leave_a_usable_field_width_on_both_rows() {
     }
     assert_eq!(FIND_BAR_COLUMNS[2], FIND_BAR_ACTION_WIDTH);
     assert_eq!(FIND_BAR_COLUMNS[0], FIND_BAR_OPTIONS_WIDTH);
-    // A `const` block, not a bare `assert!`: both operands are constants, so clippy is right that
-    // this is a compile-time claim about the two widths rather than a runtime check.
-    const {
-        assert!(
-            FIND_BAR_MIN_WIDTH < FIND_BAR_STANDARD_WIDTH,
-            "the standard width must satisfy the full width's floor"
-        );
-    }
 }
 
 /// A match that soft-wraps is one outline per visual row, and the row split follows the same

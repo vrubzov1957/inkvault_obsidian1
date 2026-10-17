@@ -321,7 +321,30 @@ pub struct AppSettings {
     pub ui_zoom: f32,
     pub sidebar_width: f32,
     pub sidebar_visible: bool,
+    /// Show the name-filter input above the file tree, the flat file list and the outline
+    /// headings (iteration 80, item 4).
+    ///
+    /// One row for all three fields on purpose: they are one feature — narrow a list of names that
+    /// is already on screen — and three switches would ask the reader the same question three times.
+    /// The font picker's filter in the Settings window is *not* this row's business and is always
+    /// visible; a picker the reader cannot narrow is a catalog they have to scroll.
+    pub name_filters_visible: bool,
+    /// Show the panels' action rows: the create-file and sort toolbar under the sidebar's file
+    /// list, and the mode switcher at the bottom of the right pane (iteration 80, item 4).
+    ///
+    /// Both strips are the same kind of chrome — a row of small buttons at the edge of a panel —
+    /// and both have their function reachable elsewhere (the file is created by the tree's context
+    /// menu, the pane's mode changes in Settings), so one row governs both.
+    pub sidebar_actions_visible: bool,
     pub show_status_bar: bool,
+    /// Show the bottom bar as a whole — its readouts *and* the sidebar toggles that live in it
+    /// (iteration 80, item 4).
+    ///
+    /// Separate from [`Self::show_status_bar`] on purpose: that flag gates the readouts child and
+    /// never a surface (ADR-0054 §3), because a readout preference is a statement about information,
+    /// not about chrome. A whole-bar row is a statement about chrome, so it needs its own
+    /// preference rather than a second meaning bolted onto the old one.
+    pub status_bar_visible: bool,
     /// Global rendered-reading toggle. It follows the workspace rather than individual notes.
     pub reading_mode: bool,
     /// Global read-only lock. It blocks every editor mutation while leaving the caret, the selection
@@ -405,7 +428,10 @@ impl Default for AppSettings {
             ui_zoom: 1.0,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             sidebar_visible: true,
+            name_filters_visible: true,
+            sidebar_actions_visible: true,
             show_status_bar: true,
+            status_bar_visible: true,
             reading_mode: false,
             read_only_mode: false,
             spellcheck: cfg!(any(target_os = "macos", target_os = "windows")),

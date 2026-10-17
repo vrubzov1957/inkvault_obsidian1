@@ -326,6 +326,64 @@ mod tests {
         }
     }
 
+    /// The spoken-row band is a *wash*, and every built-in family chooses it.
+    ///
+    /// Two properties a palette can get wrong without failing anything else: an opaque band erases
+    /// the text it covers, and a band equal to the selection colour makes "being spoken" and
+    /// "selected" the same statement. The hue is deliberately not asserted — a family may tint its
+    /// band however it likes — but it must not be fully transparent either, which would be a token
+    /// that paints nothing.
+    #[test]
+    fn every_built_in_variant_has_a_translucent_spoken_row_wash() {
+        let bundle = load_builtin_registry();
+        for meta in bundle.registry.list() {
+            let colors = bundle
+                .registry
+                .get(&meta.name)
+                .expect("listed theme resolves")
+                .colors;
+            let band = colors.read_aloud_line_background;
+            assert!(band.a > 0.0, "{}: the band is fully transparent", meta.name);
+            assert!(
+                band.a < 1.0,
+                "{}: the band is opaque and erases the row it marks",
+                meta.name
+            );
+            assert_ne!(
+                band, colors.editor_selection_background,
+                "{}: the band is the selection colour",
+                meta.name
+            );
+        }
+    }
+
+    /// Red stays red and blue stays blue, in every family.
+    ///
+    /// The monochrome Simplenote family greyed out `error` and `info` when it was added, which took
+    /// away the red spelling wave and the blue informational tone. Those two roles are read as
+    /// *meaning* rather than as decoration, so a palette may choose any red and any blue but may not
+    /// choose a grey (iteration 80, item 2). The assertion is on the channel order rather than on a
+    /// hex value, which is what lets each family keep its own hue.
+    #[test]
+    fn diagnostic_roles_stay_red_and_blue_in_every_family() {
+        let bundle = load_builtin_registry();
+        for meta in bundle.registry.list() {
+            let colors = bundle
+                .registry
+                .get(&meta.name)
+                .expect("listed theme resolves")
+                .colors;
+            let error = colors.error;
+            assert!(
+                error.r > error.g && error.r > error.b,
+                "{}: error is not red",
+                meta.name
+            );
+            let info = colors.info;
+            assert!(info.b > info.r, "{}: info is not blue", meta.name);
+        }
+    }
+
     #[test]
     fn portable_classic_dark_matches_emergency_fallback_palette() {
         let family: ThemeFamilySpec =

@@ -182,9 +182,13 @@ pub fn resolve(input: ShellInput<'_>) -> EffectiveShell {
                     SidebarSurface::FlatFiles
                 },
             },
-            sidebar_filter_visible: true,
-            sidebar_actions_visible: true,
-            status_bar_visible: true,
+            // The three chrome rows the Standard profile leaves free. Before iteration 80 they were
+            // hard-coded `true` here, which made their Settings switches inert: the row was Free in
+            // the policy table but no value the reader chose could reach the answer. Now they read
+            // the same preferences the Settings rows write.
+            sidebar_filter_visible: base.name_filters_visible,
+            sidebar_actions_visible: base.sidebar_actions_visible,
+            status_bar_visible: base.status_bar_visible,
             status_readouts_visible: base.show_status_bar,
             right_pane_visible: base.right_pane_visible,
             minimap_mode: base.minimap_mode,

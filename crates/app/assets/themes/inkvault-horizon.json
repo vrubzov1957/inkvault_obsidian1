@@ -32,7 +32,7 @@
         "scrollbar.thumb": "#6C6F93AA",
         "search.match_background": "#6C6F93AA",
         "markdown.highlight_background": "#E9537840",
-        "read_aloud.line_background": "#2E303E80",
+        "read_aloud.line_background": "#E9537838",
         "read_only.topbar_tint": "#E9537829",
         "warning": "#FAB795FF",
         "error": "#F43E5CFF",

@@ -1438,6 +1438,26 @@ impl WorkspaceWindow {
         self.toggle_read_aloud(cx);
     }
 
+    /// Show or hide the player without touching playback.
+    ///
+    /// The distinction matters: `Cmd+Alt+Space` starts or stops speaking, which is a different
+    /// question from "let me see the player". A session that is paused, or one that has not started
+    /// because the reader wants to choose a voice first, needs the panel and would be *restarted* by
+    /// the transport chord (iteration 80, item 7).
+    pub(super) fn on_toggle_read_aloud_panel(
+        &mut self,
+        _: &ToggleReadAloudPanel,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_aloud_panel_open {
+            self.minimize_read_aloud_panel(cx);
+        } else {
+            self.open_read_aloud_panel(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn on_read_aloud_previous(
         &mut self,
         _: &ReadAloudPrevious,

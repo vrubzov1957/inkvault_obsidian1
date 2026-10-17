@@ -180,16 +180,7 @@ impl WorkspaceWindow {
                     .slice(outcome.new_range.start.0..outcome.new_range.end.0)
             });
         match inserted.as_deref() {
-            // Tab's indent unit: four bytes, all of them separators.
-            Some("    ") => true,
-            // Exactly one character that is not a letter or a digit.
-            Some(text) => {
-                let mut characters = text.chars();
-                match (characters.next(), characters.next()) {
-                    (Some(single), None) => !single.is_alphanumeric(),
-                    _ => false,
-                }
-            }
+            Some(text) => inserted_text_closes_a_word(text),
             None => false,
         }
     }
@@ -1129,4 +1120,28 @@ fn source_byte_to_visible(block: &VisualBlock, source_byte: usize) -> Option<usi
         }
     }
     None
+}
+
+/// Whether a run of inserted text closes the word immediately before it.
+///
+/// A word is closed by a separator: one character that is not a letter or a digit (Tab's four-byte
+/// indent included), or anything at all that **begins** with a line break.
+///
+/// The second arm is what makes Enter work inside a list. `insert_markdown_newline` writes the
+/// newline *and the next item's marker* as one edit, so the insert is `"\n- "` rather than `"\n"`,
+/// and the one-character rule read that as ordinary text and applied no plan at all -- so the last
+/// word of a bullet was never capitalised or corrected, while the same word at the end of a plain
+/// line was (iteration 80, item 3). What closes the word is the line break at the front; what
+/// follows it is the next line's business.
+pub(super) fn inserted_text_closes_a_word(inserted: &str) -> bool {
+    // Tab's indent unit: four bytes, all of them separators.
+    if inserted == "    " {
+        return true;
+    }
+    let mut characters = inserted.chars();
+    match (characters.next(), characters.next()) {
+        (Some('\n' | '\r'), _) => true,
+        (Some(single), None) => !single.is_alphanumeric(),
+        _ => false,
+    }
 }

@@ -182,9 +182,19 @@ pub enum ShellKey {
     SidebarVisible,
     /// Which file surface the sidebar shows.
     FileSurface,
-    /// The sidebar's name filter field.
+    /// The name-filter inputs: the sidebar's field over the file tree and the flat list, and the
+    /// right pane's field over the outline headings (iteration 80, item 4).
+    ///
+    /// One row for all three: they are one feature — narrow a list of names already on screen — and
+    /// the font picker's filter in Settings is deliberately *not* covered by it, because a catalog
+    /// the reader cannot narrow is a catalog they have to scroll.
     SidebarFilter,
-    /// The sidebar's actions toolbar (sort, new note…).
+    /// The panels' action rows: the sidebar's create/sort toolbar and the right pane's mode
+    /// switcher (iteration 80, item 4).
+    ///
+    /// One row rather than two for the same reason the filter row covers three fields: both strips
+    /// are a row of small buttons at the edge of a panel, and their functions are reachable
+    /// elsewhere when the strip is hidden.
     SidebarActions,
     /// The bottom status bar as a whole.
     StatusBar,
@@ -245,8 +255,8 @@ impl ShellKey {
             Self::Tabs => "Tabs",
             Self::SidebarVisible => "Sidebar",
             Self::FileSurface => "File surface",
-            Self::SidebarFilter => "Sidebar name filter",
-            Self::SidebarActions => "Sidebar actions",
+            Self::SidebarFilter => "Name filter inputs",
+            Self::SidebarActions => "Panel action rows",
             Self::StatusBar => "Bottom status bar",
             Self::StatusReadouts => "Status readouts",
             Self::RightPane => "Right pane",

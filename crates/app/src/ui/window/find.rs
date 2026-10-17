@@ -761,12 +761,6 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    /// Toggle the bar between its standard width and the full width of the editor.
-    fn toggle_find_bar_width(&mut self, cx: &mut Context<Self>) {
-        self.find.width = self.find.width.toggled();
-        cx.notify();
-    }
-
     /// Bring the active match into view, and leave the viewport alone when it is already there.
     ///
     /// A stepper moves to the *next* hit, which is usually a line or two below the one being read.
@@ -1078,11 +1072,17 @@ impl WorkspaceWindow {
             )
     }
 
-    /// The in-note find bar.
+    /// The in-note find panel (iteration 80, item 8).
     ///
-    /// A narrow, full-height width strip on the left, then a column of rows. The rows share one
-    /// column template, so a control in the replace row sits directly under the query-row control it
-    /// belongs to:
+    /// A full-width strip at the bottom of the workspace, **above** the status bar and a sibling of
+    /// the content row — which is the whole point: as a flex child of the window's column it pushes
+    /// everything above it up, sidebars included, instead of floating over the note. The old bar was
+    /// an overlay pinned inside the editor with two widths and a strip to switch between them; a
+    /// panel that spans the window has no width left to toggle, so the `FindBarWidth` state, the
+    /// widen strip and both width glyphs retired with it.
+    ///
+    /// The rows share one column template, so a control in the replace row sits directly under the
+    /// query-row control it belongs to:
     ///
     /// ```text
     /// query    [Aa .*] [query field] [Find] [↓] [↑] [⇄] [×]
@@ -1100,13 +1100,12 @@ impl WorkspaceWindow {
     /// `find_bar_columns_leave_a_usable_field_width_on_both_rows` is the test that keeps the template
     /// honest.
     ///
-    /// The bar carries no readout row of its own. The match counter and the find-local messages hang
-    /// off the bar's bottom-right corner as their own block, so the bar is exactly as tall as the
-    /// rows a writer types into and the note underneath it is narrower by a strip. See the `counter`
-    /// binding below for why the block is the width of the longer of its two readings.
-    pub(super) fn render_find_in_file(
+    /// The counter and the find-local messages sit to the right of the rows, as a sibling column:
+    /// as part of a row it read as a third field, and a floating attachment made sense only while
+    /// the panel was a narrow overlay. The block is the width of the longer of its two readings, so
+    /// a message replacing the counter does not shift the rows.
+    pub(super) fn render_find_panel(
         &mut self,
-        right: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let zoom = self.app.settings.ui_zoom;
@@ -1121,7 +1120,6 @@ impl WorkspaceWindow {
             0
         };
         let replace_visible = self.find.replace_visible;
-        let full_width = matches!(self.find.width, FindBarWidth::Full);
         // The counter reads as a sentence -- "3 of 20 matches" -- rather than as `3/20`.
         //
         // The slash form reads as a fraction or as an ordinal in a list, and neither is what the
@@ -1260,35 +1258,6 @@ impl WorkspaceWindow {
             (vec![case_button, word_button, regex_button], Vec::new())
         };
 
-        // The gutter stretches to the block's height (it is a flex child of a row, so the cross axis
-        // is the whole bar) and the chevron is centred in it. Pinning the chevron to the top instead
-        // left the control reading as misaligned against the rows it sits beside.
-        //
-        // The icon is a single chevron, pointing the way the *edge* will move: left to widen, right
-        // to narrow. A pair of chevrons reads as "expand both ways" and says nothing about which
-        // state the bar is in.
-        let width_strip = div()
-            .id("find-width-toggle")
-            .flex_none()
-            .w(px(FIND_BAR_WIDEN_STRIP_WIDTH * zoom))
-            .rounded_sm()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(|style| style.bg(BG_HOVER))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_find_bar_width(cx)))
-            .child(icons::icon(
-                if full_width {
-                    icons::FIND_NARROW
-                } else {
-                    icons::FIND_WIDEN
-                },
-                12.0,
-                if full_width { LINK } else { ICON_MUTED },
-            ));
-
         let query_row = div()
             .flex()
             .items_center()
@@ -1412,10 +1381,10 @@ impl WorkspaceWindow {
         // end of the match set. Both belong here rather than in the window-wide notice, which drops
         // a toast over the note being searched.
         //
-        // It hangs off the bar rather than sitting in a row of it because a row inside the bar is
-        // part of the block the writer types into, and a readout is not a control: as a row it read
-        // as a third field, and it made the bar tall enough to cover a line of the note it was
-        // reporting on. As an attachment it is the width of its own text and costs the bar nothing.
+        // It is a sibling column of the rows rather than a row among them: a readout is not a
+        // control, and inside a row it read as a third field. On the right, separated by the panel's
+        // own gap and carrying no button styling of its own beyond a border, it reads as the readout
+        // it is.
         //
         // It carries two things on one line, and it *cross-fades* between them rather than swapping.
         // Both layers are painted, with alphas that sum to one, because a readout that changes
@@ -1455,12 +1424,11 @@ impl WorkspaceWindow {
                 .text_color(color)
                 .child(label)
         };
-        // The counter is the bar's attachment rather than its last row.
+        // The counter is the rows' sibling, not one of them.
         //
-        // As a strip across the bottom of the bar it read as part of the field block and sat under
-        // the controls, so the one reading that is about the *search* was the furthest thing from
-        // it. Hung off the bar's bottom-right corner it is still attached to the bar and still says
-        // the same thing, while the rows above it keep their full height.
+        // Inside a row it read as a third field; across the bottom it read as part of the field
+        // block. Beside the rows, vertically centred, it says "about this search" without borrowing
+        // the shape of a control.
         //
         // Its width is the wider of the two readings, so the block does not resize the moment a
         // message replaces the counter. The two cross-fading layers are painted over an invisible
@@ -1508,46 +1476,28 @@ impl WorkspaceWindow {
             rows = rows.child(replace_row);
         }
 
-        // The width strip is a sibling of the rows, not a child of the first one, so its hit target
-        // is the whole block's height while it costs the rows only a narrow gutter.
-        let mut bar = div()
-            .id("find-in-file")
+        // The panel is a composition row of the window's own column, not a floating block: it sits
+        // between the content row and the status bar, so opening it shrinks the note (and the
+        // sidebars, which are siblings of the editor column) by the panel's height, and closing it
+        // gives the space back. No shadow and no rounding — chrome that pushes content is part of
+        // the interface, not something laid over it.
+        //
+        // `stop_propagation` on a press keeps the editor's own mouse-down from treating a click on
+        // the panel as "the reader reached for the note" and dropping the fields' keyboard.
+        div()
+            .id("find-panel")
             .w_full()
+            .flex_none()
             .p(gap)
-            .rounded_md()
             .bg(BG_TAB)
-            .border_1()
+            .border_t_1()
             .border_color(BORDER)
-            .shadow_lg()
             .flex()
+            .items_center()
             .gap(gap)
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation());
-        if full_width {
-            // The minimum stops a narrow editor from squeezing the bar below its own controls.
-            bar = bar.min_w(px(FIND_BAR_MIN_WIDTH * zoom));
-        }
-        bar = bar.child(width_strip).child(rows);
-
-        // The bar and its counter travel together, and the counter hangs off the bar's bottom-right
-        // corner -- so the wrapper, not the bar, is what is pinned to the editor's edges. The column
-        // ends its children, which right-aligns the counter under the bar's right edge while the bar
-        // itself still spans the wrapper.
-        let mut block = div()
-            .id("find-in-file-block")
-            .absolute()
-            .top(px(10.0 * zoom))
-            .flex()
-            .flex_col()
-            .items_end()
-            .child(bar)
-            .child(counter);
-        block = if full_width {
-            // Spanning both edges is what "the full width of the editor" means here.
-            block.left(px(FIND_BAR_EDGE_INSET * zoom)).right(px(right))
-        } else {
-            block.right(px(right)).w(px(FIND_BAR_STANDARD_WIDTH * zoom))
-        };
-        block
+            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+            .child(rows)
+            .child(counter)
     }
 }

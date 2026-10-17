@@ -77,6 +77,9 @@ fn standard_reads_the_ordinary_preferences_and_locks_nothing() {
     let settings = AppSettings {
         show_tabs: false,
         show_status_bar: false,
+        name_filters_visible: false,
+        sidebar_actions_visible: false,
+        status_bar_visible: false,
         right_pane_visible: true,
         minimap_mode: MinimapMode::Always,
         show_line_numbers: false,
@@ -106,9 +109,11 @@ fn standard_reads_the_ordinary_preferences_and_locks_nothing() {
     assert!(!shell.sidebar_visible);
     assert!(!shell.file_surface.locked);
     assert_eq!(shell.file_surface.default, SidebarSurface::FilesTree);
-    assert!(shell.sidebar_filter_visible);
-    assert!(shell.sidebar_actions_visible);
-    assert!(shell.status_bar_visible);
+    // The three chrome rows are the reader's own under Standard (iteration 80, item 4): each reads
+    // the preference it is named for, rather than a hard-coded `true` that made its switch inert.
+    assert!(!shell.sidebar_filter_visible);
+    assert!(!shell.sidebar_actions_visible);
+    assert!(!shell.status_bar_visible);
     assert!(!shell.status_readouts_visible);
     assert!(shell.right_pane_visible);
     assert_eq!(shell.minimap_mode, MinimapMode::Always);

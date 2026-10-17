@@ -171,13 +171,18 @@ pub struct ThemeColors {
     /// alpha keeps a dense set of matches from turning into a grid.
     pub search_match_outline: Rgba,
     pub markdown_highlight_background: Rgba,
-    /// Band over the Read Aloud "line being spoken". A light yellow in both palettes.
+    /// Band over the Read Aloud "line being spoken".
     ///
-    /// The band is composited **on top of** the spoken chunk's own highlight, which is an opaque
-    /// dark yellow (`search_match_background`), so the alpha has to be high enough to shift an
-    /// already-yellow background — a value tuned to sit invisibly on the plain editor background is
-    /// invisible here. The sign still differs per theme: the light band lifts the dark chunk colour
-    /// and deepens the pale one.
+    /// A **translucent wash in the palette's own hue**, not a fixed colour. Every built-in family
+    /// names it (iteration 80, item 6): until then only four of the six did, so Classic and Aurora
+    /// fell back to the warm default below and the band read as "always yellow" in palettes whose
+    /// accent is violet, pink or blue. The fallback stays warm because that is the look Classic
+    /// ships, and a family that says nothing still gets it.
+    ///
+    /// The alpha lives in the 0x2E–0x4D range: high enough to shift the ground under the text
+    /// without hiding it, low enough that the row still reads as prose rather than as a selection.
+    /// `every_built_in_variant_has_a_translucent_spoken_row_wash` is what keeps a new family from
+    /// inheriting the fallback instead of choosing.
     pub read_aloud_line_background: Rgba,
     /// The wash the top bar takes while read-only mode is on, composited over the bar's ground.
     ///

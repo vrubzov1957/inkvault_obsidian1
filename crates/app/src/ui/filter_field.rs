@@ -42,7 +42,14 @@ pub enum FilterTarget {
 }
 
 impl FilterTarget {
-    /// Every target, in the order the platform input handler tests them.
+    /// Every target the workspace routes platform input through, in the order it tests them.
+    ///
+    /// The Settings window's font filter is deliberately absent. It is the same *control* — it holds
+    /// a [`FilterField`] and edits it with the same methods — but it is a different window's field:
+    /// the workspace never paints it, never routes a keystroke to it, and sizes its per-field slot
+    /// arrays from this array. A variant here would give it an `index()` past the end of those
+    /// arrays and a match arm in `filter_field()` for a field the workspace does not own, so the
+    /// Settings window keeps its own ids and its own placeholder instead.
     pub const ALL: [Self; 4] = [
         Self::Sidebar,
         Self::Outline,

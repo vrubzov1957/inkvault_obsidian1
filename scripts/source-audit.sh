@@ -3567,7 +3567,7 @@ def body(name):
     seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
-render = body("render_find_in_file")
+render = body("render_find_panel")
 assert "Regex:" not in render, "a parser message must never be laid into the bar"
 assert "regex_error" in render, "the toggle carries the error state"
 assert "Hsla::from(ERROR)" in render, "an uncompilable pattern turns the regex toggle red"
@@ -3629,7 +3629,7 @@ anchor = body("resolve_find_reveal_anchor")
 assert "% len" not in anchor, "resolving an offset must not wrap either"
 assert "unwrap_or(last)" in anchor and "unwrap_or(0)" in anchor, "each arm stays at the edge it ran into"
 PY54D'
-check "Iteration 54 the bar has two widths and one column template for both rows" bash -c 'gq -Fq "const FIND_BAR_STANDARD_WIDTH: f32 = 560.0;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_MIN_WIDTH: f32 = 430.0;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_COLUMNS: [f32; 7] = [" crates/app/src/ui/window && gq -Fq "const FIND_BAR_FIELD_COLUMN: usize = 1;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_ALL_WIDTH: f32 = FIND_BAR_COLUMNS[5] + FIND_BAR_GAP + FIND_BAR_COLUMNS[6];" crates/app/src/ui/window && gq -Fq "pub enum FindBarWidth" crates/app/src/models/find_state.rs && gq -Fq "pub width: FindBarWidth," crates/app/src/models/find_state.rs && gq -Fq "fn find_bar_columns_leave_a_usable_field_width_on_both_rows()" crates/app/src/ui/window && python3 - <<"PY54F"
+check "Iteration 54 the rows keep one column template for both, on the iteration-80 bottom panel" bash -c 'gq -Fq "const FIND_BAR_COLUMNS: [f32; 7] = [" crates/app/src/ui/window && gq -Fq "const FIND_BAR_FIELD_COLUMN: usize = 1;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_ALL_WIDTH: f32 = FIND_BAR_COLUMNS[5] + FIND_BAR_GAP + FIND_BAR_COLUMNS[6];" crates/app/src/ui/window && gq -Fq "fn find_bar_columns_leave_a_usable_field_width_on_both_rows()" crates/app/src/ui/window && python3 - <<"PY54F"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3637,26 +3637,35 @@ def body(name):
     seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
-render = body("render_find_in_file")
+render = body("render_find_panel")
 assert "FIND_BAR_COLUMNS[2]" in render, "the action column is read back from the template"
 assert "FIND_BAR_OPTIONS_WIDTH * zoom" in render, "the option column is one fixed width on both rows"
 assert "FIND_BAR_ALL_WIDTH * zoom" in render, "All spans the query row last two columns"
-assert "FIND_BAR_WIDEN_STRIP_WIDTH * zoom" in render, "the width strip is a narrow gutter, not a button"
-assert ".id(\"find-count\")" in render and ".id(\"find-in-file-block\")" in render, "the counter is its own block beside the bar, not a row in it"
+# Iteration 80 item 8 moved the bar into the window column as a bottom panel, which retired the
+# two-width model: a panel that spans the window has no width left to toggle. What must survive is
+# the column template the two rows share, and the panel being *composition* rather than overlay.
+assert "width_strip" not in render and "find-width-toggle" not in render, "the width strip retired with the width model"
+assert "FindBarWidth" not in render, "no width state is left to read"
+assert ".id(\"find-count\")" in render and ".id(\"find-panel\")" in render, "the counter is its own block beside the rows, not a row in them"
 assert "FIND_COUNT_ALPHA" in render and "FIND_EVENT_ALPHA" in render, "the counter is a pale readout, not a control"
 assert "event_fade" in render, "the counter cross-fades between the count and the message"
-# The gutter chain, not a bare `justify_center()`: the option toggles and the text actions are centred
-# too, so a bare token here would be satisfied by any of them and the gutter could go back to the top.
-assert ".flex_col()\n            .items_center()\n            .justify_center()" in render, "the width chevron is centred in the block, not pinned to its top"
-assert "find-width-toggle" in render, "a control chooses the width"
-assert ".min_w(px(FIND_BAR_MIN_WIDTH * zoom))" in render, "full width is bounded below"
-assert ".w(px(FIND_BAR_STANDARD_WIDTH * zoom))" in render, "the standard width is fixed, not content-sized"
+# Composition, not overlay: the panel is a border-top row of the window column, so it pushes the
+# content up instead of floating over it. The chain is pinned whole because `absolute()` *does*
+# appear in the body -- inside the counter block, whose cross-fade layers are positioned within
+# their own surface -- so a bare "no absolute" would be vacuous and a bare "border" would be too.
+panel_chain = """.id("find-panel")
+            .w_full()
+            .flex_none()
+            .p(gap)
+            .bg(BG_TAB)
+            .border_t_1()
+            .border_color(BORDER)"""
+assert panel_chain in render, "the panel is a full-width composition row with a top border"
+assert ".child(rows)" in render and ".child(counter)" in render, "the panel carries the rows and the counter"
 # Both rows must resolve the field the same way: a percentage width would make the field the row and
 # the fixed columns would then shrink alongside it, drifting `replace down` off `down`.
 assert ".flex_1()\n            .min_w(rems(0.0 / 16.0))\n            .px_2()" in body("render_find_field"), "the field takes the leftover width, not 100 percent"
 assert render.count(".flex_none()") >= 9, "the fixed columns must not shrink"
-toggle = body("toggle_find_bar_width")
-assert "self.find.width.toggled()" in toggle
 PY54F'
 check "Iteration 54 the mode toggles are smaller than the action controls" bash -c 'gq -Fq "const FIND_BAR_OPTION_SIZE: f32 = 20.0;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_CONTROL_SIZE: f32 = 28.0;" crates/app/src/ui/window && python3 - <<"PY54M"
 from pathlib import Path
@@ -3666,7 +3675,7 @@ def body(name):
     seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
-render = body("render_find_in_file")
+render = body("render_find_panel")
 # The steppers and the close button are what the pointer travels to while searching; the mode
 # toggles are set once. The two sizes are separate constants so the split survives a restyle.
 assert "let option_size = FIND_BAR_OPTION_SIZE;" in render
@@ -3707,7 +3716,7 @@ assert "Point::new(bounds.left(), top)" in rects, "each row starts at the layout
 assert "bounds.left() + x0" not in rects, "the unwrapped x of the row first byte is not the row x"
 assert "size((x1 - x0)" in rects, "the width is the two glyph x values difference"
 PY54J'
-check "Iteration 54 the find bar own events cross-fade on the strip for three seconds" bash -c 'gq -Fq "pub struct FindEvent {" crates/app/src/models/find_state.rs && gq -Fq "pub event: Option<FindEvent>," crates/app/src/models/find_state.rs && gq -Fq "pub event_fade: f32," crates/app/src/models/find_state.rs && gq -Fq "FindBarWidth, FindEvent, FindField, FindOptions, FindRevealAnchor, FindState" crates/app/src/models/mod.rs && gq -Fq "const FIND_EVENT_TTL: Duration = Duration::from_secs(3);" crates/app/src/ui/window && gq -Fq "const FIND_EVENT_FADE: Duration = Duration::from_millis(160);" crates/app/src/ui/window && gq -Fq "fn show_find_event(&mut self, message: impl Into<String>, is_error: bool)" crates/app/src/ui/window && gq -Fq "let (event_label, event_color) = match self.find.event.as_ref() {" crates/app/src/ui/window && python3 - <<"PY54K"
+check "Iteration 54 the find bar own events cross-fade on the strip for three seconds" bash -c 'gq -Fq "pub struct FindEvent {" crates/app/src/models/find_state.rs && gq -Fq "pub event: Option<FindEvent>," crates/app/src/models/find_state.rs && gq -Fq "pub event_fade: f32," crates/app/src/models/find_state.rs && gq -Fq "pub use find_state::{FindEvent, FindField, FindOptions, FindRevealAnchor, FindState};" crates/app/src/models/mod.rs && gq -Fq "const FIND_EVENT_TTL: Duration = Duration::from_secs(3);" crates/app/src/ui/window && gq -Fq "const FIND_EVENT_FADE: Duration = Duration::from_millis(160);" crates/app/src/ui/window && gq -Fq "fn show_find_event(&mut self, message: impl Into<String>, is_error: bool)" crates/app/src/ui/window && gq -Fq "let (event_label, event_color) = match self.find.event.as_ref() {" crates/app/src/ui/window && python3 - <<"PY54K"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3802,20 +3811,7 @@ assert composed.index("ACTIVE_SEARCH_MATCH_BG") < composed.index("EDITOR_SELECTI
 window = __import__("window_source").text()
 assert "let active_search_match = if find_ranges_live {" in window, "only the find bar owns a current match"
 PY54E'
-check "Iteration 54 the five new find-bar icons are declared and registered" bash -c 'gq -Fq "pub const FIND_WIDEN: &str = \"icons/find-widen.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_NARROW: &str = \"icons/find-narrow.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_TOGGLE: &str = \"icons/find-replace-toggle.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_UP: &str = \"icons/find-replace-up.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_DOWN: &str = \"icons/find-replace-down.svg\";" crates/app/src/ui/icons.rs && gq -Fq "icons/find-widen.svg" crates/app/src/assets.rs && gq -Fq "icons/find-narrow.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-toggle.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-up.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-down.svg" crates/app/src/assets.rs && for icon in find-widen find-narrow find-replace-toggle find-replace-up find-replace-down; do test -f "crates/app/assets/icons/$icon.svg" || exit 1; done'
-check "Iteration 54 the width chevron points the way the edge will move" bash -c 'python3 - <<"PY54P"
-from pathlib import Path
-widen = Path("crates/app/assets/icons/find-widen.svg").read_text(encoding="utf-8")
-narrow = Path("crates/app/assets/icons/find-narrow.svg").read_text(encoding="utf-8")
-# One chevron each, not a pair. A pair of outward/inward chevrons reads as "expand both ways" and
-# says nothing about which state the bar is in; a single one points at the change.
-assert widen.count("<path") == 1, "the widen icon is a single chevron"
-assert narrow.count("<path") == 1, "the narrow icon is a single chevron"
-# Left widens, right narrows: the icon points the way the edge will move, not at the control.
-assert "m15 18-6-6 6-6" in widen, "widen points left"
-assert "m9 18 6-6-6-6" in narrow, "narrow points right"
-assert "stroke-width=\"2\"" in widen and "stroke-width=\"2\"" in narrow, "the house stroke weight"
-PY54P'
+check "Iteration 54 the find-bar icons are declared and registered (the two width glyphs retired in iteration 80)" bash -c 'gq -Fq "pub const FIND_REPLACE_TOGGLE: &str = \"icons/find-replace-toggle.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_UP: &str = \"icons/find-replace-up.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_DOWN: &str = \"icons/find-replace-down.svg\";" crates/app/src/ui/icons.rs && gq -Fq "icons/find-replace-toggle.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-up.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-down.svg" crates/app/src/assets.rs && test ! -e crates/app/assets/icons/find-widen.svg && test ! -e crates/app/assets/icons/find-narrow.svg && for icon in find-replace-toggle find-replace-up find-replace-down; do test -f "crates/app/assets/icons/$icon.svg" || exit 1; done'
 check "Iteration 54 the regex syntax is shaded and an escape protects what follows" bash -c 'gq -Fq "const FIND_REGEX_METACHARACTERS: &[char]" crates/app/src/ui/window && gq -Fq "fn find_regex_shaded_ranges(text: &str) -> Vec<Range<usize>>" crates/app/src/ui/window && gq -Fq "fn find_field_text_run(text: &str, shade_pattern_syntax: bool) -> StyledText" crates/app/src/ui/window && gq -Fq "fn find_regex_shaded_ranges_cover_the_metacharacters_and_honour_an_escape()" crates/app/src/ui/window && python3 - <<"PY54H"
 from pathlib import Path
 source = __import__("window_source").text()
@@ -4541,7 +4537,7 @@ assert "if request.centred {" in tween and "request.centre_offset," in tween
 request = body("request_editor_scroll_tween")
 assert "centre_offset," in request, "the byte and the line are one request, not two fields that can disagree"
 PY55T'
-check "Iteration 55 the find counter is a narrow right-aligned block hung off the bar and reads as a sentence" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window && gq -q "let count_label = if matches_live {" crates/app/src/ui/window && gq -q "find_count_label(self.find.active_index, total)" crates/app/src/ui/window && python3 - <<"PY55U"
+check "Iteration 55 the find counter reads as a sentence and sits beside the rows, never in one" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window && gq -q "let count_label = if matches_live {" crates/app/src/ui/window && gq -q "find_count_label(self.find.active_index, total)" crates/app/src/ui/window && python3 - <<"PY55U"
 from pathlib import Path
 source = __import__("window_source").text()
 label = source[source.index("fn find_count_label("):]
@@ -4549,21 +4545,21 @@ label = label[: label.index("\n}")]
 assert "No matches" in label, "nothing found is a statement, not a zeroed fraction"
 assert "of {total}" in label, "the reading is a sentence"
 assert "/" not in label, "and never the slash form"
-render = source[source.index("fn render_find_in_file("):]
+render = source[source.index("fn render_find_panel("):]
 render = render[: render.index("\n    fn ", 1)]
-# The counter is a sibling of the bar rather than a row inside it: the bar is exactly as tall as the
-# rows a writer types into, and the block hangs off its bottom-right corner.
-assert ".id(\"find-in-file-block\")" in render, "the bar and its counter share one positioned wrapper"
-assert ".items_end()" in render, "which right-aligns the counter under the bar"
-assert "child(counter)" in render, "the counter is the wrapper second child"
-assert "rows = rows.child(strip);" not in render, "the counter is not a row of the bar any more"
-bar_children = render[render.index("bar = bar.child("):]
-bar_children = bar_children[: bar_children.index(";")]
-assert "width_strip" in bar_children and "rows" in bar_children
-assert "counter" not in bar_children, "the bar carries the gutter and the rows, not the counter"
-# The block is as wide as its own reading, not the bar, and it is its own surface.
+# The counter is the rows sibling, not one of them (re-pinned for the iteration-80 bottom panel:
+# the floating corner attachment retired with the overlay). A row inside the panel would read as a
+# third field; beside the rows, vertically centred, it reads as the readout it is.
+assert ".id(\"find-panel\")" in render, "the panel is the counter surface"
+assert ".child(rows)" in render and ".child(counter)" in render, "the panel carries the rows and then the counter"
+assert "rows = rows.child(strip);" not in render, "the counter is not a row of the panel"
+assert "width_strip" not in render, "and neither is the retired width gutter"
+rows_children = render[render.index("let mut rows = div()"):]
+rows_children = rows_children[: rows_children.index(".child(counter)")]
+assert "counter" not in rows_children, "the rows column carries the query and replace rows only"
+# The block is as wide as its own reading, not the panel, and it is its own surface.
 counter_block = render[render.index(".id(\"find-count\")"):render.index("let mut rows = div()")]
-assert ".w_full()" not in counter_block, "a block the width of the bar is the strip this replaced"
+assert ".w_full()" not in counter_block, "a block the width of the panel is a strip, not a readout"
 assert ".bg(BG_TAB)" in counter_block and ".rounded_md()" in counter_block, "it is its own surface"
 assert ".invisible()" in counter_block, "an invisible copy of both readings is what sizes it"
 assert ".flex_col()" in counter_block, "so it does not resize when a message replaces the count"
@@ -7115,8 +7111,13 @@ assert "self.vault.tree.by_path(&preview.to).is_some()" in apply, (
     "the preview retires only when the snapshot carries the destination"
 )
 assert "self.pending_rename_preview = None;" in apply
-assert "preview.label.clone()" in s, "the sidebar row shows the pending name"
 assert "preview.stem.clone()" in s, "the virtual title shows the pending stem"
+# Iteration 80 item 5: a row that draws a Markdown file by its stem must draw the *preview* through
+# the same question, so both row arms go through `row_label` instead of cloning `label` whole --
+# which is what showed `note.md` for a frame before the reconcile replaced it.
+assert ".row_label(matches!(row.node.kind, VaultNodeKind::Markdown))" in s, "the tree row asks the question of the row kind"
+assert ".row_label(matches!(node.kind, VaultNodeKind::Markdown))" in s, "and so does the flat row"
+assert "preview.label.clone()" not in s, "no row draws the whole name for a Markdown file any more"
 PY65H'
 
 check "Iteration 65 decision record and report are bundled" bash -c '
@@ -7168,7 +7169,7 @@ check "Iteration 66 the find counter names only a live set and says it is search
   python3 - <<"PY66B"
 from pathlib import Path
 s = __import__("window_source").text()
-render = s[s.index("fn render_find_in_file("):]
+render = s[s.index("fn render_find_panel("):]
 render = render[: render.index("\n    fn ", 1)]
 assert "let matches_live = self.find_match_set_is_live();" in render
 assert "let total = if matches_live {" in render, "the count is read only from a live set"
@@ -8132,6 +8133,215 @@ check "Iteration 79 decision record, worklog and report are bundled" bash -c '
   test -f docs/working/inkvault-iteration-79-worklog.md &&
   test -f docs/iteration_reports/inkvault-iteration-79-report.md
 '
+
+# Iteration 80 (ADR-0100): the Settings font filter becomes the shared control, Enter in a bullet
+# closes the word, the three chrome rows become writable shell rows, the spoken band is a stated
+# colour in every family, the Read Aloud player opens from a keystroke, the find bar becomes a
+# bottom panel, and the editor tail padding shrinks. The ADR-0094/0098 architectural rule is
+# untouched: the painted surface is still the resolved surface.
+check "Iteration 80 the font filter is the shared FilterField with the workspace field geometry" bash -c '
+  python3 - <<"PY80A"
+from pathlib import Path
+s = Path("crates/app/src/ui/window/settings.rs").read_text()
+def body(source, name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\n    pub(super) fn ", "\npub fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+settings = s
+assert "font_filter: FilterField," in settings, "the picker filter is the shared control"
+render = body(settings, "render_font_filter_field")
+# The caret is a zero-width child between the two text halves, exactly as the workspace filter
+# draws it: a caret with a width of its own pushes the text one glyph aside, and a caret drawn
+# after a placeholder is not where typing starts at all.
+assert "div().w(px(0.0)).flex_none().text_color(TEXT).child(caret)" in render, (
+    "the caret has no width of its own"
+)
+assert "FONT_FILTER_PLACEHOLDER.to_owned()" in render, "the placeholder is the after half"
+assert "FONT_FILTER_TEXT_SIZE" in render, "the text size is one named constant"
+handler = body(settings, "handle_font_filter_key")
+# The old handler returned early on any modifier, which is exactly why the chords did nothing.
+for chord in ("select_all()", "write_to_clipboard(", "read_from_clipboard()"):
+    assert chord in handler, chord
+assert "modifiers.platform || keystroke.modifiers.control" in handler, "the chords are answered"
+blink = body(settings, "restart_font_filter_blink")
+assert "if self.font_filter_blink_running {" in blink and "return;" in blink, (
+    "one blink loop per window, guarded by a flag"
+)
+assert "!settings.font_filter.focused || settings.font_picker.is_none()" in blink, (
+    "the loop retires when the field or the picker is gone"
+)
+close = body(settings, "close_font_picker")
+assert "self.font_picker = None;" in close and "self.font_filter.focused = false;" in close, (
+    "closing the picker stands the field down"
+)
+assert "font_filter_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>," in settings, (
+    "the pointer hit test reads the painted bounds"
+)
+assert "fn font_filter_utf16_for_point" in settings, "a press places the caret"
+filter_field = Path("crates/app/src/ui/filter_field.rs").read_text()
+assert "pub const ALL: [Self; 4] = [" in filter_field, "the workspace routes four fields"
+assert "FontPicker" not in filter_field, (
+    "the picker is not a workspace target: a variant there would index past the slot arrays"
+)
+profile = Path("crates/core/src/shell/profile.rs").read_text()
+assert "FontPicker" not in profile, "and it is not a shell key, so no profile can hide it"
+PY80A
+'
+
+check "Iteration 80 Enter inside a bullet closes the word before it" bash -c '
+  python3 - <<"PY80B"
+from pathlib import Path
+spelling = Path("crates/app/src/ui/window/spelling.rs").read_text()
+start = spelling.index("pub(super) fn inserted_text_closes_a_word(")
+end = spelling.index("\n}", start)
+rule = spelling[start:end]
+# The marker arrives with the newline in one edit, so what closes the word is the break at the
+# front; what follows it is the next line business. The indent unit is four bytes of separators.
+assert "(Some(\x27\\n\x27 | \x27\\r\x27), _) => true," in rule, "a leading line break closes the word"
+assert "if inserted == \"    \" {" in rule, "the tab indent unit is separators"
+assert "!single.is_alphanumeric()" in rule, "one separator character still closes it"
+tests = Path("crates/app/src/ui/window/tests.rs").read_text()
+assert "fn enter_in_a_list_closes_the_word_before_it()" in tests, "the regression is pinned"
+for sample in ("\\n- ", "\\n* ", "\\n+ ", "\\n1. "):
+    assert "inserted_text_closes_a_word(\"" + sample + "\")" in tests, sample
+PY80B
+'
+
+check "Iteration 80 the three chrome rows are written, read and surfaced in both Settings surfaces" bash -c '
+  gq -Fq "sidebar_filter_visible: base.name_filters_visible," crates/core/src/shell/resolver.rs &&
+  gq -Fq "sidebar_actions_visible: base.sidebar_actions_visible," crates/core/src/shell/resolver.rs &&
+  gq -Fq "status_bar_visible: base.status_bar_visible," crates/core/src/shell/resolver.rs &&
+  gq -Fq "pub name_filters_visible: bool," crates/core/src/session.rs &&
+  gq -Fq "pub sidebar_actions_visible: bool," crates/core/src/session.rs &&
+  gq -Fq "pub status_bar_visible: bool," crates/core/src/session.rs &&
+  gq -Fq "self.app.settings.name_filters_visible = on;" crates/app/src/ui/window/shell_policy.rs &&
+  gq -Fq "self.app.settings.sidebar_actions_visible = on;" crates/app/src/ui/window/shell_policy.rs &&
+  gq -Fq "self.app.settings.status_bar_visible = on;" crates/app/src/ui/window/shell_policy.rs &&
+  python3 - <<"PY80C"
+from pathlib import Path
+s = __import__("window_source").text()
+header = s[s.index("fn render_right_pane_header("):]
+header = header[: header.index("\n    pub(super) fn ", 1) if "\n    pub(super) fn " in header[1:] else header.index("\n    fn ", 1)]
+assert "RightPaneMode::Outline if self.shell().sidebar_filter_visible" in header, (
+    "the outline filter is gated on the name-filter row"
+)
+assert "RightPaneMode::Outline => div()" in header, "with the row off the pane keeps a bare title"
+assert "mode.label()" in header, "the bare title names the mode"
+pane = s[s.index("fn render_right_pane("):]
+pane = pane[: pane.index("\n    fn ", 1)]
+assert ".when(self.shell().sidebar_actions_visible, |pane| {" in pane, (
+    "the mode switcher is the pane half of the action-rows row"
+)
+settings = Path("crates/app/src/ui/window/settings.rs").read_text()
+for key in ("ShellKey::SidebarFilter,", "ShellKey::SidebarActions,", "ShellKey::StatusBar,"):
+    assert settings.count(key) >= 2, key + " has a row in the standalone window and the overlay"
+for field in ("name_filters_visible", "sidebar_actions_visible", "status_bar_visible"):
+    assert settings.count("this.settings." + field) >= 2, field + " is written by both surfaces"
+# The font filter is never hideable: it is not a shell key, so no row, profile or policy reaches it.
+PY80C
+'
+
+check "Iteration 80 every built-in family states the spoken band and keeps the red and blue apart" bash -c '
+  gq -Fq "fn every_built_in_variant_has_a_translucent_spoken_row_wash()" crates/app/src/theme/loader.rs &&
+  gq -Fq "fn diagnostic_roles_stay_red_and_blue_in_every_family()" crates/app/src/theme/loader.rs &&
+  python3 - <<"PY80D"
+import json
+from pathlib import Path
+# The band is a colour the theme states, not a constant the painter falls back to. Every variant
+# of every family names it, translucent, and every variant keeps an error that reads red and an
+# info that reads blue -- the two underlines the reader asked to keep apart.
+paths = sorted(Path("crates/app/assets/themes").glob("*.json"))
+assert len(paths) >= 6, "six families ship"
+for path in paths:
+    document = json.loads(path.read_text())
+    assert document["themes"], path.name + " has no variants"
+    for variant in document["themes"]:
+        style = variant.get("style", {})
+        band = style.get("read_aloud.line_background")
+        assert band, variant["name"] + " does not state the spoken band"
+        alpha = int(band[7:9], 16)
+        assert 0 < alpha < 255, variant["name"] + " band is not translucent"
+        error = style.get("error")
+        info = style.get("info")
+        assert error and info, variant["name"] + " lost a diagnostic role"
+        er, eg, eb = int(error[1:3], 16), int(error[3:5], 16), int(error[5:7], 16)
+        ir, ig, ib = int(info[1:3], 16), int(info[3:5], 16), int(info[5:7], 16)
+        assert er > eg and er > eb, variant["name"] + " error is not red-leaning"
+        assert ib > ir, variant["name"] + " info is not blue-leaning"
+PY80D
+'
+
+check "Iteration 80 the Read Aloud player opens from a keystroke" bash -c '
+  gq -Fq "KeyBinding::new(\"cmd-alt-p\", ToggleReadAloudPanel, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"ctrl-alt-p\", ToggleReadAloudPanel, None)," crates/app/src/keymap.rs &&
+  gq -Fq "ToggleReadAloudPanel," crates/app/src/commands.rs &&
+  gq -Fq ".on_action(cx.listener(Self::on_toggle_read_aloud_panel))" crates/app/src/ui/window/mod.rs &&
+  python3 - <<"PY80E"
+from pathlib import Path
+read_aloud = Path("crates/app/src/ui/window/read_aloud.rs").read_text()
+start = read_aloud.index("pub(super) fn on_toggle_read_aloud_panel(")
+end = read_aloud.index("\n    }", start)
+handler = read_aloud[start:end]
+# A toggle, not a show: the same chord closes the panel it opened, so the keyboard alone can put
+# the player away again.
+assert "if self.read_aloud_panel_open {" in handler, "the handler reads the current state"
+assert "self.minimize_read_aloud_panel(cx);" in handler and "self.open_read_aloud_panel(cx);" in handler, (
+    "open and minimise are both reachable"
+)
+PY80E
+'
+
+check "Iteration 80 the find panel is a composition row and the width model is gone" bash -c '
+  python3 - <<"PY80F"
+from pathlib import Path
+s = __import__("window_source").text()
+assert "let find_panel = self.find.open.then(|| self.render_find_panel(cx));" in s, (
+    "the panel is built once per frame with the other composition rows"
+)
+# The panel sits between the content row and the status bar: that order is what makes it push the
+# note and the sidebars up, and what gives the space back on close.
+assert (
+    ".when_some(find_panel, |root, panel| root.child(panel))\n"
+    "                    .when_some(status, |root, status| root.child(status))"
+) in s, "the panel is composed between the content row and the status bar"
+find_state = Path("crates/app/src/models/find_state.rs").read_text()
+assert "FindBarWidth" not in find_state, "the width model retired with the overlay"
+assert "FIND_BAR_STANDARD_WIDTH" not in s and "FIND_BAR_WIDEN_STRIP_WIDTH" not in s, (
+    "the width constants are gone too"
+)
+assert "FIND_WIDEN" not in Path("crates/app/src/ui/icons.rs").read_text(), (
+    "and the width glyphs with them"
+)
+PY80F
+'
+
+check "Iteration 80 the editor tail padding is one shrunken constant feeding every subsystem" bash -c '
+  gq -Fq "pub const EDITOR_BOTTOM_PADDING: f32 = 56.0;" crates/app/src/ui/editor.rs &&
+  python3 - <<"PY80G"
+from pathlib import Path
+editor = Path("crates/app/src/ui/editor.rs").read_text()
+# The value is the decision; the authority rule from iteration 61 is unchanged: the minimap reads
+# the same constant through its own conversion, so a smaller tail cannot desynchronise the two.
+assert "minimap_bottom_padding_units" in editor, "the doc still names the minimap consumer"
+s = __import__("window_source").text()
+assert "fn minimap_bottom_padding_units(&self) -> f32 {" in s
+assert "EDITOR_BOTTOM_PADDING / self.editor_page_metric_row_height().max(1.0)" in s, (
+    "the minimap converts the one constant, it does not keep its own"
+)
+PY80G
+'
+
+check "Iteration 80 decision record, worklog and report are bundled" bash -c '
+  test -f docs/adr/0100-iteration-80-the-find-panel-is-a-composition-row-and-the-chrome-rows-are-writable.md &&
+  grep -q "ADR-0100" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0100-iteration-80-the-find-panel-is-a-composition-row-and-the-chrome-rows-are-writable.md &&
+  grep -qF "a fixed 560 logical px" docs/adr/0100-iteration-80-the-find-panel-is-a-composition-row-and-the-chrome-rows-are-writable.md &&
+  grep -q "Iteration 80" CHANGELOG.md &&
+  test -f docs/working/inkvault-iteration-80-worklog.md &&
+  test -f docs/iteration_reports/inkvault-iteration-80-report.md
+'
+
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))
