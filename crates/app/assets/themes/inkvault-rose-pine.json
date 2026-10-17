@@ -1,0 +1,144 @@
+{
+  "$schema": "inkvault://schemas/themes/v1",
+  "schema_version": 1,
+  "name": "Rosé Pine",
+  "author": "Rosé Pine (MIT)",
+  "themes": [
+    {
+      "name": "Rosé Pine Moon",
+      "appearance": "dark",
+      "style": {
+        "background": "#191724FF",
+        "surface.background": "#1F1D2EFF",
+        "sidebar.background": "#16131FFF",
+        "tab_bar.background": "#1F1D2EFF",
+        "tab.active_background": "#191724FF",
+        "tab.inactive_background": "#1F1D2EFF",
+        "element.hover": "#26233AFF",
+        "element.selected": "#26233AFF",
+        "border": "#26233AFF",
+        "text": "#E0DEF4FF",
+        "text.chrome": "#B6B1CDFF",
+        "text.muted": "#908CAAFF",
+        "icon": "#B6B1CDFF",
+        "icon.muted": "#908CAAFF",
+        "accent": "#C4A7E7FF",
+        "link": "#9CCFD8FF",
+        "editor.background": "#191724FF",
+        "editor.foreground": "#E0DEF4FF",
+        "editor.selection.background": "#26233AFF",
+        "editor.code_block.background": "#1F1D2EFF",
+        "minimap.code_block.background": "#26233AFF",
+        "scrollbar.thumb": "#6E6A86AA",
+        "search.match_background": "#F6C1774D",
+        "markdown.highlight_background": "#F6C17733",
+        "read_aloud.line_background": "#1F1D2EFF",
+        "read_only.topbar_tint": "#C4A7E729",
+        "warning": "#F6C177FF",
+        "error": "#EB6F92FF",
+        "success": "#9CCFD8FF",
+        "info": "#C4A7E7FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#EBBCBAFF"
+          },
+          "markdown.strong": {
+            "color": "#F6C177FF"
+          },
+          "markdown.emphasis": {
+            "color": "#C4A7E7FF"
+          },
+          "markdown.link": {
+            "color": "#9CCFD8FF"
+          },
+          "markdown.code": {
+            "color": "#EBBCBAFF"
+          },
+          "markdown.blockquote": {
+            "color": "#908CAAFF"
+          },
+          "code.comment": {
+            "color": "#6E6A86FF"
+          },
+          "code.keyword": {
+            "color": "#C4A7E7FF"
+          },
+          "code.string": {
+            "color": "#F6C177FF"
+          },
+          "code.number": {
+            "color": "#EBBCBAFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Rosé Pine Dawn",
+      "appearance": "light",
+      "style": {
+        "background": "#FAF4EDFF",
+        "surface.background": "#FFFAF3FF",
+        "sidebar.background": "#F2E9E1FF",
+        "tab_bar.background": "#F2E9E1FF",
+        "tab.active_background": "#FAF4EDFF",
+        "tab.inactive_background": "#F2E9E1FF",
+        "element.hover": "#F2E9E1FF",
+        "element.selected": "#E4DCD4FF",
+        "border": "#DFD7CFFF",
+        "text": "#575279FF",
+        "text.chrome": "#6E6A86FF",
+        "text.muted": "#6E6A86FF",
+        "icon": "#6E6A86FF",
+        "icon.muted": "#6E6A86FF",
+        "accent": "#907AA9FF",
+        "link": "#286983FF",
+        "editor.background": "#FAF4EDFF",
+        "editor.foreground": "#575279FF",
+        "editor.selection.background": "#E4DCD4FF",
+        "editor.code_block.background": "#F2E9E1FF",
+        "minimap.code_block.background": "#E9E0D8FF",
+        "scrollbar.thumb": "#9893A580",
+        "search.match_background": "#EA9D3455",
+        "markdown.highlight_background": "#EA9D3433",
+        "read_aloud.line_background": "#F2E9E1FF",
+        "read_only.topbar_tint": "#907AA91F",
+        "warning": "#8A5A12FF",
+        "error": "#B4637AFF",
+        "success": "#286983FF",
+        "info": "#56949FFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#907AA9FF"
+          },
+          "markdown.strong": {
+            "color": "#B4637AFF"
+          },
+          "markdown.emphasis": {
+            "color": "#286983FF"
+          },
+          "markdown.link": {
+            "color": "#56949FFF"
+          },
+          "markdown.code": {
+            "color": "#B4637AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#797593FF"
+          },
+          "code.comment": {
+            "color": "#9893A5FF"
+          },
+          "code.keyword": {
+            "color": "#907AA9FF"
+          },
+          "code.string": {
+            "color": "#EA9D34FF"
+          },
+          "code.number": {
+            "color": "#D7827EFF"
+          }
+        }
+      }
+    }
+  ]
+}

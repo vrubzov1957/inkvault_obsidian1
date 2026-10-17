@@ -68,6 +68,19 @@ pub(super) fn rename_finish_selection(edit: &mut RenameEdit, extend: bool) {
     }
 }
 
+/// Move the caret to one end of the name, extending the selection when `extend` is set.
+///
+/// The rename field is one line, so `Up`/`Down` have no row to travel to; iteration 79 gives them the
+/// meaning the reader asked for: `Shift+Up` selects everything left of the caret, `Shift+Down`
+/// everything right of it, and the bare keys move the caret there. It is [`rename_prepare_selection`]
+/// that keeps the anchor at the caret the gesture started from, so the selection grows from where the
+/// reader was rather than from the document edge.
+pub(super) fn rename_select_toward(edit: &mut RenameEdit, to_end: bool, extend: bool) {
+    rename_prepare_selection(edit, extend);
+    edit.cursor = if to_end { edit.value.len() } else { 0 };
+    rename_finish_selection(edit, extend);
+}
+
 pub(super) fn rename_finish_pointer_selection(edit: &mut RenameEdit) {
     if edit.selection_anchor.is_some_and(|anchor| {
         clamp_char_boundary(&edit.value, anchor) == clamp_char_boundary(&edit.value, edit.cursor)
@@ -146,4 +159,61 @@ pub(super) fn rename_lane_width(captured: Option<Bounds<Pixels>>, estimate: f32)
         .filter(|width| *width > 1.0)
         .unwrap_or(estimate)
         .max(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit_at(cursor: usize) -> RenameEdit {
+        RenameEdit {
+            file_id: FileId(1),
+            relative_path: inkvault_core::VaultRelativePath("Note.md".into()),
+            original_value: "Note".into(),
+            value: "Note".into(),
+            cursor,
+            selection_anchor: None,
+            surface: RenameSurface::Flat,
+            focus_editor_after_commit: false,
+        }
+    }
+
+    /// Iteration 79, item 13: `Shift+Up` selects everything left of the caret and `Shift+Down`
+    /// everything right of it, growing from where the caret was.
+    #[test]
+    fn shift_up_and_down_select_toward_the_ends_of_the_name() {
+        let mut edit = edit_at(2);
+        rename_select_toward(&mut edit, false, true);
+        assert_eq!(rename_selection_range(&edit), Some(0..2));
+        assert_eq!(edit.cursor, 0);
+
+        let mut edit = edit_at(2);
+        rename_select_toward(&mut edit, true, true);
+        assert_eq!(rename_selection_range(&edit), Some(2..4));
+        assert_eq!(edit.cursor, 4);
+    }
+
+    /// The bare keys move the caret and leave nothing selected, exactly like `Home`/`End`.
+    #[test]
+    fn up_and_down_without_shift_only_move_the_caret() {
+        let mut edit = edit_at(2);
+        rename_select_toward(&mut edit, false, false);
+        assert_eq!(edit.cursor, 0);
+        assert_eq!(edit.selection_anchor, None);
+
+        let mut edit = edit_at(2);
+        rename_select_toward(&mut edit, true, false);
+        assert_eq!(edit.cursor, 4);
+        assert_eq!(edit.selection_anchor, None);
+    }
+
+    /// A second `Shift+Up` keeps the anchor where the gesture started instead of dragging it along.
+    #[test]
+    fn a_repeated_shift_gesture_keeps_its_anchor() {
+        let mut edit = edit_at(2);
+        rename_select_toward(&mut edit, false, true);
+        rename_select_toward(&mut edit, true, true);
+        assert_eq!(edit.selection_anchor, Some(2));
+        assert_eq!(rename_selection_range(&edit), Some(2..4));
+    }
 }

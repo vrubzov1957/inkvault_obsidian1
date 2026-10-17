@@ -18,14 +18,46 @@
 
 use super::candidates::capitalize;
 
+/// Whether a line prefix that ends where a word begins puts that word at the start of a block.
+///
+/// Three shapes open a block (iteration 79, item 1): nothing at all (the line has no text before the
+/// word), a list marker (`*`, `-`, `+`, `1.`, `1)` and their indented forms), and — through
+/// [`starts_sentence`] — a line whose text *ends* a sentence.
+///
+/// A marker is recognised only when it is the **whole** prefix, so `* item ` asked about the word
+/// `item`'s successor is not a block start: the prefix would then be `* item`, whose marker is
+/// followed by content.
+#[must_use]
+pub fn line_prefix_opens_block(line_prefix: &str) -> bool {
+    let trimmed = line_prefix.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some('*' | '-' | '+' | '•') => chars.next().is_none(),
+        Some(first) if first.is_ascii_digit() => {
+            // `1.` and `1)` — at most three digits, then one terminator, then nothing.
+            let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+            if digits > 3 {
+                return false;
+            }
+            let rest = &trimmed[digits..];
+            matches!(rest, "." | ")")
+        }
+        _ => false,
+    }
+}
+
 /// Whether the text before a word puts that word at the start of a sentence or a paragraph.
 ///
 /// `before` is everything the caller has from the start of its context up to the word, and the two
 /// ways it can end a sentence are checked in this order:
 ///
-/// 1. **A line break.** A newline ends a sentence even when nothing terminates it, because the next
-///    line is a new paragraph. Checked *before* the whitespace skip below, because a newline is also
-///    whitespace and the skip would eat the very thing being looked for.
+/// 1. **A line break or a list marker.** A word that opens its own line opens a block, whether the
+///    line is a paragraph, a hard-wrapped line, or a bullet (iteration 79, item 1 — before that the
+///    rule demanded a blank line, so a single Enter capitalized nothing). Checked *before* the
+///    whitespace skip below, because a newline is also whitespace and the skip would eat it.
 /// 2. **A terminator**, after skipping the whitespace and closing punctuation that may follow it, so
 ///    `word."` and `word. ` both read as a sentence end.
 ///
@@ -38,18 +70,21 @@ use super::candidates::capitalize;
 /// word simply keeps the capital it was typed with, which is a miss and not a mistake.
 #[must_use]
 pub fn starts_sentence(before: &str) -> bool {
+    if before.trim().is_empty() {
+        return false;
+    }
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    if line_prefix_opens_block(&before[line_start..]) {
+        return true;
+    }
     let mut rest = before;
-    let mut saw_break = false;
     while let Some(ch) = rest.chars().next_back() {
-        if ch == '\n' {
-            saw_break = true;
-        } else if !ch.is_whitespace() && !matches!(ch, '"' | '\'' | '»' | ')' | ']' | '”' | '’')
-        {
+        if !ch.is_whitespace() && !matches!(ch, '"' | '\'' | '»' | ')' | ']' | '”' | '’') {
             break;
         }
         rest = &rest[..rest.len() - ch.len_utf8()];
     }
-    saw_break || matches!(rest.chars().next_back(), Some('.' | '!' | '?' | '…'))
+    matches!(rest.chars().next_back(), Some('.' | '!' | '?' | '…'))
 }
 
 /// The sentence-initial capital for `token`, or `None` when the rule does not apply.
@@ -101,6 +136,41 @@ mod tests {
     fn an_empty_context_is_not_a_sentence_start() {
         assert!(!starts_sentence(""));
         assert!(!starts_sentence("   "));
+    }
+
+    /// Iteration 79, item 1: one Enter opens a block, and so does a bullet. Before this the rule
+    /// demanded a blank line, so the reader had to press Enter twice to get a capital.
+    #[test]
+    fn a_single_line_break_and_a_list_marker_open_a_block() {
+        assert!(starts_sentence("Первая строка\n"));
+        assert!(
+            starts_sentence("Первая строка\n  "),
+            "an indented next line"
+        );
+        assert!(starts_sentence("* "));
+        assert!(starts_sentence("- "));
+        assert!(starts_sentence("+ "));
+        assert!(starts_sentence("1. "));
+        assert!(starts_sentence("2) "));
+        assert!(starts_sentence("* первый пункт\n* "), "a second bullet");
+        assert!(starts_sentence("  * "), "a nested bullet");
+        // The marker has to be the whole prefix: mid-item text is not a block start.
+        assert!(!starts_sentence("* пункт "));
+        assert!(!starts_sentence("2. пункт "));
+        // A word mid-line on a later line is still mid-sentence.
+        assert!(!starts_sentence("Первая строка\nвторая "));
+    }
+
+    #[test]
+    fn a_line_prefix_is_a_block_start_only_when_it_is_empty_or_a_marker() {
+        assert!(line_prefix_opens_block(""));
+        assert!(line_prefix_opens_block("   "));
+        assert!(line_prefix_opens_block("* "));
+        assert!(line_prefix_opens_block("   - "));
+        assert!(line_prefix_opens_block("12. "));
+        assert!(!line_prefix_opens_block("* пункт "));
+        assert!(!line_prefix_opens_block("1234. "), "four digits are text");
+        assert!(!line_prefix_opens_block("слова "));
     }
 
     /// The rule fires only for a word the dictionary accepts, so a typo at the start of a sentence is

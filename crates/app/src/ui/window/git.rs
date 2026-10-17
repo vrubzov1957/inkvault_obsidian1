@@ -766,6 +766,9 @@ impl WorkspaceWindow {
     }
 
     fn restore_git_rename_edit(&mut self, pending: PendingGitRenameDecision) {
+        // The lane is coming back, so the optimistic name has to go: two surfaces painting the same
+        // rename is how the old name flashes back in (iteration 79, item 6).
+        self.pending_rename_preview = None;
         if self.vault.tree.by_path(&pending.from).is_none() {
             return;
         }
@@ -1063,6 +1066,9 @@ impl WorkspaceWindow {
         self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::GitChanges;
         self.git.changes_refresh_due = Some(Instant::now());
+        // Entering the panel is the reader's request to see the list, so the active file is revealed
+        // once more (iteration 79, item 4).
+        self.git_changes_revealed_path = None;
         self.set_sidebar_visible(true, cx);
     }
 
@@ -1163,14 +1169,30 @@ impl WorkspaceWindow {
         let filter = self.git_changes_filter.folded();
         let rows = git_change_rows(&changes, &filter);
         if self.git_changes_list.item_count() != rows.len() {
+            // A row count that changed (a file staged, a filter keystroke) must not throw the reader
+            // back to the top of the list. `reset` is required — the list's count has to match the
+            // rows — but the position it drops is restorable, clamped into the new list.
+            let top = self.git_changes_list.logical_scroll_top();
             self.git_changes_list.reset(rows.len());
+            if !rows.is_empty() {
+                self.git_changes_list.scroll_to(ListOffset {
+                    item_ix: top.item_ix.min(rows.len() - 1),
+                    offset_in_item: top.offset_in_item,
+                });
+            }
         }
         let active_path = self.active_relative_path_string();
-        // Follow the active file: reveal its row when it is outside the visible window. The rows are
-        // a pure function of the changes and the filter, so the index is known before the list paints
-        // and nothing here reads a laid-out row.
-        if self.effective_follow_active_file()
+        // Follow the active file: reveal its row when the reader *arrives* at a different file. The
+        // rows are a pure function of the changes and the filter, so the index is known before the
+        // list paints and nothing here reads a laid-out row. The remembered path is what keeps a
+        // 2 s status refresh from counting as an arrival (iteration 79, item 4).
+        let follow = self.effective_follow_active_file();
+        if !follow {
+            self.git_changes_revealed_path = None;
+        }
+        if follow
             && let Some(path) = active_path.as_deref()
+            && self.git_changes_revealed_path.as_deref() != Some(path)
             && let Some(index) = rows.iter().position(|row| match row {
                 GitChangeRow::File { index, .. } => changes
                     .get(*index)
@@ -1178,6 +1200,7 @@ impl WorkspaceWindow {
                 GitChangeRow::Header(_) => false,
             })
         {
+            self.git_changes_revealed_path = Some(path.to_owned());
             let top = self.git_changes_list.logical_scroll_top().item_ix;
             let row_px = (GIT_CHANGE_ROW_HEIGHT * self.app.settings.ui_zoom).max(1.0);
             let visible = (f32::from(self.git_changes_list.viewport_bounds().size.height) / row_px)
@@ -2160,6 +2183,8 @@ impl WorkspaceWindow {
                                     .bg(BG_SELECTED)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pending_git_rename = None;
+                                        // Cancelled before dispatch: drop the optimistic name too.
+                                        this.pending_rename_preview = None;
                                         this.app.status_message = Some("Rename cancelled".into());
                                         cx.notify();
                                     }))

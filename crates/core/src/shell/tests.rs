@@ -22,7 +22,7 @@ use crate::{
 fn the_policy_table_covers_every_profile_and_every_key() {
     use KeyPolicy::{Free, Locked, Soft};
     use ShellProfile::{Code, Notes, Standard};
-    let expected: [[KeyPolicy; 3]; 17] = [
+    let expected: [[KeyPolicy; 3]; 18] = [
         //                                   Standard  Code     Notes
         /* VaultSelector     */
         [Free, Locked, Locked],
@@ -42,6 +42,7 @@ fn the_policy_table_covers_every_profile_and_every_key() {
         /* FollowActiveFile  */ [Free, Free, Free],
         /* Spellcheck        */ [Free, Soft, Soft],
         /* CorrectionPopup   */ [Free, Soft, Soft],
+        /* FileTooltips      */ [Soft, Soft, Soft],
     ];
     for (row, key) in ShellKey::ALL.into_iter().enumerate() {
         for (column, profile) in [Standard, Code, Notes].into_iter().enumerate() {
@@ -116,6 +117,8 @@ fn standard_reads_the_ordinary_preferences_and_locks_nothing() {
     assert!(shell.spellcheck);
     assert!(!shell.correction_popup);
     assert!(!shell.follow_active_file);
+    // The hover card is soft here: the profile proposes "on", the reader may say otherwise.
+    assert!(shell.file_tooltips);
     assert!(
         shell
             .allowed_temporary_surfaces
@@ -186,6 +189,8 @@ fn code_pins_the_editing_shell_and_leaves_tabs_and_the_bar_free() {
     // Both spelling rows are soft, and with no override the profile's "off" applies.
     assert!(!shell.spellcheck);
     assert!(!shell.correction_popup);
+    // The hover card follows them: a code shell reads filenames, not cards.
+    assert!(!shell.file_tooltips);
     // Git is the one temporary surface, and only that one.
     assert!(
         shell
@@ -251,6 +256,8 @@ fn notes_hides_the_bar_and_allows_no_temporary_surface() {
     // Soft defaults are "on" here, so a reader who had them off sees them on.
     assert!(shell.spellcheck);
     assert!(shell.correction_popup);
+    // The hover card is the exception: a note list is skimmed by title.
+    assert!(!shell.file_tooltips);
     assert!(
         !shell
             .allowed_temporary_surfaces
@@ -279,6 +286,7 @@ fn a_soft_override_beats_the_profile_default_in_both_profiles() {
         shell_soft_overrides: ShellSoftOverrides {
             spellcheck: Some(true),
             correction_popup: None,
+            file_tooltips: Some(true),
         },
         ..VaultPresentationSettings::default()
     };
@@ -298,6 +306,12 @@ fn a_soft_override_beats_the_profile_default_in_both_profiles() {
         assert!(
             shell.spellcheck,
             "override must win under {}",
+            profile.label()
+        );
+        // So does the override on the hover card, whose own default is "off" in both profiles.
+        assert!(
+            shell.file_tooltips,
+            "the hover-card override must win under {}",
             profile.label()
         );
         // No override for the second row, so each profile's own default decides.
@@ -333,11 +347,13 @@ fn standard_uses_the_override_then_the_ordinary_value() {
     });
     assert!(shell.spellcheck);
     assert!(shell.correction_popup);
+    assert!(shell.file_tooltips);
 
     let with = VaultPresentationSettings {
         shell_soft_overrides: ShellSoftOverrides {
             spellcheck: Some(false),
             correction_popup: Some(false),
+            file_tooltips: Some(false),
         },
         ..VaultPresentationSettings::default()
     };
@@ -353,6 +369,7 @@ fn standard_uses_the_override_then_the_ordinary_value() {
     });
     assert!(!shell.spellcheck);
     assert!(!shell.correction_popup);
+    assert!(!shell.file_tooltips);
 }
 
 /// A missing or unknown id runs as Standard, and the raw id is preserved so it can be written back.
@@ -601,7 +618,7 @@ fn the_resolved_surface_separates_the_file_lock_from_temporary_panels() {
     }
 }
 
-/// The value a row may be set to has to match the row, and the two soft rows are the only ones an
+/// The value a row may be set to has to match the row, and the three soft rows are the only ones an
 /// override can be stored for.
 #[test]
 fn a_row_accepts_only_the_value_shape_it_owns() {
@@ -612,6 +629,9 @@ fn a_row_accepts_only_the_value_shape_it_owns() {
     assert!(!ShellKey::Minimap.accepts(PrefValue::Bool(true)));
     assert!(ShellKey::Tabs.accepts(PrefValue::Bool(false)));
     assert!(!ShellKey::Tabs.accepts(PrefValue::Minimap(MinimapMode::Off)));
+    // The hover card is a boolean row like the two spelling ones.
+    assert!(ShellKey::FileTooltips.accepts(PrefValue::Bool(false)));
+    assert!(!ShellKey::FileTooltips.accepts(PrefValue::Minimap(MinimapMode::Off)));
     assert_eq!(PrefValue::Bool(true).as_bool(), Some(true));
     assert_eq!(PrefValue::Minimap(MinimapMode::Off).as_bool(), None);
 
@@ -624,9 +644,37 @@ fn a_row_accepts_only_the_value_shape_it_owns() {
     assert!(overrides.set(ShellKey::Spellcheck, false));
     assert_eq!(overrides.get(ShellKey::Spellcheck), Some(false));
     assert_eq!(overrides.get(ShellKey::CorrectionPopup), None);
+    // The hover card stores its own override, and one row's value never lands in another's slot.
+    assert_eq!(overrides.get(ShellKey::FileTooltips), None);
+    assert!(overrides.set(ShellKey::FileTooltips, false));
+    assert_eq!(overrides.get(ShellKey::FileTooltips), Some(false));
+    assert!(!overrides.set(ShellKey::FileTooltips, false));
+    assert_eq!(overrides.get(ShellKey::Spellcheck), Some(false));
     // A hard-locked row is not a soft row and stores nothing.
     assert!(!overrides.set(ShellKey::Tabs, true));
     assert_eq!(overrides.get(ShellKey::Tabs), None);
+}
+
+/// A soft-override block written before the hover-card row existed still loads, and the absent field
+/// means "no opinion" rather than "off" — otherwise an upgrade would silently disable the card for
+/// every reader who had ever expressed an opinion about spelling.
+#[test]
+fn a_soft_override_block_written_before_the_hover_row_still_loads() {
+    let old = r#"{"spellcheck":true,"correction_popup":false}"#;
+    let overrides: ShellSoftOverrides = serde_json::from_str(old).unwrap();
+    assert_eq!(overrides.spellcheck, Some(true));
+    assert_eq!(overrides.correction_popup, Some(false));
+    assert_eq!(overrides.file_tooltips, None);
+    // And the round trip carries it back out under its own name.
+    let json = serde_json::to_string(&ShellSoftOverrides {
+        file_tooltips: Some(false),
+        ..ShellSoftOverrides::default()
+    })
+    .unwrap();
+    assert!(json.contains("\"file_tooltips\":false"), "{json}");
+    let back: ShellSoftOverrides = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.file_tooltips, Some(false));
+    assert_eq!(back.spellcheck, None);
 }
 
 /// The notice a rejected write produces names the row and the way out.

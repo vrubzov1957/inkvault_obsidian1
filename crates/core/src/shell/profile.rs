@@ -204,11 +204,17 @@ pub enum ShellKey {
     Spellcheck,
     /// The one-keystroke correction popup.
     CorrectionPopup,
+    /// The hover card over a file row — tree, flat list, Git list, header and tab.
+    ///
+    /// One row for all five surfaces rather than one per surface: the card is a single feature with
+    /// a single delay and a single shape, and five rows would ask the reader to answer the same
+    /// question five times (iteration 79, item 10).
+    FileTooltips,
 }
 
 impl ShellKey {
     /// Every row, in the order the Settings surface lists them.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::VaultSelector,
         Self::AppMenu,
         Self::DocumentControls,
@@ -226,6 +232,7 @@ impl ShellKey {
         Self::FollowActiveFile,
         Self::Spellcheck,
         Self::CorrectionPopup,
+        Self::FileTooltips,
     ];
 
     /// The label a Settings row shows.
@@ -249,6 +256,7 @@ impl ShellKey {
             Self::FollowActiveFile => "Follow active file",
             Self::Spellcheck => "Spellcheck underline",
             Self::CorrectionPopup => "Correction popup",
+            Self::FileTooltips => "File hover tooltips",
         }
     }
 
@@ -312,35 +320,39 @@ impl PrefValue {
     }
 }
 
-/// The per-vault soft overrides for the two spelling rows.
+/// The per-vault soft overrides for the rows a profile only proposes a default for.
 ///
 /// `Option` because "the reader has not expressed an opinion" and "the reader chose `false`" are
 /// different states: the first lets the profile's default apply, the second overrides it. Shared by
-/// `Code` and `Notes` rather than keyed per profile — one user-level decision is easier to explain
-/// than two that can disagree, and switching profile keeps the reader's explicit choice.
+/// every profile rather than keyed per profile — one user-level decision is easier to explain than
+/// two that can disagree, and switching profile keeps the reader's explicit choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellSoftOverrides {
     pub spellcheck: Option<bool>,
     pub correction_popup: Option<bool>,
+    /// The hover card over a file row (iteration 79, item 10).
+    pub file_tooltips: Option<bool>,
 }
 
 impl ShellSoftOverrides {
-    /// The override for one of the two soft rows, if this key has one.
+    /// The override for one soft row, if this key is one and has a value.
     #[must_use]
     pub fn get(&self, key: ShellKey) -> Option<bool> {
         match key {
             ShellKey::Spellcheck => self.spellcheck,
             ShellKey::CorrectionPopup => self.correction_popup,
+            ShellKey::FileTooltips => self.file_tooltips,
             _ => None,
         }
     }
 
-    /// Store an override for one of the two soft rows. Returns whether the value changed.
+    /// Store an override for one soft row. Returns whether the value changed.
     pub fn set(&mut self, key: ShellKey, value: bool) -> bool {
         let slot = match key {
             ShellKey::Spellcheck => &mut self.spellcheck,
             ShellKey::CorrectionPopup => &mut self.correction_popup,
+            ShellKey::FileTooltips => &mut self.file_tooltips,
             _ => return false,
         };
         if *slot == Some(value) {
@@ -369,7 +381,30 @@ pub fn key_policy(profile: ShellProfile, key: ShellKey) -> KeyPolicy {
     use KeyPolicy::{Free, Locked, Soft};
     use ShellKey as K;
     match profile {
-        ShellProfile::Standard => Free,
+        // Standard is the ordinary shell: every row is the reader's. The hover card is the one
+        // exception, and only because it is *soft* — the profile supplies "on" and an explicit
+        // per-vault choice still wins, so the reader can turn it off without leaving the profile.
+        // Locking it here would be a different statement: that Standard has no opinion to change.
+        ShellProfile::Standard => match key {
+            K::FileTooltips => Soft,
+            K::VaultSelector
+            | K::AppMenu
+            | K::DocumentControls
+            | K::Tabs
+            | K::SidebarVisible
+            | K::FileSurface
+            | K::SidebarFilter
+            | K::SidebarActions
+            | K::StatusBar
+            | K::StatusReadouts
+            | K::RightPane
+            | K::Minimap
+            | K::LineNumbers
+            | K::FlatTwoLine
+            | K::FollowActiveFile
+            | K::Spellcheck
+            | K::CorrectionPopup => Free,
+        },
         ShellProfile::Code => match key {
             K::VaultSelector
             | K::AppMenu
@@ -381,7 +416,7 @@ pub fn key_policy(profile: ShellProfile, key: ShellKey) -> KeyPolicy {
             | K::RightPane
             | K::Minimap
             | K::LineNumbers => Locked,
-            K::Spellcheck | K::CorrectionPopup => Soft,
+            K::Spellcheck | K::CorrectionPopup | K::FileTooltips => Soft,
             K::Tabs | K::StatusBar | K::StatusReadouts | K::FlatTwoLine | K::FollowActiveFile => {
                 Free
             }
@@ -400,7 +435,7 @@ pub fn key_policy(profile: ShellProfile, key: ShellKey) -> KeyPolicy {
             | K::Minimap
             | K::LineNumbers
             | K::FlatTwoLine => Locked,
-            K::Spellcheck | K::CorrectionPopup => Soft,
+            K::Spellcheck | K::CorrectionPopup | K::FileTooltips => Soft,
             K::SidebarFilter | K::FollowActiveFile => Free,
         },
     }

@@ -1,5 +1,75 @@
 # Changelog
 
+## Iteration 79 — fourteen reports: one newline is a new sentence, the flat list gets its scrollbar, and four new palettes — 2026-10-17
+
+- Fixed **autocorrect capitalization after a single newline and after a list marker**. The boundary
+  rule and the underline pass had disagreed since iteration 73: the pass accepted one `\n`, the
+  boundary required a blank line, so the underline and the correction disagreed about the same word
+  in the same frame. `spelling::case::line_prefix_opens_block` is now the one answer — empty prefix,
+  a bullet (`*`, `-`, `+`, `•`) or `N.` / `N)` — and both callers ask it. `2. пункт` capitalizes
+  because the decimal veto moved into the marker test, where `2.5` still fails it. ADR-0099
+  supersedes the one sentence of ADR-0091 that said otherwise.
+- Fixed the **flat file list having no scrollbar**. `ScrollbarKind::Flat` joins the tree's, with its
+  own metrics (two-line rows are taller), drag arm/progress/end and thumb/track ids; the exhaustive
+  `match` is what made forgetting a branch a compile error rather than a dead control.
+- Fixed the **unpleasant gap under the topbar** in both lists. `py_2` was read as the filter field's
+  margin while the field was there and as an accident when it was not; the two ends now answer
+  different questions (`SIDEBAR_LIST_TOP_INSET` 4 px, `SIDEBAR_LIST_BOTTOM_INSET` 8 px).
+- Fixed the **Git sidebar jumping to the top every few seconds** and the **font list jumping after
+  the catalog landed**. The Git list re-derived its follow-reveal on every render — a 2 s status
+  refresh repaints — and reset the list on any count change; it now keeps the logical top across a
+  count change and reveals the active file once per path. The font list now anchors on the *name* at
+  the viewport top instead of resetting to row 0.
+- Fixed **renaming a file briefly showing the previous name**. The pending preview was armed at the
+  end of the transaction, so the frames between `rename_edit.take()` and the dispatch painted the old
+  label. It is armed as soon as the new name validates, and cleared on every refusal path.
+- Fixed **cyclic Settings toggles lagging or reading as inverted**. Rows painted the cached
+  `target_shell`, which is refreshed asynchronously, so they always showed the previous click. Free
+  rows now paint the preference the window writes, soft rows write their value into both copies
+  before spawning, and the minimap row goes through the workspace's own setter (which refuses a
+  locked row and re-arms the snapshot pump on `Off → Auto`).
+- Added a **font filter above the font picker** in Settings: folds case, matches substrings, marks
+  the match, `Enter` applies the first hit, `Escape` clears then closes.
+- Reworked the **theme section**: one decision block at the top with the day/night/system chips, the
+  active theme, and `Apply`/`Cancel` on the left of `Reset defaults` in a single row. The block wears
+  the accent while a preview is pending, and the sentence above the chips says "Previewing … — not
+  applied yet" instead of "Active now".
+- Fixed **paste over-cleaning JSON and other strictly-formatted text**. VS Code publishes
+  `<div style="…; white-space: pre;">` with one inner `<div>` per line, not `<pre>`, so the reader
+  collapsed the indentation and opened a paragraph break between every pair of lines. Any element
+  that asks for preserved whitespace now keeps its bytes and closes on a line break; `pre-line` is
+  deliberately excluded because it collapses spaces, and a preserved block is pasted without
+  backslash-doubling.
+- Added a **Settings row that turns the file hover popup off** (tree, flat list, Git list, note header
+  and tab strip at once). It is the eighteenth shell row and the third *soft* one: on by default in
+  Standard, off in Code and Notes, and an explicit per-vault choice always wins. `begin_file_tooltip`
+  is the single gate, and turning the row off takes a card already on screen with it.
+- Added **four colour-scheme families**: `Horizon Dark` (the palette in `horizon.md`),
+  `Simplenote Light` / `Simplenote Dark` (monochrome — one grey family, status tones distinguished by
+  weight rather than hue), `Catppuccin Mocha` / `Catppuccin Latte`, and `Rosé Pine Moon` /
+  `Rosé Pine Dawn`. Every variant keeps `text`, `text.muted` and `editor.foreground` at ≥ 4.5:1
+  against its own background, and a new test states that per variant rather than only in aggregate.
+- The **flat list's name filter now matches the preview line** too, with the same mark on the second
+  line as the name gets on the first. It is behind `FLAT_FILTER_MATCHES_PREVIEW`; the preview half is
+  answered from what the app has read, and one query reads at most `FLAT_FILTER_PREVIEW_SWEEP_MAX`
+  bodies (512) in the reader's own order, off the UI thread.
+- **Shift+Up / Shift+Down in a rename** now select from the caret to the start / to the end of the
+  name, on every surface that renames, through one helper.
+- **Not done:** correcting a letter that stuck to the wrong word («таког овизуального»). The
+  correction spans two tokens and the space between them; the engine's unit is one token, its
+  confidence formula is calibrated per token and the eval gate measures it. A cross-token rule is a
+  new engine path rather than a local fix, and it would need its own gate — the reasoning is in the
+  iteration report rather than a half-measure in the code.
+- **Twelve new audit guards, three re-pinned**, all fifteen proven non-vacuous by mutation
+  (`guard_probe.py`, `non-vacuous 15/15`). The three re-pins are guards that pinned text this
+  iteration changed on purpose: one of them used a fixed `gq -A60` window after a function name and
+  stopped reaching its subject once the flat list's metrics arm was inserted above the call, which is
+  a character count measuring a file layout rather than an invariant. The audit's fourteen remaining
+  failures are the same fourteen that fail on a clean `HEAD` (`PASS=854 FAIL=14` there, `866/14`
+  here, and the `diff` of the two failure lists is empty); they are recorded as debt in the report
+  instead of being silently re-pinned.
+- Added ADR-0099.
+
 ## Iteration 78 — Cmd+V replaces the selection instead of being refused — 2026-10-17
 
 - Fixed **paste over a selected region doing nothing**. A selection is an anchor and a head, and the

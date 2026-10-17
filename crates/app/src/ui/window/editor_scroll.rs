@@ -262,6 +262,36 @@ pub(super) fn center_fixed_row_list_item(list: &ListState, index: usize, row_hei
     });
 }
 
+/// Give a name list a new length while keeping the reader where they were (iteration 79, item 4).
+///
+/// A `ListState` can only learn a new count through `reset`, and `reset` returns it to the top. That
+/// is invisible when the list is rebuilt by a keystroke and wrong when it is rebuilt by an
+/// asynchronous catalog: the Settings font picker starts with a handful of names, the installed-font
+/// read lands 10–30 s later, and the reader who was scrolling through the catalog was thrown back to
+/// the first entry. The anchor is the **name** at the top of the viewport, not its index — the new
+/// catalog is a different list, so an index would point at a different font.
+pub(super) fn reset_named_list_keeping_top(
+    list: &ListState,
+    previous_top: Option<&str>,
+    names: &[String],
+) {
+    list.reset(names.len());
+    let Some(name) = previous_top else {
+        return;
+    };
+    if let Some(index) = names.iter().position(|candidate| candidate == name) {
+        list.scroll_to(ListOffset {
+            item_ix: index,
+            offset_in_item: px(0.0),
+        });
+    }
+}
+
+/// The name at the top of a name list's viewport, for [`reset_named_list_keeping_top`].
+pub(super) fn list_top_name(list: &ListState, names: &[String]) -> Option<String> {
+    names.get(list.logical_scroll_top().item_ix).cloned()
+}
+
 pub(super) fn vertical_scrollbar_geometry(
     viewport_height: f32,
     visible_fraction: f32,

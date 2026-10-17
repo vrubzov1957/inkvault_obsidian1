@@ -83,6 +83,37 @@ fn load_builtin_registry() -> ThemeLoadBundle {
         &mut registry,
         &mut diagnostics,
     );
+    // Iteration 79, item 11. Each family is one file so a reader who dislikes a palette can delete
+    // nothing and ignore it, and so the next palette is one `include_bytes!` rather than an edit to
+    // a growing table. The order here is the order the Settings list shows them in.
+    load_family_bytes(
+        include_bytes!("../../assets/themes/inkvault-horizon.json"),
+        ThemeSource::BuiltIn,
+        "built-in:inkvault-horizon.json",
+        &mut registry,
+        &mut diagnostics,
+    );
+    load_family_bytes(
+        include_bytes!("../../assets/themes/inkvault-simplenote.json"),
+        ThemeSource::BuiltIn,
+        "built-in:inkvault-simplenote.json",
+        &mut registry,
+        &mut diagnostics,
+    );
+    load_family_bytes(
+        include_bytes!("../../assets/themes/inkvault-catppuccin.json"),
+        ThemeSource::BuiltIn,
+        "built-in:inkvault-catppuccin.json",
+        &mut registry,
+        &mut diagnostics,
+    );
+    load_family_bytes(
+        include_bytes!("../../assets/themes/inkvault-rose-pine.json"),
+        ThemeSource::BuiltIn,
+        "built-in:inkvault-rose-pine.json",
+        &mut registry,
+        &mut diagnostics,
+    );
     ThemeLoadBundle {
         registry,
         diagnostics,
@@ -259,6 +290,15 @@ mod tests {
             "InkVault Light",
             "Aurora Night",
             "Aurora Day",
+            // Iteration 79, item 11: the reference palette the request named, a monochrome family,
+            // and two modern palettes that are commonly asked for.
+            "Horizon Dark",
+            "Simplenote Light",
+            "Simplenote Dark",
+            "Catppuccin Mocha",
+            "Catppuccin Latte",
+            "Rosé Pine Moon",
+            "Rosé Pine Dawn",
         ] {
             assert!(bundle.registry.get(name).is_some(), "missing {name}");
         }
@@ -267,6 +307,23 @@ mod tests {
             "built-in theme diagnostics: {:?}",
             bundle.diagnostics
         );
+    }
+
+    /// Every built-in variant has to be *usable*, not merely present: the three pairs
+    /// `contrast_warnings` measures are the ones a reader would otherwise fail to read. This is the
+    /// same check the loader already runs into `diagnostics`; stating it per variant means a palette
+    /// that fails names itself instead of only appearing in the aggregate.
+    #[test]
+    fn every_built_in_variant_meets_the_contrast_floor() {
+        let bundle = load_builtin_registry();
+        for meta in bundle.registry.list() {
+            let theme = bundle
+                .registry
+                .get(&meta.name)
+                .expect("listed theme resolves");
+            let warnings = theme.colors.contrast_warnings(&meta.name);
+            assert!(warnings.is_empty(), "{}: {warnings:?}", meta.name);
+        }
     }
 
     #[test]

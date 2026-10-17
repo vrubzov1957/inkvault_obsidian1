@@ -280,6 +280,17 @@ struct HtmlMarkdown {
     pending_space: bool,
     quote_depth: usize,
     pre_depth: usize,
+    /// How many open elements carry `white-space: pre` (or `pre-wrap`) in their own CSS.
+    ///
+    /// Every code-ish clipboard payload that does not use `<pre>` marks its block this way — VS Code
+    /// publishes `<div style="…;white-space: pre;">` with one inner `<div>` per line — so a reader
+    /// that only recognises the `<pre>` tag collapses the indentation it was meant to keep and opens
+    /// a paragraph break between lines that are one line apart (iteration 79, item 9).
+    pre_style_depth: usize,
+    /// One entry per element the parser opened, in order, saying whether that element asked for
+    /// preserved whitespace. A stack rather than a bare counter because `close` has no attributes:
+    /// without it, the first closing `</div>` would decrement a depth some *other* element raised.
+    pre_style_stack: Vec<bool>,
     code_depth: usize,
     suppressed_depth: usize,
     table_row: Option<Vec<String>>,
@@ -395,6 +406,24 @@ impl HtmlMarkdown {
         }
     }
 
+    /// Whether the text being read belongs to a block that asked for its whitespace to survive.
+    fn preserves_whitespace(&self) -> bool {
+        self.pre_depth > 0 || self.pre_style_depth > 0
+    }
+
+    /// The separator one block element contributes where the cursor stands.
+    ///
+    /// Inside preserved whitespace a block boundary is a *line* boundary, because that is what the
+    /// payload meant: a `<div>` per line is how a `white-space: pre` source writes a code block.
+    /// Treating it as a paragraph break is what put a blank line between every pair of JSON lines.
+    fn block_boundary(&mut self) {
+        if self.preserves_whitespace() {
+            self.newline();
+        } else {
+            self.paragraph_break();
+        }
+    }
+
     fn paragraph_break(&mut self) {
         self.pending_space = false;
         let sink = self.sink();
@@ -455,7 +484,9 @@ impl HtmlMarkdown {
             return;
         }
         let decoded = decode_entities(text);
-        if self.pre_depth > 0 {
+        if self.preserves_whitespace() {
+            // A code-ish block is pasted as itself. Escaping would double every backslash, and a
+            // JSON or YAML payload is exactly the case where that is not a cosmetic difference.
             self.push_raw(&decoded);
             return;
         }
@@ -508,14 +539,25 @@ impl HtmlMarkdown {
         if self.suppressed_depth > 0 {
             return;
         }
+        // The style is read before the tag is interpreted: an element that asks for preserved
+        // whitespace also changes how its *own* block boundary is written.
+        let preserves = style_preserves_whitespace(attrs);
+        if preserves {
+            self.pre_style_depth += 1;
+        }
+        self.pre_style_stack.push(preserves);
         match name {
             "p" | "div" | "section" | "article" | "header" | "footer" => {
                 if !self.list_item_content.is_empty() {
                     if self.current_list_item_has_content() {
-                        self.list_paragraph_break();
+                        if self.preserves_whitespace() {
+                            self.newline();
+                        } else {
+                            self.list_paragraph_break();
+                        }
                     }
                 } else if !self.sink().trim().is_empty() {
-                    self.paragraph_break();
+                    self.block_boundary();
                 }
             }
             "span" => {
@@ -635,7 +677,10 @@ impl HtmlMarkdown {
         match name {
             "p" | "div" | "section" | "article" | "header" | "footer" => {
                 if self.list_item_content.is_empty() {
-                    self.paragraph_break();
+                    // The element's own boundary is read *before* its whitespace request is
+                    // withdrawn: `<div style="white-space: pre">line</div>` closes on a line break,
+                    // not on a paragraph break, and so does a plain `<div>` inside such a parent.
+                    self.block_boundary();
                 }
             }
             "span" => {
@@ -711,6 +756,11 @@ impl HtmlMarkdown {
             }
             "table" => self.paragraph_break(),
             _ => {}
+        }
+        // Withdrawn only after this element's own boundary was written, so the block that asked for
+        // preserved whitespace also ends on a line break rather than on a paragraph break.
+        if self.pre_style_stack.pop().unwrap_or(false) {
+            self.pre_style_depth = self.pre_style_depth.saturating_sub(1);
         }
     }
 
@@ -849,6 +899,29 @@ fn attr_value(attrs: &str, name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether this element's own CSS asks the browser to preserve whitespace.
+///
+/// This is how every code-ish clipboard payload marks a block when it does not use `<pre>`: VS Code
+/// publishes `<div style="…; white-space: pre;">` with one inner `<div>` per line, and the inner
+/// divs carry no style of their own. Only the three values that actually keep spaces are recognised;
+/// `pre-line` collapses runs of spaces and so is deliberately *not* one of them, and `normal` /
+/// `nowrap` are the browser default this module already implements.
+fn style_preserves_whitespace(attrs: &str) -> bool {
+    let Some(style) = attr_value(attrs, "style") else {
+        return false;
+    };
+    style.split(';').any(|declaration| {
+        let Some((property, value)) = declaration.split_once(':') else {
+            return false;
+        };
+        property.trim().eq_ignore_ascii_case("white-space")
+            && matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "pre" | "pre-wrap" | "break-spaces"
+            )
+    })
 }
 
 fn inline_style_from_attrs(attrs: &str) -> InlineStyle {
@@ -1098,5 +1171,93 @@ mod emphasis_whitespace_tests {
     #[test]
     fn emphasis_that_never_receives_content_leaves_no_stray_delimiters() {
         assert_eq!(html_to_markdown("<p>a<b></b>b</p>"), "ab");
+    }
+}
+
+/// A code-ish payload does not use `<pre>`: it uses `white-space: pre` on a plain block and one
+/// `<div>` per line. Reading only the `<pre>` tag collapsed the indentation and put a blank line
+/// between every pair of lines, which is the reported paste bug of iteration 79 (item 9).
+#[cfg(test)]
+mod preserved_whitespace_tests {
+    use super::{html_to_markdown, markdown_replacement};
+
+    /// The exact shape VS Code puts on the clipboard, minus the colours.
+    const VSCODE_JSON: &str = concat!(
+        r#"<meta charset='utf-8'><div style="color: #d4d4d4; background-color: #1e1e1e; "#,
+        r#"font-family: Menlo, Monaco, 'Courier New', monospace; white-space: pre;">"#,
+        r#"<div>{</div><div>    <span style="color: #9cdcfe;">"name"</span>: "vault",</div>"#,
+        r#"<div>    <span style="color: #9cdcfe;">"items"</span>: [</div>"#,
+        r#"<div>        1,</div><div>        2</div><div>    ]</div><div>}</div></div>"#,
+    );
+
+    #[test]
+    fn a_white_space_pre_block_keeps_its_indentation_and_its_line_count() {
+        assert_eq!(
+            html_to_markdown(VSCODE_JSON),
+            "{\n    \"name\": \"vault\",\n    \"items\": [\n        1,\n        2\n    ]\n}"
+        );
+    }
+
+    #[test]
+    fn the_paste_path_offers_the_preserved_block_instead_of_the_collapsed_plain_text() {
+        // What the clipboard's plain-text flavour says: the same lines, no indentation.
+        let plain = "{\n\"name\": \"vault\",\n\"items\": [\n1,\n2\n]\n}";
+        let converted = markdown_replacement(VSCODE_JSON, plain)
+            .expect("a block with indentation must differ from the collapsed plain text");
+        assert!(converted.contains("\n    \"name\""), "{converted}");
+        assert!(!converted.contains("\n\n"), "{converted}");
+    }
+
+    #[test]
+    fn the_inner_divs_may_carry_the_style_instead_of_the_outer_one() {
+        // Every line carries the style itself, which is the shape a per-line publisher produces.
+        // The depth is therefore raised and withdrawn once per line, and the boundary between two
+        // of them has to stay a single newline: a plain `<div>` before a preserved one is still a
+        // paragraph break, because two plain divs really are two paragraphs.
+        let html = concat!(
+            r#"<div><div style="white-space: pre">head</div>"#,
+            r#"<div style="white-space: pre">  one</div>"#,
+            r#"<div style="white-space: pre">    two</div></div>"#,
+        );
+        assert_eq!(html_to_markdown(html), "head\n  one\n    two");
+    }
+
+    #[test]
+    fn a_pre_wrapped_block_is_treated_the_same_way() {
+        let html = r#"<div style="white-space: pre-wrap"><div>a  b</div><div>c</div></div>"#;
+        assert_eq!(html_to_markdown(html), "a  b\nc");
+    }
+
+    #[test]
+    fn pre_line_is_not_preserved_because_it_collapses_spaces() {
+        // `pre-line` keeps newlines but collapses runs of spaces, so the browser's own rendering of
+        // this block is "a b" -- preserving it would invent indentation the reader never copied.
+        let html = r#"<div style="white-space: pre-line">a     b</div>"#;
+        assert_eq!(html_to_markdown(html), "a b");
+    }
+
+    #[test]
+    fn a_plain_block_after_a_preserved_one_is_still_a_paragraph() {
+        let html = concat!(
+            r#"<div style="white-space: pre"><div>one</div><div>two</div></div>"#,
+            "<p>After</p>",
+        );
+        assert_eq!(html_to_markdown(html), "one\ntwo\n\nAfter");
+    }
+
+    #[test]
+    fn a_backslash_survives_inside_a_preserved_block() {
+        // Doubling the backslash would corrupt the payload; a preserved block is pasted as itself.
+        let html = r#"<div style="white-space: pre"><div>{"re": "\d+"}</div></div>"#;
+        assert_eq!(html_to_markdown(html), "{\"re\": \"\\d+\"}");
+    }
+
+    #[test]
+    fn a_preserved_block_still_honours_quotes_and_suppression() {
+        let html = concat!(
+            "<blockquote><div style=\"white-space: pre\">",
+            "<div>quoted</div><script>alert(1)</script></div></blockquote>",
+        );
+        assert_eq!(html_to_markdown(html), "> quoted");
     }
 }

@@ -17,6 +17,12 @@ pub struct SettingsWindow {
     available_fonts: Vec<String>,
     font_picker: Option<FontSettingTarget>,
     font_picker_list: ListState,
+    /// The picker's filter query (iteration 79, item 5). Typed into a field above the list, so a
+    /// catalog of a few hundred installed faces can be narrowed to the one the reader wants.
+    font_filter: String,
+    /// The query the list was last built for. A repaint must not reset the list; a query change must.
+    font_filter_list_query: String,
+    font_filter_focus: gpui::FocusHandle,
     font_catalog_loading: bool,
     target_workspace: AnyWindowHandle,
     plugin_store: PluginStore,
@@ -58,6 +64,32 @@ impl SettingsWindow {
         }
     }
 
+    /// The value a shell row paints: the profile's answer when it owns the row, and the preference
+    /// this window is about to apply otherwise (iteration 79, item 7).
+    ///
+    /// `target_shell` is refreshed **asynchronously** — `apply_to_workspace` spawns the write and only
+    /// then re-reads the composed shell — so a row painted from it always shows the *previous* click.
+    /// With a cyclic control that is indistinguishable from an inverted one: the reader clicks, the
+    /// workspace changes, the label does not, and the next click advances from a value the label never
+    /// showed. A free row therefore paints the same field its handler writes; a locked row still
+    /// paints the profile's value, because that is the value the reader cannot change from here.
+    fn shell_row_bool(&self, key: ShellKey, effective: bool, preference: bool) -> bool {
+        if self.target_shell.is_locked(key) {
+            effective
+        } else {
+            preference
+        }
+    }
+
+    /// A shell row whose value is an enum: the profile's when it is locked, the preference otherwise.
+    fn shell_row_minimap(&self, effective: MinimapMode, preference: MinimapMode) -> MinimapMode {
+        if self.target_shell.is_locked(ShellKey::Minimap) {
+            effective
+        } else {
+            preference
+        }
+    }
+
     /// Select a profile on the target workspace.
     ///
     /// Routed through the target's own `select_profile` rather than applied here: the profile is
@@ -79,19 +111,53 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// Toggle one of the two *soft* spelling rows on the target workspace.
+    /// Toggle one of the *soft* rows on the target workspace.
     ///
     /// A soft row is not a snapshot field: the profile proposes a default and the reader's explicit
     /// choice is stored as a per-vault override, so the write has to go through the workspace's own
     /// setter rather than through `apply_to_workspace`. Going through the setter is also what makes
     /// the row honest when the profile owns it — the setter is the one place that refuses.
     fn set_target_shell_soft(&mut self, key: ShellKey, value: bool, cx: &mut Context<Self>) {
+        self.set_target_shell_row(key, PrefValue::Bool(value), cx);
+    }
+
+    /// Write one shell row on the target workspace and paint the answer immediately.
+    ///
+    /// Two things happen before the write is dispatched, and both exist because the row is read
+    /// before the spawned write lands (iteration 79, item 7):
+    ///
+    /// * the cached `target_shell` is updated, so a row painted from the composed shell shows the
+    ///   value the reader just asked for;
+    /// * the ordinary preference this window owns is updated as well, so the next
+    ///   `apply_to_workspace` — which pushes the *whole* settings struct — cannot push the old value
+    ///   back over the one the workspace just wrote.
+    ///
+    /// The write goes through the workspace's own setter rather than through `apply_to_workspace`
+    /// because that is the one place that refuses a locked row and says why. A refusal leaves both
+    /// copies untouched, which is the whole point of routing it there.
+    fn set_target_shell_row(&mut self, key: ShellKey, value: PrefValue, cx: &mut Context<Self>) {
+        if !self.target_shell.is_locked(key) {
+            match (key, value) {
+                (ShellKey::Spellcheck, PrefValue::Bool(on)) => self.target_shell.spellcheck = on,
+                (ShellKey::CorrectionPopup, PrefValue::Bool(on)) => {
+                    self.target_shell.correction_popup = on;
+                }
+                (ShellKey::FileTooltips, PrefValue::Bool(on)) => {
+                    self.target_shell.file_tooltips = on;
+                }
+                (ShellKey::Minimap, PrefValue::Minimap(mode)) => {
+                    self.target_shell.minimap_mode = mode;
+                    self.settings.minimap_mode = mode;
+                }
+                _ => {}
+            }
+        }
         let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
             return;
         };
         cx.spawn(async move |this, cx| {
             let _ = target.update(cx, move |workspace, _, cx| {
-                let _ = workspace.set_shell_pref(key, PrefValue::Bool(value), cx);
+                let _ = workspace.set_shell_pref(key, value, cx);
             });
             let _ = this.update(cx, |settings, cx| {
                 settings.refresh_target_shell(cx);
@@ -343,10 +409,17 @@ impl SettingsWindow {
                 settings.font_catalog_loading = false;
                 match result {
                     Ok(fonts) => {
+                        // The read can land long after the picker was opened; keep the reader where
+                        // they were instead of throwing the list back to the first entry (iteration
+                        // 79, item 4).
+                        let top =
+                            list_top_name(&settings.font_picker_list, &settings.available_fonts);
                         settings.available_fonts = with_recommended_fonts(fonts);
-                        settings
-                            .font_picker_list
-                            .reset(settings.available_fonts.len());
+                        reset_named_list_keeping_top(
+                            &settings.font_picker_list,
+                            top.as_deref(),
+                            &settings.available_fonts,
+                        );
                     }
                     Err(message) => {
                         tracing::warn!(%message, "installed font catalog failed in Settings");
@@ -384,6 +457,9 @@ impl SettingsWindow {
             font_picker_list: ListState::new(available_fonts.len(), ListAlignment::Top, px(48.0)),
             available_fonts,
             font_picker: None,
+            font_filter: String::new(),
+            font_filter_list_query: String::new(),
+            font_filter_focus: cx.focus_handle(),
             font_catalog_loading: true,
             target_workspace,
             plugin_store,
@@ -1091,18 +1167,139 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// The picker's filter field (iteration 79, item 5).
+    ///
+    /// A real field rather than a label: the picker is opened from a click on the font name, so the
+    /// field takes focus on opening and the reader can start typing immediately. It is painted by
+    /// hand for the same reason every other input in this application is — the caret, the selection
+    /// and the IME path are the app's own, and GPUI 0.2 has no text element to borrow.
+    fn render_font_filter_field(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let focused = self.font_filter_focus.is_focused(window);
+        let has_query = !self.font_filter.is_empty();
+        let label = if has_query {
+            self.font_filter.clone()
+        } else {
+            "Filter fonts…".to_owned()
+        };
+        div()
+            .id("settings-window-font-filter")
+            .h(rems(30.0 / 16.0))
+            .mx_3()
+            .mb_2()
+            .px_2()
+            .rounded_sm()
+            .bg(BG_SIDEBAR)
+            .border_1()
+            .border_color(if focused { ACCENT } else { BORDER })
+            .flex()
+            .items_center()
+            .gap_1()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .cursor(CursorStyle::IBeam)
+            .text_size(ui_text_px(&self.settings, 11.5))
+            .track_focus(&self.font_filter_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.font_filter_focus);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(Self::handle_font_filter_key))
+            .child(
+                div()
+                    .text_color(if has_query { TEXT } else { TEXT_MUTED })
+                    .child(label),
+            )
+            .child(div().text_color(TEXT).child(if focused { "▏" } else { "" }))
+    }
+
+    /// Typing into the picker's filter: Backspace edits, Escape clears (then closes), Enter takes the
+    /// first match, and everything else that produces a character appends it.
+    fn handle_font_filter_key(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                if self.font_filter.is_empty() {
+                    self.font_picker = None;
+                } else {
+                    self.font_filter.clear();
+                }
+                cx.notify();
+                return;
+            }
+            "backspace" => {
+                if self.font_filter.pop().is_some() {
+                    cx.notify();
+                }
+                return;
+            }
+            "enter" => {
+                let query = self.font_filter.trim().to_lowercase();
+                if !query.is_empty()
+                    && let Some(target) = self.font_picker
+                    && let Some(family) = self
+                        .available_fonts
+                        .iter()
+                        .find(|family| family.to_lowercase().contains(&query))
+                        .cloned()
+                {
+                    self.set_font_family(target, family, cx);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+        {
+            return;
+        }
+        if let Some(text) = event.keystroke.key_char.as_deref()
+            && !text.is_empty()
+            && !text.chars().any(char::is_control)
+        {
+            self.font_filter.push_str(text);
+            cx.notify();
+        }
+    }
+
     fn render_standalone_font_picker(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let Some(target) = self.font_picker else {
             return div().id("settings-window-font-picker-empty");
         };
         let selected = self.font_family_for_target(target).to_owned();
-        if self.font_picker_list.item_count() != self.available_fonts.len() {
-            self.font_picker_list.reset(self.available_fonts.len());
+        // The filter narrows the catalog by substring, folded, exactly as the sidebar's name filter
+        // does. The list is reset when the *query* changes (a new result set has a new first row) and
+        // whenever its count disagrees — which is also what keeps a catalog that lands mid-typing from
+        // leaving the list longer than the rows the closure can index.
+        let query = self.font_filter.trim().to_lowercase();
+        let visible: Vec<String> = self
+            .available_fonts
+            .iter()
+            .filter(|family| query.is_empty() || family.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        let query_changed = self.font_filter_list_query != query;
+        self.font_filter_list_query = query.clone();
+        if query_changed || self.font_picker_list.item_count() != visible.len() {
+            self.font_picker_list.reset(visible.len());
         }
-        let fonts = Arc::new(self.available_fonts.clone());
+        let fonts = Arc::new(visible);
         let weak = cx.weak_entity();
         let row_text_size = ui_text_px(&self.settings, 12.0);
         let rows = list(
@@ -1112,6 +1309,7 @@ impl SettingsWindow {
                 let active = family == selected;
                 let choice = family.clone();
                 let row_weak = weak.clone();
+                let highlights = font_filter_highlights(&query, &family);
                 let mut row = div()
                     .id(SharedString::from(format!(
                         "settings-window-font-choice-{index}"
@@ -1148,7 +1346,7 @@ impl SettingsWindow {
                             // Only the selected setting control previews the candidate font.
                             .text_size(row_text_size)
                             .text_color(TEXT_CHROME)
-                            .child(family),
+                            .child(StyledText::new(family).with_highlights(highlights)),
                     );
                 if active {
                     row = row.bg(BG_SELECTED);
@@ -1217,6 +1415,7 @@ impl SettingsWindow {
                                     .child(icons::icon(icons::CLOSE, 14.0, ICON_MUTED)),
                             ),
                     )
+                    .child(self.render_font_filter_field(window, cx))
                     .child(rows)
                     .when(self.font_catalog_loading, |panel| {
                         panel.child(
@@ -1360,8 +1559,12 @@ impl SettingsWindow {
                     .font_family(family.clone())
                     .text_size(ui_text_px(&self.settings, 11.0))
                     .text_color(TEXT_CHROME)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.font_picker = Some(target);
+                        // Every opening starts from the whole catalog with the field ready to type.
+                        this.font_filter.clear();
+                        this.font_filter_list_query.clear();
+                        window.focus(&this.font_filter_focus);
                         cx.notify();
                     }))
                     .child(family),
@@ -1555,11 +1758,31 @@ impl SettingsWindow {
             }
         }
 
-        let mut actions = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_2()
+        // Iteration 79, item 8: the decision controls live in one block at the top, not at the
+        // bottom of a long list. A reader who scrolls past twenty theme cards to find "Apply" has
+        // already been told that the choice applied itself, and a preview with no visible way to
+        // accept it reads as a bug. Apply and Cancel come first, on the left, because they are the
+        // only two controls that answer "what happens to what I just picked"; Reset defaults stays
+        // in the same row, on the right, with the two maintenance buttons it belongs with.
+        let pending = self.theme_preview_original.is_some();
+        let mut decision_row = div().w_full().flex().items_center().gap_2();
+        if pending {
+            decision_row = decision_row
+                .child(Self::control_button(
+                    &self.settings,
+                    "settings-theme-apply",
+                    "Apply",
+                    cx.listener(|this, _, _, cx| this.commit_theme_preview(cx)),
+                ))
+                .child(Self::control_button(
+                    &self.settings,
+                    "settings-theme-cancel",
+                    "Cancel",
+                    cx.listener(|this, _, _, cx| this.cancel_theme_preview(cx)),
+                ));
+        }
+        decision_row = decision_row
+            .child(div().flex_1())
             .child(Self::control_button(
                 &self.settings,
                 "settings-theme-install",
@@ -1582,28 +1805,19 @@ impl SettingsWindow {
                 "Reset defaults",
                 cx.listener(|this, _, _, cx| this.preview_default_theme(cx)),
             ));
-        if self.theme_preview_original.is_some() {
-            actions = actions
-                .child(Self::control_button(
-                    &self.settings,
-                    "settings-theme-apply",
-                    "Apply",
-                    cx.listener(|this, _, _, cx| this.commit_theme_preview(cx)),
-                ))
-                .child(Self::control_button(
-                    &self.settings,
-                    "settings-theme-cancel",
-                    "Cancel",
-                    cx.listener(|this, _, _, cx| this.cancel_theme_preview(cx)),
-                ));
-        }
 
-        let mut content = div()
+        let decision_block = div()
             .w_full()
-            .py_3()
+            .rounded_lg()
+            .border_1()
+            // The block wears the accent while a preview is pending, which is the one piece of state
+            // the reader has to be able to see without reading a sentence.
+            .border_color(if pending { ACCENT } else { BORDER })
+            .px_3()
+            .py_2()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(
                 div()
                     .flex()
@@ -1625,8 +1839,12 @@ impl SettingsWindow {
                             .child(
                                 div()
                                     .text_size(ui_text_px(&self.settings, 10.5))
-                                    .text_color(TEXT_MUTED)
-                                    .child(format!("Active now: {active_name}")),
+                                    .text_color(if pending { ACCENT } else { TEXT_MUTED })
+                                    .child(if pending {
+                                        format!("Previewing {active_name} — not applied yet")
+                                    } else {
+                                        format!("Active now: {active_name}")
+                                    }),
                             ),
                     )
                     .child(
@@ -1643,6 +1861,15 @@ impl SettingsWindow {
                             .child(self.theme_mode_button(ThemeModePreference::Dark, "Dark", cx)),
                     ),
             )
+            .child(decision_row);
+
+        let mut content = div()
+            .w_full()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(decision_block)
             .child(
                 div()
                     .text_size(ui_text_px(&self.settings, 10.0))
@@ -1658,7 +1885,6 @@ impl SettingsWindow {
                     .child("Dark theme"),
             )
             .child(dark_list)
-            .child(actions)
             .child(
                 div()
                     .text_size(ui_text_px(&self.settings, 9.5))
@@ -1703,7 +1929,14 @@ impl SettingsWindow {
             .px_5();
         match self.section {
             SettingsSection::General => {
-                let label = if self.target_shell.status_readouts_visible {
+                // Painted from the preference this window writes, not from `target_shell`: that
+                // cache is refreshed asynchronously, so a row painted from it always shows the
+                // previous click (iteration 79, item 7).
+                let label = if self.shell_row_bool(
+                    ShellKey::StatusReadouts,
+                    self.target_shell.status_readouts_visible,
+                    self.settings.show_status_bar,
+                ) {
                     "On"
                 } else {
                     "Off"
@@ -1799,18 +2032,37 @@ impl SettingsWindow {
             SettingsSection::Interface => {
                 let ui_size = format!("{:.0}", self.settings.ui_font_size);
                 let tree_size = format!("{:.0}", self.settings.tree_font_size);
-                let sidebar = if self.target_shell.sidebar_visible {
+                // Same rule as the General section: the free rows paint the preference this window
+                // is about to apply, the locked ones paint the profile's answer.
+                let sidebar = if self.shell_row_bool(
+                    ShellKey::SidebarVisible,
+                    self.target_shell.sidebar_visible,
+                    self.settings.sidebar_visible,
+                ) {
                     "Shown"
                 } else {
                     "Hidden"
                 };
                 let sidebar_width = format!("{:.0}px", self.settings.sidebar_width);
-                let tabs = if self.target_shell.tabs_visible {
+                let tabs = if self.shell_row_bool(
+                    ShellKey::Tabs,
+                    self.target_shell.tabs_visible,
+                    self.settings.show_tabs,
+                ) {
                     "Shown"
                 } else {
                     "Hidden"
                 };
-                let two_line = if self.target_shell.flat_two_line {
+                let two_line = if self.shell_row_bool(
+                    ShellKey::FlatTwoLine,
+                    self.target_shell.flat_two_line,
+                    self.settings.flat_list_two_line,
+                ) {
+                    "On"
+                } else {
+                    "Off"
+                };
+                let tooltips = if self.target_shell.file_tooltips {
                     "On"
                 } else {
                     "Off"
@@ -1908,6 +2160,25 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
+                        self.shell_setting_row(
+                            ShellKey::FileTooltips,
+                            "File hover tooltips",
+                            "Show the card that appears over a file row — in the tree, the flat list, \
+                             the Git changes list, the note header and the tab strip — after a short \
+                             hover. Turning it off removes the card everywhere at once; the right-click \
+                             menu still has everything it shows. The active profile supplies a default \
+                             (off in Code and Notes); this choice is stored in the vault and wins over \
+                             it.",
+                            tooltips,
+                            "settings-window-file-tooltips",
+                            cx.listener(|this, _, _, cx| {
+                                let next = !this.target_shell.file_tooltips;
+                                this.set_target_shell_soft(ShellKey::FileTooltips, next, cx);
+                            }),
+                        ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
                         Self::setting_row(
                             &self.settings,
                             "Sidebar width",
@@ -1979,8 +2250,14 @@ impl SettingsWindow {
                     Some(status) => status.clone().into(),
                     None => format!("{ignored_count} word(s) ignored").into(),
                 };
-                let minimap = self.target_shell.minimap_mode.label();
-                let line_numbers = if self.target_shell.line_numbers_visible {
+                let minimap = self
+                    .shell_row_minimap(self.target_shell.minimap_mode, self.settings.minimap_mode)
+                    .label();
+                let line_numbers = if self.shell_row_bool(
+                    ShellKey::LineNumbers,
+                    self.target_shell.line_numbers_visible,
+                    self.settings.show_line_numbers,
+                ) {
                     "On"
                 } else {
                     "Off"
@@ -2166,9 +2443,17 @@ impl SettingsWindow {
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         self.shell_setting_row(ShellKey::Minimap, "Minimap", "Cycle Off, Auto and Always modes for the asynchronous document overview.", minimap, "settings-window-minimap", cx.listener(|this, _, _, cx| {
-                                this.settings.minimap_mode = this.settings.minimap_mode.next();
-                                this.apply_to_workspace(cx);
-                                cx.notify();
+                                // Through the workspace's setter, not through `apply_to_workspace`:
+                                // a cyclic row that advanced a preference the profile owns would
+                                // change the value the reader sees again the moment they exit the
+                                // profile, with nothing on screen to explain it (iteration 79,
+                                // items 7 and 10).
+                                let next = this.settings.minimap_mode.next();
+                                this.set_target_shell_row(
+                                    ShellKey::Minimap,
+                                    PrefValue::Minimap(next),
+                                    cx,
+                                );
                             })),
                         )
                     .child(div().h(px(1.0)).bg(BORDER))
@@ -2733,7 +3018,7 @@ impl Render for SettingsWindow {
             .child(self.nav_item(SettingsSection::CorePlugins, cx))
             .child(self.nav_item(SettingsSection::CommunityPlugins, cx));
         let content = self.section_content(cx);
-        let font_picker = self.render_standalone_font_picker(cx);
+        let font_picker = self.render_standalone_font_picker(window, cx);
         div()
             .relative()
             .size_full()
@@ -2778,4 +3063,39 @@ impl Render for SettingsWindow {
                 root.child(caption)
             })
     }
+}
+
+/// The match highlight for a font-catalog row, or nothing when the query does not occur.
+///
+/// The sidebar's [`filter_match_highlights`] is the same look, but it takes a `FilterField`; the
+/// picker's query is a plain string owned by the window, and building a `FilterField` per frame just
+/// to reuse the helper would be a second source of truth for a one-line match.
+///
+/// The byte range is computed on the folded copy and returned only when folding did not change the
+/// length: `to_lowercase` can expand a character (`İ`), and a range from the folded string would then
+/// point into the middle of a different character in the painted one.
+fn font_filter_highlights(
+    query: &str,
+    text: &str,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let folded = text.to_lowercase();
+    if folded.len() != text.len() {
+        return Vec::new();
+    }
+    folded
+        .find(query)
+        .map(|start| {
+            vec![(
+                start..start + query.len(),
+                HighlightStyle {
+                    color: Some(Hsla::from(TEXT)),
+                    background_color: Some(Hsla::from(SEARCH_MATCH_BG)),
+                    ..Default::default()
+                },
+            )]
+        })
+        .unwrap_or_default()
 }

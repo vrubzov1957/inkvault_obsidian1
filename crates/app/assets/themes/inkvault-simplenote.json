@@ -1,0 +1,144 @@
+{
+  "$schema": "inkvault://schemas/themes/v1",
+  "schema_version": 1,
+  "name": "Simplenote",
+  "author": "InkVault",
+  "themes": [
+    {
+      "name": "Simplenote Light",
+      "appearance": "light",
+      "style": {
+        "background": "#FFFFFFFF",
+        "surface.background": "#F7F7F7FF",
+        "sidebar.background": "#F2F2F2FF",
+        "tab_bar.background": "#F2F2F2FF",
+        "tab.active_background": "#FFFFFFFF",
+        "tab.inactive_background": "#F2F2F2FF",
+        "element.hover": "#ECECECFF",
+        "element.selected": "#E3E3E3FF",
+        "border": "#DCDCDCFF",
+        "text": "#333333FF",
+        "text.chrome": "#4A4A4AFF",
+        "text.muted": "#6B6B6BFF",
+        "icon": "#4A4A4AFF",
+        "icon.muted": "#6B6B6BFF",
+        "accent": "#3F3F3FFF",
+        "link": "#3F3F3FFF",
+        "editor.background": "#FFFFFFFF",
+        "editor.foreground": "#333333FF",
+        "editor.selection.background": "#E0E0E0FF",
+        "editor.code_block.background": "#F7F7F7FF",
+        "minimap.code_block.background": "#E8E8E8FF",
+        "scrollbar.thumb": "#00000026",
+        "search.match_background": "#D6D6D6FF",
+        "markdown.highlight_background": "#E4E4E4FF",
+        "read_aloud.line_background": "#EDEDEDFF",
+        "read_only.topbar_tint": "#0000000F",
+        "warning": "#5F5F5FFF",
+        "error": "#1F1F1FFF",
+        "success": "#4F4F4FFF",
+        "info": "#6B6B6BFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#1A1A1AFF"
+          },
+          "markdown.strong": {
+            "color": "#2E2E2EFF"
+          },
+          "markdown.emphasis": {
+            "color": "#4A4A4AFF"
+          },
+          "markdown.link": {
+            "color": "#3F3F3FFF"
+          },
+          "markdown.code": {
+            "color": "#3A3A3AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#6B6B6BFF"
+          },
+          "code.comment": {
+            "color": "#767676FF"
+          },
+          "code.keyword": {
+            "color": "#1F1F1FFF"
+          },
+          "code.string": {
+            "color": "#4F4F4FFF"
+          },
+          "code.number": {
+            "color": "#3A3A3AFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Simplenote Dark",
+      "appearance": "dark",
+      "style": {
+        "background": "#1E1E1EFF",
+        "surface.background": "#262626FF",
+        "sidebar.background": "#191919FF",
+        "tab_bar.background": "#262626FF",
+        "tab.active_background": "#1E1E1EFF",
+        "tab.inactive_background": "#262626FF",
+        "element.hover": "#2E2E2EFF",
+        "element.selected": "#333333FF",
+        "border": "#3A3A3AFF",
+        "text": "#E6E6E6FF",
+        "text.chrome": "#C4C4C4FF",
+        "text.muted": "#9A9A9AFF",
+        "icon": "#C4C4C4FF",
+        "icon.muted": "#9A9A9AFF",
+        "accent": "#D0D0D0FF",
+        "link": "#D0D0D0FF",
+        "editor.background": "#1E1E1EFF",
+        "editor.foreground": "#E6E6E6FF",
+        "editor.selection.background": "#3A3A3AFF",
+        "editor.code_block.background": "#262626FF",
+        "minimap.code_block.background": "#333333FF",
+        "scrollbar.thumb": "#FFFFFF33",
+        "search.match_background": "#4A4A4AFF",
+        "markdown.highlight_background": "#404040FF",
+        "read_aloud.line_background": "#2A2A2AFF",
+        "read_only.topbar_tint": "#FFFFFF14",
+        "warning": "#B0B0B0FF",
+        "error": "#F0F0F0FF",
+        "success": "#C4C4C4FF",
+        "info": "#B8B8B8FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#FFFFFFFF"
+          },
+          "markdown.strong": {
+            "color": "#F0F0F0FF"
+          },
+          "markdown.emphasis": {
+            "color": "#D0D0D0FF"
+          },
+          "markdown.link": {
+            "color": "#D0D0D0FF"
+          },
+          "markdown.code": {
+            "color": "#E0E0E0FF"
+          },
+          "markdown.blockquote": {
+            "color": "#9A9A9AFF"
+          },
+          "code.comment": {
+            "color": "#8A8A8AFF"
+          },
+          "code.keyword": {
+            "color": "#F0F0F0FF"
+          },
+          "code.string": {
+            "color": "#C8C8C8FF"
+          },
+          "code.number": {
+            "color": "#D8D8D8FF"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,144 @@
+{
+  "$schema": "inkvault://schemas/themes/v1",
+  "schema_version": 1,
+  "name": "Catppuccin",
+  "author": "Catppuccin (MIT)",
+  "themes": [
+    {
+      "name": "Catppuccin Mocha",
+      "appearance": "dark",
+      "style": {
+        "background": "#1E1E2EFF",
+        "surface.background": "#313244FF",
+        "sidebar.background": "#181825FF",
+        "tab_bar.background": "#181825FF",
+        "tab.active_background": "#1E1E2EFF",
+        "tab.inactive_background": "#181825FF",
+        "element.hover": "#313244FF",
+        "element.selected": "#45475AFF",
+        "border": "#313244FF",
+        "text": "#CDD6F4FF",
+        "text.chrome": "#BAC2DEFF",
+        "text.muted": "#A6ADC8FF",
+        "icon": "#BAC2DEFF",
+        "icon.muted": "#A6ADC8FF",
+        "accent": "#CBA6F7FF",
+        "link": "#89B4FAFF",
+        "editor.background": "#1E1E2EFF",
+        "editor.foreground": "#CDD6F4FF",
+        "editor.selection.background": "#45475AFF",
+        "editor.code_block.background": "#181825FF",
+        "minimap.code_block.background": "#313244FF",
+        "scrollbar.thumb": "#585B7099",
+        "search.match_background": "#F9E2AF66",
+        "markdown.highlight_background": "#F9E2AF40",
+        "read_aloud.line_background": "#313244FF",
+        "read_only.topbar_tint": "#CBA6F729",
+        "warning": "#F9E2AFFF",
+        "error": "#F38BA8FF",
+        "success": "#A6E3A1FF",
+        "info": "#89DCEBFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#89B4FAFF"
+          },
+          "markdown.strong": {
+            "color": "#FAB387FF"
+          },
+          "markdown.emphasis": {
+            "color": "#CBA6F7FF"
+          },
+          "markdown.link": {
+            "color": "#89DCEBFF"
+          },
+          "markdown.code": {
+            "color": "#A6E3A1FF"
+          },
+          "markdown.blockquote": {
+            "color": "#A6ADC8FF"
+          },
+          "code.comment": {
+            "color": "#7F849CFF"
+          },
+          "code.keyword": {
+            "color": "#CBA6F7FF"
+          },
+          "code.string": {
+            "color": "#A6E3A1FF"
+          },
+          "code.number": {
+            "color": "#FAB387FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Catppuccin Latte",
+      "appearance": "light",
+      "style": {
+        "background": "#EFF1F5FF",
+        "surface.background": "#E6E9EFFF",
+        "sidebar.background": "#E6E9EFFF",
+        "tab_bar.background": "#DCE0E8FF",
+        "tab.active_background": "#EFF1F5FF",
+        "tab.inactive_background": "#E6E9EFFF",
+        "element.hover": "#DCE0E8FF",
+        "element.selected": "#CCD0DAFF",
+        "border": "#BCC0CCFF",
+        "text": "#4C4F69FF",
+        "text.chrome": "#5C5F77FF",
+        "text.muted": "#5C5F77FF",
+        "icon": "#5C5F77FF",
+        "icon.muted": "#5C5F77FF",
+        "accent": "#8839EFFF",
+        "link": "#1E66F5FF",
+        "editor.background": "#EFF1F5FF",
+        "editor.foreground": "#4C4F69FF",
+        "editor.selection.background": "#CCD0DAFF",
+        "editor.code_block.background": "#E6E9EFFF",
+        "minimap.code_block.background": "#DCE0E8FF",
+        "scrollbar.thumb": "#9CA0B080",
+        "search.match_background": "#DF8E1D66",
+        "markdown.highlight_background": "#DF8E1D33",
+        "read_aloud.line_background": "#E6E9EFFF",
+        "read_only.topbar_tint": "#8839EF1F",
+        "warning": "#8A5A00FF",
+        "error": "#D20F39FF",
+        "success": "#2F7A22FF",
+        "info": "#04A5E5FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#1E66F5FF"
+          },
+          "markdown.strong": {
+            "color": "#FE640BFF"
+          },
+          "markdown.emphasis": {
+            "color": "#8839EFFF"
+          },
+          "markdown.link": {
+            "color": "#179299FF"
+          },
+          "markdown.code": {
+            "color": "#40A02BFF"
+          },
+          "markdown.blockquote": {
+            "color": "#6C6F85FF"
+          },
+          "code.comment": {
+            "color": "#8C8FA1FF"
+          },
+          "code.keyword": {
+            "color": "#8839EFFF"
+          },
+          "code.string": {
+            "color": "#40A02BFF"
+          },
+          "code.number": {
+            "color": "#FE640BFF"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -449,7 +449,7 @@ pub(crate) fn with_initial_capital(word: &str) -> String {
 }
 
 /// The word the boundary just closed, capitalized — when it opens a sentence or a paragraph
-/// (ADR-0091).
+/// (ADR-0091, revised by ADR-0099).
 ///
 /// The platform checkers flag misspellings and rank corrections; **sentence capitalization is not a
 /// misspelling**, so no pass offers it and the boundary used to apply nothing for it. This rule is
@@ -461,11 +461,13 @@ pub(crate) fn with_initial_capital(word: &str) -> String {
 ///   behind it, so «делать becomes «Делать in one edit;
 /// - that first letter must be lowercase: digits and punctuation are not a sentence, and a word
 ///   that is already capitalized is a name or an acronym far more often than a mistake;
-/// - what precedes the word must open a sentence: nothing at all (document start), a blank line
-///   (a paragraph start — a single `\n` is a hard-wrapped line of the *same* paragraph, which
-///   stays as the reader wrote it), or sentence punctuation (`. ! ? …`) after a run of closing
-///   quotes and brackets — and the character before that punctuation must not be a digit, because
-///   `2.` is a list marker or a decimal, not a sentence end;
+/// - what precedes the word must open a sentence. Two questions are asked, and the first one is
+///   [`inkvault_core::spelling::line_prefix_opens_block`]: does the word open its own line, or does
+///   the line's text before it consist only of a list marker (`*`, `-`, `+`, `•`, `1.`, `1)`)? A
+///   single newline is enough — a line that follows a line of prose starts a new sentence, and this
+///   is the rule the underline pass has always used (iteration 79, item 1). Failing that, the
+///   preceding text must end a sentence: `. ! ? …` after a run of closing quotes and brackets, with
+///   no digit before the punctuation, because `2.` is a decimal rather than a sentence end;
 /// - the word must not sit inside a non-prose range: code, link targets and their kin are never
 ///   sentences.
 ///
@@ -513,8 +515,7 @@ pub fn capitalization_plan(
         return None;
     }
     // What the word follows: whitespace stripped, then a run of *closing* quotes and brackets
-    // stripped (an opening quote is word decoration now, not context). The whitespace that was
-    // stripped away is what tells a paragraph start: a blank line, not a hard-wrapped line.
+    // stripped (an opening quote is word decoration now, not context).
     let mut context = before[..word_start].trim_end();
     while let Some(last) = context.chars().last() {
         if !matches!(last, '»' | '"' | '\'' | ')' | ']' | '}' | '’' | '”') {
@@ -522,20 +523,27 @@ pub fn capitalization_plan(
         }
         context = &context[..context.len() - last.len_utf8()];
     }
-    let paragraph_start = before[context.len()..word_start].contains("\n\n");
-    let opens_sentence = paragraph_start
-        || match context.chars().last() {
-            None => true,
-            Some('.') | Some('!') | Some('?') | Some('…') => {
-                // `2.` is a list marker or a decimal, not a sentence end.
-                !context
-                    .chars()
-                    .rev()
-                    .nth(1)
-                    .is_some_and(|character| character.is_ascii_digit())
-            }
-            _ => false,
-        };
+    // A word that opens its own line opens a block — one Enter is enough, and a bullet or a numbered
+    // marker counts too (iteration 79, item 1; ADR-0099 replaces the `\n\n`-only rule ADR-0091 set).
+    // The prefix is the line's text before the word, so a marker has to be the whole of it: `* item`
+    // asked about a word later in the item is not a block start.
+    let line_start = before[..word_start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let opens_sentence =
+        inkvault_core::spelling::line_prefix_opens_block(&before[line_start..word_start])
+            || match context.chars().last() {
+                None => true,
+                Some('.') | Some('!') | Some('?') | Some('…') => {
+                    // `2.` is a list marker or a decimal, not a sentence end.
+                    !context
+                        .chars()
+                        .rev()
+                        .nth(1)
+                        .is_some_and(|character| character.is_ascii_digit())
+                }
+                _ => false,
+            };
     if !opens_sentence {
         return None;
     }
@@ -990,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_word_of_the_document_and_of_a_paragraph_is_capitalized() {
+    fn the_first_word_of_the_document_a_line_and_a_paragraph_is_capitalized() {
         let plan = capitalization_plan(DocumentId(7), "заметка", 14, &[])
             .expect("the document's first word");
         assert_eq!(plan.suggestion, "Заметка");
@@ -1000,10 +1008,34 @@ mod tests {
             .expect("a paragraph-opening word");
         assert_eq!(plan.suggestion, "Вторая");
 
-        // A single \n is a hard-wrapped line of the *same* paragraph — not a sentence start.
+        // One Enter is a block start too (iteration 79, item 1; ADR-0099). «первая строка» is 25
+        // bytes, \n ends at 26, «вторая» is 26..38.
+        let plan = capitalization_plan(DocumentId(7), "первая строка\nвторая", 38, &[])
+            .expect("a word that opens its own line");
+        assert_eq!(plan.suggestion, "Вторая");
+        assert_eq!(plan.range, SourceOffset(26)..SourceOffset(38));
+    }
+
+    /// Iteration 79, item 1: a bullet is a block start, so the item's first word takes a capital.
+    /// ADR-0091 deliberately excluded markers because `2.` is also a decimal; ADR-0099 replaces that
+    /// rule — a marker that is the *whole* line prefix is a list, never a number in a sentence.
+    #[test]
+    fn the_first_word_of_a_list_item_is_capitalized() {
+        // «- » is 2 bytes; «слово» is 10 bytes at 2..12.
+        let plan =
+            capitalization_plan(DocumentId(7), "- слово", 12, &[]).expect("a bullet opens a block");
+        assert_eq!(plan.suggestion, "Слово");
+        assert_eq!(plan.range, SourceOffset(2)..SourceOffset(12));
+
+        // «2. » is 3 bytes; «пункт» is 10 bytes at 3..13.
+        let plan = capitalization_plan(DocumentId(7), "2. пункт", 13, &[])
+            .expect("a numbered item opens a block");
+        assert_eq!(plan.suggestion, "Пункт");
+
+        // A marker has to be the whole prefix: a later word inside the item is mid-sentence.
         assert!(
-            capitalization_plan(DocumentId(7), "первая строка\nвторая", 38, &[]).is_none(),
-            "a hard-wrapped line keeps the reader's casing"
+            capitalization_plan(DocumentId(7), "* первый пункт", 24, &[]).is_none(),
+            "the item's second word is not a sentence start"
         );
     }
 
@@ -1017,11 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_marker_a_digit_and_an_opening_quote_guard_the_rule() {
-        // A dash list marker is not sentence punctuation.
-        assert!(capitalization_plan(DocumentId(7), "- слово", 12, &[]).is_none());
-        // «2.» is a numbered-list marker (a digit before the period), not a sentence end.
-        assert!(capitalization_plan(DocumentId(7), "2. пункт", 13, &[]).is_none());
+    fn an_opening_quote_a_digit_word_and_an_already_capitalized_word_are_left_alone() {
         // An already-capitalized word, a digit word and a punctuation word are left alone.
         assert!(capitalization_plan(DocumentId(7), "Стоп. Делать", 22, &[]).is_none());
         assert!(capitalization_plan(DocumentId(7), "Стоп. 2024", 14, &[]).is_none());

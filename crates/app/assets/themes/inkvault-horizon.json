@@ -1,0 +1,76 @@
+{
+  "$schema": "inkvault://schemas/themes/v1",
+  "schema_version": 1,
+  "name": "Horizon",
+  "author": "Jonathan Olaleye (MIT)",
+  "themes": [
+    {
+      "name": "Horizon Dark",
+      "appearance": "dark",
+      "style": {
+        "background": "#1C1E26FF",
+        "surface.background": "#232530FF",
+        "sidebar.background": "#16161CFF",
+        "tab_bar.background": "#1C1E26FF",
+        "tab.active_background": "#232530FF",
+        "tab.inactive_background": "#1C1E26FF",
+        "element.hover": "#2E303EFF",
+        "element.selected": "#2E303EFF",
+        "border": "#2E303EFF",
+        "text": "#D5D8DAFF",
+        "text.chrome": "#B7BAC7FF",
+        "text.muted": "#A6A9B8FF",
+        "icon": "#B7BAC7FF",
+        "icon.muted": "#A6A9B8FF",
+        "accent": "#E95378FF",
+        "link": "#E95378FF",
+        "editor.background": "#1C1E26FF",
+        "editor.foreground": "#D5D8DAFF",
+        "editor.selection.background": "#2E303EFF",
+        "editor.code_block.background": "#232530FF",
+        "minimap.code_block.background": "#2E303EFF",
+        "scrollbar.thumb": "#6C6F93AA",
+        "search.match_background": "#6C6F93AA",
+        "markdown.highlight_background": "#E9537840",
+        "read_aloud.line_background": "#2E303E80",
+        "read_only.topbar_tint": "#E9537829",
+        "warning": "#FAB795FF",
+        "error": "#F43E5CFF",
+        "success": "#27D797FF",
+        "info": "#26BBD9FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#E95678FF"
+          },
+          "markdown.strong": {
+            "color": "#B877DBFF"
+          },
+          "markdown.emphasis": {
+            "color": "#25B0BCFF"
+          },
+          "markdown.link": {
+            "color": "#FAB795FF"
+          },
+          "markdown.code": {
+            "color": "#F09483FF"
+          },
+          "markdown.blockquote": {
+            "color": "#C8A594FF"
+          },
+          "code.comment": {
+            "color": "#8A8D97FF"
+          },
+          "code.keyword": {
+            "color": "#B877DBFF"
+          },
+          "code.string": {
+            "color": "#FAB795FF"
+          },
+          "code.number": {
+            "color": "#F09483FF"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -91,6 +91,11 @@ pub struct EffectiveShell {
     pub follow_active_file: bool,
     pub spellcheck: bool,
     pub correction_popup: bool,
+    /// Whether the hover card over a file row may appear (iteration 79, item 10).
+    ///
+    /// A composed value like the two spelling rows: `begin_file_tooltip` is the only reader, so a
+    /// profile that proposes "off" cannot be bypassed by a surface that forgot to ask.
+    pub file_tooltips: bool,
     pub allowed_temporary_surfaces: AllowedSidebarSurfaces,
 }
 
@@ -190,6 +195,9 @@ pub fn resolve(input: ShellInput<'_>) -> EffectiveShell {
             correction_popup: soft
                 .correction_popup
                 .unwrap_or(base.spelling_autocorrect_popup),
+            // On unless the reader turned it off. The card is the ordinary way to learn a file's
+            // size and modification time, so "absent" must mean "present" here.
+            file_tooltips: soft.file_tooltips.unwrap_or(true),
             allowed_temporary_surfaces: AllowedSidebarSurfaces::ALL,
         },
         ShellProfile::Code => EffectiveShell {
@@ -221,6 +229,9 @@ pub fn resolve(input: ShellInput<'_>) -> EffectiveShell {
             // either back on without leaving the profile.
             spellcheck: soft.spellcheck.unwrap_or(false),
             correction_popup: soft.correction_popup.unwrap_or(false),
+            // A code shell reads filenames; the hover card covers the row under the pointer, which
+            // is the same reason the spelling rows are off here. Soft, so the reader may ask for it.
+            file_tooltips: soft.file_tooltips.unwrap_or(false),
             // Git is the one temporary surface a code shell needs — a change you are reviewing is
             // part of editing — and it returns to Flat when it closes.
             allowed_temporary_surfaces: AllowedSidebarSurfaces::only(AllowedSidebarSurfaces::GIT),
@@ -251,6 +262,9 @@ pub fn resolve(input: ShellInput<'_>) -> EffectiveShell {
             follow_active_file: true,
             spellcheck: soft.spellcheck.unwrap_or(true),
             correction_popup: soft.correction_popup.unwrap_or(true),
+            // Off: a note list is read by skimming titles, and a card that follows the pointer is
+            // the one piece of chrome this profile exists to remove. Soft, so it can come back.
+            file_tooltips: soft.file_tooltips.unwrap_or(false),
             // Nothing temporary: Git, the vault switcher and the tree are all reachable after
             // exiting to Standard, and a blocked request says so rather than opening a panel.
             allowed_temporary_surfaces: AllowedSidebarSurfaces::NONE,

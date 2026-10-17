@@ -153,6 +153,14 @@ impl WorkspaceWindow {
         self.effective_shell.correction_popup
     }
 
+    /// Whether the hover card over a file row may appear (iteration 79, item 10).
+    ///
+    /// Every surface that can start one asks this, and `begin_file_tooltip` asks it again as the
+    /// single gate: a surface that forgets cannot paint a card the profile suppressed.
+    pub(super) fn effective_file_tooltips(&self) -> bool {
+        self.effective_shell.file_tooltips
+    }
+
     pub(super) fn effective_minimap_mode(&self) -> MinimapMode {
         self.effective_shell.minimap_mode
     }
@@ -223,6 +231,17 @@ impl WorkspaceWindow {
             (ShellKey::CorrectionPopup, PrefValue::Bool(on)) => {
                 self.write_shell_soft_override(ShellKey::CorrectionPopup, on);
             }
+            (ShellKey::FileTooltips, PrefValue::Bool(on)) => {
+                self.write_shell_soft_override(ShellKey::FileTooltips, on);
+                // A card already on screen when the reader turns the row off is the row failing to
+                // take effect. It is the one soft row whose *current* state is visible chrome, so
+                // the write has to reach the pixels as well as the next hover.
+                if !on && self.file_tooltip_overlay.take().is_some() {
+                    self.file_tooltip_pending_key = None;
+                    self.file_tooltip_pending_preview = None;
+                    self.file_tooltip_pending_details = None;
+                }
+            }
             (ShellKey::Tabs, PrefValue::Bool(on)) => {
                 self.app.settings.show_tabs = on;
                 self.persist_app_settings();
@@ -242,6 +261,10 @@ impl WorkspaceWindow {
             (ShellKey::Minimap, PrefValue::Minimap(mode)) => {
                 self.app.settings.minimap_mode = mode;
                 self.persist_app_settings();
+                // The snapshot pump is armed by a reset, and `Off -> Auto` is exactly the transition
+                // that leaves it disarmed: without this the strip stays blank until some unrelated
+                // event re-arms it, which reads as "the row did nothing" (iteration 79, item 7).
+                self.reset_minimap_for_navigation();
             }
             (ShellKey::RightPane, PrefValue::Bool(on)) => self.set_right_pane_visible(on, cx),
             (ShellKey::SidebarVisible, PrefValue::Bool(on)) => self.set_sidebar_visible(on, cx),

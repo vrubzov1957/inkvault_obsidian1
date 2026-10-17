@@ -2250,7 +2250,25 @@ check "Iteration 46 architecture handbook and report are bundled" bash -c 'test 
 # and a one-frame-stale measurement on nearly every wheel frame; a drag past the viewport edge had
 # no scroll owner at all; the Read Aloud highlight gate rejected the plan the user explicitly chose
 # to keep; and the sidebar resize border was narrow enough that a press landed on a tree row.
-check "Iteration 47 editor scroll chrome resolves one authority per quantity" bash -c 'gq -q "struct EditorScrollbarFrameUnits" crates/app/src/ui/window && gq -q "fn editor_scrollbar_frame_units" crates/app/src/ui/window && gq -A30 "fn minimap_viewport_rows" crates/app/src/ui/window | grep -q "editor_scrollbar_frame_units" && gq -A60 "fn scrollbar_metrics" crates/app/src/ui/window | grep -q "editor_scrollbar_frame_units" && gq -q "last_item_fully_visible && rows_are_current" crates/app/src/ui/window && ! gq -q "if !rows_are_current" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_withhold_a_stale_document_end_claim" crates/app/src/ui/window'
+check "Iteration 47 editor scroll chrome resolves one authority per quantity" bash -c 'gq -q "struct EditorScrollbarFrameUnits" crates/app/src/ui/window && gq -q "fn editor_scrollbar_frame_units" crates/app/src/ui/window && gq -q "last_item_fully_visible && rows_are_current" crates/app/src/ui/window && ! gq -q "if !rows_are_current" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_withhold_a_stale_document_end_claim" crates/app/src/ui/window && python3 - <<"PY47"
+text = __import__("window_source").text()
+
+def body(name):
+    start = text.index(f"fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+# Both scrollbar surfaces must resolve their units through the one authority. These clauses used to
+# be a fixed window after each function name (`gq -A30` / `gq -A60`), which iteration 79 outgrew: the
+# flat list got its own metrics arm, and that arm sits between the name and the call. A window
+# measures the layout of the file, not the invariant, so each body is sliced instead. A third
+# surface cannot be added by lengthening a function past a number that nobody re-reads.
+for surface in ("minimap_viewport_rows", "scrollbar_metrics"):
+    units = body(surface)
+    assert "editor_scrollbar_frame_units" in units, (
+        f"{surface} no longer resolves its units through the one authority"
+    )
+PY47
+'
 check "Iteration 47 drag selection owns a bounded self-stopping edge autoscroll" bash -c 'gq -q "struct EditorDragAutoscroll" crates/app/src/ui/window && gq -q "EDITOR_DRAG_AUTOSCROLL_BAND" crates/app/src/ui/window && gq -q "fn editor_drag_autoscroll_step" crates/app/src/ui/window && gq -q "fn update_editor_drag_autoscroll" crates/app/src/ui/window && gq -q "fn tick_editor_drag_autoscroll" crates/app/src/ui/window && gq -q "fn stop_editor_drag_autoscroll" crates/app/src/ui/window && gq -q "fn editor_pointer_row_for_selection" crates/app/src/ui/window && gq -q "editor_drag_autoscroll_generation" crates/app/src/ui/window && gq -q "drag_selection_autoscroll_ramps_from_the_viewport_edges" crates/app/src/ui/window && gq -q "drag_selection_resolves_the_closest_row_outside_the_painted_band" crates/app/src/ui/window'
 # Pinning symbol names is not pinning behaviour: `fn read_aloud_highlight_for_revision` is a
 # substring of `fn read_aloud_highlight_for_revision_retired`, so a name-only guard stayed green
@@ -7604,9 +7622,22 @@ assert "FLAT_PREVIEW_CACHE_MAX" in request, "the cache lost its bound"
 # empty until a mode switch moved the field. Pin the whole condition, and pin the runtime field out
 # of the function: a re-introduced `sidebar_panel_mode` is the bug coming back, and a substring pin
 # on the predicate alone would not notice it.
-assert (
-    "if !self.effective_flat_two_line() || !self.sidebar_paints_flat_files() {" in request
-), "the read is no longer gated on the mode and on the surface the sidebar paints"
+#
+# Iteration 79 split this one condition in two: a filter query is a second, mode-independent reason
+# to read a body (the filter can keep a row for its preview line), so the surface test became its
+# own early return and the mode test a binding feeding the second one. The rule is unchanged, so the
+# guard is re-pinned on the new shape rather than weakened: the early return is pinned whole, the
+# mode is pinned where it is read and where it is decided on, and the runtime field stays pinned
+# out. A gate that lost the surface test, or a decision that stopped consulting the mode, fails.
+assert "if !self.sidebar_paints_flat_files() {\n            return;\n        }" in request, (
+    "the read is no longer gated on the surface the sidebar paints"
+)
+assert "let two_line = self.effective_flat_two_line();" in request, (
+    "the gate no longer reads the mode it decides on"
+)
+assert "if !two_line && !filter_sweep {" in request, (
+    "the read is no longer gated on the mode"
+)
 assert "sidebar_panel_mode" not in request, (
     "the gate asks the runtime panel instead of the surface the sidebar paints"
 )
@@ -7701,10 +7732,22 @@ def body(name):
 # defect expression is pinned *out*, so restoring the runtime-panel test is caught too. A substring
 # pin on the predicate alone would survive that restoration whenever the predicate is still named
 # somewhere in the function.
+#
+# Iteration 79 made the read necessary for a second reason -- a filter query can keep a row for its
+# preview line, in either layout -- so the single condition became two: an early return on the
+# painted surface, then a binding the mode decision reads. Re-pinned on the new shape, not weakened:
+# the early return is pinned with its `return;`, and the mode is pinned both where it is read and in
+# the expression that decides.
 request = body("request_flat_previews")
-assert (
-    "if !self.effective_flat_two_line() || !self.sidebar_paints_flat_files() {" in request
-), "the pump no longer gates on the mode and on the surface the sidebar paints"
+assert "if !self.sidebar_paints_flat_files() {\n            return;\n        }" in request, (
+    "the pump no longer gates on the surface the sidebar paints"
+)
+assert "let two_line = self.effective_flat_two_line();" in request, (
+    "the pump no longer reads the mode it decides on"
+)
+assert "if !two_line && !filter_sweep {" in request, (
+    "the pump no longer gates on the mode"
+)
 assert "matches!(self.sidebar_panel_mode, SidebarPanelMode::FlatFiles)" not in request, (
     "the pump asks the runtime panel instead of the surface the sidebar paints"
 )
@@ -7734,6 +7777,360 @@ check "Iteration 77 decision record, worklog and report are bundled" bash -c '
   grep -q "Supersedes:" docs/adr/0098-iteration-77-the-preview-read-asks-the-surface-the-sidebar-paints-and-the-audit-harness-cannot-be-closed-by-an-apostrophe.md &&
   test -f docs/working/inkvault-iteration-77-worklog.md &&
   test -f docs/iteration_reports/inkvault-iteration-77-report.md
+'
+
+# --- Iteration 79 -----------------------------------------------------------
+#
+# Fourteen reports. The guards below pin the *rules* those reports produced, not the pixels: a
+# capitalisation rule that two callers must share, one gate for the hover card, one scrollbar per
+# list, one answer per Settings row. Each of them fails on the pre-iteration-79 code, which is what
+# makes it a guard rather than a description.
+check "Iteration 79 a single newline and a list marker open a block through one shared rule" bash -c '
+  grep -qF "pub fn line_prefix_opens_block(line_prefix: &str) -> bool {" crates/core/src/spelling/case.rs &&
+  grep -qF "pub use case::{case_correction, line_prefix_opens_block, starts_sentence};" crates/core/src/spelling/mod.rs &&
+  python3 - <<"PY79A"
+from pathlib import Path
+
+case = Path("crates/core/src/spelling/case.rs").read_text()
+app = Path("crates/app/src/models/spelling_state.rs").read_text()
+
+def body(text, name):
+    start = text.index(f"pub fn {name}(")
+    return text[start : text.index("\npub fn ", start + 1)]
+
+# The pass side asks the shared rule, and does so before the whitespace skip that would eat the
+# newline. The whole call is pinned, with its argument, so changing what it is asked about fails.
+starts = body(case, "starts_sentence")
+assert "if line_prefix_opens_block(&before[line_start..]) {" in starts, (
+    "the pass rule no longer asks the shared block rule about the line prefix"
+)
+assert "before.rfind(" in starts, "the pass rule no longer locates the line start"
+
+# The boundary side asks the same rule. Pinning the call *and* its argument is what keeps the two
+# sides from drifting apart again, which is the defect this iteration fixed.
+plan_start = app.index("pub fn capitalization_plan(")
+plan = app[plan_start : app.index("\n#[cfg(test)]", plan_start)]
+# Pinned in three parts, because rustfmt puts a line break between the `=` and the call: the
+# binding, the whole qualified call with its argument and its closing parenthesis, and the refusal
+# that consumes it. A boundary rule that grew its own copy of the question would have to name the
+# shared one to pass, one that asked about different text would lose the argument, and one that
+# bound the answer and then ignored it would lose the third pin.
+assert "let opens_sentence =" in plan, (
+    "the boundary rule no longer binds the block question to its own decision"
+)
+assert (
+    "inkvault_core::spelling::line_prefix_opens_block(&before[line_start..word_start])" in plan
+), "the boundary rule keeps its own copy of the block question, or asks it about other text"
+assert "if !opens_sentence {" in plan, (
+    "the boundary rule no longer refuses on the block question it just bound"
+)
+# The replaced rule, pinned out of the *whole* file rather than out of the function body: the
+# sentence that stated it was a doc comment above the function, which a body slice never reads.
+assert "is a hard-wrapped line of the *same* paragraph" not in app, (
+    "the doc still states the superseded newline rule"
+)
+PY79A
+'
+
+check "Iteration 79 the marker table covers bullets and ordered markers and nothing else" bash -c '
+  python3 - <<"PY79B"
+from pathlib import Path
+
+case = Path("crates/core/src/spelling/case.rs").read_text()
+start = case.index("pub fn line_prefix_opens_block(")
+rule = case[start : case.index("\n}", start)]
+
+# Written with chr(39) because this whole guard is one single-quoted shell string and a literal
+# apostrophe would close it early -- the iteration-77 failure mode. The characters being matched
+# are Rust char literals, which are spelled with exactly that character.
+q = chr(39)
+bullets = "Some(" + q + "*" + q + " | " + q + "-" + q + " | " + q + "+" + q + " | " + q + "\u2022" + q + ") => chars.next().is_none(),"
+assert bullets in rule, (
+    "a bullet no longer opens a block, or a bullet with content after it does"
+)
+assert "if digits > 3 {" in rule, "the ordered marker lost its digit bound"
+assert "matches!(rest, \".\" | \")\")" in rule, (
+    "an ordered marker is no longer exactly digits followed by one terminator"
+)
+PY79B
+'
+
+check "Iteration 79 the flat file list has a scrollbar of its own" bash -c '
+  python3 - <<"PY79C"
+text = __import__("window_source").text()
+
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+flat = body("render_flat_files")
+assert "let scrollbar = self.render_scrollbar(ScrollbarKind::Flat, cx);" in flat, (
+    "the flat list builds no scrollbar"
+)
+assert ".child(scrollbar)" in flat, "the flat scrollbar is built and never composed"
+
+assert "ScrollbarKind::Flat =>" in body("scrollbar_metrics"), (
+    "the flat scrollbar has no metrics of its own"
+)
+render = body("render_scrollbar")
+assert "ScrollbarKind::Flat => (\"flat-scrollbar-thumb\", \"flat-scrollbar-track\")," in render, (
+    "the flat scrollbar reuses another surface ids"
+)
+enum_start = text.index("enum ScrollbarKind {")
+assert "    Flat," in text[enum_start : enum_start + 1200], (
+    "ScrollbarKind has no Flat variant"
+)
+PY79C
+'
+
+check "Iteration 79 both file lists end on a stated inset instead of a symmetric padding" bash -c '
+  python3 - <<"PY79D"
+text = __import__("window_source").text()
+
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+for name in ("render_flat_files", "render_tree"):
+    render = body(name)
+    assert ".pt(rems(SIDEBAR_LIST_TOP_INSET / 16.0))" in render, (
+        f"{name} does not use the shared top inset"
+    )
+    assert ".pb(rems(SIDEBAR_LIST_BOTTOM_INSET / 16.0))" in render, (
+        f"{name} does not use the shared bottom inset"
+    )
+    assert ".py_2()" not in render, f"{name} still pads both ends symmetrically"
+
+assert "const SIDEBAR_LIST_TOP_INSET: f32 = 4.0;" in text, "the top inset is not stated"
+assert "const SIDEBAR_LIST_BOTTOM_INSET: f32 = 8.0;" in text, "the bottom inset is not stated"
+PY79D
+'
+
+check "Iteration 79 a rename previews its new name from the moment it is dispatched" bash -c '
+  python3 - <<"PY79E"
+text = __import__("window_source").text()
+
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+commit = body("commit_rename")
+assert "self.arm_pending_rename_preview(&edit.relative_path, &preview_to)" in commit, (
+    "the rename no longer arms its preview at dispatch"
+)
+assert "rename_target_relative_path(&edit.relative_path, &edit.value, rename_is_file)" in commit, (
+    "the rename no longer computes the name it is about to write"
+)
+# Every refusal path clears it again, so a refused rename cannot leave a name on screen that the
+# vault does not have.
+assert "self.pending_rename_preview = None;" in commit, (
+    "a refused rename leaves its preview armed"
+)
+PY79E
+'
+
+check "Iteration 79 a Settings shell row paints the value its own handler writes" bash -c '
+  python3 - <<"PY79F"
+text = __import__("window_source").text()
+
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+helper = body("shell_row_bool")
+assert "if self.target_shell.is_locked(key) {" in helper, (
+    "the row helper no longer asks whether the profile owns the row"
+)
+assert "            effective\n        } else {\n            preference\n        }" in helper, (
+        "the row helper paints something other than the profile value or the preference"
+)
+
+minimap = body("shell_row_minimap")
+assert "self.target_shell.is_locked(ShellKey::Minimap)" in minimap, (
+    "the cyclic row no longer asks whether the profile owns it"
+)
+
+setter = body("set_target_shell_row")
+assert "(ShellKey::Minimap, PrefValue::Minimap(mode)) => {" in setter, (
+    "the cyclic row is not written through the workspace setter"
+)
+assert "self.settings.minimap_mode = mode;" in setter, (
+    "the cyclic row does not keep the preference it is about to push in step"
+)
+assert "workspace.set_shell_pref(key, value, cx)" in setter, (
+    "the write no longer goes through the one setter that refuses a locked row"
+)
+PY79F
+'
+
+check "Iteration 79 the file hover card has exactly one gate" bash -c '
+  grep -qF "    FileTooltips," crates/core/src/shell/profile.rs &&
+  grep -qF "pub const ALL: [Self; 18] = [" crates/core/src/shell/profile.rs &&
+  grep -qF "file_tooltips: Option<bool>," crates/core/src/shell/profile.rs &&
+  grep -qF "pub file_tooltips: bool," crates/core/src/shell/resolver.rs &&
+  grep -qF "let expected: [[KeyPolicy; 3]; 18] = [" crates/core/src/shell/tests.rs &&
+  grep -qF "FileTooltips      */ [Soft, Soft, Soft]," crates/core/src/shell/tests.rs &&
+  python3 - <<"PY79G"
+text = __import__("window_source").text()
+
+def body(name):
+    # Matches a plain method and a `pub(super)` one: the gate is declared `pub(super) fn` because
+    # every surface in the module calls it.
+    start = text.index(f"fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+begin = body("begin_file_tooltip")
+assert "if !self.effective_file_tooltips() {" in begin, (
+    "the one gate no longer asks the resolved shell"
+)
+assert "return;" in begin, "the gate no longer refuses"
+# A refusal cancels the hover it interrupts, so a card that started while the row was on cannot
+# paint after it is turned off.
+assert "self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);" in begin, (
+    "the refusal does not cancel a hover already in flight"
+)
+
+settings = __import__("pathlib").Path("crates/app/src/ui/window/settings.rs").read_text()
+assert "ShellKey::FileTooltips," in settings, "Settings has no row for the hover card"
+# The receiver is deliberately not pinned: the row lives in a listener closure that calls through
+# `this`, and pinning `self.` here asserted a spelling rather than the wiring. The call itself is
+# pinned whole, so a row that writes another key, or hands the handler a different value, fails.
+assert ".set_target_shell_soft(ShellKey::FileTooltips, next, cx);" in settings, (
+    "the Settings row does not write the soft override"
+)
+PY79G
+'
+
+check "Iteration 79 pasted whitespace that the source marked as preserved survives" bash -c '
+  grep -qF "fn style_preserves_whitespace(attrs: &str) -> bool {" crates/app/src/rich_clipboard.rs &&
+  grep -qF "pre_style_depth: usize," crates/app/src/rich_clipboard.rs &&
+  grep -qF "fn preserves_whitespace(&self) -> bool {" crates/app/src/rich_clipboard.rs &&
+  grep -qF "fn block_boundary(&mut self) {" crates/app/src/rich_clipboard.rs &&
+  python3 - <<"PY79H"
+from pathlib import Path
+
+source = Path("crates/app/src/rich_clipboard.rs").read_text()
+
+# The detection has to be a CSS value test, not a tag test: the whole point is that the payload does
+# not use a pre tag.
+detect = source[
+    source.index("fn style_preserves_whitespace(attrs: &str) -> bool {") :
+    source.index("fn inline_style_from_attrs(attrs: &str) -> InlineStyle {")
+]
+assert "property.trim().eq_ignore_ascii_case(\"white-space\")" in detect, (
+    "the preserved-whitespace test no longer looks at the white-space property"
+)
+assert "\"pre\" | \"pre-wrap\" | \"break-spaces\"" in detect, (
+    "the preserved-whitespace test lost a value that preserves spaces"
+)
+
+# A block inside preserved whitespace is a line, not a paragraph.
+boundary = source[
+    source.index("fn block_boundary(&mut self) {") :
+    source.index("fn list_continuation_prefix(&self) -> String {")
+]
+assert "if self.preserves_whitespace() {\n            self.newline();" in boundary, (
+    "a block boundary inside preserved whitespace is not a line boundary"
+)
+assert "self.paragraph_break();" in boundary, (
+    "ordinary blocks lost their paragraph break"
+)
+PY79H
+'
+
+check "Iteration 79 the flat list filter can also match the preview line" bash -c '
+  grep -qF "const FLAT_FILTER_MATCHES_PREVIEW: bool = true;" crates/app/src/ui/window/mod.rs &&
+  grep -qF "const FLAT_FILTER_PREVIEW_SWEEP_MAX: usize = 512;" crates/app/src/ui/window/mod.rs &&
+  grep -qF "flat_unfiltered_ids: Vec<FileId>," crates/app/src/ui/window/mod.rs &&
+  python3 - <<"PY79I"
+text = __import__("window_source").text()
+
+def body(name):
+    start = text.index(f"    fn {name}(")
+    return text[start : text.index("\n    fn ", start + 1)]
+
+flat = body("render_flat_files")
+assert "let match_preview = FLAT_FILTER_MATCHES_PREVIEW && !filter.is_empty();" in flat, (
+    "the filter no longer decides once whether the preview is part of the match"
+)
+assert ".is_some_and(|preview| preview.to_lowercase().contains(&filter))" in flat, (
+    "the preview half of the filter is gone"
+)
+assert "self.flat_unfiltered_ids = ordered.iter().map(|node| node.id).collect();" in flat, (
+    "the unfiltered row order is not recorded for the sweep"
+)
+assert "filter_match_highlights(&flat_filter, &preview_text)" in flat, (
+    "the second line no longer marks what kept the row on screen"
+)
+
+pump = body("request_flat_previews")
+assert "let filter_sweep = FLAT_FILTER_MATCHES_PREVIEW && !self.sidebar_filter_folded().is_empty();" in pump, (
+    "the sweep does not wake for a query"
+)
+assert ".take(FLAT_FILTER_PREVIEW_SWEEP_MAX)," in pump, (
+    "the sweep is unbounded, so one query reads the whole vault"
+)
+assert "if !two_line && !filter_sweep {" in pump, (
+    "the single-line list never asks for the bodies its filter needs"
+)
+PY79I
+'
+
+check "Iteration 79 four colour-scheme families ship as data and meet the contrast floor" bash -c '
+  test -f crates/app/assets/themes/inkvault-horizon.json &&
+  test -f crates/app/assets/themes/inkvault-simplenote.json &&
+  test -f crates/app/assets/themes/inkvault-catppuccin.json &&
+  test -f crates/app/assets/themes/inkvault-rose-pine.json &&
+  grep -qF "include_bytes!(\"../../assets/themes/inkvault-horizon.json\")" crates/app/src/theme/loader.rs &&
+  grep -qF "include_bytes!(\"../../assets/themes/inkvault-simplenote.json\")" crates/app/src/theme/loader.rs &&
+  grep -qF "include_bytes!(\"../../assets/themes/inkvault-catppuccin.json\")" crates/app/src/theme/loader.rs &&
+  grep -qF "include_bytes!(\"../../assets/themes/inkvault-rose-pine.json\")" crates/app/src/theme/loader.rs &&
+  grep -qF "\"Horizon Dark\"," crates/app/src/theme/loader.rs &&
+  grep -qF "\"Simplenote Light\"," crates/app/src/theme/loader.rs &&
+  grep -qF "\"Catppuccin Mocha\"," crates/app/src/theme/loader.rs &&
+  grep -qF "\"Rosé Pine Moon\"," crates/app/src/theme/loader.rs &&
+  grep -qF "fn every_built_in_variant_meets_the_contrast_floor() {" crates/app/src/theme/loader.rs
+'
+
+check "Iteration 79 the theme decision block carries Apply and Reset defaults in one row" bash -c '
+  python3 - <<"PY79J"
+from pathlib import Path
+
+settings = Path("crates/app/src/ui/window/settings.rs").read_text()
+start = settings.index("    fn theme_controls(&self, cx: &mut Context<Self>) -> gpui::Div {")
+theme = settings[start : settings.index("\n    fn ", start + 1)]
+
+# Apply and Cancel exist only while a preview is pending, and they are built into the decision row
+# rather than appended to a trailing actions strip.
+assert "let pending = self.theme_preview_original.is_some();" in theme, (
+    "the block no longer knows whether a preview is pending"
+)
+assert "if pending {" in theme, "Apply and Cancel are unconditional"
+assert "\"settings-theme-apply\"" in theme and "\"settings-theme-cancel\"" in theme, (
+    "Apply or Cancel is gone"
+)
+assert ".child(div().flex_1())" in theme, (
+    "the row has no spacer, so Apply is not left of Reset defaults"
+)
+assert theme.index("\"settings-theme-apply\"") < theme.index("\"settings-theme-reset\""), (
+    "Apply no longer precedes Reset defaults"
+)
+# One block: the chips, the pending sentence and the two decisions share it.
+assert ".child(decision_block)" in theme, "the decision block is built and never composed"
+assert "Previewing {active_name} — not applied yet" in theme, (
+    "the block does not say that a preview is not applied yet"
+)
+PY79J
+'
+
+check "Iteration 79 decision record, worklog and report are bundled" bash -c '
+  test -f docs/adr/0099-iteration-79-a-single-newline-and-a-list-marker-open-a-block-and-the-hover-card-is-one-soft-row.md &&
+  grep -q "ADR-0099" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0099-iteration-79-a-single-newline-and-a-list-marker-open-a-block-and-the-hover-card-is-one-soft-row.md &&
+  grep -qF "hard-wrapped line of the same paragraph and capitalizes nothing" docs/adr/0099-iteration-79-a-single-newline-and-a-list-marker-open-a-block-and-the-hover-card-is-one-soft-row.md &&
+  grep -q "Iteration 79" CHANGELOG.md &&
+  test -f docs/working/inkvault-iteration-79-worklog.md &&
+  test -f docs/iteration_reports/inkvault-iteration-79-report.md
 '
 
 audit_end_ms=$(date +%s)

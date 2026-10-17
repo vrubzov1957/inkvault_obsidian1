@@ -253,8 +253,34 @@ const FLAT_PREVIEW_WINDOW_AHEAD: usize = 64;
 /// this many entries the cache is pruned back to the rows the list currently holds.
 const FLAT_PREVIEW_CACHE_MAX: usize = 4096;
 
+/// Whether the flat list's name filter also matches the note's preview line (iteration 79, item 12).
+///
+/// The preview is the note's first line, so matching it answers "find the note that starts with …"
+/// — the question a reader actually has when the title is not the word they remember. It is behind
+/// a constant because the answer costs a file read: with it off the filter is name-only and reads
+/// nothing, exactly as before. Turning it off is the whole of the revert.
+const FLAT_FILTER_MATCHES_PREVIEW: bool = true;
+
+/// How many note bodies one active query may read to answer the preview half of the filter.
+///
+/// A query reads at most this many files, in the reader's own sort order, off the UI thread. A vault
+/// larger than this gets a name-only answer for the tail: the alternative is reading every note in
+/// the vault on every keystroke, which is what the full-text search index exists to avoid.
+const FLAT_FILTER_PREVIEW_SWEEP_MAX: usize = 512;
+
 /// Height of each of a two-line flat row's two text lines.
 const FLAT_TWO_LINE_LINE_HEIGHT: f32 = 20.0;
+
+/// The breathing room a file list keeps above its first row and below its last.
+///
+/// Iteration 79, item 3. Both lists used a plain `py_2` — 8 px at each end — which read as the
+/// filter field's own margin while the field was there and as an accidental gap under the topbar
+/// when it was not (a `Code`/`Notes` profile, or the filter setting off). The two ends answer
+/// different questions, so they are two numbers: the top only has to keep the first row from touching
+/// a rule, and the bottom has to keep the last row from touching the actions toolbar. One pair of
+/// constants, used by both lists, so the tree and the flat list cannot drift apart.
+const SIDEBAR_LIST_TOP_INSET: f32 = 4.0;
+const SIDEBAR_LIST_BOTTOM_INSET: f32 = 8.0;
 
 /// The preview line's text is a touch smaller than the name above it, as the sidebar's search-result
 /// row is: the name is what the row is *for*, and the preview is what it is next to.
@@ -868,6 +894,9 @@ fn plugin_manifest_color(value: Option<&str>) -> Hsla {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScrollbarKind {
     Tree,
+    /// The one-level file list (iteration 79, item 2). Its own kind because its row height depends on
+    /// the two-line mode, which the tree's fixed pitch does not.
+    Flat,
     Editor,
     GitHistory,
     /// The right pane's outline list. A separate kind rather than a reuse of `Tree` because the two
@@ -2137,6 +2166,12 @@ pub struct WorkspaceWindow {
     flat_manual_epoch: u64,
     flat_list: ListState,
     flat_list_ids: Vec<FileId>,
+    /// Every flat row in the reader's sort order, **before** the name filter (iteration 79, item 12).
+    ///
+    /// The filter can keep a row for its preview, so a row that the name alone would hide still has
+    /// to have its preview read — which means the sweep cannot walk the filtered ids it would
+    /// otherwise have walked. Ids only, so this costs one `FileId` per file.
+    flat_unfiltered_ids: Vec<FileId>,
     /// Cached one-line text previews for the two-line flat list, keyed by relative path.
     ///
     /// An `Rc<RefCell<..>>` because the list's row closures read it while they are painted, one phase
@@ -2189,6 +2224,14 @@ pub struct WorkspaceWindow {
     /// harmless: the worst it can do is reveal one row's controls on a row that has moved into its
     /// slot, and the next hover clears it.
     git_hovered_row: Option<usize>,
+    /// The active file the Git changes panel has already revealed (iteration 79, item 4).
+    ///
+    /// Following the active file is an *event* — "the file the reader is in changed, put its row on
+    /// screen" — not a property of every frame. Re-deriving it while rendering meant every 2 s status
+    /// refresh (each one a repaint) pulled a reader who had scrolled away back to the active row,
+    /// which reads as the list jumping to the top. Cleared when the panel opens and when follow is
+    /// switched off, so entering the panel still reveals the file once.
+    git_changes_revealed_path: Option<String>,
     editor_surface: Entity<EditorSurface>,
     editor_list: ListState,
     editor_list_document: Option<DocumentId>,
@@ -2743,6 +2786,7 @@ impl WorkspaceWindow {
             flat_manual_epoch: 0,
             flat_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             flat_list_ids: Vec::new(),
+            flat_unfiltered_ids: Vec::new(),
             flat_preview_cache: Rc::new(RefCell::new(HashMap::new())),
             flat_preview_in_flight: HashSet::new(),
             search_results_list: ListState::new(0, ListAlignment::Top, px(SEARCH_RESULT_HEIGHT)),
@@ -2760,6 +2804,7 @@ impl WorkspaceWindow {
             activity_rail_drag: None,
             tab_drag: None,
             git_hovered_row: None,
+            git_changes_revealed_path: None,
             editor_surface,
             editor_list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
             editor_list_document: None,
@@ -3173,8 +3218,15 @@ impl WorkspaceWindow {
             self.font_catalog_loading = false;
             match result {
                 Ok(fonts) => {
+                    // The catalog read can land tens of seconds after the window opened, so it must
+                    // not throw a reader who is already scrolling the picker back to the top.
+                    let top = list_top_name(&self.font_picker_list, &self.available_fonts);
                     self.available_fonts = fonts;
-                    self.font_picker_list.reset(self.available_fonts.len());
+                    reset_named_list_keeping_top(
+                        &self.font_picker_list,
+                        top.as_deref(),
+                        &self.available_fonts,
+                    );
                 }
                 Err(message) => {
                     tracing::warn!(%message, "installed font catalog failed");
@@ -5416,6 +5468,8 @@ impl WorkspaceWindow {
         if self.pending_git_rename.is_some() {
             if event.keystroke.key == "escape" {
                 self.pending_git_rename = None;
+                // Cancelled before dispatch: the optimistic name is not coming.
+                self.pending_rename_preview = None;
                 self.app.status_message = Some("Rename cancelled".into());
             }
             cx.stop_propagation();
@@ -6269,6 +6323,18 @@ impl WorkspaceWindow {
                     return;
                 }
             }
+            "up" => {
+                if let Some(edit) = self.rename_edit.as_mut() {
+                    rename_select_toward(edit, false, extend);
+                }
+                return;
+            }
+            "down" => {
+                if let Some(edit) = self.rename_edit.as_mut() {
+                    rename_select_toward(edit, true, extend);
+                }
+                return;
+            }
             "left" => {
                 if let Some(edit) = self.rename_edit.as_mut() {
                     if !extend && let Some(range) = rename_selection_range(edit) {
@@ -6509,6 +6575,26 @@ impl WorkspaceWindow {
             return false;
         }
 
+        // Everything below mutates the window (it takes the lane, arms the preview, sends a request),
+        // so the lane is snapshotted out of `self` first. One clone of two strings per committed
+        // rename is not worth a borrow battle.
+        let edit = edit.clone();
+
+        // The lane is about to close, so the name has to keep being painted by something else. The
+        // preview used to be armed only when the operation was *dispatched*, which left every frame
+        // between here and dispatch — a Git history check, or a save the operation waits for —
+        // painting the old name, and the reader saw it flash (iteration 79, item 6). Arm it now and
+        // disarm it at every refusal below; the preview still never outlives a rename that is not
+        // coming.
+        let rename_is_file = self
+            .vault
+            .tree
+            .node(edit.file_id)
+            .is_some_and(|node| !matches!(&node.kind, VaultNodeKind::Folder));
+        let preview_to =
+            rename_target_relative_path(&edit.relative_path, &edit.value, rename_is_file);
+        self.arm_pending_rename_preview(&edit.relative_path, &preview_to);
+
         // A history-preserving Git rename must be decided before touching the filesystem: after
         // a plain rename the old path is no longer available to `git mv`. Keep folders on the
         // ordinary vault path and only preflight files inside a Git repository owned by this
@@ -6529,6 +6615,7 @@ impl WorkspaceWindow {
                 path: from.0.to_string(),
             };
             if self.git_worker.requests.try_send(request).is_err() {
+                self.pending_rename_preview = None;
                 self.show_notice("Git history check is busy; rename was not started");
                 return false;
             }
@@ -6561,13 +6648,17 @@ impl WorkspaceWindow {
     }
 
     fn begin_file_operation(&mut self, kind: FileOperationKind) {
+        // A refusal here means the rename the reader committed is not going to run, so the optimistic
+        // name it armed must go with it (iteration 79, item 6).
         if self.external_workspace.is_some() && !matches!(&kind, FileOperationKind::Move { .. }) {
+            self.pending_rename_preview = None;
             self.show_notice(
                 "Mirror filenames are identity-managed; move mirrors/folders instead of renaming or trashing them",
             );
             return;
         }
         if self.pending_file_operation.is_some() || self.pending_vault_switch.is_some() {
+            self.pending_rename_preview = None;
             self.show_notice("Another file operation is waiting for save completion");
             return;
         }
@@ -6592,6 +6683,7 @@ impl WorkspaceWindow {
                     )
                 })
         }) {
+            self.pending_rename_preview = None;
             self.app.status_message =
                 Some("Resolve missing/conflicted affected notes before the file operation".into());
             self.show_notice("File operation blocked by unresolved note state");
@@ -12409,6 +12501,32 @@ impl WorkspaceWindow {
                     (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
                 ))
             }
+            ScrollbarKind::Flat => {
+                let bounds = self.flat_list.viewport_bounds();
+                let origin_y = f32::from(bounds.origin.y);
+                let viewport_height = f32::from(bounds.size.height);
+                let item_count = self.flat_list.item_count();
+                if viewport_height <= 0.5 || item_count == 0 {
+                    return None;
+                }
+                let row_height = self.flat_row_height().max(1.0);
+                let total_units = item_count as f32;
+                let visible_units = (viewport_height / row_height).max(1.0).min(total_units);
+                if visible_units >= total_units {
+                    return None;
+                }
+                let top = self.flat_list.logical_scroll_top();
+                let item_ix = top.item_ix.min(item_count.saturating_sub(1));
+                let within = (f32::from(top.offset_in_item).abs() / row_height).clamp(0.0, 0.999);
+                let top_units = item_ix as f32 + within;
+                let max_top_units = total_units - visible_units;
+                Some((
+                    origin_y,
+                    viewport_height,
+                    (visible_units / total_units).clamp(0.0, 1.0),
+                    (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
+                ))
+            }
             ScrollbarKind::Editor => {
                 let bounds = self.editor_list.viewport_bounds();
                 let origin_y = f32::from(bounds.origin.y);
@@ -12623,6 +12741,10 @@ impl WorkspaceWindow {
                 self.disable_sidebar_follow_for_manual_scroll();
                 self.tree_list.scrollbar_drag_started();
             }
+            ScrollbarKind::Flat => {
+                self.disable_sidebar_follow_for_manual_scroll();
+                self.flat_list.scrollbar_drag_started();
+            }
             ScrollbarKind::Editor => {
                 self.disable_read_aloud_follow_for_manual_scroll();
                 self.editor_list.scrollbar_drag_started();
@@ -12663,6 +12785,22 @@ impl WorkspaceWindow {
                     let item_ix = ((max_top_units * target_progress).round() as usize)
                         .min(item_count.saturating_sub(1));
                     self.tree_list.scroll_to(ListOffset {
+                        item_ix,
+                        offset_in_item: px(0.0),
+                    });
+                }
+            }
+            ScrollbarKind::Flat => {
+                let item_count = self.flat_list.item_count();
+                if item_count > 0 {
+                    let row_height = self.flat_row_height().max(1.0);
+                    let visible_units = (viewport_height / row_height)
+                        .max(1.0)
+                        .min(item_count as f32);
+                    let max_top_units = (item_count as f32 - visible_units).max(0.0);
+                    let item_ix = ((max_top_units * target_progress).round() as usize)
+                        .min(item_count.saturating_sub(1));
+                    self.flat_list.scroll_to(ListOffset {
                         item_ix,
                         offset_in_item: px(0.0),
                     });
@@ -12826,6 +12964,7 @@ impl WorkspaceWindow {
         };
         match drag.kind {
             ScrollbarKind::Tree => self.tree_list.scrollbar_drag_ended(),
+            ScrollbarKind::Flat => self.flat_list.scrollbar_drag_ended(),
             ScrollbarKind::Editor => self.editor_list.scrollbar_drag_ended(),
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_ended(),
             ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_ended(),
@@ -12841,6 +12980,7 @@ impl WorkspaceWindow {
     ) -> gpui::Stateful<gpui::Div> {
         let (id, track_id) = match kind {
             ScrollbarKind::Tree => ("tree-scrollbar-thumb", "tree-scrollbar-track"),
+            ScrollbarKind::Flat => ("flat-scrollbar-thumb", "flat-scrollbar-track"),
             ScrollbarKind::Editor => ("editor-scrollbar-thumb", "editor-scrollbar-track"),
             ScrollbarKind::GitHistory => {
                 ("git-history-scrollbar-thumb", "git-history-scrollbar-track")
@@ -14626,19 +14766,48 @@ impl WorkspaceWindow {
     /// the file surface paints the flat list while the runtime panel is still the tree, and the
     /// runtime field is what the *reader* last chose rather than what is on screen.
     fn request_flat_previews(&mut self, cx: &mut Context<Self>) {
-        if !self.effective_flat_two_line() || !self.sidebar_paints_flat_files() {
+        if !self.sidebar_paints_flat_files() {
             return;
         }
-        let row_count = self.flat_list_ids.len();
-        if row_count == 0 {
+        let two_line = self.effective_flat_two_line();
+        // A query is a second reason to read a body: the filter can keep a row for its preview line
+        // (iteration 79, item 12), so those bodies are needed in the single-line list too.
+        let filter_sweep = FLAT_FILTER_MATCHES_PREVIEW && !self.sidebar_filter_folded().is_empty();
+        if !two_line && !filter_sweep {
             return;
         }
-        let window = flat_preview_window(self.flat_list.logical_scroll_top().item_ix, row_count);
+        let mut ids: Vec<FileId> = Vec::new();
+        if two_line {
+            let row_count = self.flat_list_ids.len();
+            if row_count > 0 {
+                let window =
+                    flat_preview_window(self.flat_list.logical_scroll_top().item_ix, row_count);
+                ids.extend_from_slice(&self.flat_list_ids[window]);
+            }
+        }
+        if filter_sweep {
+            // In the reader's own sort order and bounded, so one query cannot turn into a scan of
+            // the whole vault. The filtered ids cannot be used here: a row the name alone hides is
+            // exactly the row whose preview has to be read to find out whether it matches.
+            ids.extend(
+                self.flat_unfiltered_ids
+                    .iter()
+                    .copied()
+                    .take(FLAT_FILTER_PREVIEW_SWEEP_MAX),
+            );
+        }
+        if ids.is_empty() {
+            return;
+        }
+        let mut seen: HashSet<FileId> = HashSet::new();
         let mut missing: Vec<(VaultRelativePath, Option<SystemTime>)> = Vec::new();
         {
             let cache = self.flat_preview_cache.borrow();
-            for id in &self.flat_list_ids[window] {
-                let Some(node) = self.vault.tree.node(*id) else {
+            for id in ids {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(node) = self.vault.tree.node(id) else {
                     continue;
                 };
                 if cache
@@ -14661,14 +14830,25 @@ impl WorkspaceWindow {
         }
         // A vault the reader has scrolled a long way through would otherwise keep one entry per file
         // for the life of the window. Pruning back to the rows the list actually holds is the cheapest
-        // bound that cannot evict a row that is about to be asked for again.
+        // bound that cannot evict a row that is about to be asked for again — which, while a query is
+        // active, includes the rows the sweep reads: evicting those would make the next tick read
+        // them again, for ever.
         if self.flat_preview_cache.borrow().len() > FLAT_PREVIEW_CACHE_MAX {
-            let live = self
+            let mut live = self
                 .flat_list_ids
                 .iter()
                 .filter_map(|id| self.vault.tree.node(*id))
                 .map(|node| node.relative_path.clone())
                 .collect::<HashSet<_>>();
+            if filter_sweep {
+                live.extend(
+                    self.flat_unfiltered_ids
+                        .iter()
+                        .take(FLAT_FILTER_PREVIEW_SWEEP_MAX)
+                        .filter_map(|id| self.vault.tree.node(*id))
+                        .map(|node| node.relative_path.clone()),
+                );
+            }
             self.flat_preview_cache
                 .borrow_mut()
                 .retain(|path, _| live.contains(path));
@@ -15551,7 +15731,8 @@ impl WorkspaceWindow {
         })
         .w_full()
         .h_full()
-        .py_2();
+        .pt(rems(SIDEBAR_LIST_TOP_INSET / 16.0))
+        .pb(rems(SIDEBAR_LIST_BOTTOM_INSET / 16.0));
 
         let scrollbar = self.render_scrollbar(ScrollbarKind::Tree, cx);
         div()
@@ -15581,23 +15762,47 @@ impl WorkspaceWindow {
         // is nothing to walk and no ancestors to preserve.
         let external_entries = self.external_entry_statuses();
         let filter = self.sidebar_filter_folded();
-        let rows: Arc<[VaultNode]> = flat_files_with_manual_order(
+        let ordered = flat_files_with_manual_order(
             &self.vault.tree,
             self.vault.flat_file_sort,
             &self.vault_metadata.manual_flat_file_order,
-        )
-        .into_iter()
-        // The filter matches the *painted* name -- the virtual mirror name for a managed entry --
-        // exactly as the tree's own filter does, so a query cannot select a row that then shows no
-        // mark, and a Temporary file is found by the name the reader knows it by.
-        .filter(|node| {
-            filter.is_empty()
-                || flat_node_display_name(&external_entries, node)
+        );
+        // Kept before the filter runs, because the preview half of the filter needs to read bodies
+        // for rows the name alone would hide (iteration 79, item 12).
+        self.flat_unfiltered_ids = ordered.iter().map(|node| node.id).collect();
+        // The preview cache is an `Rc<RefCell<..>>` the paint phase also reads; borrowing it here is
+        // a short read that ends before any row closure is built.
+        let previews_for_filter = self.flat_preview_cache.clone();
+        let match_preview = FLAT_FILTER_MATCHES_PREVIEW && !filter.is_empty();
+        let rows: Arc<[VaultNode]> = ordered
+            .into_iter()
+            // The filter matches the *painted* name -- the virtual mirror name for a managed entry
+            // -- exactly as the tree's own filter does, so a query cannot select a row that then
+            // shows no mark, and a Temporary file is found by the name the reader knows it by.
+            //
+            // It also matches the preview line when one has been read (iteration 79, item 12): the
+            // second line is painted text, so a row kept for it marks the text that kept it. A row
+            // whose preview has not been read yet matches on its name only and is re-examined when
+            // the read lands, which is why the sweep asks for those bodies while a query is active.
+            .filter(|node| {
+                if filter.is_empty() {
+                    return true;
+                }
+                if flat_node_display_name(&external_entries, node)
                     .to_lowercase()
                     .contains(&filter)
-        })
-        .collect::<Vec<_>>()
-        .into();
+                {
+                    return true;
+                }
+                match_preview
+                    && previews_for_filter
+                        .borrow()
+                        .get(&node.relative_path)
+                        .and_then(|entry| entry.preview.as_ref())
+                        .is_some_and(|preview| preview.to_lowercase().contains(&filter))
+            })
+            .collect::<Vec<_>>()
+            .into();
         self.sync_flat_list_rows(&rows);
         self.restore_pending_flat_scroll(&rows);
         self.reveal_pending_flat_file(&rows);
@@ -16009,6 +16214,15 @@ impl WorkspaceWindow {
                     .gap_1()
                     .child(name_lane)
                     .child(actions);
+                // The same mark the name gets, on the text that put the row on screen
+                // (iteration 79, item 12). Measured against the **clipped** preview, because a
+                // range computed in the untruncated body would point past what is painted; a match
+                // that fell off the end simply has no mark to draw, and the row is still there.
+                let preview_highlights = if FLAT_FILTER_MATCHES_PREVIEW {
+                    filter_match_highlights(&flat_filter, &preview_text)
+                } else {
+                    Vec::new()
+                };
                 let second_line = div()
                     .w_full()
                     .h(rems(FLAT_TWO_LINE_LINE_HEIGHT / 16.0))
@@ -16017,7 +16231,7 @@ impl WorkspaceWindow {
                     .whitespace_nowrap()
                     .text_size(preview_text_size)
                     .text_color(TEXT_MUTED)
-                    .child(preview_text);
+                    .child(StyledText::new(preview_text).with_highlights(preview_highlights));
                 row.child(first_line).child(second_line)
             } else {
                 row.child(name_lane).child(actions)
@@ -16067,8 +16281,11 @@ impl WorkspaceWindow {
         })
         .w_full()
         .h_full()
-        .py_2();
+        .pt(rems(SIDEBAR_LIST_TOP_INSET / 16.0))
+        .pb(rems(SIDEBAR_LIST_BOTTOM_INSET / 16.0));
 
+        // The flat list's own scrollbar, the tree's twin (iteration 79, item 2).
+        let scrollbar = self.render_scrollbar(ScrollbarKind::Flat, cx);
         div()
             .id("flat-files-surface")
             .relative()
@@ -16076,6 +16293,7 @@ impl WorkspaceWindow {
             .min_h(rems(0.0 / 16.0))
             .h_full()
             .child(files)
+            .child(scrollbar)
     }
 
     fn ordered_activity_rail_system_keys(&self) -> Vec<String> {
@@ -21085,7 +21303,12 @@ impl WorkspaceWindow {
         };
         let selected = self.font_family_for_target(target).to_owned();
         if self.font_picker_list.item_count() != self.available_fonts.len() {
-            self.font_picker_list.reset(self.available_fonts.len());
+            let top = list_top_name(&self.font_picker_list, &self.available_fonts);
+            reset_named_list_keeping_top(
+                &self.font_picker_list,
+                top.as_deref(),
+                &self.available_fonts,
+            );
         }
         let fonts = Arc::new(self.available_fonts.clone());
         let weak = cx.weak_entity();

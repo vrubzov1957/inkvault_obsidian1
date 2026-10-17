@@ -282,6 +282,13 @@ impl WorkspaceWindow {
         self.add_word_to_dictionary(&word, cx);
     }
 
+    /// Start the hover card for a file row.
+    ///
+    /// This is the **single** gate for the feature (iteration 79, item 10): the tree, the flat list,
+    /// the Git list, the header and the tabs all funnel through here, so a profile that turns the
+    /// card off cannot be bypassed by a surface that forgot to ask. The refusal is silent on
+    /// purpose — the reader asked for no card, and a notice per hover would be the card in another
+    /// shape.
     pub(super) fn begin_file_tooltip(
         &mut self,
         key: String,
@@ -291,6 +298,18 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.effective_file_tooltips() {
+            // Cancelling rather than returning alone: a hover that started while the row was on may
+            // still be in flight, and the generation is what makes its timer a no-op.
+            self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);
+            self.file_tooltip_pending_key = None;
+            self.file_tooltip_pending_preview = None;
+            self.file_tooltip_pending_details = None;
+            if self.file_tooltip_overlay.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
         self.file_tooltip_generation = self.file_tooltip_generation.wrapping_add(1).max(1);
         let generation = self.file_tooltip_generation;
         self.file_tooltip_pending_key = Some(key.clone());

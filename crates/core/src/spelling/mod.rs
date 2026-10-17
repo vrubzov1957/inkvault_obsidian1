@@ -26,7 +26,7 @@ pub mod user_dict;
 
 pub use cache::{Candidate, EditKind, TokenCache, TokenFacts};
 pub use candidates::capitalize;
-pub use case::{case_correction, starts_sentence};
+pub use case::{case_correction, line_prefix_opens_block, starts_sentence};
 pub use dictionaries::{
     Dictionaries, DictionaryError, DictionaryStatus, dictionaries, fingerprint, status,
 };

@@ -429,6 +429,7 @@ mod tests {
             shell_soft_overrides: ShellSoftOverrides {
                 spellcheck: Some(false),
                 correction_popup: None,
+                file_tooltips: None,
             },
             ..VaultPresentationSettings::default()
         });
@@ -457,6 +458,7 @@ mod tests {
             ShellSoftOverrides {
                 spellcheck: Some(false),
                 correction_popup: None,
+                file_tooltips: None,
             }
         );
     }
