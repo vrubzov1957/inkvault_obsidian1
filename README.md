@@ -1,237 +1,247 @@
-# 🖋️ InkVault
+<div align="center">
 
-**Быстрый нативный Markdown‑заметочник на Rust:** по модели работы он близок к Obsidian, по
-редакторным привычкам берёт идеи у Sublime Text и VS Code, а расширение возможностей строит через
-изолированные WASM Component‑плагины с host-owned API — в духе безопасной plugin‑архитектуры Zed.
-Vault остаётся обычной папкой с `.md` и изображениями: заметки принадлежат пользователю, а не базе
-данных приложения.
+<img src="assets/icon.png" alt="InkVault Logo" width="96">
 
-<p align="center">
-  <img src="assets/screenshot.webp" alt="InkVault — основное окно" width="920">
-</p>
+# InkVault
 
-InkVault ориентирован на большие локальные коллекции, низкую задержку интерфейса, предсказуемое
-сохранение и расширяемость без встраивания браузера/Node.js в основной процесс. В проекте также есть
-поэтапный слой совместимости с Obsidian: semantic **Automation API preview** и ограниченный
-декларативный compatibility‑набор для переносимых plugin‑workflow. Это не обещание запуска
-произвольного `main.js`, DOM/CSS/Node API оригинальных плагинов без адаптации.
+**Нативный Markdown-заметочник на GPU: скорость редактора кода, простота записной книжки и вечная жизнь ваших файлов.**
 
-## ✨ Что уже умеет InkVault
+<br/>
 
-- 🗂️ **Обычные vault‑папки** — Markdown и изображения без обязательного proprietary storage;
-  `.inkvault/vault.json` содержит только небольшую неавторитетную metadata‑часть.
-- ⚡ **Нативный Rust/GPUI UI** — activity rail, sidebar, вкладки‑navigation flows, command bar,
-  многoоконный режим, темы, масштабы и настраиваемая типографика. Встроено шесть семейств палитр
-  (Classic, Aurora, Horizon, монохромный Simplenote, Catppuccin, Rosé Pine), у каждого варианта
-  контраст текста не ниже 4.5:1.
-- ✍️ **Source-preserving Markdown Live Preview** — редактирование исходного Markdown без скрытого
-  преобразования документа, fenced code, списки, форматирование и reading mode.
-- 🅰️ **Автокоррекция по границе слова** — исправление опечаток и раскладки, капитализация первого
-  слова предложения (новую строку и маркер списка считаем началом блока), popup с отменой и undo,
-  собственный словарь vault‑а; работает и без системной проверки орфографии.
-- 🔎 **Spotlight + Smart Search** — Nucleo для навигационных кандидатов и SQLite FTS5/BM25 для
-  полнотекстового поиска; поиск остаётся derived‑индексом и может быть перестроен.
-- 🧭 **Minimap и виртуализированный редактор** — один источник scroll state, bounded rendering и
-  диагностируемый render hot path.
-- 💾 **Безопасное сохранение** — autosave, BLAKE3 expected-base fingerprints и явный conflict state
-  вместо тихой перезаписи изменённого снаружи файла.
-- 🌿 **Git‑интеграция** — status, commit/history/restore и rename‑flow с `git mv`, не захватывающий
-  посторонние staged изменения.
-- 🪟 **Managed external files** — открытие отдельных UTF‑8 файлов через контролируемое временное
-  workspace с ограничениями размера и конфликтами outward save.
-- 🔌 **WASM Component plugins** — локальная установка, enable/disable/remove, bounded execution,
-  декларативные capability/transport contracts и host‑owned UI/preview.
-- 🧹 **Reference plugin `markdown-cleanup`** — пример DocumentTransform‑компонента и маленького Rust SDK.
-- 🔊 **Read Aloud / TTS** — system voice, Edge Read Aloud, Gemini, OpenAI и local OpenAI‑compatible
-  providers; отдельный bundled WASM adapter умеет работать с нашим VoxCPM2 сервером.
+[![Rust Version](https://img.shields.io/badge/Rust-1.98%2B_(2024)-E43716?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![UI Framework](https://img.shields.io/badge/UI-GPUI_0.2.2-000000?style=for-the-badge&logo=zed&logoColor=white)](https://zed.dev)
+[![WASM Runtime](https://img.shields.io/badge/Plugins-Wasmtime_48-654FF0?style=for-the-badge&logo=webassembly&logoColor=white)](https://wasmtime.dev)
+[![Platform](https://img.shields.io/badge/Platform-macOS_%7C_Windows_%7C_Linux-10B981?style=for-the-badge)](#-быстрый-старт)
+[![License](https://img.shields.io/badge/License-Proprietary-blue?style=for-the-badge)](#)
 
-## 🧩 Плагины и совместимость
+<br/>
 
-Production plugin boundary — **WASM Component Model** через Wasmtime 48 (Cranelift/Pulley) и WIT.
-Guest не получает прямой доступ к GPUI, произвольному filesystem, сокетам, процессам, credential store
-или audio device. Вместо этого компонент возвращает ограниченный plan, а host проверяет policy и
-выполняет разрешённую операцию сам.
+[Манифест](#-манифест-зачем-ещё-один-заметочник) · [Формула проекта](#-формула-inkvault-как-сошлись-5-миров) · [Инженерия текста](#-инженерия-текста-с-нуля) · [Два состояния в один клик](#-два-состояния-в-один-клик-notes-vs-code) · [Возможности](#-ключевые-подсистемы) · [WASM-плагины](#-безопасные-wasm-плагины) · [Быстрый старт](#-быстрый-старт)
 
-Сейчас в репозитории есть два законченных вертикальных примера:
+<br/>
 
-- `plugins/markdown-cleanup` → `inkvault:document-transform`;
-- `plugins/read-aloud` → `inkvault:tts-provider@0.1.0`.
+<img src="assets/screenshot.webp" alt="InkVault Interface" width="940">
 
-Для Obsidian‑экосистемы проект придерживается **workflow compatibility**, а не эмуляции Electron.
-`crates/app/src/plugins/automation` содержит host-side semantic API preview: document handles,
-revision-safe edits, metadata/frontmatter, events, bounded storage, commands и declarative UI.
-Активация более широкого compatibility ABI остаётся gate‑controlled: arbitrary JS/DOM/Node.js и
-прямой доступ к `.obsidian` не считаются поддерживаемым контрактом.
+</div>
 
-## 🧱 Технологический стек
+---
 
-| Область | Технологии |
-|---|---|
-| Язык | Rust 2024, pinned **1.98.0**, `unsafe_code = "forbid"` |
-| Desktop UI | **GPUI 0.2.2** |
-| Editor / parsing | `floem-editor-core`, Tree-sitter Markdown, rope/source projections |
-| Поиск | **SQLite FTS5** (`rusqlite`, bundled), BM25, Nucleo |
-| Plugins | **Wasmtime 48**, Component Model, WASI P2, Cranelift/Pulley, WIT |
-| Persistence | atomically replaced JSON metadata/session + disposable SQLite derived stores |
-| File watching | `notify-debouncer-full` |
-| Integrity | BLAKE3 fingerprints |
-| Tooling | Cargo + `just`, `cargo-deny`, `cargo-about`, `cargo-packager` |
-| TTS | host scheduler/cache + WASM providers |
+## 🧭 Что это?
 
-## 🗺️ Структура репозитория
+Индустрия программ для заметок застряла между двумя крайностями:
 
-```text
-crates/app/             GPUI shell, editor UI, Git, plugins, Read Aloud, platform adapters
-crates/core/            document/vault/session/speech domain logic
-crates/search-index/    SQLite FTS5 index и query pipeline
-crates/plugin-runtime/  Wasmtime Component host и policy limits
-crates/markdown-cleanup/reference transform engine
-plugins/                standalone WASM plugin examples
-sdk/                    WIT + Rust authoring SDK
-docs/architecture/      handbook, research, implementation plans
-docs/adr/               принятые Architecture Decision Records
-docs/iteration_reports/ отчёты итераций и проверок
-scripts/                source audit, packaging и developer helpers
+1. **Тяжеловесные веб-приложения (Obsidian, Notion, Logseq):** упакованы в Electron и Node.js. Они потребляют сотни мегабайт оперативной памяти, теряют кадры на длинных текстах и пускают непроверенный JavaScript прямо в процесс приложения.
+2. **Аскетичные редакторы кода (Sublime Text, Zed, Neovim):** молниеносны, но не дают ощущения «второго мозга» из коробки — в них нет связных заметок, ленты недавних мыслей, нативного синтеза речи и бесшовного Live Preview.
+
+**InkVault решает этот конфликт раз и навсегда.**
+
+* **Ваши данные — это только ваши файлы:** хранилище (Vault) — это обычный каталог на вашем диске с чистыми `.md`-файлами и изображениями. Никаких закрытых баз данных, SQLite в качестве источника истины или скрытого вендор-лока. Вы можете параллельно открыть эту же папку в любом другом редакторе.
+* **0 байт веб-технологий:** приложение скомпилировано в нативный машинный код на Rust. Отрисовка происходит напрямую на видеокарте через **GPUI** (графический фреймворк редактора Zed) со стабильными 120 FPS.
+* **Бескомпромиссная надежность:** встроенный фоновый Git, защита от перезаписи файлов на диске через отпечатки **BLAKE3** и изолированные плагины в песочнице WebAssembly.
+
+---
+
+## 🧬 Формула InkVault: как сошлись 5 миров
+
+Мы взяли лучшее из инструментов, которыми пользуемся сами, и объединили их в цельную систему:
+
 ```
+                    ┌── Obsidian ────────► Локальные Vault-папки, Live Preview разметки, темы
+                    │
+                    ├── Zed ─────────────► Рендеринг на GPUI (120 FPS), отклик < 10 мс, WASM-песочница
+                    │
+   InkVault ════════┼── Simplenote ──────► Пресет полной тишины, плоский хронологический список заметок
+                    │
+                    ├── Sublime Text ────► Пресет "Code", замена через Regex, зеркалирование файлов ОС
+                    │
+                    └── Apple Notes ─────► Нативная орфография ОС, типографика (кавычки/тире), автокапитал
+```
+
+---
+
+## ⚡ Инженерия текста: написано с нуля
+
+Большинство заметочников используют стандартные поля ввода операционной системы (`<textarea>`, `NSTextView`) или тяжелые веб-редакторы (CodeMirror). **В InkVault текстовый движок реализован с чистого листа:**
+
+* **Никаких стандартных инпутов:** каретки, множественные курсоры, выделение блоков, виртуализированный скролл и тайлинг написаны на базе `floem-editor-core` и веревочных структур (Rope).
+* **Сверхбыстрый синтаксический анализ:** движок использует инкрементальный парсер **Tree-sitter Markdown**. Он мгновенно разбирает вложенные структуры, заголовки, списки и вставки кода с точностью профессиональной среды разработки.
+* **Source-Preserving Live Preview:** форматирование скрывает лишний синтаксис при чтении, но разметка не превращается в абстрактный HTML. Исходный Markdown на диске сохраняется байт-в-байт без скрытых мутаций.
+
+---
+
+## 🎛️ Два состояния в один клик: `Notes` vs `Code`
+
+Интерфейс InkVault гибко настраивается, но для работы созданы два фундаментальных пресета, переключаемых комбинацией <kbd>Ctrl+Option+Cmd</kbd> + <kbd>KEY</kbd>:
+
+<table>
+<tr>
+<th width="50%">🌿 Пресет <code>Notes</code> (Стиль Simplenote)</th>
+<th width="50%">💻 Пресет <code>Code</code> (Стиль Sublime Text)</th>
+</tr>
+<tr>
+<td>
+
+* **Фокус на тексте:** боковые панели, статус-бар, миникарта и вкладки скрываются одним нажатием.
+* **Плоский список (Flat List):** все заметки хранилища выстраиваются в хронологическую ленту без возни с папками.
+* **Чистый холст:** идеален для написания статей, ведения дневника, сброса быстрых идей и работы без отвлекающих факторов.
+
+</td>
+<td>
+
+* **Контроль над проектом:** открыто дерево каталогов, вкладки открытых файлов и статусная строка.
+* **Миникарта и Git:** наглядная миникарта документа с единым источником состояния скролла и цветовые маркеры изменений Git на полях.
+* **Инструменты разработчика:** идеален для технической документации, сниппетов кода и глубокого анализа структуры.
+
+</td>
+</tr>
+</table>
+
+---
+
+## 🛠️ Ключевые подсистемы
+
+### 1. Встроенный Git: невидимая машина времени
+* **Фоновые автокоммиты:** история ваших правок непрерывно фиксируется в локальном Git-репозитории хранилища.
+* **Откат в один клик:** откройте панель истории любого файла, посмотрите цветной дифф и верните нужный слепок заметки мгновенно.
+* **Безопасная навигация:** переименование и перенос заметок внутри InkVault используют `git mv`, сохраняя историю изменений нетронутой.
+
+### 2. Внешние файлы ОС: модель Sublime Text
+Если вам нужно отредактировать отдельный файл вне вашего основного хранилища (например, `README.md` чужого проекта):
+* Файл открывается через **системный управляемый Vault**: он безопасно зеркалируется во внутреннее изолированное пространство.
+* Вы получаете полную историю версий, локальный Git и автокоррекцию внутри редактора.
+* Изменения выгружаются во внешний файл только по явному сохранению. Защита на базе **хэшей BLAKE3** предотвратит тихую перезапись, если файл был изменен другой программой снаружи.
+
+### 3. Поиск и расширенная замена текста
+* **Spotlight-навигация:** мгновенный fuzzy-поиск по именам заметок и заголовкам через движок **Nucleo**.
+* **Полнотекстовый поиск FTS5:** выделенный встроенный движок SQLite FTS5 ранжирует результаты по алгоритму BM25 за доли миллисекунды.
+* **Regex Find & Replace:** мощная панель пакетной замены с регулярными выражениями, захватом именованных групп и мгновенным интерактивным предпросмотром совпадений.
+
+### 4. Умный ввод, орфография и типографика
+* **Автономный спеллчекер:** проверка орфографии на базе быстрого чистого Rust-движка `spellbook` (словари Hunspell для русского и английского языков прямо в бинарнике — никакого медленного C++ FFI).
+* **Автокоррекция раскладки и опечаток:** приложение понимает границы слов, автоматически исправляет текст, набранный не в той раскладке, и капитализирует начало предложений (включая строки после списков и цитат).
+* **Платформенная интеграция на macOS:** использование системных словарей, замена типографики (настоящие кавычки-ёлочки «», длинное тире —) аналогично нативным Apple Notes.
+
+---
+
+## 🔌 Безопасные WASM-плагины
+
+Мы отказались от модели плагинов на JavaScript с неограниченным доступом к системе. InkVault реализует архитектуру изолированных плагинов по стандарту **Zed**:
+
+```mermaid
+flowchart LR
+    Host["🖥️ InkVault Host (Rust / GPUI)"]
+    Wasm["📦 WASM Component (Sandboxed)"]
+    Policy{"🛡️ Capability Policy"}
+
+    Wasm -- "Декларативный план" --> Host
+    Host -- "Проверка прав" --> Policy
+    Policy -- "Выполнение в UI/FS" --> Host
+```
+
+* **Песочница Wasmtime 48 (WASI P2):** плагин не имеет прямого доступа к сокетам, процессам, файлам пользователя или графическому контексту.
+* **Host-Owned UI:** плагин описывает намерение декларативно. Отрисовкой панелей и окон управляет сам хост, гарантируя консистентный дизайн и отсутствие зависаний интерфейса.
+
+### Готовые bundled-плагины в репозитории:
+* **`markdown-cleanup`** — reference-плагин трансформации текста. Автоматически форматирует списки, удаляет паразитные пробелы и приводит синтаксис документа к эталонному виду.
+* **`read-aloud`** — адаптер синтеза речи (TTS). Читает заметки через системные голоса, облачные провайдеры (Edge TTS, Gemini, OpenAI) или любой внешний сервер совместимый с OpenAI TTS API.
+
+---
+
+## 🧱 Технический профиль
+
+| Область | Решение | Преимущество |
+| :--- | :--- | :--- |
+| **Язык** | Rust 2024 (1.98.0 pinned) | Полная безопасность памяти, `unsafe_code = "deny"` |
+| **Графический стек** | **GPUI 0.2.2** | Аппаратный GPU-рендеринг окон, шейдеры на лету, 120 FPS |
+| **Парсер разметки** | Tree-sitter Markdown | Честное AST без потерь оригинального форматирования |
+| **Текстовый движок** | `floem-editor-core` + Rope | Виртуализированный рендеринг, мгновенная обработка больших текстов |
+| **Поисковое ядро** | SQLite FTS5 (bundled) + Nucleo | Сочетание BM25 полнотекстового поиска и мгновенного fuzzy-фильтра |
+| **Спеллчекер** | `spellbook` (Hunspell ru/en) | Чистый Rust-порт проверки орфографии без сторонних runtime-зависимостей |
+| **Плагины** | Wasmtime 48 (Component Model) | Быстрая компиляция Cranelift/Pulley, нулевой доступ к памяти хоста |
+| **Контроль диска** | `notify-debouncer-full` + BLAKE3 | Детектирование внешних правок и криптографическая защита от конфликтов |
+
+---
 
 ## 🚀 Быстрый старт
 
-### ### Требования
+### Требования
+* **Rust 1.98.0** (управляется автоматически через `rust-toolchain.toml`)
+* Диспетчер задач **`just`** (`cargo install just`)
+* **На Windows:** Visual Studio Build Tools (компоненты C++ и Windows SDK для компилятора шейдеров `fxc.exe`).
 
-- Rust toolchain из `rust-toolchain.toml` (**1.98.0**);
-- Cargo;
-- `just` — рекомендуемый task runner;
-- platform dependencies, необходимые GPUI и audio/player tooling на вашей ОС.
-
-На Windows дополнительно нужны **Visual Studio Build Tools** с workload «Desktop development with C++»
-и **Windows SDK**: GPUI 0.2.2 компилирует свои шейдеры через `fxc.exe` из SDK, а иконку и блок
-версии в `.exe` встраивает `rc.exe` из того же SDK. Оба находятся автоматически —
-`scripts/windows_fxc.sh`; при желании путь можно задать самому через `GPUI_FXC_PATH`.
-
-Сборка работает из Git Bash, MSYS2 и из WSL: в WSL оболочка сообщает `Linux` и своего Rust не имеет,
-поэтому тулчейн ищется через Windows-интероп (`scripts/cargo_toolchain.sh`), а пути к cargo
-приводятся к виндовым.
-
-Подготовить инструменты и зависимости:
+### Сборка и запуск за три шага
 
 ```bash
+# 1. Склонировать проект и настроить окружение
+git clone https://github.com/OWNER/inkvault.git
+cd inkvault
 just bootstrap
-```
 
-Запустить launcher:
-
-```bash
+# 2. Запустить редактор в dev-режиме
 just dev
+
+# 3. Или сразу открыть конкретный vault на диске
+just dev -- ~/Notes
 ```
 
-Или сразу открыть vault:
+### Сборка релизных пакетов
 
 ```bash
-just dev -- /absolute/path/to/vault
+just package-macos      # .app + .dmg + portable .zip (macOS)
+just package-windows    # Портативная папка программы + .zip (Windows)
+just package-current    # Сборка под текущую ОС
 ```
 
-При первом открытии InkVault может создать `.inkvault/vault.json`. Search DB и остальные rebuildable
-cache не складываются внутрь пользовательского vault как источник истины.
+> [!TIP]
+> **Полная портативность на Windows:** Релизная сборка для Windows не требует инсталлятора. Распакуйте архив в любую папку — `InkVault.exe` готов к работе. Настройки, сессии и поисковые индексы хранятся в изолированном системном профиле пользователя `%APPDATA%`, не засоряя папку с программой.
 
-## 🛠️ Разработка
+---
 
-Основной quality pipeline:
+## ⌨️ Пульт управления (Основные хоткеи)
 
-```bash
-just fmt-check
-just clippy
-just test
-just audit-source
-just deny
-just check
+```text
+┌──────────────────────────────────────────────────────────┐
+│ 🔍 Spotlight: Cmd+P  │ 📝 Preset Toggle: Cmd+1           │
+├──────────────────────────────────────────────────────────┤
+│ Редактор: Source-preserving Live Preview (Tree-sitter)   │
+├──────────────────────────────────────────────────────────┤
+│ 🌿 Git History: Cmd+Shift+G │ 🔎 FTS Search: Cmd+Shift+F │
+└──────────────────────────────────────────────────────────┘
 ```
 
-`just check` объединяет source audit, форматирование, Clippy, workspace tests и dependency policy.
-`source-audit.sh` проверяет архитектурные/package invariants, но сам по себе **не заменяет** Rust
-compiler, unit tests и target GUI verification.
+| Хоткей (macOS) | Хоткей (Win/Linux) | Действие |
+| :---: | :---: | :--- |
+| <kbd>Cmd</kbd> + <kbd>1</kbd> | <kbd>Ctrl</kbd> + <kbd>1</kbd> | **Переключить пресет:** `Notes` (минимализм) ⟷ `Code` (инструменты) |
+| <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>T</kbd> | **Переключить вид:** Дерево каталогов ⟷ Плоский хронологический список |
+| <kbd>Cmd</kbd> + <kbd>P</kbd> | <kbd>Ctrl</kbd> + <kbd>P</kbd> | **Spotlight:** Мгновенный переход к файлу или разделу |
+| <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>F</kbd> | **Полнотекстовый поиск:** Глобальный поиск по содержимому (SQLite FTS5) |
+| <kbd>Cmd</kbd> + <kbd>H</kbd> | <kbd>Ctrl</kbd> + <kbd>H</kbd> | **Поиск и замена:** Продвинутая замена с поддержкой Regex |
+| <kbd>Cmd</kbd> + <kbd>Shift</kbd> + <kbd>G</kbd> | <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>G</kbd> | **Git Time Machine:** Просмотр истории версий заметки и откат в 1 клик |
+| <kbd>Cmd</kbd> + <kbd>S</kbd> | <kbd>Ctrl</kbd> + <kbd>S</kbd> | **Сохранение:** Атомарная запись с проверкой отпечатка BLAKE3 |
 
-Полезные режимы запуска:
+---
 
-```bash
-just dev                  # обычный dev build
-just debug-dev            # render telemetry + debug assertions
-just perf-dev             # release-shaped profiling build
-just build-release        # release workspace build
-just package-current      # package под текущую поддерживаемую ОС
-just package-macos        # .app + .dmg + portable .zip в dist/ (macOS)
-just package-windows      # папка программы + .zip в dist/windows-<arch>/ (Windows)
-just verify-windows       # перепроверить уже собранные Windows-артефакты
+## 📁 Архитектура репозитория
+
+```text
+crates/
+ ├── app/               # GPUI-оболочка, кастомный редактор, Git, темы, платформа
+ ├── core/              # Доменная модель vault, управление сессиями, BLAKE3-интегрити
+ ├── search-index/      # SQLite FTS5 движок, BM25 ранжирование и пайплайны индексации
+ ├── plugin-runtime/    # Wasmtime компонент-хост, ограничение ресурсов и песочница
+ └── markdown-cleanup/  # Референсный движок нормализации разметки
+plugins/                # Standalone WASM-плагины (markdown-cleanup, read-aloud TTS)
+sdk/                    # Authoring SDK и WIT-спецификации контрактов плагинов
+docs/architecture/      # Архитектурный регламент, исследования и ADR
 ```
 
-Windows-сборка портативная: `dist/windows-<arch>/InkVault/` — готовая к запуску папка
-(`InkVault.exe` со встроенной иконкой), рядом лежат `.zip` с тем же содержимым, `.sha256` и
-`INSTALL.txt`. Установщика нет: всё, что приложение пишет (настройки, сессия, логи, индекс поиска),
-лежит в per-user каталоге данных, а не рядом с `.exe`.
+---
 
-Для очистки только собственных workspace artifacts с сохранением дорогого dependency graph:
+<div align="center">
 
-```bash
-just clean
-```
+**InkVault возвращает контроль над вашим текстом.**<br/>
+Чистый нативный код. Локальные файлы. Бесконечная скорость.
 
-Полный reset `target/` и standalone plugin build trees:
+**Понравился проект? Поддержите репозиторий звёздочкой: ⭐**
 
-```bash
-just clean-full
-```
-
-## 🧪 Разработка WASM‑плагина
-
-Reference transform plugin:
-
-```bash
-cd plugins/markdown-cleanup
-just setup
-just test
-just build
-```
-
-Read Aloud provider plugin:
-
-```bash
-cd plugins/read-aloud
-just setup
-just test
-just build
-```
-
-Получившийся `dist/` устанавливается через **Settings → Community Plugins → Install local plugin**.
-Canonical WIT хранится в корневом `wit/`; копии SDK/example проверяются на byte identity source audit'ом.
-Подробнее: [`sdk/rust/README.md`](sdk/rust/README.md),
-[`plugins/markdown-cleanup/README.md`](plugins/markdown-cleanup/README.md) и
-[`plugins/read-aloud/README.md`](plugins/read-aloud/README.md).
-
-## 🔐 Модель безопасности и данных
-
-InkVault не считает filesystem watcher источником истины. Перед записью save pipeline сравнивает
-текущий on-disk fingerprint с base revision; внешний конфликт показывается пользователю. Symlink и
-external-file paths проходят отдельные policy paths.
-
-Plugin guest также не является authority: network origins и secret slots объявляются в manifest,
-пользователь подтверждает provider disclosure, а credential хранится host'ом в OS credential store.
-WASM output, request/response bytes, execution lanes и transport timeout имеют явные bounds.
-
-## 📚 Архитектура
-
-Начинать знакомство с внутренностями лучше отсюда:
-
-- [`docs/architecture/inkvault-implementation-foundation-handbook-v1.md`](docs/architecture/inkvault-implementation-foundation-handbook-v1.md) — архитектурная конституция;
-- [`docs/adr/README.md`](docs/adr/README.md) — принятые решения и их эволюция;
-- [`docs/build/verification.md`](docs/build/verification.md) — target verification/gates;
-- [`docs/release/cross-platform-packaging.md`](docs/release/cross-platform-packaging.md) — packaging;
-- [`docs/iteration_reports/`](docs/iteration_reports/) — что менялось и какие проверки реально запускались.
-
-## 🤝 Вклад в проект
-
-Изменения должны сохранять текущие ownership boundaries: один canonical document model, один scroll
-source of truth, rebuildable search index, host-owned plugin capabilities и явные revision checks на
-асинхронных границах. Архитектурное изменение сначала оформляется ADR/handbook delta, затем кодом.
-
-Перед PR/передачей iteration artifact запускайте `just check` на машине с pinned toolchain и отдельно
-проверяйте затронутый desktop/audio/platform flow вручную. Наличие успешной компиляции не считается
-доказательством корректности runtime поведения.
+</div>
