@@ -31,21 +31,22 @@ pub(super) fn profile_menu_row_label(profile: ShellProfile) -> &'static str {
 ///
 /// The hint sits at the trailing edge of the profile row, so the keyboard route is readable where
 /// the pointer route lives: a reader who never opens Settings still meets the chord every time
-/// they open this menu. macOS names its modifiers with glyphs, everything else with words; both
-/// spellings name the same three bindings in `keymap.rs` (`Cmd/Ctrl+Alt+S`, `C`, `N` — the profile
-/// initials, because the digit family was taken by the headings).
+/// they open this menu. The chord carries all three modifiers -- `Cmd+Ctrl+Alt+<letter>` -- because
+/// the two-modifier spelling was consumed by the OS on `N` and never reached the window; with
+/// three modifiers no system binding competes. macOS names its modifiers with glyphs, everything
+/// else with words; both spellings name the same three bindings in `keymap.rs`.
 pub(super) fn profile_menu_row_hint(profile: ShellProfile) -> &'static str {
     if cfg!(target_os = "macos") {
         match profile {
-            ShellProfile::Standard => "⌘⌥S",
-            ShellProfile::Code => "⌘⌥C",
-            ShellProfile::Notes => "⌘⌥N",
+            ShellProfile::Standard => "⌃⌥⌘S",
+            ShellProfile::Code => "⌃⌥⌘C",
+            ShellProfile::Notes => "⌃⌥⌘N",
         }
     } else {
         match profile {
-            ShellProfile::Standard => "Ctrl+Alt+S",
-            ShellProfile::Code => "Ctrl+Alt+C",
-            ShellProfile::Notes => "Ctrl+Alt+N",
+            ShellProfile::Standard => "Ctrl+Alt+Win+S",
+            ShellProfile::Code => "Ctrl+Alt+Win+C",
+            ShellProfile::Notes => "Ctrl+Alt+Win+N",
         }
     }
 }

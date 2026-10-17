@@ -106,3 +106,4 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0100: Iteration 80 — the find panel is a composition row, three chrome rows become writable, and the tail padding stops lying to the scrollbar](0100-iteration-80-the-find-panel-is-a-composition-row-and-the-chrome-rows-are-writable.md)
 - [ADR-0101: Iteration 80 correction — the active find match is stated by every theme](0101-iteration-80-correction-the-active-find-match-is-stated-by-every-theme.md)
 - [ADR-0102: Iteration 80 second — the profile chords are the initials, and the menu names them](0102-iteration-80-second-the-profile-chords-are-the-initials-and-the-menu-names-them.md)
+- [ADR-0103: Iteration 80 third — the profile chords carry Control, because the OS was eating them](0103-iteration-80-third-the-profile-chords-carry-control-because-the-os-was-eating-them.md)

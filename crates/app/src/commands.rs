@@ -50,8 +50,8 @@ actions!(
         // The three shell profiles (ADR-0094). One action per profile rather than one action with
         // a payload: a unit action is what `KeyBinding::new` binds and what the menu row dispatches,
         // and the profile order in `ShellProfile::ALL` is a layout fact, not something a keymap
-        // entry should carry. The chords are the profile initials in the `Cmd+Alt+` family that
-        // already holds the app-level commands; see `keymap.rs` for why the digits were rejected.
+        // entry should carry. The chords are the profile initials under all three modifiers -- the
+        // two-modifier spelling was consumed by the OS on `N` -- see `keymap.rs` for the reasoning.
         SelectStandardProfile,
         SelectCodeProfile,
         SelectNotesProfile,

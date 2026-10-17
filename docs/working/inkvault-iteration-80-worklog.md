@@ -157,3 +157,27 @@ its check slot and label.
 | Guard | done — `Iteration 80 second the profile chords are bound, dispatched and named in the menu` |
 | Gates | done — fmt 0, clippy 0, `cargo test --workspace --locked` 937/0; audit PASS=875 FAIL=14, failure list byte-identical to the pre-second-pass baseline (bd9d4e7, PASS=874 FAIL=14, DIFF=0) |
 | Probe | done — 21/21 non-vacuous (2 new cases: the standard chord unbound, the menu hint misspelled) |
+
+## 7. Third pass (same day): the chords gain Control, because the OS was eating them (ADR-0103)
+
+The reader measured the two-modifier chords in the hand: `Cmd+Alt+N` never reached the app — the OS
+consumed it. A binding the system eats is worse than none, because the menu named a shortcut that
+did not work. The fix is the reader's own hypothesis: four keys — `Cmd+Ctrl+Alt+<letter>` on macOS,
+`Ctrl+Alt+Win+<letter>` on Windows/Linux. No OS facility and no common application claims a
+three-modifier letter chord, so the binding always reaches the window.
+
+Because GPUI's `cmd` *is* the platform key, one binding per profile now covers every platform: the
+`cmd-…`/`ctrl-…` pair every other chord carries exists precisely because its halves each need a
+modifier this chord already requires, so the pair would be dead weight here. The consumed
+two-modifier spellings are retired outright, and the guard asserts their absence — a binding that
+cannot reach the window is a hint that lies. Menu hints follow: `⌃⌥⌘S` (platform glyph order) /
+`Ctrl+Alt+Win+S`. The keymap test now pins the full modifier set (platform ∧ control ∧ alt, no
+shift) and the one-binding resolution.
+
+| Step | State |
+|---|---|
+| Chords re-spelled to three modifiers | done — three bindings (one per profile), test updated, two-modifier spellings retired |
+| Menu hints updated | done — `⌃⌥⌘S/C/N` and `Ctrl+Alt+Win+S/C/N` |
+| Guard re-pinned | done — PY80I pins the three new keymap lines, the absence of the consumed spellings, and the new hints |
+| Gates | done — fmt 0, clippy 0, `cargo test --workspace --locked` 937/0; audit PASS=875 FAIL=14, failure list byte-identical to the pre-third-pass baseline (2cc62bb, PASS=875 FAIL=14, DIFF=0) |
+| Probe | done — 21/21 non-vacuous (both second-pass cases re-anchored: the standard binding mutated with its following line, the macOS hint misspelled) |

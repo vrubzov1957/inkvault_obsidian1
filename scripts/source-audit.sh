@@ -8374,12 +8374,9 @@ PY80H
 '
 
 check "Iteration 80 second the profile chords are bound, dispatched and named in the menu" bash -c '
-  gq -Fq "KeyBinding::new(\"cmd-alt-s\", SelectStandardProfile, None)," crates/app/src/keymap.rs &&
-  gq -Fq "KeyBinding::new(\"ctrl-alt-s\", SelectStandardProfile, None)," crates/app/src/keymap.rs &&
-  gq -Fq "KeyBinding::new(\"cmd-alt-c\", SelectCodeProfile, None)," crates/app/src/keymap.rs &&
-  gq -Fq "KeyBinding::new(\"ctrl-alt-c\", SelectCodeProfile, None)," crates/app/src/keymap.rs &&
-  gq -Fq "KeyBinding::new(\"cmd-alt-n\", SelectNotesProfile, None)," crates/app/src/keymap.rs &&
-  gq -Fq "KeyBinding::new(\"ctrl-alt-n\", SelectNotesProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"cmd-ctrl-alt-s\", SelectStandardProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"cmd-ctrl-alt-c\", SelectCodeProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"cmd-ctrl-alt-n\", SelectNotesProfile, None)," crates/app/src/keymap.rs &&
   gq -Fq "SelectStandardProfile," crates/app/src/commands.rs &&
   gq -Fq "SelectCodeProfile," crates/app/src/commands.rs &&
   gq -Fq "SelectNotesProfile," crates/app/src/commands.rs &&
@@ -8393,8 +8390,16 @@ policy = Path("crates/app/src/ui/window/shell_policy.rs").read_text()
 # menu click cannot disagree about what a profile change means.
 for profile in ("Standard", "Code", "Notes"):
     assert "let _ = self.select_profile(ShellProfile::" + profile + ", cx);" in policy, profile
+keymap = Path("crates/app/src/keymap.rs").read_text()
+# The two-modifier spelling was consumed by the OS on N and never reached the window; the third
+# modifier is what makes the chord safe, and the two-binding cmd/ctrl pattern would be dead weight
+# because cmd is the platform key itself.
+for chord in ("cmd-alt-s", "ctrl-alt-s", "cmd-alt-c", "ctrl-alt-c", "cmd-alt-n", "ctrl-alt-n"):
+    assert "KeyBinding::new(\"" + chord + "\", Select" not in keymap, (
+        chord + " is the OS-consumed two-modifier spelling"
+    )
 overlays = Path("crates/app/src/ui/window/overlays.rs").read_text()
-for hint in ("⌘⌥S", "⌘⌥C", "⌘⌥N", "Ctrl+Alt+S", "Ctrl+Alt+C", "Ctrl+Alt+N"):
+for hint in ("⌃⌥⌘S", "⌃⌥⌘C", "⌃⌥⌘N", "Ctrl+Alt+Win+S", "Ctrl+Alt+Win+C", "Ctrl+Alt+Win+N"):
     assert hint in overlays, hint + " is named in the menu"
 start = overlays.index("for profile in ShellProfile::ALL {")
 block = overlays[start : overlays.index(".on_click(cx.listener(move |this, _, _, cx| {", start)]

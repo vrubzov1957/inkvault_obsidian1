@@ -106,21 +106,20 @@ pub fn bind(cx: &mut App) {
         // separator and the transport keys.
         KeyBinding::new("cmd-alt-p", ToggleReadAloudPanel, None),
         KeyBinding::new("ctrl-alt-p", ToggleReadAloudPanel, None),
-        // The three shell profiles, on the initials of their names (Standard, Code, Notes). The
-        // digits were the first candidate -- `Cmd+Alt+1/2/3` -- but that family is taken: it is the
-        // three headings. `Cmd+Shift+1/2/3` collides with the macOS screenshot chords on 3, and a
-        // family that dies at `2` is worse than no family. The letters are three keys, they name
-        // the profile they switch to, and each sits in the `Cmd+Alt+` family that already holds the
-        // app-level commands; none of `S`, `C`, `N` is bound there, and none is a system-wide
-        // chord on any of the three platforms. The document menu's profile rows spell the same
-        // three chords beside their labels, so the keyboard route is readable where the pointer
-        // route lives.
-        KeyBinding::new("cmd-alt-s", SelectStandardProfile, None),
-        KeyBinding::new("ctrl-alt-s", SelectStandardProfile, None),
-        KeyBinding::new("cmd-alt-c", SelectCodeProfile, None),
-        KeyBinding::new("ctrl-alt-c", SelectCodeProfile, None),
-        KeyBinding::new("cmd-alt-n", SelectNotesProfile, None),
-        KeyBinding::new("ctrl-alt-n", SelectNotesProfile, None),
+        // The three shell profiles, on the initials of their names (Standard, Code, Notes) under
+        // three modifiers. The two-key candidates are all taken: `Cmd+Alt+1/2/3` are the headings,
+        // and the reader measured `Cmd+Alt+N` landing in the OS before the app -- a chord the
+        // system consumes is a menu hint that lies. Adding Control makes the chord four keys, which
+        // is exactly what makes it safe: no OS and no app claims `Cmd+Ctrl+Alt+<letter>`, so the
+        // binding always reaches the window. Because GPUI's `cmd` *is* the platform key (Command on
+        // macOS, the Windows key on Windows, Super on Linux), one binding per profile covers every
+        // platform -- the two-binding `cmd-…`/`ctrl-…` pattern the other chords use would be dead
+        // weight here, since each of its halves requires a modifier the chord does not contain.
+        // The document menu's profile rows spell the same chords beside their labels, so the
+        // keyboard route is readable where the pointer route lives.
+        KeyBinding::new("cmd-ctrl-alt-s", SelectStandardProfile, None),
+        KeyBinding::new("cmd-ctrl-alt-c", SelectCodeProfile, None),
+        KeyBinding::new("cmd-ctrl-alt-n", SelectNotesProfile, None),
         KeyBinding::new("cmd-alt-left", ReadAloudPrevious, None),
         KeyBinding::new("ctrl-alt-left", ReadAloudPrevious, None),
         KeyBinding::new("cmd-alt-right", ReadAloudNext, None),
@@ -241,42 +240,38 @@ mod tests {
         assert_eq!(ansi.key, "`");
     }
 
-    /// The profile chords are their own keys in the `Cmd+Alt+` family.
+    /// The profile chords are their own keys, and they carry all three modifiers.
     ///
     /// The letters were chosen because the digit family was taken — `Cmd+Alt+1/2/3` are the three
-    /// headings — so the property worth pinning is the *separation*: each of `S`, `C`, `N` resolves
-    /// to exactly one binding, the headings still resolve to theirs, and no profile chord carries a
-    /// shift modifier (the one modifier that would push it toward the macOS screenshot chords and
-    /// break the "three keys" shape the menu hints advertise). A future binding that lands on one
-    /// of these chords fails the count before a silent shadow can ship.
+    /// headings — and the two-modifier spelling then turned out to be unreachable on `N`: the OS
+    /// consumed `Cmd+Alt+N` before the window saw it. The chord is therefore four keys
+    /// (`Cmd+Ctrl+Alt+<letter>`), which is the property worth pinning: every profile chord carries
+    /// platform *and* control *and* alt, no shift, and resolves to exactly one binding, while the
+    /// heading digits keep theirs. A future binding that lands on one of these chords fails the
+    /// count before a silent shadow can ship.
     #[test]
-    fn the_profile_chords_are_their_own_keys_in_the_cmd_alt_family() {
+    fn the_profile_chords_carry_every_modifier_and_are_their_own_keys() {
         let keymap = Keymap::new(vec![
-            KeyBinding::new("cmd-alt-s", SelectStandardProfile, None),
-            KeyBinding::new("ctrl-alt-s", SelectStandardProfile, None),
-            KeyBinding::new("cmd-alt-c", SelectCodeProfile, None),
-            KeyBinding::new("ctrl-alt-c", SelectCodeProfile, None),
-            KeyBinding::new("cmd-alt-n", SelectNotesProfile, None),
-            KeyBinding::new("ctrl-alt-n", SelectNotesProfile, None),
+            KeyBinding::new("cmd-ctrl-alt-s", SelectStandardProfile, None),
+            KeyBinding::new("cmd-ctrl-alt-c", SelectCodeProfile, None),
+            KeyBinding::new("cmd-ctrl-alt-n", SelectNotesProfile, None),
             KeyBinding::new("cmd-alt-1", ToggleHeading1, None),
             KeyBinding::new("ctrl-alt-1", ToggleHeading1, None),
         ]);
         let contexts = [KeyContext::default()];
 
         for (chord, name) in [
-            ("cmd-alt-s", "Standard"),
-            ("ctrl-alt-s", "Standard"),
-            ("cmd-alt-c", "Code"),
-            ("ctrl-alt-c", "Code"),
-            ("cmd-alt-n", "Notes"),
-            ("ctrl-alt-n", "Notes"),
+            ("cmd-ctrl-alt-s", "Standard"),
+            ("cmd-ctrl-alt-c", "Code"),
+            ("cmd-ctrl-alt-n", "Notes"),
         ] {
             let keystroke = Keystroke::parse(chord).expect("the chord parses");
             assert!(
-                keystroke.modifiers.alt
-                    && (keystroke.modifiers.platform || keystroke.modifiers.control)
+                keystroke.modifiers.platform
+                    && keystroke.modifiers.control
+                    && keystroke.modifiers.alt
                     && !keystroke.modifiers.shift,
-                "{chord}: the chord is modifier, alt and the profile letter, and nothing else"
+                "{chord}: the chord is platform, control, alt and the profile letter, and nothing else"
             );
             let bindings = keymap.bindings_for_input(&[keystroke], &contexts).0;
             assert_eq!(

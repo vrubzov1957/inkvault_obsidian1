@@ -43,12 +43,15 @@
   match wore the theme's own fill. Themes now state `search.active_match_background` — every
   built-in variant does, in its own match hue stated stronger, never the plain colour, the
   selection or the spoken band (ADR-0101).
-- Added **keyboard shortcuts for the shell profiles**: `Cmd/Ctrl+Alt+S` → Standard, `C` → Code,
-  `N` → Notes — the profile initials in the app-level `Cmd+Alt+` family, because the digit family
-  is the three headings. The handlers are thin on purpose: the refusal rules belong to
-  `select_profile`, so a chord and a menu click cannot disagree. The profile rows in the `⋯` menu
-  now name their chord at the trailing edge (`⌘⌥S` on macOS, `Ctrl+Alt+S` elsewhere), so the
-  keyboard route is readable where the pointer route lives (ADR-0102).
+- Added **keyboard shortcuts for the shell profiles**: `Cmd+Ctrl+Alt+S` → Standard, `C` → Code,
+  `N` → Notes — the profile initials under all three modifiers. The two-modifier spelling turned
+  out to be unreachable: the OS consumed `Cmd+Alt+N` before the window saw it, and the digit family
+  is the three headings; with three modifiers no system binding competes. Because GPUI's `cmd` is
+  the platform key (⌘ / Win / Super), one binding per profile covers every platform. The handlers
+  are thin on purpose: the refusal rules belong to `select_profile`, so a chord and a menu click
+  cannot disagree. The profile rows in the `⋯` menu now name their chord at the trailing edge
+  (`⌃⌥⌘S` on macOS, `Ctrl+Alt+Win+S` elsewhere), so the keyboard route is readable where the
+  pointer route lives (ADR-0102, then ADR-0103 for the third modifier).
 
 ## Iteration 79 — fourteen reports: one newline is a new sentence, the flat list gets its scrollbar, and four new palettes — 2026-10-17
 

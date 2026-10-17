@@ -381,3 +381,37 @@ beside the letters.
 | source audit | `bash ./scripts/source-audit.sh` | **PASS=875 FAIL=14**, failure list byte-identical to a clean worktree of the pre-second-pass `HEAD` (`git worktree add /tmp/iter80d-base bd9d4e7`: PASS=874 FAIL=14, **DIFF=0**) — the delta is exactly the one new guard |
 | `cargo deny` | — | **not run** — the tool is absent from this toolchain |
 | probe | `guard_probe.py dist/cases.iteration-80.json` | **21 cases, 21 non-vacuous, 0 failures** (two new: the standard chord unbound in the keymap, and the macOS hint misspelled in the menu) |
+
+---
+
+## 14. Third pass (same day, ADR-0103): the chords gain Control, because the OS was eating them
+
+The reader measured the two-modifier chords in the hand: `Cmd+Alt+N` never reached the app — the
+OS consumed it. A binding the system eats is worse than none, because the menu named a shortcut
+that did not work. The fix is the reader's own hypothesis: **four keys**.
+
+| Profile | macOS | Windows / Linux |
+|---|---|---|
+| Standard | `⌃⌥⌘S` | `Ctrl+Alt+Win+S` |
+| Code | `⌃⌥⌘C` | `Ctrl+Alt+Win+C` |
+| Notes | `⌃⌥⌘N` | `Ctrl+Alt+Win+N` |
+
+No OS facility and no common application claims a three-modifier letter chord, so the binding
+always reaches the window. Because GPUI's `cmd` *is* the platform key (⌘ / Win / Super), **one
+binding per profile now covers every platform**: the `cmd-…`/`ctrl-…` pair every other chord
+carries exists precisely because its halves each need a modifier this chord already requires, so
+the pair would be dead weight here. The consumed two-modifier spellings are retired outright — the
+guard asserts their absence from the keymap, because a binding that cannot reach the window is a
+hint that lies. The keymap test now pins the full modifier set (platform ∧ control ∧ alt, no
+shift) and the one-binding resolution; ADR-0103 supersedes ADR-0102's chord spelling, quoting it.
+
+### 14.1 Gates for the third pass
+
+| Gate | Command | Result |
+|---|---|---|
+| format | `cargo fmt --all --check` | clean, exit 0 |
+| clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| tests | `cargo test --workspace --locked` | exit 0 — **937 passed, 0 failed** |
+| source audit | `bash ./scripts/source-audit.sh` | **PASS=875 FAIL=14**, failure list byte-identical to a clean worktree of the pre-third-pass `HEAD` (`git worktree add /tmp/iter80e-base 2cc62bb`: PASS=875 FAIL=14, **DIFF=0**) — same guard count, re-pinned in place |
+| `cargo deny` | — | **not run** — the tool is absent from this toolchain |
+| probe | `guard_probe.py dist/cases.iteration-80.json` | **21 cases, 21 non-vacuous, 0 failures** (the two second-pass cases re-anchored: the standard binding mutated with its following line, the macOS hint misspelled) |
