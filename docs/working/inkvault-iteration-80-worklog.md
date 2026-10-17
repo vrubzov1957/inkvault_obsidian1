@@ -111,3 +111,26 @@ find engine.
 | Item 8 | done — the find bar is a **bottom panel**: a `flex_none` composition row of the window's column between the content row and the status bar, so it pushes the note *and* both sidebars up and gives the space back on close. The rows, the options and the counter keep their construction; what retired is the overlay: `FindBarWidth` (state, enum, toggle method, widen strip, both width glyphs and their assets), the four width constants, the minimap-aware right inset and the `absolute().top(10)` pin. The counter is now a sibling column of the rows instead of a floating attachment. `render_find_in_file` → `render_find_panel`; the columns test now proves the template against any panel width. |
 | Item 9 | done — `EDITOR_BOTTOM_PADDING` 140 → 56, documented as content/scroll-extent and minimap-relevant |
 | Docs, guards, gates | done — ADR-0100 (supersedes the width-model sentence of ADR-0050, quoted; records the chrome rows, the themeable band, the tail padding, the font filter, the bullet Enter, the player chord and the rename label); CHANGELOG entry; report. Audit **PASS=873 FAIL=14**, failure list byte-identical to the HEAD baseline (`git worktree add /tmp/iter80-base HEAD`, **PASS=866 FAIL=14**, DIFF=0); the delta is +11 guards (8 new + 3 re-pinned under new names) − 4 (3 replaced + the width-chevron guard deleted with its subject). Gates: fmt exit 0, clippy exit 0, `cargo test --workspace --locked` **934 passed / 0 failed**; `cargo deny` not-run (absent). Probe: `guard_probe.py dist/cases.iteration-80.json` — **17 cases, 17 non-vacuous, 0 failures**, exit 0; all anchors checked unique beforehand. |
+
+## 5. Correction (same day): the active find match follows the theme (ADR-0101)
+
+The reader compared the two highlights: the sidebar filters' match colour follows the theme, but the
+in-file find's active match is always yellow. The painter was already correct — both sites
+(`editor_block.rs` highlight, `find_helpers.rs` outlined-stroke) read `ACTIVE_SEARCH_MATCH_BG`, a
+theme token. The break was `apply_refinement`: it had `search.match_background` and no counterpart
+for the active role, so no theme JSON could reach the role and every variant fell back to the
+built-in yellow.
+
+Fix: the `search.active_match_background` token joins the refinement map; all eleven built-in
+variants state it — the hue their own plain match wears, stated stronger, never equal to the plain
+fill, the selection or the spoken band. `ThemeColors::classic_dark()` takes the value the portable
+classic theme states (`#9A7E30FF`), keeping the fallback-agreement test true. Two loader tests: the
+token is stated per variant (read from the refinement spec — a palette-only check would pass on a
+default that merely happens to differ), and the resolved colour is its own in every variant.
+
+| Step | State |
+|---|---|
+| Correction implemented | done — `search.active_match_background` token, 11 variants, fallback realigned, 2 loader tests |
+| Guard | done — `Iteration 80 correction the active find match is a colour every theme states` (mapping pinned whole, per-variant JSON check) |
+| Gates | done — fmt 0, clippy 0, `cargo test --workspace --locked` 936/0; audit PASS=874 FAIL=14, failure list byte-identical to the pre-correction baseline (76cda88, PASS=873 FAIL=14, DIFF=0) |
+| Probe | done — 19/19 non-vacuous (2 new cases: the mapping severed, a variant collapsing active into plain) |

@@ -38,6 +38,11 @@
   content, so the scrollbar's thumb reached the end of its track while the last line was still a
   sixth of a screen away, and the minimap derived the same lie. The top-padding-plus-one-row value
   keeps the caret clear of the bottom edge, and the minimap still converts the one constant.
+- Fixed the **active find-match highlight ignoring the theme**. The role existed since ADR-0050,
+  but no JSON token reached it, so the active match stayed yellow in every theme while the plain
+  match wore the theme's own fill. Themes now state `search.active_match_background` — every
+  built-in variant does, in its own match hue stated stronger, never the plain colour, the
+  selection or the spoken band (ADR-0101).
 
 ## Iteration 79 — fourteen reports: one newline is a new sentence, the flat list gets its scrollbar, and four new palettes — 2026-10-17
 

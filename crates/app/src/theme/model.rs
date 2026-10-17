@@ -99,6 +99,12 @@ pub struct ThemeStyleRefinement {
     pub scrollbar_thumb: Option<ColorSpec>,
     #[serde(rename = "search.match_background")]
     pub search_match_background: Option<ColorSpec>,
+    /// The fill and the outline stroke of the one match the find bar is on. Until the iteration-80
+    /// correction there was no token for this role, so every theme fell back to the built-in yellow
+    /// while the plain match took the theme's own colour -- the active match was the one thing in the
+    /// editor the theme could not reach.
+    #[serde(rename = "search.active_match_background")]
+    pub active_search_match_background: Option<ColorSpec>,
     #[serde(rename = "markdown.highlight_background")]
     pub markdown_highlight_background: Option<ColorSpec>,
     #[serde(rename = "read_aloud.line_background")]
@@ -239,7 +245,9 @@ impl ThemeColors {
             editor_code_block_background: rgba(0x282c34ff),
             minimap_code_block_background: rgba(0x343a44ff),
             search_match_background: rgba(0x6f5d24ff),
-            active_search_match_background: rgba(0xc9a12bff),
+            // The iteration-80 correction states the role in the theme JSON (`#9A7E30FF`); the
+            // emergency fallback has to keep matching the portable classic palette byte for byte.
+            active_search_match_background: rgba(0x9a7e30ff),
             search_match_outline: rgba(0xc3ccd8a6),
             markdown_highlight_background: rgba(0x5f5224cc),
             read_aloud_line_background: rgba(0xffe9a33c),
@@ -389,6 +397,10 @@ impl ThemeColors {
         );
         apply!(scrollbar_thumb, "scrollbar.thumb");
         apply!(search_match_background, "search.match_background");
+        apply!(
+            active_search_match_background,
+            "search.active_match_background"
+        );
         apply!(
             markdown_highlight_background,
             "markdown.highlight_background"

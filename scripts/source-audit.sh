@@ -8342,6 +8342,37 @@ check "Iteration 80 decision record, worklog and report are bundled" bash -c '
   test -f docs/iteration_reports/inkvault-iteration-80-report.md
 '
 
+check "Iteration 80 correction the active find match is a colour every theme states" bash -c '
+  gq -Fq "#[serde(rename = \"search.active_match_background\")]" crates/app/src/theme/model.rs &&
+  python3 - <<"PY80H"
+import json
+from pathlib import Path
+model = Path("crates/app/src/theme/model.rs").read_text()
+# The mapping is pinned whole: a token that parses but is never applied would leave every theme on
+# the built-in yellow again, which is exactly the defect this correction removes -- the role existed
+# since ADR-0050 but no JSON token reached it, so the active match was the one thing in the editor
+# the theme could not reach while the plain match wore the theme own fill.
+assert (
+    "apply!(\n            active_search_match_background,\n            \"search.active_match_background\"\n        );"
+) in model, "the refinement applies the token"
+for path in sorted(Path("crates/app/assets/themes").glob("*.json")):
+    document = json.loads(path.read_text())
+    for variant in document["themes"]:
+        style = variant.get("style", {})
+        active = style.get("search.active_match_background")
+        assert active, variant["name"] + " does not state the active match"
+        assert active != style.get("search.match_background"), (
+            variant["name"] + " states the plain match colour as the active one"
+        )
+        assert active != style.get("editor.selection.background"), (
+            variant["name"] + " states the selection colour as the active match"
+        )
+        assert active != style.get("read_aloud.line_background"), (
+            variant["name"] + " states the spoken band colour as the active match"
+        )
+PY80H
+'
+
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

@@ -384,6 +384,87 @@ mod tests {
         }
     }
 
+    /// The active find match is a colour the theme states, not a constant the painter falls back to.
+    ///
+    /// The role existed since ADR-0050, but no JSON token reached it: `apply_refinement` had no
+    /// mapping for it, so every variant showed the built-in yellow while the plain match wore the
+    /// theme's own fill -- the active match was the one thing in the editor the theme could not
+    /// reach (iteration 80 correction). The proof that a variant *states* the token has to read the
+    /// refinement spec, not the resolved palette: a default that happens to differ would pass a
+    /// palette-only check.
+    #[test]
+    fn every_built_in_variant_states_an_active_search_match() {
+        let families = [
+            (
+                "aurora",
+                include_bytes!("../../assets/themes/inkvault-aurora.json").as_slice(),
+            ),
+            (
+                "catppuccin",
+                include_bytes!("../../assets/themes/inkvault-catppuccin.json").as_slice(),
+            ),
+            (
+                "classic",
+                include_bytes!("../../assets/themes/inkvault-classic.json").as_slice(),
+            ),
+            (
+                "horizon",
+                include_bytes!("../../assets/themes/inkvault-horizon.json").as_slice(),
+            ),
+            (
+                "rose-pine",
+                include_bytes!("../../assets/themes/inkvault-rose-pine.json").as_slice(),
+            ),
+            (
+                "simplenote",
+                include_bytes!("../../assets/themes/inkvault-simplenote.json").as_slice(),
+            ),
+        ];
+        for (label, bytes) in families {
+            let family: ThemeFamilySpec = serde_json::from_slice(bytes)
+                .unwrap_or_else(|error| panic!("{label}: invalid theme JSON: {error}"));
+            for theme in &family.themes {
+                assert!(
+                    theme.style.active_search_match_background.is_some(),
+                    "{} ({label}): the variant does not state search.active_match_background",
+                    theme.name
+                );
+            }
+        }
+    }
+
+    /// And what it states is its own colour: the plain fill says "this text matches", the active one
+    /// says "and this is the one you are on" (ADR-0050 §7) -- a theme that collapses the two brings
+    /// back the ambiguity the roles were split to remove, and one that reuses the selection or the
+    /// spoken band makes the find bar lie about which surface it is.
+    #[test]
+    fn the_active_search_match_is_its_own_colour_in_every_variant() {
+        let bundle = load_builtin_registry();
+        for meta in bundle.registry.list() {
+            let colors = bundle
+                .registry
+                .get(&meta.name)
+                .expect("listed theme resolves")
+                .colors;
+            let active = colors.active_search_match_background;
+            assert_ne!(
+                active, colors.search_match_background,
+                "{}: the active match is the plain match colour",
+                meta.name
+            );
+            assert_ne!(
+                active, colors.editor_selection_background,
+                "{}: the active match is the selection colour",
+                meta.name
+            );
+            assert_ne!(
+                active, colors.read_aloud_line_background,
+                "{}: the active match is the spoken band colour",
+                meta.name
+            );
+        }
+    }
+
     #[test]
     fn portable_classic_dark_matches_emergency_fallback_palette() {
         let family: ThemeFamilySpec =

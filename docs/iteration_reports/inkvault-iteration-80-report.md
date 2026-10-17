@@ -275,3 +275,58 @@ the run — the harness refuses a non-unique one rather than silently mutating t
   56 is the smallest value that keeps the caret margin, and it is the single knob.
 * **The band colour now varies by theme**, and the contrast the reader relies on is the loader's
   job — the alpha assertion keeps a family from stating the band too opaquely.
+
+---
+
+## 12. Correction (same day, ADR-0101): the active find match follows the theme
+
+The reader compared the two highlights directly: in the sidebar filters the match colour follows
+the theme (grey in Simplenote, amber in Horizon), but in the in-file find the active match is
+always yellow.
+
+### 12.1 The painter was right; the write side was missing
+
+Both paint sites — the active match's text highlight (`editor_block.rs`) and its stroke among the
+outlined set (`find_helpers.rs`) — read `ACTIVE_SEARCH_MATCH_BG`, which resolves through
+`ThemeColorRole::ActiveSearchMatchBackground` (ADR-0050 §7). The break was one line up:
+`apply_refinement` mapped `search.match_background` and had no counterpart for the active role, so
+no theme JSON could reach it, and every variant fell back to the built-in yellow. The same
+"computed in one place, read from another" shape, here with the *write* side missing.
+
+### 12.2 The fix
+
+`ThemeStyleRefinement` gains `active_search_match_background` and `apply_refinement` the mapping,
+under the token `search.active_match_background`, immediately after its plain partner. Every
+built-in variant states it — the hue its own plain match wears, stated stronger — and two
+constraints are pinned rather than left to taste: not the plain match colour (collapsing the two
+brings back the ambiguity ADR-0050 removed), and not the selection or the spoken band (three
+surfaces answering three questions).
+
+| Variant | plain | active |
+|---|---|---|
+| Aurora Night | `#7D622EAA` | `#7D622EFF` |
+| Aurora Day | `#F0D36C99` | `#F0D36CE6` |
+| Catppuccin Mocha | `#F9E2AF66` | `#F9E2AFB8` |
+| Catppuccin Latte | `#DF8E1D66` | `#DF8E1DB8` |
+| InkVault Classic Dark | `#6F5D24FF` | `#9A7E30FF` |
+| InkVault Light | `#F2D96B99` | `#F2D96BE0` |
+| Horizon Dark | `#6C6F93AA` | `#6C6F93E6` |
+| Rosé Pine Moon | `#F6C1774D` | `#F6C177A6` |
+| Rosé Pine Dawn | `#EA9D3455` | `#EA9D3499` |
+| Simplenote Light | `#D6D6D6FF` | `#A9A9A9FF` |
+| Simplenote Dark | `#4A4A4AFF` | `#7D7D7DFF` |
+
+The emergency fallback follows: `ThemeColors::classic_dark()` takes the value the portable classic
+theme states, because the test pinning "the fallback and the portable palette agree byte for byte"
+caught the divergence the same day it was introduced.
+
+### 12.3 Gates for the correction
+
+| Gate | Command | Result |
+|---|---|---|
+| format | `cargo fmt --all --check` | clean, exit 0 |
+| clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| tests | `cargo test --workspace --locked` | exit 0 — **936 passed, 0 failed** (+2 loader tests: the token is stated per variant, read from the refinement spec because a default that merely differs would pass a palette-only check; and the resolved colour is its own in every variant) |
+| source audit | `bash ./scripts/source-audit.sh` | **PASS=874 FAIL=14**, failure list byte-identical to a clean worktree of the pre-correction `HEAD` (`git worktree add /tmp/iter80c-base 76cda88`: PASS=873 FAIL=14, **DIFF=0**) — the delta is exactly the one new correction guard |
+| `cargo deny` | — | **not run** — the tool is absent from this toolchain |
+| probe | `guard_probe.py dist/cases.iteration-80.json` | **19 cases, 19 non-vacuous, 0 failures** (two new: the refinement mapping severed — a one-line reflow of the pinned three-line `apply!` — and Horizon collapsing its active match into its plain one) |
