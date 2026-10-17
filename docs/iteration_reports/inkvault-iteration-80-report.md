@@ -330,3 +330,54 @@ caught the divergence the same day it was introduced.
 | source audit | `bash ./scripts/source-audit.sh` | **PASS=874 FAIL=14**, failure list byte-identical to a clean worktree of the pre-correction `HEAD` (`git worktree add /tmp/iter80c-base 76cda88`: PASS=873 FAIL=14, **DIFF=0**) — the delta is exactly the one new correction guard |
 | `cargo deny` | — | **not run** — the tool is absent from this toolchain |
 | probe | `guard_probe.py dist/cases.iteration-80.json` | **19 cases, 19 non-vacuous, 0 failures** (two new: the refinement mapping severed — a one-line reflow of the pinned three-line `apply!` — and Horizon collapsing its active match into its plain one) |
+
+---
+
+## 13. Second pass (same day, ADR-0102): the profile chords and the menu hints
+
+Switching profiles needed the pointer: the document menu and Settings both carry the three rows,
+and neither said a keyboard route existed. The reader asked for the route and for the menu to name
+it.
+
+### 13.1 The chord choice
+
+The digits were the first candidate, `Cmd+Alt+1/2/3` matching the menu order — but that family is
+the three headings. `Cmd+Shift+1/2/3` collides with the macOS screenshot chords on `3`, and a
+family that dies at `2` is worse than no family. The chosen family is the profile initials:
+
+| Profile | macOS | Windows / Linux |
+|---|---|---|
+| Standard | `⌘⌥S` | `Ctrl+Alt+S` |
+| Code | `⌘⌥C` | `Ctrl+Alt+C` |
+| Notes | `⌘⌥N` | `Ctrl+Alt+N` |
+
+Three keys, mnemonic, free in the `Cmd+Alt+` family that already holds the app-level commands, and
+free system-wide on all three platforms. One unit action per profile rather than one action with a
+payload: a unit action is what `KeyBinding::new` binds and what the menu row dispatches, and the
+profile order in `ShellProfile::ALL` is a layout fact, not something a keymap entry should carry.
+
+### 13.2 The wiring
+
+Three thin `on_select_*` handlers in `shell_policy.rs` dispatch into `select_profile` — the refusal
+rules (a temporary workspace takes no profile, the profile already in force is a no-op rather than
+a rewrite, a failed persist stays in memory with a notice) belong to it, so a chord and a menu
+click cannot disagree about what a profile change means. Three `on_action` registrations on the
+window. Each profile row in the `⋯` menu carries a trailing hint — `⌘⌥S` on macOS, `Ctrl+Alt+S`
+elsewhere — in muted type smaller than the label, with the check slot untouched at the leading
+edge: the row still answers "which profile is in force" and now also answers "how would I get here
+without the pointer".
+
+Test: `the_profile_chords_are_their_own_keys_in_the_cmd_alt_family` — each chord resolves to
+exactly one binding, none carries a shift modifier, and the heading digits keep their own bindings
+beside the letters.
+
+### 13.3 Gates for the second pass
+
+| Gate | Command | Result |
+|---|---|---|
+| format | `cargo fmt --all --check` | clean, exit 0 |
+| clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| tests | `cargo test --workspace --locked` | exit 0 — **937 passed, 0 failed** (+1 keymap test) |
+| source audit | `bash ./scripts/source-audit.sh` | **PASS=875 FAIL=14**, failure list byte-identical to a clean worktree of the pre-second-pass `HEAD` (`git worktree add /tmp/iter80d-base bd9d4e7`: PASS=874 FAIL=14, **DIFF=0**) — the delta is exactly the one new guard |
+| `cargo deny` | — | **not run** — the tool is absent from this toolchain |
+| probe | `guard_probe.py dist/cases.iteration-80.json` | **21 cases, 21 non-vacuous, 0 failures** (two new: the standard chord unbound in the keymap, and the macOS hint misspelled in the menu) |

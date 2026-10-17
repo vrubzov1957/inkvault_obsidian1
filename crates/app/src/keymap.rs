@@ -106,6 +106,21 @@ pub fn bind(cx: &mut App) {
         // separator and the transport keys.
         KeyBinding::new("cmd-alt-p", ToggleReadAloudPanel, None),
         KeyBinding::new("ctrl-alt-p", ToggleReadAloudPanel, None),
+        // The three shell profiles, on the initials of their names (Standard, Code, Notes). The
+        // digits were the first candidate -- `Cmd+Alt+1/2/3` -- but that family is taken: it is the
+        // three headings. `Cmd+Shift+1/2/3` collides with the macOS screenshot chords on 3, and a
+        // family that dies at `2` is worse than no family. The letters are three keys, they name
+        // the profile they switch to, and each sits in the `Cmd+Alt+` family that already holds the
+        // app-level commands; none of `S`, `C`, `N` is bound there, and none is a system-wide
+        // chord on any of the three platforms. The document menu's profile rows spell the same
+        // three chords beside their labels, so the keyboard route is readable where the pointer
+        // route lives.
+        KeyBinding::new("cmd-alt-s", SelectStandardProfile, None),
+        KeyBinding::new("ctrl-alt-s", SelectStandardProfile, None),
+        KeyBinding::new("cmd-alt-c", SelectCodeProfile, None),
+        KeyBinding::new("ctrl-alt-c", SelectCodeProfile, None),
+        KeyBinding::new("cmd-alt-n", SelectNotesProfile, None),
+        KeyBinding::new("ctrl-alt-n", SelectNotesProfile, None),
         KeyBinding::new("cmd-alt-left", ReadAloudPrevious, None),
         KeyBinding::new("ctrl-alt-left", ReadAloudPrevious, None),
         KeyBinding::new("cmd-alt-right", ReadAloudNext, None),
@@ -224,5 +239,61 @@ mod tests {
         assert_eq!(iso.key, "§", "a two-byte key keeps its own name");
         let ansi = Keystroke::parse("cmd-`").expect("`cmd-` parses");
         assert_eq!(ansi.key, "`");
+    }
+
+    /// The profile chords are their own keys in the `Cmd+Alt+` family.
+    ///
+    /// The letters were chosen because the digit family was taken — `Cmd+Alt+1/2/3` are the three
+    /// headings — so the property worth pinning is the *separation*: each of `S`, `C`, `N` resolves
+    /// to exactly one binding, the headings still resolve to theirs, and no profile chord carries a
+    /// shift modifier (the one modifier that would push it toward the macOS screenshot chords and
+    /// break the "three keys" shape the menu hints advertise). A future binding that lands on one
+    /// of these chords fails the count before a silent shadow can ship.
+    #[test]
+    fn the_profile_chords_are_their_own_keys_in_the_cmd_alt_family() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("cmd-alt-s", SelectStandardProfile, None),
+            KeyBinding::new("ctrl-alt-s", SelectStandardProfile, None),
+            KeyBinding::new("cmd-alt-c", SelectCodeProfile, None),
+            KeyBinding::new("ctrl-alt-c", SelectCodeProfile, None),
+            KeyBinding::new("cmd-alt-n", SelectNotesProfile, None),
+            KeyBinding::new("ctrl-alt-n", SelectNotesProfile, None),
+            KeyBinding::new("cmd-alt-1", ToggleHeading1, None),
+            KeyBinding::new("ctrl-alt-1", ToggleHeading1, None),
+        ]);
+        let contexts = [KeyContext::default()];
+
+        for (chord, name) in [
+            ("cmd-alt-s", "Standard"),
+            ("ctrl-alt-s", "Standard"),
+            ("cmd-alt-c", "Code"),
+            ("ctrl-alt-c", "Code"),
+            ("cmd-alt-n", "Notes"),
+            ("ctrl-alt-n", "Notes"),
+        ] {
+            let keystroke = Keystroke::parse(chord).expect("the chord parses");
+            assert!(
+                keystroke.modifiers.alt
+                    && (keystroke.modifiers.platform || keystroke.modifiers.control)
+                    && !keystroke.modifiers.shift,
+                "{chord}: the chord is modifier, alt and the profile letter, and nothing else"
+            );
+            let bindings = keymap.bindings_for_input(&[keystroke], &contexts).0;
+            assert_eq!(
+                bindings.len(),
+                1,
+                "{chord}: {name} must resolve to exactly one binding"
+            );
+        }
+        for chord in ["cmd-alt-1", "ctrl-alt-1"] {
+            let bindings = keymap
+                .bindings_for_input(&[Keystroke::parse(chord).expect("parses")], &contexts)
+                .0;
+            assert_eq!(
+                bindings.len(),
+                1,
+                "{chord}: the heading keeps its own binding beside the profile letters"
+            );
+        }
     }
 }

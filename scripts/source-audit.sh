@@ -8373,6 +8373,39 @@ for path in sorted(Path("crates/app/assets/themes").glob("*.json")):
 PY80H
 '
 
+check "Iteration 80 second the profile chords are bound, dispatched and named in the menu" bash -c '
+  gq -Fq "KeyBinding::new(\"cmd-alt-s\", SelectStandardProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"ctrl-alt-s\", SelectStandardProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"cmd-alt-c\", SelectCodeProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"ctrl-alt-c\", SelectCodeProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"cmd-alt-n\", SelectNotesProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "KeyBinding::new(\"ctrl-alt-n\", SelectNotesProfile, None)," crates/app/src/keymap.rs &&
+  gq -Fq "SelectStandardProfile," crates/app/src/commands.rs &&
+  gq -Fq "SelectCodeProfile," crates/app/src/commands.rs &&
+  gq -Fq "SelectNotesProfile," crates/app/src/commands.rs &&
+  gq -Fq ".on_action(cx.listener(Self::on_select_standard_profile))" crates/app/src/ui/window/mod.rs &&
+  gq -Fq ".on_action(cx.listener(Self::on_select_code_profile))" crates/app/src/ui/window/mod.rs &&
+  gq -Fq ".on_action(cx.listener(Self::on_select_notes_profile))" crates/app/src/ui/window/mod.rs &&
+  python3 - <<"PY80I"
+from pathlib import Path
+policy = Path("crates/app/src/ui/window/shell_policy.rs").read_text()
+# The handlers are thin on purpose: the refusal rules belong to select_profile, so a chord and a
+# menu click cannot disagree about what a profile change means.
+for profile in ("Standard", "Code", "Notes"):
+    assert "let _ = self.select_profile(ShellProfile::" + profile + ", cx);" in policy, profile
+overlays = Path("crates/app/src/ui/window/overlays.rs").read_text()
+for hint in ("⌘⌥S", "⌘⌥C", "⌘⌥N", "Ctrl+Alt+S", "Ctrl+Alt+C", "Ctrl+Alt+N"):
+    assert hint in overlays, hint + " is named in the menu"
+start = overlays.index("for profile in ShellProfile::ALL {")
+block = overlays[start : overlays.index(".on_click(cx.listener(move |this, _, _, cx| {", start)]
+assert "profile_menu_row_label(profile)" in block, "the label stays the leading flex child"
+assert "profile_menu_row_hint(profile)" in block, "the chord hint is the trailing child"
+assert ".text_color(TEXT_MUTED)" in block, "the hint is quiet type, not a second label"
+assert "scaled_ui_text_px(ui_font_size, 11.0)" in block, "the hint is smaller than the label"
+assert "icons::icon(icons::CHECK, 14.0, TEXT_CHROME)" in block, "the check slot survives"
+PY80I
+'
+
 
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))

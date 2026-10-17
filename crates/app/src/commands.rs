@@ -47,6 +47,14 @@ actions!(
         ReadAloudNextParagraph,
         StopReadAloud,
         ToggleReadAloudFollow,
+        // The three shell profiles (ADR-0094). One action per profile rather than one action with
+        // a payload: a unit action is what `KeyBinding::new` binds and what the menu row dispatches,
+        // and the profile order in `ShellProfile::ALL` is a layout fact, not something a keymap
+        // entry should carry. The chords are the profile initials in the `Cmd+Alt+` family that
+        // already holds the app-level commands; see `keymap.rs` for why the digits were rejected.
+        SelectStandardProfile,
+        SelectCodeProfile,
+        SelectNotesProfile,
         // The correction popup's two keys. They are declared here and bound in `keymap.rs` under the
         // `SpellingPopup` context, which the editor only carries while a proposal is on screen —
         // so in every other state these chords mean exactly what they meant before (handbook §11.3).

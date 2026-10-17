@@ -134,3 +134,26 @@ default that merely happens to differ), and the resolved colour is its own in ev
 | Guard | done — `Iteration 80 correction the active find match is a colour every theme states` (mapping pinned whole, per-variant JSON check) |
 | Gates | done — fmt 0, clippy 0, `cargo test --workspace --locked` 936/0; audit PASS=874 FAIL=14, failure list byte-identical to the pre-correction baseline (76cda88, PASS=873 FAIL=14, DIFF=0) |
 | Probe | done — 19/19 non-vacuous (2 new cases: the mapping severed, a variant collapsing active into plain) |
+
+## 6. Second pass (same day): the profile chords and the menu hints (ADR-0102)
+
+The reader asked for keyboard routes to the three shell profiles (Standard, Code, Notes) and for
+the document menu to say what they are. The digits were the first candidate, but `Cmd+Alt+1/2/3`
+are the three headings and `Cmd+Shift+3` is a macOS screenshot chord; the chosen family is the
+profile initials — `Cmd/Ctrl+Alt+S`, `C`, `N` — three keys, mnemonic, free in the `Cmd+Alt+` family
+and free system-wide on all three platforms.
+
+Implementation: three unit actions (`SelectStandardProfile` / `SelectCodeProfile` /
+`SelectNotesProfile`), six bindings, three thin `on_select_*` handlers in `shell_policy.rs` that
+dispatch into `select_profile` (the refusal rules — temporary workspace, no-op on the profile in
+force, in-memory save with a notice — belong to it), three `on_action` registrations in the window.
+Each profile row in the `⋯` menu gains a trailing hint (`⌘⌥S` / `Ctrl+Alt+S`, muted, 11 px) beside
+its check slot and label.
+
+| Step | State |
+|---|---|
+| Chords + handlers + menu hints | done — actions, six bindings, three handlers, three registrations, hint helper + trailing hints |
+| Test | done — `the_profile_chords_are_their_own_keys_in_the_cmd_alt_family` (each chord resolves to one binding, no shift modifier, the heading digits keep theirs) |
+| Guard | done — `Iteration 80 second the profile chords are bound, dispatched and named in the menu` |
+| Gates | done — fmt 0, clippy 0, `cargo test --workspace --locked` 937/0; audit PASS=875 FAIL=14, failure list byte-identical to the pre-second-pass baseline (bd9d4e7, PASS=874 FAIL=14, DIFF=0) |
+| Probe | done — 21/21 non-vacuous (2 new cases: the standard chord unbound, the menu hint misspelled) |

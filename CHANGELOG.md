@@ -43,6 +43,12 @@
   match wore the theme's own fill. Themes now state `search.active_match_background` — every
   built-in variant does, in its own match hue stated stronger, never the plain colour, the
   selection or the spoken band (ADR-0101).
+- Added **keyboard shortcuts for the shell profiles**: `Cmd/Ctrl+Alt+S` → Standard, `C` → Code,
+  `N` → Notes — the profile initials in the app-level `Cmd+Alt+` family, because the digit family
+  is the three headings. The handlers are thin on purpose: the refusal rules belong to
+  `select_profile`, so a chord and a menu click cannot disagree. The profile rows in the `⋯` menu
+  now name their chord at the trailing edge (`⌘⌥S` on macOS, `Ctrl+Alt+S` elsewhere), so the
+  keyboard route is readable where the pointer route lives (ADR-0102).
 
 ## Iteration 79 — fourteen reports: one newline is a new sentence, the flat list gets its scrollbar, and four new palettes — 2026-10-17
 

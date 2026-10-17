@@ -436,6 +436,41 @@ impl WorkspaceWindow {
         self.select_profile(ShellProfile::Standard, cx)
     }
 
+    /// The three profile chords' handlers (`Cmd/Ctrl+Alt+S`, `C`, `N`).
+    ///
+    /// Deliberately thin. The refusal rules — a temporary workspace takes no profile, the profile
+    /// already in force is a no-op rather than a rewrite, a failed persist stays in memory with a
+    /// notice — are `select_profile`'s, and the menu rows dispatch through the same function, so a
+    /// chord and a click cannot disagree about what a profile change means. `exit_profile` exists
+    /// as its own method for the same reason these three do: the action type names the reader's
+    /// intent, the shared function owns the consequences.
+    pub(super) fn on_select_standard_profile(
+        &mut self,
+        _: &SelectStandardProfile,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.select_profile(ShellProfile::Standard, cx);
+    }
+
+    pub(super) fn on_select_code_profile(
+        &mut self,
+        _: &SelectCodeProfile,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.select_profile(ShellProfile::Code, cx);
+    }
+
+    pub(super) fn on_select_notes_profile(
+        &mut self,
+        _: &SelectNotesProfile,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.select_profile(ShellProfile::Notes, cx);
+    }
+
     /// The cleanup half of a profile change, run before the id moves.
     ///
     /// Every transient thing that the new composition may not contain is retired here: the find bar

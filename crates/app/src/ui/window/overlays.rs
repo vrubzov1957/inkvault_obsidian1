@@ -27,6 +27,29 @@ pub(super) fn profile_menu_row_label(profile: ShellProfile) -> &'static str {
     }
 }
 
+/// The chord that switches to one profile, spelled the way the platform spells chords.
+///
+/// The hint sits at the trailing edge of the profile row, so the keyboard route is readable where
+/// the pointer route lives: a reader who never opens Settings still meets the chord every time
+/// they open this menu. macOS names its modifiers with glyphs, everything else with words; both
+/// spellings name the same three bindings in `keymap.rs` (`Cmd/Ctrl+Alt+S`, `C`, `N` — the profile
+/// initials, because the digit family was taken by the headings).
+pub(super) fn profile_menu_row_hint(profile: ShellProfile) -> &'static str {
+    if cfg!(target_os = "macos") {
+        match profile {
+            ShellProfile::Standard => "⌘⌥S",
+            ShellProfile::Code => "⌘⌥C",
+            ShellProfile::Notes => "⌘⌥N",
+        }
+    } else {
+        match profile {
+            ShellProfile::Standard => "Ctrl+Alt+S",
+            ShellProfile::Code => "Ctrl+Alt+C",
+            ShellProfile::Notes => "Ctrl+Alt+N",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum ContextMenuTarget {
     Editor,
@@ -885,15 +908,36 @@ impl WorkspaceWindow {
                 panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 for profile in ShellProfile::ALL {
                     panel = panel.child(
-                        checked_row(
-                            profile_menu_row_id(profile),
-                            profile_menu_row_label(profile),
-                            self.shell().profile == profile,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            let _ = this.select_profile(profile, cx);
-                        })),
+                        item_base(profile_menu_row_id(profile))
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(rems(1.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(self.shell().profile == profile, |slot| {
+                                        slot.child(icons::icon(icons::CHECK, 14.0, TEXT_CHROME))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(rems(0.0 / 16.0))
+                                    .child(profile_menu_row_label(profile)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(TEXT_MUTED)
+                                    .text_size(scaled_ui_text_px(ui_font_size, 11.0))
+                                    .child(profile_menu_row_hint(profile)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                let _ = this.select_profile(profile, cx);
+                            })),
                     );
                 }
                 panel = panel
