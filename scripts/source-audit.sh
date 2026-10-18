@@ -1004,7 +1004,7 @@ check "tree rows use persisted tree typography" bash -c 'gq -q "font_family(tree
 check "editor blocks select persisted editor/code family" bash -c 'gq -q "let text_font_family = if prepared.use_code_font" crates/app/src/ui/window && gq -q "font_family(text_font_family.to_owned())" crates/app/src/ui/window'
 check "workspace chrome uses persisted interface font size" grep_q 'ui_text_px\(&self\.app\.settings' crates/app/src/ui/window
 check "file tree uses a virtualized GPUI ListState" bash -c 'gq -q "tree_list: ListState" crates/app/src/ui/window && gq -q "list(self.tree_list.clone()" crates/app/src/ui/window && ! gq -q "tree_scroll: ScrollHandle" crates/app/src/ui/window'
-check "tree and editor custom scroll thumbs use conditional logical metrics" bash -c 'gq -q "ScrollbarKind::Tree" crates/app/src/ui/window && gq -q "ScrollbarKind::Editor" crates/app/src/ui/window && gq -q "if visible_units >= total_units" crates/app/src/ui/window && gq -q "if stable_visible_units >= total_units" crates/app/src/ui/window'
+check "tree and editor custom scroll thumbs use conditional logical metrics" bash -c 'gq -q "ScrollbarKind::Tree" crates/app/src/ui/window && gq -q "ScrollbarKind::Editor" crates/app/src/ui/window && gq -q "if visible_units >= total_units" crates/app/src/ui/window && gq -q "if frame.visible_units >= frame.total_units" crates/app/src/ui/window'
 check "editor scrollbar uses stable whole-document source units independent from minimap" bash -c 'gq -q "editor_scrollbar_units" crates/app/src/ui/window && gq -q "source_line_count" crates/app/src/ui/window && gq -q "scrollbar_progress_from_units" crates/app/src/ui/window && gq -q "scrollbar_drag_started" crates/app/src/ui/window && gq -q "scrollbar_drag_ended" crates/app/src/ui/window'
 check "tree projection is cached across editor scroll renders" bash -c 'gq -q "struct TreeProjectionCache" crates/app/src/ui/window && gq -q "tree_projection_cache" crates/app/src/ui/window'
 check "plugin transform comparison uses one paired virtualized preview list" bash -c 'gq -q "transform_diff_list: ListState" crates/app/src/ui/window && gq -q "let diff = list(" crates/app/src/ui/window && gq -q "let row = rows.get(index);" crates/app/src/ui/window && gq -q "row.and_then(|row| row.before.as_ref())" crates/app/src/ui/window && gq -q "row.and_then(|row| row.after.as_ref())" crates/app/src/ui/window && ! gq -q "transform_before_list: ListState" crates/app/src/ui/window'
@@ -1025,7 +1025,7 @@ check "Git research records the command-line safety spike" grep_q 'Iteration 6 c
 # list index to the source line under the top edge, re-resolved through the new map. The restore is
 # now `scroll_to(restore)`, where `restore` is built from `block_index_for_source_line`. The window
 # grew past the old `-A90`, so the read is widened to reach the restore.
-check "newline edits preserve the editor logical top anchor" bash -c 'gq -A130 "fn sync_editor_list" crates/app/src/ui/window | grep -q "logical_scroll_top" && gq -A130 "fn sync_editor_list" crates/app/src/ui/window | grep -q "scroll_to(restore)"'
+check "newline edits preserve the editor logical top anchor" bash -c 'gq -A160 "fn sync_editor_list" crates/app/src/ui/window | grep -q "logical_scroll_top" && gq -A160 "fn sync_editor_list" crates/app/src/ui/window | grep -q "scroll_to(restore)"'
 check "small line-count changes splice instead of resetting the whole virtual list" bash -c 'gq -A90 "fn sync_editor_list" crates/app/src/ui/window | grep -q "abs_diff(block_count) > 8" && gq -A90 "fn sync_editor_list" crates/app/src/ui/window | grep -q -e "editor_list.*splice" -e "\.splice"'
 check "editor scrollbar avoids measure_all and uses the stable source-unit path that supersedes measured visible-row bounds" bash -c '! gq -Fq ".measure_all(" crates/app/src/ui/window && gq -A45 "fn editor_scrollbar_units" crates/app/src/ui/window | grep -q "logical_scroll_top" && ! gq -A45 "fn editor_scrollbar_units" crates/app/src/ui/window | grep -q "bounds_for_item"'
 check "double click selects words and triple click selects logical lines" bash -c 'gq -q "click_count >= 3" crates/app/src/ui/window && gq -q "select_word_at" crates/core/src/document/editor_adapter.rs && gq -q "select_line_at" crates/core/src/document/editor_adapter.rs'
@@ -1278,7 +1278,7 @@ assert "canvas(" in paint and "move |bounds, _, window, app|" in paint and "wind
 PY2'
 check "invalid IME ranges are inert before composition bookkeeping" bash -c 'gq -A30 "pub fn replace_composing" crates/core/src/document/editor_adapter.rs | grep -q "self.validate_offset(range.start)" && gq -q "rejected_ime_range_does_not_consume_redo_or_start_composition" crates/core/tests/editor_properties.rs'
 check "platform UTF-16 adapter rejects stale out-of-document ranges" bash -c 'gq -A45 "fn editor_source_offset_from_utf16" crates/app/src/ui/window | grep -q "if utf16 > total" && gq -q "platform_utf16_boundary_adapter_only_repairs_surrogate_split" crates/app/src/ui/window'
-check "keyboard caret navigation keeps shaped caret inside the editor viewport" bash -c 'gq -A70 "fn ensure_active_caret_visible" crates/app/src/ui/window | grep -q "viewport_bounds" && gq -A70 "fn ensure_active_caret_visible" crates/app/src/ui/window | grep -q "scroll_by" && gq -q "caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge" crates/app/src/ui/window'
+check "keyboard caret navigation keeps shaped caret inside the editor viewport" bash -c 'gq -A150 "fn ensure_active_caret_visible" crates/app/src/ui/window | grep -q "viewport_bounds" && gq -A150 "fn ensure_active_caret_visible" crates/app/src/ui/window | grep -q "scroll_by" && gq -q "caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge" crates/app/src/ui/window'
 check "code block outer geometry is stable when fence markers toggle" bash -c 'gq -A35 "fn code_block_rounding" crates/app/src/ui/window | grep -q "OpeningFence => true" && gq -A35 "fn code_block_rounding" crates/app/src/ui/window | grep -q "ClosingFence => true" && gq -q "code_block_rounding_is_stable_when_fence_markers_toggle" crates/app/src/ui/window'
 
 
@@ -1296,7 +1296,7 @@ PY2'
 check "Spotlight research and ADR are bundled" bash -c 'test -f docs/architecture/inkvault-spotlight-research-v1.md && test -f docs/adr/0004-spotlight-unifies-quick-open-sources.md && gq -q "Spotlight" docs/adr/0004-spotlight-unifies-quick-open-sources.md'
 check "Cmd Ctrl P Spotlight has commands paths content and frecency recents" bash -c 'gq -q "SearchMode::Spotlight" crates/app/src/models/search_state.rs && gq -q "spotlight_commands" crates/app/src/models/search_state.rs && gq -q "spotlight_paths" crates/app/src/models/search_state.rs && gq -q "spotlight_content" crates/app/src/models/search_state.rs && gq -q "spotlight_recent_files" crates/app/src/models/search_state.rs && gq -q "touch_spotlight_file" crates/core/src/session.rs'
 check "Spotlight top commands expose numeric activation and Tab narrowing" bash -c 'gq -A90 "fn handle_spotlight_key" crates/app/src/ui/window | grep -q "1.*2.*3.*4.*5" && gq -A90 "fn handle_spotlight_key" crates/app/src/ui/window | grep -q "\"tab\"" && gq -q "enter_spotlight_scope" crates/app/src/ui/window'
-check "Spotlight content search reuses scoped generation-guarded FTS worker" bash -c 'gq -q "pub enum SearchScope" crates/search-index/src/model.rs && gq -q "search_scoped" crates/search-index/src/lib.rs && gq -A80 "fn maybe_dispatch_search" crates/app/src/ui/window | grep -q "SearchScope::File" && gq -A80 "fn maybe_dispatch_search" crates/app/src/ui/window | grep -q "SearchScope::Folder" && gq -A40 "fn apply_search_result" crates/app/src/ui/window | grep -q "generation == self.search.generation"'
+check "Spotlight content search reuses scoped generation-guarded FTS worker" bash -c 'gq -q "pub enum SearchScope" crates/search-index/src/model.rs && gq -q "search_scoped" crates/search-index/src/lib.rs && gq -A60 "fn pending_search_dispatch" crates/app/src/ui/window | grep -q "SearchScope::File" && gq -A60 "fn pending_search_dispatch" crates/app/src/ui/window | grep -q "SearchScope::Folder" && gq -A40 "fn apply_search_result" crates/app/src/ui/window | grep -q "generation == self.search.generation"'
 check "late Spotlight content preserves selection by stable item key" bash -c 'gq -q "SpotlightItemKey" crates/app/src/spotlight/model.rs && gq -q "restore_spotlight_selection" crates/app/src/models/search_state.rs && gq -q "late_content_publish_can_restore_selection_by_stable_path_key" crates/app/src/models/search_state.rs'
 check "Spotlight frecency is bounded persisted and rename-aware" bash -c 'gq -q "SPOTLIGHT_FRECENCY_LIMIT" crates/core/src/session.rs && gq -q "spotlight_files: Vec<FrecencyEntry>" crates/core/src/session.rs && gq -q "rename_rewrites_spotlight_file_history" crates/core/src/session.rs'
 check "Spotlight empty state bootstraps pre-frecency sessions from view-state LRU" bash -c 'gq -A120 "fn refresh_spotlight_fast" crates/app/src/ui/window | grep -q "per_file_cursor_and_scroll_lru" && gq -A120 "fn refresh_spotlight_fast" crates/app/src/ui/window | grep -q "recent_files.len() < 5"'
@@ -1365,11 +1365,16 @@ from pathlib import Path
 s = __import__("window_source").text()
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
 assert "editor_scroll_visible_items" not in units
-# Iteration 65 (ADR-0084): the extent is scaled by the document-wide wrap ratio, which only the
-# minimap snapshot provides; it stays whole-document, so the thumb does not resize with measured rows.
-assert "wrap_aware_visible_units" in units
+# Iteration 81 (ADR-0104) superseded the wrap-aware extent of ADR-0084. The extent is now the measured
+# capture, and the constraint the old rule protected -- that the thumb must not resize because a row
+# was re-shaped -- is met by measuring a *source line*, whose painted height does not change when it is
+# re-shaped. No model of wrapping may size it, and the estimate is only the pre-first-paint fallback.
+assert "wrap_aware_visible_units" not in units
+assert "minimap_snapshot" not in units and "visual_row_count" not in units
+assert "viewport_visual_rows.min(total_units)" in units, "the estimate stays the fallback"
 branch = s[s.index("ScrollbarKind::Editor => {", s.index("fn scrollbar_metrics")):s.index("fn begin_scrollbar_drag", s.index("fn scrollbar_metrics"))]
-assert "editor_scrollbar_units" in branch
+assert "editor_scrollbar_frame(" in branch, "the render resolves through the one resolver"
+assert "editor_scrollbar_units(" not in branch, "the render may not reconcile the authorities itself"
 PY2'
 check "reported minimap unused imports are removed" bash -c '! gq -q "pub use model::{MinimapSegmentKind" crates/app/src/minimap/mod.rs && ! gq -q "RenderImage, Rgba, Window" crates/app/src/ui/minimap.rs'
 check "Iteration 14 minimap and scroll ownership decisions are recorded" bash -c 'test -f docs/architecture/inkvault-iteration-14-minimap-scroll-model.md && gq -q "visible projection, not raw Markdown classification" docs/architecture/inkvault-iteration-14-minimap-scroll-model.md && gq -q "separate systems" docs/architecture/inkvault-iteration-14-minimap-scroll-model.md'
@@ -1384,17 +1389,36 @@ check "rich clipboard preserves Obsidian-style marks brackets and list continuat
 check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = image.content_key" crates/app/src/ui/window && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs'
 check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'gq -q "inkvault-inline-image" crates/app/src/inline_image.rs && gq -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && gq -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "last_access" crates/app/src/inline_image.rs && gq -q "evict_ready_to_fit" crates/app/src/inline_image.rs && gq -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && gq -q "https://example.com/image.png" crates/app/src/inline_image.rs && gq -q "window.drop_image" crates/app/src/ui/window'
 check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'gq -q "source_visual_starts" crates/app/src/minimap/model.rs && gq -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && gq -q "minimap_scroll_geometry" crates/app/src/ui/minimap.rs && gq -q "minimap_map_offset" crates/app/src/ui/minimap.rs && gq -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
-check "scrollbar uses stable thumb extent plus fractional current-item position" bash -c 'python3 - <<"PY2"
+check "scrollbar extent is measured from the painted rows and no wrap model sizes it" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
 assert "source_line_count" in units
 assert "visible_units" in units and "within_item" in units
-# Iteration 65 (ADR-0084) superseded the "never read the minimap snapshot" clause: the document-wide
-# wrap factor lives only in the snapshot, so the source-line extent is scaled by it. The extent stays
-# stable -- it is the document-wide wrap ratio, not a per-frame measurement -- and the observed extent
-# is still not consulted here.
-assert "wrap_aware_visible_units" in units
+# Iteration 81 (ADR-0104) superseded the wrap-aware extent of ADR-0084, and the "never read the minimap
+# snapshot" clause of iteration 15 stands again: a model of wrapping may not size the thumb. The extent
+# is the measured capture, so neither the snapshot nor the old scaling helper may appear here.
+assert "minimap_snapshot" not in units and "visual_row_count" not in units
+assert "wrap_aware_visible_units" not in units
+scroll = Path("crates/app/src/ui/window/editor_scroll.rs").read_text()
+frame = scroll[scroll.index("pub(super) fn editor_scrollbar_frame_units"):scroll.index("/// What one captured editor row contributes")]
+assert "observed_visible_units" in frame, "the extent must come from the capture"
+assert "stable_visible_units" in frame, "the estimate must remain the fallback"
+contrib = scroll[scroll.index("pub(super) fn observed_line_contribution"):scroll.index("pub(super) fn editor_wrap_columns")]
+assert "line_source + hidden_above" in contrib, "the top is the line, not the block span"
+assert "span" not in contrib, "a block span may not multiply a line hidden fraction"
+PY2'
+check "the wrap model reads the width the editor shaped at" bash -c 'python3 - <<"PY2"
+from pathlib import Path
+s = __import__("window_source").text()
+model = s[s.index("fn minimap_effective_max_columns"):s.index("fn minimap_should_reserve")]
+assert "editor_wrap_columns.get()" in model, "the model must read the published width"
+assert "minimap_max_columns" in model, "the setting survives only as the pre-first-frame answer"
+assert model.index("editor_wrap_columns.get()") < model.index("minimap_max_columns"), "the published width answers first"
+# The published number is the width the rows are shaped at, from the same two values: a model computed
+# from anything else describes a different document than the one on screen.
+assert "editor_wrap_columns(readable_width, ch_advance)" in s, "published from the shaped width"
+assert "self.editor_wrap_columns" in s and ".set(" in s
 PY2'
 check "inline range reveal refinement is recorded by accepted ADR-0005" bash -c 'test -f docs/adr/0005-inline-live-preview-reveals-by-source-range.md && gq -q "Status:\*\* Accepted" docs/adr/0005-inline-live-preview-reveals-by-source-range.md && gq -q "supersedes the handbook" docs/adr/0005-inline-live-preview-reveals-by-source-range.md'
 check "Iteration 15 architecture and report are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-15-minimap-rich-preview.md && test -f docs/iteration_reports/inkvault-iteration-15-report.md'
@@ -2135,7 +2159,7 @@ check "Iteration 37 architecture decision and report are bundled" bash -c 'test 
 # literal in a BRE but a capture group in an ERE, and this audit falls back to an ERE engine.
 check "Iteration 38 clears the supplied compile diagnostics and dead Read Aloud methods" bash -c 'gq -q "for node in self.vault.tree.nodes.iter()" crates/app/src/ui/window && gq -q "VaultNodeKind::Markdown | VaultNodeKind::Image" crates/app/src/ui/window && gq -q "into_any_element()" crates/app/src/ui/window && ! gq -q "pub fn invalidate_if_stale" crates/app/src/plugins/read_aloud.rs && ! gq -Fq "pub fn cancel(&self) {" crates/app/src/plugins/read_aloud.rs && gq -Fq "pub fn cancel(&self) -> Option<u64>" crates/app/src/plugins/read_aloud.rs && gq -Fq "read_aloud_recorder.cancel()" crates/app/src/ui/window'
 check "Iteration 38 caret movement reaches document edges and edit reveal follows shaped post-layout geometry" bash -c 'gq -q "self.cursor.set_offset(self.rope.len(), modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "self.cursor.set_offset(0, modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "vertical_line_movement_uses_document_edges_when_there_is_no_adjacent_row" crates/core/tests/editor_properties.rs && gq -q "queue_active_caret_reveal_after_layout" crates/app/src/ui/window && gq -q "pending_caret_reveal_precise" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window && gq -q "caret_visibility_scroll_delta" crates/app/src/ui/window'
-check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'gq -q "fall through to the rope logical-line mover" crates/app/src/ui/window && gq -q "keyboard navigation" crates/app/src/ui/window && gq -A105 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "editor_pointer_rows" && gq -A105 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT"'
+check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'gq -q "fall through to the rope logical-line mover" crates/app/src/ui/window && gq -q "keyboard navigation" crates/app/src/ui/window && gq -A125 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "editor_pointer_rows" && gq -A125 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT"'
 check "Iteration 38 filename editing has one caret, normalized fallback empty names and native click selection semantics" bash -c 'gq -q "fn default_rename_stem" crates/app/src/ui/window && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "edit.value.is_empty()" crates/app/src/ui/window && gq -q "workspace.rename_edit.is_none()" crates/app/src/ui/window && gq -q "fn rename_cursor_for_position" crates/app/src/ui/window && gq -q "fn rename_word_range" crates/app/src/ui/window && gq -q "event.click_count >= 3" crates/app/src/ui/window && gq -q "event.click_count == 2" crates/app/src/ui/window && gq -q "rename_double_click_word_range_is_utf8_safe_and_reaches_first_byte" crates/app/src/ui/window'
 check "Iteration 38 metadata tooltips avoid the hovered file or breadcrumb with bounded custom placement" bash -c 'gq -q "fn begin_file_tooltip" crates/app/src/ui/window && gq -q "fn render_file_tooltip_overlay" crates/app/src/ui/window && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Sidebar" && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Breadcrumb" && gq -q "trail-{index}" crates/app/src/ui/window'
 check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "SPELLCHECK_DEBOUNCE" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -q "wavy: true" crates/app/src/ui/editor_block.rs && gq -q "misspelling_uses_wavy_system_style_without_replacing_selection_background" crates/app/src/ui/editor_block.rs'
@@ -2264,8 +2288,11 @@ def body(name):
 # surface cannot be added by lengthening a function past a number that nobody re-reads.
 for surface in ("minimap_viewport_rows", "scrollbar_metrics"):
     units = body(surface)
-    assert "editor_scrollbar_frame_units" in units, (
-        f"{surface} no longer resolves its units through the one authority"
+    assert "editor_scrollbar_frame(" in units, (
+        f"{surface} no longer resolves its units through the one resolver"
+    )
+    assert "editor_scrollbar_units(" not in units, (
+        f"{surface} reconciles the estimate and the measurement itself"
     )
 PY47
 '
@@ -2590,7 +2617,7 @@ assert ".overflow_y_scroll()" in body, "a bound is only useful if the viewport s
 PY49C'
 check "Iteration 49 the separator command is bound and inserts a lone rule" bash -c 'gq -q "InsertSeparator," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"cmd-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "fn on_insert_separator" crates/app/src/ui/window && gq -q "fn apply_markdown_separator" crates/app/src/ui/window && gq -q "on_action(cx.listener(Self::on_insert_separator))" crates/app/src/ui/window && gq -q "MenuItem::action(\"Insert Separator\", InsertSeparator)" crates/app/src/platform/app_menu.rs && gq -q "pub fn insert_markdown_separator" crates/core/src/document/editor_adapter.rs && gq -q "fn is_thematic_break_line" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_lands_between_blank_lines_on_a_content_line(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_adds_no_blank_line_when_the_neighbourhood_already_has_one(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_is_inert_on_a_line_that_already_holds_a_break(" crates/core/src/document/editor_adapter.rs'
 check "Iteration 49 links are underlined and web destinations open in the system browser" bash -c 'gq -q "pub fn external_link_at" crates/core/src/links.rs && gq -q "fn is_external_target" crates/core/src/links.rs && gq -q "TextStyleId::Link" crates/app/src/ui/editor_block.rs && gq -q "wavy: false" crates/app/src/ui/editor_block.rs && gq -q "enum LinkDestination" crates/app/src/ui/window && gq -q "LinkDestination::External" crates/app/src/ui/window && gq -q "cx.open_url(&url)" crates/app/src/ui/window && ! gq -q "open_internal_link_at" crates/app/src/ui/window && gq -Fq "fn external_link_at_is_the_complement_of_the_vault_link_lookup(" crates/core/tests/link_resolution.rs && gq -Fq "fn external_link_at_refuses_schemes_that_are_not_web_destinations(" crates/core/tests/link_resolution.rs'
-check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window && gq -Fq "format!(\"{} Loading\", loading_spinner_glyph())" crates/app/src/ui/window && gq -A4 "if self.search.search_in_flight" crates/app/src/ui/window | grep -q "changed = true;"'
+check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window && gq -Fq "format!(\"{} Loading\", loading_spinner_glyph())" crates/app/src/ui/window && gq -A4 "if self.search_is_busy()" crates/app/src/ui/window | grep -q "changed = true;"'
 check "Iteration 49 a search row keeps its match on screen and its hover card carries the note" bash -c 'gq -q "fn excerpt_around_ranges_to_width" crates/app/src/ui/window && gq -q "fn match_centred_char_window" crates/app/src/ui/window && gq -q "pub fn search_preview_excerpt" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_CHARS: usize = 200;" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_LINES: usize = 5;" crates/app/src/ui/search_panel.rs && gq -q "fn begin_search_result_tooltip" crates/app/src/ui/window && gq -q "fn attach_file_tooltip_preview" crates/app/src/ui/window && gq -q "file_tooltip_pending_preview" crates/app/src/ui/window && gq -q "const TOOLTIP_PREVIEW_LINE_CHARS: usize" crates/app/src/ui/window && gq -q "fn search_result_tooltip_key" crates/app/src/ui/window && gq -Fq "fn match_centred_window_never_clips_the_front_of_a_long_match(" crates/app/src/ui/window && gq -Fq "fn preview_caps_context_by_characters_as_well_as_lines(" crates/app/src/ui/search_panel.rs && gq -Fq "fn preview_centres_on_the_hint_and_reports_the_match_inside_it(" crates/app/src/ui/search_panel.rs'
 check "Iteration 49 both search fields use a UTF-16 selection model with word and line clicks" bash -c 'gq -q "pub query_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub replace_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection_text" crates/app/src/models/find_state.rs && gq -q "pub fn set_focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn select_all_focused" crates/app/src/models/find_state.rs && gq -q "fn search_input_word_utf16" crates/app/src/ui/window && gq -q "fn word_range_utf16" crates/app/src/ui/window && gq -Fq "fn select_all_copies_and_replaces_the_whole_field(" crates/app/src/models/find_state.rs && gq -Fq "fn the_two_fields_keep_independent_selections(" crates/app/src/models/find_state.rs && gq -Fq "fn word_range_utf16_counts_astral_characters_as_surrogate_pairs(" crates/app/src/ui/window && python3 - <<"PY49D"
 from pathlib import Path
@@ -3991,22 +4018,29 @@ busy = flat_code(spotlight)
 # Two uses of the flag, and both are asserted as constructs rather than counted. A bare count is
 # satisfied by any two mentions, and this file mentions the flag in a comment and in the tick pump --
 # which is how the probe walked a mutation through the old `count(...) >= 2`.
-assert (
-    ".when(self.search.search_in_flight, |input| { input.pr(rems(20.0 / 16.0)) })" in busy
-), "the field reserves room for the glyph only while it is there"
+#
+# Iteration 81 (item 7) made the glyph answer `search_is_busy()` rather than `search_in_flight`: the
+# spinner means "the answer is still incomplete", which is also true while a dispatch is pending in
+# the debounce window and while the typed query is not the one the last dispatch carried.
+assert ".when(search_busy, |input| input.pr(rems(20.0 / 16.0)))" in busy, (
+    "the field reserves room for the glyph only while it is there"
+)
+assert "let search_busy = self.search_is_busy();" in busy, (
+    "the glyph answers the one busy predicate, not the in-flight flag"
+)
 # The glyph is a child of the field and is emitted after the query text, so it paints above it.
 assert (
-    ".when(self.search.search_in_flight, |input| { input.child( div() .absolute() "
+    ".when(search_busy, |input| { input.child( div() .absolute() "
     ".right(rems(6.0 / 16.0))" in busy
 ), "the glyph is emitted by the field, conditionally, on top of the query text"
 assert ".child(loading_spinner_glyph())" in busy
 # The glyph is a function of the wall clock, so the frame pump has to turn it -- and it has to turn
 # for the palette too, which is exactly the exclusion that made a slow query look like a hang. The
 # whole gate is asserted, not the `changed = true;` that a dozen other blocks in `tick` also carry:
-# the rule is *which* surfaces the pump covers.
+# the rule is *which* surfaces the pump covers, and *which* predicate demands the frame.
 tick = body("tick")
 pump = (
-    "if self.search.search_in_flight\n"
+    "if self.search_is_busy()\n"
     "            && matches!(self.search.mode, SearchMode::Global | SearchMode::Spotlight)\n"
     "        {\n"
     "            changed = true;\n"
@@ -4027,21 +4061,31 @@ def body(name):
             end = min(end, found)
     chunk = source[start:start + 1 + end]
     return chunk[: chunk.rindex("}") + 1]
-dispatch = body("maybe_dispatch_search")
+dispatch = body("pending_search_dispatch")
 # The floor is inside the palette arm, after the current-file scope and the empty query have both
 # returned, so neither of those is gated by it -- the current-file scan is local and already instant.
 spotlight = dispatch.index("SearchMode::Spotlight => {")
-arm = dispatch[spotlight:dispatch.index("SearchMode::None => return false,")]
+arm = dispatch[spotlight:dispatch.index("SearchMode::None => None,")]
 floor = "if self.search.query.trim().chars().count() < SEARCH_MIN_INDEXED_QUERY_CHARS {"
 assert floor in arm, "the floor is the palette rule"
-# The rule the message names is that the rows a *longer* query left behind are dropped. The arm has
-# three earlier `spotlight_content.clear()` calls, so asserting the token against the whole arm
-# would be satisfied by the current-file branch alone -- the drop has to be inside the floor.
-assert "self.search.spotlight_content.clear();" in arm[arm.index(floor):], (
-    "rows a longer query left behind are dropped"
-)
 global_arm = dispatch[dispatch.index("SearchMode::Global =>"):spotlight]
 assert "SEARCH_MIN_INDEXED_QUERY_CHARS" not in global_arm, "the sidebar panel keeps its own contract"
+# The rows a *longer* query left behind are dropped, and iteration 81 (item 7) moved that drop to the
+# one branch that means "nothing to ask": the floor, the empty query and the current-file scope all
+# answer None, so the drop cannot be attached to only one of them any more. It is asserted inside that
+# branch rather than against the whole caller, because the caller has other `clear` calls.
+caller = body("maybe_dispatch_search")
+assert "let Some((delay, scope)) = self.pending_search_dispatch() else {" in caller, (
+    "the palette asks one place what there is to ask"
+)
+nothing = caller[caller.index("pending_search_dispatch() else {"):]
+nothing = nothing[: nothing.index("};")]
+assert "self.search.spotlight_content.clear();" in nothing, (
+    "rows a longer query left behind are dropped"
+)
+assert "SEARCH_MIN_INDEXED_QUERY_CHARS" not in caller, (
+    "the floor is stated once, in the answer, not again at the call site"
+)
 # And the surface says which of the two reasons it is empty for, because a one-character query was
 # never sent rather than still being answered. The *definition* is pinned rather than the name: a
 # mutation that renames the binding leaves every use site spelling `indexed_query_ready`, so an
@@ -6619,23 +6663,32 @@ assert "position: EditorPositionAuthority," in units, (
 )
 assert "EditorPositionAuthority::Measured => observed_top_units," in units, units
 assert "EditorPositionAuthority::Stable => stable_top_units," in units, units
-assert "Some((observed_top_units, _, at_real_bottom))" in units, (
-    "the end claim must still come from the capture even when the position does not"
+# Iteration 81 (ADR-0104): the capture supplies **both** numbers, so the pattern names both. The end
+# claim is still passed through unchanged whichever authority names the position, and the extent is
+# the captured one either way -- a thumb whose length changes with the authority cannot round-trip.
+assert "Some((observed_top_units, observed_visible_units, at_real_bottom))" in units, (
+    "the end claim and the extent must both come from the capture even when the position does not"
 )
-assert "(top, at_real_bottom)" in units, (
-    "the authority chooses the position; the capture still supplies the end claim"
+assert "(top, observed_visible_units, at_real_bottom)" in units, (
+    "the authority chooses the position; the capture still supplies the extent and the end claim"
 )
-assert "None => (stable_top_units, false)," in units, (
+assert "None => (stable_top_units, stable_visible_units, false)," in units, (
     "with no capture at all both authorities agree, so the choice cannot empty a frame"
 )
 
-# Both indicators read the same resolver, so they cannot disagree about who owns the scroll.
-assert "self.editor_position_authority()," in method("scrollbar_metrics"), (
-    "the editor scrollbar thumb must consult the authority"
+# Both indicators read the same resolver, so they cannot disagree about who owns the scroll. The
+# resolver is the one place the authority is consulted; the two surfaces ask it rather than each
+# asking the authority themselves (iteration 81, ADR-0104).
+assert "self.editor_position_authority()," in method("editor_scrollbar_frame"), (
+    "the one resolver must consult the authority"
 )
-assert "self.editor_position_authority()," in method("minimap_viewport_rows"), (
-    "the minimap marker is the same frame and must consult it too"
-)
+for surface in ("scrollbar_metrics", "minimap_viewport_rows"):
+    assert "self.editor_scrollbar_frame(" in method(surface), (
+        f"{surface} must resolve through the one resolver"
+    )
+    assert "editor_position_authority(" not in method(surface), (
+        f"{surface} must not consult the authority behind the resolver"
+    )
 
 # And the rule is a test, not a hope.
 assert "fn a_hand_drag_names_its_own_position_and_keeps_the_end_claim() {" in window, (
@@ -7008,11 +7061,14 @@ check "Iteration 65 the editor scrollbar extent accounts for the editor wrap fac
   python3 - <<"PY65C"
 from pathlib import Path
 s = __import__("window_source").text()
-assert "fn wrap_aware_visible_units(" in s
+# Iteration 81 (ADR-0104) superseded the wrap-aware extent: the factor is no longer modelled, it is
+# measured. The helper is gone, and the extent the thumb is drawn with is the capture.
+assert "fn wrap_aware_visible_units(" not in s
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
-assert "wrap_aware_visible_units(" in units
-assert "snapshot.source_line_count as usize == map.source_line_count" in units
-assert "the_visible_source_lines_account_for_wrapping" in s
+assert "wrap_aware_visible_units(" not in units
+assert "snapshot.source_line_count as usize == map.source_line_count" not in units
+assert "the_scrollbar_extent_and_top_are_measured_one_line_at_a_time" in s
+assert "fn observed_line_contribution(" in s
 PY65C'
 
 check "Iteration 65 the managed Temporary-files workspace maps virtual names and is a flat name-only view" bash -c '
@@ -7245,9 +7301,21 @@ s = __import__("window_source").text()
 reveal = s[s.index("fn reveal_active_caret("):]
 reveal = reveal[: reveal.index("\n    fn ", 1)]
 assert "unwrap_or(line)" not in reveal, "a source line is not a block index"
-assert "if let Some(item_ix) = item_ix" in reveal
+assert "if let Some(item_ix) = target" in reveal, (
+    "the reveal binds the caret block, not a line"
+)
+assert "map.block_index_for_source_line(line)" in reveal
 assert "&& item_ix < self.editor_list.item_count()" in reveal, (
     "an unresolvable or out-of-range row leaves the viewport alone"
+)
+assert "&& self.editor_pointer_rows_are_current()" in reveal, (
+    "a capture from another scroll offset describes rows that have moved"
+)
+assert "coarse_reveal_scroll_delta(" in reveal, (
+    "the edges are compared by the one helper that declines a row the viewport cuts"
+)
+assert "if row_top < viewport_top" not in reveal, (
+    "the reveal may not compare row edges itself"
 )
 PY66E'
 
@@ -8341,6 +8409,216 @@ check "Iteration 80 decision record, worklog and report are bundled" bash -c '
   test -f docs/working/inkvault-iteration-80-worklog.md &&
   test -f docs/iteration_reports/inkvault-iteration-80-report.md
 '
+
+check "Iteration 81 decision records, worklog and report are bundled" bash -c '
+  test -f docs/adr/0104-iteration-81-the-scrollbar-and-the-minimap-describe-the-surface-that-was-painted.md &&
+  grep -q "ADR-0104" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0104-iteration-81-the-scrollbar-and-the-minimap-describe-the-surface-that-was-painted.md &&
+  grep -qF "wrap_aware_visible_units(total_units, viewport_visual_rows, total_visual_rows)" docs/adr/0104-iteration-81-the-scrollbar-and-the-minimap-describe-the-surface-that-was-painted.md &&
+  test -f docs/adr/0105-iteration-81-second-an-opening-quote-typed-over-a-selection-wraps-it.md &&
+  grep -q "ADR-0105" docs/adr/README.md &&
+  grep -qF "No rule is replaced; no" docs/adr/0105-iteration-81-second-an-opening-quote-typed-over-a-selection-wraps-it.md &&
+  test -f docs/adr/0106-iteration-81-third-a-correction-underline-is-its-own-theme-role.md &&
+  grep -q "ADR-0106" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0106-iteration-81-third-a-correction-underline-is-its-own-theme-role.md &&
+  test -f docs/adr/0107-iteration-81-fourth-a-captured-row-is-a-block-the-extent-is-held-and-a-width-change-remodels-at-once.md &&
+  grep -q "ADR-0107" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0107-iteration-81-fourth-a-captured-row-is-a-block-the-extent-is-held-and-a-width-change-remodels-at-once.md &&
+  grep -qF "measured per line" docs/adr/0107-iteration-81-fourth-a-captured-row-is-a-block-the-extent-is-held-and-a-width-change-remodels-at-once.md &&
+  test -f docs/adr/0108-iteration-81-fifth-the-extent-is-the-raw-measurement-and-a-width-change-remeasures-the-list.md &&
+  grep -q "ADR-0108" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0108-iteration-81-fifth-the-extent-is-the-raw-measurement-and-a-width-change-remeasures-the-list.md &&
+  grep -qF "adopted with hysteresis" docs/adr/0108-iteration-81-fifth-the-extent-is-the-raw-measurement-and-a-width-change-remeasures-the-list.md &&
+  test -f docs/adr/0109-iteration-81-sixth-a-row-the-viewport-cuts-is-not-revealable-by-its-edges-and-an-unrenumbered-edit-does-not-re-pin.md &&
+  grep -q "ADR-0109" docs/adr/README.md &&
+  grep -q "Supersedes:" docs/adr/0109-iteration-81-sixth-a-row-the-viewport-cuts-is-not-revealable-by-its-edges-and-an-unrenumbered-edit-does-not-re-pin.md &&
+  grep -qF "not a separate rule" docs/adr/0109-iteration-81-sixth-a-row-the-viewport-cuts-is-not-revealable-by-its-edges-and-an-unrenumbered-edit-does-not-re-pin.md &&
+  grep -q "Iteration 81" CHANGELOG.md &&
+  test -f docs/working/inkvault-iteration-81-worklog.md &&
+  test -f docs/iteration_reports/inkvault-iteration-81-report.md &&
+  grep -q "PARTIAL" docs/iteration_reports/inkvault-iteration-81-report.md
+'
+
+# Iteration 81 follow-up: the first attempt at items 3 and 4 shipped two mistakes that the reader
+# found immediately — a doubled source line in the scrollbar position, and a row lookup that never
+# matched, which turned every keystroke into a one-row nudge.
+check "Iteration 81 the scrollbar position reads the block first line and is never held" bash -c '
+  python3 - <<"PY81FU1"
+from pathlib import Path
+s = __import__("window_source").text()
+start = s.index("fn editor_scrollbar_observed_units(")
+body = s[start:]
+body = body[: body.index("\n    fn ", 1)]
+assert "let line_source = row.line_index;" in body, (
+    "a captured row carries its block first source line, not an offset inside it"
+)
+assert "range.start +" not in body, "adding the block start double-counts the line"
+# The extent is the raw measurement. A held extent (hysteresis) re-adopts as a step, and a step in
+# `total - visible` is a step in progress — the jerk the reader reported back.
+assert "latched_scrollbar_extent" not in s
+assert "adopt_scrollbar_extent" not in s
+assert "SCROLLBAR_EXTENT_TOLERANCE" not in s
+assert "editor_scrollbar_extent" not in s
+PY81FU1'
+
+check "Iteration 81 a width change re-models the minimap in the same frame" bash -c '
+  python3 - <<"PY81FU2"
+from pathlib import Path
+s = __import__("window_source").text()
+start = s.index("fn maybe_dispatch_minimap(")
+body = s[start:]
+body = body[: body.index("\n    fn ", 1)]
+assert "let columns_changed = self" in body
+assert "if document_changed || columns_changed {" in body, (
+    "a width change is as structural as a document change"
+)
+branch = body[body.index("if document_changed || columns_changed {"):]
+branch = branch[: branch.index("} else if self.minimap_dispatch_due.is_none()")]
+assert "self.minimap_snapshot = None;" in branch, (
+    "a snapshot taken at the old width may not stay on screen"
+)
+assert "self.minimap_dispatch_due = Some(Instant::now());" in branch, (
+    "the re-model is dispatched now, not after the typing debounce"
+)
+PY81FU2'
+
+check "Iteration 81 a width change re-measures the editor list in the same frame" bash -c '
+  python3 - <<"PY81FU2B"
+from pathlib import Path
+s = __import__("window_source").text()
+start = s.index("fn sync_editor_list(")
+body = s[start:]
+body = body[: body.index("\n    fn ", 1)]
+assert "let width_changed =" in body
+assert "self.editor_list_wrap_columns = columns;" in body, "the change is noticed through the published width"
+branch = body[body.index("if document_changed || width_changed {"):]
+branch = branch[: branch.index("} else if old_count != block_count")]
+assert "self.editor_list.reset(block_count);" in branch, (
+    "the list cached row heights for the old width; a reset is what makes the re-layout immediate"
+)
+PY81FU2B'
+
+check "Iteration 81 the correction popup does not claim keys while the palette is open" bash -c '
+  python3 - <<"PY81FU2C"
+from pathlib import Path
+body = Path("crates/app/src/ui/window/spelling.rs").read_text(encoding="utf-8")
+start = body.index("pub(super) fn spelling_keys_armed(&self) -> bool {")
+fn_body = body[start:]
+fn_body = fn_body[: fn_body.index("\n    }\n", 1)]
+assert "if self.search.mode == SearchMode::Spotlight {" in fn_body, (
+    "the palette is the topmost surface; its Escape is not the correction subsystem"
+)
+disarm = fn_body[fn_body.index("if self.search.mode == SearchMode::Spotlight {"):]
+disarm = disarm[: disarm.index("if self.active_plan().is_some()")]
+assert "return false;" in disarm, "the context must be unarmed, not the dismissal disabled"
+PY81FU2C'
+
+check "Iteration 81 an edit does not re-pin the viewport while the caret is visible" bash -c '
+  python3 - <<"PY81FU2D"
+from pathlib import Path
+s = __import__("window_source").text()
+assert "fn active_caret_row_is_visible" in s
+assert "fn active_caret_row_overlaps_viewport" in s
+assert "fn active_caret_row_edges" in s
+start = s.index("fn sync_editor_list(")
+body = s[start:]
+body = body[: body.index("\n    fn ", 1)]
+skip = body.index("if (count_unchanged && self.active_caret_row_overlaps_viewport())")
+anchor = body.index("block_index_for_source_line(edit_anchor.top_source_line)")
+assert skip < anchor, "the visibility test is asked before the anchor is resolved"
+branch = body[skip:anchor]
+assert "None" in branch, "a visible caret means no scroll_to at all, not a re-pinned one"
+assert "old_count == block_count" in body, (
+    "a row the viewport merely cuts declines the restore only while nothing was renumbered"
+)
+PY81FU2D'
+
+# Iteration 81 follow-up, third round: the reader's report isolated the jump to insertion alone —
+# deletion never moved the view — because printable characters arm two movers the backspace path
+# never arms, and both fired on a wrapped row the viewport cuts (ADR-0109).
+check "Iteration 81 a row the viewport cuts is not revealable by its edges" bash -c '
+  python3 - <<"PY81FU5"
+from pathlib import Path
+s = Path("crates/app/src/ui/window/editor_scroll.rs").read_text(encoding="utf-8")
+start = s.index("pub(super) fn coarse_reveal_scroll_delta(")
+body = s[start:]
+body = body[: body.index("\n}\n", 1)]
+assert "let overlaps = row_bottom > viewport_top && row_top < viewport_bottom;" in body, (
+    "the cut-row refusal is one overlap test, not a height comparison"
+)
+cut = body[body.index("if overlaps {"):]
+cut = cut[: cut.index("if row_bottom <= viewport_top")]
+assert "return None;" in cut, "a cut row leaves the viewport alone; the shaped pass answers"
+assert "row_height > viewport_height" not in body, (
+    "taller than the viewport is the worst case of a cut row, not a separate rule"
+)
+mod = __import__("window_source").text()
+restore = mod[mod.index("fn sync_editor_list("):]
+restore = restore[: restore.index("\n    fn ", 1)]
+assert "if (count_unchanged && self.active_caret_row_overlaps_viewport())" in restore, (
+    "an unrenumbered edit does not re-pin a viewport the caret row touches"
+)
+assert "|| self.active_caret_row_is_visible()" in restore, (
+    "a count-changing edit keeps the stricter visibility test"
+)
+PY81FU5'
+
+check "Iteration 81 the command palette owns Escape while it is open" bash -c '
+  python3 - <<"PY81FU3"
+from pathlib import Path
+s = __import__("window_source").text()
+start = s.index("fn on_key_down(")
+body = s[start:]
+body = body[: body.index("\n    fn ", 1)]
+palette = body.index(
+    "if event.keystroke.key == \"escape\" && self.search.mode == SearchMode::Spotlight {"
+)
+find = body.index("if event.keystroke.key == \"escape\" && self.find.open {")
+assert palette < find, (
+    "the topmost surface is asked first: the palette Escape precedes the find bar"
+)
+branch = body[palette:find]
+assert "self.handle_spotlight_key(event, window, cx);" in branch
+assert "cx.stop_propagation();" in branch
+assert "return;" in branch
+PY81FU3'
+
+check "Iteration 81 re-selecting the active file is not navigation" bash -c '
+  python3 - <<"PY81FU4"
+from pathlib import Path
+s = __import__("window_source").text()
+start = s.index("fn navigate_to_file(")
+body = s[start:]
+body = body[: body.index("\n    fn ", 1)]
+guard = body.index("&& self.vault.active_file() == Some(file_id)")
+capture = body.index("self.capture_active_view_state();")
+assert guard < capture, (
+    "the no-op decision is made before the view state is captured and restored"
+)
+branch = body[body.index("if matches!(disposition, NavigationDisposition::CurrentTab)"):capture]
+assert "self.vault.active_document.is_some()" in branch, (
+    "an unloaded file is still a navigation"
+)
+assert "return;" in branch
+PY81FU4'
+
+check "Iteration 81 Horizon Bright keeps its chrome white" bash -c 'python3 - <<"PY81FU5"
+import json
+from pathlib import Path
+data = json.loads(
+    Path("crates/app/assets/themes/inkvault-horizon.json").read_text(encoding="utf-8")
+)
+bright = next(v for v in data["themes"] if v["name"] == "Horizon Bright")
+style = bright["style"]
+assert bright["appearance"] == "light"
+for role in ("background", "sidebar.background", "tab_bar.background", "editor.background"):
+    assert style[role].upper() == "#FFFFFFFF", (
+        f"{role} is {style[role]}: the chrome reads white, the accent carries the colour"
+    )
+# The warm wash survives only where it marks something, never as a surface.
+assert style["element.hover"].upper() != style["background"].upper()
+assert style["spelling.correction_underline"].upper() == "#8A807CFF"
+PY81FU5'
 
 check "Iteration 80 correction the active find match is a colour every theme states" bash -c '
   gq -Fq "#[serde(rename = \"search.active_match_background\")]" crates/app/src/theme/model.rs &&

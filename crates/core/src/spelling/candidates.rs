@@ -345,6 +345,43 @@ mod tests {
         assert!(!reference_dl1("the", "tehx"));
     }
 
+    /// Iteration 81, item 14: the layout alternative is a **candidate of its own class**, and it is
+    /// the only thing that can rescue a word typed in the wrong layout.
+    ///
+    /// `gthtdjl` is `перевод` typed one layout to the left. Seven Latin letters are seven edits away
+    /// from any Cyrillic dictionary word and no Latin word is one edit from them, so the edit-one
+    /// neighbourhood the generator walks is *empty*: without the layout rule the engine has nothing to
+    /// offer at all, and a punto-switcher built on it would be silent exactly when the reader needs it.
+    ///
+    /// The class matters as much as the presence. `Structural` is what a boundary-triggered
+    /// replacement prefers over the substitution noise, so a layout alternative demoted to `Other`
+    /// would still be in the list and would still never be chosen.
+    #[test]
+    fn a_wrong_layout_word_is_rescued_only_by_the_layout_candidate() {
+        let candidates = candidates_for("gthtdjl", Script::Latin, dicts());
+        let layout = candidates
+            .iter()
+            .find(|candidate| candidate.form == "перевод")
+            .unwrap_or_else(|| panic!("the layout alternative must be offered: {candidates:?}"));
+        assert_eq!(layout.edit, EditKind::Structural);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "no other candidate may compete with the layout alternative: {candidates:?}"
+        );
+
+        // The same rule from the other direction: a Latin token whose layout twin no dictionary
+        // accepts offers nothing in the other script, so the class cannot be reached by accident.
+        let candidates = candidates_for("qwerty", Script::Latin, dicts());
+        assert!(
+            candidates.iter().all(|candidate| !candidate
+                .form
+                .chars()
+                .any(|ch| ch.is_alphabetic() && ('\u{0400}'..='\u{04ff}').contains(&ch))),
+            "a layout twin no dictionary accepts must not be offered: {candidates:?}"
+        );
+    }
+
     #[test]
     fn apply_case_is_idempotent() {
         for source in ["через", "Через", "ЧЕРЕЗ", "hello", "Hello", "HELLO"] {

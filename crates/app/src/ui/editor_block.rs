@@ -1,8 +1,8 @@
 use crate::ui::{
     shell::{
-        ACCENT, ACTIVE_SEARCH_MATCH_BG, BG_CODE, EDITOR_SELECTION_BG, EDITOR_TEXT, ERROR, LINK,
-        MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS, MARKDOWN_HEADING, MARKDOWN_HIGHLIGHT_BG,
-        MARKDOWN_LINK, MARKDOWN_STRONG, SEARCH_MATCH_BG,
+        ACCENT, ACTIVE_SEARCH_MATCH_BG, BG_CODE, CORRECTION_UNDERLINE, EDITOR_SELECTION_BG,
+        EDITOR_TEXT, ERROR, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS, MARKDOWN_HEADING,
+        MARKDOWN_HIGHLIGHT_BG, MARKDOWN_LINK, MARKDOWN_STRONG, SEARCH_MATCH_BG,
     },
     syntax,
 };
@@ -738,20 +738,23 @@ fn push_composed_highlights(
                 wavy: true,
             });
         }
-        // The correction's underline, in the theme's **link blue** and straight (ADR-0090). Straight
-        // because the wave is already spoken for: a wavy red line means "the engine rejects this
-        // word", and a word the engine just fixed is the opposite statement. The link colour is the
-        // blue the reader already knows from links -- the temporary mark the brief asked for -- and
-        // it stays a theme role rather than a hardcoded blue for the same reason every other colour
-        // here does: a hardcoded value would be wrong in the light theme and in every theme that is
-        // not the default one.
+        // The correction's underline, in the theme's own **correction** colour and straight
+        // (ADR-0090; the colour became its own role in iteration 81, item 11). Straight because the
+        // wave is already spoken for: a wavy red line means "the engine rejects this word", and a
+        // word the engine just fixed is the opposite statement.
+        //
+        // It borrowed `LINK` until iteration 81 (ADR-0106). That was right in the default palette —
+        // a cool blue that reads as "informational" — and wrong in every palette whose link is warm:
+        // Horizon's link is `#E95378`, so a corrected word there wore the colour of a rejected one.
+        // The role is now stated per theme as a neutral, which is the one cast that cannot be
+        // mistaken for a diagnosis in any palette.
         if corrections
             .iter()
             .any(|correction| correction.start <= start && end <= correction.end)
         {
             highlight.underline = Some(UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(Hsla::from(LINK)),
+                color: Some(Hsla::from(CORRECTION_UNDERLINE)),
                 wavy: false,
             });
         }
@@ -1165,13 +1168,16 @@ mod tests {
         }));
     }
 
-    /// ADR-0090: the applied correction's underline is **straight** and takes the theme accent.
+    /// ADR-0090: the applied correction's underline is **straight** and takes the correction role.
     ///
     /// The straightness is the point, not the colour. A wavy line already means "the engine rejects
     /// this word", and a word the engine just fixed is the opposite statement; drawing the two the
-    /// same way would make an autocorrection look like a complaint.
+    /// same way would make an autocorrection look like a complaint. Since iteration 81 the colour is
+    /// the role the themes state, and this pins it to *that* role rather than to the link it used to
+    /// borrow — the mutation "put `LINK` back" is exactly what made Horizon's corrected words read
+    /// as errors.
     #[test]
-    fn an_applied_correction_is_underlined_straight_in_the_accent() {
+    fn an_applied_correction_is_underlined_straight_in_its_own_role() {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(13),
             line_index: 0,
@@ -1207,7 +1213,7 @@ mod tests {
             prepared.highlights.iter().any(|(range, style)| {
                 range == &(6..13)
                     && style.underline.is_some_and(|underline| {
-                        !underline.wavy && underline.color == Some(Hsla::from(LINK))
+                        !underline.wavy && underline.color == Some(Hsla::from(CORRECTION_UNDERLINE))
                     })
             }),
             "{:?}",

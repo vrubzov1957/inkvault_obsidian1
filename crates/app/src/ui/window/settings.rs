@@ -1808,23 +1808,61 @@ impl SettingsWindow {
         label: impl Into<SharedString>,
         listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
+        Self::button_shape(settings, id, label, false, listener)
+    }
+
+    /// The one decision a block is asking for, drawn as an accent fill with the ground's own text
+    /// colour on it (iteration 81, item 8).
+    ///
+    /// A previewed theme is a question — "keep this or not" — and the two answers used to be two
+    /// identical grey buttons, so the row read as two peers of the maintenance controls beside it.
+    /// The inverted fill is the shape every other surface in this app already uses for "this is the
+    /// one": the selected tab, the enabled option toggles, the active row. It is the *accent* rather
+    /// than a second grey so that the answer is findable without reading, and `BG_ROOT` as the text
+    /// colour is what makes it readable on that fill in both appearances (the accent is a mid-tone in
+    /// every bundled palette, so neither `TEXT` nor `TEXT_MUTED` clears it).
+    fn primary_control_button(
+        settings: &AppSettings,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        Self::button_shape(settings, id, label, true, listener)
+    }
+
+    fn button_shape(
+        settings: &AppSettings,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        primary: bool,
+        listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
         let id: SharedString = id.into();
         let label: SharedString = label.into();
+        let (fill, text, border) = if primary {
+            (ACCENT, BG_ROOT, ACCENT)
+        } else {
+            (BG_SELECTED, TEXT, BORDER)
+        };
         div()
             .id(id)
             .h(rems(34.0 / 16.0))
             .px_3()
             .rounded_md()
-            .bg(BG_SELECTED)
+            .bg(fill)
             .border_1()
-            .border_color(BORDER)
+            .border_color(border)
             .cursor_pointer()
-            .hover(|style| style.bg(BG_HOVER))
+            // A primary button keeps its fill on hover and lifts instead: swapping it for the grey
+            // hover wash would make the one control the eye is meant to find disappear under the
+            // pointer that found it.
+            .when(primary, |button| button.hover(|style| style.opacity(0.88)))
+            .when(!primary, |button| button.hover(|style| style.bg(BG_HOVER)))
             .flex()
             .items_center()
             .justify_center()
             .text_size(ui_text_px(settings, 11.5))
-            .text_color(TEXT)
+            .text_color(text)
             .on_click(listener)
             .child(label)
     }
@@ -2136,7 +2174,7 @@ impl SettingsWindow {
         let mut decision_row = div().w_full().flex().items_center().gap_2();
         if pending {
             decision_row = decision_row
-                .child(Self::control_button(
+                .child(Self::primary_control_button(
                     &self.settings,
                     "settings-theme-apply",
                     "Apply",
@@ -2435,6 +2473,11 @@ impl SettingsWindow {
                 } else {
                     "Off"
                 };
+                let floating_sidebars = if self.settings.floating_sidebars {
+                    "On"
+                } else {
+                    "Off"
+                };
                 let name_filters = if self.shell_row_bool(
                     ShellKey::SidebarFilter,
                     self.target_shell.sidebar_filter_visible,
@@ -2522,6 +2565,24 @@ impl SettingsWindow {
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Floating sidebars",
+                            "Reveal a side panel as a floating overlay when the pointer reaches that window edge, instead of keeping it in the layout — the editor gets the whole width. Each panel shows the mode it was last in. Off is the ordinary shell.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-floating-sidebars",
+                            floating_sidebars,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.floating_sidebars = !this.settings.floating_sidebars;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(

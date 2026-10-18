@@ -78,6 +78,10 @@ pub const MARKDOWN_HIGHLIGHT_BG: ThemeColorToken =
     ThemeColorToken(ThemeColorRole::MarkdownHighlightBackground);
 pub const READ_ALOUD_LINE_BG: ThemeColorToken =
     ThemeColorToken(ThemeColorRole::ReadAloudLineBackground);
+/// The straight underline under a word an autocorrection just replaced. Neutral in every built-in
+/// palette: the mark means "changed just now", not "wrong".
+pub const CORRECTION_UNDERLINE: ThemeColorToken =
+    ThemeColorToken(ThemeColorRole::CorrectionUnderline);
 pub const BORDER: ThemeColorToken = ThemeColorToken(ThemeColorRole::Border);
 pub const SCROLLBAR_THUMB: ThemeColorToken = ThemeColorToken(ThemeColorRole::ScrollbarThumb);
 pub const TEXT: ThemeColorToken = ThemeColorToken(ThemeColorRole::Text);

@@ -606,6 +606,43 @@ impl EditorAdapter {
         Ok(Some(outcome))
     }
 
+    /// Surround the selection with `open`/`close` and keep the text selected (iteration 81, item 9).
+    ///
+    /// The typed-character counterpart of [`Self::toggle_markdown_wrap`]: pressing `"` with a word
+    /// selected should quote that word, the way `Cmd+B` bolds it, rather than replace it. The two
+    /// operations are deliberately separate methods rather than one with a mode, because they answer
+    /// different questions: a *chord* toggles (pressing it again removes the markers), a *typed
+    /// character* only ever wraps — nobody types a quote twice to unwrap a word.
+    ///
+    /// The text is selected again after the wrap, so the reader's next keystroke still replaces the
+    /// word they had selected rather than appending beside it. One `replace` call, so the whole wrap
+    /// is one undo step.
+    ///
+    /// `None` when there is no selection: a quote typed at a caret is an ordinary character, and
+    /// inserting a pair there would leave the caret inside empty quotes the reader did not ask for.
+    pub fn wrap_selection_with_pair(
+        &mut self,
+        open: &str,
+        close: &str,
+    ) -> CoreResult<Option<EditOutcome>> {
+        let Some((a, b)) = self.selection().filter(|(a, b)| a != b) else {
+            return Ok(None);
+        };
+        let start = a.0.min(b.0);
+        let end = a.0.max(b.0);
+        let Some(selected) = self.slice(start..end) else {
+            return Ok(None);
+        };
+        let selected_len = selected.len();
+        let replacement = format!("{open}{selected}{close}");
+        let outcome = self.replace(start..end, &replacement)?;
+        self.select(
+            SourceOffset(start + open.len()),
+            SourceOffset(start + open.len() + selected_len),
+        )?;
+        Ok(Some(outcome))
+    }
+
     /// Toggle an inline Markdown wrapper around the selection, or insert a paired wrapper at the
     /// caret when there is no selection. This keeps all source edits in the editor adapter so the
     /// UI never mutates UTF-8 byte ranges directly.

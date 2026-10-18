@@ -280,6 +280,7 @@ fn validate_family_header(family: &ThemeFamilySpec, source_label: &str) -> Resul
 #[cfg(test)]
 mod tests {
     use super::{load_builtin_registry, validate_family_bytes};
+    use crate::theme::ThemeAppearance;
     use crate::theme::model::{ThemeColors, ThemeFamilySpec};
 
     #[test]
@@ -463,6 +464,104 @@ mod tests {
                 meta.name
             );
         }
+    }
+
+    /// The correction underline is a colour the themes state, and it is never the link's.
+    ///
+    /// The mark says "this word was changed a moment ago, undo puts it back" (iteration 81, item
+    /// 11). It borrowed `link` until then, which is right only where a palette's link is a cool
+    /// blue: Horizon's is `#E95378`, so every corrected word in that theme read as a rejected one.
+    /// The proof that a variant *states* the token reads the refinement spec rather than the
+    /// resolved palette — a default that merely differs would pass a palette-only check — and the
+    /// inequality is the part that keeps the borrowed meaning from coming back one family at a time.
+    #[test]
+    fn every_built_in_variant_states_its_own_correction_underline() {
+        let families = [
+            (
+                "aurora",
+                include_bytes!("../../assets/themes/inkvault-aurora.json").as_slice(),
+            ),
+            (
+                "catppuccin",
+                include_bytes!("../../assets/themes/inkvault-catppuccin.json").as_slice(),
+            ),
+            (
+                "classic",
+                include_bytes!("../../assets/themes/inkvault-classic.json").as_slice(),
+            ),
+            (
+                "horizon",
+                include_bytes!("../../assets/themes/inkvault-horizon.json").as_slice(),
+            ),
+            (
+                "rose-pine",
+                include_bytes!("../../assets/themes/inkvault-rose-pine.json").as_slice(),
+            ),
+            (
+                "simplenote",
+                include_bytes!("../../assets/themes/inkvault-simplenote.json").as_slice(),
+            ),
+        ];
+        for (label, bytes) in families {
+            let family: ThemeFamilySpec = serde_json::from_slice(bytes)
+                .unwrap_or_else(|error| panic!("{label}: invalid theme JSON: {error}"));
+            for theme in &family.themes {
+                assert!(
+                    theme.style.spelling_correction_underline.is_some(),
+                    "{} ({label}): the variant does not state spelling.correction_underline",
+                    theme.name
+                );
+            }
+        }
+        let bundle = load_builtin_registry();
+        for meta in bundle.registry.list() {
+            let colors = bundle
+                .registry
+                .get(&meta.name)
+                .expect("listed theme resolves")
+                .colors;
+            let underline = colors.spelling_correction_underline;
+            assert_ne!(
+                underline, colors.link,
+                "{}: the correction underline borrows the link colour",
+                meta.name
+            );
+            assert_ne!(
+                underline, colors.error,
+                "{}: the correction underline is the error colour",
+                meta.name
+            );
+            assert_eq!(
+                underline.a, 1.0,
+                "{}: the correction underline is translucent, so it fades into the ground",
+                meta.name
+            );
+        }
+    }
+
+    /// Horizon ships both appearances (iteration 81, item 11).
+    ///
+    /// The family was dark-only while `horizon-light.json` sat in the repository root, so a reader
+    /// on the light appearance had no Horizon to choose. Both variants are named here rather than
+    /// counted, because the report asked for *that* light variant, not for "one more light theme".
+    #[test]
+    fn the_horizon_family_ships_both_appearances() {
+        let bundle = load_builtin_registry();
+        let horizon = bundle
+            .registry
+            .list()
+            .into_iter()
+            .filter(|meta| meta.family == "Horizon")
+            .map(|meta| (meta.name, meta.appearance))
+            .collect::<Vec<_>>();
+        assert!(
+            horizon.contains(&("Horizon Dark".to_owned(), ThemeAppearance::Dark)),
+            "{horizon:?}"
+        );
+        assert!(
+            horizon.contains(&("Horizon Bright".to_owned(), ThemeAppearance::Light)),
+            "{horizon:?}"
+        );
     }
 
     #[test]

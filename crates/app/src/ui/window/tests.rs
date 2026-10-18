@@ -1245,22 +1245,104 @@ fn document_scrollbar_progress_uses_stable_whole_document_units() {
     assert_eq!(scrollbar_progress_from_units(0.0, 12.0, 12.0), 0.0);
 }
 
-/// Iteration 65: the thumb's extent is measured in the source lines a viewport really shows, not
-/// in the rows it has.
+/// Iteration 81, items 1 and 3: the thumb's extent is **measured**, and the capture is read one line
+/// at a time.
 ///
-/// A source line the editor wraps paints several rows, so `viewport_rows` alone overstates how
-/// many source lines are visible, `(total - visible)` is too small, and progress runs ahead. The
-/// factor is the document-wide visual/source ratio, so an unwrapped document is unchanged and a
-/// wrapped one is scaled down.
+/// The old arithmetic multiplied a row's hidden fraction by its **block's** source-line span, so on a
+/// ten-line paragraph the viewport was reported as starting five lines lower than it did whenever half
+/// a line was hidden — the thumb lurched forward once per paragraph under perfectly uniform scrolling,
+/// and `(total - visible)` was wrong, so the track ran out while a page of text remained. The old
+/// extent was a settings estimate scaled by the minimap's wrap factor, which was built at the minimap's
+/// own column count and arrived ~400 ms after the width changed.
 #[test]
-fn the_visible_source_lines_account_for_wrapping() {
-    // Unwrapped: rows == source lines, so the row count is the answer.
-    assert!((wrap_aware_visible_units(1_000.0, 30.0, 1_000.0) - 30.0).abs() < 0.0001);
-    // Wrapped 4x: a 30-row viewport shows 7.5 source lines, not 30.
-    assert!((wrap_aware_visible_units(1_000.0, 30.0, 4_000.0) - 7.5).abs() < 0.0001);
-    // Never below one line, never above the document.
-    assert_eq!(wrap_aware_visible_units(10.0, 30.0, 1_000.0), 1.0);
-    assert_eq!(wrap_aware_visible_units(10.0, 3_000.0, 1_000.0), 10.0);
+fn the_scrollbar_extent_and_top_are_measured_one_line_at_a_time() {
+    // One source line of a ten-line paragraph, painted 20 px tall, with the viewport's top edge 5 px
+    // into it. Its block spans ten source lines; the answer must still be "a quarter of a line".
+    let (visible, top) = observed_line_contribution(100.0, 20.0, 105.0, 900.0, 40.0)
+        .expect("the row overlaps the viewport");
+    assert!(
+        (visible - 0.75).abs() < 0.0001,
+        "visible fraction was {visible}"
+    );
+    assert!((top - 40.25).abs() < 0.0001, "top was {top}");
+
+    // A row fully inside the viewport contributes exactly one line and does not move the top.
+    let (visible, top) =
+        observed_line_contribution(200.0, 20.0, 105.0, 900.0, 41.0).expect("inside");
+    assert!((visible - 1.0).abs() < 0.0001);
+    assert!((top - 41.0).abs() < 0.0001);
+
+    // A row below the viewport contributes nothing at all, so it cannot inflate the extent.
+    assert_eq!(
+        observed_line_contribution(1_000.0, 20.0, 105.0, 900.0, 90.0),
+        None
+    );
+    // Neither can one entirely above it.
+    assert_eq!(
+        observed_line_contribution(10.0, 20.0, 105.0, 900.0, 1.0),
+        None
+    );
+}
+
+/// Iteration 81, item 1: the wrap model's column count is the editor's own width, not a setting.
+#[test]
+fn the_wrap_model_reads_the_width_the_glyphs_have() {
+    // 700 px of readable column at 7 px per character is 100 columns — not the 83 the readable cap
+    // names and not the 96 the setting names.
+    assert_eq!(editor_wrap_columns(700.0, 7.0), 100);
+    // A wide window with `limit_editor_width` off is still the editor's own width.
+    assert_eq!(editor_wrap_columns(1_400.0, 7.0), 200);
+    // A window too narrow to hold text reports the floor rather than a row count in the millions.
+    assert_eq!(editor_wrap_columns(20.0, 7.0), 16);
+    // A metric that has not been measured yet is not an answer.
+    assert_eq!(editor_wrap_columns(700.0, 0.0), 0);
+    assert_eq!(editor_wrap_columns(f32::NAN, 7.0), 0);
+}
+
+/// Iteration 81, item 4, corrected twice (ADR-0109): the coarse reveal must not treat a row's
+/// edges as the caret.
+///
+/// A long wrapped paragraph is **one block and one row**. The first correction refused a row
+/// *taller* than the viewport; the reader's report persisted, because a wrapped row that *fits*
+/// the viewport but is only partly on screen got the same edge-aligned yank — every typed character
+/// pulled the block's top edge back to the viewport's top even though the caret was comfortably
+/// visible. The rule is now one refusal: a row the viewport cuts is the reader's own place, and its
+/// edges say nothing about where the caret sits inside it. Only a row entirely outside the viewport
+/// — a block an edit materialized below the fold or recalled from above — is revealable by edges.
+/// The first attempt at this item tried to address the caret's own line inside the block instead,
+/// which never matched (a captured row carries its block's *first* source line, not an offset
+/// inside it) and turned every keystroke into a one-row nudge in the direction of travel.
+#[test]
+fn the_coarse_reveal_declines_a_row_the_viewport_cuts() {
+    // A paragraph two screens tall: both edges are outside, and neither may move the view.
+    assert_eq!(
+        coarse_reveal_scroll_delta(-500.0, 1_500.0, 0.0, 800.0),
+        None,
+        "a row taller than the viewport is a cut row, and cut rows are not revealable by edges"
+    );
+    // A row fully inside says nothing, which is what keeps a caller from accumulating a drift.
+    assert_eq!(coarse_reveal_scroll_delta(100.0, 140.0, 0.0, 800.0), None);
+    // The report's case: a row that fits and starts above the viewport. The caret typing into it
+    // is visible; aligning the row's top edge with the viewport's top is the per-keystroke jump.
+    assert_eq!(
+        coarse_reveal_scroll_delta(-40.0, 20.0, 0.0, 800.0),
+        None,
+        "a row cut by the viewport top is not revealable by its edges"
+    );
+    // The mirror case: a row cut by the viewport bottom.
+    assert_eq!(coarse_reveal_scroll_delta(790.0, 850.0, 0.0, 800.0), None);
+    // A row entirely above is unambiguous: bring its top edge to the viewport's top edge.
+    assert_eq!(
+        coarse_reveal_scroll_delta(-100.0, -50.0, 0.0, 800.0),
+        Some(-100.0)
+    );
+    // A row entirely below: its bottom edge lands on the viewport's bottom edge.
+    assert_eq!(
+        coarse_reveal_scroll_delta(850.0, 900.0, 0.0, 800.0),
+        Some(100.0)
+    );
+    // A viewport that has not been laid out yet is not a measurement.
+    assert_eq!(coarse_reveal_scroll_delta(10.0, 30.0, 0.0, 0.0), None);
 }
 
 /// Iteration 63 correction: the thumb's progress and a drag's target are the two directions of
@@ -1341,12 +1423,17 @@ fn a_stable_block_height_is_at_least_one_row() {
     assert_eq!(stable_block_span(&(7..12)), 5);
 }
 
-/// Iteration 47: a wheel gesture must never make the scrollbar thumb or the minimap marker
-/// alternate between the measured-row observation and the constant-metric estimate. GPUI applies
-/// the wheel during the paint phase, so the captured rows are stale on essentially every frame of
-/// a gesture; discarding the observation on exactly those frames made the position jump between
-/// two formulas. For a wheel the capture is one frame old at worst — one tick's worth of motion —
-/// so it wins, and this test pins that it still does.
+/// Iteration 47, restated by iteration 81: a wheel gesture must never make the scrollbar thumb or the
+/// minimap marker alternate between the measured-row observation and the constant-metric estimate.
+/// GPUI applies the wheel during the paint phase, so the captured rows are stale on essentially every
+/// frame of a gesture; discarding the observation on exactly those frames made the position jump
+/// between two formulas. For a wheel the capture is one frame old at worst — one tick's worth of motion
+/// — so it wins, and this test pins that it still does.
+///
+/// The **extent** now comes from that same capture (ADR-0104): it used to be the estimate, scaled by a
+/// wrap factor the minimap computed at its own column count and delivered ~400 ms late. One authority
+/// per number is the invariant; which authority it is has changed, and that is why this assertion
+/// names the captured 44 rather than the estimated 30.
 #[test]
 fn editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture() {
     // A source-line estimate that drifts from the measured rows, as it does on any document
@@ -1374,8 +1461,11 @@ fn editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gestu
             observed(tick),
             EditorPositionAuthority::Measured,
         );
-        // The extent keeps one authority for the whole gesture.
-        assert_eq!(frame.visible_units, visible);
+        // The extent keeps one authority for the whole gesture: the measured one.
+        assert_eq!(
+            frame.visible_units, 44.0,
+            "tick {tick} fell back to the estimate for the extent"
+        );
         // ... and so does the position: the observation, never the estimate.
         let expected = (tick as f32 - 1.0) * MEASURED_STEP;
         assert!(
@@ -1430,15 +1520,15 @@ fn editor_scrollbar_frame_units_withhold_a_stale_document_end_claim() {
     assert!((frame.top_units - 70.0).abs() < 0.001);
     assert!((frame.visible_units - 30.0).abs() < 0.001);
 
-    // The measured extent is never adopted, whichever branch resolved the position.
-    for observed in [Some((82.0, 44.0, false)), None] {
-        for position in [
-            EditorPositionAuthority::Measured,
-            EditorPositionAuthority::Stable,
-        ] {
-            let frame = editor_scrollbar_frame_units(100.0, 30.0, 70.0, observed, position);
-            assert!((frame.visible_units - 30.0).abs() < 0.001);
-        }
+    // The measured extent is adopted whichever branch resolved the position — the extent is one
+    // number for the whole frame, and it is the one `(total - visible)` is built from (ADR-0104).
+    for position in [
+        EditorPositionAuthority::Measured,
+        EditorPositionAuthority::Stable,
+    ] {
+        let frame =
+            editor_scrollbar_frame_units(100.0, 30.0, 70.0, Some((82.0, 44.0, false)), position);
+        assert!((frame.visible_units - 44.0).abs() < 0.001);
     }
 }
 

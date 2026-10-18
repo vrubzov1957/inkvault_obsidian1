@@ -68,14 +68,23 @@ pub(super) fn editor_drag_autoscroll_step(
 /// `editor_scrollbar_observed_units`, i.e. the measured rows captured by the previous completed
 /// prepaint.
 ///
-/// The extent deliberately keeps the stable source-unit authority: measured row heights change
-/// whenever materialized rows are re-shaped, and letting those measurements drive the thumb length
-/// or the minimap marker height made both of them resize while dragging a selection.
+/// **Both** numbers come from the capture when it exists (iteration 81, items 1 and 3; ADR-0104).
+/// The extent used to keep the settings estimate so that the thumb length would not answer to
+/// measured row heights — but the estimate is `viewport_height / a nominal row height`, scaled by a
+/// wrap factor taken from the minimap's row model, which was built at a *different column count* and
+/// arrived ~400 ms late. On a note that wraps, that made the extent both wrong and late, and because
+/// `(total - visible)` is what a progress is divided by, it also put the bottom of the track out of
+/// reach: the report was "the scrollbar reaches the bottom while a page of text remains".
 ///
-/// The position comes from `position`: the capture for a list something else moved, the stable units
-/// for a list a hand is dragging. Always preferring the capture is what removes the frame-by-frame
-/// alternation between two formulas that a wheel gesture used to produce, and it is still right for a
-/// wheel — but it is wrong for a drag, and ADR-0076 narrows the rule to say so.
+/// The capture cannot answer late or at a different width — it is the previous prepaint, at the
+/// current width, one frame behind the position it is paired with. Measured heights changing under a
+/// selection was the reason the extent was frozen before, and a captured row is now one *source line*
+/// whose height does not change when the line is re-shaped, so the reason no longer applies.
+///
+/// The position still comes from `position`: the capture for a list something else moved, the stable
+/// units for a list a hand is dragging. Always preferring the capture is what removes the
+/// frame-by-frame alternation between two formulas that a wheel gesture used to produce, and it is
+/// still right for a wheel — but it is wrong for a drag, and ADR-0076 narrows the rule to say so.
 ///
 /// `at_real_bottom` is passed through unchanged, from the capture, whichever authority names the
 /// position; the caller that produced it is responsible for withholding a stale end-of-document claim.
@@ -88,43 +97,133 @@ pub(super) fn editor_scrollbar_frame_units(
     observed: Option<(f32, f32, bool)>,
     position: EditorPositionAuthority,
 ) -> EditorScrollbarFrameUnits {
-    let (top_units, at_real_bottom) = match observed {
-        // The captured `visible_units` is intentionally ignored so the extent keeps one authority.
-        Some((observed_top_units, _, at_real_bottom)) => {
+    let (top_units, visible_units, at_real_bottom) = match observed {
+        Some((observed_top_units, observed_visible_units, at_real_bottom)) => {
             let top = match position {
                 EditorPositionAuthority::Measured => observed_top_units,
                 EditorPositionAuthority::Stable => stable_top_units,
             };
-            (top, at_real_bottom)
+            (top, observed_visible_units, at_real_bottom)
         }
-        None => (stable_top_units, false),
+        None => (stable_top_units, stable_visible_units, false),
     };
+    let total = total_units.max(1.0);
     EditorScrollbarFrameUnits {
         total_units,
-        visible_units: stable_visible_units,
+        visible_units: visible_units.clamp(1.0, total),
         top_units: top_units.clamp(0.0, total_units),
         at_real_bottom,
     }
 }
 
-/// How many **source lines** a viewport of `viewport_visual_rows` rows shows in a document that is
-/// `total_units` source lines tall and `total_visual_rows` wrapped rows tall.
+/// How far the **coarse** caret reveal may move the viewport to show one painted row, if at all.
 ///
-/// The editor wraps at the readable column, so a source line is not one row: `total_visual_rows`
-/// counts the wrapped rows and `total_units` the source lines, and their ratio is the document's own
-/// wrap factor. The scrollbar counts in source lines, so the viewport's source-line height is its row
-/// count **scaled by that factor**. The factor is the document-wide one, so it does not change while
-/// the reader scrolls and the thumb's extent stays still; using the raw row count was correct only
-/// for a document that never wraps, and on a wrapping one it made the extent too long and the
-/// progress run ahead of the content.
-pub(super) fn wrap_aware_visible_units(
-    total_units: f32,
-    viewport_visual_rows: f32,
-    total_visual_rows: f32,
-) -> f32 {
-    let total_visual = total_visual_rows.max(1.0);
-    let wrap_factor = (viewport_visual_rows / total_visual).clamp(0.0, 1.0);
-    (total_units * wrap_factor).clamp(1.0, total_units.max(1.0))
+/// This is the pass that runs when the shaped layout for the caret's line is not available — the
+/// frame an edit lands on, or a row the projection has just created. It can only reason about the
+/// row's painted **edges**, so it must refuse whenever the edges do not mean what they look like
+/// (iteration 81, item 4, corrected after the first attempt):
+///
+/// * **A row the viewport already cuts.** Any row that overlaps the viewport — partially scrolled
+///   out at the top, partially cut at the bottom, or spanning the whole viewport — is a row the
+///   reader is typing *into*. Its edges say nothing about where the caret sits inside it: pulling
+///   the row's top edge to the viewport's top yanks a long wrapped line a screenful upward on every
+///   typed character even though the caret itself is comfortably visible. Declining is safe in
+///   every such case, because the shaped pass has a frame budget for exactly this and answers with
+///   the real caret geometry; when the caret genuinely sits in the hidden part, that pass moves the
+///   view by the minimal distance, not by the row's full overflow. A row taller than the viewport
+///   is the worst case of the same refusal, not a separate rule.
+/// * **A row already fully inside.** Nothing to do, and saying so is what keeps a caller from
+///   accumulating a rounding error into a drift.
+///
+/// What remains is a row entirely outside the viewport — a block the edit materialized below the
+/// fold or recalled from above it. There the edges are unambiguous and the minimal edge-aligned
+/// move is the reveal.
+///
+/// `None` means *leave the viewport alone*.
+#[must_use]
+pub(super) fn coarse_reveal_scroll_delta(
+    row_top: f32,
+    row_bottom: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+) -> Option<f32> {
+    let viewport_height = viewport_bottom - viewport_top;
+    let row_height = row_bottom - row_top;
+    if viewport_height <= 0.5 || row_height <= 0.0 {
+        return None;
+    }
+    // A cut row is the reader's own place; its edges are not a caret. This one refusal covers the
+    // taller-than-the-viewport case too — a row taller than the viewport always overlaps.
+    let overlaps = row_bottom > viewport_top && row_top < viewport_bottom;
+    if overlaps {
+        return None;
+    }
+    if row_bottom <= viewport_top {
+        // Entirely above: the row's top edge lands on the viewport's top edge.
+        Some(row_top - viewport_top)
+    } else {
+        // Entirely below: the row's bottom edge lands on the viewport's bottom edge.
+        Some(row_bottom - viewport_bottom)
+    }
+}
+
+/// What one captured editor row contributes to the scrollbar's **measured** geometry.
+///
+/// A captured row is one **block**, and its painted height already contains every wrapped row that
+/// block occupies. `line_source` is the block's first source line — `VisualBlock::line_index`, which
+/// is what [`super::EditorPointerRowLayout::line_index`] carries. It is *not* an offset inside the
+/// block: adding the block's range start to it double-counts, and that mistake put the thumb a
+/// document's worth too far down the track.
+///
+/// Returns `(visible fraction, the source position of the viewport's top edge)` — the fraction of the
+/// row the reader can see, and where the top edge cuts it — or `None` when the row does not overlap
+/// the viewport at all.
+///
+/// The defect this shape exists to prevent (iteration 81, item 3): the old arithmetic multiplied the
+/// hidden fraction of a row by its **block's** source-line span. On a ten-line paragraph whose first
+/// line was half hidden, that reported the viewport as starting 5 lines further down than it did, so
+/// the thumb advanced five times too fast until the paragraph scrolled past — a jerk per paragraph,
+/// under perfectly uniform scrolling.
+#[must_use]
+pub(super) fn observed_line_contribution(
+    row_top: f32,
+    row_height: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    line_source: f32,
+) -> Option<(f32, f32)> {
+    let row_height = row_height.max(1.0);
+    let row_bottom = row_top + row_height;
+    let overlap = (row_bottom.min(viewport_bottom) - row_top.max(viewport_top)).max(0.0);
+    if overlap <= 0.0 {
+        return None;
+    }
+    let visible_fraction = (overlap / row_height).clamp(0.0, 1.0);
+    let hidden_above = ((viewport_top - row_top) / row_height).clamp(0.0, 1.0);
+    Some((visible_fraction, line_source + hidden_above))
+}
+
+/// How many columns of body text fit in `readable_width` at `ch_advance` pixels per character.
+///
+/// The one width authority for anything that has to *model* wrapping (iteration 81, item 1): the
+/// minimap's row count is `Σ ceil(chars / this)` per source line, so a model computed at a different
+/// number describes a different document than the one on screen. `0` means "no answer" — a width or an
+/// advance that is not a positive finite number — and every caller falls back rather than dividing by
+/// it.
+#[must_use]
+pub(super) fn editor_wrap_columns(readable_width: f32, ch_advance: f32) -> usize {
+    if !readable_width.is_finite() || !ch_advance.is_finite() || ch_advance <= 0.0 {
+        return 0;
+    }
+    let columns = (readable_width / ch_advance).round();
+    if !columns.is_finite() || columns < 16.0 {
+        // A column narrower than this has no readable text left in it, and a wrap model at two or
+        // three columns reports a row count in the millions.
+        return if columns > 0.0 { 16 } else { 0 };
+    }
+    // `u32::MAX` columns is not a wrap width; it is a degenerate metric arriving through a window that
+    // has not been laid out.
+    (columns as usize).min(u32::MAX as usize)
 }
 
 pub(super) fn scrollbar_progress_from_units(

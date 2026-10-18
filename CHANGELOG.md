@@ -1,5 +1,81 @@
 # Changelog
 
+## Iteration 81 — fourteen reports: the readouts stop describing a different document, floating sidebars, and a quote that wraps — 2026-10-18
+
+- Fixed the **half-second desync after any width change** (sidebar, minimap or line-counter toggle).
+  Three quantities were answering "how wide is a row": the editor shaped at one width, the minimap's
+  row model was computed at `settings.minimap_max_columns` (83) by a worker 400 ms later, and the
+  scrollbar's thumb length was derived from that model. The width is now published once per frame by
+  the row builder itself (`editor_wrap_columns`), from the same `readable_width` and `ch_advance` it
+  shapes with, and a snapshot computed at any other width is rejected in the frame the width changed.
+  ADR-0104 supersedes the wrap-aware extent of ADR-0084.
+- Fixed the **scrollbar reaching the bottom while a page of text remained**, and the **jerks under
+  uniform scrolling**. The thumb's extent is the measured capture — the number of source lines the
+  viewport shows — instead of a settings estimate scaled by a wrap ratio, and the position is read
+  one captured row at a time: the old arithmetic multiplied a row's hidden fraction by its block's
+  whole source-line span, so a ten-line paragraph reported the viewport five lines lower than it was.
+  `editor_scrollbar_frame` is now the single place the estimate and the measurement are reconciled,
+  and the render, the drag target and the minimap band all call it.
+- Fixed the **viewport jump on every keystroke inside a long wrapped paragraph**. The coarse reveal
+  pass compared a row's painted edges with the viewport, which says nothing when the row is taller
+  than the viewport — and a long wrapped paragraph is one block and one row, so it answered "scroll
+  up a screenful" on every keystroke and the shaped pass pulled it back. The pass now declines a row
+  it cannot see the inside of, and declines a capture taken at another scroll offset.
+- Added **floating sidebars** (Settings → Interface → Floating sidebars). On, the two panels leave
+  the layout — the editor gets the whole width — and each appears as an inset, rounded, shadowed
+  overlay when the pointer reaches its window edge, showing the mode it was last in (tree, flat list,
+  git changes; outline). Off is the ordinary shell, unchanged. No reveal animation yet.
+- Fixed the **find/replace field taking the accent border on focus**: its border no longer answers
+  focus, so the field reads as a field rather than as a selected control.
+- Fixed the **status bar's sticky "Search match: <long path>"**: a search jump now announces itself
+  through the notice channel, which retires itself, and names the file rather than its path.
+- Fixed the **Cmd+P spinner disappearing while the search was still running**: `search_is_busy()`
+  answers "the answer is still incomplete" — a dispatch pending in the debounce window, a request in
+  flight, or a query/scope/options change the last dispatch does not describe — and both surfaces read
+  it.
+- Gave the **Settings theme "Apply" button** its own shape: the one decision in the block is now the
+  only accent-filled control in it.
+- Typing an **opening quote over a selection now wraps it** (`"`, `'`, backtick, `“`, `‘`, `«`, `‹`),
+  keeping the word selected with one undo — the same gesture as Cmd+B. ADR-0105.
+- Made the **correction underline its own theme role** (`spelling.correction_underline`). It was
+  painted in `link`, which on Horizon is a red, so a correction read as an error. Every built-in
+  variant states its own neutral value. ADR-0106.
+- Added the **Horizon Bright** light appearance, from the repository's `horizon-light.json` palette,
+  with white chrome (`background`, sidebar, tab bar and editor) so the warm cast only marks hover,
+  selection, accent and search — and `text.muted`/`icon.muted` darkened to `#6E655F` to clear the
+  4.5:1 contrast floor the loader enforces.
+- **Follow-up after the first run** (ADR-0107, ADR-0108). The scrollbar's measured top now reads the
+  block's first source line instead of adding the block's range start to it (which doubled it); a
+  width change re-models the minimap immediately instead of after the 400 ms typing debounce **and
+  resets the virtual list's cached row heights**, so the re-layout is no longer lazy over half a
+  second; `Escape` closes the command palette even while the caret sits in a word — the correction
+  popup's key context is disarmed while the palette is open, because its *binding* was claiming the
+  key before the palette's handler ran; an edit no longer re-pins the viewport while the caret's own
+  row is on screen; re-selecting the file you are already reading no longer scrolls the note to its
+  first line; and Horizon Bright's chrome is white. The scrollbar extent stays the raw measurement:
+  its length varies a little while scrolling (a line-denominated extent; other editors use a pixel
+  total), and holding it made it re-adopt as a step — which read as the old jerk.
+- **Follow-up after the fourth run** (ADR-0109). The reader isolated the remaining editing jump to
+  insertion alone — deleting characters never moved the view — because printable characters arm two
+  movers backspace never arms, and both fired on a wrapped row the viewport cuts. The coarse reveal
+  now refuses **any row the viewport cuts** (a row that fits but is partly scrolled out is the
+  reader's own place; its edges say nothing about where the caret sits inside it), and an edit whose
+  block count is unchanged no longer re-pins the viewport while the caret's row merely touches the
+  screen. Insertion and deletion now behave alike: the view moves only to bring a genuinely
+  off-screen caret row in, by the minimal distance.
+- Measured the **macOS spell checker** instead of guessing at it: ~0.10 s fixed (`osascript` launch
+  plus JXA compile), ~0.27 s for a 14 KB mixed Russian/English note, plus the worker's 180 ms
+  debounce. The API is the right one (`NSSpellChecker`); the language lists are now read once per
+  pass instead of once per flagged word. The gap that remains — the pass always starts at offset 0 —
+  is named in the iteration report.
+- Pinned the **punto-switcher's layout candidate**: a word typed in the wrong layout is offered as a
+  `Structural` candidate and is the only candidate that can rescue it, since its edit-one
+  neighbourhood is empty.
+- Designed (not implemented) the **Git trash** and **notes in their own windows**: `.inkvault/trash`
+  with `git mv` and trailer commits, a 250 MB cap and a `.git` size warning; and the multi-window
+  work, which needs the per-window `VaultModel` extracted into an entity both windows hold. Both
+  designs are in `docs/working/inkvault-iteration-81-worklog.md` §7.
+
 ## Iteration 80 — nine reports: the find bar becomes a bottom panel, the font filter becomes a real field, and the chrome answers to the reader — 2026-10-17
 
 - Reworked the **in-file find/replace bar into a bottom panel** in the Sublime-Text style. The bar

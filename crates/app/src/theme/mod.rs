@@ -61,6 +61,13 @@ pub enum ThemeColorRole {
     /// band has to read as a faint *lift* on the row, which is the opposite of the search-match
     /// yellow (a dark yellow in the classic dark palette) that it used to borrow.
     ReadAloudLineBackground,
+    /// The straight underline under a word an autocorrection just replaced.
+    ///
+    /// Its own role rather than [`Self::Link`] because the mark says "changed a moment ago, undo
+    /// puts it back" — a statement no other role makes. Borrowing the link colour was right in the
+    /// default palette only: Horizon's link is a warm red, so a corrected word there read as a
+    /// rejected one (iteration 81, item 11).
+    CorrectionUnderline,
     /// The wash the top bar takes while read-only mode is on.
     ///
     /// Its own role so a theme family can name the cast: InkVault keeps the violet it has always
@@ -151,6 +158,7 @@ impl ThemeColors {
             ThemeColorRole::SearchMatchOutline => self.search_match_outline,
             ThemeColorRole::MarkdownHighlightBackground => self.markdown_highlight_background,
             ThemeColorRole::ReadAloudLineBackground => self.read_aloud_line_background,
+            ThemeColorRole::CorrectionUnderline => self.spelling_correction_underline,
             ThemeColorRole::ReadOnlyTopbarTint => self.read_only_topbar_tint,
             ThemeColorRole::Border => self.border,
             ThemeColorRole::ScrollbarThumb => self.scrollbar_thumb,

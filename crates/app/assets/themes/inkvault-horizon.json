@@ -34,6 +34,7 @@
         "search.active_match_background": "#6C6F93E6",
         "markdown.highlight_background": "#E9537840",
         "read_aloud.line_background": "#E9537838",
+        "spelling.correction_underline": "#A6A9B8FF",
         "read_only.topbar_tint": "#E9537829",
         "warning": "#FAB795FF",
         "error": "#F43E5CFF",
@@ -69,6 +70,76 @@
           },
           "code.number": {
             "color": "#F09483FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Horizon Bright",
+      "appearance": "light",
+      "style": {
+        "background": "#FFFFFFFF",
+        "surface.background": "#FDFAF9FF",
+        "sidebar.background": "#FFFFFFFF",
+        "tab_bar.background": "#FFFFFFFF",
+        "tab.active_background": "#FBF1EEFF",
+        "tab.inactive_background": "#FFFFFFFF",
+        "element.hover": "#F7EDEAFF",
+        "element.selected": "#F3E4E0FF",
+        "border": "#E9DEDAFF",
+        "text": "#14141AFF",
+        "text.chrome": "#2E2E3AFF",
+        "text.muted": "#6E655F",
+        "icon": "#2E2E3AFF",
+        "icon.muted": "#6E655F",
+        "accent": "#E84A72FF",
+        "link": "#E73665FF",
+        "editor.background": "#FFFFFFFF",
+        "editor.foreground": "#14141AFF",
+        "editor.selection.background": "#F8DDD5FF",
+        "editor.code_block.background": "#FCF7F5FF",
+        "minimap.code_block.background": "#F3E9E6FF",
+        "scrollbar.thumb": "#D9BCB2B3",
+        "search.match_background": "#F6E2DBAA",
+        "search.active_match_background": "#EFC3B4FF",
+        "markdown.highlight_background": "#E84A7226",
+        "read_aloud.line_background": "#E84A7230",
+        "spelling.correction_underline": "#8A807CFF",
+        "read_only.topbar_tint": "#E84A7222",
+        "warning": "#B45309FF",
+        "error": "#F43E5CFF",
+        "success": "#1EB980FF",
+        "info": "#26BBD9FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#DA103FFF"
+          },
+          "markdown.strong": {
+            "color": "#8A31B9FF"
+          },
+          "markdown.emphasis": {
+            "color": "#1D8991FF"
+          },
+          "markdown.link": {
+            "color": "#F6661EFF"
+          },
+          "markdown.code": {
+            "color": "#DC3318FF"
+          },
+          "markdown.blockquote": {
+            "color": "#F6661EB3"
+          },
+          "code.comment": {
+            "color": "#6B6B6BFF"
+          },
+          "code.keyword": {
+            "color": "#8A31B9FF"
+          },
+          "code.string": {
+            "color": "#F6661EFF"
+          },
+          "code.number": {
+            "color": "#DC3318FF"
           }
         }
       }

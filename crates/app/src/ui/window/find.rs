@@ -1002,7 +1002,15 @@ impl WorkspaceWindow {
             .rounded_sm()
             .bg(BG_ROOT)
             .border_1()
-            .border_color(if focused { LINK } else { BORDER })
+            // The field's border does not answer focus (iteration 81, item 5).
+            //
+            // It used to take `LINK` on focus, which made the two find fields the only inputs in
+            // the window that flashed the accent when clicked — and in the bar the accent is
+            // already spoken for: it is the active match's colour and the enabled option toggles'.
+            // A field that wears it on focus reads as "this match", not "you are typing here".
+            // Focus is legible without it: the caret blinks in the field that owns the keyboard and
+            // the selection is painted only there (`selection` above is empty for the other field).
+            .border_color(BORDER)
             .flex()
             .items_center()
             .overflow_hidden()

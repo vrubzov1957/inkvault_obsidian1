@@ -402,6 +402,19 @@ pub struct AppSettings {
     pub flat_list_two_line: bool,
     /// Show the right-hand pane. Its width is independent of the left sidebar's.
     pub right_pane_visible: bool,
+    /// Reveal the two side panels as **floating overlays on a window-edge hover** instead of keeping
+    /// them in the layout (iteration 81, item 2).
+    ///
+    /// Off is the ordinary shell: the sidebar and the right pane are children of the body row and
+    /// take width from the editor for as long as they are visible. On, they leave the row entirely —
+    /// the editor gets the whole width — and each one appears as an inset, rounded panel when the
+    /// pointer reaches its window edge, showing whatever mode it was last in (`sidebar_panel_mode`,
+    /// `right_pane_mode`). `sidebar_visible` and `right_pane_visible` keep their meaning: they say
+    /// whether a panel is *available*, and this says how it is shown.
+    ///
+    /// A plain `bool` with a serde default, so an older settings file deserializes it as `false` and
+    /// the shell it describes is the one it was saved with.
+    pub floating_sidebars: bool,
     pub right_pane_width: f32,
     /// Which content the right pane shows. See [`RightPaneMode`].
     pub right_pane_mode: RightPaneMode,
@@ -448,6 +461,7 @@ impl Default for AppSettings {
             show_tabs: false,
             flat_list_two_line: false,
             right_pane_visible: false,
+            floating_sidebars: false,
             right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
             right_pane_mode: RightPaneMode::Outline,
             minimap_width: MINIMAP_DEFAULT_WIDTH,

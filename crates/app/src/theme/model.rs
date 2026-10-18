@@ -109,6 +109,16 @@ pub struct ThemeStyleRefinement {
     pub markdown_highlight_background: Option<ColorSpec>,
     #[serde(rename = "read_aloud.line_background")]
     pub read_aloud_line_background: Option<ColorSpec>,
+    /// The straight underline under a word an autocorrection just replaced (iteration 81, item 11).
+    ///
+    /// Its own role because the mark means something no other colour in the palette means: *this
+    /// word was changed a moment ago, and undo puts it back*. Until now it borrowed [`link`], which
+    /// is right in the default palette and wrong wherever a theme's link is warm — Horizon's is
+    /// `#E95378`, so a corrected word wore the colour of a rejected one. Every built-in variant
+    /// states it as a **neutral** a step stronger than its muted text, which is what a temporary
+    /// mark wants: noticeable in a glance, and not a diagnosis.
+    #[serde(rename = "spelling.correction_underline")]
+    pub spelling_correction_underline: Option<ColorSpec>,
     /// The wash the top bar takes while read-only mode is on. Carries its own alpha.
     #[serde(rename = "read_only.topbar_tint")]
     pub read_only_topbar_tint: Option<ColorSpec>,
@@ -190,6 +200,13 @@ pub struct ThemeColors {
     /// `every_built_in_variant_has_a_translucent_spoken_row_wash` is what keeps a new family from
     /// inheriting the fallback instead of choosing.
     pub read_aloud_line_background: Rgba,
+    /// The straight underline under a word an autocorrection just replaced.
+    ///
+    /// Deliberately **neutral** in every built-in palette and deliberately not [`Self::link`]: the
+    /// mark says "changed just now, undo restores it", and a hue borrowed from another meaning makes
+    /// it say that meaning instead. Horizon is the case that named the role — its link is a warm
+    /// red, so every corrected word read as an error.
+    pub spelling_correction_underline: Rgba,
     /// The wash the top bar takes while read-only mode is on, composited over the bar's ground.
     ///
     /// Its own role so a theme family can name the cast (ADR-0065 originally made it a fixed literal
@@ -251,6 +268,9 @@ impl ThemeColors {
             search_match_outline: rgba(0xc3ccd8a6),
             markdown_highlight_background: rgba(0x5f5224cc),
             read_aloud_line_background: rgba(0xffe9a33c),
+            // Stated byte for byte by `inkvault-classic.json` (the test pinning the fallback and the
+            // portable palette to the same values caught the divergence the last time one moved).
+            spelling_correction_underline: rgba(0xa8b0bbff),
             read_only_topbar_tint: DEFAULT_READ_ONLY_TOPBAR_TINT,
             border: rgba(0x35393fff),
             scrollbar_thumb: rgba(0x70778099),
@@ -301,6 +321,7 @@ impl ThemeColors {
             search_match_outline: rgba(0x6b7684b3),
             markdown_highlight_background: rgba(0xffe98acc),
             read_aloud_line_background: rgba(0xf2c94c4d),
+            spelling_correction_underline: rgba(0x7c8794ff),
             read_only_topbar_tint: DEFAULT_READ_ONLY_TOPBAR_TINT,
             border: rgba(0xd0d5ddff),
             scrollbar_thumb: rgba(0x7b849080),
@@ -406,6 +427,10 @@ impl ThemeColors {
             "markdown.highlight_background"
         );
         apply!(read_aloud_line_background, "read_aloud.line_background");
+        apply!(
+            spelling_correction_underline,
+            "spelling.correction_underline"
+        );
         apply!(read_only_topbar_tint, "read_only.topbar_tint");
         apply!(warning, "warning");
         apply!(error, "error");

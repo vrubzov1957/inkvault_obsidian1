@@ -2109,6 +2109,13 @@ pub struct WorkspaceWindow {
     /// Detailed provider/chunk/buffer settings shown in the ordinary left sidebar.
     read_aloud_settings_open: bool,
     sidebar_panel_mode: SidebarPanelMode,
+    /// Which side panel the pointer is revealing as a floating overlay, when
+    /// `settings.floating_sidebars` is on (iteration 81, item 2).
+    ///
+    /// `None` is the ordinary state of that mode: both panels are out of the layout and invisible.
+    /// The *content* needs no state of its own — `sidebar_panel_mode` and `right_pane_mode` already
+    /// remember the last mode each panel was in, which is what "shows its last mode" means.
+    floating_panel: Option<FloatingSide>,
     pending_tts_consent: Option<PendingTtsConsent>,
     pending_read_aloud_document_change: Option<PendingReadAloudDocumentChange>,
     read_aloud_accepted_stale_revision: Option<(DocumentId, Revision)>,
@@ -2266,6 +2273,23 @@ pub struct WorkspaceWindow {
     /// moved since; otherwise a stale tail would snap the scrollbar thumb to the track end while
     /// the document still has scrollable distance left.
     editor_pointer_rows_offset: Rc<RefCell<Option<ListOffset>>>,
+    /// The number of columns the editor's rows were **actually wrapped at** in the last frame that
+    /// laid the editor out, published by the row builder itself (iteration 81, item 1).
+    ///
+    /// This is the one width authority every wrap-aware readout shares. It used to be
+    /// `settings.minimap_max_columns` — a presentation knob for the overview strip, 83 by default —
+    /// so the minimap's row model, and through it the scrollbar thumb's extent, described a wrap
+    /// that the glyphs on screen did not have: a toggle changed the text immediately and the
+    /// readouts ~400 ms later, when the worker answered. The number here is the same `readable_width`
+    /// divided by the same `ch_advance` the rows are shaped with, so a readout that reads it cannot
+    /// disagree with the text about how wide a row is. `0` means no frame has laid the editor out
+    /// yet, which is the only case that falls back to the setting.
+    editor_wrap_columns: Rc<Cell<usize>>,
+    /// The wrap width the virtual list's measured row heights belong to.
+    ///
+    /// The list caches what it measured; a width change makes all of it wrong, and this is how the
+    /// change is noticed — see `sync_editor_list`.
+    editor_list_wrap_columns: usize,
     /// Intrinsic height of the Spotlight result rows, in CSS pixels, captured from the previous
     /// prepaint. Zero until the surface has been laid out once.
     spotlight_results_content_height: Rc<Cell<f32>>,
@@ -2738,6 +2762,7 @@ impl WorkspaceWindow {
             } else {
                 SidebarPanelMode::Tree
             },
+            floating_panel: None,
             pending_tts_consent: None,
             pending_read_aloud_document_change: None,
             read_aloud_accepted_stale_revision: None,
@@ -2811,6 +2836,8 @@ impl WorkspaceWindow {
             editor_block_layouts: Rc::new(RefCell::new(Vec::new())),
             editor_pointer_rows: Rc::new(RefCell::new(Vec::new())),
             editor_pointer_rows_offset: Rc::new(RefCell::new(None)),
+            editor_wrap_columns: Rc::new(Cell::new(0)),
+            editor_list_wrap_columns: 0,
             spotlight_results_content_height: Rc::new(Cell::new(0.0)),
             ime_document: None,
             ime_marked_range: None,
@@ -2998,7 +3025,7 @@ impl WorkspaceWindow {
         // because that is what clears the flag. Both surfaces that show the glyph are covered: the
         // sidebar panel and the command palette. The palette used to be excluded on the grounds that
         // it had no spinner to turn, which is exactly what made a slow query look like a hang.
-        if self.search.search_in_flight
+        if self.search_is_busy()
             && matches!(self.search.mode, SearchMode::Global | SearchMode::Spotlight)
         {
             changed = true;
@@ -4871,6 +4898,20 @@ impl WorkspaceWindow {
             self.show_notice("Tab is locked — unlock it first");
             return;
         }
+        // Re-selecting the file the current tab already shows is not navigation (iteration 81,
+        // follow-up). It used to run the whole capture → re-create → restore cycle and land the note
+        // back at the top, which is the one thing the reader did not ask for: clicking the row you
+        // are already reading must leave the note exactly where it is. Nothing below would change
+        // any state, so the honest answer is to do nothing but keep the row selected.
+        if matches!(disposition, NavigationDisposition::CurrentTab)
+            && self.vault.active_file() == Some(file_id)
+            && self.vault.active_document.is_some()
+        {
+            self.vault.selected_node = Some(file_id);
+            self.request_sidebar_reveal_for_active_file();
+            self.context_menu = None;
+            return;
+        }
         let relative_path = node.relative_path.clone();
         self.capture_active_view_state();
         self.reset_git_view_for_navigation();
@@ -5485,6 +5526,20 @@ impl WorkspaceWindow {
             cx.stop_propagation();
             return;
         }
+        // The command palette is the **topmost** surface whenever it is open, so its Escape is asked
+        // before any other consumer (iteration 81, item 7 follow-up).
+        //
+        // It used to be reached only through the search branch near the end of this chain, behind the
+        // find bar's branch and the generic surface chain. Any of those being open at the same time —
+        // a find bar left open in the editor is the ordinary case — took the keystroke first, so
+        // Escape closed the surface behind the palette and the palette stayed on screen. The rule is
+        // the one the rail's overflow popup already follows: the key belongs to the topmost surface.
+        if event.keystroke.key == "escape" && self.search.mode == SearchMode::Spotlight {
+            self.handle_spotlight_key(event, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "escape" && self.find.open {
             self.close_find_in_file(cx);
             return;
@@ -6034,6 +6089,81 @@ impl WorkspaceWindow {
         self.reveal_active_caret(true)
     }
 
+    /// Whether the caret's own painted row is already on screen.
+    ///
+    /// The edit path asks this before restoring the viewport by content: when the row the reader is
+    /// typing into is visible, an edit has no business moving the viewport at all (iteration 81,
+    /// item 4). "Visible" is the same judgement the coarse reveal makes, asked from the other side —
+    /// a row taller than the viewport counts as visible, because its edges say nothing about where
+    /// the caret is inside it and declining is what leaves the view alone.
+    fn active_caret_row_is_visible(&self) -> bool {
+        let Some((row_top, row_bottom, viewport_top, viewport_bottom)) =
+            self.active_caret_row_edges()
+        else {
+            return false;
+        };
+        let overlaps = row_bottom > viewport_top && row_top < viewport_bottom;
+        let fits = row_bottom - row_top <= viewport_bottom - viewport_top;
+        let inside = row_top >= viewport_top && row_bottom <= viewport_bottom;
+        overlaps && (inside || !fits)
+    }
+
+    /// Whether the caret's own painted row is at least partly inside the viewport.
+    ///
+    /// A weaker test than [`Self::active_caret_row_is_visible`], and the right one for a different
+    /// question. The visibility test above decides whether an edit may re-pin the viewport at all;
+    /// the overlap test decides something narrower: whether the *content* the restore would re-pin
+    /// is the content the reader is looking at. When no block was added or removed (a character
+    /// typed into a wrapped line whose first row is above the viewport — the exact report that
+    /// motivates ADR-0109), the anchor names the same block at the same offset, so the restore is
+    /// a no-op *claim* whose only possible effect is re-pinning the scroll offset against row
+    /// heights the frame just invalidated — the jump itself. When the count did change, the
+    /// re-resolve against the new map is load-bearing and the stricter visibility test still
+    /// governs.
+    fn active_caret_row_overlaps_viewport(&self) -> bool {
+        let Some((row_top, row_bottom, viewport_top, viewport_bottom)) =
+            self.active_caret_row_edges()
+        else {
+            return false;
+        };
+        row_bottom > viewport_top && row_top < viewport_bottom
+    }
+
+    /// The painted edges of the caret's own row and of the viewport, in window coordinates from the
+    /// last completed prepaint. `None` when the row cannot honestly be asked: no active document,
+    /// no projection, no current capture, or the row not painted in it.
+    fn active_caret_row_edges(&self) -> Option<(f32, f32, f32, f32)> {
+        let document_id = self.vault.active_document?;
+        let document = self.vault.documents.get(&document_id)?;
+        let source = document.editor.source();
+        let cursor = document.editor.cursor_offset();
+        let cursor_byte = cursor.0.min(source.len());
+        let line = source[..cursor_byte]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count();
+        let item_ix = self
+            .editor
+            .current_projection()
+            .and_then(|map| map.block_index_for_source_line(line))?;
+        if item_ix >= self.editor_list.item_count() || !self.editor_pointer_rows_are_current() {
+            return None;
+        }
+        let row = self
+            .editor_pointer_rows
+            .borrow()
+            .iter()
+            .find(|row| row.block_index == item_ix)
+            .map(|row| row.bounds)?;
+        let viewport = self.editor_list.viewport_bounds();
+        Some((
+            f32::from(row.top()),
+            f32::from(row.bottom()),
+            f32::from(viewport.top()),
+            f32::from(viewport.bottom()),
+        ))
+    }
+
     fn reveal_active_caret(&mut self, require_current_projection: bool) -> bool {
         let Some(document_id) = self.vault.active_document else {
             return false;
@@ -6092,12 +6222,28 @@ impl WorkspaceWindow {
                 // row is a row the projection has not produced yet, and the honest answer is to leave
                 // the viewport alone this frame -- the shaped pass below has a frame budget for
                 // exactly this, and it will answer with the real geometry.
-                let item_ix = self
+                //
+                // Two guards keep this from becoming the very jump it exists to avoid (iteration 81,
+                // corrected after the first attempt made editing worse):
+                //
+                //  * the capture must belong to the **current** scroll offset. Captured bounds are
+                //    window coordinates from the previous prepaint, so after any scroll they describe
+                //    rows that have moved. Comparing them against this frame's viewport produces a
+                //    delta that is applied on top of a scroll that already happened — one row of
+                //    drift per keystroke, in the direction of travel, which is what "every character
+                //    the editor moves up a line" was.
+                //  * a row **taller than the viewport** cannot be revealed by its own edges. A long
+                //    wrapped paragraph is one block and one row, so `row_top < viewport_top` is true
+                //    while the caret is comfortably inside it; scrolling to the row's top is the
+                //    reported half-second jump. Only the shaped pass knows where the caret sits
+                //    inside such a row, so this pass declines and lets it answer.
+                let target = self
                     .editor
                     .current_projection()
                     .and_then(|map| map.block_index_for_source_line(line));
-                if let Some(item_ix) = item_ix
+                if let Some(item_ix) = target
                     && item_ix < self.editor_list.item_count()
+                    && self.editor_pointer_rows_are_current()
                 {
                     let row_bounds = self
                         .editor_pointer_rows
@@ -6108,10 +6254,14 @@ impl WorkspaceWindow {
                     if let Some(bounds) = row_bounds {
                         let row_top = f32::from(bounds.top());
                         let row_bottom = f32::from(bounds.bottom());
-                        if row_top < viewport_top {
-                            self.editor_list.scroll_by(px(row_top - viewport_top));
-                        } else if row_bottom > viewport_bottom {
-                            self.editor_list.scroll_by(px(row_bottom - viewport_bottom));
+                        if let Some(delta) = coarse_reveal_scroll_delta(
+                            row_top,
+                            row_bottom,
+                            viewport_top,
+                            viewport_bottom,
+                        ) && delta.abs() > 0.5
+                        {
+                            self.editor_list.scroll_by(px(delta));
                         }
                     } else {
                         // The target row may not have participated in the previous prepaint yet
@@ -8796,20 +8946,42 @@ impl WorkspaceWindow {
         self.editor.pending_scroll_line = None;
         self.editor.invalidate_projection();
         self.reset_caret_blink();
-        self.app.status_message = Some(if match_line.is_some() {
-            format!("Search match: {}", pending.relative_path)
+        // A jump is an **announcement**, not a state of the bar (iteration 81, item 6).
+        //
+        // It used to be written to `status_message`, the slot that also carries "Saved" — and
+        // nothing ever cleared it, so a search jump left "Search match: <the whole relative path>"
+        // sitting under the editor for the rest of the session, in a bar whose width is the window's
+        // and whose right end is already carrying three other readouts. The bar's own comment above
+        // `render_status` states the rule this now follows: outcomes are announcements, and the
+        // notice channel is what floats them and retires them. The name is the file's, not the
+        // path's — the note the reader is looking at is named in its own header, so the path adds a
+        // run of directories to a message that is read in a glance.
+        let file_name = file_name_from_relative_path(&pending.relative_path).to_owned();
+        self.show_notice(if match_line.is_some() {
+            format!("Match in {file_name}")
         } else {
-            format!(
-                "Search match changed on disk; opened {} at the start",
-                pending.relative_path
-            )
+            format!("{file_name} changed on disk — opened at the start")
         });
         self.search.pending_jump = None;
     }
 
-    fn maybe_dispatch_search(&mut self) -> bool {
-        let (delay, scope) = match self.search.mode {
-            SearchMode::Global => (SEARCH_DELAY, None),
+    /// What the next dispatch for the current text would carry, or `None` when this surface has
+    /// nothing to ask at all.
+    ///
+    /// One definition for two questions (iteration 81, item 7): *what would I send* (the dispatcher)
+    /// and *is the answer I am showing still owed* (the spinner). The palette's spinner used to be
+    /// `search_in_flight` alone, so it stopped the moment the first answer landed — while the field
+    /// was still inside its debounce window, or while the query was one the index was still catching
+    /// up with. That made a slow query look like a hang, which is the report. Answering both
+    /// questions here is what keeps them from disagreeing about which queries exist.
+    ///
+    /// `None` also names the three cases where the palette deliberately asks nothing: its
+    /// current-file scope (a buffer scan, already instant), an empty query, and a query below
+    /// [`SEARCH_MIN_INDEXED_QUERY_CHARS`]. The caller uses it to clear rows that answer a query no
+    /// longer typed.
+    fn pending_search_dispatch(&self) -> Option<(Duration, Option<SearchScope>)> {
+        match self.search.mode {
+            SearchMode::Global => Some((SEARCH_DELAY, None)),
             SearchMode::Spotlight => {
                 if self
                     .search
@@ -8817,18 +8989,10 @@ impl WorkspaceWindow {
                     .as_ref()
                     .is_some_and(|scope| scope.kind == SpotlightScopeKind::CurrentFile)
                 {
-                    if !self.search.spotlight_content.is_empty() {
-                        self.search.spotlight_content.clear();
-                        return true;
-                    }
-                    return false;
+                    return None;
                 }
                 if self.search.query.trim().is_empty() {
-                    if !self.search.spotlight_content.is_empty() {
-                        self.search.spotlight_content.clear();
-                        return true;
-                    }
-                    return false;
+                    return None;
                 }
                 // The palette is not asked to run the indexed content search for a query shorter
                 // than [`SEARCH_MIN_INDEXED_QUERY_CHARS`].
@@ -8845,11 +9009,7 @@ impl WorkspaceWindow {
                 // layout remap for exactly them), and the request that produced this rule was about
                 // the palette.
                 if self.search.query.trim().chars().count() < SEARCH_MIN_INDEXED_QUERY_CHARS {
-                    if !self.search.spotlight_content.is_empty() {
-                        self.search.spotlight_content.clear();
-                        return true;
-                    }
-                    return false;
+                    return None;
                 }
                 let scope = self
                     .search
@@ -8864,9 +9024,68 @@ impl WorkspaceWindow {
                             "current-file highlight scope does not dispatch indexed search"
                         ),
                     });
-                (SPOTLIGHT_CONTENT_DELAY, scope)
+                Some((SPOTLIGHT_CONTENT_DELAY, scope))
             }
-            SearchMode::None => return false,
+            SearchMode::None => None,
+        }
+    }
+
+    /// The signature a dispatch would carry: `(query, scope, forced_raw, options)`.
+    ///
+    /// `options` is `SearchOptions`, which is `Copy + PartialEq`, so the tuple compares as one value
+    /// and a change in any of the four is a change in the answer.
+    fn search_dispatch_signature(
+        &self,
+        scope: Option<SearchScope>,
+    ) -> (
+        String,
+        Option<SearchScope>,
+        bool,
+        inkvault_search_index::SearchOptions,
+    ) {
+        let options = self.search.options();
+        let forced_raw = self.search.forced_raw || !options.smart_match || options.regex;
+        (self.search.query.clone(), scope, forced_raw, options)
+    }
+
+    /// Whether the answer the search surfaces are showing is still owed (iteration 81, item 7).
+    ///
+    /// True while a request is with the worker, and true while the field's text (or the scope and
+    /// options it would be sent with) has moved past what the last request carried — the debounce
+    /// window, which is up to [`SPOTLIGHT_CONTENT_DELAY`] of "nothing is happening" on a surface
+    /// that is in fact about to search.
+    fn search_is_busy(&self) -> bool {
+        if self.search.search_in_flight {
+            return true;
+        }
+        // No `changed_at` means no dispatch is coming: the query is empty, the surface is closing,
+        // or a query was restored from the session without being typed. A glyph that turned forever
+        // in that state would be the same lie in the other direction.
+        if self.search.changed_at.is_none() {
+            return false;
+        }
+        let Some((_, scope)) = self.pending_search_dispatch() else {
+            return false;
+        };
+        let (query, scope, forced_raw, options) = self.search_dispatch_signature(scope);
+        query != self.search.last_dispatched_query
+            || scope != self.search.last_dispatched_scope
+            || forced_raw != self.search.last_dispatched_forced_raw
+            || options != self.search.last_dispatched_options
+    }
+
+    fn maybe_dispatch_search(&mut self) -> bool {
+        let Some((delay, scope)) = self.pending_search_dispatch() else {
+            // Nothing to ask on this surface. Rows left over from a longer query are answers to a
+            // query that is no longer typed, so they go — the palette's content section is the only
+            // one that can hold them.
+            if self.search.mode == SearchMode::Spotlight
+                && !self.search.spotlight_content.is_empty()
+            {
+                self.search.spotlight_content.clear();
+                return true;
+            }
+            return false;
         };
         let Some(changed_at) = self.search.changed_at else {
             return false;
@@ -9571,8 +9790,19 @@ impl WorkspaceWindow {
             let document_changed = self
                 .minimap_observed_signature
                 .is_none_or(|(observed_document, _, _)| observed_document != document_id);
+            // A **width** change is as structural as a document change (iteration 81, item 1). The
+            // snapshot's row model is built by wrapping at `max_columns`, so a snapshot taken at the
+            // old width describes a differently wrapped document: keeping it on screen while the
+            // text has already reflowed is exactly the reported half-second desync between the text
+            // and the minimap band / scrollbar thumb. So a columns change drops the stale snapshot
+            // and dispatches now, the same way opening another note does. The 400 ms debounce stays
+            // what it was for: typing, where the next keystroke is about to make this snapshot
+            // obsolete.
+            let columns_changed = self
+                .minimap_observed_signature
+                .is_some_and(|(_, _, observed_columns)| observed_columns != signature.2);
             self.minimap_observed_signature = Some(signature);
-            if document_changed {
+            if document_changed || columns_changed {
                 self.minimap_snapshot = None;
                 self.minimap_dispatch_due = Some(Instant::now());
             } else if self.minimap_dispatch_due.is_none() {
@@ -9620,7 +9850,24 @@ impl WorkspaceWindow {
         }
     }
 
+    /// How many columns the minimap's row model wraps at — the editor's **real** width, not a
+    /// presentation setting (iteration 81, item 1).
+    ///
+    /// The model's only job is to answer "how many wrapped rows does this document have", and the
+    /// answer has to describe the wrap the glyphs have, or the picture is a picture of a different
+    /// document. It used to be `settings.minimap_max_columns` clamped to the readable cap, so a wide
+    /// window modelled an 83-column wrap while the text wrapped at 120 — and a sidebar toggle changed
+    /// the text at once but the picture only when the worker came back.
+    ///
+    /// `editor_wrap_columns` is published by the row builder from the width it is shaping at, so it is
+    /// the truth of the frame that painted the text. The setting survives only as the answer for the
+    /// frames before the editor has laid itself out once — it is the app's own default, not a claim
+    /// about the reader's window.
     fn minimap_effective_max_columns(&self) -> usize {
+        let published = self.editor_wrap_columns.get();
+        if published > 0 {
+            return published;
+        }
         self.app
             .settings
             .minimap_max_columns
@@ -9691,22 +9938,15 @@ impl WorkspaceWindow {
             return (0.0, 1.0);
         }
         // A completed prepaint is the only place where wrapped/large editor rows have trustworthy
-        // physical heights, so the marker's *position* comes from the measured rows whenever a
-        // capture exists. Its *height* stays on the stable source-line authority, exactly like the
-        // scrollbar thumb: measured heights change whenever materialized rows are re-shaped (a
-        // selection drag, an inline reveal, a late image), and letting those drive the span made the
-        // marker resize mid-gesture. Resolving both through one helper also keeps the marker from
+        // physical heights, so both the marker's *position* and its *extent* come from the measured
+        // capture through the one resolver the scrollbar thumb also uses — the band and the thumb are
+        // then the same statement about the same viewport, in the same frame, by construction
+        // (ADR-0072, ADR-0104). Resolving them through one helper also keeps the marker from
         // alternating between the measured and the estimated authority frame by frame, which is what
         // produced the "breathing" marker while scrolling with the wheel.
-        let (total_source_units, stable_visible_units, stable_top_units) =
-            self.editor_scrollbar_units(viewport_height, map.blocks.len());
-        let frame = editor_scrollbar_frame_units(
-            total_source_units,
-            stable_visible_units,
-            stable_top_units,
-            self.editor_scrollbar_observed_units(map.blocks.len()),
-            self.editor_position_authority(),
-        );
+        let frame = self.editor_scrollbar_frame(viewport_height, map.blocks.len());
+        let total_source_units = frame.total_units;
+        let stable_visible_units = frame.visible_units;
         // The editor's last block carries `EDITOR_BOTTOM_PADDING`, so the deepest scroll it has is
         // `total - visible + padding`, not `total - visible`.
         let padding_units = self.minimap_bottom_padding_units();
@@ -12244,41 +12484,25 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The **stable** source-unit triple: `(total lines, visible lines, the top line)`, estimated from
+    /// the configured text metric and the logical scroll offset.
+    ///
+    /// This is the answer for a frame that has painted nothing yet — the first frame after a
+    /// projection is invalidated, and any frame whose capture is empty. Every frame that has a capture
+    /// is answered by [`Self::editor_scrollbar_frame`] instead, which prefers the measurement.
     fn editor_scrollbar_units(&self, viewport_height: f32, item_count: usize) -> (f32, f32, f32) {
-        // Keep the thumb geometry independent from GPUI's incrementally measured row bounds.
-        // Selection/caret changes can re-shape materialized rows; using those live measurements for
-        // thumb extent made the scrollbar flicker and resize while dragging a selection. Stable
-        // source-line units plus the configured text metric keep short documents deterministically
-        // scrollbar-free and long documents visually steady for the whole revision.
         let estimated_row = self.editor_scrollbar_row_height();
         let map = self
             .editor
             .current_projection()
             .filter(|map| map.blocks.len() == item_count);
         let total_units = map.map_or(item_count.max(1), |map| map.source_line_count.max(1)) as f32;
-        // The viewport's own height in **rows** is a property of the viewport alone, but a source
-        // line does not occupy one row: the editor wraps at the readable column, so a paragraph line
-        // paints several rows and a viewport therefore shows *fewer source lines* than it has rows.
-        // The thumb counts in source lines, so its extent is the row count scaled by the document's
-        // own wrap factor -- and the minimap snapshot is the one document-wide, per-revision source
-        // of that factor (`visual_row_count` is the wrapped row count; `source_line_count`, the
-        // unwrapped one). Using the raw row count as if every row were a source line made the extent
-        // too long on any wrapping note, so `(total - visible)` was too short and the thumb's
-        // progress ran ahead of the content and moved unevenly -- the field report. The snapshot is
-        // only trusted for the revision it describes; without it, the old bound is the fallback.
+        // The viewport's own height in **rows**, treated as if a row were a source line. That is wrong
+        // on any note that wraps, which is why it is only the fallback: the measured capture in
+        // `editor_scrollbar_observed_units` counts the lines the reader can actually see, at the width
+        // the glyphs actually have, and it is the authority whenever it exists (iteration 81, item 1).
         let viewport_visual_rows = (viewport_height / estimated_row).max(1.0);
-        let visible_units = match map.and_then(|map| {
-            self.minimap_snapshot
-                .as_ref()
-                .filter(|snapshot| snapshot.source_line_count as usize == map.source_line_count)
-        }) {
-            Some(snapshot) => wrap_aware_visible_units(
-                total_units,
-                viewport_visual_rows,
-                snapshot.visual_row_count.max(1) as f32,
-            ),
-            None => viewport_visual_rows.min(total_units),
-        };
+        let visible_units = viewport_visual_rows.min(total_units);
 
         let logical_top = self.editor_list.logical_scroll_top();
         let item_ix = logical_top.item_ix.min(item_count.saturating_sub(1));
@@ -12322,8 +12546,16 @@ impl WorkspaceWindow {
 
         // These bounds are from the previous completed prepaint. Keeping them for one render is
         // deliberate: GPUI only supplies the real shaped-row heights after the scrollbar element
-        // has already been built. The stable source-unit thumb extent remains unchanged; observed
-        // geometry is used only to map the thumb's *position* to the genuinely visible content.
+        // has already been built. That one frame is the *same* one frame the position has always
+        // been read at, so the two numbers below describe one moment.
+        //
+        // Both numbers are **measured**, not modelled (iteration 81, items 1 and 3). The extent used
+        // to be a settings estimate scaled by the minimap snapshot's wrap factor, which described a
+        // wrap the glyphs did not have and arrived ~400 ms late; the position used to be derived from
+        // a block's whole source-line span, which multiplied the hidden fraction of a ten-line
+        // paragraph by ten. A capture row is one source line of its block, so summing the visible
+        // fractions counts lines the reader can actually see, and the top is the topmost line plus the
+        // part of it hidden above the viewport.
         //
         // A wheel tick moves `logical_scroll_top` during the paint phase, after this frame's render
         // already sampled the offset, so the capture is stale on essentially every frame of a wheel
@@ -12340,37 +12572,38 @@ impl WorkspaceWindow {
         // stays gated.
         let rows_are_current = self.editor_pointer_rows_are_current();
         let rows = self.editor_pointer_rows.borrow();
-        let mut seen = HashSet::new();
         let mut visible_units = 0.0_f32;
         let mut top_candidate: Option<(f32, f32)> = None;
         let mut last_item_fully_visible = false;
 
         for row in rows.iter() {
-            if row.block_index >= item_count || !seen.insert(row.block_index) {
+            if row.block_index >= item_count {
                 continue;
             }
             let row_top = f32::from(row.bounds.origin.y);
             let row_height = f32::from(row.bounds.size.height).max(1.0);
-            let row_bottom = row_top + row_height;
-            let overlap = (row_bottom.min(viewport_bottom) - row_top.max(viewport_top)).max(0.0);
-            if overlap <= 0.0 {
-                continue;
-            }
-            let Some(range) = map.source_line_range_for_block(row.block_index) else {
+            // `row.line_index` is the block's **first source line** (`VisualBlock::line_index`), and
+            // one captured row is the whole block, not one line of it. Adding the block's range
+            // start to it double-counts the offset — which is exactly what the first attempt at
+            // iteration 81's item 3 did, and why the thumb then sat too far down the track. The
+            // source position of the row is simply the line the block starts at.
+            let line_source = row.line_index;
+            let Some((visible_fraction, observed_top)) = observed_line_contribution(
+                row_top,
+                row_height,
+                viewport_top,
+                viewport_bottom,
+                line_source as f32,
+            ) else {
                 continue;
             };
-            let span = range.end.saturating_sub(range.start).max(1) as f32;
-            let visible_fraction = (overlap / row_height).clamp(0.0, 1.0);
-            visible_units += span * visible_fraction;
-
-            let hidden_above = ((viewport_top - row_top) / row_height).clamp(0.0, 1.0);
-            let observed_top = range.start as f32 + span * hidden_above;
+            visible_units += visible_fraction;
             match top_candidate {
                 Some((candidate_y, _)) if candidate_y <= row_top => {}
                 _ => top_candidate = Some((row_top, observed_top)),
             }
 
-            if row.block_index + 1 == item_count && row_bottom <= viewport_bottom + 1.0 {
+            if row.block_index + 1 == item_count && row_top + row_height <= viewport_bottom + 1.0 {
                 last_item_fully_visible = true;
             }
         }
@@ -12387,6 +12620,29 @@ impl WorkspaceWindow {
             // is on screen; see the comment above `rows_are_current`.
             last_item_fully_visible && rows_are_current,
         ))
+    }
+
+    /// One frame of editor scrollbar units — total, visible, top, and whether the document's end is on
+    /// screen — with the measured capture preferred over the stable estimate.
+    ///
+    /// The **single** place the two authorities are reconciled, so the two directions of the mapping
+    /// (`progress -> offset -> progress`) cannot disagree about the extent: the render, the drag target
+    /// and the minimap band all call this. Reconciling them at each call site instead is how the
+    /// forward direction ended up dividing by an extent the backward direction never used.
+    fn editor_scrollbar_frame(
+        &self,
+        viewport_height: f32,
+        item_count: usize,
+    ) -> EditorScrollbarFrameUnits {
+        let (total_units, stable_visible_units, stable_top_units) =
+            self.editor_scrollbar_units(viewport_height, item_count);
+        editor_scrollbar_frame_units(
+            total_units,
+            stable_visible_units,
+            stable_top_units,
+            self.editor_scrollbar_observed_units(item_count),
+            self.editor_position_authority(),
+        )
     }
 
     fn editor_scrollbar_target_offset(
@@ -12413,9 +12669,10 @@ impl WorkspaceWindow {
                 offset_in_item: px(0.0),
             };
         }
-        let (total_units, visible_units, _) =
-            self.editor_scrollbar_units(viewport_height, item_count);
-        let max_top_units = (total_units - visible_units).max(0.0);
+        // The same resolved units the render divides by, so a drag asks for the offset that the thumb
+        // would be drawn at and `progress -> offset -> progress` stays the identity (ADR-0104).
+        let frame = self.editor_scrollbar_frame(viewport_height, item_count);
+        let max_top_units = (frame.total_units - frame.visible_units).max(0.0);
         let target_units = max_top_units * target_progress.clamp(0.0, 1.0);
         if let Some(map) = self
             .editor
@@ -12526,39 +12783,35 @@ impl WorkspaceWindow {
                 if viewport_height <= 0.5 || item_count == 0 {
                     return None;
                 }
-                let (total_units, stable_visible_units, stable_top_units) =
-                    self.editor_scrollbar_units(viewport_height, item_count);
-                if stable_visible_units >= total_units {
+                // Resolve first, then decide: asking the *estimate* whether the document scrolls and
+                // then drawing the thumb from the *measurement* is the two-authority defect again —
+                // a note whose measured extent filled the viewport kept a thumb that had nowhere to
+                // go, and one the estimate called short lost its scrollbar entirely.
+                let frame = self.editor_scrollbar_frame(viewport_height, item_count);
+                if frame.visible_units >= frame.total_units {
                     return None;
                 }
-                let max_top_units = total_units - stable_visible_units;
-                if max_top_units <= f32::EPSILON {
+                if frame.total_units - frame.visible_units <= f32::EPSILON {
                     return None;
                 }
-                let frame = editor_scrollbar_frame_units(
-                    total_units,
-                    stable_visible_units,
-                    stable_top_units,
-                    self.editor_scrollbar_observed_units(item_count),
-                    self.editor_position_authority(),
-                );
                 // `at_real_bottom` is derived from the previous prepaint's painted rows, so during fast
                 // scrolling it can still describe the tail of an earlier frame. `editor_scrollbar_observed_units`
                 // only reports it while the list has not moved since that capture, which keeps the thumb from
                 // resting against the track end while the document still has scrollable distance left.
                 //
-                // The progress stays in the stable source-line units even while a hand drags. A
-                // pixel-domain progress was tried and reverted (ADR-0074): GPUI measures only the rows
-                // it has laid out, so `max_offset_for_scrollbar` reports the overdraw band rather than
-                // the document, and a drag expressed in it moved the note by ~200 px whatever the
-                // pointer did. What a drag needs from this number is not a different unit — it is that
-                // the number round-trips, and `editor_scrollbar_target_offset` uses the same block
-                // height this one divides by, so it does.
+                // The progress stays in **source lines** even while a hand drags. A pixel-domain progress
+                // was tried and reverted (ADR-0074): GPUI measures only the rows it has laid out, so
+                // `max_offset_for_scrollbar` reports the overdraw band rather than the document, and a
+                // drag expressed in it moved the note by ~200 px whatever the pointer did. What a drag
+                // needs from this number is not a different unit — it is that the number round-trips,
+                // and `editor_scrollbar_target_offset` divides by the extent this one reports, so it does.
                 //
-                // While a hand owns the scroll the *position* also comes from those stable units rather
+                // While a hand owns the scroll the *position* comes from the stable estimate rather
                 // than from the capture (ADR-0076): a drag moves the list by an arbitrary distance per
                 // frame, so the one-frame-old capture is a whole screenful out and the thumb snapped
-                // forward once per burst of mouse moves.
+                // forward once per burst of mouse moves. The *extent* stays measured in both cases,
+                // because it is the number `(total - visible)` is built from and a thumb that changes
+                // length mid-drag cannot round-trip (ADR-0104).
                 let progress = if frame.at_real_bottom {
                     1.0
                 } else {
@@ -16722,6 +16975,123 @@ impl WorkspaceWindow {
             )
     }
 
+    /// The two invisible edge bands that reveal a floating panel (iteration 81, item 2).
+    ///
+    /// Each band is `FLOATING_REVEAL_EDGE` wide and spans the body row. Only a **hidden** panel gets
+    /// one: a band under a visible panel would be a second, redundant way to ask for what is already
+    /// on screen.
+    ///
+    /// The band reveals on hover *in* only, and never hides on hover out. The pointer has to cross
+    /// the band to reach the panel, so clearing here would shut the panel in the same frame it was
+    /// asked for. Hiding belongs to the panel, whose hover-out fires exactly when the pointer leaves
+    /// it — for the content, for the top bar, or for the bottom bar, which are the three ways out.
+    fn render_floating_edge_sensors(
+        &mut self,
+        left_available: bool,
+        right_available: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let show_left = left_available && self.floating_panel != Some(FloatingSide::Left);
+        let show_right = right_available && self.floating_panel != Some(FloatingSide::Right);
+        if !show_left && !show_right {
+            return None;
+        }
+        // The wrapper is a plain absolutely-positioned box with no handlers and no paint, so it
+        // registers no hitbox of its own: only the two strips are clickable at all, and they are
+        // `FLOATING_REVEAL_EDGE` wide.
+        let mut layer = div().absolute().inset_0();
+        for side in [FloatingSide::Left, FloatingSide::Right] {
+            let visible = match side {
+                FloatingSide::Left => show_left,
+                FloatingSide::Right => show_right,
+            };
+            if !visible {
+                continue;
+            }
+            let strip_id = match side {
+                FloatingSide::Left => "floating-edge-left",
+                FloatingSide::Right => "floating-edge-right",
+            };
+            let strip = div()
+                .id(strip_id)
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(FLOATING_REVEAL_EDGE))
+                .when(side == FloatingSide::Left, |strip| strip.left_0())
+                .when(side == FloatingSide::Right, |strip| strip.right_0())
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered && this.floating_panel != Some(side) {
+                        this.floating_panel = Some(side);
+                        cx.notify();
+                    }
+                }));
+            layer = layer.child(strip);
+        }
+        Some(layer.into_any_element())
+    }
+
+    /// The revealed floating panel, as an inset rounded overlay over the body row.
+    ///
+    /// The content is the panel's ordinary renderer, unchanged: the sidebar paints whichever surface
+    /// it was last on (tree, flat list, git changes) and the right pane paints its own last mode. The
+    /// floating mode changes *where* the panel is, never *what* it is, which is why nothing here
+    /// re-implements a list.
+    fn render_floating_panel(
+        &mut self,
+        left_available: bool,
+        right_available: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let side = self.floating_panel?;
+        let available = match side {
+            FloatingSide::Left => left_available,
+            FloatingSide::Right => right_available,
+        };
+        if !available {
+            // The preference was switched off while the panel was showing. Hide it rather than leave
+            // an overlay with nothing behind it.
+            self.floating_panel = None;
+            return None;
+        }
+        let (width, content) = match side {
+            FloatingSide::Left => (
+                self.app.settings.sidebar_width,
+                self.render_sidebar(cx).into_any_element(),
+            ),
+            FloatingSide::Right => (
+                self.app.settings.right_pane_width,
+                self.render_right_pane(cx).into_any_element(),
+            ),
+        };
+        let inset = px(FLOATING_PANEL_INSET);
+        let panel_id = match side {
+            FloatingSide::Left => "floating-panel-left",
+            FloatingSide::Right => "floating-panel-right",
+        };
+        let panel = div()
+            .id(panel_id)
+            .absolute()
+            .top(inset)
+            .bottom(inset)
+            .w(px(width))
+            .when(side == FloatingSide::Left, |panel| panel.left(inset))
+            .when(side == FloatingSide::Right, |panel| panel.right(inset))
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if !*hovered && this.floating_panel == Some(side) {
+                    this.floating_panel = None;
+                    cx.notify();
+                }
+            }))
+            .child(content);
+        Some(panel.into_any_element())
+    }
+
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         // The composition, not the raw preference: a profile may force the sidebar on, and the
         // `reveal_panel` choke point is what a profile-blocked request goes through.
@@ -18247,6 +18617,10 @@ impl WorkspaceWindow {
 
         let rows = self.search.rows.clone();
         let selected_index = self.search.selected;
+        // The busy glyph answers "is this answer still owed", not "is one request in flight"
+        // (iteration 81, item 7): a query inside its debounce window is a query that has not been
+        // sent yet, and the field has to say so.
+        let search_busy = self.search_is_busy();
         let weak = cx.weak_entity();
         let sidebar_width = self.app.settings.sidebar_width;
         let row_font_family = self.app.settings.tree_font_family.clone();
@@ -18485,9 +18859,7 @@ impl WorkspaceWindow {
                             // Room for the busy glyph is reserved only while it is on screen, so a
                             // long query is clipped a few pixels earlier rather than the field
                             // being permanently narrowed for a glyph that is usually absent.
-                            .when(self.search.search_in_flight, |input| {
-                                input.pr(rems(20.0 / 16.0))
-                            })
+                            .when(search_busy, |input| input.pr(rems(20.0 / 16.0)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -18511,7 +18883,7 @@ impl WorkspaceWindow {
                                     ),
                             )
                             .child(prompt_after)
-                            .when(self.search.search_in_flight, |input| {
+                            .when(search_busy, |input| {
                                 // Emitted after the query text so the glyph paints above it. The
                                 // panel keeps its navigation-first rows on screen while the worker
                                 // runs, so this is the only place the surface can show that a
@@ -19478,7 +19850,21 @@ impl WorkspaceWindow {
             && self.editor.pending_scroll_source_line.is_none();
         let mut anchor = preserve_scroll.then(|| self.editor_list.logical_scroll_top());
 
-        if document_changed {
+        // A **width** change invalidates every measured row height (iteration 81, item 1, second
+        // attempt). The list caches the height it measured for each row, and nothing in a width
+        // change tells it those heights are now wrong — so after a sidebar/minimap/line-counter
+        // toggle the text area widens at once while the re-layout that belongs to the new width
+        // happens lazily, row by row, as each row happens to be re-painted. The reader sees the text
+        // move and then settle over the next half second. Resetting here makes the re-measurement
+        // immediate and total, and `restore` below puts the viewport back by content, exactly as an
+        // edit does. `0` is "no frame has published a width yet", not a change.
+        let columns = self.editor_wrap_columns.get();
+        let width_changed = !document_changed
+            && self.editor_list_wrap_columns != 0
+            && self.editor_list_wrap_columns != columns;
+        self.editor_list_wrap_columns = columns;
+
+        if document_changed || width_changed {
             self.editor_list.reset(block_count);
         } else if old_count != block_count {
             if block_count == 0 {
@@ -19558,13 +19944,36 @@ impl WorkspaceWindow {
         let restore = if block_count == 0 {
             None
         } else if let Some(edit_anchor) = edit_anchor {
-            Some(ListOffset {
-                item_ix: map
-                    .block_index_for_source_line(edit_anchor.top_source_line)
-                    .unwrap_or(0)
-                    .min(block_count - 1),
-                offset_in_item: px(edit_anchor.offset_in_item),
-            })
+            // An edit must not move the viewport when the caret's own row is on screen (iteration
+            // 81, item 4). The restore-by-content below exists for the case where the edit *did*
+            // take the caret's row out of view or renumbered the rows above it; when neither is
+            // true, forcing the list back to the anchor is not a no-op — it re-pins the offset
+            // against whatever heights the just-invalidated rows currently answer with, and on a
+            // document whose first row is off screen that lands a keystroke apart from where the
+            // reader was. Declining is the identity the report asks for.
+            //
+            // The first skip cut the decline too narrow: a row that fits the viewport but is only
+            // partly visible (the report's own case — a long wrapped line whose first row is above
+            // the top edge) counted as "not visible", so the restore ran on every typed character
+            // anyway (ADR-0109). When the block count is unchanged nothing above the viewport was
+            // renumbered, the anchor names the same block at the same offset, and the only thing
+            // the restore can do is re-pin against re-modeled heights — so a row the viewport
+            // merely *cuts* declines too. A count change (Enter) still restores by content, with
+            // the stricter visibility test deciding.
+            let count_unchanged = old_count == block_count;
+            if (count_unchanged && self.active_caret_row_overlaps_viewport())
+                || self.active_caret_row_is_visible()
+            {
+                None
+            } else {
+                Some(ListOffset {
+                    item_ix: map
+                        .block_index_for_source_line(edit_anchor.top_source_line)
+                        .unwrap_or(0)
+                        .min(block_count - 1),
+                    offset_in_item: px(edit_anchor.offset_in_item),
+                })
+            }
         } else {
             anchor.map(|mut anchor| {
                 anchor.item_ix = anchor.item_ix.min(block_count - 1);
@@ -20469,6 +20878,8 @@ impl WorkspaceWindow {
         let recent_files = self.search.spotlight_recent_files.clone();
         let recent_queries = self.search.spotlight_recent_queries.clone();
         let mut flat_index = 0usize;
+        // One answer for both spinner sites in this surface (iteration 81, item 7).
+        let search_busy = self.search_is_busy();
         let measured_results_height = self.spotlight_results_content_height.clone();
         let mut results = div()
             .on_children_prepainted(move |bounds, _window, _cx| {
@@ -20814,9 +21225,7 @@ impl WorkspaceWindow {
                                     // so a long query is clipped a few pixels earlier rather than the
                                     // field being permanently narrowed for a glyph that is usually
                                     // absent.
-                                    .when(self.search.search_in_flight, |input| {
-                                        input.pr(rems(20.0 / 16.0))
-                                    })
+                                    .when(search_busy, |input| input.pr(rems(20.0 / 16.0)))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -20864,7 +21273,7 @@ impl WorkspaceWindow {
                                         .bottom(rems(0.0 / 16.0))
                                         .left(rems(0.0 / 16.0)),
                                     )
-                                    .when(self.search.search_in_flight, |input| {
+                                    .when(search_busy, |input| {
                                         // The palette keeps its navigation-first rows on screen while
                                         // the content query runs, so without this the surface looks
                                         // identical whether the worker is thinking or the query simply
@@ -22793,14 +23202,27 @@ impl EntityInputHandler for WorkspaceWindow {
             .documents
             .get_mut(&document_id)
             .and_then(|document| {
-                let result = if composing {
-                    document
+                // Typing an opening quote over a selection wraps it instead of replacing it
+                // (iteration 81, item 9). `wrap_selection_with_pair` answers `None` when there is
+                // nothing selected, and then the ordinary replace below inserts the character —
+                // so the decision needs no separate selection query here, and the wrap can never
+                // swallow a keystroke.
+                let wrapped = match wrap_pair_for_typed_text(new_text) {
+                    Some((open, close)) if !composing => document
+                        .editor
+                        .wrap_selection_with_pair(open, close)
+                        .ok()
+                        .flatten(),
+                    _ => None,
+                };
+                let outcome = match wrapped {
+                    Some(outcome) => outcome,
+                    None if composing => document
                         .editor
                         .replace_and_finish_composition(range, new_text)
-                } else {
-                    document.editor.replace(range, new_text)
+                        .ok()?,
+                    None => document.editor.replace(range, new_text).ok()?,
                 };
-                let outcome = result.ok()?;
                 document.mark_edited();
                 Some(outcome)
             });
@@ -23266,6 +23688,14 @@ impl Render for EditorSurface {
         } else {
             available_content_width
         };
+        // Publish the wrap width this frame's rows are about to be shaped at, in columns, for every
+        // readout that has to model wrapping (the minimap's row model, and through it nothing else —
+        // the scrollbar now measures instead of modelling). This is the *same* `readable_width` and
+        // the *same* `ch_advance` the row builder below uses, so a readout reading it describes the
+        // wrap the glyphs actually have. See `editor_wrap_columns`.
+        workspace
+            .editor_wrap_columns
+            .set(editor_wrap_columns(readable_width, ch_advance));
         let fast_path_width = if viewport_width > 1.0 {
             readable_width
         } else {
@@ -23894,18 +24324,32 @@ impl Render for WorkspaceWindow {
             // so the topbar, the tab strip, the two side surfaces and the bar cannot disagree about
             // which profile is in force this frame.
             let shell = self.shell();
+            // Floating sidebars (iteration 81, item 2): the panels are still *enabled* — that is what
+            // `sidebar_visible` / `right_pane_visible` mean — but they are not children of the body
+            // row, so the editor gets the whole width and each panel appears as an overlay when the
+            // pointer reaches its edge. The two preferences keep their meaning, and the mode each
+            // panel shows is the mode it already remembers.
+            let floating_sidebars = self.app.settings.floating_sidebars && !editor_focus_active;
             let topbar = self.render_topbar(window, cx);
             let tabbar =
                 (!editor_focus_active && shell.tabs_visible).then(|| self.render_tabbar(cx));
-            let sidebar =
-                (!editor_focus_active && shell.sidebar_visible).then(|| self.render_sidebar(cx));
+            let sidebar = (!editor_focus_active && shell.sidebar_visible && !floating_sidebars)
+                .then(|| self.render_sidebar(cx));
             let editor = self.render_editor(cx);
             // Focus mode owns the whole width, the same way it hides the sidebar and the status bar.
             // The topbar toggle stays visible in focus mode (like the focus control itself, which has
             // to stay reachable to leave the mode); it flips the setting, and the pane appears when
             // focus exits.
-            let right_pane = (!editor_focus_active && shell.right_pane_visible)
-                .then(|| self.render_right_pane(cx));
+            let right_pane =
+                (!editor_focus_active && shell.right_pane_visible && !floating_sidebars)
+                    .then(|| self.render_right_pane(cx));
+            // A floating panel only exists for a side that is enabled at all. `None` on a side whose
+            // preference is off is what keeps the sensor from revealing an empty strip.
+            let floating_left = floating_sidebars && shell.sidebar_visible;
+            let floating_right = floating_sidebars && shell.right_pane_visible;
+            let floating_overlay = self.render_floating_panel(floating_left, floating_right, cx);
+            let floating_sensors =
+                self.render_floating_edge_sensors(floating_left, floating_right, cx);
             // The bottom bar is a composition row of its own, not the readouts flag: Notes hides the
             // whole bar while the readouts flag keeps meaning "the numbers inside it" everywhere else.
             let status =
@@ -23972,7 +24416,13 @@ impl Render for WorkspaceWindow {
                                             .child(editor),
                                     ),
                             )
-                            .when_some(right_pane, |body, pane| body.child(pane)),
+                            .when_some(right_pane, |body, pane| body.child(pane))
+                            // The floating panel and its edge sensors are children of the *body*
+                            // row, not of the window: the row is exactly the vertical band the
+                            // panels belong to, so the panel cannot paint over the top command bar
+                            // or the status bar and the sensors cannot either.
+                            .when_some(floating_sensors, |body, sensors| body.child(sensors))
+                            .when_some(floating_overlay, |body, panel| body.child(panel)),
                     )
                     .when_some(find_panel, |root, panel| root.child(panel))
                     .when_some(status, |root, status| root.child(status))
@@ -24137,6 +24587,28 @@ use text_utf16::*;
 
 mod rename_helpers;
 use rename_helpers::*;
+
+mod typed_pairs;
+use typed_pairs::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloatingSide {
+    Left,
+    Right,
+}
+
+/// How close to the window edge the pointer has to come to reveal a floating panel, in logical
+/// pixels.
+///
+/// Deliberately narrow. The sensor is an overlay at the very edge of the window, and a wide one would
+/// steal the first few pixels of every click aimed at the editor's own margin — the editor's rows
+/// start at `EDITOR_HORIZONTAL_PADDING`, so a band this thin sits entirely inside padding the reader
+/// cannot type in.
+const FLOATING_REVEAL_EDGE: f32 = 6.0;
+
+/// The inset a floating panel keeps from the window edge, in logical pixels. It is what makes the
+/// panel read as floating rather than as a panel that grew out of the window.
+const FLOATING_PANEL_INSET: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenameWordClass {

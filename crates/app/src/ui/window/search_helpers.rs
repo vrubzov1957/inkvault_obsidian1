@@ -21,6 +21,22 @@ pub(super) fn search_result_tooltip_key(index: usize) -> String {
     format!("search-result-{index}")
 }
 
+/// The file's own name out of a vault-relative path, for a message read in one glance.
+///
+/// A search jump announces itself in a notice that retires after ~2 s, at the top of the editor,
+/// over a bar whose width belongs to the window. The relative path of a deeply nested note is a run
+/// of directories nobody reads in that time, and it pushes the file's name — the one part that says
+/// *where you are* — off the end. Both separators are handled because a vault path is written with
+/// `/` on every platform but can arrive from a session file written on Windows.
+#[must_use]
+pub(super) fn file_name_from_relative_path(relative_path: &str) -> &str {
+    relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(relative_path)
+}
+
 /// A palette row's title with the query's own terms picked out.
 ///
 /// The same helper the content snippet uses, so a name match and a body match are marked the same
