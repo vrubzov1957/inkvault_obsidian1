@@ -90,6 +90,10 @@ impl WorkspaceWindow {
             SidebarPanelMode::Tree => SidebarSurface::FilesTree,
             SidebarPanelMode::FlatFiles => SidebarSurface::FlatFiles,
             SidebarPanelMode::GitChanges => SidebarSurface::GitChanges,
+            // The trash is painted by its own branch, before the surface is resolved: it is a
+            // detour from the file list, not a surface a profile can pin. Answering `FilesTree`
+            // here keeps the resolver total without pretending the profile owns the trash.
+            SidebarPanelMode::Trash => SidebarSurface::FilesTree,
         }
     }
 

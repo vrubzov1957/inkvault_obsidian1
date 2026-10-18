@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::git::GitChange;
+use crate::git::TrashAction;
 
 impl WorkspaceWindow {
     pub(super) fn dispatch_git_rename_operation(
@@ -510,6 +511,58 @@ impl WorkspaceWindow {
                         self.show_notice(format!("Git changes: {message}"));
                         self.git.changes_refresh_due =
                             Some(Instant::now() + GIT_CHANGES_REFRESH_INTERVAL);
+                    }
+                }
+            }
+            GitResult::TrashList {
+                generation,
+                entries,
+            } => {
+                if generation != self.git.trash_generation {
+                    return;
+                }
+                self.git.trash_loading = false;
+                match entries {
+                    Ok(entries) => {
+                        self.git.trash_entries = entries.into();
+                        if self.git_trash_list.item_count() != self.git.trash_entries.len() {
+                            self.git_trash_list.reset(self.git.trash_entries.len());
+                        }
+                    }
+                    Err(message) => {
+                        self.show_notice(format!("Trash: {message}"));
+                        self.git.trash_entries = Arc::from([]);
+                        self.git_trash_list.reset(0);
+                    }
+                }
+            }
+            GitResult::TrashChanged {
+                generation,
+                action,
+                result,
+                entries,
+            } => {
+                if generation != self.git.trash_generation {
+                    return;
+                }
+                self.git.trash_loading = false;
+                if let Ok(entries) = entries {
+                    self.git.trash_entries = entries.into();
+                    self.git_trash_list.reset(self.git.trash_entries.len());
+                }
+                match result {
+                    Ok(()) => {
+                        // The tree changed under the list: a restore puts a note back, a purge
+                        // removes one for good. Reconciling off-thread is what makes the sidebar
+                        // agree with the panel, without blocking the frame that reports the answer.
+                        self.spawn_external_reconcile();
+                        self.show_notice(match action {
+                            TrashAction::Restore => "Restored from the InkVault trash",
+                            TrashAction::Purge => "Deleted from the InkVault trash",
+                        });
+                    }
+                    Err(message) => {
+                        self.show_notice(format!("Trash: {message}"));
                     }
                 }
             }
@@ -1607,7 +1660,7 @@ impl WorkspaceWindow {
             item,
             cx,
             |color| icons::icon(icons::GIT_BRANCH, RAIL_ICON_SIZE, color),
-            |this, _, cx| {
+            |this, _, _, cx| {
                 // The panel choke point (ADR-0094). Git is the one temporary surface `Code` allows and
                 // `Notes` does not, so the decision belongs to the policy and not to this button.
                 if this

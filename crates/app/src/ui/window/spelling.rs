@@ -303,7 +303,8 @@ impl WorkspaceWindow {
             // takes the suppression before anything may apply, and the record goes either way —
             // a boundary means that word is over.
             self.dismiss_word_at_boundary(outcome);
-            changed |= self.apply_system_plan(cx)
+            changed |= self.apply_layout_plan(cx)
+                || self.apply_system_plan(cx)
                 || self.apply_capitalization_plan(outcome, cx)
                 || self.accept_spelling_proposal(cx);
         } else if policy.may_request() {
@@ -502,10 +503,38 @@ impl WorkspaceWindow {
     /// Three callers, one act: the boundary keystroke, `⌥↩`, and nothing else. The system plan is
     /// applied first; only where it has nothing does the engine's shown proposal land.
     pub(super) fn apply_active_plan(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.apply_layout_plan(cx) {
+            return true;
+        }
         if self.apply_system_plan(cx) {
             return true;
         }
         self.accept_spelling_proposal(cx)
+    }
+
+    /// A **wrong-keyboard-layout** correction outranks every other plan for the same keystroke
+    /// (iteration 82, item 81.14).
+    ///
+    /// This is the one place the punto switcher has to jump the queue, and the reason is the
+    /// conflict the report named: for a word typed in the wrong layout the system checker has an
+    /// opinion too — a same-script edit-distance neighbour, because it has no idea the word was
+    /// never meant to be in that script. Its answer is a real word, so it passes every guard, and
+    /// without this rule the reader would get "ghbdtn" → some English word instead of "привет".
+    ///
+    /// The engine's proposal carries the layout change at [`LAYOUT_SCORE_PERMILLE`], which no other
+    /// rule uses, so "is this proposal a layout correction" is an exact question rather than a
+    /// guess about scores. Accepting it lands the whole proposal — the same thing
+    /// [`Self::accept_spelling_proposal`] does when the system plan has nothing — and the applied
+    /// record gives the reader the ordinary undo, which selects the corrected word (ADR-0096).
+    ///
+    /// [`LAYOUT_SCORE_PERMILLE`]: inkvault_core::spelling::LAYOUT_SCORE_PERMILLE
+    fn apply_layout_plan(&mut self, cx: &mut Context<Self>) -> bool {
+        let is_layout = self
+            .spelling
+            .shown
+            .as_ref()
+            .is_some_and(|shown| popup_state::is_layout_correction(&shown.proposal));
+        is_layout && self.accept_spelling_proposal(cx)
     }
 
     /// Land the system checker's correction for the flagged word (ADR-0090, second revision).

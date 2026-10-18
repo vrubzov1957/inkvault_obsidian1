@@ -1,9 +1,14 @@
 use async_channel::{Receiver, Sender};
 use gpui::RenderImage;
-use inkvault_core::{DocumentId, Revision, display_map::EmbeddedImageContentKey};
+use inkvault_core::{
+    DocumentId, Revision,
+    display_map::{EmbeddedImageContentKey, image_content_key},
+};
 use std::{
     collections::{HashMap, HashSet},
-    io::Cursor,
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::Arc,
     thread,
 };
@@ -12,9 +17,150 @@ const MAX_ENCODED_DATA_URI_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 8192;
 const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// A local file is read whole, so its size is checked before the read rather than after.
+const MAX_LOCAL_IMAGE_BYTES: u64 = MAX_ENCODED_DATA_URI_BYTES as u64;
+const REMOTE_FETCH_TIMEOUT_SECS: &str = "20";
+const REMOTE_CONNECT_TIMEOUT_SECS: &str = "5";
+/// Extensions the decoder actually has compiled in (`image` features `png`, `jpeg`, `webp`, `gif`).
+/// A local target outside this list is not read at all: `![[Some Note]]` transcludes a note, not a
+/// picture, and a missing decoder would only turn it into "preview unavailable".
+const DECODABLE_IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "jfif", "webp", "gif"];
 
 /// Content identity is computed once by the DisplayMap while it already scans the target.
 pub type InlineImageKey = EmbeddedImageContentKey;
+
+/// Where one embedded image's bytes come from, resolved before the decode leaves the UI thread.
+///
+/// The projection hands the paint path a raw target string, which is ambiguous: `media/a.png` is a
+/// different file in every note, `C:\…` is not a URL, and a bare name may be neither. Resolution
+/// happens once per frame in [`resolve_image_target`] and the worker receives an absolute answer, so
+/// the worker never needs to know the vault layout or which note it is decoding for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InlineImageSource {
+    /// The address carries the payload (`data:image/…;base64,…`).
+    DataUri(String),
+    /// An absolute path on this machine, inside the vault or not.
+    File(PathBuf),
+    /// An `http(s)` URL. A request for this only exists once the note has allowed network images.
+    Remote(String),
+}
+
+impl InlineImageSource {
+    /// The cache identity for this source.
+    ///
+    /// `projected` is the key the DisplayMap computed while projecting, and it is trusted only for a
+    /// data URI, where the target *is* the content. Re-hashing a multi-megabyte base64 payload on
+    /// every paint frame is precisely what that key exists to prevent. For a file or a URL the
+    /// projected key (if any) describes the *address as written in one note*, which is not unique —
+    /// so the resolved identity is hashed instead, through the same function.
+    #[must_use]
+    pub fn cache_key(&self, projected: Option<InlineImageKey>) -> InlineImageKey {
+        match self {
+            Self::DataUri(_) => projected.unwrap_or_else(|| self.hash_identity()),
+            Self::File(_) | Self::Remote(_) => self.hash_identity(),
+        }
+    }
+
+    fn hash_identity(&self) -> InlineImageKey {
+        match self {
+            Self::DataUri(target) | Self::Remote(target) => image_content_key(target),
+            Self::File(path) => image_content_key(&path.to_string_lossy()),
+        }
+    }
+
+    #[must_use]
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+}
+
+/// Resolve one projection target against the note that contains it.
+///
+/// Returns `None` when the target cannot name an image at all — an empty target, a `#heading` or
+/// `^block` reference, or a local path whose extension has no decoder. `None` is not a failure: the
+/// caller then paints the plain `IMAGE · …` label, which is what an unresolvable target looks like.
+#[must_use]
+pub fn resolve_image_target(target: &str, note_dir: Option<&Path>) -> Option<InlineImageSource> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if data_uri_parts(target).is_some() {
+        return Some(InlineImageSource::DataUri(target.to_owned()));
+    }
+    if let Some(rest) = target
+        .strip_prefix("https://")
+        .or_else(|| target.strip_prefix("http://"))
+    {
+        return (!rest.is_empty()).then(|| InlineImageSource::Remote(target.to_owned()));
+    }
+    if let Some(path) = target.strip_prefix("file://") {
+        let path = PathBuf::from(percent_decode_path(path));
+        return is_decodable_image_path(&path).then_some(InlineImageSource::File(path));
+    }
+    let path = if let Some(home_relative) = target.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(home_relative))?
+    } else if Path::new(target).is_absolute() {
+        PathBuf::from(target)
+    } else {
+        note_dir?.join(target)
+    };
+    is_decodable_image_path(&path).then_some(InlineImageSource::File(path))
+}
+
+fn is_decodable_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            DECODABLE_IMAGE_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
+
+/// Only the escapes a file URL can legitimately contain. Anything else is left as written rather
+/// than guessed at, because a wrong guess becomes a path the reader never wrote.
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high << 4 | low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// What the paint path needs to turn one projection target into bytes.
+///
+/// Passed once per frame rather than looked up per row: resolving a target is string work, but
+/// asking the vault for the note's directory is not, and the answer is the same for every row.
+#[derive(Clone, Debug, Default)]
+pub struct InlineImageContext {
+    /// The directory of the note being painted. A relative target resolves against it, which is why
+    /// two notes can each have their own `media/a.png`.
+    pub note_dir: Option<PathBuf>,
+    /// The reader's standing answer for this note's remote images.
+    pub network_images: inkvault_core::vault::NetworkImagePolicy,
+}
 
 /// One virtual editor row waiting for an in-flight content-keyed image decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -27,7 +173,55 @@ pub struct InlineImageOwner {
 #[derive(Clone, Debug)]
 pub struct InlineImageRequest {
     pub key: InlineImageKey,
-    pub target: String,
+    pub source: InlineImageSource,
+}
+
+/// The synthetic owner an image *tab* preview decodes under (iteration 82, correction §11).
+///
+/// A preview tab has no document: it is a tab whose file is an `Image` node, and its decode
+/// rides the same worker and cache as the editor's rows. The owner is what the result drain
+/// checks against the active document's id/revision before splicing an editor row — a preview's
+/// owner must therefore never name a real document, or a finished preview decode could splice a
+/// row of whatever note happens to be open. `u64::MAX` is not an id the allocator will ever
+/// hand out (documents are counted up from 1), and the preview repaints through the drain's
+/// unconditional `changed`, not through a splice.
+#[must_use]
+pub fn image_preview_owner() -> InlineImageOwner {
+    InlineImageOwner {
+        document_id: DocumentId(u64::MAX),
+        revision: Revision(0),
+        line_index: usize::MAX,
+    }
+}
+
+/// The cache state for one image-tab preview frame, dispatching a decode when absent.
+///
+/// Both cache operations run under **one** borrow guard. The inline spelling this function
+/// replaced — `match cache.borrow_mut().get(..) { None => cache.borrow_mut().. }` — aborted the
+/// app on the reader's first image click, because a `match` scrutinee's temporary `RefMut`
+/// lives to the end of the whole `match` and the `mark_pending` arm re-borrows a cell it still
+/// holds (`RefCell already borrowed`). Keeping the guard's lifetime explicit here, in one tested
+/// place, is what keeps the paint path from growing that trap back.
+#[must_use]
+pub fn preview_image_state(
+    cache: &std::cell::RefCell<InlineImageCache>,
+    requests: &Sender<InlineImageRequest>,
+    key: InlineImageKey,
+    source: InlineImageSource,
+) -> InlineImageState {
+    let mut cache = cache.borrow_mut();
+    match cache.get(key, image_preview_owner()) {
+        Some(state) => state,
+        None => {
+            if requests
+                .try_send(InlineImageRequest { key, source })
+                .is_ok()
+            {
+                cache.mark_pending(key, image_preview_owner());
+            }
+            InlineImageState::Pending
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -68,10 +262,127 @@ fn worker_loop(rx: Receiver<InlineImageRequest>, tx: Sender<InlineImageResult>) 
     while let Ok(request) = rx.recv_blocking() {
         let result = InlineImageResult {
             key: request.key,
-            decoded: decode_data_image(&request.target),
+            decoded: load_and_decode(&request.source),
         };
         let _ = tx.send_blocking(result);
     }
+}
+
+fn load_and_decode(source: &InlineImageSource) -> Result<DecodedInlineImage, String> {
+    let bytes = match source {
+        InlineImageSource::DataUri(target) => decode_data_uri_bytes(target)?,
+        InlineImageSource::File(path) => read_local_image(path)?,
+        InlineImageSource::Remote(url) => fetch_remote_image(url)?,
+    };
+    decode_image_bytes(&bytes)
+}
+
+fn decode_data_uri_bytes(target: &str) -> Result<Vec<u8>, String> {
+    if target.len() > MAX_ENCODED_DATA_URI_BYTES {
+        return Err("encoded image payload exceeds the preview limit".into());
+    }
+    let (_, payload) = data_uri_parts(target)
+        .ok_or_else(|| "unsupported or malformed data image URI".to_owned())?;
+    decode_base64(payload)
+}
+
+fn read_local_image(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("could not read image: {error}"))?;
+    if !metadata.is_file() {
+        return Err("image target is not a file".into());
+    }
+    if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err("image file exceeds the preview limit".into());
+    }
+    std::fs::read(path).map_err(|error| format!("could not read image: {error}"))
+}
+
+/// The arguments one image fetch runs with.
+///
+/// A function rather than an inline list so the test can pin the exact spellings. The `--proto`
+/// value is the one that already bit once: curl's grammar attaches the `=` prefix to the **whole
+/// list** — "`=` then the only protocols allowed" — so `=https,=http` makes curl read a protocol
+/// *named* `=http`, judge the entire set invalid, allow nothing, and die with
+/// `Protocol "https" disabled` on a perfectly ordinary curl. The list is `=https,http`: only these
+/// two transports, so a redirect can never leave the web for `file` or `scp`.
+fn image_fetch_args(url: &str) -> Vec<String> {
+    vec![
+        "--silent".into(),
+        "--show-error".into(),
+        "--fail".into(),
+        "--location".into(),
+        "--noproxy".into(),
+        "*".into(),
+        "--proto".into(),
+        "=https,http".into(),
+        "--max-time".into(),
+        REMOTE_FETCH_TIMEOUT_SECS.into(),
+        "--connect-timeout".into(),
+        REMOTE_CONNECT_TIMEOUT_SECS.into(),
+        "--max-filesize".into(),
+        MAX_ENCODED_DATA_URI_BYTES.to_string(),
+        "--output".into(),
+        "-".into(),
+        url.into(),
+    ]
+}
+
+/// `curl` is already this project's HTTP client for host-owned traffic, and the house rule is that a
+/// request the app is accountable for must not be routed by an ambient `http_proxy` it never
+/// showed the reader — hence `--noproxy *`. There is no image-specific proxy setting, and inventing
+/// one would be a second network configuration surface.
+///
+/// curl is a platform guarantee, not a machine customisation: macOS and Windows 10 (April 2018
+/// update) ship it in the system PATH, and every mainstream Linux distribution has it installed or
+/// one package away — the same guarantee the Read Aloud HTTP edge already stands on, so network
+/// images add no dependency the reader does not already need for TTS.
+pub(crate) fn fetch_remote_image(url: &str) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("curl");
+    command
+        .args(image_fetch_args(url))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::platform::hide_console_window(&mut command);
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "could not start curl ({error}) — network images need curl, which macOS and Windows 10 (April 2018 update) ship and most Linux distributions install"
+        )
+    })?;
+    let mut bytes = Vec::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        // The limit is enforced by `--max-filesize`, but a server that lies about its length must
+        // still not be able to grow this buffer without bound.
+        let mut bounded = stdout.by_ref().take(MAX_LOCAL_IMAGE_BYTES);
+        if bounded.read_to_end(&mut bytes).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("could not read the image response".into());
+        }
+    }
+    let status = child.wait().map_err(|error| error.to_string())?;
+    if !status.success() {
+        let mut message = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut message);
+        }
+        let message = message.trim();
+        return Err(match status.code() {
+            // curl's "the protocol set itself is invalid, or this build cannot speak it" — the
+            // failure that cost this app every network image for one release, so it says what it
+            // means instead of a bare exit code.
+            Some(1) => format!(
+                "this machine's curl reports a disabled or unsupported protocol: {message}. Network images need a curl built with TLS"
+            ),
+            _ if message.is_empty() => format!("image request failed ({status})"),
+            _ => format!("image request failed: {message}"),
+        });
+    }
+    if bytes.is_empty() {
+        return Err("the image response was empty".into());
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone)]
@@ -233,25 +544,14 @@ impl InlineImageCache {
     }
 }
 
-#[must_use]
-pub fn supported_data_image_target(target: &str) -> bool {
-    data_uri_parts(target).is_some()
-}
-
-fn decode_data_image(target: &str) -> Result<DecodedInlineImage, String> {
-    if target.len() > MAX_ENCODED_DATA_URI_BYTES {
-        return Err("encoded image payload exceeds the preview limit".into());
-    }
-    let (_, payload) = data_uri_parts(target)
-        .ok_or_else(|| "unsupported or malformed data image URI".to_owned())?;
-    let bytes = decode_base64(payload)?;
+fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
     if bytes.is_empty() {
         return Err("empty image payload".into());
     }
 
     // Probe dimensions before a full decode so a small compressed image cannot expand to an
     // unbounded bitmap. This check runs off the UI thread together with the actual decode.
-    let reader = image::ImageReader::new(Cursor::new(bytes.as_slice()))
+    let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "could not identify image format".to_owned())?;
     let format = reader
@@ -268,7 +568,7 @@ fn decode_data_image(target: &str) -> Result<DecodedInlineImage, String> {
     limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
     limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
     limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES as u64);
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     let decoded = reader
         .decode()
@@ -383,6 +683,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_image_fetch_asks_curl_for_https_and_http_in_grammar_curl_accepts() {
+        // `=https,=http` reads plausible and means "no protocols at all": curl attaches the `=`
+        // prefix to the whole list, so the second `=` is a protocol *named* `=http`, the set is
+        // invalid, and every fetch died with `Protocol "https" disabled` on an ordinary curl. This
+        // test is the spelling's keeper.
+        let url = "https://example.invalid/picture.png";
+        let args = image_fetch_args(url);
+        let proto = args
+            .windows(2)
+            .find(|pair| pair[0] == "--proto")
+            .map(|pair| pair[1].as_str());
+        assert_eq!(proto, Some("=https,http"));
+        assert!(
+            !args.iter().any(|arg| arg.contains("=https,=http")),
+            "the broken spelling must not come back in any form"
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(url),
+            "the URL is last"
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--noproxy" && pair[1] == "*"),
+            "the fetch must not be routed by an ambient proxy"
+        );
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--max-filesize"),
+            "the response cap is part of the command, not only the read"
+        );
+    }
+
+    #[test]
+    fn the_preview_owner_never_names_a_real_document() {
+        // The drain loop splices editor rows when the owner's document matches the active one;
+        // the preview's synthetic owner must be outside every id the allocator hands out.
+        let owner = image_preview_owner();
+        assert_eq!(owner.document_id, DocumentId(u64::MAX));
+        assert_ne!(owner.document_id, DocumentId(1));
+        assert_eq!(owner.line_index, usize::MAX);
+    }
+
+    #[test]
+    fn the_preview_state_function_never_re_borrows_the_cache_it_holds() {
+        // The defect this pins: the inline spelling held the cache's `RefMut` across the whole
+        // `match` and re-borrowed inside the arm — an abort on the reader's first image click.
+        // With that bug this very first call panics, so a green run means the guard is real.
+        let cache = std::cell::RefCell::new(InlineImageCache::default());
+        let (tx, rx) = async_channel::unbounded();
+        let source = InlineImageSource::File(PathBuf::from("/v/a.png"));
+        let key = source.cache_key(None);
+        // First frame on an empty cache: marks pending and dispatches exactly one request.
+        let state = preview_image_state(&cache, &tx, key, source.clone());
+        assert!(matches!(state, InlineImageState::Pending));
+        assert_eq!(rx.len(), 1);
+        // Second frame: still Pending (the decode is in flight), no second request, no second
+        // borrow of the cache.
+        let state = preview_image_state(&cache, &tx, key, source);
+        assert!(matches!(state, InlineImageState::Pending));
+        assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
     fn base64_decoder_handles_padding() {
         assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
         assert_eq!(decode_base64("TQ==").unwrap(), b"M");
@@ -390,12 +753,84 @@ mod tests {
 
     #[test]
     fn only_supported_base64_image_data_uris_are_accepted() {
-        assert!(supported_data_image_target("data:image/png;base64,AAAA"));
-        assert!(supported_data_image_target("data:image/jpeg;base64,AAAA"));
-        assert!(!supported_data_image_target("data:text/plain;base64,AAAA"));
-        assert!(!supported_data_image_target(
-            "https://example.com/image.png"
-        ));
+        assert!(data_uri_parts("data:image/png;base64,AAAA").is_some());
+        assert!(data_uri_parts("data:image/jpeg;base64,AAAA").is_some());
+        assert!(data_uri_parts("data:text/plain;base64,AAAA").is_none());
+        assert!(data_uri_parts("https://example.com/image.png").is_none());
+    }
+
+    #[test]
+    fn a_local_target_resolves_against_the_note_and_a_remote_one_does_not() {
+        let note_dir = Path::new("/vault/notes");
+        assert_eq!(
+            resolve_image_target("media/a.png", Some(note_dir)),
+            Some(InlineImageSource::File(PathBuf::from(
+                "/vault/notes/media/a.png"
+            )))
+        );
+        assert_eq!(
+            resolve_image_target("../media/a.png", Some(note_dir)),
+            Some(InlineImageSource::File(PathBuf::from(
+                "/vault/notes/../media/a.png"
+            )))
+        );
+        assert_eq!(
+            resolve_image_target("https://example.com/a.png", Some(note_dir)),
+            Some(InlineImageSource::Remote(
+                "https://example.com/a.png".to_owned()
+            ))
+        );
+        assert_eq!(
+            resolve_image_target("/tmp/a.gif", None),
+            Some(InlineImageSource::File(PathBuf::from("/tmp/a.gif")))
+        );
+    }
+
+    #[test]
+    fn a_target_that_names_no_decodable_image_resolves_to_nothing() {
+        // A wikilink embed of a note, not a picture.
+        assert_eq!(
+            resolve_image_target("Some Note", Some(Path::new("/v"))),
+            None
+        );
+        // An extension no compiled-in decoder handles.
+        assert_eq!(resolve_image_target("a.svg", Some(Path::new("/v"))), None);
+        assert_eq!(resolve_image_target("a.bmp", Some(Path::new("/v"))), None);
+        // A heading or block reference is not a file.
+        assert_eq!(
+            resolve_image_target("#heading", Some(Path::new("/v"))),
+            None
+        );
+        assert_eq!(resolve_image_target("", Some(Path::new("/v"))), None);
+    }
+
+    #[test]
+    fn a_data_uri_keeps_the_projected_key_and_a_file_does_not() {
+        let uri = "data:image/png;base64,AAAA";
+        let projected = EmbeddedImageContentKey {
+            hash_a: 7,
+            hash_b: 9,
+            len: 3,
+        };
+        assert_eq!(
+            InlineImageSource::DataUri(uri.to_owned()).cache_key(Some(projected)),
+            projected
+        );
+        // The same written target in two different notes must not share a cache entry.
+        let first = InlineImageSource::File(PathBuf::from("/v/a/media/x.png"));
+        let second = InlineImageSource::File(PathBuf::from("/v/b/media/x.png"));
+        assert_ne!(
+            first.cache_key(Some(projected)),
+            second.cache_key(Some(projected))
+        );
+    }
+
+    #[test]
+    fn a_file_url_is_percent_decoded_before_it_is_read() {
+        assert_eq!(
+            resolve_image_target("file:///tmp/a%20b.png", None),
+            Some(InlineImageSource::File(PathBuf::from("/tmp/a b.png")))
+        );
     }
 
     #[test]
@@ -436,8 +871,41 @@ mod tests {
             "data:image/png;base64,",
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         );
-        let decoded = decode_data_image(uri).expect("decode");
+        let decoded =
+            decode_image_bytes(&decode_data_uri_bytes(uri).expect("bytes")).expect("decode");
         assert_eq!((decoded.width, decoded.height), (1, 1));
         assert_eq!(decoded.pixels.len(), 4);
+    }
+
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    /// A local file is the one path a `data:` URI test cannot cover, and it is the path the reader
+    /// will actually use. Written to a unique temporary directory and removed again, so the test
+    /// neither depends on a fixture nor leaves anything behind.
+    #[test]
+    fn a_local_file_is_read_and_decoded_through_the_same_decoder() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkvault-inline-image-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("one.png");
+        std::fs::write(&path, ONE_PIXEL_PNG).expect("write");
+        let decoded = load_and_decode(&InlineImageSource::File(path.clone())).expect("decode");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        // A directory is not an image, and must be refused before a read is attempted.
+        assert!(load_and_decode(&InlineImageSource::File(dir.clone())).is_err());
+        // A file that is not an image at all is a failure, not a panic.
+        let text = dir.join("note.png");
+        std::fs::write(&text, b"not an image").expect("write");
+        assert!(load_and_decode(&InlineImageSource::File(text)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

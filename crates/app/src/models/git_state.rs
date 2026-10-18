@@ -1,4 +1,4 @@
-use crate::git::{FileStatus, GitChange, GitHistoryEntry, GitRepoState};
+use crate::git::{FileStatus, GitChange, GitHistoryEntry, GitRepoState, TrashEntry};
 use inkvault_core::{DocumentId, Revision};
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
@@ -56,6 +56,11 @@ pub struct GitUiState {
     pub pending_commit: Option<PendingGitCommit>,
     pub operation_in_flight: bool,
     pub error: Option<String>,
+    /// The InkVault trash (iteration 82, item 81.12), newest first. Loaded when the trash mode is
+    /// entered and after every restore or purge, so the list is always the folder's own answer.
+    pub trash_entries: Arc<[TrashEntry]>,
+    pub trash_loading: bool,
+    pub trash_generation: u64,
 }
 
 impl Default for GitUiState {
@@ -89,6 +94,9 @@ impl Default for GitUiState {
             pending_commit: None,
             operation_in_flight: false,
             error: None,
+            trash_entries: Arc::from([]),
+            trash_loading: false,
+            trash_generation: 0,
         }
     }
 }
@@ -123,5 +131,8 @@ impl GitUiState {
         self.changes = Arc::from([]);
         self.changes_refresh_due = None;
         self.next_auto_commit_due = None;
+        self.trash_entries = Arc::from([]);
+        self.trash_loading = false;
+        self.trash_generation = 0;
     }
 }

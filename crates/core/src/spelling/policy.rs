@@ -51,6 +51,15 @@ pub const AUTOCORRECT_CONFIDENCE_MIN_PERMILLE: u16 = 750;
 /// wherever the typo path would be.
 pub const CASE_FIX_SCORE_PERMILLE: u16 = 950;
 
+/// The score a **wrong-keyboard-layout** correction carries (iteration 82, item 81.14).
+///
+/// Above a case fix, because it is the strongest statement the engine can make about a word: the
+/// word as typed is not a word of its own script *at all*, and the remapped form is a word of the
+/// other. Nothing about it is a guess — the two facts are dictionary answers, not scores — so it does
+/// not go through the confidence formula, and it must outrank any edit-distance neighbour for the
+/// same token, which it does by being the only change proposed for it.
+pub const LAYOUT_SCORE_PERMILLE: u16 = 990;
+
 /// Upper bound on the per-thread token cache.
 pub const TOKEN_CACHE_ENTRIES: usize = 8192;
 

@@ -11,7 +11,7 @@ use crate::models::{DismissedWord, PendingRequest, ShownProposal, SpellingState}
 use inkvault_core::{
     DocumentId, SourceOffset,
     document::EditorAdapter,
-    spelling::{SpellingProposal, WINDOW_MAX_BYTES, extract_window},
+    spelling::{LAYOUT_SCORE_PERMILLE, SpellingProposal, WINDOW_MAX_BYTES, extract_window},
 };
 use std::ops::Range;
 
@@ -116,6 +116,24 @@ pub fn reverted_word_range(original: &str, suppressed_words: &[String]) -> Range
         index = end;
     }
     0..original.len()
+}
+
+/// Whether this proposal's answer is a **wrong-keyboard-layout** correction (iteration 82, 81.14).
+///
+/// Asked at the boundary, where three plans compete, and asked as an exact question rather than a
+/// score comparison: the engine scores a layout correction at
+/// [`LAYOUT_SCORE_PERMILLE`](inkvault_core::spelling::LAYOUT_SCORE_PERMILLE) and nothing else does,
+/// so "does this proposal contain one" is a fact about which rule produced it.
+///
+/// It is a *pure* function of the proposal because that is what makes the priority rule testable
+/// without a window: the caller's question is "did the engine convert a layout", not "is the
+/// document still the one this describes" — the accept path owns the guards.
+#[must_use]
+pub fn is_layout_correction(proposal: &SpellingProposal) -> bool {
+    proposal
+        .changes
+        .iter()
+        .any(|change| change.score_permille == LAYOUT_SCORE_PERMILLE)
 }
 
 /// What the engine said, and what the popup did with it.
@@ -554,8 +572,7 @@ mod tests {
         }
     }
 
-    /// A correction that has landed and can still be taken back, over `range`.
-    ///
+    /// A correction that has landed and can still be taken back, over `range`.    ///
     /// `words` are the source words the popup would suppress if the reader waved it away; they are
     /// lowercased here the way `accept` lowercases them, so a test that asserts on the suppression
     /// set is asserting on the real key.
@@ -1346,5 +1363,17 @@ mod tests {
         assert!(reset(&mut state));
         assert!(state.dismissed.is_none());
         assert!(!reset(&mut state));
+    }
+
+    #[test]
+    fn only_a_layout_scored_change_makes_a_proposal_a_layout_correction() {
+        let ordinary = proposal(SourceOffset(0)..SourceOffset(6), "ghbdtn", "привет");
+        assert!(
+            !is_layout_correction(&ordinary),
+            "the helper's change scores 900, which is not the layout rule's"
+        );
+        let mut layout = ordinary;
+        layout.changes[0].score_permille = LAYOUT_SCORE_PERMILLE;
+        assert!(is_layout_correction(&layout));
     }
 }

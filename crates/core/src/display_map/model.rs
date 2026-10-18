@@ -46,6 +46,30 @@ pub struct EmbeddedImageContentKey {
     pub len: usize,
 }
 
+/// The one identity function for image content, shared by the projection and by the app.
+///
+/// The projection hashes a `data:` target because that payload *is* the content. A file or URL
+/// target is only an address, and the same address means different files in different notes — so
+/// the app hashes the **resolved** identity (absolute path or URL) through this same function
+/// instead of reusing the projection's answer. One hash means one cache key space.
+#[must_use]
+pub fn image_content_key(target: &str) -> EmbeddedImageContentKey {
+    // Two independent deterministic streams are enough for an in-process derived-cache identity.
+    let mut hash_a = 0xcbf2_9ce4_8422_2325_u64;
+    let mut hash_b = 0x9e37_79b9_7f4a_7c15_u64;
+    for byte in target.bytes() {
+        hash_a ^= u64::from(byte);
+        hash_a = hash_a.wrapping_mul(0x0000_0100_0000_01b3);
+        hash_b ^= u64::from(byte).wrapping_add(0x517c_c1b7_2722_0a95);
+        hash_b = hash_b.rotate_left(11).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    EmbeddedImageContentKey {
+        hash_a,
+        hash_b,
+        len: target.len(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VisualRun {
     Text {

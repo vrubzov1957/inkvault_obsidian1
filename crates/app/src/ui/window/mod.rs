@@ -7,10 +7,15 @@ use crate::{
     commands::*,
     find_in_file::{FindRequest, FindResult, FindWorker, replacement_edits},
     font_catalog::{FontCatalogWorker, with_recommended_fonts},
-    git::{GitRepoState, GitRequest, GitResult, GitWorker},
+    git::{
+        GitRepoState, GitRequest, GitResult, GitWorker, now_unix_ms, remove_empty_directories,
+        trash_members, trash_paths_with_commit,
+    },
+    image_media::LocaliseWorker,
     inline_image::{
-        InlineImageCache, InlineImageOwner, InlineImageRequest, InlineImageState,
-        InlineImageWorker, supported_data_image_target,
+        InlineImageCache, InlineImageContext, InlineImageOwner, InlineImageRequest,
+        InlineImageSource, InlineImageState, InlineImageWorker, preview_image_state,
+        resolve_image_target,
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
@@ -80,14 +85,14 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext, BorderStyle, Bounds, ClipboardItem, Context,
-    Corners, CursorStyle, DefiniteLength, Edges, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, KeyDownEvent, ListAlignment,
-    ListOffset, ListScrollEvent, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent, ShapedLine, SharedString,
-    StatefulInteractiveElement, StyledText, TextAlign, TextLayout, TextRun, Timer, UTF16Selection,
-    WeakEntity, Window, WindowControlArea, canvas, div, fill, font, img, list, outline, prelude::*,
-    px, relative, rems, size,
+    Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext, BorderStyle, Bounds,
+    ClipboardItem, Context, Corners, CursorStyle, DefiniteLength, Edges, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla,
+    KeyDownEvent, ListAlignment, ListOffset, ListScrollEvent, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent,
+    ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign, TextLayout,
+    TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill, font,
+    img, list, outline, prelude::*, px, relative, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -925,6 +930,10 @@ enum SidebarPanelMode {
     Tree,
     FlatFiles,
     GitChanges,
+    /// The InkVault trash (iteration 82, item 81.12). A *mode*, not a surface the profile can pin:
+    /// it is entered by Option+clicking the file-tree or flat-list rail entry and left the same way,
+    /// so it is always a deliberate detour from the file list rather than a place to live.
+    Trash,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -996,6 +1005,12 @@ enum FileOperationKind {
     Trash {
         from: VaultRelativePath,
         affected_files: Vec<FileId>,
+        /// Whether this vault deletes through Git (iteration 82, item 81.12).
+        ///
+        /// Decided on the UI thread, where the repository's state is known, and carried into the
+        /// worker as a plain fact: the worker must not probe the repository itself, because a probe
+        /// there would be a second authority for a question the window already answered.
+        history: bool,
     },
 }
 
@@ -1014,6 +1029,7 @@ impl FileOperationKind {
             Self::Rename { .. } => "Renaming…",
             Self::GitRename { .. } => "Renaming and committing to Git…",
             Self::Move { .. } => "Moving…",
+            Self::Trash { history: true, .. } => "Moving to the InkVault trash…",
             Self::Trash { .. } => "Moving to Trash…",
         }
     }
@@ -2064,6 +2080,13 @@ pub struct WorkspaceWindow {
     minimap_worker: MinimapWorker,
     inline_image_worker: InlineImageWorker,
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
+    /// Network images (iteration 82, item H): one worker that fetches a note's remote targets and
+    /// writes them beside the vault, and the per-note answers that decide whether it may.
+    image_localise_worker: LocaliseWorker,
+    /// The reader's answer per document, seeded lazily from `vault_metadata` — a `RefCell` because
+    /// the seeding happens on a `&self` render path that only ever *reads* the answer afterwards.
+    image_network_policy: RefCell<HashMap<DocumentId, inkvault_core::vault::NetworkImagePolicy>>,
+    image_localise_pending: Option<ImageLocalisePending>,
     plugin_catalog: PluginCatalog,
     plugin_worker: PluginWorker,
     read_aloud: ReadAloudState,
@@ -2357,6 +2380,9 @@ pub struct WorkspaceWindow {
     find_mouse_selection_anchor: Option<usize>,
     git_history_list: ListState,
     git_changes_list: ListState,
+    /// The InkVault trash list (iteration 82, item 81.12): a flat list of deleted notes, newest
+    /// first, shown only in trash mode.
+    git_trash_list: ListState,
     caret_visible: bool,
     next_caret_toggle: Instant,
     rename_edit: Option<RenameEdit>,
@@ -2529,6 +2555,16 @@ mod spelling;
 
 mod find;
 
+// The InkVault trash panel (iteration 82, item 81.12). Inherent methods resolve by type, so nothing
+// needs importing; the row formatting helpers stay private to it.
+mod trash_panel;
+
+// Network images (iteration 82, item H): the per-note prompt, the three answers, and the rewrite
+// that lands when the reader asks for local copies. Inherent methods resolve by type, so nothing
+// needs importing; the pending-job record is named here because the field holds it.
+mod image_prompt;
+use image_prompt::ImageLocalisePending;
+
 // The shell-profile policy adapter. Its inherent methods resolve by type, so nothing needs to be
 // imported; only the notice types are named outside it.
 mod shell_policy;
@@ -2648,6 +2684,7 @@ impl WorkspaceWindow {
         let (media_session, media_session_events) = MediaSession::new();
         let minimap_worker = MinimapWorker::spawn(4);
         let inline_image_worker = InlineImageWorker::spawn(8);
+        let image_localise_worker = LocaliseWorker::spawn();
         let plugin_store = PluginStore::system();
         let plugin_catalog = plugin_store.discover();
         let plugin_worker = PluginWorker::spawn(64);
@@ -2736,6 +2773,9 @@ impl WorkspaceWindow {
             minimap_worker,
             inline_image_worker,
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
+            image_localise_worker,
+            image_network_policy: RefCell::new(HashMap::new()),
+            image_localise_pending: None,
             plugin_catalog,
             plugin_worker,
             read_aloud: ReadAloudState::with_follow(read_aloud_follow),
@@ -2863,6 +2903,7 @@ impl WorkspaceWindow {
             find_mouse_selection_anchor: None,
             git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
             git_changes_list: ListState::new(0, ListAlignment::Top, px(160.0)),
+            git_trash_list: ListState::new(0, ListAlignment::Top, px(120.0)),
             caret_visible: true,
             next_caret_toggle: Instant::now() + CARET_BLINK,
             rename_edit: None,
@@ -3229,6 +3270,9 @@ impl WorkspaceWindow {
                 }
             }
             changed = true;
+        }
+        while let Ok(outcome) = self.image_localise_worker.results.try_recv() {
+            changed |= self.apply_image_localise_outcome(outcome);
         }
         if self.font_catalog_loading
             && let Ok(result) = self.font_catalog.results.try_recv()
@@ -4884,7 +4928,11 @@ impl WorkspaceWindow {
         let Some(node) = self.vault.tree.node(file_id) else {
             return;
         };
-        if !matches!(&node.kind, VaultNodeKind::Markdown) {
+        // A note navigates to its editor; an image navigates to the primitive preview tab whose
+        // document is absent by design (iteration 82, correction §11). Anything else the scan may
+        // one day name has no surface yet and is refused here, as before.
+        let is_image = matches!(&node.kind, VaultNodeKind::Image(_));
+        if !is_image && !matches!(&node.kind, VaultNodeKind::Markdown) {
             return;
         }
         // A locked tab is pinned to the file it shows. Refusing here rather than only inside the
@@ -4902,10 +4950,11 @@ impl WorkspaceWindow {
         // follow-up). It used to run the whole capture → re-create → restore cycle and land the note
         // back at the top, which is the one thing the reader did not ask for: clicking the row you
         // are already reading must leave the note exactly where it is. Nothing below would change
-        // any state, so the honest answer is to do nothing but keep the row selected.
+        // any state, so the honest answer is to do nothing but keep the row selected. An image tab
+        // has no document by design, so "the tab already shows it" is decided by the tab itself.
         if matches!(disposition, NavigationDisposition::CurrentTab)
             && self.vault.active_file() == Some(file_id)
-            && self.vault.active_document.is_some()
+            && (self.vault.active_document.is_some() || is_image)
         {
             self.vault.selected_node = Some(file_id);
             self.request_sidebar_reveal_for_active_file();
@@ -4936,10 +4985,14 @@ impl WorkspaceWindow {
         }
         self.reset_caret_blink();
         self.prune_unreferenced_clean_documents();
-        let _ = self
-            .vault
-            .session
-            .touch_spotlight_file(&relative_path, unix_now_ms());
+        // Spotlight recency ranks *notes* for quick open; an image has no quick-open entry, so a
+        // previewed picture must not write an entry nothing will ever read back.
+        if !is_image {
+            let _ = self
+                .vault
+                .session
+                .touch_spotlight_file(&relative_path, unix_now_ms());
+        }
         self.mark_session_dirty();
         if self.editor_focus_mode_active() {
             self.persist_vault_presentation();
@@ -5199,7 +5252,13 @@ impl WorkspaceWindow {
             VaultNodeKind::Folder => {
                 self.toggle_tree_folder(file_id);
             }
-            VaultNodeKind::Image(_) => {}
+            // An image opens like a note: a tab whose content is the primitive preview, not an
+            // editor (iteration 82, correction §11). Double-click still hands the file to the
+            // system viewer below, which is the "edit it elsewhere" gesture.
+            VaultNodeKind::Image(_) => {
+                self.spawn_open_note(file_id);
+                window.focus(&self.focus_handle);
+            }
             VaultNodeKind::Markdown => {
                 self.spawn_open_note(file_id);
                 window.focus(&self.focus_handle);
@@ -6375,7 +6434,9 @@ impl WorkspaceWindow {
         };
         let surface = match self.sidebar_panel_mode {
             SidebarPanelMode::FlatFiles => RenameSurface::Flat,
-            SidebarPanelMode::Tree | SidebarPanelMode::GitChanges => RenameSurface::Tree,
+            SidebarPanelMode::Tree | SidebarPanelMode::GitChanges | SidebarPanelMode::Trash => {
+                RenameSurface::Tree
+            }
         };
         self.begin_rename_on(file_id, surface);
     }
@@ -7003,32 +7064,59 @@ impl WorkspaceWindow {
             FileOperationKind::Trash {
                 from,
                 affected_files,
-            } => match move_to_trash(&root, &from) {
-                Ok(()) => {
-                    let message = format!("Moved {} to Trash", from.file_name());
-                    let _ = tx.send_blocking(AppEvent::ItemsTrashed {
-                        file_ids: affected_files,
-                        message,
-                    });
-                    match full_reconcile(&root, &baseline) {
-                        Ok((tree, deltas)) => {
-                            let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                history,
+            } => {
+                // A vault with a repository deletes into its own trash (iteration 82, item 81.12):
+                // one commit for the gesture, and the file is still there to be restored. Without a
+                // repository the operating system's Trash is the only recoverable place, and
+                // inventing a hidden folder in a plain directory of Markdown would be a delete the
+                // reader cannot find.
+                let outcome = if history {
+                    let originals = trash_members(&root.native, from.0.as_str());
+                    trash_paths_with_commit(&root.native, &originals, now_unix_ms()).map(|_| ())
+                } else {
+                    move_to_trash(&root, &from).map_err(|error| error.to_string())
+                };
+                match outcome {
+                    Ok(()) => {
+                        let message = if history {
+                            format!("Moved {} to the InkVault trash", from.file_name())
+                        } else {
+                            format!("Moved {} to Trash", from.file_name())
+                        };
+                        let _ = tx.send_blocking(AppEvent::ItemsTrashed {
+                            file_ids: affected_files,
+                            message,
+                        });
+                        if history {
+                            // A folder's files are gone from disk one by one; the directory itself
+                            // is only emptied, so it is removed here rather than by `git mv`.
+                            remove_empty_directories(
+                                &root.native,
+                                &root.native.join(from.0.as_str()),
+                            );
                         }
-                        Err(error) => {
-                            let _ = tx.send_blocking(AppEvent::OperationFailed {
-                                message: format!(
-                                    "Item was moved to Trash, but vault refresh failed: {error}"
-                                ),
-                            });
+                        match full_reconcile(&root, &baseline) {
+                            Ok((tree, deltas)) => {
+                                let _ =
+                                    tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                            }
+                            Err(error) => {
+                                let _ = tx.send_blocking(AppEvent::OperationFailed {
+                                    message: format!(
+                                        "Item was moved to Trash, but vault refresh failed: {error}"
+                                    ),
+                                });
+                            }
                         }
                     }
+                    Err(error) => {
+                        let _ = tx.send_blocking(AppEvent::OperationFailed {
+                            message: format!("Trash failed: {error}"),
+                        });
+                    }
                 }
-                Err(error) => {
-                    let _ = tx.send_blocking(AppEvent::OperationFailed {
-                        message: format!("Trash failed: {error}"),
-                    });
-                }
-            },
+            }
         });
     }
 
@@ -7107,6 +7195,7 @@ impl WorkspaceWindow {
         self.begin_file_operation(FileOperationKind::Trash {
             from: source,
             affected_files,
+            history: matches!(self.git.repo_state, GitRepoState::Ready),
         });
     }
 
@@ -12086,7 +12175,18 @@ impl WorkspaceWindow {
         self.app.sidebar_visible = visible;
         self.app.settings.sidebar_visible = visible;
         if !visible {
+            // The grab band is a child of the panel, so hiding the panel stops painting it — and a
+            // hover-out is never delivered for an element that disappears. Both flags go, or the
+            // window-level resize cursor outlives the affordance (iteration 82, item I). The
+            // render-time guard in `render` is the second line of defence; this is the one that
+            // makes the very frame of the toggle correct.
             self.sidebar_resize_active = false;
+            self.sidebar_resize_hovered = false;
+        } else if self.floating_panel == Some(FloatingSide::Left) {
+            // Showing the panel docks it, so the reveal overlay it was showing has nothing left to
+            // reveal. Clearing the state here rather than in the renderer means the frame that shows
+            // the docked panel cannot also paint the overlay.
+            self.floating_panel = None;
         }
         self.persist_app_settings();
         cx.notify();
@@ -12347,6 +12447,10 @@ impl WorkspaceWindow {
             // Showing the pane is a request to *use* the outline, so it opens on the heading the
             // caret is in rather than at the top of the note.
             self.request_outline_center();
+            // Same rule as the sidebar's: a docked pane cannot also be a reveal overlay.
+            if self.floating_panel == Some(FloatingSide::Right) {
+                self.floating_panel = None;
+            }
         } else {
             // A hidden pane cannot be dragged, and a stale grab hover would keep promoting the
             // resize cursor over the editor.
@@ -17057,11 +17161,11 @@ impl WorkspaceWindow {
         let (width, content) = match side {
             FloatingSide::Left => (
                 self.app.settings.sidebar_width,
-                self.render_sidebar(cx).into_any_element(),
+                self.render_sidebar_panel(cx, true).into_any_element(),
             ),
             FloatingSide::Right => (
                 self.app.settings.right_pane_width,
-                self.render_right_pane(cx).into_any_element(),
+                self.render_right_pane_panel(cx, true).into_any_element(),
             ),
         };
         let inset = px(FLOATING_PANEL_INSET);
@@ -17069,8 +17173,32 @@ impl WorkspaceWindow {
             FloatingSide::Left => "floating-panel-left",
             FloatingSide::Right => "floating-panel-right",
         };
+        // The reveal is a tween on the panel's offset and opacity (iteration 82, item B). `GPUI`'s
+        // animation element owns the clock and asks for the next frame itself, so the panel slides in
+        // from its window edge without a timer of ours and without touching the editor's layout: the
+        // panel is an absolute child of the body row, so its offset is not in any other element's
+        // size. The element mounts when the pointer reveals the side, which is exactly when the
+        // animation should start; it is unmounted on hover-out, so there is no out-transition to
+        // drive — the panel is gone, and a hidden panel that kept a tween alive would be a second
+        // state machine for the same fact.
+        let slide_inset = f32::from(inset);
+        let slide = move |panel: gpui::Div, delta: f32| {
+            let travelled = (1.0 - delta) * (width * FLOATING_PANEL_SLIDE_FRACTION);
+            panel
+                .when(side == FloatingSide::Left, |panel| {
+                    panel.left(px(slide_inset - travelled))
+                })
+                .when(side == FloatingSide::Right, |panel| {
+                    panel.right(px(slide_inset - travelled))
+                })
+                .opacity(delta.clamp(0.0, 1.0))
+        };
         let panel = div()
-            .id(panel_id)
+            // The `top`/`bottom` insets only stretch an element that is *positioned*: taffy
+            // ignores them on a static child, and a static panel collapsed to its content
+            // height — the reader saw the search field and the action row but no list, because
+            // the tree is the `flex_1` child of a panel with no height to flex into. Every
+            // other overlay in this codebase says `.absolute()` explicitly; this one lost it.
             .absolute()
             .top(inset)
             .bottom(inset)
@@ -17082,21 +17210,59 @@ impl WorkspaceWindow {
             .border_1()
             .border_color(BORDER)
             .shadow_lg()
+            .child(content)
+            .with_animation(
+                SharedString::from(format!("floating-panel-reveal-{panel_id}")),
+                Animation::new(Duration::from_millis(FLOATING_PANEL_REVEAL_MS))
+                    .with_easing(gpui::ease_out_quint()),
+                slide,
+            );
+        // The hover owner is a *container*, not the panel: it spans the panel plus the inset on every
+        // side, so the 8 px gap between the edge sensor and the panel's own edge cannot deliver a
+        // hover-out while the pointer is still travelling in. Without this the panel shut itself in
+        // the frame the pointer crossed the inset, and re-opening it needed a fresh edge hover.
+        //
+        // The container is also the scroll boundary (item C): a wheel inside the overlay scrolls the
+        // overlay's own list — which handles the event first, being deeper — and is then stopped here
+        // instead of reaching the editor behind the overlay. `occlude` is the other half of the same
+        // statement: nothing behind the overlay is hit-tested while it is up, so a click or a wheel
+        // over the panel cannot be delivered to the note it covers.
+        let container = div()
+            .id(panel_id)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(px(width + FLOATING_PANEL_INSET * 2.0))
+            .when(side == FloatingSide::Left, |container| container.left_0())
+            .when(side == FloatingSide::Right, |container| container.right_0())
+            .occlude()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if !*hovered && this.floating_panel == Some(side) {
                     this.floating_panel = None;
                     cx.notify();
                 }
             }))
-            .child(content);
-        Some(panel.into_any_element())
+            .on_scroll_wheel(|_: &ScrollWheelEvent, _, cx| cx.stop_propagation())
+            .child(panel);
+        Some(container.into_any_element())
     }
 
     fn render_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        self.render_sidebar_panel(cx, false)
+    }
+
+    /// The sidebar surface, with the visibility gate made a parameter.
+    ///
+    /// `floating` is the edge-reveal overlay (iteration 82, item A). Two differences, both of them
+    /// consequences of *what the overlay is*: the zero-width answer for a hidden panel is skipped,
+    /// because a hidden panel is exactly what the overlay exists to show; and the resize band is
+    /// omitted, because resizing belongs to the docked panel — the band's cursor is owned by the
+    /// band that is in the layout, and a second band inside an overlay would have to lie about it.
+    fn render_sidebar_panel(&mut self, cx: &mut Context<Self>, floating: bool) -> gpui::Div {
         // The composition, not the raw preference: a profile may force the sidebar on, and the
         // `reveal_panel` choke point is what a profile-blocked request goes through.
         let shell = self.shell();
-        let content = if !shell.sidebar_visible {
+        let content = if !shell.sidebar_visible && !floating {
             div().w(rems(0.0 / 16.0)).h_full()
         } else {
             let width = self.app.settings.sidebar_width;
@@ -17107,6 +17273,8 @@ impl WorkspaceWindow {
                 self.render_global_search(cx)
             } else if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
                 self.render_git_changes_sidebar(cx)
+            } else if self.sidebar_panel_mode == SidebarPanelMode::Trash {
+                self.render_trash_sidebar(cx)
             } else {
                 // The panel's action strip. The settings gear sits here rather than in a footer of
                 // its own: the footer existed to hold the vault selector, and the selector has moved
@@ -17180,13 +17348,14 @@ impl WorkspaceWindow {
                     })
             };
 
-            div()
+            let mut panel = div()
                 .relative()
                 .w(rems(width / 16.0))
                 .h_full()
                 .flex_none()
-                .child(body)
-                .child(
+                .child(body);
+            if !floating {
+                panel = panel.child(
                     div()
                         .id("sidebar-resize-handle")
                         .group(SIDEBAR_RESIZE_GRAB_GROUP)
@@ -17272,7 +17441,9 @@ impl WorkspaceWindow {
                                 .when(self.sidebar_resize_active, |line| line.visible())
                                 .bg(SCROLLBAR_THUMB),
                         ),
-                )
+                );
+            }
+            panel
         };
         div().h_full().flex().child(content)
     }
@@ -17283,6 +17454,13 @@ impl WorkspaceWindow {
     /// dragged, and which mode is selected; it does not know what any mode shows. See
     /// `ui::right_pane` for why that split exists.
     fn render_right_pane(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        self.render_right_pane_panel(cx, false)
+    }
+
+    /// The pane's surface, with the resize band made optional for the same reason the sidebar's is
+    /// (iteration 82, item A): the edge-reveal overlay is not a docked panel, so it paints the pane
+    /// without the seam it would be dragged by.
+    fn render_right_pane_panel(&mut self, cx: &mut Context<Self>, floating: bool) -> gpui::Div {
         let _telemetry_scope = render_telemetry::scope(Stage::RightPaneBuild);
         let mode = self.app.settings.right_pane_mode;
         let width = self.app.settings.right_pane_width;
@@ -17294,7 +17472,7 @@ impl WorkspaceWindow {
         // item 4): the sidebar's create/sort toolbar is the other half, and the two come and go
         // together. The mode itself is still reachable — Settings names it — so hiding the strip
         // removes chrome, not function.
-        div()
+        let mut pane = div()
             .relative()
             .w(rems(width / 16.0))
             .h_full()
@@ -17308,8 +17486,9 @@ impl WorkspaceWindow {
             .child(body)
             .when(self.shell().sidebar_actions_visible, |pane| {
                 pane.child(switcher)
-            })
-            .child(
+            });
+        if !floating {
+            pane = pane.child(
                 div()
                     .id("right-pane-resize-handle")
                     .group(right_pane::RIGHT_PANE_RESIZE_GRAB_GROUP)
@@ -17374,7 +17553,9 @@ impl WorkspaceWindow {
                             .when(self.right_pane_resize_active, |line| line.visible())
                             .bg(SCROLLBAR_THUMB),
                     ),
-            )
+            );
+        }
+        pane
     }
 
     /// The strip at the top of the pane.
@@ -17963,7 +18144,7 @@ impl WorkspaceWindow {
             item,
             cx,
             |color| icons::icon(icons::SEARCH, RAIL_ICON_SIZE, color),
-            |this, window, cx| this.on_quick_open(&QuickOpen, window, cx),
+            |this, _, window, cx| this.on_quick_open(&QuickOpen, window, cx),
         )
     }
 
@@ -17986,7 +18167,13 @@ impl WorkspaceWindow {
             item,
             cx,
             |color| icons::icon(icons::FOLDER, RAIL_ICON_SIZE, color),
-            |this, _, cx| this.show_file_tree(cx),
+            |this, event, _, cx| {
+                if event.modifiers.alt {
+                    this.toggle_trash_mode(cx);
+                } else {
+                    this.show_file_tree(cx);
+                }
+            },
         )
     }
 
@@ -18003,7 +18190,13 @@ impl WorkspaceWindow {
             item,
             cx,
             |color| icons::icon(icons::FILES_FLAT, RAIL_ICON_SIZE, color),
-            |this, _, cx| this.show_flat_files(cx),
+            |this, event, _, cx| {
+                if event.modifiers.alt {
+                    this.toggle_trash_mode(cx);
+                } else {
+                    this.show_flat_files(cx);
+                }
+            },
         )
     }
 
@@ -18046,7 +18239,7 @@ impl WorkspaceWindow {
                     icons::icon(icons::PLAY, RAIL_ICON_SIZE, visual_color)
                 }
             },
-            move |this, _, cx| {
+            move |this, _, _, cx| {
                 // Any plugin mode entry closes the overflow, including the inline ones — where the
                 // popup is already shut and this writes a `false` over a `false`. One assignment
                 // instead of two call sites, and the popup can never outlive the click that used it.
@@ -19403,11 +19596,17 @@ impl WorkspaceWindow {
                             })
                             .or_else(|| {
                                 self.vault.tree.node(file_id).map(|node| {
-                                    let fallback = node
-                                        .relative_path
-                                        .0
-                                        .file_stem()
-                                        .unwrap_or(node.name.as_str());
+                                    // A note's tab shows the stem, the way Obsidian's chrome does;
+                                    // an image's extension *is* part of what the tab says, because
+                                    // it is the one clue to what the preview will paint.
+                                    let fallback = if matches!(node.kind, VaultNodeKind::Image(_)) {
+                                        node.name.as_str()
+                                    } else {
+                                        node.relative_path
+                                            .0
+                                            .file_stem()
+                                            .unwrap_or(node.name.as_str())
+                                    };
                                     self.display_name_for_path(&node.relative_path, fallback)
                                 })
                             })
@@ -20286,6 +20485,12 @@ impl WorkspaceWindow {
     fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let _telemetry_scope = render_telemetry::scope(Stage::EditorHostBuild);
         let Some(document_id) = self.vault.active_document else {
+            // A tab whose file is an image has no document by design: its content is the
+            // primitive preview, not an editor (iteration 82, correction §11). The placeholder
+            // below stays the answer for a tab with no file at all.
+            if let Some(preview) = self.render_image_preview() {
+                return preview;
+            }
             return div()
                 .flex_1()
                 .h_full()
@@ -20364,6 +20569,119 @@ impl WorkspaceWindow {
             root = root.child(self.render_conflict_banner(cx));
         }
         root.child(body)
+    }
+
+    /// The image tab's surface: the file's picture, centred, never larger than the area the
+    /// editor would have had (iteration 82, correction §11).
+    ///
+    /// The decode rides the *same* worker and cache the editor's embedded images use — one HTTP
+    /// path, one decoder, one eviction policy — under the synthetic [`image_preview_owner`], so
+    /// a finished preview can never splice an editor row. The fit is computed at *paint* time
+    /// inside the canvas closure, from the bounds the frame actually gives this surface: any
+    /// render-time estimate of the pane's size would be one turn stale, which is exactly the
+    /// drift the project's own rules warn about.
+    ///
+    /// Returns `None` when the active tab does not show an image, which hands the frame back to
+    /// the empty-tab placeholder. The cache keeps its answer between frames and tabs, so leaving
+    /// and returning to a previewed image does not re-read the file.
+    fn render_image_preview(&mut self) -> Option<gpui::Div> {
+        let file_id = self.vault.active_file()?;
+        let node = self.vault.tree.node(file_id)?;
+        if !matches!(&node.kind, VaultNodeKind::Image(_)) {
+            return None;
+        }
+        let path = self.vault.root.resolve(&node.relative_path);
+        let source = InlineImageSource::File(path);
+        let key = source.cache_key(None);
+        // One tested borrow guard for the whole cache decision; the inline spelling this
+        // replaced re-borrowed the cell it still held and aborted the app (§11 correction).
+        let state = preview_image_state(
+            &self.inline_image_cache,
+            &self.inline_image_worker.requests,
+            key,
+            source,
+        );
+        Some(match state {
+            InlineImageState::Ready {
+                image,
+                width,
+                height,
+            } => {
+                let painted = image.clone();
+                div()
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .min_w(rems(0.0 / 16.0))
+                    .bg(BG_EDITOR)
+                    .track_focus(&self.focus_handle)
+                    .child(
+                        canvas(
+                            move |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                // The inset is breathing room, not a layout constant a second
+                                // surface reads: the picture may take everything else. The math
+                                // runs in plain floats (Pixels is a newtype over f32) so the fit
+                                // cannot trip over gpui's typed arithmetic.
+                                let margin = 32.0_f32;
+                                let available_w =
+                                    (f32::from(bounds.size.width) - margin * 2.0).max(1.0);
+                                let available_h =
+                                    (f32::from(bounds.size.height) - margin * 2.0).max(1.0);
+                                let natural_w = width.max(1) as f32;
+                                let natural_h = height.max(1) as f32;
+                                // Downscale to fit, never upscale: a small icon shows at its own
+                                // size, the same rule the editor's embedded images follow.
+                                let scale = (available_w / natural_w)
+                                    .min(available_h / natural_h)
+                                    .clamp(0.01, 1.0);
+                                let displayed_w = natural_w * scale;
+                                let displayed_h = natural_h * scale;
+                                let fitted = Bounds {
+                                    origin: Point {
+                                        x: px(f32::from(bounds.origin.x)
+                                            + (f32::from(bounds.size.width) - displayed_w) / 2.0),
+                                        y: px(f32::from(bounds.origin.y)
+                                            + (f32::from(bounds.size.height) - displayed_h) / 2.0),
+                                    },
+                                    size: size(px(displayed_w), px(displayed_h)),
+                                };
+                                let _ = window.paint_image(
+                                    fitted,
+                                    Default::default(),
+                                    painted.clone(),
+                                    0,
+                                    false,
+                                );
+                            },
+                        )
+                        // A `canvas` has no intrinsic size: unstyled, taffy laid it out at 0×0 and
+                        // the picture painted into those bounds collapsed onto the 0.01 scale floor
+                        // — six pixels sitting on the editor area's top edge, under the tab strip.
+                        // Absolutely filling the wrapper is the one placement that cannot disagree
+                        // with the wrapper's own layout.
+                        .absolute()
+                        .inset_0(),
+                    )
+            }
+            // A failed decode stays failed in the cache, exactly as an editor row's does; the
+            // message is the same one the embedded row paints.
+            InlineImageState::Pending | InlineImageState::Failed => div()
+                .flex_1()
+                .h_full()
+                .bg(BG_EDITOR)
+                .flex()
+                .items_center()
+                .justify_center()
+                .track_focus(&self.focus_handle)
+                .text_size(ui_text_px(&self.app.settings, 14.0))
+                .text_color(TEXT_MUTED)
+                .child(if matches!(state, InlineImageState::Pending) {
+                    "Loading preview…"
+                } else {
+                    "Preview unavailable"
+                }),
+        })
     }
 
     fn render_conflict_banner(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -20635,7 +20953,7 @@ impl WorkspaceWindow {
         item: ActivityRailItem,
         cx: &mut Context<Self>,
         glyph: impl FnOnce(Hsla) -> gpui::Svg,
-        activate: impl Fn(&mut Self, &mut gpui::Window, &mut Context<Self>) + 'static,
+        activate: impl Fn(&mut Self, &MouseUpEvent, &mut gpui::Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
         let insertion_line = self.activity_rail_insertion_line_for(&item);
         let down_item = item.clone();
@@ -20667,9 +20985,9 @@ impl WorkspaceWindow {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
                     if this.finish_activity_rail_gesture(&up_item, cx) {
-                        activate(this, window, cx);
+                        activate(this, event, window, cx);
                     }
                 }),
             )
@@ -23559,6 +23877,16 @@ impl Render for EditorSurface {
         let minimap_texture_cache = workspace.minimap_texture_cache.clone();
         let inline_image_requests = workspace.inline_image_worker.requests.clone();
         let inline_image_cache = workspace.inline_image_cache.clone();
+        // Resolved once for the whole frame: every row of this note resolves its targets against the
+        // same directory and the same answer, so asking per row would be the same two answers many
+        // times over.
+        let inline_image_context = InlineImageContext {
+            note_dir: document
+                .native_path
+                .parent()
+                .map(std::path::Path::to_path_buf),
+            network_images: workspace.image_network_policy(document_id),
+        };
         let (minimap_viewport_start, minimap_viewport_rows) = if minimap_visible {
             workspace.minimap_viewport_rows(&map)
         } else {
@@ -23937,6 +24265,7 @@ impl Render for EditorSurface {
                 revision,
                 &inline_image_requests,
                 &inline_image_cache,
+                &inline_image_context,
                 &row_viewport_scene,
                 &row_workspace_weak,
                 window,
@@ -24316,37 +24645,74 @@ impl Render for WorkspaceWindow {
         // stays built behind it. Folding the chooser into this skip is what left a two-card dialog
         // standing on a grey rectangle where the editor should have been.
         let transform_preview_open = self.pending_transform_preview.is_some();
+        let editor_focus_active = self.editor_focus_mode_active();
+        // The composition is read once for the whole assembly rather than re-asked per surface, so
+        // the topbar, the tab strip, the two side surfaces and the bar cannot disagree about which
+        // profile is in force this frame.
+        let shell_now = self.shell();
+        // A resize band owns the window-level resize cursor only while the band is **painted**.
+        // The flags behind `sidebar_resize_owns_cursor` are written by the band's own hover handler,
+        // and GPUI does not deliver a hover-out for an element that stopped being painted: toggling
+        // the panel away (or into a floating overlay, or into focus mode, or behind a transform
+        // preview) while the pointer sat on the seam left the flag true and the root kept requesting
+        // `ResizeLeftRight` for the rest of the session. This is the same rule the rest of the shell
+        // follows — the painted surface is the resolved surface — asked once, before the tree is
+        // built, so the answer the root uses and the answer the body row paints cannot disagree.
+        let sidebar_band_live = !transform_preview_open
+            && !editor_focus_active
+            && shell_now.sidebar_visible
+            && !(self.app.settings.floating_sidebars && !editor_focus_active);
+        let right_band_live = !transform_preview_open
+            && !editor_focus_active
+            && shell_now.right_pane_visible
+            && !(self.app.settings.floating_sidebars && !editor_focus_active);
+        if !sidebar_band_live {
+            self.sidebar_resize_active = false;
+            self.sidebar_resize_hovered = false;
+        }
+        if !right_band_live {
+            self.right_pane_resize_active = false;
+            self.right_pane_resize_hovered = false;
+        }
+        let resize_cursor_owned = (sidebar_band_live && self.sidebar_resize_owns_cursor())
+            || (right_band_live && self.right_pane_resize_owns_cursor());
         let shell = if transform_preview_open {
             None
         } else {
-            let editor_focus_active = self.editor_focus_mode_active();
-            // The composition is read once for the whole assembly rather than re-asked per surface,
-            // so the topbar, the tab strip, the two side surfaces and the bar cannot disagree about
-            // which profile is in force this frame.
-            let shell = self.shell();
-            // Floating sidebars (iteration 81, item 2): the panels are still *enabled* — that is what
-            // `sidebar_visible` / `right_pane_visible` mean — but they are not children of the body
-            // row, so the editor gets the whole width and each panel appears as an overlay when the
-            // pointer reaches its edge. The two preferences keep their meaning, and the mode each
-            // panel shows is the mode it already remembers.
+            let shell = shell_now;
+            // Floating sidebars (iteration 82, item A — correcting iteration 81's reading of item 2).
+            //
+            // The preference is about a panel that is **hidden**, not about a panel that is shown:
+            // with it on, a panel that is enabled stays an ordinary child of the body row and the
+            // editor shares the width with it, exactly as it does with the preference off; a panel
+            // the reader has hidden gets an edge sensor and slides back in as an inset overlay. The
+            // 81 implementation had this inverted — it removed the *enabled* panels from the layout
+            // and gave the sensors to them — which is the reported "they slide out while they are
+            // on, and nothing happens when they are off".
+            //
+            // A panel the *composition* hides (a profile forcing it off) is not revealable even when
+            // the preference says off: the profile owns the composition, and a sensor that overrode
+            // it would be a second authority for the same question.
             let floating_sidebars = self.app.settings.floating_sidebars && !editor_focus_active;
             let topbar = self.render_topbar(window, cx);
             let tabbar =
                 (!editor_focus_active && shell.tabs_visible).then(|| self.render_tabbar(cx));
-            let sidebar = (!editor_focus_active && shell.sidebar_visible && !floating_sidebars)
-                .then(|| self.render_sidebar(cx));
+            let sidebar =
+                (!editor_focus_active && shell.sidebar_visible).then(|| self.render_sidebar(cx));
             let editor = self.render_editor(cx);
             // Focus mode owns the whole width, the same way it hides the sidebar and the status bar.
             // The topbar toggle stays visible in focus mode (like the focus control itself, which has
             // to stay reachable to leave the mode); it flips the setting, and the pane appears when
             // focus exits.
-            let right_pane =
-                (!editor_focus_active && shell.right_pane_visible && !floating_sidebars)
-                    .then(|| self.render_right_pane(cx));
-            // A floating panel only exists for a side that is enabled at all. `None` on a side whose
-            // preference is off is what keeps the sensor from revealing an empty strip.
-            let floating_left = floating_sidebars && shell.sidebar_visible;
-            let floating_right = floating_sidebars && shell.right_pane_visible;
+            let right_pane = (!editor_focus_active && shell.right_pane_visible)
+                .then(|| self.render_right_pane(cx));
+            // A floating panel exists only for a side that is hidden *by preference*: a hidden panel
+            // is what the reveal brings back, and a panel the profile hides must not come back.
+            let floating_left =
+                floating_sidebars && !shell.sidebar_visible && !self.app.sidebar_visible;
+            let floating_right = floating_sidebars
+                && !shell.right_pane_visible
+                && !self.app.settings.right_pane_visible;
             let floating_overlay = self.render_floating_panel(floating_left, floating_right, cx);
             let floating_sensors =
                 self.render_floating_edge_sensors(floating_left, floating_right, cx);
@@ -24360,7 +24726,15 @@ impl Render for WorkspaceWindow {
             let find_panel = self.find.open.then(|| self.render_find_panel(cx));
             let quick_open = self.render_spotlight(window, cx);
             let notice = self.render_notice();
-            let read_aloud_launch_panel = self.render_read_aloud_launch_panel(window, cx);
+            // The Read Aloud player is a composition row of the *editor column* (iteration 82,
+            // item J): it is built here, next to the other rows, and inserted below the note inside
+            // the column, which is what makes it the note's width and what keeps it from lifting the
+            // sidebars.
+            let read_aloud_player = self.render_read_aloud_player(window, cx);
+            // The network-image question (iteration 82, item H) is a row of the editor column too,
+            // but *above* the note: it is asking about what the note is about to load, so it has to
+            // be read before the note is.
+            let image_prompt = self.render_network_image_prompt(cx);
             let tts_consent_overlay = self.render_tts_consent_overlay(cx);
             let read_aloud_document_change_prompt =
                 self.render_read_aloud_document_change_prompt(cx);
@@ -24403,6 +24777,7 @@ impl Render for WorkspaceWindow {
                                     // strip's bottom, leaving a band of nothing between the top command
                                     // bar and the tree.
                                     .when_some(tabbar, |column, tabbar| column.child(tabbar))
+                                    .when_some(image_prompt, |column, prompt| column.child(prompt))
                                     // Give the editor an explicit flex remainder instead of a
                                     // 100%-height sibling next to the tab strip. This makes the
                                     // ListState viewport stop above the status bar, so bottom-line
@@ -24414,7 +24789,11 @@ impl Render for WorkspaceWindow {
                                             .min_w(rems(0.0 / 16.0))
                                             .w_full()
                                             .child(editor),
-                                    ),
+                                    )
+                                    // The player sits *below* the note and above the body row's
+                                    // bottom edge, so it is the editor's width by construction and
+                                    // the find panel (a row of the window's column) stacks under it.
+                                    .child(read_aloud_player),
                             )
                             .when_some(right_pane, |body, pane| body.child(pane))
                             // The floating panel and its edge sensors are children of the *body*
@@ -24428,7 +24807,6 @@ impl Render for WorkspaceWindow {
                     .when_some(status, |root, status| root.child(status))
                     .child(quick_open)
                     .child(notice)
-                    .child(read_aloud_launch_panel)
                     .child(tts_consent_overlay)
                     .child(read_aloud_document_change_prompt)
                     .child(vault_switcher)
@@ -24461,10 +24839,12 @@ impl Render for WorkspaceWindow {
             // (gpui cannot move a window from the app side -- `start_window_move` is a no-op outside
             // X11). Click-to-type still works, because the editor is where the handle now is.
             .key_context("Workspace")
-            .when(
-                self.sidebar_resize_owns_cursor() || self.right_pane_resize_owns_cursor(),
-                |root| root.cursor(CursorStyle::ResizeLeftRight),
-            )
+            // `resize_cursor_owned` is resolved once, above the tree, from the band's *paintedness*
+            // as well as its hover/drag state: a band that stopped being painted cannot keep the
+            // cursor (see the comment at its definition).
+            .when(resize_cursor_owned, |root| {
+                root.cursor(CursorStyle::ResizeLeftRight)
+            })
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.update_scrollbar_drag(event, cx);
                 this.update_sidebar_resize(event, cx);
@@ -24610,12 +24990,28 @@ const FLOATING_REVEAL_EDGE: f32 = 6.0;
 /// panel read as floating rather than as a panel that grew out of the window.
 const FLOATING_PANEL_INSET: f32 = 8.0;
 
+/// How long the edge-reveal tween runs, in milliseconds (iteration 82, item B).
+///
+/// Short enough to feel like the panel was already there and long enough to read as motion rather
+/// than as a pop. Zen's own reveal is in this range; the exact number is a taste, the *existence* of
+/// a tween is the report.
+const FLOATING_PANEL_REVEAL_MS: u64 = 180;
+
+/// The fraction of the panel's width the reveal travels, as a slide distance.
+///
+/// Not the whole width: a panel that starts a full width away reads as a drawer, and at this
+/// fraction the movement is legible while the panel never appears to come from outside the window.
+const FLOATING_PANEL_SLIDE_FRACTION: f32 = 0.18;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenameWordClass {
     Word,
     Space,
     Punctuation,
 }
+
+#[cfg(test)]
+pub(crate) use spellcheck::rebase_ranges_by_text as rebase_ranges_for_tests;
 
 mod editor_scroll;
 use editor_scroll::*;

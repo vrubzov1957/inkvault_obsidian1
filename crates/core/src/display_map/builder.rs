@@ -1,7 +1,7 @@
 use super::{
     CodeBlockPart, DisplayMap, EmbeddedImageContentKey, MarkdownTableAlignment, MarkdownTableCell,
     MarkdownTableColumn, MarkdownTableColumns, MarkdownTableRow, MarkdownTableRowKind, TextStyleId,
-    VisualBlock, VisualRun, display_width_proxy, longest_unbreakable_token,
+    VisualBlock, VisualRun, display_width_proxy, image_content_key, longest_unbreakable_token,
 };
 use crate::{
     Revision, SourceOffset,
@@ -1424,25 +1424,12 @@ fn project_wikilink(
 
 fn embedded_image_content_key(target: &str) -> Option<EmbeddedImageContentKey> {
     if !target.starts_with("data:image/") {
+        // Only a data URI carries its content in the address. A file path or a URL is an address
+        // whose meaning depends on the note that contains it, so the app resolves it and hashes
+        // the resolved identity through `image_content_key` instead.
         return None;
     }
-
-    // Two independent deterministic streams are enough for an in-process derived-cache identity.
-    // The target is already being projected here; doing this once per projection prevents a
-    // multi-megabyte base64 payload from being hashed again on every paint frame.
-    let mut hash_a = 0xcbf2_9ce4_8422_2325_u64;
-    let mut hash_b = 0x9e37_79b9_7f4a_7c15_u64;
-    for byte in target.bytes() {
-        hash_a ^= u64::from(byte);
-        hash_a = hash_a.wrapping_mul(0x0000_0100_0000_01b3);
-        hash_b ^= u64::from(byte).wrapping_add(0x517c_c1b7_2722_0a95);
-        hash_b = hash_b.rotate_left(11).wrapping_mul(0x94d0_49bb_1331_11eb);
-    }
-    Some(EmbeddedImageContentKey {
-        hash_a,
-        hash_b,
-        len: target.len(),
-    })
+    Some(image_content_key(target))
 }
 
 fn project_markdown_link_or_image(

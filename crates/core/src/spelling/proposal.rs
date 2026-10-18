@@ -7,10 +7,11 @@
 use super::cache::{Candidate, EditKind, TokenCache};
 use super::case;
 use super::dictionaries::Dictionaries;
+use super::layout;
 use super::oov::is_token_shape_eligible;
 use super::policy::{
-    AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE, MAX_SUGGESTIONS,
-    SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE,
+    AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE, LAYOUT_SCORE_PERMILLE,
+    MAX_SUGGESTIONS, SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE,
 };
 use super::score::{Ambiguity, score_permille};
 use super::token::{extract_window, scan_tokens};
@@ -223,6 +224,21 @@ pub fn propose_with_threshold(
             continue;
         }
         if !facts.oov_by_dictionary {
+            continue;
+        }
+        // A word typed in the wrong keyboard layout (iteration 82, item 81.14). This runs before the
+        // vault-frequency gate on purpose: "the reader has typed this shape in two notes before" is
+        // evidence about a *spelling*, and a word that is not a word of its own script at all is
+        // stronger evidence about the *layout*. The dictionary already answered both halves — the
+        // word as typed is rejected, the remapped form is accepted — so nothing here is a guess.
+        if let Some(alternative) = layout::wrong_layout_word(text, dicts) {
+            changes.push(TokenChange {
+                range: SourceOffset(start)..SourceOffset(end),
+                from: text.to_owned(),
+                to: alternative,
+                score_permille: LAYOUT_SCORE_PERMILLE,
+                edit: EditKind::Other,
+            });
             continue;
         }
         // A word the reader uses in two or more notes is a word they mean (decision D14).

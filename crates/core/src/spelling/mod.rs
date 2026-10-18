@@ -30,13 +30,14 @@ pub use case::{case_correction, line_prefix_opens_block, starts_sentence};
 pub use dictionaries::{
     Dictionaries, DictionaryError, DictionaryStatus, dictionaries, fingerprint, status,
 };
-pub use layout::{QueryTokenClass, classify_token, keyboard_layout_token};
+pub use layout::{QueryTokenClass, classify_token, keyboard_layout_token, wrong_layout_word};
 pub use oov::is_oov;
 pub use policy::{
     AMBIGUITY_LIMIT, AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE,
-    EDIT_POINTS_OTHER, EDIT_POINTS_STRUCTURAL, MAX_SUGGESTIONS, SCAN_SUGGESTION_WORDS,
-    SOURCE_VAULT_DF_EXCLUDE, TOKEN_CACHE_ENTRIES, TOKEN_MAX_CHARS, TOKEN_MIN_CHARS, WEIGHT_EDIT,
-    WEIGHT_FREQUENCY, WEIGHT_UNIQUE, WINDOW_MAX_BYTES, WINDOW_MAX_TOKENS,
+    EDIT_POINTS_OTHER, EDIT_POINTS_STRUCTURAL, LAYOUT_SCORE_PERMILLE, MAX_SUGGESTIONS,
+    SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE, TOKEN_CACHE_ENTRIES, TOKEN_MAX_CHARS,
+    TOKEN_MIN_CHARS, WEIGHT_EDIT, WEIGHT_FREQUENCY, WEIGHT_UNIQUE, WINDOW_MAX_BYTES,
+    WINDOW_MAX_TOKENS,
 };
 pub use proposal::{
     NoVaultFrequency, ScanResult, SpellingInput, SpellingProposal, TableFrequency, TokenChange,

@@ -815,8 +815,18 @@ assert "icons::icon(icons::LOCK, 12.0, ICON_MUTED)" in trail, trail
 find_replace = body("apply_find_replacement")
 assert "self.editor_is_read_only()" in find_replace, find_replace
 assert "self.show_read_only_edit_notice();" in find_replace, find_replace
-spell = body("apply_spell_popup_result")
-assert "self.editor_is_read_only()" in spell, spell
+# Iteration 82 changed the shape of the spelling path: a correction is now a transaction that can be
+# *refused*, and the refusal is what carries the lock out to the reader. The old single pin lived in
+# `apply_spell_popup_result`, which no longer exists; the invariant is unchanged, so it is re-pinned
+# across the three places it now lives — the predicate, the transaction input, and the sentence.
+editable = body("spelling_editable")
+assert "if self.editor_is_read_only() {" in editable, editable
+assert "return false;" in editable, editable
+accept = body("accept_spelling_proposal")
+assert "let editable = self.spelling_editable();" in accept, accept
+assert ".accept(Some(document_id), editable, &mut document.editor)" in accept, accept
+spell = body("report_spelling_refusal")
+assert "if self.editor_is_read_only() {" in spell, spell
 assert "self.show_read_only_edit_notice();" in spell, spell
 PY57B'
 check "scroll-to-top SVG is embedded" bash -c 'test -f crates/app/assets/icons/arrow-up.svg && gq -q "arrow-up.svg" crates/app/src/assets.rs'
@@ -1386,7 +1396,7 @@ check "Iteration 14 report is bundled" test -f docs/iteration_reports/inkvault-i
 check "inline Live Preview reveal is scoped to exact source ranges" bash -c 'gq -q "build_display_map_with_cursor" crates/core/src/display_map/builder.rs && gq -q "inline_reveal_spans_at" crates/core/src/display_map/builder.rs && gq -q "cursor_reveals_only_the_inline_construct_it_is_inside" crates/core/tests/display_map_golden.rs && gq -q "cursor_reveal_cache_signature_changes_only_at_inline_boundaries" crates/core/tests/display_map_golden.rs'
 check "Markdown highlight survives collapsed delimiters as semantic boundaries" bash -c 'gq -q "HiddenHighlight" crates/core/src/display_map/model.rs && gq -q "project_highlight" crates/core/src/display_map/builder.rs && gq -q "MARKDOWN_HIGHLIGHT_BG" crates/app/src/ui/editor_block.rs && gq -q "highlight_delimiters_hide_without_destroying_nested_strong_projection" crates/core/tests/display_map_golden.rs'
 check "rich clipboard preserves Obsidian-style marks brackets and list continuation" bash -c 'gq -q "preserves_browser_citation_brackets_and_literal_stars" crates/app/src/rich_clipboard.rs && gq -q "generic_block_css_does_not_invent_semantic_bold_but_span_css_does" crates/app/src/rich_clipboard.rs && gq -q "list_line_breaks_keep_obsidian_style_continuation_indent" crates/app/src/rich_clipboard.rs && gq -q "block_content_inside_list_stays_under_the_list_item" crates/app/src/rich_clipboard.rs && gq -q "mark_tag_maps_to_obsidian_highlight_syntax" crates/app/src/rich_clipboard.rs'
-check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = image.content_key" crates/app/src/ui/window && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs'
+check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = source_of_bytes.cache_key(image.content_key)" crates/app/src/ui/window && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs && gq -q "Self::DataUri(_) => projected.unwrap_or_else(|| self.hash_identity())" crates/app/src/inline_image.rs'
 check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'gq -q "inkvault-inline-image" crates/app/src/inline_image.rs && gq -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && gq -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "last_access" crates/app/src/inline_image.rs && gq -q "evict_ready_to_fit" crates/app/src/inline_image.rs && gq -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && gq -q "https://example.com/image.png" crates/app/src/inline_image.rs && gq -q "window.drop_image" crates/app/src/ui/window'
 check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'gq -q "source_visual_starts" crates/app/src/minimap/model.rs && gq -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && gq -q "minimap_scroll_geometry" crates/app/src/ui/minimap.rs && gq -q "minimap_map_offset" crates/app/src/ui/minimap.rs && gq -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
 check "scrollbar extent is measured from the painted rows and no wrap model sizes it" bash -c 'python3 - <<"PY2"
@@ -1458,7 +1468,7 @@ check "editor list does not deep-clone VisualBlock for every materialized row" b
 # click sits further below the range than it used to; the window is wide enough for the block and
 # still ends well before the next branch, which owns no click of its own.
 check "code-copy payload allocation is deferred until click" bash -c 'gq -q "fn code_block_copy_range" crates/app/src/ui/window && ! gq -q "fn code_block_copy_text" crates/app/src/ui/window && gq -A110 "if let Some(copy_range)" crates/app/src/ui/window | grep -q "on_click" && gq -A110 "if let Some(copy_range)" crates/app/src/ui/window | grep -q "to_owned()"'
-check "the full-pane plugin preview skips the fully occluded workspace and transform stores pre-split cached lines" bash -c 'gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window && gq -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window && gq -A2 "let transform_preview_open" crates/app/src/ui/window | grep -q "let shell = if transform_preview_open {" && ! gq -q "plugin_command_picker_open" crates/app/src/ui/window'
+check "the full-pane plugin preview skips the fully occluded workspace and transform stores pre-split cached lines" bash -c 'gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window && gq -q "let transform_preview_open = self.pending_transform_preview.is_some()" crates/app/src/ui/window && gq -q "let shell = if transform_preview_open {" crates/app/src/ui/window && test "$(count_lines "let shell = if transform_preview_open {" crates/app/src/ui/window)" -eq 1 && ! gq -q "plugin_command_picker_open" crates/app/src/ui/window'
 check "minimap has foreground wheel ownership and platform input is scoped to editor text surface" bash -c 'gq -q "editor-minimap-interaction" crates/app/src/ui/window && gq -A30 "editor-minimap-interaction" crates/app/src/ui/window | grep -q "stop_propagation" && gq -q "editor-scroll-surface" crates/app/src/ui/window && gq -A75 "if editor_accepts_platform_input" crates/app/src/ui/window | grep -q "window.handle_input"'
 check "minimap code gray differs from editor background and paints fenced surfaces" bash -c 'gq -q "background: bgra(BG_EDITOR)" crates/app/src/ui/minimap.rs && gq -q "code_background: bgra(MINIMAP_CODE_BG)" crates/app/src/ui/minimap.rs && gq -q "code_surface_is_visually_distinct_from_minimap_background" crates/app/src/ui/minimap.rs && gq -q "fenced_code_rows_keep_continuous_code_surface_background" crates/app/src/minimap/rasterizer.rs'
 check "Editor focus control is visible in the top command bar and has command/menu fallbacks" bash -c 'gq -A130 "fn render_topbar" crates/app/src/ui/window | grep -q "render_editor_focus_control" && ! gq -A130 "fn render_topbar" crates/app/src/ui/window | grep -q "render_reading_mode_control" && gq -q "ToggleEditorFocus" crates/app/src/commands.rs && gq -q "cmd-shift-enter.*ToggleEditorFocus" crates/app/src/keymap.rs && gq -q "Focus Editor.*ToggleEditorFocus" crates/app/src/platform/app_menu.rs && gq -q "editor.toggle_focus" crates/app/src/spotlight/commands.rs'
@@ -1928,7 +1938,7 @@ chunk=s[a:b]
 assert "dispatch_read_aloud_segment" in chunk
 assert "prefetch_read_aloud_following" not in chunk
 PY2'
-check "Iteration 31 background TTS recording remains a separate file-backed provider render lane" bash -c 'gq -q "pub struct ReadAloudRecorder" crates/app/src/plugins/read_aloud.rs && gq -q "inkvault-tts-recording" crates/app/src/plugins/read_aloud.rs && gq -q "pub struct RecordingAssembler" crates/app/src/plugins/tts_host.rs && gq -q "temp_path: Option<PathBuf>" crates/app/src/plugins/tts_host.rs && gq -q "finish_to_downloads" crates/app/src/plugins/tts_host.rs && gq -q "BACKGROUND RECORD" crates/app/src/ui/window && gq -q "read-aloud-launch-render" crates/app/src/ui/window'
+check "Iteration 31 background TTS recording remains a separate file-backed provider render lane" bash -c 'gq -q "pub struct ReadAloudRecorder" crates/app/src/plugins/read_aloud.rs && gq -q "inkvault-tts-recording" crates/app/src/plugins/read_aloud.rs && gq -q "pub struct RecordingAssembler" crates/app/src/plugins/tts_host.rs && gq -q "temp_path: Option<PathBuf>" crates/app/src/plugins/tts_host.rs && gq -q "finish_to_downloads" crates/app/src/plugins/tts_host.rs && gq -q "BACKGROUND RECORD" crates/app/src/ui/window && gq -q "read-aloud-player-render" crates/app/src/ui/window'
 check "Iteration 31 plugin manifests carry bounded SVG visual metadata and dist packages copy it" bash -c 'gq -q "pub icon: Option<String>" crates/app/src/plugins/manifest.rs && gq -q "pub color: Option<String>" crates/app/src/plugins/manifest.rs && gq -q "fn validate_icon_file" crates/app/src/plugins/store.rs && gq -q "plugin-icons/" crates/app/src/assets.rs crates/app/src/ui/icons.rs && gq -q "cp .*icon.svg.*dist/icon.svg" plugins/markdown-cleanup/Justfile && gq -q "cp .*icon.svg.*dist/icon.svg" plugins/read-aloud/Justfile && test -f plugins/markdown-cleanup/icon.svg && test -f plugins/read-aloud/icon.svg'
 check "Iteration 31 TTS transport assets remain bundled and health indicators stay intact" bash -c 'for f in tts-play tts-pause tts-retry tts-stop tts-previous tts-next tts-previous-paragraph tts-next-paragraph tts-follow tts-record; do test -f "crates/app/assets/icons/$f.svg" || exit 1; done && gq -q "for offset in 0..3" crates/app/src/ui/window'
 check "Iteration 31 Activity Rail still separates persisted System and Community ordering" bash -c 'gq -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window && gq -A45 "fn render_activity_rail" crates/app/src/ui/window | grep -q "ordered_activity_rail_system_keys" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window | grep -q "ordered_activity_rail_plugin_commands" && gq -q "activity_rail_system_order" crates/core/src/session.rs && gq -q "activity_rail_plugin_order" crates/core/src/session.rs'
@@ -1978,7 +1988,7 @@ assert "BufferItemState::Rendering => WARNING" in color
 assert "BufferItemState::Ready | BufferItemState::Playing => SUCCESS" in color
 # The next item after the panel in its own file is `render_tts_consent_overlay`; `render_settings_content`
 # lives in `mod.rs`, which the combined text places before the read-aloud module.
-panel=s[s.index("fn render_read_aloud_launch_panel"):s.index("fn render_tts_consent_overlay", s.index("fn render_read_aloud_launch_panel"))]
+panel=s[s.index("fn render_read_aloud_player"):s.index("fn render_tts_consent_overlay", s.index("fn render_read_aloud_player"))]
 assert "read_aloud_buffer_state_color" in panel
 assert "buffer_health" in panel
 assert "Preparing…" not in panel
@@ -1997,7 +2007,7 @@ check "Iteration 41 search is occurrence-granular while preserving exact jump ra
 check "Iteration 32 Spotlight content UI is compact, deduplicated and occurrence-counted" bash -c 'gq -q "justify_start()" crates/app/src/ui/window && gq -q "occurrence_badge" crates/app/src/ui/window && gq -q "single_line_snippet(&hit.snippet)" crates/app/src/ui/window'
 check "Iteration 32 TTS guest contract accepts the centralized 1200-character hard cap" bash -c 'gq -q "MAX_SEGMENT_CHARS: usize = 1_200" sdk/rust/inkvault-plugin-sdk/src/tts.rs && gq -q "guest_tts_segment_limit_matches_host_hard_cap" sdk/rust/inkvault-plugin-sdk/src/tts.rs && gq -q "SDK contract" docs/adr/0023-playback-ready-tts-and-iteration-32-editor-corrections.md'
 check "Iteration 32 prepares provider audio before the audible boundary and owns temp lifetime by RAII" bash -c 'gq -q "pub struct PreparedAudio" crates/app/src/plugins/tts_host.rs && gq -q "pub fn prepare_audio" crates/app/src/plugins/tts_host.rs && gq -q "pub fn spawn_prepared_audio" crates/app/src/plugins/tts_host.rs && gq -q "_prepared_audio: Option<tts_host::PreparedAudio>" crates/app/src/plugins/read_aloud.rs && gq -q "PreparedPayload::Audio" crates/app/src/plugins/read_aloud.rs'
-check "Iteration 32 Read Aloud overlay is single-line, tooltip-enabled and follow snaps immediately" bash -c 'gq -q "compact_single_line_preview" crates/app/src/ui/window && gq -q "ControlTooltip" crates/app/src/ui/window && gq -q "icons::icon(path, 16.0" crates/app/src/ui/window && gq -q "ensure_current_read_aloud_visible" crates/app/src/ui/window && gq -q "read-aloud-follow" crates/app/src/ui/window'
+check "Iteration 32 Read Aloud overlay is single-line, tooltip-enabled and follow snaps immediately" bash -c 'gq -q "compact_single_line_preview" crates/app/src/ui/window && gq -q "ControlTooltip" crates/app/src/ui/window && gq -q "icons::icon(path, 15.0" crates/app/src/ui/window && gq -q "ensure_current_read_aloud_visible" crates/app/src/ui/window && gq -q "read-aloud-player-follow" crates/app/src/ui/window'
 check "Iteration 32 header rename supports pointer drag selection" bash -c 'gq -q "rename_finish_pointer_selection" crates/app/src/ui/window && gq -A220 "fn render_inline_title_block" crates/app/src/ui/window | grep -q "on_mouse_move" && gq -A30 "fn apply_rename_pointer_press" crates/app/src/ui/window | grep -q "selection_anchor = Some"'
 check "Iteration 32 scrollbar keeps stable thumb extent but corrects progress from observed materialized geometry" bash -c 'gq -q "fn editor_scrollbar_observed_units" crates/app/src/ui/window && gq -q "stable_visible_units" crates/app/src/ui/window && gq -q "at_real_bottom" crates/app/src/ui/window && gq -q "target_progress >= 0.999" crates/app/src/ui/window'
 check "Iteration 32 architecture decision and report are bundled" bash -c 'test -f docs/adr/0023-playback-ready-tts-and-iteration-32-editor-corrections.md && gq -q "ADR-0023" docs/adr/README.md && gq -q "35.11. Iteration 32" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-32-report.md'
@@ -2119,7 +2129,37 @@ pos=[block.index(f"\"{key}\"") for key in expected]
 assert pos == sorted(pos)
 assert "new-note" not in block
 PY2'
-check "Iteration 35 floating Read Aloud launcher owns provider start stop render and settings actions" bash -c 'gq -q "fn render_read_aloud_launch_panel" crates/app/src/ui/window && gq -q "read-aloud-launch-provider" crates/app/src/ui/window && gq -q "read-aloud-launch-start" crates/app/src/ui/window && gq -q "read-aloud-launch-stop" crates/app/src/ui/window && gq -q "read-aloud-launch-render" crates/app/src/ui/window && gq -q "read-aloud-launch-settings" crates/app/src/ui/window'
+check "Iteration 35 the Read Aloud player row owns provider start stop render and settings actions" bash -c 'python3 - <<"PY35"
+from pathlib import Path
+w = __import__("window_source").text()
+def body(name, s=w):
+    start = s.index("fn " + name + "(")
+    rest = s[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = s[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+player = body("render_read_aloud_player")
+# Iteration 82 replaced the floating launcher with a composition row, so the five controls are
+# pinned where they now live. Start and stop are one control by design (the row has one transport
+# button that means "carry on from here"), so the guard pins the *branch* that reaches both:
+# an idle or finished session starts, anything else toggles. Asserting the two ids separately is
+# what the old card could do and the row cannot, and a guard that named one id twice would be
+# vacuous.
+for needle in [
+    "read-aloud-player-primary",
+    "read-aloud-player-provider",
+    "read-aloud-player-render",
+    "read-aloud-player-settings",
+]:
+    assert needle in player, (needle, player[:300])
+assert "PlaybackStatus::Idle | PlaybackStatus::Finished" in player, player
+assert "this.start_read_aloud_from_ui(cx);" in player, player
+assert "this.toggle_read_aloud(cx);" in player, player
+PY35'
 check "Iteration 35 configurable speech target is persisted and shared by playback and recording" bash -c 'gq -q "pub chunk_target_chars: usize" crates/core/src/session.rs && gq -q "SpeechChunkPolicy::from_target" crates/app/src/ui/window && gq -q "read-aloud-chunk-down" crates/app/src/ui/window && gq -q "read-aloud-chunk-up" crates/app/src/ui/window'
 check "Iteration 35 TTS diagnostics expose boundary handoff tail silence and bounded five-attempt retry" bash -c 'gq -q "\[tts-telemetry\] segment-finished" crates/app/src/plugins/read_aloud.rs && gq -q "host_handoff_ms" crates/app/src/plugins/read_aloud.rs && gq -q "tail_silence_ms" crates/app/src/plugins/read_aloud.rs && gq -q "pub fn trailing_silence_seconds" crates/app/src/plugins/tts_host.rs && gq -q "TTS_MAX_ATTEMPTS: u8 = 5" crates/app/src/plugins/tts_host.rs && gq -q '"'"'"--connect-timeout"'"'"' crates/app/src/plugins/tts_host.rs'
 check "Iteration 35 profiling has optimized dependencies and a release-shaped diagnostics profile" bash -c 'gq -q "\[profile.dev.package.\"\*\"\]" Cargo.toml && gq -q "\[profile.profiling\]" Cargo.toml && gq -q "perf-dev \*args" Justfile && gq -q "app_profile=" crates/app/src/render_telemetry.rs'
@@ -2131,7 +2171,7 @@ check "Iteration 35 report is bundled" test -f docs/iteration_reports/inkvault-i
 # committed FTS delta visibility and the requested breadcrumb/tree icon chrome.
 check "Iteration 36 removes unsupported delayed-tooltip calls and stale TTS icon constants" bash -c '! gq -q "tooltip_show_delay" crates/app/src/ui/window && ! gq -q "pub const TTS_STOP" crates/app/src/ui/icons.rs && ! gq -q "pub const TTS_RECORD" crates/app/src/ui/icons.rs && gq -q "soft_wrap_filename" crates/app/src/ui/window'
 check "Iteration 36 top chrome uses breadcrumbs and the shared Git branch SVG" bash -c 'test -f crates/app/assets/icons/git-branch.svg && gq -q "GIT_BRANCH" crates/app/src/ui/icons.rs && gq -q "fn render_document_breadcrumbs" crates/app/src/ui/window && gq -q "relative_modified_label" crates/app/src/ui/window && test "$(count_lines "icons::GIT_BRANCH" crates/app/src/ui/window)" -ge 2'
-check "Iteration 36 Read Aloud is one explicit-close lower surface and pre-renders macOS system speech" bash -c 'gq -q "fn close_read_aloud_panel" crates/app/src/ui/window && gq -q "read-aloud-to-file" crates/app/src/ui/window && ! gq -q "fn render_read_aloud_overlay" crates/app/src/ui/window && gq -q "pub fn prepare_system_audio" crates/app/src/plugins/tts_host.rs && gq -q '"'"'"/usr/bin/say"'"'"' crates/app/src/plugins/tts_host.rs && gq -q "mode={}" crates/app/src/plugins/read_aloud.rs'
+check "Iteration 36 Read Aloud is one explicit-close lower surface and pre-renders macOS system speech" bash -c 'gq -q "fn close_read_aloud_panel" crates/app/src/ui/window && gq -q "read-aloud-player-to-file" crates/app/src/ui/window && ! gq -q "fn render_read_aloud_overlay" crates/app/src/ui/window && gq -q "pub fn prepare_system_audio" crates/app/src/plugins/tts_host.rs && gq -q '"'"'"/usr/bin/say"'"'"' crates/app/src/plugins/tts_host.rs && gq -q "mode={}" crates/app/src/plugins/read_aloud.rs'
 check "Iteration 36 watcher index deltas publish only after a writer flush barrier" bash -c 'gq -q "Flush(std::sync::mpsc::SyncSender" crates/search-index/src/model.rs && gq -q "pub fn flush(&self)" crates/search-index/src/writer.rs && gq -q "flush_makes_new_body_visible_to_a_fresh_reader" crates/search-index/src/writer.rs && gq -q "AppEvent::IndexChanged" crates/app/src/ui/window && gq -q "match index_writer.flush()" crates/app/src/ui/window'
 check "Iteration 36 tree/flat chrome and source default match the target request" bash -c 'for f in files-flat tree-file tree-folder triangle-down triangle-right; do test -f "crates/app/assets/icons/$f.svg" || exit 1; done && gq -q "icons::TREE_FOLDER" crates/app/src/ui/window && gq -q "icons::TRIANGLE_DOWN" crates/app/src/ui/window && gq -A30 "fn on_tree_click" crates/app/src/ui/window | grep -q "toggle_tree_folder" && gq -q "show_markdown_source: true" crates/core/src/session.rs'
 check "Iteration 36 architecture decision and report are bundled" bash -c 'test -f docs/adr/0027-iteration-36-continuity-search-and-workspace-chrome.md && gq -q "ADR-0027" docs/adr/README.md && gq -q "35.14. Iteration 36" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-36-report.md'
@@ -2141,10 +2181,10 @@ check "Iteration 36 architecture decision and report are bundled" bash -c 'test 
 check "Iteration 37 removes the target compile-warning icon constants and keeps breadcrumb text colors type-stable" bash -c '! gq -q "pub const CHEVRON_RIGHT" crates/app/src/ui/icons.rs && ! gq -q "pub const GIT_HISTORY" crates/app/src/ui/icons.rs && gq -A8 "text_color(if is_file" crates/app/src/ui/window | grep -q "Hsla::from(TEXT_CHROME)"'
 check "Iteration 37 file tooltips are compact and folder hover reports immediate child counts" bash -c 'gq -q "struct FileTooltipOverlay" crates/app/src/ui/window && gq -q "folder_child_counts" crates/app/src/ui/window && gq -q "{files} files · {folders} folders" crates/app/src/ui/window && gq -A100 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "w(rems(26.0))"'
 check "Iteration 37 active files are highlighted independently from selection in tree and flat files" bash -c 'test "$(count_lines "let active = active_file == Some(id);" crates/app/src/ui/window)" -ge 2 && test "$(count_lines "if active {" crates/app/src/ui/window)" -ge 2 && gq -q "request_sidebar_reveal_for_active_file" crates/app/src/ui/window'
-check "Iteration 37 Read Aloud survives navigation and the floating panel blocks editor pointer-through" bash -c 'gq -q "current_revision == plan.revision" crates/app/src/ui/window && gq -q "self.vault.active_document != Some(plan.document_id)" crates/app/src/ui/window && gq -A320 "fn render_read_aloud_launch_panel" crates/app/src/ui/window | grep -q "occlude()" && gq -q "spoken_doc_mismatch" crates/app/src/ui/window'
+check "Iteration 37 Read Aloud survives navigation and the floating panel blocks editor pointer-through" bash -c 'gq -q "current_revision == plan.revision" crates/app/src/ui/window && gq -q "self.vault.active_document != Some(plan.document_id)" crates/app/src/ui/window && gq -A320 "fn render_read_aloud_player" crates/app/src/ui/window | grep -q "occlude()" && gq -q "spoken_doc_mismatch" crates/app/src/ui/window'
 check "Iteration 37 queues background TTS renders and names Downloads output after file and provider" bash -c 'gq -q "read_aloud_render_queue: VecDeque<QueuedTtsRender>" crates/app/src/ui/window && gq -q "read_aloud_render_queue_lines" crates/app/src/ui/window && gq -q "output_stem" crates/app/src/plugins/read_aloud.rs && gq -q "provider_suffix" crates/app/src/plugins/read_aloud.rs && gq -q "finish_to_downloads_named" crates/app/src/plugins/tts_host.rs'
 check "Iteration 37 Edge compatibility raises frame-count headroom while retaining the bounded byte cap" bash -c 'gq -q "MAX_TTS_WEBSOCKET_MESSAGES: usize = 8 \* 1024" crates/plugin-runtime/src/lib.rs && gq -q "MAX_TTS_WEBSOCKET_MESSAGES: usize = 8 \* 1024" crates/app/src/plugins/tts_host.rs && gq -q "bytes > MAX_TTS_RESPONSE_BYTES" crates/plugin-runtime/src/lib.rs && gq -q "total > plan.max_response_bytes" crates/app/src/plugins/tts_host.rs'
-check "Iteration 37 TTS lookahead is deeper and render/To-file controls expose background state" bash -c 'gq -q "READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 2" crates/app/src/plugins/read_aloud.rs && gq -q "READ_ALOUD_SLOW_PREFETCH_AHEAD: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "MAX_SYNTHESIS_IN_FLIGHT: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "Render file ({render_jobs})" crates/app/src/ui/window && gq -q "TtsRenderQueueTooltip" crates/app/src/ui/window'
+check "Iteration 37 TTS lookahead is deeper and render/To-file controls expose background state" bash -c 'gq -q "READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 2" crates/app/src/plugins/read_aloud.rs && gq -q "READ_ALOUD_SLOW_PREFETCH_AHEAD: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "MAX_SYNTHESIS_IN_FLIGHT: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "Render queue" crates/app/src/ui/window && gq -q "TtsRenderQueueTooltip" crates/app/src/ui/window'
 check "Iteration 37 Git popup is right-anchored and active Git control has no filled background" bash -c 'gq -q "git_popup_right" crates/app/src/ui/window && gq -A15 "git-history-popup" crates/app/src/ui/window | grep -q "right(rems(git_popup_right" && ! gq -A25 "git-history-toggle" crates/app/src/ui/window | grep -q "bg(if history_active"'
 check "Iteration 37 architecture decision and report are bundled" bash -c 'test -f docs/adr/0028-iteration-37-tts-continuity-file-hover-and-active-file.md && gq -q "ADR-0028" docs/adr/README.md && gq -q "35.15. Iteration 37" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-37-report.md'
 
@@ -2162,7 +2202,7 @@ check "Iteration 38 caret movement reaches document edges and edit reveal follow
 check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'gq -q "fall through to the rope logical-line mover" crates/app/src/ui/window && gq -q "keyboard navigation" crates/app/src/ui/window && gq -A125 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "editor_pointer_rows" && gq -A125 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT"'
 check "Iteration 38 filename editing has one caret, normalized fallback empty names and native click selection semantics" bash -c 'gq -q "fn default_rename_stem" crates/app/src/ui/window && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "edit.value.is_empty()" crates/app/src/ui/window && gq -q "workspace.rename_edit.is_none()" crates/app/src/ui/window && gq -q "fn rename_cursor_for_position" crates/app/src/ui/window && gq -q "fn rename_word_range" crates/app/src/ui/window && gq -q "event.click_count >= 3" crates/app/src/ui/window && gq -q "event.click_count == 2" crates/app/src/ui/window && gq -q "rename_double_click_word_range_is_utf8_safe_and_reaches_first_byte" crates/app/src/ui/window'
 check "Iteration 38 metadata tooltips avoid the hovered file or breadcrumb with bounded custom placement" bash -c 'gq -q "fn begin_file_tooltip" crates/app/src/ui/window && gq -q "fn render_file_tooltip_overlay" crates/app/src/ui/window && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Sidebar" && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Breadcrumb" && gq -q "trail-{index}" crates/app/src/ui/window'
-check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "SPELLCHECK_DEBOUNCE" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -q "wavy: true" crates/app/src/ui/editor_block.rs && gq -q "misspelling_uses_wavy_system_style_without_replacing_selection_background" crates/app/src/ui/editor_block.rs'
+check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "MIN_PASS_INTERVAL" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -q "wavy: true" crates/app/src/ui/editor_block.rs && gq -q "misspelling_uses_wavy_system_style_without_replacing_selection_background" crates/app/src/ui/editor_block.rs'
 check "Iteration 38 global create is root-scoped while folder context menus provide the parent" bash -c 'gq -A8 "fn spawn_create" crates/app/src/ui/window | grep -q "spawn_create_with_parent(folder, None)" && gq -q "fn context_create_parent" crates/app/src/ui/window && gq -q "spawn_create_with_parent(false, note_parent.clone())" crates/app/src/ui/window && gq -q "spawn_create_with_parent(true, folder_parent.clone())" crates/app/src/ui/window'
 check "Iteration 38 tree toolbar toggles all folders and exposes action tooltips" bash -c 'gq -q "Collapse all folders" crates/app/src/ui/window && gq -q "Expand all folders" crates/app/src/ui/window && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window | grep -q "this.vault.expanded.clear()" && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window | grep -q "collect()" && gq -A30 "fn tree_sort_button" crates/app/src/ui/window | grep -q "tooltip" && gq -A35 "fn new_note_button" crates/app/src/ui/window | grep -q "tooltip" && gq -A35 "fn new_folder_button" crates/app/src/ui/window | grep -q "tooltip"'
 # Iteration 62 replaced the content-space click mapping (`minimap_click_progress`, which named a row in
@@ -2227,7 +2267,7 @@ check "Iteration 42 Read Aloud exposes stable provider instructions without chan
 check "Iteration 42 Vox continuity extensions are isolated from public and non-Vox OpenAI-compatible requests" bash -c 'gq -q "accepts_local_request_extensions" plugins/read-aloud/src/lib.rs && gq -q "loopback_continuity_seed" plugins/read-aloud/src/lib.rs && gq -q "public_openai_request_keeps_standard_schema_without_local_extensions" plugins/read-aloud/src/lib.rs && gq -q "non_voxcpm_loopback_request_keeps_generic_openai_compatible_schema" plugins/read-aloud/src/lib.rs'
 check "Iteration 42 Read Aloud architecture decision and handbook amendment are bundled" bash -c 'test -f docs/adr/0033-iteration-42-read-aloud-instruction-and-voxcpm-continuity.md && gq -q "ADR-0033" docs/adr/README.md && gq -q "35.21. Iteration 42" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
 check "Iteration 43 Read Aloud retry is scheduler-owned and cancellable at the HTTP boundary" bash -c 'gq -q "pub struct TtsCancellation" crates/app/src/plugins/tts_host.rs && gq -q "synthesize_cancellable" crates/app/src/plugins/tts_host.rs crates/app/src/plugins/read_aloud.rs && gq -q "x-should-retry" crates/app/src/plugins/tts_host.rs && gq -q "retry-after-ms" crates/app/src/plugins/tts_host.rs && gq -q "PREFETCH_RETRY_ATTEMPTS" crates/app/src/plugins/read_aloud.rs && gq -q "preempt_future_synthesis" crates/app/src/plugins/read_aloud.rs && gq -q "foreground_only" crates/app/src/plugins/read_aloud.rs && gq -q "requests.send(WorkerRequest::SkipTo" crates/app/src/plugins/read_aloud.rs'
-check "Iteration 43 Read Aloud keeps a bounded exact-identity session cache and seek map" bash -c 'gq -q "READ_ALOUD_CACHE_MAX_ITEMS: usize = 24" crates/app/src/plugins/read_aloud.rs && gq -q "READ_ALOUD_CACHE_MAX_BYTES: u64 = 64 \* 1024 \* 1024" crates/app/src/plugins/read_aloud.rs && gq -q "struct CachedPreparedAudio" crates/app/src/plugins/read_aloud.rs && gq -q "fn same_render_request" crates/app/src/plugins/read_aloud.rs && gq -q "session_audio_cache_is_exact_identity_and_lru_bounded" crates/app/src/plugins/read_aloud.rs && gq -q "read-aloud-timeline-bucket" crates/app/src/ui/window && gq -q "seek_preserving_buffer" crates/app/src/plugins/read_aloud.rs'
+check "Iteration 43 Read Aloud keeps a bounded exact-identity session cache and seek map" bash -c 'gq -q "READ_ALOUD_CACHE_MAX_ITEMS: usize = 24" crates/app/src/plugins/read_aloud.rs && gq -q "READ_ALOUD_CACHE_MAX_BYTES: u64 = 64 \* 1024 \* 1024" crates/app/src/plugins/read_aloud.rs && gq -q "struct CachedPreparedAudio" crates/app/src/plugins/read_aloud.rs && gq -q "fn same_render_request" crates/app/src/plugins/read_aloud.rs && gq -q "session_audio_cache_is_exact_identity_and_lru_bounded" crates/app/src/plugins/read_aloud.rs && gq -q "read-aloud-player-bucket" crates/app/src/ui/window && gq -q "seek_preserving_buffer" crates/app/src/plugins/read_aloud.rs'
 check "Iteration 43 Error retry targets the current plan and preserves the provider ABI" bash -c 'gq -q "retry_current_preserving_buffer" crates/app/src/plugins/read_aloud.rs crates/app/src/ui/window && gq -q "current_retry_preempts_speculative_network_work_and_requeues_it" crates/app/src/plugins/read_aloud.rs && cmp wit/tts-provider.wit sdk/wit/tts-provider.wit && cmp wit/tts-provider.wit plugins/read-aloud/wit/tts-provider.wit'
 check "Iteration 43 Read Aloud retry diagnostics are consumed and obsolete navigation helpers stay removed" bash -c 'gq -q "pub struct RetryDebug" crates/app/src/plugins/read_aloud.rs && gq -q "retry.next_attempt" crates/app/src/ui/window && gq -q "retry.delay.as_millis" crates/app/src/ui/window && gq -q "retry.foreground_only" crates/app/src/ui/window && ! gq -q "fn move_sentence" crates/app/src/plugins/read_aloud.rs && ! gq -q "fn move_next_preserving_buffer" crates/app/src/plugins/read_aloud.rs && ! gq -q "fn move_paragraph" crates/app/src/plugins/read_aloud.rs && gq -q "fn seek_keeps_generation_and_buffer_entries" crates/app/src/plugins/read_aloud.rs'
 check "Iteration 43 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0034-iteration-43-read-aloud-priority-retry-and-session-buffer.md && gq -q "ADR-0034" docs/adr/README.md && gq -q "35.22. Iteration 43" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-43-report.md'
@@ -2253,7 +2293,7 @@ check "Iteration 45 keeps OmniVoice on the reviewed server anchor" bash -c 'gq -
 # units end with a sentence-final mark) and widens it to every unit rather than only the last of a
 # paragraph. The provider-neutral cleanup clauses are untouched.
 check "Iteration 45 speech cleanup is provider-neutral and terminates spoken units" bash -c 'gq -q "fn finalize_spoken_unit" crates/core/src/speech.rs && gq -q "current.ch == '\'';'\''" crates/core/src/speech.rs && gq -q "speech_projection_terminates_lines_and_replaces_strong_clause_markers" crates/core/src/speech.rs'
-check "Iteration 45 loading UI blocks duplicate Start and animates without provider events" bash -c 'gq -q "let preparing = self.read_aloud.status == PlaybackStatus::Preparing" crates/app/src/ui/window && gq -q "window.request_animation_frame()" crates/app/src/ui/window && gq -q "Loading" crates/app/src/ui/window && gq -q "let start_action = if active" crates/app/src/ui/window'
+check "Iteration 45 loading UI blocks duplicate Start and animates without provider events" bash -c 'gq -q "let preparing = self.read_aloud.status == PlaybackStatus::Preparing" crates/app/src/ui/window && gq -q "window.request_animation_frame()" crates/app/src/ui/window && gq -q "loading_spinner_glyph()" crates/app/src/ui/window && gq -q "PlaybackStatus::Idle | PlaybackStatus::Finished" crates/app/src/ui/window'
 # Restated by Iteration 53 (ADR-0048): the pause still takes the player away and still remembers the
 # chunk, but what it remembers is now the chunk *and the position the audio had reached*, so the
 # field is `paused_chunk` rather than a bare `resume_request`.
@@ -2266,7 +2306,7 @@ check "Iteration 46 TTS producer channels cannot block on a stalled consumer" ba
 check "Iteration 46 TTS retry backoff re-checks cancellation instead of sleeping it whole" bash -c 'gq -q "fn sleep_cancellable" crates/app/src/plugins/tts_host.rs && gq -q "RETRY_BACKOFF_SLICE" crates/app/src/plugins/tts_host.rs && gq -q "sleep_cancellable(delay, cancellation)" crates/app/src/plugins/tts_host.rs && gq -q "retry_backoff_wait_is_interruptible" crates/app/src/plugins/tts_host.rs && ! gq -q "thread::sleep(delay)" crates/app/src/plugins/tts_host.rs'
 check "Iteration 46 transport telemetry attributes a slow chunk to queue generation or encode" bash -c 'gq -q "transport-http status=" crates/app/src/plugins/tts_host.rs && gq -q "x-tts-generation-ms" crates/app/src/plugins/tts_host.rs && gq -q "x-tts-queue-wait-ms" crates/app/src/plugins/tts_host.rs && gq -q "fn header_value" crates/app/src/plugins/tts_host.rs'
 check "Iteration 46 render-to-file cancel stops the render instead of only hiding it" bash -c 'gq -q "pub fn cancel(&self) -> Option<u64>" crates/app/src/plugins/read_aloud.rs && gq -q "pub fn cancel_at(&mut self, generation: u64)" crates/app/src/plugins/read_aloud.rs && gq -q "fn advance_generation" crates/app/src/plugins/read_aloud.rs && gq -q "cancel_read_aloud_render" crates/app/src/ui/window && gq -q "clear_read_aloud_render_queue" crates/app/src/ui/window && gq -q "read-aloud-render-cancel" crates/app/src/ui/window && gq -q "read-aloud-render-clear" crates/app/src/ui/window'
-check "Iteration 46 running Start keeps only the link-coloured label" bash -c 'gq -q "let start_action = if active" crates/app/src/ui/window && ! gq -A10 "let start_action = div()" crates/app/src/ui/window | grep -q "ACCENT.with_alpha"'
+check "Iteration 46 running Start keeps only the accent transport icon" bash -c 'gq -q "icons::icon(transport_icon.0, 16.0, if active { ACCENT } else { TEXT })" crates/app/src/ui/window && ! gq -A10 "let primary = div()" crates/app/src/ui/window | grep -q "ACCENT.with_alpha"'
 check "Iteration 46 architecture handbook and report are bundled" bash -c 'test -f docs/adr/0037-iteration-46-tts-transport-liveness-and-render-control.md && gq -q "ADR-0037" docs/adr/README.md && gq -q "35.25. Iteration 46" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-46-report.md'
 
 # Iteration 47: a quantity computed from two sources flickers, and a quantity nobody owns is never
@@ -2617,7 +2657,7 @@ assert ".overflow_y_scroll()" in body, "a bound is only useful if the viewport s
 PY49C'
 check "Iteration 49 the separator command is bound and inserts a lone rule" bash -c 'gq -q "InsertSeparator," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"cmd-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "fn on_insert_separator" crates/app/src/ui/window && gq -q "fn apply_markdown_separator" crates/app/src/ui/window && gq -q "on_action(cx.listener(Self::on_insert_separator))" crates/app/src/ui/window && gq -q "MenuItem::action(\"Insert Separator\", InsertSeparator)" crates/app/src/platform/app_menu.rs && gq -q "pub fn insert_markdown_separator" crates/core/src/document/editor_adapter.rs && gq -q "fn is_thematic_break_line" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_lands_between_blank_lines_on_a_content_line(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_adds_no_blank_line_when_the_neighbourhood_already_has_one(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_is_inert_on_a_line_that_already_holds_a_break(" crates/core/src/document/editor_adapter.rs'
 check "Iteration 49 links are underlined and web destinations open in the system browser" bash -c 'gq -q "pub fn external_link_at" crates/core/src/links.rs && gq -q "fn is_external_target" crates/core/src/links.rs && gq -q "TextStyleId::Link" crates/app/src/ui/editor_block.rs && gq -q "wavy: false" crates/app/src/ui/editor_block.rs && gq -q "enum LinkDestination" crates/app/src/ui/window && gq -q "LinkDestination::External" crates/app/src/ui/window && gq -q "cx.open_url(&url)" crates/app/src/ui/window && ! gq -q "open_internal_link_at" crates/app/src/ui/window && gq -Fq "fn external_link_at_is_the_complement_of_the_vault_link_lookup(" crates/core/tests/link_resolution.rs && gq -Fq "fn external_link_at_refuses_schemes_that_are_not_web_destinations(" crates/core/tests/link_resolution.rs'
-check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window && gq -Fq "format!(\"{} Loading\", loading_spinner_glyph())" crates/app/src/ui/window && gq -A4 "if self.search_is_busy()" crates/app/src/ui/window | grep -q "changed = true;"'
+check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window && gq -A400 "fn render_global_search" crates/app/src/ui/window | grep -q "child(loading_spinner_glyph())" && gq -A4 "if self.search_is_busy()" crates/app/src/ui/window | grep -q "changed = true;"'
 check "Iteration 49 a search row keeps its match on screen and its hover card carries the note" bash -c 'gq -q "fn excerpt_around_ranges_to_width" crates/app/src/ui/window && gq -q "fn match_centred_char_window" crates/app/src/ui/window && gq -q "pub fn search_preview_excerpt" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_CHARS: usize = 200;" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_LINES: usize = 5;" crates/app/src/ui/search_panel.rs && gq -q "fn begin_search_result_tooltip" crates/app/src/ui/window && gq -q "fn attach_file_tooltip_preview" crates/app/src/ui/window && gq -q "file_tooltip_pending_preview" crates/app/src/ui/window && gq -q "const TOOLTIP_PREVIEW_LINE_CHARS: usize" crates/app/src/ui/window && gq -q "fn search_result_tooltip_key" crates/app/src/ui/window && gq -Fq "fn match_centred_window_never_clips_the_front_of_a_long_match(" crates/app/src/ui/window && gq -Fq "fn preview_caps_context_by_characters_as_well_as_lines(" crates/app/src/ui/search_panel.rs && gq -Fq "fn preview_centres_on_the_hint_and_reports_the_match_inside_it(" crates/app/src/ui/search_panel.rs'
 check "Iteration 49 both search fields use a UTF-16 selection model with word and line clicks" bash -c 'gq -q "pub query_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub replace_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection_text" crates/app/src/models/find_state.rs && gq -q "pub fn set_focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn select_all_focused" crates/app/src/models/find_state.rs && gq -q "fn search_input_word_utf16" crates/app/src/ui/window && gq -q "fn word_range_utf16" crates/app/src/ui/window && gq -Fq "fn select_all_copies_and_replaces_the_whole_field(" crates/app/src/models/find_state.rs && gq -Fq "fn the_two_fields_keep_independent_selections(" crates/app/src/models/find_state.rs && gq -Fq "fn word_range_utf16_counts_astral_characters_as_surrogate_pairs(" crates/app/src/ui/window && python3 - <<"PY49D"
 from pathlib import Path
@@ -8296,7 +8336,10 @@ assert "RightPaneMode::Outline if self.shell().sidebar_filter_visible" in header
 )
 assert "RightPaneMode::Outline => div()" in header, "with the row off the pane keeps a bare title"
 assert "mode.label()" in header, "the bare title names the mode"
-pane = s[s.index("fn render_right_pane("):]
+# Iteration 82 split the pane into a wrapper and `render_right_pane_panel(floating)`, the same
+# shape the sidebar took: the wrapper decides floating-ness, the panel paints. The mode
+# switcher lives in the panel, so the slice follows it there.
+pane = s[s.index("fn render_right_pane_panel("):]
 pane = pane[: pane.index("\n    fn ", 1)]
 assert ".when(self.shell().sidebar_actions_visible, |pane| {" in pane, (
     "the mode switcher is the pane half of the action-rows row"
@@ -8687,6 +8730,100 @@ assert ".text_color(TEXT_MUTED)" in block, "the hint is quiet type, not a second
 assert "scaled_ui_text_px(ui_font_size, 11.0)" in block, "the hint is smaller than the label"
 assert "icons::icon(icons::CHECK, 14.0, TEXT_CHROME)" in block, "the check slot survives"
 PY80I
+'
+
+
+# Iteration 82, correction (the reader run): the flat list is a queue of *notes*, not of files.
+# The first build let image files into it, where a picture has no body, no preview line and
+# nothing a two-line row could say about it. The filter must therefore *name* Markdown, and the
+# older folder-negation spelling must not come back: `!Folder` is the shape that let images in.
+check "Iteration 82 correction the flat list is notes only and images live in the tree" bash -c '
+  python3 - <<"PY82F"
+text = open("crates/app/src/ui/file_tree.rs").read()
+start = text.index("pub fn flat_files_with_manual_order(")
+body = text[start : text.index("\n}", start)]
+assert ".filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))" in body, (
+    "the flat list must include Markdown notes only"
+)
+assert ".filter(|node| !matches!(&node.kind, VaultNodeKind::Folder))" not in body, (
+    "the folder-negation filter is the shape that let image files into the flat list"
+)
+assert "fn the_flat_list_is_notes_only_and_leaves_images_to_the_tree" in text, (
+    "the keeper test must stay"
+)
+PY82F
+'
+
+# Iteration 82, correction (the reader run): an image opens like a note, and the tab that holds
+# it paints a primitive preview, never the editor. The no-document branch of render_editor has
+# to *ask* for the preview before falling back to the placeholder, and the preview itself must
+# refuse a tab that does not show an image. The fit is a paint-time clamp, because any
+# render-time estimate of the pane size is one frame stale.
+check "Iteration 82 correction an image tab paints the preview and the tree opens it with one click" bash -c '
+  python3 - <<"PY82P"
+text = open("crates/app/src/ui/window/mod.rs").read()
+start = text.index("    fn render_editor(")
+body = text[start : text.index("\n    fn ", start + 1)]
+nulldoc = body.index("let Some(document_id) = self.vault.active_document else {")
+nulldoc_end = body.index("};", nulldoc)
+branch = body[nulldoc:nulldoc_end]
+assert "self.render_image_preview()" in branch, (
+    "the no-document branch must ask for the image preview before the placeholder"
+)
+start = text.index("    fn render_image_preview(")
+body = text[start : text.index("\n    fn ", start + 1)]
+assert "matches!(&node.kind, VaultNodeKind::Image(_))" in body, (
+    "the preview must refuse a tab that does not show an image"
+)
+assert "window.paint_image(" in body, "the picture is painted, not re-encoded"
+assert ".clamp(0.01, 1.0)" in body, "the fit downscales to the painted bounds and never upscales"
+click = text.index("            VaultNodeKind::Image(_) => {")
+arm = text[click : text.index("}", click)]
+assert "self.spawn_open_note(file_id)" in arm, (
+    "a single click on an image in the tree must navigate to its preview tab"
+)
+PY82P
+'
+
+# Iteration 82, correction (the reader run): the preview decode rides the one image worker and
+# cache the editor already uses, under a synthetic owner. The owner is what the result drain
+# compares against the active document before splicing an editor row, so it must sit outside
+# every id the allocator can hand out -- or a finished preview could splice a row of whatever
+# note happens to be open.
+check "Iteration 82 correction the preview decode rides the shared worker under a synthetic owner" bash -c '
+  python3 - <<"PY82O"
+text = open("crates/app/src/inline_image.rs").read()
+start = text.index("pub fn image_preview_owner()")
+body = text[start : text.index("\n}", start)]
+assert "DocumentId(u64::MAX)" in body, (
+    "the owner must sit outside every id the document allocator hands out"
+)
+assert "fn the_preview_owner_never_names_a_real_document" in text, (
+    "the keeper test must stay"
+)
+start = text.index("pub fn preview_image_state(")
+body = text[start : text.index("\n///", start + 10)]
+# The helper exists because the inline spelling held the RefMut across the match and
+# re-borrowed inside the mark_pending arm, aborting the app on the first image click.
+assert body.count("borrow_mut") == 1, (
+    "the preview cache decision must run under exactly one borrow guard"
+)
+assert "try_send" in body and "mark_pending" in body, (
+    "the decode request and its pending mark stay in the helper"
+)
+assert "fn the_preview_state_function_never_re_borrows_the_cache_it_holds" in text, (
+    "the keeper test must stay"
+)
+window = open("crates/app/src/ui/window/mod.rs").read()
+start = window.index("    fn render_image_preview(")
+body = window[start : window.index("\n    fn ", start + 1)]
+assert "preview_image_state(" in body, (
+    "the preview must ask the tested single-borrow helper for its cache state"
+)
+assert "borrow_mut" not in body, (
+    "the render path must not borrow the image cache itself any more"
+)
+PY82O
 '
 
 

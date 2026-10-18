@@ -140,29 +140,59 @@ impl WorkspaceWindow {
         {
             return false;
         }
-        let Some(document) = self.vault.documents.get(&result.document_id) else {
-            return false;
+        let (current, current_source) = {
+            let Some(document) = self.vault.documents.get(&result.document_id) else {
+                return false;
+            };
+            (
+                document.editor.revision(),
+                Arc::<str>::from(document.editor.source()),
+            )
         };
-        let current = document.editor.revision();
         if current != result.revision {
             // The pass answered for a revision the buffer has already left — the fast reader's
-            // normal event: the boundary keystroke lands while the checker is still thinking, and
-            // the hint arrives after the space (ADR-0092). The ranges are **not** stored — the
-            // next pass owns the document — but the word the caret has just closed is corrected
-            // from the result itself: the derivation reads the *current* caret, demands only
-            // separators between the flagged word and it, and the accept's read-back guard
-            // refuses anything that moved. A result newer than the buffer cannot happen.
+            // normal event: the boundary keystroke lands while the checker is still thinking.
+            //
+            // Iteration 81 threw such an answer away and kept only its autocorrect plan, which is
+            // why the underline could lag seconds behind: while typing, *every* answer was stale,
+            // so no answer was ever adopted. Iteration 82 (item D) rebases it instead. The result
+            // carries the text it describes, so the difference between that text and the current
+            // one is a prefix/suffix diff, and a range that the difference does not touch is still
+            // exactly the same range. A range the difference touches is dropped: the next pass is
+            // its authority, and guessing where a half-edited word ended is how an underline lands
+            // on the wrong syllable.
+            //
+            // A result newer than the buffer cannot happen, and is refused rather than rebased.
             if current.0 < result.revision.0 {
                 return false;
             }
-            let suggestions = result
-                .suggestions
-                .iter()
-                .cloned()
-                .collect::<HashMap<String, Arc<[String]>>>();
-            return self
-                .system_plan_from(&result.ranges, &suggestions, true)
-                .is_some_and(|plan| self.land_system_plan(plan, cx));
+            let ranges = rebase_ranges_by_text(&result.source, &current_source, &result.ranges);
+            let suggestions = suggestions_for_ranges(
+                &current_source,
+                &ranges,
+                result.suggestions.iter().cloned(),
+            );
+            if let Some(error) = result.error.as_ref() {
+                if self.spellcheck_last_error.as_deref() != Some(error.as_str()) {
+                    tracing::warn!(%error, "system spellcheck request failed");
+                    self.spellcheck_last_error = Some(error.clone());
+                }
+                return true;
+            }
+            self.spellcheck_last_error = None;
+            self.spellcheck_document = Some(result.document_id);
+            // The stored ranges now describe the *current* buffer, which is what the revision field
+            // means; the request bookkeeping (`spellcheck_requested`) is untouched, so the next
+            // revision still asks for a pass of its own.
+            self.spellcheck_revision = Some(current);
+            self.spellcheck_ranges = ranges.into();
+            self.spellcheck_suggestions = suggestions;
+            if let Some(plan) =
+                self.system_plan_from(&self.spellcheck_ranges, &self.spellcheck_suggestions, true)
+            {
+                self.land_system_plan(plan, cx);
+            }
+            return true;
         }
         if let Some(error) = result.error {
             if self.spellcheck_last_error.as_deref() != Some(error.as_str()) {
@@ -304,4 +334,66 @@ impl WorkspaceWindow {
         self.platform_edit_applied(document_id, &outcome, cx);
         true
     }
+}
+
+/// Re-express a pass's ranges in the coordinates of a text the buffer has since moved to.
+///
+/// The two texts differ by one edit in the ordinary case, so the answer is a common prefix and a
+/// common suffix: every range that ends before the prefix is untouched, every range that starts
+/// after the suffix moves by the length change, and every range that overlaps the difference is
+/// dropped. Dropping is the honest outcome — the edit may have split, joined or replaced the word
+/// the range named, and a range that guesses is worse than no underline for one frame.
+///
+/// Returns the input unchanged when the texts are equal, which is the common case for a pass that
+/// landed on the revision it was asked about.
+pub(crate) fn rebase_ranges_by_text(
+    old: &str,
+    new: &str,
+    ranges: &[std::ops::Range<SourceOffset>],
+) -> Vec<std::ops::Range<SourceOffset>> {
+    if old == new {
+        return ranges.to_vec();
+    }
+    let (prefix, suffix) = crate::spellcheck::common_affixes_for_rebase(old, new);
+    let old_end = old.len().saturating_sub(suffix);
+    let new_end = new.len().saturating_sub(suffix);
+    let delta = new_end as isize - old_end as isize;
+    ranges
+        .iter()
+        .filter_map(|range| {
+            if range.end.0 <= prefix {
+                Some(range.clone())
+            } else if range.start.0 >= old_end {
+                let start = (range.start.0 as isize + delta).max(0) as usize;
+                let end = (range.end.0 as isize + delta).max(0) as usize;
+                (start < end && end <= new.len()).then_some(SourceOffset(start)..SourceOffset(end))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The corrections a rebased answer may still offer: one entry per word a range names, first
+/// occurrence first, and nothing for a word no range names any more.
+fn suggestions_for_ranges(
+    source: &str,
+    ranges: &[std::ops::Range<SourceOffset>],
+    entries: impl Iterator<Item = (String, Arc<[String]>)>,
+) -> HashMap<String, Arc<[String]>> {
+    let mut by_word = entries.collect::<HashMap<_, _>>();
+    let mut kept = HashMap::new();
+    for range in ranges {
+        let Some(word) = source.get(range.start.0..range.end.0) else {
+            continue;
+        };
+        let key = word.to_lowercase();
+        if kept.contains_key(&key) {
+            continue;
+        }
+        if let Some(list) = by_word.remove(&key) {
+            kept.insert(key, list);
+        }
+    }
+    kept
 }

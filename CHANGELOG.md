@@ -1,5 +1,58 @@
 # Changelog
 
+## Iteration 82 — seven reports: a delete is a commit, images render, the player is a row, and the reveal belongs to a hidden panel — 2026-10-18
+
+- Second correction (same day, from the reader): the **flat list is notes only** — image files
+  appeared in it because the filter excluded only folders; the filter now names Markdown, images
+  live in the tree, and a test plus an audit guard pin both halves. And **an image opens a
+  preview tab**: single-clicking an image in the file tree opens a tab in the editor area that
+  paints the picture — centred, fitted to the available area (paint-time, downscale-only) —
+  with "Loading…" and "Preview unavailable" states. The tab has no document by design, so find,
+  spellcheck, read-aloud and the minimap keep their empty-tab behaviour untouched; the decode
+  rides the one shared image worker under a synthetic owner that can never splice an editor row.
+  Double-click still hands the file to the system viewer.
+- **Floating sidebars, corrected.** The reveal now belongs to a *hidden* panel — an enabled panel is
+  an ordinary child of the layout and never moves (the first build had the trigger inverted). The
+  reveal is a tween (`ease_out_quint`) with slide-in and slide-out, the overlay is inset, rounded and
+  its own scroll boundary — a wheel over it moves the panel's list and nothing else — and it closes
+  only when the pointer leaves leftward or off the window's top or bottom edge. The resize seam
+  ownership was rebuilt with it: the band owns `ResizeLeftRight` only while it is painted, so
+  toggling a panel away from under the pointer can no longer leave the cursor stuck for the session.
+- **macOS spelling keeps up with fast typing.** The check worker coalesces at a 140 ms floor instead
+  of debouncing, so the first keystroke after a pause is scanned immediately and a held key costs one
+  pass per floor instead of one per character. A pass scans the changed window and merges it into the
+  remembered answer (its cost does not grow with the note), and a stale answer is rebased by the
+  edit's length change instead of being discarded. A wrong-layout word (`ghbdtn` → `привет`) is
+  scored at its own level and outranks the system checker's same-script guess at a boundary.
+- **A delete is a commit.** In a vault with a repository, deleting moves the note into
+  `.inkvault/trash/` with one commit per gesture and per-file trailers, so `git log --follow` still
+  walks the note's life. The trash is a flat list (Option+click on the file-tree or flat-list rail
+  button) with restore and purge; it is capped at 250 MB, oldest first, whole files only; Settings
+  warns when `.git` exceeds 500 MB and twice the live text — advice and numbers, never an action.
+  Untracked notes are trashed too (renamed and staged), which `git mv` alone refuses.
+- **Images render.** Local, network and base64 `data:` images paint through one decoder with one
+  identity rule: a data URI keeps the projection key, everything else is hashed from its resolved
+  target, so `media/a.png` in two notes is two pictures. A note showing a network image asks once —
+  ignore / load from the network / download into `media/` and rewrite the links — and the rewrite is
+  revision-bound: a note that changed while images downloaded gets its files but not a silent splice.
+- **The Read Aloud player is a composition row**, not a floating card: 40 px, editor width, above the
+  find panel and flush with it, blocking the editor's pointer like every other row of chrome. One
+  transport control means "carry on from here"; minimise keeps playing, close stops and removes. The
+  row names the note it is reading — from the play plan, warned when it is not the note on screen —
+  and the status-bar speaker reveals both.
+- Correction (same day, from the reader's first run): every network image failed with
+  `curl: (1) Protocol "https" disabled` — the fetch had asked curl for `--proto "=https,=http"`,
+  where curl's grammar attaches the `=` to the whole list and the second element invalidates the
+  set. The fetch now asks for `=https,http` (pinned by a test that also forbids the broken
+  spelling), and both failure messages say what they mean. curl ships in the system PATH on macOS,
+  Windows 10 (April 2018+) and mainstream Linux — no machine customization assumed. The rest of the
+  network surface was audited: the plugin TTS edge's proto grammar was already correct and its
+  missing `--location` is the checked-origin rule working as designed.
+- Five decision records: ADR-0110…0114 (a delete is a commit; the reveal belongs to a hidden panel;
+  the spelling floor and the layout conversion; image identity and the network-image prompt; the
+  player is composition). Worklog: `docs/working/inkvault-iteration-82-worklog.md`; report:
+  `docs/iteration_reports/inkvault-iteration-82-report.md`.
+
 ## Iteration 81 — fourteen reports: the readouts stop describing a different document, floating sidebars, and a quote that wraps — 2026-10-18
 
 - Fixed the **half-second desync after any width change** (sidebar, minimap or line-counter toggle).

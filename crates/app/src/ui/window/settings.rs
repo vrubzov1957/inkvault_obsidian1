@@ -60,6 +60,15 @@ pub struct SettingsWindow {
     /// to show the value the profile actually produces, which is precisely the value the reader
     /// cannot change from here.
     target_shell: EffectiveShell,
+    /// The repository's size facts, once this window's own background read has answered.
+    ///
+    /// Measured here rather than read from the workspace because the workspace has no way to tell a
+    /// Settings window that a number arrived: the two are separate entities with separate event
+    /// loops, and a row that fills in on the reader's next stray mouse move is a row that looks
+    /// broken. `None` until the read answers, and for a vault with no repository at all.
+    repo_size: Option<crate::git::RepoDiskReport>,
+    /// Whether that read is in flight, so a repaint of the section cannot start a second walk.
+    repo_size_in_flight: bool,
     _theme_appearance_subscription: gpui::Subscription,
 }
 
@@ -506,6 +515,8 @@ impl SettingsWindow {
             theme_status: None,
             spelling_status: None,
             target_shell,
+            repo_size: None,
+            repo_size_in_flight: false,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -1869,9 +1880,11 @@ impl SettingsWindow {
 
     fn setting_row(
         settings: &AppSettings,
-        label: &'static str,
-        description: &'static str,
+        label: impl Into<gpui::SharedString>,
+        description: impl Into<gpui::SharedString>,
     ) -> gpui::Div {
+        let label = label.into();
+        let description = description.into();
         div()
             .min_h(rems(74.0 / 16.0))
             .py_3()
@@ -1900,6 +1913,82 @@ impl SettingsWindow {
                             .child(description),
                     ),
             )
+    }
+
+    /// Measure the target vault's repository for the size row, once, off the UI thread.
+    ///
+    /// Not routed through the workspace's Git worker: that worker exists to serialise the commands
+    /// that *write* — a `git mv`, a commit, a stage — and this is a read-only `ls-files` plus a walk
+    /// of `.git`, which takes no index lock (`--no-optional-locks`) and cannot interleave badly with
+    /// a write. What it must not do is run on the UI thread, which is where a `ls-files` over a
+    /// vault of ten thousand notes would be felt.
+    fn request_repo_size(&mut self, cx: &mut Context<Self>) {
+        if self.repo_size.is_some() || self.repo_size_in_flight {
+            return;
+        }
+        let Some(root) = self.target_repo_root(cx) else {
+            return;
+        };
+        self.repo_size_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let task = gpui::background_executor()
+                .spawn(async move { crate::git::repo_disk_report(&root) });
+            let report = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.repo_size_in_flight = false;
+                // A walk that failed shows no row: a number the app could not compute is better
+                // absent than guessed, and the reader has no action to take on the error.
+                settings.repo_size = report.ok();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The target vault's root, but only when it actually has a repository.
+    ///
+    /// Without one there is no `.git` to measure and no history to reclaim, so the row would be a
+    /// number about nothing.
+    fn target_repo_root(&self, cx: &App) -> Option<std::path::PathBuf> {
+        let target = self.target_workspace.downcast::<WorkspaceWindow>()?;
+        let workspace = target.read(cx).ok()?;
+        matches!(workspace.git.repo_state, GitRepoState::Ready)
+            .then(|| workspace.vault.root.native.clone())
+    }
+
+    /// The measured size of the repository, with the re-init advice when it is worth giving.
+    ///
+    /// Never a button. Re-initialising throws away the history the vault was paying to keep, and a
+    /// control that does it from a settings row is one mis-click away from the only irreversible
+    /// thing this app could offer. The row states the numbers and the recommendation; the reader
+    /// acts on it with their own tools.
+    fn repository_size_row(&self) -> Option<gpui::Div> {
+        let report = self.repo_size?;
+        let warning = report.suggests_reinit();
+        Some(
+            div()
+                .min_h(rems(74.0 / 16.0))
+                .py_3()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(ui_text_px(&self.settings, 12.5))
+                        .text_color(if warning { WARNING } else { TEXT })
+                        .child("Repository size"),
+                )
+                .child(
+                    div()
+                        .text_size(ui_text_px(&self.settings, 10.5))
+                        // Wrapped and a little looser than the one-line rows above: the advice is a
+                        // whole sentence, and a sentence at the row's own line height is a wall.
+                        .line_height(rems(1.25))
+                        .text_color(if warning { WARNING } else { TEXT_MUTED })
+                        .child(repository_size_note(report)),
+                ),
+        )
     }
 
     fn nav_item(
@@ -2571,7 +2660,7 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             "Floating sidebars",
-                            "Reveal a side panel as a floating overlay when the pointer reaches that window edge, instead of keeping it in the layout — the editor gets the whole width. Each panel shows the mode it was last in. Off is the ordinary shell.",
+                            "When a side panel is hidden, reaching that window edge slides it in as an inset, rounded overlay — the editor keeps the whole width. A panel that is shown stays docked where it is, and each overlay shows the mode its panel was last in. Off is the ordinary shell, with hidden panels staying hidden.",
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -3021,6 +3110,12 @@ impl SettingsWindow {
                             }),
                         )),
                     );
+                // The repository-size note is the one row in this section that is measured rather
+                // than configured, so it is appended only once the worker has answered — an empty
+                // row that fills in a frame later is worse than a row that appears a frame later.
+                if let Some(row) = self.repository_size_row() {
+                    card = card.child(div().h(px(1.0)).bg(BORDER)).child(row);
+                }
             }
             SettingsSection::UserDictionary => {
                 // Read at paint time rather than cached: this is the one section whose whole content
@@ -3521,6 +3616,12 @@ impl Render for SettingsWindow {
             )
             .child(self.nav_item(SettingsSection::CorePlugins, cx))
             .child(self.nav_item(SettingsSection::CommunityPlugins, cx));
+        // The repository measurement is requested here rather than inside `section_content`, which
+        // borrows `self` immutably, and only for the section that shows it: a `git ls-files` walk
+        // per frame for every section would be a cost paid by readers who never open this one.
+        if self.section == SettingsSection::FilesAndLinks {
+            self.request_repo_size(cx);
+        }
         let content = self.section_content(cx);
         let font_picker = self.render_standalone_font_picker(window, cx);
         div()
@@ -3621,4 +3722,64 @@ fn font_filter_highlights(
             )]
         })
         .unwrap_or_default()
+}
+
+/// The sentence Settings shows about the repository's disk use.
+///
+/// Pure and separate from the row so both branches can be tested without a window. The threshold
+/// itself is `RepoDiskReport::suggests_reinit`'s decision, not this function's: what is decided here
+/// is only what to *say*, and the two must not be able to disagree.
+fn repository_size_note(report: crate::git::RepoDiskReport) -> String {
+    let head = format!(
+        "The .git folder holds {} while the tracked notes total {}.",
+        crate::git::format_bytes(report.git_bytes),
+        crate::git::format_bytes(report.live_bytes)
+    );
+    if !report.suggests_reinit() {
+        return head;
+    }
+    let ratio = report.git_bytes / report.live_bytes.max(1);
+    format!(
+        "{head} That is about {ratio} times the notes themselves, so most of it is the history of \
+files this vault no longer has. Re-initialising the repository would reclaim it — InkVault never \
+does that on its own."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::RepoDiskReport;
+
+    #[test]
+    fn a_repository_inside_the_threshold_gets_numbers_and_no_advice() {
+        let note = repository_size_note(RepoDiskReport {
+            git_bytes: 4 * 1024 * 1024,
+            live_bytes: 900 * 1024,
+            trash_bytes: 0,
+        });
+        assert!(note.starts_with("The .git folder holds 4.0 MB"));
+        assert!(note.contains("900.0 KB"));
+        assert!(
+            !note.contains("Re-initialising"),
+            "advice without a problem is noise: {note:?}"
+        );
+    }
+
+    #[test]
+    fn a_bloated_repository_is_told_the_ratio_and_that_nothing_happens_automatically() {
+        let note = repository_size_note(RepoDiskReport {
+            git_bytes: 1_200 * 1024 * 1024,
+            live_bytes: 30 * 1024 * 1024,
+            trash_bytes: 0,
+        });
+        assert!(note.contains("1.17 GB"), "{note:?}");
+        assert!(note.contains("30.0 MB"), "{note:?}");
+        assert!(note.contains("about 40 times"), "{note:?}");
+        assert!(note.contains("Re-initialising"), "{note:?}");
+        assert!(
+            note.contains("never does that on its own"),
+            "the advice must not read as an offer to do it: {note:?}"
+        );
+    }
 }

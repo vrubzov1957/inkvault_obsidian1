@@ -122,8 +122,14 @@ pub fn ordered_paths(
     paths
 }
 
-/// Project every supported file into a one-level list. Folder hierarchy remains filesystem
+/// Project every note into a one-level list. Folder hierarchy remains filesystem
 /// authority; this view intentionally omits folders and owns an independent manual order.
+///
+/// Images are omitted too, and that is a statement about the *view*, not about the files: the
+/// tree is the surface that shows everything the vault scan found, while the flat list is the
+/// reader's queue of *notes*. A picture has no body to preview, no links to follow and nothing
+/// the flat view's two-line rows could say about it, so a picture there was noise — it lives in
+/// the tree, where opening it previews it.
 #[must_use]
 pub fn flat_files_with_manual_order(
     tree: &VaultTreeSnapshot,
@@ -138,7 +144,7 @@ pub fn flat_files_with_manual_order(
     let mut files = tree
         .nodes
         .iter()
-        .filter(|node| !matches!(&node.kind, VaultNodeKind::Folder))
+        .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
         .cloned()
         .collect::<Vec<_>>();
     files.sort_by(|a, b| compare_flat_nodes(a, b, sort_mode, &manual_rank));
@@ -524,6 +530,31 @@ mod tests {
         assert_eq!(
             ordered_flat_file_paths(&tree, TreeSortMode::Manual, &manual),
             manual.to_vec()
+        );
+    }
+
+    #[test]
+    fn the_flat_list_is_notes_only_and_leaves_images_to_the_tree() {
+        // An image in the flat list was noise: no body, no preview line, nothing the two-line
+        // row could say. The tree is the surface that shows (and previews) it.
+        let mut picture = node(4, "picture.png", false, None);
+        picture.kind = VaultNodeKind::Image(inkvault_core::vault::ImageKind::Png);
+        let tree = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from([node(1, "a.md", false, None), picture]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        };
+        let names = flat_files_with_manual_order(&tree, TreeSortMode::NameAscending, &[])
+            .into_iter()
+            .map(|node| node.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["a.md"]);
+        // The tree's own ordering still sees the image: the exclusion is the flat view's choice,
+        // not the snapshot's.
+        assert_eq!(
+            ordered_paths(&tree, TreeSortMode::NameAscending, &[]).len(),
+            2
         );
     }
 

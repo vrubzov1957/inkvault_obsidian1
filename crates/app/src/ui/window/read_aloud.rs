@@ -835,6 +835,13 @@ impl WorkspaceWindow {
     /// chunk, and a reader who asks to be taken to the voice once has asked for a move, not for the
     /// mode.
     fn follow_read_aloud_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The speaker is the player's other door (iteration 82, item J): it reveals the spoken note
+        // *and* the row that describes it, because a reader who reaches for "where is that voice"
+        // is asking to see the controls as much as the sentence. `read_aloud_player_visible` then
+        // answers true — the active document is now the spoken one — so setting the flag is the
+        // whole of it.
+        self.read_aloud_panel_open = true;
+        self.read_aloud_settings_open = false;
         // Resolve and focus the note first, and only then place the reader inside it: a caret
         // written before the reveal would land in whatever note happened to be on screen, at an
         // offset that belongs to another document.
@@ -1527,7 +1534,7 @@ impl WorkspaceWindow {
             item,
             cx,
             |color| icons::icon(icons::TTS_SPEAKER, RAIL_ICON_SIZE, color),
-            |this, _, cx| this.toggle_read_aloud_panel(cx),
+            |this, _, _, cx| this.toggle_read_aloud_panel(cx),
         )
     }
 
@@ -1929,13 +1936,50 @@ impl WorkspaceWindow {
             )
     }
 
-    pub(super) fn render_read_aloud_launch_panel(
+    /// Whether the player belongs on screen this frame (iteration 82, item J).
+    ///
+    /// `read_aloud_panel_open` is the reader's own answer ("I have not dismissed it"); the document
+    /// check is the session's. The player is a view of the note that is being read, so it belongs on
+    /// the frame that note is in front of the reader: moving to another tab or file hides it — the
+    /// row would otherwise describe a note that is not on screen — and coming back to the spoken
+    /// note brings it back, because nothing about the session changed while the reader was away.
+    /// A session that has no plan yet (nothing has been started) is not tied to any document, so
+    /// the row is visible wherever the reader opens it from.
+    pub(super) fn read_aloud_player_visible(&self) -> bool {
+        if !self.read_aloud_panel_open {
+            return false;
+        }
+        self.read_aloud
+            .plan
+            .as_ref()
+            .is_none_or(|plan| self.vault.active_document == Some(plan.document_id))
+    }
+
+    /// The Read Aloud player: a composition row of the **editor column** (iteration 82, item J).
+    ///
+    /// Not a floating card — that is what the previous iteration shipped and the reader rejected.
+    /// The row is a sibling of the editor *inside* the editor column, which gives it the three
+    /// properties the report asked for by construction rather than by arithmetic:
+    ///
+    /// * it is exactly the note's width, because the column is the note's width;
+    /// * it lifts only the note, because the sidebars are siblings of the column, not of this row;
+    /// * it sits directly above the find panel and the status bar — the find panel is a row of the
+    ///   window's own column, so from the bottom the order is status bar, find, player, note.
+    ///
+    /// The surface and the top border are the find panel's own (`BG_TAB`, `BORDER`), so the two
+    /// read as one strip of chrome rather than as two unrelated bands.
+    ///
+    /// The two ends are the gestures the report named: `−` minimises (the session, the buffer and
+    /// the render queue keep running; only the row goes away) and `×` stops the session and removes
+    /// the player. Between them: the transport, a compact timeline, and one line of the text being
+    /// spoken — the one thing a reader glancing down needs to know.
+    pub(super) fn render_read_aloud_player(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        if !self.read_aloud_panel_open {
-            return div();
+    ) -> gpui::AnyElement {
+        if !self.read_aloud_player_visible() {
+            return div().into_any_element();
         }
         let provider_name = self
             .read_aloud_backend_from_settings()
@@ -1948,46 +1992,72 @@ impl WorkspaceWindow {
         );
         let preparing = self.read_aloud.status == PlaybackStatus::Preparing;
         if preparing {
-            // The loading glyph is time-derived; request another frame while synthesis is pending
-            // so it remains visibly animated even when no worker event arrives for several seconds.
+            // The loading glyph is time-derived; ask for the next frame while synthesis is pending
+            // so it keeps turning even when no worker event arrives for several seconds.
             window.request_animation_frame();
         }
-        let start_label = if preparing {
-            format!("{} Loading", loading_spinner_glyph())
-        } else if active {
-            "Running".into()
-        } else {
-            "Start".into()
+        let transport_icon = match self.read_aloud.status {
+            PlaybackStatus::Paused => (icons::TTS_PLAY, "Resume"),
+            PlaybackStatus::Error => (icons::TTS_RETRY, "Retry the current chunk"),
+            PlaybackStatus::Preparing | PlaybackStatus::Playing => (icons::TTS_PAUSE, "Pause"),
+            _ => (icons::TTS_PLAY, "Read aloud from the caret"),
         };
-        let has_current = active && self.read_aloud.current().is_some();
         let status = self.read_aloud_status_label();
+        let count = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .map_or(0, |plan| plan.segments.len());
+        let index = self.read_aloud.index.saturating_add(1).min(count.max(1));
         let preview = self
             .read_aloud
             .current()
-            .map(|segment| compact_single_line_preview(&segment.text, 220))
+            .map(|segment| compact_single_line_preview(&segment.text, 400))
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| {
-                "Start reads the current selection or continues from the caret.".into()
+                "Start reads the selection, or continues from the caret.".to_owned()
             });
-        let action = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .h(rems(28.0 / 16.0))
-                .px_2()
-                .rounded_sm()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
-                .text_size(ui_text_px(&self.app.settings, 10.5))
-                .text_color(TEXT_CHROME)
-                .child(label)
-        };
+        let preview = trailing_ellipsis_to_width(
+            window,
+            &preview,
+            460.0 * self.app.settings.ui_zoom,
+            &self.app.settings.ui_font_family,
+            f32::from(ui_text_px(&self.app.settings, 10.5)),
+        );
+        let spoken_doc_mismatch = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|plan| self.vault.active_document != Some(plan.document_id));
+        // Which note this row is reading (iteration 82, item J). The floating card said it in words
+        // and the row must too: the player is tied to one document, and a reader who switched tabs
+        // needs to see *whose* audio is still playing before they decide to stop it. The name is
+        // read from the plan rather than from the active document, because those are exactly the
+        // two that can disagree.
+        let spoken_file = self
+            .read_aloud
+            .plan
+            .as_ref()
+            .and_then(|plan| self.vault.documents.get(&plan.document_id))
+            .map(|document| {
+                document
+                    .relative_path
+                    .0
+                    .file_name()
+                    .map(|name| name.to_owned())
+                    .unwrap_or_else(|| document.relative_path.0.as_str().to_owned())
+            });
+        let render_jobs = self.read_aloud_render_count();
+        let render_queue_lines = self.read_aloud_render_queue_lines();
+        let render_active = self.read_aloud_recording.status == RecordingStatus::Rendering;
+        // Read out here because the file chip is built inside a closure: `self` is borrowed
+        // immutably there, and asking the settings for a size inside it would need a second
+        // borrow of the same field while the row is being assembled.
+        let file_text_size = ui_text_px(&self.app.settings, 10.0);
         let icon_button = |id: &'static str, path: &'static str, tooltip: &'static str| {
             div()
                 .id(id)
-                .size(rems(28.0 / 16.0))
+                .size(rems(26.0 / 16.0))
                 .rounded_sm()
                 .flex()
                 .items_center()
@@ -2000,111 +2070,54 @@ impl WorkspaceWindow {
                     })
                     .into()
                 })
-                .child(icons::icon(path, 16.0, ICON_MUTED))
+                .child(icons::icon(path, 15.0, ICON_MUTED))
         };
-        let render_jobs = self.read_aloud_render_count();
-        let render_label = if render_jobs == 0 {
-            "Render file".to_owned()
-        } else {
-            format!("Render file ({render_jobs})")
-        };
-        let render_queue_lines = self.read_aloud_render_queue_lines();
-        // Render-to-file is a long, GPU-backed lane that used to be visible only through a hover
-        // tooltip: no way to see what was pending, and no way to stop what was running.
-        let render_active = self.read_aloud_recording.status == RecordingStatus::Rendering;
-        let render_queued = self.read_aloud_render_queue.len();
-        let render_status = self.read_aloud_recording_debug_line();
-        let render_active_name = self
-            .read_aloud_recording_name
-            .as_ref()
-            .map(|name| middle_ellipsis(name, 42));
-        let render_queue_detail: Vec<SharedString> = {
-            const RENDER_QUEUE_DETAIL_LIMIT: usize = 6;
-            let mut lines: Vec<SharedString> = self
-                .read_aloud_render_queue
-                .iter()
-                .take(RENDER_QUEUE_DETAIL_LIMIT)
-                .map(|job| {
-                    SharedString::from(format!(
-                        "Queued: {}  0/{}",
-                        middle_ellipsis(&job.file_name, 42),
-                        job.total
-                    ))
-                })
-                .collect();
-            if self.read_aloud_render_queue.len() > RENDER_QUEUE_DETAIL_LIMIT {
-                lines.push(SharedString::from(format!(
-                    "+{} more",
-                    self.read_aloud_render_queue.len() - RENDER_QUEUE_DETAIL_LIMIT
-                )));
-            }
-            lines
-        };
-        let start_action = div()
-            .id("read-aloud-launch-start")
-            .h(rems(28.0 / 16.0))
-            .px_2()
+        // The transport is one cluster, and the primary control is the same button in every state:
+        // an idle session starts, a playing one pauses, a paused one resumes, a failed chunk
+        // retries. One control, one meaning — "carry on from here".
+        let primary = div()
+            .id("read-aloud-player-primary")
+            .size(rems(28.0 / 16.0))
             .rounded_sm()
             .flex()
             .items_center()
             .justify_center()
-            .text_size(ui_text_px(&self.app.settings, 10.5))
-            // The active state is carried by the label colour alone. An accent-tinted fill behind
-            // the blue "Running" label read as a red error background rather than a status, so the
-            // control keeps the panel surface and only the text changes.
-            .text_color(if active { LINK } else { TEXT_CHROME })
-            .child(start_label);
-        let start_action = if active {
-            // Active playback/preparation owns this control. Keeping it non-clickable prevents a
-            // second session from being queued while the first request is still in flight.
-            start_action
-        } else {
-            start_action
-                .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
-                .on_click(cx.listener(|this, _, _, cx| this.start_read_aloud_from_ui(cx)))
-        };
-        let spoken_doc_mismatch = self
-            .read_aloud
-            .plan
-            .as_ref()
-            .is_some_and(|plan| self.vault.active_document != Some(plan.document_id));
-        let count = self
-            .read_aloud
-            .plan
-            .as_ref()
-            .map_or(0, |plan| plan.segments.len());
-        let index = self.read_aloud.index.saturating_add(1).min(count);
-        let spoken_file = self.read_aloud.plan.as_ref().and_then(|plan| {
-            self.vault.documents.get(&plan.document_id).map(|document| {
-                let fallback = document.relative_path.file_name();
-                let name = self.display_name_for_path(&document.relative_path, fallback);
-                let display = trailing_ellipsis_to_width(
-                    window,
-                    &name,
-                    190.0 * self.app.settings.ui_zoom,
-                    &self.app.settings.ui_font_family,
-                    f32::from(ui_text_px(&self.app.settings, 10.0)),
-                );
-                (display, document.relative_path.0.to_string())
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(transport_icon.1),
+                })
+                .into()
             })
-        });
-        let mut buffer_health = div().flex().items_center().gap(rems(5.0 / 16.0));
-        for offset in 0..4 {
-            buffer_health = buffer_health.child(
+            .child(if preparing {
                 div()
-                    .size(rems(7.0 / 16.0))
-                    .rounded_full()
-                    .bg(self.read_aloud_buffer_state_color(offset)),
-            );
-        }
-
-        const READ_ALOUD_TIMELINE_BUCKETS: usize = 120;
-        let bucket_count = count.clamp(1, READ_ALOUD_TIMELINE_BUCKETS);
+                    .text_size(ui_text_px(&self.app.settings, 11.0))
+                    .text_color(TEXT_MUTED)
+                    .child(loading_spinner_glyph())
+                    .into_any_element()
+            } else {
+                icons::icon(transport_icon.0, 16.0, if active { ACCENT } else { TEXT })
+                    .into_any_element()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if matches!(
+                    this.read_aloud.status,
+                    PlaybackStatus::Idle | PlaybackStatus::Finished
+                ) {
+                    this.start_read_aloud_from_ui(cx);
+                } else {
+                    this.toggle_read_aloud(cx);
+                }
+            }));
+        // A compact timeline: the same buckets the floating card drew, at a width that fits a row.
+        // Fewer buckets rather than narrower ones — a 1 px cell is a tooltip target nobody can hit.
+        const PLAYER_TIMELINE_BUCKETS: usize = 44;
+        let bucket_count = count.clamp(1, PLAYER_TIMELINE_BUCKETS);
         let mut timeline = div()
-            .min_w(rems(80.0 / 16.0))
-            .flex_1()
-            .h(rems(18.0 / 16.0))
+            .flex_none()
+            .w(rems(150.0 / 16.0))
+            .h(rems(14.0 / 16.0))
             .flex()
             .items_center()
             .gap(rems(1.0 / 16.0));
@@ -2123,453 +2136,327 @@ impl WorkspaceWindow {
                     start
                 };
                 let color = self.read_aloud_timeline_bucket_color(start, end);
-                let tooltip = if end == start + 1 {
-                    format!(
-                        "Chunk {} of {} · click to seek · green/blue = buffered",
-                        start + 1,
-                        count
-                    )
-                } else {
-                    format!(
-                        "Chunks {}–{} of {} · click to seek · green/blue = buffered",
-                        start + 1,
-                        end,
-                        count
-                    )
-                };
                 timeline = timeline.child(
                     div()
-                        .id(("read-aloud-timeline-bucket", bucket_index))
+                        .id(("read-aloud-player-bucket", bucket_index))
                         .min_w(rems(1.0 / 16.0))
                         .flex_1()
-                        .h(rems(8.0 / 16.0))
+                        .h(rems(7.0 / 16.0))
                         .rounded_sm()
                         .bg(color)
                         .when(contains_current, |cell| {
                             cell.border_1().border_color(ACCENT)
                         })
                         .cursor_pointer()
-                        .tooltip(move |_, app| {
-                            app.new(|_| ControlTooltip {
-                                text: SharedString::from(tooltip.clone()),
-                            })
-                            .into()
-                        })
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.seek_read_aloud_to(target, cx)),
                         ),
                 );
             }
         }
-
-        div()
-            .absolute()
-            .left(rems(24.0 / 16.0))
-            .right(rems(24.0 / 16.0))
-            .bottom(rems(38.0 / 16.0))
+        let mut buffer_health = div()
+            .flex_none()
             .flex()
-            .justify_center()
-            .child(
+            .items_center()
+            .gap(rems(3.0 / 16.0));
+        for offset in 0..4 {
+            buffer_health = buffer_health.child(
                 div()
-                    .w(rems(720.0 / 16.0))
-                    .max_w_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(BORDER)
-                    .bg(BG_TAB)
-                    .shadow_lg()
-                    .occlude()
+                    .size(rems(5.0 / 16.0))
+                    .rounded_full()
+                    .bg(self.read_aloud_buffer_state_color(offset)),
+            );
+        }
+        let render_strip =
+            (render_active || render_jobs > 0).then(|| {
+                let render_status = self.read_aloud_recording_debug_line();
+                div()
+                    .w_full()
+                    .h(rems(22.0 / 16.0))
                     .px_3()
-                    .py_2()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_2()
+                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                    .text_color(if render_active { LINK } else { TEXT_MUTED })
+                    .child(if render_active {
+                        "Rendering to file"
+                    } else {
+                        "Render queue"
+                    })
                     .child(
                         div()
-                            .w_full()
+                            .min_w(rems(0.0 / 16.0))
+                            .flex_1()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(render_status),
+                    )
+                    .when(render_active, |row| {
+                        row.child(
+                            div()
+                                .id("read-aloud-render-cancel")
+                                .px_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_HOVER))
+                                .child("Cancel render")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.cancel_read_aloud_render(cx)),
+                                ),
+                        )
+                    })
+                    .when(render_jobs > 0, |row| {
+                        row.child(
+                            div()
+                                .id("read-aloud-render-clear")
+                                .px_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_HOVER))
+                                .child("Clear queue")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_read_aloud_render_queue(cx)
+                                })),
+                        )
+                    })
+            });
+        div()
+            .id("read-aloud-player")
+            .w_full()
+            .flex_none()
+            .bg(BG_TAB)
+            .border_t_1()
+            .border_color(BORDER)
+            .flex()
+            .flex_col()
+            .when_some(render_strip, |column, strip| column.child(strip))
+            .child(
+                div()
+                    .w_full()
+                    .h(rems(40.0 / 16.0))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    // The row is chrome that pushes the note: a press on it must not reach the editor and
+                    // drop the keyboard, which is the same rule the find panel follows.
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                    .child(
+                        div()
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("read-aloud-launch-provider")
-                                    .min_w(rems(0.0 / 16.0))
-                                    .flex_1()
-                                    .h(rems(30.0 / 16.0))
-                                    .px_2()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(BORDER)
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(BG_HOVER))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cycle_read_aloud_provider(cx)
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(ui_text_px(&self.app.settings, 9.5))
-                                            .text_color(TEXT_MUTED)
-                                            .child("Provider"),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w(rems(0.0 / 16.0))
-                                            .flex_1()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(ui_text_px(&self.app.settings, 11.0))
-                                            .text_color(TEXT)
-                                            .child(provider_name),
-                                    )
-                                    .child(div().flex_none().text_color(TEXT_MUTED).child("⌄")),
-                            )
-                            .child(start_action)
-                            .when(active, |row| {
-                                row.child(action("read-aloud-launch-stop", "Stop").on_click(
-                                    cx.listener(|this, _, _, cx| this.stop_read_aloud(cx)),
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .id("read-aloud-launch-render")
-                                    .h(rems(28.0 / 16.0))
-                                    .px_2()
-                                    .rounded_sm()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(BG_HOVER))
-                                    .text_size(ui_text_px(&self.app.settings, 10.5))
-                                    .text_color(if render_jobs > 0 { LINK } else { TEXT_CHROME })
-                                    .child(render_label)
-                                    .tooltip(move |_, app| {
-                                        app.new(|_| TtsRenderQueueTooltip {
-                                            lines: render_queue_lines.clone(),
-                                        })
-                                        .into()
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_read_aloud_recording(cx)
-                                    })),
-                            )
-                            .when(has_current, |row| {
-                                row.child(
-                                    div()
-                                        .id("read-aloud-to-file")
-                                        .h(rems(28.0 / 16.0))
-                                        .px_2()
-                                        .rounded_sm()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(BG_HOVER))
-                                        .text_size(ui_text_px(&self.app.settings, 10.5))
-                                        .text_color(if spoken_doc_mismatch {
-                                            LINK
-                                        } else {
-                                            TEXT_CHROME
-                                        })
-                                        .child("To file")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.jump_to_current_read_aloud_chunk(cx)
-                                        })),
-                                )
-                            })
+                            .gap(rems(1.0 / 16.0))
                             .child(
                                 icon_button(
-                                    "read-aloud-launch-settings",
-                                    icons::SETTINGS,
-                                    "Read Aloud settings",
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.open_read_aloud_settings(cx)),
-                                ),
-                            )
-                            .child(
-                                icon_button(
-                                    "read-aloud-minimize",
-                                    icons::READ_ALOUD_MINIMIZE,
-                                    "Minimize Read Aloud",
+                                    "read-aloud-previous-paragraph",
+                                    icons::TTS_PREVIOUS_PARAGRAPH,
+                                    "Previous paragraph",
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| {
-                                        this.minimize_read_aloud_panel(cx)
+                                        this.move_read_aloud(-1, true, cx)
                                     }),
                                 ),
                             )
                             .child(
                                 icon_button(
-                                    "read-aloud-close",
-                                    icons::CLOSE,
-                                    "Close and stop Read Aloud",
+                                    "read-aloud-previous",
+                                    icons::TTS_PREVIOUS,
+                                    "Previous chunk",
                                 )
                                 .on_click(
-                                    cx.listener(|this, _, _, cx| this.close_read_aloud_panel(cx)),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.move_read_aloud(-1, false, cx)
+                                    }),
+                                ),
+                            )
+                            .child(primary)
+                            .child(
+                                icon_button("read-aloud-next", icons::TTS_NEXT, "Next chunk")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.move_read_aloud(1, false, cx)
+                                    })),
+                            )
+                            .child(
+                                icon_button(
+                                    "read-aloud-next-paragraph",
+                                    icons::TTS_NEXT_PARAGRAPH,
+                                    "Next paragraph",
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.move_read_aloud(1, true, cx)),
                                 ),
                             ),
                     )
-                    .when(render_active || render_queued > 0, |panel| {
-                        panel.child(
+                    // The file being read, before the provider: the reader asked for the row to be
+                    // tied to a note, and this is the only thing in it that answers "which note".
+                    // Muted when it is the note in front of the reader, a warning when it is not —
+                    // the same signal `spoken_doc_mismatch` carries to the stop control.
+                    //
+                    // The chip is the row's *first* consumer of width, and the only one allowed
+                    // to collapse: on a narrow window the transport, the timeline and the six
+                    // right-hand icons are all inflexible, so a name that refused to shrink
+                    // pushed the close and minimise buttons off the row. It shrinks before
+                    // anything else and may go all the way to zero — the tab still names the
+                    // note, and the mismatch warning rides the jump icon.
+                    .when_some(spoken_file, |row, name| {
+                        row.child(
                             div()
-                                .w_full()
-                                .rounded_md()
+                                .id("read-aloud-spoken-file")
+                                .min_w(rems(0.0 / 16.0))
+                                .max_w(rems(140.0 / 16.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(file_text_size)
+                                .text_color(if spoken_doc_mismatch {
+                                    WARNING
+                                } else {
+                                    TEXT_MUTED
+                                })
+                                .child(name),
+                        )
+                    })
+                    // The provider chip answers "whose voice is this" and is the control that
+                    // cycles it. It belongs to the *planning* stage: once the plan is running
+                    // the choice is made and the width is worth more than the label, so the
+                    // chip leaves the row and comes back when playback ends.
+                    .when(!active, |row| {
+                        row.child(
+                            div()
+                                .id("read-aloud-player-provider")
+                                .min_w(rems(0.0 / 16.0))
+                                .h(rems(24.0 / 16.0))
+                                .px_2()
+                                .rounded_sm()
                                 .border_1()
                                 .border_color(BORDER)
-                                .px_2()
-                                .py_1()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_HOVER))
                                 .flex()
-                                .flex_col()
+                                .items_center()
                                 .gap_1()
+                                .tooltip({
+                                    let provider_name = provider_name.clone();
+                                    move |_, app| {
+                                        app.new(|_| ControlTooltip {
+                                            text: SharedString::from(format!(
+                                                "{provider_name} — click to cycle the TTS provider"
+                                            )),
+                                        })
+                                        .into()
+                                    }
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.cycle_read_aloud_provider(cx)
+                                    }),
+                                )
                                 .child(
                                     div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_size(ui_text_px(&self.app.settings, 10.0))
-                                                .text_color(if render_active {
-                                                    LINK
-                                                } else {
-                                                    TEXT_MUTED
-                                                })
-                                                .child(if render_active {
-                                                    "Rendering to file"
-                                                } else {
-                                                    "Render queue"
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w(rems(0.0 / 16.0))
-                                                .flex_1()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_size(ui_text_px(&self.app.settings, 10.0))
-                                                .text_color(TEXT_MUTED)
-                                                .child(render_status.clone()),
-                                        )
-                                        .when(render_active, |row| {
-                                            row.child(
-                                                action("read-aloud-render-cancel", "Cancel render")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.cancel_read_aloud_render(cx)
-                                                    })),
-                                            )
-                                        })
-                                        .when(render_queued > 0, |row| {
-                                            row.child(
-                                                action("read-aloud-render-clear", "Clear queue")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.clear_read_aloud_render_queue(cx)
-                                                    })),
-                                            )
-                                        }),
-                                )
-                                .when_some(render_active_name, |column, name| {
-                                    column.child(
-                                        div()
-                                            .w_full()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_size(ui_text_px(&self.app.settings, 9.5))
-                                            .text_color(TEXT_MUTED)
-                                            .child(format!("Active: {name}")),
-                                    )
-                                })
-                                .children(render_queue_detail.iter().cloned().map(|line| {
-                                    div()
-                                        .w_full()
+                                        .max_w(rems(130.0 / 16.0))
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .text_size(ui_text_px(&self.app.settings, 9.5))
-                                        .text_color(TEXT_MUTED)
-                                        .child(line)
-                                })),
+                                        .text_size(ui_text_px(&self.app.settings, 10.0))
+                                        .text_color(TEXT_CHROME)
+                                        .child(provider_name),
+                                ),
                         )
                     })
                     .child(
                         div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(ui_text_px(&self.app.settings, 10.0))
-                            .text_color(TEXT_MUTED)
-                            .child(status)
-                            .when(active, |row| {
-                                row.child(format!("{index}/{count}"))
-                                    .child(buffer_health)
-                                    .child(if self.read_aloud.follow {
-                                        "Follow on"
-                                    } else {
-                                        "Follow off"
-                                    })
-                            })
-                            .child(format!(
-                                "Chunk target {} chars",
-                                self.app.settings.read_aloud.chunk_target_chars
-                            ))
-                            .when_some(spoken_file, |row, (file_name, full_path)| {
-                                row.child("—").child(
-                                    div()
-                                        .id("read-aloud-spoken-file")
-                                        .min_w(rems(0.0 / 16.0))
-                                        .max_w(rems(190.0 / 16.0))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .child(file_name)
-                                        .tooltip(move |_, app| {
-                                            app.new(|_| ControlTooltip {
-                                                text: SharedString::from(full_path.clone()),
-                                            })
-                                            .into()
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(BG_CODE)
+                            .min_w(rems(0.0 / 16.0))
+                            .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_size(ui_text_px(&self.app.settings, 11.5))
-                            .text_color(TEXT)
+                            .text_size(ui_text_px(&self.app.settings, 10.5))
+                            .text_color(if active { TEXT } else { TEXT_MUTED })
                             .child(preview),
                     )
-                    .when(active, |panel| {
-                        panel.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(timeline)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            icon_button(
-                                                "read-aloud-previous-paragraph",
-                                                icons::TTS_PREVIOUS_PARAGRAPH,
-                                                "Previous paragraph",
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.move_read_aloud(-1, true, cx)
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            icon_button(
-                                                "read-aloud-previous",
-                                                icons::TTS_PREVIOUS,
-                                                "Previous chunk",
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.move_read_aloud(-1, false, cx)
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            icon_button(
-                                                "read-aloud-toggle",
-                                                if self.read_aloud.status == PlaybackStatus::Paused
-                                                {
-                                                    icons::TTS_PLAY
-                                                } else if self.read_aloud.status
-                                                    == PlaybackStatus::Error
-                                                {
-                                                    icons::TTS_RETRY
-                                                } else {
-                                                    icons::TTS_PAUSE
-                                                },
-                                                if self.read_aloud.status == PlaybackStatus::Paused
-                                                {
-                                                    "Resume"
-                                                } else if self.read_aloud.status
-                                                    == PlaybackStatus::Error
-                                                {
-                                                    "Retry current chunk"
-                                                } else {
-                                                    "Pause"
-                                                },
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.toggle_read_aloud(cx)
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            icon_button(
-                                                "read-aloud-next",
-                                                icons::TTS_NEXT,
-                                                "Next chunk",
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.move_read_aloud(1, false, cx)
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            icon_button(
-                                                "read-aloud-next-paragraph",
-                                                icons::TTS_NEXT_PARAGRAPH,
-                                                "Next paragraph",
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.move_read_aloud(1, true, cx)
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("read-aloud-follow")
-                                                .size(rems(28.0 / 16.0))
-                                                .rounded_sm()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|style| style.bg(BG_HOVER))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.set_read_aloud_follow(
-                                                        !this.read_aloud.follow,
-                                                        cx,
-                                                    )
-                                                }))
-                                                .child(icons::icon(
-                                                    icons::TTS_FOLLOW,
-                                                    16.0,
-                                                    if self.read_aloud.follow {
-                                                        ACCENT
-                                                    } else {
-                                                        ICON_MUTED
-                                                    },
-                                                )),
-                                        ),
-                                ),
+                    .child(timeline)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(ui_text_px(&self.app.settings, 10.0))
+                            .text_color(TEXT_MUTED)
+                            .child(if count > 0 {
+                                format!("{index}/{count}")
+                            } else {
+                                status
+                            }),
+                    )
+                    .child(buffer_health)
+                    .child(
+                        icon_button(
+                            "read-aloud-player-follow",
+                            icons::TTS_FOLLOW,
+                            "Follow the voice",
                         )
-                    }),
+                        .when(self.read_aloud.follow, |button| button.text_color(ACCENT))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_read_aloud_follow(!this.read_aloud.follow, cx)
+                        })),
+                    )
+                    .child(
+                        icon_button(
+                            "read-aloud-player-render",
+                            icons::TTS_SPEAKER,
+                            "Render this note to an audio file",
+                        )
+                        .when(render_jobs > 0 || render_active, |button| {
+                            button.text_color(LINK)
+                        })
+                        .tooltip(move |_, app| {
+                            app.new(|_| TtsRenderQueueTooltip {
+                                lines: render_queue_lines.clone(),
+                            })
+                            .into()
+                        })
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.toggle_read_aloud_recording(cx)),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "read-aloud-player-to-file",
+                            icons::TTS_FOLLOW,
+                            "Go to the spoken position",
+                        )
+                        .when(spoken_doc_mismatch, |button| button.text_color(LINK))
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.jump_to_current_read_aloud_chunk(cx)),
+                        ),
+                    )
+                    .child(
+                        icon_button(
+                            "read-aloud-player-settings",
+                            icons::SETTINGS,
+                            "Read Aloud settings",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_read_aloud_settings(cx))),
+                    )
+                    // The two ends of the row, in the order the report named them: minimise keeps the
+                    // session alive, close stops it and removes the player.
+                    .child(
+                        icon_button(
+                            "read-aloud-player-minimize",
+                            icons::READ_ALOUD_MINIMIZE,
+                            "Minimise — keep playing",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.minimize_read_aloud_panel(cx))),
+                    )
+                    .child(
+                        icon_button(
+                            "read-aloud-player-close",
+                            icons::CLOSE,
+                            "Stop and remove the player",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.close_read_aloud_panel(cx))),
+                    ),
             )
+            .into_any_element()
     }
 
     pub(super) fn render_tts_consent_overlay(&self, cx: &mut Context<Self>) -> gpui::Div {

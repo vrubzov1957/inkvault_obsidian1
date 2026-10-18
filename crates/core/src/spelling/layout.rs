@@ -11,6 +11,8 @@
 //! the standard Russian layout in the order they sit on the keyboard, so `gthtdjl` becomes `перевод`
 //! and `руддщ` becomes `hello`.
 
+use super::{dictionaries::Dictionaries, token::Script};
+
 /// How a single query token looks, in the terms the typo policy cares about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueryTokenClass {
@@ -131,6 +133,48 @@ pub fn keyboard_layout_token(token: &str) -> Option<String> {
     map_keyboard_str(token)
 }
 
+/// The other layout's spelling of a word that was typed in the wrong one (iteration 82, item 81.14).
+///
+/// This is the punto switcher's whole decision, and both halves of it are load-bearing:
+///
+/// * the word as typed must **not** be a word of its own script — otherwise a real English word
+///   (`hello`) would be turned into the Russian letters that happen to sit under the same keys
+///   (`руддщ`), which is a correction nobody asked for;
+/// * the remapped form **must** be a word of the other script — otherwise a nonsense string is
+///   rewritten into a different nonsense string, which is worse than leaving it alone.
+///
+/// A language whose Cargo feature is off is not part of the build, and this returns `None` for it
+/// rather than guessing: with only one dictionary shipped there is no second opinion to have.
+#[must_use]
+pub fn wrong_layout_word(word: &str, dictionaries: &Dictionaries) -> Option<String> {
+    let alternative = keyboard_layout_token(word)?;
+    let own = script_of_word(word)?;
+    let other = script_of_word(&alternative)?;
+    if own == other || !dictionaries.ships(own) || !dictionaries.ships(other) {
+        return None;
+    }
+    if dictionaries.accepts(own, word) {
+        return None;
+    }
+    dictionaries
+        .accepts(other, &alternative)
+        .then_some(alternative)
+}
+
+/// The single script a word belongs to, or `None` when it is mixed or has no letters.
+fn script_of_word(word: &str) -> Option<Script> {
+    if word.is_empty() {
+        return None;
+    }
+    if word.chars().all(is_latin_letter) {
+        Some(Script::Latin)
+    } else if word.chars().all(is_cyrillic_letter) {
+        Some(Script::Cyrillic)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +216,37 @@ mod tests {
         assert_eq!(classify_token("src/lib.rs"), QueryTokenClass::PathLike);
         assert_eq!(classify_token("E0502"), QueryTokenClass::CodeLike);
         assert_eq!(classify_token("архитектура"), QueryTokenClass::NaturalWord);
+    }
+
+    /// The punto switcher's decision, against the real dictionaries.
+    ///
+    /// Skipped rather than failed when a language is not compiled in: with one dictionary there is
+    /// no second opinion to have, and a `--no-default-features` build is a supported configuration.
+    #[test]
+    fn a_word_typed_in_the_wrong_layout_is_converted_and_a_real_word_is_not() {
+        let Ok(dictionaries) = super::super::dictionaries::dictionaries() else {
+            return;
+        };
+        if !dictionaries.ships(Script::Latin) || !dictionaries.ships(Script::Cyrillic) {
+            return;
+        }
+        assert_eq!(
+            wrong_layout_word("ghbdtn", dictionaries).as_deref(),
+            Some("привет")
+        );
+        assert_eq!(
+            wrong_layout_word("ghbdtn vbh", dictionaries),
+            None,
+            "a phrase is not a token"
+        );
+        // A real English word stays: the keys under it spell a nonsense Russian string, and the
+        // guard is that the word as typed is already a word.
+        assert_eq!(wrong_layout_word("hello", dictionaries), None);
+        // A word that is nonsense in both scripts is left alone.
+        assert_eq!(wrong_layout_word("zzzq", dictionaries), None);
+        // A word already in the right layout stays.
+        assert_eq!(wrong_layout_word("привет", dictionaries), None);
+        // A mixed-script token has no single key pairing to apply.
+        assert_eq!(wrong_layout_word("ghbdtnпривет", dictionaries), None);
     }
 }

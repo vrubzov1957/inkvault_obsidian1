@@ -154,6 +154,37 @@ impl VaultPresentationSettings {
 pub struct VaultDocumentMetadata {
     pub path: VaultRelativePath,
     pub language: DocumentLanguage,
+    /// The reader's standing answer to this note's network-image prompt.
+    ///
+    /// Additive and optional, so `VAULT_METADATA_SCHEMA` does not move: a file written before this
+    /// field existed reads as `None`, which means "never asked" — the prompt appears — and an older
+    /// build ignores the key entirely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_images: Option<NetworkImagePolicy>,
+}
+
+/// What one note does with images it would have to fetch over the network.
+///
+/// Deliberately three states, not a boolean: "never asked" is not "no". A boolean would make the
+/// prompt disappear for every note the reader has merely looked at, and a note that arrives later
+/// with new remote images could never be asked about again.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkImagePolicy {
+    /// No answer yet: the note shows the prompt and fetches nothing.
+    #[default]
+    Unset,
+    /// The reader declined. Remote targets stay literal text.
+    Ignore,
+    /// The reader accepted: `http(s)` targets are fetched, as Obsidian does by default.
+    Load,
+}
+
+impl NetworkImagePolicy {
+    #[must_use]
+    pub fn allows_network(self) -> bool {
+        matches!(self, Self::Load)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -205,8 +236,57 @@ impl VaultMetadata {
             document.language = language;
             return true;
         }
+        self.documents.push(VaultDocumentMetadata {
+            path,
+            language,
+            network_images: None,
+        });
+        true
+    }
+
+    /// The reader's standing answer for one note's network images, or `None` when never asked.
+    #[must_use]
+    pub fn document_network_images(&self, path: &VaultRelativePath) -> Option<NetworkImagePolicy> {
         self.documents
-            .push(VaultDocumentMetadata { path, language });
+            .iter()
+            .find(|document| &document.path == path)
+            .and_then(|document| document.network_images)
+    }
+
+    /// Record one note's network-image answer. Returns true only when metadata changed.
+    ///
+    /// The entry is written even for [`NetworkImagePolicy::Unset`] so that a note which previously
+    /// said `Ignore` and was then reset keeps an entry rather than silently falling back to a stale
+    /// one. A note that is only ever left at `Unset` still gets no entry, because
+    /// [`NetworkImagePolicy::Unset`] is the default for a missing entry too.
+    pub fn set_document_network_images(
+        &mut self,
+        path: VaultRelativePath,
+        policy: NetworkImagePolicy,
+    ) -> bool {
+        if let Some(document) = self
+            .documents
+            .iter_mut()
+            .find(|document| document.path == path)
+        {
+            if document.network_images == Some(policy) {
+                return false;
+            }
+            document.network_images = (policy != NetworkImagePolicy::Unset).then_some(policy);
+            return true;
+        }
+        if policy == NetworkImagePolicy::Unset {
+            return false;
+        }
+        // A note can gain this entry before it has any language entry at all. Deriving the language
+        // from the path is what keeps `document_language` answering `None` for a note that never had
+        // an opinion, instead of asserting `Markdown` for a `.txt` file.
+        let language = DocumentLanguage::from_original_path(Path::new(&path.0));
+        self.documents.push(VaultDocumentMetadata {
+            path,
+            language,
+            network_images: Some(policy),
+        });
         true
     }
 

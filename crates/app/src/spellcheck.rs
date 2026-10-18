@@ -1,8 +1,28 @@
 use async_channel::{Receiver, Sender};
 use inkvault_core::{DocumentId, Revision, SourceOffset};
-use std::{collections::BTreeSet, ops::Range, sync::Arc, thread, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
 
-const SPELLCHECK_DEBOUNCE: Duration = Duration::from_millis(180);
+/// The quiet period the *first* pass of a burst no longer waits for.
+///
+/// Iteration 81 debounced before every pass: `recv` → sleep 180 ms → scan. That put 180 ms in front
+/// of the answer the reader was waiting for, on every burst, forever. The debounce is now a
+/// **coalescer**: the first request of a burst is scanned at once, and requests that arrive while a
+/// pass is running are folded into the next pass. This is the floor between two passes, not a delay
+/// in front of the first one (iteration 82, item D).
+const MIN_PASS_INTERVAL: Duration = Duration::from_millis(140);
+/// A document smaller than this is not worth a window: the bookkeeping costs more than the scan.
+const INCREMENTAL_MIN_BYTES: usize = 4 * 1024;
+/// A changed span larger than this share of the document is scanned whole.
+const INCREMENTAL_MAX_SHARE: f32 = 0.5;
+/// How far the scanned window reaches beyond the changed word, in bytes. Enough to keep a language
+/// run and its neighbouring words intact, small enough that the window stays a fraction of a note.
+const WINDOW_MARGIN_BYTES: usize = 96;
 const MAX_MISSPELLINGS: usize = 2_048;
 const MAX_SUGGESTIONS: usize = 10;
 
@@ -44,6 +64,13 @@ pub struct SpellcheckScan {
 pub struct SpellcheckResult {
     pub document_id: DocumentId,
     pub revision: Revision,
+    /// The exact source this answer describes.
+    ///
+    /// The ranges are byte offsets into *this* string, and the buffer may have moved on by the time
+    /// the answer lands. Carrying the text is what lets the receiver rebase the answer onto the
+    /// current buffer instead of discarding it (iteration 82, item D): a pass is allowed to be one
+    /// keystroke behind, it is not allowed to be silently worthless.
+    pub source: Arc<str>,
     pub ranges: Arc<[Range<SourceOffset>]>,
     /// The corrections for the words behind `ranges`, keyed by the word lowercased.
     ///
@@ -91,40 +118,265 @@ impl SpellcheckWorker {
 }
 
 fn worker_loop(rx: Receiver<SpellcheckRequest>, tx: Sender<SpellcheckResult>) {
-    while let Ok(mut request) = rx.recv_blocking() {
-        // Debounce keyboard bursts without ever blocking the GPUI thread. After the quiet period,
-        // drain to the newest revision so stale native spell-check work is intentionally lossy.
-        thread::sleep(SPELLCHECK_DEBOUNCE);
+    let mut memory = SpellcheckMemory::default();
+    // The first request is awaited before the loop starts, so the loop body is one pass plus the
+    // wait for the next request — a single loop rather than a `while let` wrapping a `loop`, which
+    // is the same program written in a shape that reads as if the outer loop could iterate twice.
+    let Ok(mut request) = rx.recv_blocking() else {
+        return;
+    };
+    loop {
+        let started = Instant::now();
+        let result = memory.scan(&request);
+        let _ = tx.send_blocking(result);
+        // Coalesce rather than debounce: block until the next request exists, fold everything
+        // that queued behind it into the newest one, and enforce a floor between two passes so
+        // a held key cannot spawn one `osascript` per character. The reader's first keystroke
+        // after a pause is therefore scanned immediately, which is the whole of item D's
+        // "fast at the start" half — and the floor plus the newest-wins fold is the "gets
+        // slower as typing continues" half.
+        let Ok(next) = rx.recv_blocking() else {
+            return;
+        };
+        request = next;
         while let Ok(newer) = rx.try_recv() {
             request = newer;
         }
-        let outcome = platform_spellcheck(&request.source);
+        let elapsed = started.elapsed();
+        if elapsed < MIN_PASS_INTERVAL {
+            thread::sleep(MIN_PASS_INTERVAL - elapsed);
+        }
+    }
+}
+
+/// The two halves a pass produces and a merge has to splice together: the flagged ranges, and the
+/// corrections for each flagged word. One alias because they always travel as a pair, and the
+/// signature they make written out is four levels of nesting at every call site.
+type ScannedWords = (Vec<Range<SourceOffset>>, Vec<(String, Arc<[String]>)>);
+
+/// What the worker remembers between passes, so a pass can scan the edit instead of the note.
+///
+/// The memory is one document's last answer, not a cache of many: the reader types in one note, and
+/// a map of every note ever checked would grow without a bound the report never asked for. A pass
+/// for another document replaces it.
+#[derive(Default)]
+struct SpellcheckMemory {
+    document_id: Option<DocumentId>,
+    source: Option<Arc<str>>,
+    ranges: Vec<Range<SourceOffset>>,
+    suggestions: Vec<(String, Arc<[String]>)>,
+}
+
+impl SpellcheckMemory {
+    fn scan(&mut self, request: &SpellcheckRequest) -> SpellcheckResult {
+        let window = self.changed_window(&request.source);
+        let (text, base) = match &window {
+            Some(window) => (&request.source[window.clone()], window.start),
+            None => (&request.source[..], 0),
+        };
+        let outcome = platform_spellcheck(text);
         let (ranges, suggestions, error) = match outcome {
-            Ok(scan) => (
-                scan.ranges
+            Ok(scan) => {
+                let scanned = scan
+                    .ranges
                     .into_iter()
                     .take(MAX_MISSPELLINGS)
-                    .filter_map(|range| utf16_range_to_source(&request.source, range))
+                    .filter_map(|range| utf16_range_to_source(text, range))
+                    .map(|range| {
+                        SourceOffset(range.start.0 + base)..SourceOffset(range.end.0 + base)
+                    })
                     .filter(|range| !word_is_claimed(&request.source, range, &request.claimed))
-                    .collect::<Vec<_>>()
-                    .into(),
-                normalize_suggestions(scan.suggestions).into(),
-                None,
-            ),
-            Err(error) => (
-                Arc::<[Range<SourceOffset>]>::from([]),
-                Arc::<[(String, Arc<[String]>)]>::from([]),
-                Some(error),
-            ),
+                    .collect::<Vec<_>>();
+                let scanned_suggestions = normalize_suggestions(scan.suggestions);
+                let (ranges, suggestions) = match window {
+                    Some(window) => {
+                        self.merge(window, scanned, scanned_suggestions, &request.source)
+                    }
+                    None => (scanned, scanned_suggestions),
+                };
+                (ranges, suggestions, None)
+            }
+            Err(error) => (Vec::new(), Vec::new(), Some(error)),
         };
-        let _ = tx.send_blocking(SpellcheckResult {
+        if error.is_none() {
+            self.document_id = Some(request.document_id);
+            self.source = Some(request.source.clone());
+            self.ranges = ranges.clone();
+            self.suggestions = suggestions.clone();
+        }
+        SpellcheckResult {
             document_id: request.document_id,
             revision: request.revision,
-            ranges,
-            suggestions,
+            source: request.source.clone(),
+            ranges: ranges.into(),
+            suggestions: suggestions.into(),
             error,
-        });
+        }
     }
+
+    /// The byte span a pass has to re-scan, or `None` when the whole document should be scanned.
+    ///
+    /// The span is the difference between the remembered text and the new one — common prefix and
+    /// common suffix — widened to word boundaries and by [`WINDOW_MARGIN_BYTES`], because a window
+    /// that cuts a word in half asks the checker about a word that does not exist. Widening is what
+    /// keeps the *language-run* logic honest too: a run is a stretch of one script, and a window
+    /// that starts inside a Cyrillic word would present a truncated token to a Latin dictionary.
+    ///
+    /// `None` is the honest answer for everything the shortcut cannot improve: no memory, another
+    /// document, a small note, an unchanged text, or an edit so large that scanning it whole is
+    /// cheaper than rebasing around it.
+    fn changed_window(&self, new: &str) -> Option<Range<usize>> {
+        let old = self.source.as_deref()?;
+        if self.document_id.is_none() || old == new || new.len() < INCREMENTAL_MIN_BYTES {
+            return None;
+        }
+        let (prefix, suffix) = common_affixes(old, new);
+        let mut start = expand_left_to_word(new, prefix);
+        let mut end = expand_right_to_word(new, new.len() - suffix);
+        start = start.saturating_sub(WINDOW_MARGIN_BYTES);
+        while start > 0 && !new.is_char_boundary(start) {
+            start -= 1;
+        }
+        end = end.saturating_add(WINDOW_MARGIN_BYTES).min(new.len());
+        while end < new.len() && !new.is_char_boundary(end) {
+            end += 1;
+        }
+        if end <= start {
+            return None;
+        }
+        if (end - start) as f32 > new.len() as f32 * INCREMENTAL_MAX_SHARE {
+            return None;
+        }
+        Some(start..end)
+    }
+
+    /// Fold a window's answer into the remembered one.
+    ///
+    /// Three regions, and each has exactly one rule: ranges entirely before the window are
+    /// untouched, ranges entirely after it move by the window's length change, and ranges that
+    /// touch it are dropped because the new scan is their authority. Dropping is not a guess — a
+    /// range that straddles the edit has a start or an end the edit may have moved, and the new
+    /// scan has just answered for that region.
+    fn merge(
+        &self,
+        window: Range<usize>,
+        scanned: Vec<Range<SourceOffset>>,
+        scanned_suggestions: Vec<(String, Arc<[String]>)>,
+        new_source: &str,
+    ) -> ScannedWords {
+        let old_len = self
+            .source
+            .as_ref()
+            .map_or(new_source.len(), |text| text.len());
+        let delta = new_source.len() as isize - old_len as isize;
+        let mut merged = Vec::with_capacity(self.ranges.len() + scanned.len());
+        for range in &self.ranges {
+            if range.end.0 <= window.start {
+                merged.push(range.clone());
+            } else if range.start.0 >= window.end {
+                let start = (range.start.0 as isize + delta).max(0) as usize;
+                let end = (range.end.0 as isize + delta).max(0) as usize;
+                merged.push(SourceOffset(start)..SourceOffset(end));
+            }
+        }
+        merged.extend(scanned);
+        merged.sort_by_key(|range| range.start.0);
+        merged.dedup();
+
+        let mut suggestions: HashMap<String, Arc<[String]>> = self
+            .suggestions
+            .iter()
+            .map(|(word, list)| (word.clone(), list.clone()))
+            .collect();
+        for (word, list) in scanned_suggestions {
+            suggestions.insert(word, list);
+        }
+        // Only the words the merged ranges still name keep a correction list: a list whose range
+        // the edit consumed describes a word the menu can no longer be opened on, and leaving it
+        // behind would grow the cache with entries nothing can reach.
+        let mut ordered = Vec::with_capacity(merged.len());
+        let mut seen = BTreeSet::new();
+        for range in &merged {
+            let Some(word) = new_source.get(range.start.0..range.end.0) else {
+                continue;
+            };
+            let key = word.to_lowercase();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(list) = suggestions.remove(&key) {
+                ordered.push((key, list));
+            }
+        }
+        (merged, ordered)
+    }
+}
+
+/// The common prefix and suffix of two strings, in bytes, on character boundaries.
+///
+/// Public so the receiver of a pass can rebase an answer it can no longer apply verbatim onto the
+/// buffer that replaced it; the diff must be the *same* diff on both sides, or the two would
+/// disagree about which ranges survived.
+pub fn common_affixes_for_rebase(old: &str, new: &str) -> (usize, usize) {
+    common_affixes(old, new)
+}
+
+fn common_affixes(old: &str, new: &str) -> (usize, usize) {
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    let mut prefix = 0;
+    while prefix < old_bytes.len()
+        && prefix < new_bytes.len()
+        && old_bytes[prefix] == new_bytes[prefix]
+    {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let room = old_bytes.len().min(new_bytes.len()).saturating_sub(prefix);
+    let mut suffix = 0;
+    while suffix < room
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    (prefix, suffix)
+}
+
+fn expand_left_to_word(text: &str, mut index: usize) -> usize {
+    while index > 0 {
+        let Some(ch) = text[..index].chars().next_back() else {
+            break;
+        };
+        if !is_word_char(ch) {
+            break;
+        }
+        index -= ch.len_utf8();
+    }
+    index
+}
+
+fn expand_right_to_word(text: &str, mut index: usize) -> usize {
+    while index < text.len() {
+        let Some(ch) = text[index..].chars().next() else {
+            break;
+        };
+        if !is_word_char(ch) {
+            break;
+        }
+        index += ch.len_utf8();
+    }
+    index
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '\'' || ch == '’' || ch == '-'
 }
 
 /// The corrections worth offering for `word`, from whatever list the platform handed back.
@@ -327,5 +579,99 @@ mod tests {
         // "there is nothing to offer" from "nobody has asked yet".
         assert_eq!(normalized[1].0, "sentnce");
         assert!(normalized[1].1.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    fn memory(source: &str, ranges: Vec<Range<SourceOffset>>) -> SpellcheckMemory {
+        SpellcheckMemory {
+            document_id: Some(DocumentId(1)),
+            source: Some(Arc::from(source)),
+            ranges,
+            suggestions: Vec::new(),
+        }
+    }
+
+    /// The window is the edit, not the note: it has to contain the changed word and be a fraction
+    /// of the document. A window that covered the whole note would make every pass a full pass,
+    /// which is the defect the shortcut exists to remove.
+    #[test]
+    fn the_scan_window_is_the_edited_word_and_not_the_document() {
+        let old = format!(
+            "{}\n\nThe quick brown fox jumps over the lazy dog.\n\n{}",
+            "Lorum ipsum dolor sit amet. ".repeat(200),
+            "Consectetur adipiscing elit. ".repeat(200)
+        );
+        let new = old.replace("brown", "browne");
+        let memory = memory(&old, Vec::new());
+        let window = memory
+            .changed_window(&new)
+            .expect("a one-word edit in a long note must be scannable as a window");
+        assert!(
+            new[window.clone()].contains("browne"),
+            "{:?}",
+            &new[window.clone()]
+        );
+        assert!(
+            window.len() * 4 < new.len(),
+            "the window is {} of {} bytes",
+            window.len(),
+            new.len()
+        );
+    }
+
+    /// A word the window does not touch keeps its range; a word after the edit moves by the edit's
+    /// length change; and a range inside the window is answered by the new scan alone.
+    #[test]
+    fn a_window_pass_keeps_the_ranges_outside_it_and_shifts_the_ones_after_it() {
+        let old = "smaple one two three four sentnce";
+        let new = "smaple one two three fours sentnce"; // one byte longer before `sentnce`
+        let before = SourceOffset(0)..SourceOffset(6);
+        let after = SourceOffset(29)..SourceOffset(36);
+        let memory = memory(old, vec![before.clone(), after.clone()]);
+        let window = 18..28;
+        let scanned = vec![SourceOffset(21)..SourceOffset(26)];
+        let (ranges, _) = memory.merge(window, scanned.clone(), Vec::new(), new);
+        assert_eq!(
+            ranges,
+            vec![
+                before,
+                scanned[0].clone(),
+                SourceOffset(30)..SourceOffset(37)
+            ]
+        );
+    }
+
+    /// The diff is the same diff on both sides. A range the edit overlaps is dropped rather than
+    /// moved, because the edit may have split the word the range named.
+    #[test]
+    fn a_range_the_edit_touches_is_dropped_instead_of_moved() {
+        let old = "hello wrold and more";
+        let new = "hello world and more";
+        let ranges = vec![
+            SourceOffset(0)..SourceOffset(5),
+            SourceOffset(6)..SourceOffset(11),
+            SourceOffset(12)..SourceOffset(15),
+        ];
+        let rebased = crate::ui::window::rebase_ranges_for_tests(old, new, &ranges);
+        assert_eq!(
+            rebased,
+            vec![
+                SourceOffset(0)..SourceOffset(5),
+                SourceOffset(12)..SourceOffset(15)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unchanged_text_rebases_to_itself() {
+        let ranges = vec![SourceOffset(1)..SourceOffset(4)];
+        assert_eq!(
+            crate::ui::window::rebase_ranges_for_tests("abcd", "abcd", &ranges),
+            ranges
+        );
     }
 }

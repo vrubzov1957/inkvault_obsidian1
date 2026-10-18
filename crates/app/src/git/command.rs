@@ -12,7 +12,7 @@ use std::{
 
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn git_command(root: &Path) -> Command {
+pub(super) fn git_command(root: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -26,7 +26,7 @@ fn git_command(root: &Path) -> Command {
     command
 }
 
-fn run(mut command: Command) -> Result<Output, String> {
+pub(super) fn run(mut command: Command) -> Result<Output, String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command
         .spawn()
@@ -83,7 +83,7 @@ fn run(mut command: Command) -> Result<Output, String> {
     })
 }
 
-fn stderr_message(output: &Output) -> String {
+pub(super) fn stderr_message(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if stderr.is_empty() {
         format!("Git exited with status {}", output.status)
@@ -597,71 +597,9 @@ pub fn read_historical_file(root: &Path, path: &str, oid: &str) -> Result<String
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{assert_git_ok, git_available, init_repo, temp_repo};
     use super::*;
-    use std::{
-        fs,
-        path::PathBuf,
-        process::Command,
-        sync::atomic::{AtomicU64, Ordering},
-        time::{SystemTime, UNIX_EPOCH},
-    };
-
-    fn git_available() -> bool {
-        Command::new("git")
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-    }
-
-    /// A private directory for one test's scratch repository.
-    ///
-    /// The clock alone does not separate two tests running in parallel: macOS's `SystemTime::now`
-    /// granularity is coarser than a nanosecond, so back-to-back calls return the same instant and
-    /// the two tests then share a repository -- racing on `.git/index.lock` and failing with "File
-    /// exists" roughly one run in three. A process-wide counter makes the name unique even when the
-    /// clock repeats.
-    fn temp_repo() -> PathBuf {
-        static NEXT_REPO: AtomicU64 = AtomicU64::new(0);
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let sequence = NEXT_REPO.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "inkvault-git-scope-{}-{nonce}-{sequence}",
-            std::process::id()
-        ))
-    }
-
-    fn raw_git(root: &Path, args: &[&str]) -> Output {
-        // Test repositories must not inherit Homebrew/system template hooks. Some Git installs
-        // copy template hooks through multiple configured template paths and can fail `git init`
-        // with `File exists`, making the integration test host-dependent before InkVault code is
-        // exercised at all. An explicit empty per-test template directory keeps init deterministic.
-        let template_dir = root.join(".inkvault-empty-git-template");
-        fs::create_dir_all(&template_dir).expect("create empty git template dir");
-        Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .env("GIT_TEMPLATE_DIR", &template_dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .env("LC_ALL", "C")
-            .output()
-            .expect("git command")
-    }
-
-    fn assert_git_ok(root: &Path, args: &[&str]) -> Output {
-        let output = raw_git(root, args);
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
-    }
+    use std::fs;
 
     #[test]
     fn parses_workspace_status_with_staged_unstaged_and_rename() {
@@ -696,13 +634,7 @@ mod tests {
             return;
         }
         let root = temp_repo();
-        fs::create_dir_all(&root).expect("create repo dir");
-        assert_git_ok(&root, &["init", "--initial-branch=main"]);
-        assert_git_ok(&root, &["config", "user.name", "InkVault Test"]);
-        assert_git_ok(
-            &root,
-            &["config", "user.email", "inkvault-test@example.invalid"],
-        );
+        init_repo(&root);
 
         fs::write(root.join("old.md"), "rename me\n").expect("write rename source");
         fs::write(root.join("unrelated.md"), "base\n").expect("write unrelated baseline");
@@ -749,13 +681,7 @@ mod tests {
             return;
         }
         let root = temp_repo();
-        fs::create_dir_all(&root).expect("create repo dir");
-        assert_git_ok(&root, &["init", "--initial-branch=main"]);
-        assert_git_ok(&root, &["config", "user.name", "InkVault Test"]);
-        assert_git_ok(
-            &root,
-            &["config", "user.email", "inkvault-test@example.invalid"],
-        );
+        init_repo(&root);
 
         fs::write(root.join("a.md"), "a baseline\n").expect("write a baseline");
         fs::write(root.join("b.md"), "b baseline\n").expect("write b baseline");
@@ -820,13 +746,7 @@ mod tests {
             return;
         }
         let root = temp_repo();
-        fs::create_dir_all(&root).expect("create repo dir");
-        assert_git_ok(&root, &["init", "--initial-branch=main"]);
-        assert_git_ok(&root, &["config", "user.name", "InkVault Test"]);
-        assert_git_ok(
-            &root,
-            &["config", "user.email", "inkvault-test@example.invalid"],
-        );
+        init_repo(&root);
 
         fs::write(root.join("existing.md"), "base\n").expect("write baseline");
         assert_git_ok(&root, &["add", "--", "existing.md"]);
@@ -859,13 +779,7 @@ mod tests {
             return;
         }
         let root = temp_repo();
-        fs::create_dir_all(&root).expect("create repo dir");
-        assert_git_ok(&root, &["init", "--initial-branch=main"]);
-        assert_git_ok(&root, &["config", "user.name", "InkVault Test"]);
-        assert_git_ok(
-            &root,
-            &["config", "user.email", "inkvault-test@example.invalid"],
-        );
+        init_repo(&root);
 
         fs::write(root.join("old.md"), "historical body\n").expect("write old note");
         fs::write(root.join("unrelated.md"), "base\n").expect("write unrelated");

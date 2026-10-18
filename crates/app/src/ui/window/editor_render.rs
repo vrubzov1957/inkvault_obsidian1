@@ -470,6 +470,7 @@ pub(super) fn render_editor_block(
     revision: Revision,
     inline_image_requests: &Sender<InlineImageRequest>,
     inline_image_cache: &Rc<RefCell<InlineImageCache>>,
+    inline_image_context: &InlineImageContext,
     viewport_scene: &crate::ui::editor_viewport_paint::ViewportScene,
     weak: &gpui::WeakEntity<WorkspaceWindow>,
     window: &mut Window,
@@ -497,10 +498,15 @@ pub(super) fn render_editor_block(
     let standalone_image = prepared.image.clone();
     let inline_preview = standalone_image.as_ref().and_then(|image| {
         let target = source.get(image.target.start.0..image.target.end.0)?;
-        if !supported_data_image_target(target) {
+        // A remote target is only resolvable once this note has said yes to the network. `None` is
+        // the honest answer before that: the row paints its `IMAGE · …` label, exactly as it does
+        // for a target that names nothing.
+        let source_of_bytes =
+            resolve_image_target(target, inline_image_context.note_dir.as_deref())?;
+        if source_of_bytes.is_remote() && !inline_image_context.network_images.allows_network() {
             return None;
         }
-        let key = image.content_key?;
+        let key = source_of_bytes.cache_key(image.content_key);
         let owner = InlineImageOwner {
             document_id,
             revision,
@@ -511,7 +517,7 @@ pub(super) fn render_editor_block(
         }
         let request = InlineImageRequest {
             key,
-            target: target.to_owned(),
+            source: source_of_bytes,
         };
         if inline_image_requests.try_send(request).is_ok() {
             inline_image_cache.borrow_mut().mark_pending(key, owner);

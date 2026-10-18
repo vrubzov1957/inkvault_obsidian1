@@ -1,7 +1,22 @@
 mod command;
 mod parse;
+#[cfg(test)]
+mod test_support;
+mod trash;
 mod worker;
 
+/// The trash API the rest of the crate is allowed to see.
+///
+/// Deliberately short: the move, restore and purge themselves are reached only through
+/// `GitRequest`, so that every one of them runs on the Git worker thread with a generation and
+/// cannot race a reconcile from the UI thread. What is re-exported here is what the window needs to
+/// *describe* a delete (the cap it must respect, the entry it lists) and the three calls the file
+/// operation makes inside its own worker.
+pub use trash::{
+    RepoDiskReport, TRASH_MAX_BYTES, TrashEntry, format_bytes, now_unix_ms,
+    remove_empty_directories, repo_disk_report, trash_members, trash_paths_with_commit,
+};
 pub use worker::{
     FileStatus, GitChange, GitHistoryEntry, GitRepoState, GitRequest, GitResult, GitWorker,
+    TrashAction,
 };

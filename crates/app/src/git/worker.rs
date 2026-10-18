@@ -1,4 +1,7 @@
 use super::command;
+use super::trash::{
+    TrashEntry, enforce_trash_limit, list_trash, now_unix_ms, purge_from_trash, restore_from_trash,
+};
 use async_channel::{Receiver, Sender};
 use inkvault_core::{DocumentId, Revision};
 use std::{path::PathBuf, thread};
@@ -112,7 +115,28 @@ pub enum GitRequest {
         generation: u64,
         message: String,
     },
+    /// The InkVault trash (iteration 82, item 81.12).
+    TrashList {
+        generation: u64,
+    },
+    TrashRestore {
+        generation: u64,
+        name: String,
+        original: String,
+    },
+    TrashPurge {
+        generation: u64,
+        name: String,
+        original: String,
+    },
     Shutdown,
+}
+
+/// Which gesture a `TrashChanged` answer belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrashAction {
+    Restore,
+    Purge,
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +187,18 @@ pub enum GitResult {
         generation: u64,
         result: Result<Vec<GitChange>, String>,
         notice: Option<String>,
+    },
+    TrashList {
+        generation: u64,
+        entries: Result<Vec<TrashEntry>, String>,
+    },
+    /// One restore or purge, followed by the list it leaves behind: the two travel together so the
+    /// panel can never show a row it has just deleted, or keep showing one it has just restored.
+    TrashChanged {
+        generation: u64,
+        action: TrashAction,
+        result: Result<(), String>,
+        entries: Result<Vec<TrashEntry>, String>,
     },
 }
 
@@ -291,6 +327,51 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             from,
             to,
         },
+        GitRequest::TrashList { generation } => GitResult::TrashList {
+            generation,
+            entries: list_trash(root),
+        },
+        GitRequest::TrashRestore {
+            generation,
+            name,
+            original,
+        } => {
+            let entry = TrashEntry {
+                name,
+                original,
+                trashed_at_ms: 0,
+                bytes: 0,
+            };
+            let result = restore_from_trash(root, &entry, now_unix_ms());
+            GitResult::TrashChanged {
+                generation,
+                action: TrashAction::Restore,
+                result,
+                entries: list_trash(root),
+            }
+        }
+        GitRequest::TrashPurge {
+            generation,
+            name,
+            original,
+        } => {
+            let entry = TrashEntry {
+                name,
+                original,
+                trashed_at_ms: 0,
+                bytes: 0,
+            };
+            // The cap is enforced on the same pass as a purge: the only moment the trash can exceed
+            // it is right after a delete, and a purge is the next chance to put it back under.
+            let result = purge_from_trash(root, &entry, now_unix_ms())
+                .and_then(|()| enforce_trash_limit(root, now_unix_ms()).map(|_| ()));
+            GitResult::TrashChanged {
+                generation,
+                action: TrashAction::Purge,
+                result,
+                entries: list_trash(root),
+            }
+        }
         GitRequest::RefreshChanges { generation } => GitResult::Changes {
             generation,
             result: command::status_all(root),
